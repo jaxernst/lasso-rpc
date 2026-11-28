@@ -24,7 +24,7 @@ defmodule Lasso.Core.Support.GapFiller do
       :deadline_us,
       :requester
     ]
-    defstruct @enforce_keys
+    defstruct @enforce_keys ++ [transport: :http]
 
     @type requester ::
             (ExecutionScope.t(), pos_integer(), String.t(), list(), RequestOptions.t() -> term())
@@ -36,7 +36,8 @@ defmodule Lasso.Core.Support.GapFiller do
             caller_pid: pid(),
             started_at_us: integer(),
             deadline_us: integer(),
-            requester: requester()
+            requester: requester(),
+            transport: :http | :ws
           }
 
     @spec new(String.t(), pos_integer(), String.t(), pid(), non_neg_integer(), keyword()) :: t()
@@ -304,7 +305,7 @@ defmodule Lasso.Core.Support.GapFiller do
         profile: plan.profile,
         strategy: :priority,
         provider_override: plan.provider_id,
-        transport: :http,
+        transport: plan.transport,
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
