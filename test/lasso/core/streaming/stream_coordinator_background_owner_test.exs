@@ -8,6 +8,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
   alias Lasso.RPC.{Channel, Selection}
 
   alias Lasso.Core.Streaming.{
+    Backfill,
     ClientSubscriptionRegistry,
     ContinuityBudget,
     StreamCoordinator,
@@ -89,6 +90,87 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       )
 
     {pid, profile, chain_id, key}
+  end
+
+  # "ws-only" has no canonical HTTP reconciliation; "certifiable" is a connected WS provider
+  # that can take over.
+  defp register_uncertified_live_provider!(profile, chain_id) do
+    ConfigStore.register_chain_runtime(profile, chain_id, %{
+      chain_id: chain_id,
+      name: "Live HTTP Fallback",
+      websocket: %{subscribe_new_heads: true},
+      providers: [
+        %{
+          id: "ws-only",
+          name: "WS Only",
+          url: "https://ws-only.example.com",
+          ws_url: "wss://ws-only.example.com",
+          subscribe_new_heads: true,
+          priority: 1
+        },
+        %{
+          id: "certifiable",
+          name: "Certifiable",
+          url: "https://certifiable.example.com",
+          ws_url: "wss://certifiable.example.com",
+          subscribe_new_heads: true,
+          priority: 2
+        }
+      ]
+    })
+
+    Catalog.build_from_config()
+
+    instance_id = Catalog.lookup_instance_id(profile, chain_id, "certifiable")
+    :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
+
+    Snapshot.put(%Snapshot{
+      breaker_id: {instance_id, :ws},
+      state: :closed,
+      generation: 1,
+      epoch: 1,
+      owner_pid: self(),
+      ready?: true,
+      recovery_deadline_us: nil,
+      half_open_capacity: 1,
+      half_open_inflight: 0,
+      control_health: :healthy
+    })
+
+    channel =
+      Channel.new(
+        profile,
+        chain_id,
+        "certifiable",
+        :ws,
+        self(),
+        Lasso.RPC.Transports.WebSocket
+      )
+
+    :ets.insert(
+      :transport_channel_cache,
+      {{profile, chain_id, "certifiable", :ws}, channel}
+    )
+
+    assert {:ok, "certifiable"} =
+             Lasso.RPC.Selection.select_provider(
+               profile,
+               chain_id,
+               "eth_subscribe",
+               strategy: :priority,
+               protocol: :ws,
+               include_half_open: false,
+               exclude: ["ws-only"],
+               requires_subscribe_new_heads: true
+             )
+
+    on_exit(fn ->
+      :ets.delete(:lasso_instance_state, {:ws_status, instance_id})
+      :ets.delete(:transport_channel_cache, {profile, chain_id, "certifiable", :ws})
+      :ets.delete(Storage.snapshot_table(), {instance_id, :ws})
+      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      Catalog.build_from_config()
+    end)
   end
 
   @tag :integration
@@ -276,82 +358,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       101 => replacement
     }
 
-    ConfigStore.register_chain_runtime(profile, chain_id, %{
-      chain_id: chain_id,
-      name: "Live HTTP Fallback",
-      websocket: %{subscribe_new_heads: true},
-      providers: [
-        %{
-          id: "ws-only",
-          name: "WS Only",
-          url: "https://ws-only.example.com",
-          ws_url: "wss://ws-only.example.com",
-          subscribe_new_heads: true,
-          priority: 1
-        },
-        %{
-          id: "certifiable",
-          name: "Certifiable",
-          url: "https://certifiable.example.com",
-          ws_url: "wss://certifiable.example.com",
-          subscribe_new_heads: true,
-          priority: 2
-        }
-      ]
-    })
-
-    Catalog.build_from_config()
-
-    instance_id = Catalog.lookup_instance_id(profile, chain_id, "certifiable")
-    :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
-
-    Snapshot.put(%Snapshot{
-      breaker_id: {instance_id, :ws},
-      state: :closed,
-      generation: 1,
-      epoch: 1,
-      owner_pid: self(),
-      ready?: true,
-      recovery_deadline_us: nil,
-      half_open_capacity: 1,
-      half_open_inflight: 0,
-      control_health: :healthy
-    })
-
-    channel =
-      Channel.new(
-        profile,
-        chain_id,
-        "certifiable",
-        :ws,
-        self(),
-        Lasso.RPC.Transports.WebSocket
-      )
-
-    :ets.insert(
-      :transport_channel_cache,
-      {{profile, chain_id, "certifiable", :ws}, channel}
-    )
-
-    assert {:ok, "certifiable"} =
-             Lasso.RPC.Selection.select_provider(
-               profile,
-               chain_id,
-               "eth_subscribe",
-               strategy: :priority,
-               protocol: :ws,
-               include_half_open: false,
-               exclude: ["ws-only"],
-               requires_subscribe_new_heads: true
-             )
-
-    on_exit(fn ->
-      :ets.delete(:lasso_instance_state, {:ws_status, instance_id})
-      :ets.delete(:transport_channel_cache, {profile, chain_id, "certifiable", :ws})
-      :ets.delete(Storage.snapshot_table(), {instance_id, :ws})
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
-      Catalog.build_from_config()
-    end)
+    register_uncertified_live_provider!(profile, chain_id)
 
     start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "client-fallback", self(), key)
@@ -385,6 +392,56 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
     assert await_state(pid, &(&1.failover_status == :active)).primary_provider_id == "certifiable"
     refute_receive {:subscription_event, _}, 50
+  end
+
+  test "a live log repair that moves provider delivers its triggering log" do
+    chain_id = System.unique_integer([:positive])
+    profile = "live-log-fallback-#{chain_id}"
+    key = {:logs, %{}}
+    old = log_event(100, "0xold-100")
+    fork = log_event(100, "0xnew-100")
+
+    requester = fn _scope, _chain_id, method, params, _opts ->
+      case {method, params} do
+        {"eth_blockNumber", []} ->
+          {:ok, "0x64", %{}}
+
+        {"eth_getLogs", [_filter]} ->
+          {:ok, [old], %{}}
+
+        {"eth_getBlockByNumber", ["0x64", false]} ->
+          {:ok, %{"number" => "0x64", "hash" => "0xold-100", "parentHash" => "0xold-99"}, %{}}
+      end
+    end
+
+    register_uncertified_live_provider!(profile, chain_id)
+    start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
+    :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "client-log-move", self(), key)
+
+    {:ok, pid} =
+      StreamCoordinator.start_link(
+        {profile, chain_id, key,
+         primary_provider_id: "ws-only",
+         max_backfill_blocks: 8,
+         backfill_requester: requester,
+         backfill_provider_selector: fn ^profile, ^chain_id, preferred, _excluded ->
+           if preferred == "ws-only",
+             do: {:error, :no_http_provider},
+             else: {:ok, preferred}
+         end,
+         replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
+           send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
+         end}
+      )
+
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+
+    GenServer.cast(pid, {:upstream_event, "ws-only", "sub-live", old, 1})
+    assert_receive {:subscription_event, %{"params" => %{"result" => ^old}}}
+    GenServer.cast(pid, {:upstream_event, "ws-only", "sub-live", fork, 2})
+
+    assert_receive {:subscription_event, %{"params" => %{"result" => ^fork}}}
+    assert await_state(pid, &(&1.failover_status == :active)).primary_provider_id == "certifiable"
   end
 
   test "one unlinked owner uses one provider and deadline and delivers events before its result" do
@@ -570,8 +627,11 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     canonical_100 = log_event(100, "0xcanonical-100")
     log_101 = log_event(101, "0xcanonical-101")
 
-    requester = fn _scope, _chain_id, method, params, _opts ->
+    requester = fn _scope, _chain_id, method, params, opts ->
       case {method, params} do
+        {"eth_blockNumber", []} when opts.transport == :ws ->
+          {:ok, "0x65", %{}}
+
         {"eth_blockNumber", []} ->
           send(test_pid, {:log_head_requested, self()})
 
@@ -975,7 +1035,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       103 => %{"number" => "0x67", "hash" => "0xnew-103", "parentHash" => "0xnew-102"}
     }
 
-    future = %{"number" => "0x67", "hash" => "0xorphan-103", "parentHash" => "0xorphan-102"}
+    # Past a height gap, with a parent other than the canonical block at 103.
+    future = %{"number" => "0x68", "hash" => "0xorphan-104", "parentHash" => "0xorphan-103"}
     http_head = start_supervised!({Agent, fn -> 101 end})
 
     requester = fn _scope, _chain_id, method, params, _opts ->
@@ -1130,16 +1191,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     test_pid = self()
     chain_id = System.unique_integer([:positive])
     profile = "profile-#{chain_id}"
-    key = {:newHeads}
-    old = %{"number" => "0x64", "hash" => "0xold-100", "parentHash" => "0xold-99"}
-
-    observed = %{
-      "number" => "0x65",
-      "hash" => "0xnew-101",
-      "parentHash" => "0xnew-100",
-      "extraData" => String.duplicate("a", 256)
-    }
-
+    key = {:logs, %{}}
+    old = log_event(100, "0xold-100")
+    observed = Map.put(log_event(100, "0xnew-100"), "data", "0x" <> String.duplicate("a", 256))
     stream_limit = StreamState.event_bytes(old) + StreamState.event_bytes(observed) - 1
     budget = :"live-reorg-budget-#{chain_id}"
 
@@ -1500,12 +1554,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
             backfill_task_ref: owner_ref,
             started_at: System.monotonic_time(:millisecond),
             attempt_count: 1,
+            backfill_context: %Backfill.Context{boundary: :fixed},
             event_buffer: [replacement_101, removal_100, replacement_100, removal_101]
           }
       }
     end)
 
-    send(pid, {:backfill_result, owner_id, owner_pid, {:ok, 101}})
+    send(pid, {:backfill_result, owner_id, owner_pid, {:ok, 100, 101}})
 
     delivered =
       for _ <- 1..4 do
@@ -1551,12 +1606,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
             backfill_task_ref: owner_ref,
             started_at: System.monotonic_time(:millisecond),
             attempt_count: 1,
+            backfill_context: %Backfill.Context{boundary: :fixed},
             event_buffer: [replacement_101, removal_100, replacement_100, removal_101, orphan_100]
           }
       }
     end)
 
-    send(pid, {:backfill_result, owner_id, owner_pid, {:ok, 101}})
+    send(pid, {:backfill_result, owner_id, owner_pid, {:ok, 100, 101}})
 
     delivered =
       for _ <- 1..5 do
@@ -1816,9 +1872,144 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
   @tag :integration
   test "failed HTTP backfill tries an alternate source before dropping the stream" do
+    pid =
+      start_alternate_http_recovery({:newHeads}, new_head(10), 5_000, fn _opts ->
+        {:error, :upstream_failed, %{}}
+      end)
+
+    assert_receive {:backfill_attempt, "http-bad", "eth_blockNumber", []}, 2_000
+    assert_receive {:backfill_attempt, "http-good", "eth_blockNumber", []}, 2_000
+    assert await_state(pid, &(&1.failover_status == :active)).primary_provider_id == "ws-new"
+  end
+
+  @tag :integration
+  test "an HTTP failure late in a logs recovery still tries an alternate source" do
+    pid =
+      start_alternate_http_recovery({:logs, %{}}, log_event(10, "0x10"), 500, fn opts ->
+        Process.sleep(max(opts.timeout_ms - 70, 0))
+        {:error, :upstream_failed, %{}}
+      end)
+
+    assert_receive {:backfill_attempt, "http-good", "eth_blockNumber", []}, 2_000
+    assert await_state(pid, &(&1.failover_status == :active)).primary_provider_id == "ws-new"
+
+    assert_receive {:subscription_event, %{"params" => %{"result" => %{"blockNumber" => "0xB"}}}},
+                   500
+
+    refute_receive {:subscription_terminated, _, _}, 20
+  end
+
+  @tag :integration
+  test "a resource close in a recovery's last request window carries no deadline reason" do
+    observer = self()
+    handler = "resource-close-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :subs, :failover, :degraded],
+      fn _event, _measurements, meta, _ -> send(observer, {:degraded, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    pid =
+      start_alternate_http_recovery(
+        {:logs, %{}},
+        log_event(10, "0x10"),
+        500,
+        fn opts ->
+          Process.sleep(max(opts.timeout_ms - 2, 0))
+          {:error, :upstream_failed, %{}}
+        end,
+        max_event_bytes: 256
+      )
+
+    %{recovery_deadline_us: deadline_us} = :sys.get_state(pid)
+    remaining_ms = div(deadline_us - System.monotonic_time(:microsecond), 1_000)
+    Process.sleep(max(remaining_ms - 18, 0))
+
+    oversized = Map.put(log_event(11, "0x11"), "data", String.duplicate("f", 1_000))
+    GenServer.cast(pid, {:upstream_event, "ws-new", "upstream-new", oversized, 1})
+
+    assert_receive {:degraded, meta}, 1_000
+    assert meta.reason == nil
+  end
+
+  @tag :integration
+  test "a live repair that runs out of recovery time closes with the deadline reason" do
+    observer = self()
+    handler = "repair-deadline-#{System.unique_integer([:positive])}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :subs, :failover, :degraded],
+      fn _event, _measurements, meta, _ -> send(observer, {:degraded, meta}) end,
+      nil
+    )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    requester = fn _scope, _chain_id, method, params, _opts ->
+      case {method, params} do
+        {"eth_blockNumber", []} ->
+          send(observer, {:head_wait, self()})
+
+          receive do
+            :go -> {:ok, "0xb", %{}}
+          end
+
+        {"eth_getBlockByNumber", ["0x" <> height, false]} ->
+          {:ok, new_head(String.to_integer(height, 16)), %{}}
+      end
+    end
+
+    live_selector = fn _, _, _, _ ->
+      send(observer, {:live_select, self()})
+
+      receive do
+        :go -> {:ok, "http-fixed"}
+      end
+    end
+
+    {pid, profile, chain_id, key} =
+      start_coordinator(self(),
+        backfill_requester: requester,
+        live_backfill_provider_selector: live_selector,
+        max_failover_attempts: 4,
+        recovery_timeout_ms: 500
+      )
+
+    on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
+    start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
+    :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "repair-client", self(), key)
+
+    GenServer.cast(pid, {:upstream_event, "ws-old", "old", new_head(10), 1})
+    assert_receive {:subscription_event, _}
+    GenServer.cast(pid, {:provider_unhealthy, "ws-old", "ws-new"})
+    assert_receive {:head_wait, owner}, 1_000
+
+    GenServer.cast(
+      pid,
+      {:upstream_event, "ws-new", "new", Map.put(new_head(11), "hash", "0xfork11"), 2}
+    )
+
+    :sys.get_state(pid)
+    send(owner, :go)
+    assert_receive {:live_select, ^pid}, 1_000
+    Process.sleep(550)
+    send(pid, :go)
+
+    assert_receive {:subscription_terminated, "repair-client", :continuity_exhausted}, 1_000
+    assert_receive {:degraded, %{reason: :recovery_deadline}}, 1_000
+  end
+
+  # The stream has delivered `delivered` from "ws-old" when "ws-new" replaces it at head 11.
+  # Backfill selects "http-bad", which answers through `bad`; "http-good" serves blocks 10 and
+  # 11 and the log at 11.
+  defp start_alternate_http_recovery(key, delivered, recovery_timeout_ms, bad, opts \\ []) do
     chain_id = System.unique_integer([:positive])
     profile = "backfill-retry-#{chain_id}"
-    key = {:newHeads}
     observer = self()
 
     providers =
@@ -1890,7 +2081,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       send(observer, {:backfill_attempt, opts.provider_override, method, params})
 
       case {opts.provider_override, method, params} do
-        {"http-bad", _, _} -> {:error, :upstream_failed, %{}}
+        {"ws-new", "eth_blockNumber", []} -> {:ok, "0xb", %{}}
+        {"http-bad", _, _} -> bad.(opts)
+        {"http-good", "eth_getLogs", _} -> {:ok, [log_event(11, "0x11")], %{}}
         {"http-good", "eth_blockNumber", []} -> {:ok, "0xb", %{}}
         {"http-good", "eth_getBlockByNumber", ["0xa", false]} -> {:ok, new_head(10), %{}}
         {"http-good", "eth_getBlockByNumber", ["0xb", false]} -> {:ok, new_head(11), %{}}
@@ -1904,24 +2097,22 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "retry-client", self(), key)
 
-    {:ok, pid} =
-      StreamCoordinator.start_link(
-        {profile, chain_id, key,
-         primary_provider_id: "ws-old",
-         backfill_provider_selector: fn _, _, _ -> {:ok, "http-bad"} end,
-         replacement_requester: replacement,
-         backfill_requester: requester,
-         max_failover_attempts: 1,
-         recovery_timeout_ms: 5_000}
-      )
+    coordinator_opts =
+      [
+        primary_provider_id: "ws-old",
+        backfill_provider_selector: fn _, _, _ -> {:ok, "http-bad"} end,
+        replacement_requester: replacement,
+        backfill_requester: requester,
+        max_failover_attempts: 1,
+        recovery_timeout_ms: recovery_timeout_ms
+      ] ++ opts
+
+    {:ok, pid} = StreamCoordinator.start_link({profile, chain_id, key, coordinator_opts})
 
     on_exit(fn -> if Process.alive?(pid), do: GenServer.stop(pid) end)
-    GenServer.cast(pid, {:upstream_event, "ws-old", "upstream-old", new_head(10), 1})
+    GenServer.cast(pid, {:upstream_event, "ws-old", "upstream-old", delivered, 1})
     assert_receive {:subscription_event, _}
     GenServer.cast(pid, {:provider_unhealthy, "ws-old", "ws-new"})
-
-    assert_receive {:backfill_attempt, "http-bad", "eth_blockNumber", []}, 2_000
-    assert_receive {:backfill_attempt, "http-good", "eth_blockNumber", []}, 2_000
-    assert await_state(pid, &(&1.failover_status == :active)).primary_provider_id == "ws-new"
+    pid
   end
 end

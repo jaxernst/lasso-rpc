@@ -129,6 +129,7 @@ defmodule Lasso.Test.Harness.Fleet do
     action =
       case action do
         {:respond, responder} when is_function(responder, 1) -> responder.(request)
+        {:respond, responder} when is_function(responder, 2) -> responder.(request, transport)
         other -> other
       end
 
@@ -211,6 +212,11 @@ defmodule Lasso.Test.Harness.Fleet do
       case action do
         {:disconnect, code} ->
           {:reply, {:close, code, "scripted"}, fleet}
+
+        # The socket stays open and keeps delivering notifications, but this request is never
+        # answered.
+        :unanswered ->
+          {:ok, fleet}
 
         _ ->
           {_, _, body} = response(action, request)

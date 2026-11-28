@@ -15,7 +15,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
 
-  alias Lasso.RPC.Selection
+  alias Lasso.RPC.{ExecutionEnvelope, Selection}
 
   alias Lasso.Core.Streaming.{
     Backfill,
@@ -251,11 +251,27 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
   def handle_cast({:upstream_established, _provider_id}, state), do: {:noreply, state}
 
-  # Subscription confirmation from Pool
+  # Subscription confirmation from Pool. Each replacement `logs` subscription reads its own
+  # boundary from the replacement's socket, and each takes its own coverage start. A `newHeads`
+  # replay ends at the HTTP head, since the held heads past it link or fill a gap by number.
   @impl true
   def handle_info({:subscription_confirmed, provider_id, upstream_id}, state) do
     if state.failover_status == :switching do
-      start_backfill_after_replacement(state, provider_id, upstream_id)
+      boundary =
+        case subscription_key(state.key) do
+          {:newHeads} -> :http_head
+          {:logs, _filter} -> {:socket, provider_id}
+        end
+
+      backfill_context = %{
+        state.failover_context.backfill_context
+        | boundary: boundary,
+          coverage_start: nil
+      }
+
+      state
+      |> put_in([:failover_context, :backfill_context], backfill_context)
+      |> start_backfill_after_replacement(provider_id, upstream_id)
     else
       Logger.warning("Unexpected subscription_confirmed in status #{state.failover_status}",
         chain_id: state.chain_id,
@@ -328,6 +344,22 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     {:noreply, state}
   end
 
+  # The boundary a replacement's backfill settled on is kept for its retries on other HTTP
+  # sources.
+  def handle_info(
+        {:replay_boundary, owner_id, owner_pid, boundary, minimum_head},
+        %{failover_status: :backfilling, failover_context: context} = state
+      )
+      when context.backfill_owner_id == owner_id and context.backfill_owner_pid == owner_pid do
+    backfill_context = %{
+      context.backfill_context
+      | boundary: boundary,
+        minimum_head: minimum_head
+    }
+
+    {:noreply, %{state | failover_context: %{context | backfill_context: backfill_context}}}
+  end
+
   @impl true
   def handle_info(
         {:backfill_result, owner_id, owner_pid, result},
@@ -337,8 +369,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     Process.demonitor(context.backfill_owner_ref, [:flush])
 
     case result do
-      {:ok, head} ->
-        complete_failover(state, context.new_provider_id, head)
+      {:ok, start, boundary} ->
+        complete_failover(state, context.new_provider_id, {start, boundary})
 
       {:error, reason} ->
         handle_backfill_failure(state, reason)
@@ -397,7 +429,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   def handle_info({:failover_deadline, deadline_us}, state) do
     if state.recovery_deadline_us == deadline_us and
          state.failover_status in [:switching, :backfilling] do
-      enter_degraded_mode(state, failover_budget(state))
+      enter_degraded_mode(state, failover_budget(state), deadline_reason(state))
     else
       {:noreply, state}
     end
@@ -611,12 +643,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     }
 
     if is_binary(new_provider_id || old_provider_id) do
-      initiate_failover_with_buffer(
-        state,
-        old_provider_id,
-        new_provider_id || old_provider_id,
-        []
-      )
+      begin_failover(state, old_provider_id, new_provider_id || old_provider_id)
     else
       enter_degraded_mode(state, failover_budget(state))
     end
@@ -656,6 +683,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     }
   end
 
+  # Replay must reach the highest block of the events that revealed the discontinuity. Replay
+  # reads a head's block again at or above its height, but HTTP may not serve a log's branch
+  # yet, so logs are also held to merge after replay.
   defp initiate_live_reorg_repair(state, provider_id, payload, details) when is_map(payload) do
     initiate_live_reorg_repair(state, provider_id, [payload], details)
   end
@@ -664,15 +694,17 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     state = if state.failover_status == :active, do: refresh_failover_config(state), else: state
     recovery_budget = failover_budget(state)
     recovery_attempts = state.recovery_attempts + 1
-    pending_bytes = event_buffer_bytes(pending_events)
-    retained_bytes = StreamState.retained_bytes(state.state) + pending_bytes
+    held = held_repair_events(state.key, pending_events)
+    held_bytes = event_buffer_bytes(held)
+    retained_bytes = StreamState.retained_bytes(state.state) + held_bytes
     preferred_provider_id = state.primary_provider_id || provider_id
 
     state = %{
       state
       | recovery_attempts: recovery_attempts,
         recovery_started_at_ms:
-          state.recovery_started_at_ms || System.monotonic_time(:millisecond)
+          state.recovery_started_at_ms || System.monotonic_time(:millisecond),
+        minimum_head: max(state.minimum_head || 0, max_pending_head(pending_events))
     }
 
     cond do
@@ -686,22 +718,16 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
         enter_degraded_mode(state, recovery_budget)
 
-      length(pending_events) > state.max_event_buffer ->
+      length(held) > state.max_event_buffer ->
         continuity_resource_exhausted(state, :event_buffer_overflow, retained_bytes)
 
-      Enum.any?(pending_events, &(StreamState.event_bytes(&1) > state.max_event_bytes)) ->
+      Enum.any?(held, &(StreamState.event_bytes(&1) > state.max_event_bytes)) ->
         continuity_resource_exhausted(state, :event_too_large, retained_bytes)
 
       true ->
-        case reserve_retained_bytes(state, state.state, pending_bytes) do
+        case reserve_retained_bytes(state, state.state, held_bytes) do
           :ok ->
-            start_live_reorg_with_provider(
-              state,
-              preferred_provider_id,
-              pending_events,
-              pending_bytes,
-              details
-            )
+            start_live_reorg_with_provider(state, preferred_provider_id, held, details)
 
           {:error, reason} ->
             continuity_resource_exhausted(state, reason, retained_bytes)
@@ -709,48 +735,30 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp start_live_reorg_with_provider(
-         state,
-         preferred_provider_id,
-         pending_events,
-         pending_bytes,
-         details
-       ) do
+  defp held_repair_events(key, pending_events) do
+    case subscription_key(key) do
+      {:newHeads} -> []
+      {:logs, _filter} -> pending_events
+    end
+  end
+
+  defp start_live_reorg_with_provider(state, provider_id, pending_events, details) do
     case select_backfill_provider(
            state.live_backfill_provider_selector,
            state.profile,
            state.chain_id,
-           preferred_provider_id,
+           provider_id,
            []
          ) do
       {:ok, http_provider} ->
-        start_live_reorg_backfill(
-          state,
-          preferred_provider_id,
-          http_provider,
-          pending_events,
-          pending_bytes,
-          details
-        )
+        start_live_reorg_backfill(state, provider_id, http_provider, pending_events, details)
 
       {:error, reason} ->
-        failover_uncertified_live_provider(
-          state,
-          preferred_provider_id,
-          pending_events,
-          pending_bytes,
-          reason
-        )
+        failover_uncertified_live_provider(state, provider_id, pending_events, reason)
     end
   end
 
-  defp failover_uncertified_live_provider(
-         state,
-         provider_id,
-         pending_events,
-         _pending_bytes,
-         reason
-       ) do
+  defp failover_uncertified_live_provider(state, provider_id, held_logs, reason) do
     Logger.error("Live WebSocket provider cannot supply canonical HTTP reconciliation",
       chain_id: state.chain_id,
       key: inspect(state.key),
@@ -772,26 +780,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             recovery_started_at_ms: started_at_ms
         }
 
-        initiate_failover_with_buffer(
-          state,
-          provider_id,
-          next_provider_id,
-          Enum.reverse(pending_events)
-        )
+        begin_failover(state, provider_id, next_provider_id, held_logs)
 
       {:error, :no_providers} ->
-        enter_degraded_mode(state, failover_budget(state))
+        enter_degraded_mode(state, failover_budget(state), deadline_reason(state))
     end
   end
 
-  defp start_live_reorg_backfill(
-         state,
-         provider_id,
-         http_provider,
-         pending_events,
-         pending_bytes,
-         details
-       ) do
+  defp start_live_reorg_backfill(state, provider_id, http_provider, pending_events, details) do
     started_at_us = System.monotonic_time(:microsecond)
 
     deadline_us =
@@ -821,7 +817,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         continuity_policy: state.continuity_policy,
         excluded_providers: [http_provider],
         allow_head_regression: true,
-        minimum_head: max_pending_head(pending_events),
+        minimum_head: state.minimum_head,
         plan: plan
       }
 
@@ -835,13 +831,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         backfill_task_ref: nil,
         backfill_plan: plan,
         backfill_context: backfill_context,
-        continuity_marker: continuity_marker(state.state, state.key),
+        continuity_marker: continuity_marker(state),
         continuity_snapshot: StreamState.continuity_snapshot(state.state),
         started_at: div(started_at_us, 1_000),
+        held_logs: pending_events,
         event_buffer: Enum.reverse(pending_events),
         event_buffer_count: length(pending_events),
-        event_buffer_bytes: pending_bytes,
-        initial_live_event_count: length(pending_events),
+        event_buffer_bytes: event_buffer_bytes(pending_events),
         replay_buffer: [],
         replay_buffer_count: 0,
         replay_buffer_bytes: 0,
@@ -864,12 +860,13 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       |> Map.put(:recovery_deadline_us, deadline_us)
       |> start_backfill_after_replacement(provider_id, nil)
     else
-      enter_degraded_mode(state, failover_budget(state))
+      enter_degraded_mode(state, failover_budget(state), deadline_reason(state))
     end
   end
 
-  # Failover initiation with preserved buffer (used during cascade)
-  defp initiate_failover_with_buffer(state, old_provider_id, new_provider_id, initial_buffer) do
+  # A live repair's triggering logs stay held through every replacement attempt of this
+  # recovery, since replay cannot rebuild a branch the HTTP source does not serve.
+  defp begin_failover(state, old_provider_id, new_provider_id, held_logs \\ []) do
     Logger.info("Initiating failover: #{old_provider_id} -> #{new_provider_id}",
       chain_id: state.chain_id,
       key: inspect(state.key)
@@ -907,7 +904,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             old_provider_id,
             new_provider_id,
             http_provider,
-            initial_buffer,
+            held_logs,
             recent_failures,
             budget
           )
@@ -918,7 +915,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             key: inspect(state.key)
           )
 
-          enter_degraded_mode(state, budget)
+          enter_degraded_mode(state, budget, deadline_reason(state))
       end
     end
   end
@@ -928,7 +925,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
          old_provider_id,
          new_provider_id,
          http_provider,
-         initial_buffer,
+         held_logs,
          recent_failures,
          budget
        ) do
@@ -952,10 +949,11 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         requester: state.backfill_requester
       )
 
-    continuity_marker = continuity_marker(state.state, state.key)
+    continuity_marker = continuity_marker(state)
 
-    # A replacement behind the delivered stream is awaited until it reaches the delivered
-    # head, whose canonical hash then proves the splice; the recovery deadline bounds it.
+    # Replay reaches at least the delivered head, so a replacement behind the delivered stream
+    # is awaited until the canonical hash there proves the splice; the recovery deadline
+    # bounds it.
     backfill_ctx = %Backfill.Context{
       profile: state.profile,
       chain_id: state.chain_id,
@@ -985,10 +983,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       continuity_marker: continuity_marker,
       continuity_snapshot: continuity_snapshot,
       started_at: div(started_at_us, 1_000),
-      event_buffer: initial_buffer,
-      event_buffer_count: length(initial_buffer),
-      event_buffer_bytes: event_buffer_bytes(initial_buffer),
-      initial_live_event_count: length(initial_buffer),
+      held_logs: held_logs,
+      event_buffer: Enum.reverse(held_logs),
+      event_buffer_count: length(held_logs),
+      event_buffer_bytes: event_buffer_bytes(held_logs),
       replay_buffer: [],
       replay_buffer_count: 0,
       replay_buffer_bytes: 0,
@@ -1080,19 +1078,19 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     {:noreply, %{state | failover_status: :backfilling, failover_context: updated_context}}
   end
 
-  defp complete_failover(state, provider_id, replayed_head) do
+  defp complete_failover(state, provider_id, replayed) do
     recovery_kind = Map.get(state.failover_context, :recovery_kind, :failover)
 
-    case drain_event_buffer(state, replayed_head) do
+    case drain_event_buffer(state, replayed) do
       {:ok, %{failover_context: %{route_loss: {failed, proposed}}} = new_state} ->
         context = %{
           new_state.failover_context
-          | continuity_marker: continuity_marker(new_state.state, new_state.key),
+          | continuity_marker: continuity_marker(new_state),
             continuity_snapshot: StreamState.continuity_snapshot(new_state.state),
+            held_logs: [],
             event_buffer: [],
             event_buffer_bytes: 0,
             event_buffer_count: 0,
-            initial_live_event_count: 0,
             replay_buffer: [],
             replay_buffer_bytes: 0,
             replay_buffer_count: 0
@@ -1101,11 +1099,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         context = Map.delete(context, :route_loss)
 
         if is_binary(proposed) and proposed != failed do
-          initiate_failover_with_buffer(
+          begin_failover(
             %{new_state | failover_status: :active, failover_context: nil},
             failed,
-            proposed,
-            []
+            proposed
           )
         else
           context =
@@ -1148,27 +1145,50 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
         {:noreply, final_state}
 
-      # Replay reached its head but still owes the client heights below the pending live
-      # events; another round replays them without spending a repair attempt. It resumes from
-      # what the drain delivered, which for logs is nothing. A stream that has delivered nothing
-      # has no marker, so later rounds resume from the head the first such round replayed to.
-      {:extend, new_state, live_events, seed_count, floor} ->
+      # Replay through the gap's top fills the missing heights by number, as replay through the
+      # boundary does, without spending a recovery attempt.
+      {:gap, new_state, pending_events, top} ->
         context = new_state.failover_context
 
         context = %{
           context
-          | event_buffer: Enum.reverse(live_events),
-            event_buffer_count: length(live_events),
-            event_buffer_bytes: event_buffer_bytes(live_events),
-            initial_live_event_count: seed_count,
+          | event_buffer: Enum.reverse(pending_events),
+            event_buffer_count: length(pending_events),
+            event_buffer_bytes: event_buffer_bytes(pending_events),
             replay_buffer: [],
             replay_buffer_count: 0,
             replay_buffer_bytes: 0,
-            continuity_marker:
-              continuity_marker(new_state.state, new_state.key) || context.continuity_marker ||
-                replayed_head,
+            continuity_marker: continuity_marker(new_state),
             continuity_snapshot: StreamState.continuity_snapshot(new_state.state),
-            backfill_context: %{context.backfill_context | minimum_head: floor}
+            backfill_context: %{
+              context.backfill_context
+              | minimum_head: top,
+                boundary: :http_head
+            }
+        }
+
+        start_backfill_after_replacement(
+          %{new_state | failover_context: context},
+          provider_id,
+          nil
+        )
+
+      # The highest held log stands in for the replacement's head, so replay runs once more
+      # from the same coverage start through that log's whole block.
+      {:owed, new_state, start, owed} ->
+        context = new_state.failover_context
+
+        context = %{
+          context
+          | replay_buffer: [],
+            replay_buffer_count: 0,
+            replay_buffer_bytes: 0,
+            backfill_context: %{
+              context.backfill_context
+              | boundary: :fixed,
+                minimum_head: owed,
+                coverage_start: start
+            }
         }
 
         start_backfill_after_replacement(
@@ -1205,7 +1225,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp drain_event_buffer(state, replayed_head) do
+  # Replay reached the recovery's boundary, so the held live events merge once through the
+  # dedupe and the stream goes live.
+  defp drain_event_buffer(state, replayed) do
     context = state.failover_context || %{}
     live_buffer = context |> Map.get(:event_buffer, []) |> Enum.reverse()
     replay_buffer = context |> Map.get(:replay_buffer, []) |> Enum.reverse()
@@ -1219,49 +1241,38 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
     result =
       case subscription_key(state.key) do
-        {:newHeads} ->
-          drain_head_buffers(state, replay_buffer, live_buffer, context)
-
-        {:logs, _filter} ->
-          drain_log_buffers(state, replay_buffer, live_buffer, context, replayed_head)
+        {:newHeads} -> drain_head_buffers(state, replay_buffer, live_buffer)
+        {:logs, _filter} -> drain_log_buffers(state, replay_buffer, live_buffer, replayed)
       end
 
     case result do
       {:ok, new_state} ->
         admit_drained_state(new_state, 0)
 
-      {:extend, new_state, live_events, _seed_count, _floor} = extend ->
-        with {:ok, _} <- admit_drained_state(new_state, event_buffer_bytes(live_events)),
-             do: extend
+      {:gap, new_state, pending_events, _top} = gap ->
+        with {:ok, _} <- admit_drained_state(new_state, event_buffer_bytes(pending_events)),
+             do: gap
 
-      {:repair, _new_state, _pending_events, _details} = repair ->
-        repair
-
-      {:error, reason, retained_bytes} ->
-        {:error, reason, retained_bytes}
+      other ->
+        other
     end
   catch
     {:stream_ingress_exhausted, reason} ->
       {:error, reason, StreamState.retained_bytes(state.state)}
   end
 
-  defp drain_head_buffers(state, replay_buffer, live_buffer, context) do
-    replay_buffer =
-      Enum.sort_by(replay_buffer, &decode_hex(Map.get(&1, "number", "0x0")))
-
+  defp drain_head_buffers(state, replay_buffer, live_buffer) do
     stream_state =
-      Enum.reduce(replay_buffer, state.state, &ingest_and_dispatch_head(&2, &1, state))
+      replay_buffer
+      |> Enum.sort_by(&decode_hex(Map.get(&1, "number", "0x0")))
+      |> Enum.reduce(state.state, &ingest_and_dispatch_head(&2, &1, state))
 
-    initial_count = Map.get(context, :initial_live_event_count, 0)
-    {pre_reconciliation, concurrent} = Enum.split(live_buffer, initial_count)
+    case merge_live_heads(stream_state, live_buffer, state) do
+      {:ok, stream_state} ->
+        {:ok, %{state | state: stream_state}}
 
-    with {:ok, stream_state} <-
-           merge_live_heads(stream_state, pre_reconciliation, state, :http_observed),
-         {:ok, stream_state} <- merge_live_heads(stream_state, concurrent, state, :concurrent) do
-      {:ok, %{state | state: stream_state}}
-    else
-      {:gap, stream_state, [first | _] = pending_events} ->
-        {:extend, %{state | state: stream_state}, pending_events, 0, head_number(first) - 1}
+      {:gap, stream_state, pending_events, top} ->
+        {:gap, %{state | state: stream_state}, pending_events, top}
 
       {:repair, stream_state, pending_events, details} ->
         {:repair, %{state | state: stream_state}, pending_events, details}
@@ -1271,26 +1282,23 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp merge_live_heads(stream_state, [], _state, _phase), do: {:ok, stream_state}
+  # A held head at a merged height with the same hash is a duplicate, and one with another hash
+  # is a branch conflict that starts a repair. A held head past a height gap waits for replay
+  # through the gap.
+  defp merge_live_heads(stream_state, [], _state), do: {:ok, stream_state}
 
-  defp merge_live_heads(stream_state, [payload | rest], state, phase) do
+  defp merge_live_heads(stream_state, [payload | rest], state) do
     case StreamState.new_head_continuity(stream_state, payload) do
       :continuous ->
         stream_state
         |> ingest_and_dispatch_head(payload, state)
-        |> merge_live_heads(rest, state, phase)
+        |> merge_live_heads(rest, state)
 
       :duplicate ->
-        merge_live_heads(stream_state, rest, state, phase)
+        merge_live_heads(stream_state, rest, state)
 
-      {:discontinuous, details}
-      when phase == :http_observed and details.observed_number <= details.latest_number ->
-        telemetry_stale_reorg_head_dropped(state.profile, state.chain_id, state.key, details)
-        merge_live_heads(stream_state, rest, state, phase)
-
-      {:discontinuous, details}
-      when phase == :concurrent and details.observed_number > details.latest_number + 1 ->
-        {:gap, stream_state, [payload | rest]}
+      {:discontinuous, details} when details.observed_number > details.latest_number + 1 ->
+        {:gap, stream_state, [payload | rest], details.observed_number - 1}
 
       {:discontinuous, details} ->
         {:repair, stream_state, [payload | rest], details}
@@ -1311,42 +1319,42 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  # Logs carry no parent link, so the lowest live log event above the replayed head, addition
-  # or removal, is the only evidence of where the replacement's subscription began. It may sit
-  # partway through its block, so replay owes that whole block. Late logs at or below the
-  # replayed head say nothing about the start. A round that still owes a block delivers
-  # nothing, so the next one replays again from the same start and covers a reorg into blocks
-  # that held no matching log before.
-  defp drain_log_buffers(state, replay_buffer, live_buffer, context, replayed_head) do
-    seed_count = Map.get(context, :initial_live_event_count, 0)
-
-    owed =
-      live_buffer
-      |> Enum.drop(seed_count)
-      |> Enum.map(&head_number/1)
-      |> Enum.filter(&(&1 > replayed_head))
-      |> Enum.min(fn -> 0 end)
-
-    if owed > replayed_head do
-      {:extend, state, live_buffer, seed_count, owed}
-    else
-      stream_state =
-        replay_buffer
-        |> Kernel.++(live_buffer)
-        |> order_recovery_logs()
-        |> Enum.reduce(state.state, fn payload, stream_state ->
-          case StreamState.ingest_log(stream_state, payload) do
-            {next_stream_state, :emit} ->
-              dispatch_buffered_event(state, payload)
-              next_stream_state
-
-            {next_stream_state, :skip} ->
-              next_stream_state
-          end
-        end)
-
-      {:ok, %{state | state: stream_state}}
+  defp drain_log_buffers(state, replay_buffer, live_buffer, {start, boundary}) do
+    case owed_log_block(state.failover_context.backfill_context, live_buffer, boundary) do
+      nil -> merge_log_buffers(state, replay_buffer, live_buffer)
+      owed -> {:owed, state, start, owed}
     end
+  end
+
+  # Without a socket head, the highest block of a held log event above the replayed boundary
+  # stands in for the replacement's head: its subscription delivers what lies above, and replay
+  # through that whole block covers whatever lies below, whichever held event marks its start.
+  defp owed_log_block(%{boundary: :no_socket_head}, live_buffer, boundary) do
+    live_buffer
+    |> Enum.map(&head_number/1)
+    |> Enum.filter(&(&1 > boundary))
+    |> Enum.max(fn -> nil end)
+  end
+
+  defp owed_log_block(_backfill_context, _live_buffer, _start), do: nil
+
+  defp merge_log_buffers(state, replay_buffer, live_buffer) do
+    stream_state =
+      replay_buffer
+      |> Kernel.++(live_buffer)
+      |> order_recovery_logs()
+      |> Enum.reduce(state.state, fn payload, stream_state ->
+        case StreamState.ingest_log(stream_state, payload) do
+          {next_stream_state, :emit} ->
+            dispatch_buffered_event(state, payload)
+            next_stream_state
+
+          {next_stream_state, :skip} ->
+            next_stream_state
+        end
+      end)
+
+    {:ok, %{state | state: stream_state}}
   end
 
   defp order_recovery_logs(events) do
@@ -1523,11 +1531,11 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           state = discard_attempt_events(state)
           reset_state = %{state | failover_status: :active, failover_context: nil}
 
-          initiate_failover_with_buffer(
+          begin_failover(
             reset_state,
             state.failover_context.new_provider_id,
             next_provider_id,
-            state.failover_context.event_buffer
+            state.failover_context.held_logs
           )
 
         {:error, :no_providers} when reason == :route_lost ->
@@ -1540,26 +1548,24 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             key: inspect(state.key)
           )
 
-          enter_degraded_mode(state, budget)
+          enter_degraded_mode(state, budget, deadline_reason(state))
       end
     end
   end
 
-  # Live events prepend, so the tail is the seed from before this replacement attempt. The
-  # attempt's own events are dropped unseen, so replay owes the client their height.
+  # A failed attempt's own held events are dropped unseen, so replay owes the client their
+  # height. A live repair's triggering logs stay held.
   defp discard_attempt_events(state) do
     context = state.failover_context
-    attempt_count = length(context.event_buffer) - context.initial_live_event_count
-    {discarded, seed} = Enum.split(context.event_buffer, attempt_count)
 
     %{
       state
-      | minimum_head: max(state.minimum_head || 0, max_pending_head(discarded)),
+      | minimum_head: max(state.minimum_head || 0, max_pending_head(context.event_buffer)),
         failover_context: %{
           context
-          | event_buffer: seed,
-            event_buffer_count: length(seed),
-            event_buffer_bytes: event_buffer_bytes(seed)
+          | event_buffer: Enum.reverse(context.held_logs),
+            event_buffer_count: length(context.held_logs),
+            event_buffer_bytes: event_buffer_bytes(context.held_logs)
         }
     }
   end
@@ -1570,13 +1576,12 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     case pick_next_provider(state, [proposal], include_half_open: false) do
       {:ok, provider_id} ->
         state = discard_attempt_events(state)
-        reset = %{state | failover_status: :active, failover_context: nil}
 
-        initiate_failover_with_buffer(
-          reset,
+        begin_failover(
+          %{state | failover_status: :active, failover_context: nil},
           proposal,
           provider_id,
-          state.failover_context.event_buffer
+          state.failover_context.held_logs
         )
 
       {:error, :no_providers} ->
@@ -1697,7 +1702,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp enter_degraded_mode(state, budget) do
+  defp enter_degraded_mode(state, budget, reason \\ nil) do
     cancel_backfill_owner(state)
     ContinuityBudget.release_owner(state.continuity_budget)
 
@@ -1733,7 +1738,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     # Schedule retry after cooldown
     Process.send_after(self(), :retry_from_degraded, @degraded_mode_retry_delay_ms)
 
-    telemetry_failover_degraded(state.chain_id, state.key, budget)
+    telemetry_failover_degraded(state.chain_id, state.key, budget, reason)
 
     {:noreply,
      %{
@@ -1748,6 +1753,28 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
          recovery_attempts: 0
      }}
   end
+
+  # A deadline, expired-repair or no-provider close with less time left than a request needs
+  # ended at its deadline. One still waiting at a fixed boundary before replay sent anything had an HTTP
+  # source that never reached the replacement's head.
+  defp deadline_reason(%{recovery_deadline_us: deadline_us} = state)
+       when is_integer(deadline_us) do
+    cond do
+      recovery_remaining_ms(deadline_us) >= ExecutionEnvelope.minimum_attempt_ms() -> nil
+      waiting_at_fixed_boundary?(state) -> :boundary_unreached
+      true -> :recovery_deadline
+    end
+  end
+
+  defp deadline_reason(_state), do: nil
+
+  defp waiting_at_fixed_boundary?(%{
+         failover_status: :backfilling,
+         failover_context: %{backfill_context: %{boundary: :fixed}, replay_buffer_count: 0}
+       }),
+       do: true
+
+  defp waiting_at_fixed_boundary?(_state), do: false
 
   defp count_recent_failures(history, window_ms) do
     now = System.monotonic_time(:millisecond)
@@ -1777,13 +1804,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   defp subscription_key({:route, _route, key}), do: key
   defp subscription_key(key), do: key
 
-  defp continuity_marker(stream_state, key) do
-    case subscription_key(key) do
-      {:newHeads} ->
-        StreamState.last_block_num(stream_state)
-
-      {:logs, _filter} ->
-        StreamState.last_log_block(stream_state) || StreamState.last_block_num(stream_state)
+  defp continuity_marker(state) do
+    case subscription_key(state.key) do
+      {:newHeads} -> StreamState.last_block_num(state.state)
+      {:logs, _filter} -> StreamState.last_log_block(state.state)
     end
   end
 
@@ -1960,20 +1984,11 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     })
   end
 
-  defp telemetry_stale_reorg_head_dropped(profile, chain_id, key, details) do
-    :telemetry.execute([:lasso, :subs, :reorg_repair, :stale_head_dropped], %{count: 1}, %{
-      profile: profile,
-      chain_id: chain_id,
-      key: inspect(key),
-      latest_number: details.latest_number,
-      observed_number: details.observed_number
-    })
-  end
-
-  defp telemetry_failover_degraded(chain_id, key, budget) do
+  defp telemetry_failover_degraded(chain_id, key, budget, reason) do
     :telemetry.execute([:lasso, :subs, :failover, :degraded], %{count: 1}, %{
       chain_id: chain_id,
       key: inspect(key),
+      reason: reason,
       failover_budget: budget.attempts,
       provider_count: budget.provider_count,
       budget_source: budget.source

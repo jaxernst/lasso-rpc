@@ -46,7 +46,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     admission_unavailable chain_identity_rejected breaker_receipt_stale
     breaker_admission_timeout breaker_unavailable
     routing_configuration_changed no_providers_configured providers_excluded
-    transport_unavailable archive_required no_eligible_providers)
+    transport_unavailable archive_required no_eligible_providers
+    recovery_deadline boundary_unreached)
 
   @route_labels [:profile, :chain, :provider, :method, :transport, :origin, :outcome]
   @definitions [
@@ -233,7 +234,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
 
   defp observe([:lasso, :subs, family, kind], ms, meta) do
     labels = [profile: identity(meta[:profile]), chain: chain(meta), kind: "#{family}_#{kind}"]
-    counter("lasso_subscription_events_total", labels)
+    counter("lasso_subscription_events_total", labels ++ [reason: enum(meta[:reason])])
 
     if kind == :completed,
       do: histogram("lasso_subscription_recovery_duration_seconds", labels, ms[:duration_ms])

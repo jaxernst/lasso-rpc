@@ -6,6 +6,7 @@ defmodule Lasso.Core.Streaming.Backfill do
 
   require Logger
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Streaming.Ingress
   alias Lasso.Core.Support.{ContinuityPolicy, GapFiller}
 
@@ -19,8 +20,10 @@ defmodule Lasso.Core.Streaming.Backfill do
       :continuity_policy,
       :allow_head_regression,
       :minimum_head,
+      :coverage_start,
       :excluded_providers,
       :plan,
+      boundary: :http_head,
       admission_retries: []
     ]
 
@@ -32,6 +35,8 @@ defmodule Lasso.Core.Streaming.Backfill do
             continuity_policy: atom(),
             allow_head_regression: boolean(),
             minimum_head: non_neg_integer() | nil,
+            coverage_start: non_neg_integer() | nil,
+            boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
             excluded_providers: [String.t()],
             admission_retries: [String.t()],
             plan: GapFiller.Plan.t()
@@ -46,7 +51,7 @@ defmodule Lasso.Core.Streaming.Backfill do
           reference(),
           (String.t(), pos_integer(), String.t(), [String.t()] ->
              {:ok, String.t()} | {:error, :no_http_provider})
-        ) :: {:ok, non_neg_integer()} | {:error, term()}
+        ) :: {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
   def run(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry) do
     execute_backfill(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry)
   rescue
@@ -61,12 +66,69 @@ defmodule Lasso.Core.Streaming.Backfill do
     kind, reason -> {:error, {kind, reason}}
   end
 
+  # A replacement's subscription delivers every block above the head its socket reports after
+  # the subscribe ack, so that head, raised to the minimum, is a fixed boundary: replay ends at
+  # it once the HTTP source covers it. The boundary is read once and reported to the
+  # coordinator, so a retry on another HTTP source keeps it. A socket that reports no head
+  # within the method's own deadline, a `newHeads` replacement and a live repair, which keeps
+  # its subscription, end replay at the HTTP source's head once it reaches the minimum.
   defp execute_backfill(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry) do
-    with {:ok, head} <- fetch_covered_head(ctx, select_retry) do
+    ctx
+    |> settle_boundary(owner_id)
+    |> replay(key, continuity_marker, continuity_snapshot, owner_id, select_retry)
+  end
+
+  defp settle_boundary(%Context{boundary: {:socket, provider_id}} = ctx, owner_id) do
+    ctx =
+      case socket_head(ctx.plan, provider_id) do
+        {:ok, head} -> %{ctx | minimum_head: max(head, ctx.minimum_head || 0), boundary: :fixed}
+        {:error, _reason} -> %{ctx | boundary: :no_socket_head}
+      end
+
+    send(
+      ctx.plan.caller_pid,
+      {:replay_boundary, owner_id, self(), ctx.boundary, ctx.minimum_head}
+    )
+
+    ctx
+  end
+
+  defp settle_boundary(ctx, _owner_id), do: ctx
+
+  defp socket_head(plan, provider_id) do
+    deadline_us =
+      System.monotonic_time(:microsecond) + MethodPolicy.timeout_for("eth_blockNumber") * 1_000
+
+    GapFiller.fetch_head(%{
+      plan
+      | provider_id: provider_id,
+        transport: :ws,
+        deadline_us: min(deadline_us, plan.deadline_us)
+    })
+  end
+
+  # A `logs` stream that has delivered nothing replays from its coverage start, the first head
+  # the HTTP source reports unless an earlier replay of this recovery set it, no lower than the
+  # replay window below the boundary. The result is the replay's first and last block.
+  defp replay(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry) do
+    with {:ok, head, first_head} <- fetch_covered_head(ctx, select_retry, nil) do
+      boundary = if ctx.boundary == :fixed, do: ctx.minimum_head, else: head
+
+      continuity_marker =
+        case subscription_key(key) do
+          {:logs, _filter} when is_nil(continuity_marker) ->
+            (ctx.coverage_start || first_head)
+            |> max(boundary - ctx.max_backfill)
+            |> min(boundary)
+
+          _key ->
+            continuity_marker
+        end
+
       result =
         case subscription_key(key) do
           {:newHeads} ->
-            backfill_blocks(ctx, key, continuity_marker, continuity_snapshot, owner_id, head)
+            backfill_blocks(ctx, key, continuity_marker, continuity_snapshot, owner_id, boundary)
 
           {:logs, filter} ->
             backfill_logs(
@@ -76,27 +138,19 @@ defmodule Lasso.Core.Streaming.Backfill do
               continuity_marker,
               continuity_snapshot,
               owner_id,
-              head
+              boundary
             )
         end
 
       case result do
         :ok ->
-          {:ok, head}
+          {:ok, continuity_marker, boundary}
 
-        # The replay range's last block is gone, as when the tip regresses: take a new head
-        # with the same minimum and coverage start, polling as for a source that is behind.
+        # The replay range's last block is gone, as when the tip regresses: wait until the
+        # source covers the same floor again, polling as for a source that is behind.
         {:error, {:range_end_missing, _number}} ->
           Process.sleep(min(100, recovery_remaining_ms(ctx.plan.deadline_us)))
-
-          execute_backfill(
-            ctx,
-            key,
-            continuity_marker,
-            continuity_snapshot,
-            owner_id,
-            select_retry
-          )
+          replay(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry)
 
         {:error, _reason} = error ->
           error
@@ -139,11 +193,13 @@ defmodule Lasso.Core.Streaming.Backfill do
     end
   end
 
-  defp fetch_covered_head(ctx, select_retry) do
+  defp fetch_covered_head(ctx, select_retry, first_head) do
     with {:ok, head} <- GapFiller.fetch_head(ctx.plan) do
+      first_head = first_head || head
+
       cond do
         head >= (ctx.minimum_head || 0) ->
-          {:ok, head}
+          {:ok, head, first_head}
 
         recovery_remaining_ms(ctx.plan.deadline_us) <= 0 ->
           {:error, :source_behind_observed_head}
@@ -160,7 +216,7 @@ defmodule Lasso.Core.Streaming.Backfill do
 
             {:error, :no_http_provider} ->
               Process.sleep(min(100, recovery_remaining_ms(ctx.plan.deadline_us)))
-              fetch_covered_head(ctx, select_retry)
+              fetch_covered_head(ctx, select_retry, first_head)
           end
       end
     end

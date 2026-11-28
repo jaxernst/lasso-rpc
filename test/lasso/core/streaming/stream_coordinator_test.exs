@@ -33,8 +33,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
   end
 
   defp successful_backfill_request(_scope, _chain_id, "eth_getBlockByNumber", params, _opts) do
-    [number, false] = params
-    {:ok, %{"number" => number}, %{}}
+    ["0x" <> digits, false] = params
+    {:ok, new_heads_event(String.to_integer(digits, 16)), %{}}
   end
 
   defp successful_backfill_request(_scope, _chain_id, "eth_getLogs", _params, _opts) do
@@ -253,6 +253,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
         replacement_requester: &successful_replacement/5
       ]
 
+      start_supervised!({ClientSubscriptionRegistry, {"public", chain}})
       {:ok, pid} = StreamCoordinator.start_link({"public", chain, key, opts})
 
       on_exit(fn -> stop_if_alive(pid) end)
@@ -293,6 +294,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
         replacement_requester: &successful_replacement/5
       ]
 
+      start_supervised!({ClientSubscriptionRegistry, {"public", chain}})
       {:ok, pid} = StreamCoordinator.start_link({"public", chain, key, opts})
 
       on_exit(fn -> stop_if_alive(pid) end)
@@ -443,6 +445,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
         replacement_requester: &successful_replacement/5
       ]
 
+      start_supervised!({ClientSubscriptionRegistry, {"public", chain}})
       {:ok, pid} = StreamCoordinator.start_link({"public", chain, key, opts})
 
       # Initial history empty
@@ -565,7 +568,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
       new_state = %{state | failover_status: :backfilling, failover_context: fake_context}
       :sys.replace_state(pid, fn _ -> new_state end)
 
-      send(pid, {:backfill_result, owner_id, self(), {:ok, 102}})
+      send(pid, {:backfill_result, owner_id, self(), {:ok, 100, 102}})
       Process.sleep(50)
 
       # Verify events were processed in order
