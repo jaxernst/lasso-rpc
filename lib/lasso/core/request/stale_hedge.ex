@@ -23,6 +23,12 @@ defmodule Lasso.RPC.StaleHedge do
 
   Trace and debug reads are never hedged, and logs reads only within the route's learned or
   declared span. A missing table refuses every hedge.
+
+  A hedge takes a node upstream admission slot as head polls and probes do, with no priority
+  below client reads. At saturation, a hedge held by a hung route can refuse a later client read
+  that would otherwise have fit. That is an accepted limit of this design, bounded by the
+  window above and stated in ROUTING.md; ranking system work below client reads at admission
+  is separate work.
   """
 
   require Logger
