@@ -133,6 +133,141 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end)
   end
 
+  # A logs specialist at five requests a minute goes first by priority. With no head polls it
+  # has no head evidence, so it keeps that position while it lags at @primary_head and answers
+  # `[]` for every range. The public peer polls heads, stands at @peer_head, serves its last
+  # @retained blocks and refuses older ranges the way a node with expired history does.
+  @primary_head 9_950
+  @peer_head 10_000
+  @retained 128
+  @reads 1_000
+
+  test "a lagging small-budget primary's empty tip logs reach the current peer; history reads stay at one send" do
+    with_logs_world(fn tenant, [primary, peer] = fleets ->
+      tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
+      {response, sent} = log_read(tenant, fleets, tip)
+      assert response.body["result"] == logs_at(@peer_head)
+      assert Enum.map(sent, & &1.fleet) == [primary.name, peer.name]
+
+      history = [%{"fromBlock" => hex(1_000), "toBlock" => hex(1_999)}]
+      {response, sent} = log_read(tenant, fleets, history)
+      assert response.body["result"] == []
+      assert Enum.map(sent, & &1.fleet) == [primary.name]
+
+      tip_heavy = extra_sends(tenant, fleets, log_mix(900))
+      history_heavy = extra_sends(tenant, fleets, log_mix(0))
+
+      IO.puts(
+        "extra sends per #{@reads} log reads: tip-heavy #{tip_heavy}, history-heavy #{history_heavy}"
+      )
+
+      assert tip_heavy == 900
+      assert history_heavy == 0
+    end)
+  end
+
+  # `tip_reads` ranges end at the peer's head or one block below it, inside the band of a 12 s
+  # chain; the rest are 1,000-block ranges of history the peer no longer keeps.
+  defp log_mix(tip_reads) do
+    for i <- 0..(@reads - 1) do
+      if i < tip_reads do
+        to = @peer_head - rem(i, 2)
+        %{"fromBlock" => hex(to - rem(i, 5)), "toBlock" => hex(to)}
+      else
+        from = 1_000 * rem(i, 8)
+        %{"fromBlock" => hex(from), "toBlock" => hex(from + 999)}
+      end
+    end
+  end
+
+  # Every read goes to the primary first, so each log request the peer receives is an extra send.
+  defp extra_sends(tenant, fleets, filters) do
+    cursors = Enum.map(fleets, &length(Fleet.drain(&1)))
+
+    for filter <- filters do
+      response = Rpc.call(Tenant.credentials(tenant), "eth_getLogs", [filter])
+      assert Map.has_key?(response.body, "result"), inspect(response.body)
+    end
+
+    [primary_reads, peer_reads] =
+      for {fleet, cursor} <- Enum.zip(fleets, cursors) do
+        fleet
+        |> Fleet.drain()
+        |> Enum.drop(cursor)
+        |> Enum.count(&(&1.request["method"] == "eth_getLogs"))
+      end
+
+    assert primary_reads == length(filters)
+    peer_reads
+  end
+
+  defp log_read(tenant, fleets, params) do
+    Settle.closed(
+      fn -> Rpc.call(Tenant.credentials(tenant), "eth_getLogs", params) end,
+      fleets,
+      %{method: "eth_getLogs", params: params}
+    )
+  end
+
+  defp with_logs_world(scenario) do
+    primary = Fleet.start!(self(), "small-budget-logs-#{System.unique_integer([:positive])}")
+    peer = Fleet.start!(self(), "public-peer-#{System.unique_integer([:positive])}")
+
+    try do
+      Fleet.script(primary, "eth_blockNumber", [], {:answer, hex(@primary_head)})
+      Fleet.script(primary, "eth_getLogs", [], {:answer, []})
+      Fleet.script(peer, "eth_blockNumber", [], {:answer, hex(@peer_head)})
+      Fleet.script(peer, "eth_getLogs", [], {:respond, &peer_logs/1})
+
+      tenant =
+        Tenant.open!([primary, peer],
+          chain: %{
+            "block_time_ms" => 12_000,
+            "monitoring" => %{
+              "http_heads_interval_ms" => 1_000,
+              "chain_identity_interval_ms" => 0
+            }
+          },
+          providers: %{
+            # Five a minute, with a burst that covers every read so none is refused.
+            primary.name => %{
+              "request_budget" => %{"requests_per_second" => 0.0833, "burst" => 2_100},
+              "background_observations" => nil
+            },
+            peer.name => %{"background_observations" => true}
+          }
+        )
+
+      try do
+        Settle.await("the peer's head is observed", fn ->
+          case Enum.count(Fleet.drain(peer), &(&1.request["method"] == "eth_blockNumber")) do
+            0 -> :unobserved
+            polls -> {:ok, polls}
+          end
+        end)
+
+        assert background(primary) == []
+        scenario.(tenant, [primary, peer])
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Fleet.stop(primary)
+      Fleet.stop(peer)
+    end
+  end
+
+  defp peer_logs(%{"params" => [%{"fromBlock" => from, "toBlock" => to}]}) do
+    if block(from) < @peer_head - @retained + 1,
+      do: {:error, 4444, "pruned history unavailable"},
+      else: {:answer, logs_at(block(to))}
+  end
+
+  defp logs_at(height), do: [%{"blockNumber" => hex(height), "data" => "0x1234"}]
+
+  defp block("0x" <> digits), do: String.to_integer(digits, 16)
+  defp hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
+
   defp observe(fleet) do
     Fleet.drain(fleet)
     count = length(Fleet.drain(fleet))

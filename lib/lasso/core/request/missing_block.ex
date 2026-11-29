@@ -106,27 +106,48 @@ defmodule Lasso.RPC.MissingBlock do
   def missing?(_method, {:error, %Error{category: :block_not_available}}), do: true
   def missing?(_method, _answer), do: false
 
-  @doc "Empty logs are missing only with fresh evidence of a propagation gap."
+  @doc """
+  Empty logs are missing only with fresh evidence of a propagation gap: the
+  answering route is fresh below the range's upper block while another instance
+  has reached it, or the answering route has no fresh head and no observation
+  at that block while a fresh peer reached it within the head band of the
+  peer's own head. An unobserved route's empty answer for a range that ended
+  further back stands, so history reads keep one send.
+  """
   @spec missing?(map(), term(), HeadSuitability.t() | nil, map()) :: boolean()
   def missing?(
         %{method: "eth_getLogs"} = ctx,
         {:ok, %Success{} = result},
-        %HeadSuitability{evidence: evidence},
+        %HeadSuitability{} = head,
         channel
       ) do
     with height when is_integer(height) <- height(ctx),
-         true <- Success.empty_array_result?(result),
-         %{fresh?: true, height: observed} when is_integer(observed) and observed < height <-
-           Map.get(evidence, {channel.instance_id, channel.transport}) do
-      Enum.any?(evidence, fn {{instance, _transport}, head} ->
-        instance != channel.instance_id and reached?(head, height)
-      end)
+         true <- Success.empty_array_result?(result) do
+      propagation_gap?(head, channel, height)
     else
       _legitimate_empty -> false
     end
   end
 
   def missing?(ctx, answer, _head, _channel), do: missing?(ctx.method, answer)
+
+  defp propagation_gap?(%HeadSuitability{evidence: evidence, band: band}, channel, height) do
+    peers =
+      for {{instance, _transport}, %{fresh?: true, height: observed}} <- evidence,
+          instance != channel.instance_id and is_integer(observed) and observed >= height,
+          do: observed
+
+    case Map.get(evidence, {channel.instance_id, channel.transport}) do
+      %{fresh?: true, height: observed} when is_integer(observed) ->
+        observed < height and peers != []
+
+      %{height: observed} when is_integer(observed) and observed >= height ->
+        false
+
+      _no_head_evidence ->
+        Enum.any?(peers, &(&1 - height <= band))
+    end
+  end
 
   defp empty_logs?("eth_getLogs", {:ok, %Success{} = result}),
     do: Success.empty_array_result?(result)

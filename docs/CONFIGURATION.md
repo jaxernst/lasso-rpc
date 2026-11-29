@@ -144,6 +144,13 @@ still turns everything off. A budget of exactly 1, or none, keeps the usual
 behaviour. The provider still learns its height from the head reads routed to
 it, as with `background_observations: false`.
 
+Without a fresh head, such a provider keeps its strategy position for block
+reads even while it lags. Its `[]` answer to a numeric-range `eth_getLogs` gets
+one extra send to a provider whose fresh head has reached `toBlock`, while
+`toBlock` is within the [agreement band](ROUTING.md#head-freshness) of that
+head; an empty answer for an older range stands, so history reads stay at one
+request.
+
 A routed request that times out still schedules one probe of that upstream. The
 probe draws on the same budget: it is sent when a token is available and
 skipped when the budget is spent, without counting as a provider failure.
