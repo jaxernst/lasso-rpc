@@ -104,6 +104,47 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   @tag feature: ["core-routing-4"]
+  test "a hedge that admission refuses before dispatch leaves the window to the next read" do
+    world(["a-best", "z-stale"], fn tenant, url, [best, stale] ->
+      measure!([best, stale], url <> "?provider_override=" <> best.name, best)
+
+      [instance_id] =
+        for provider <- Lasso.Providers.Catalog.get_profile_providers(tenant.profile, 31_337),
+            provider.provider_id == stale.name,
+            do: provider.instance_id
+
+      # Ordinary traffic holds every admission slot the stale upstream's origin has.
+      %URI{host: host, port: port} = URI.parse(stale.url)
+
+      leases =
+        Stream.repeatedly(fn -> Admission.acquire({:http, host, port}, instance_id) end)
+        |> Enum.take_while(&match?({:ok, _lease}, &1))
+        |> Enum.map(fn {:ok, lease} -> lease end)
+
+      rejected = Admission.stats().upstream_rejected
+
+      try do
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+        Settle.await("admission refuses the hedge", fn ->
+          if Admission.stats().upstream_rejected > rejected,
+            do: {:ok, :refused},
+            else: {:error, :waiting}
+        end)
+      after
+        Enum.each(leases, &Admission.release(&1, :hedge_load_done))
+      end
+
+      assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
+      assert request_sends(stale) == 0
+
+      assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+      assert await_hedges(tenant, {stale.name, :http}, 1)[{stale.name, :http}].window == 1
+      assert request_sends(stale) == 1
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
   test "an upstream's stale HTTP route is hedged beside its measured WebSocket route" do
     world(["dual"], [ws: ["dual"]], fn tenant, url, [dual] ->
       await_websocket!(url, dual)

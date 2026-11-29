@@ -280,7 +280,7 @@ Client reads go to measured upstreams, so an upstream without current latency ev
 - The provider declares a `request_budget`. Its sends are scarce, so it takes no hedges.
 - The upstream already took a hedge for the family in the current window.
 
-The hedge's task checks the upstream's own refusals (span, capabilities, params, budget, and closed circuit or rate-limit gates) before it sends, and any of them hands the window back to the next read; only a hedge that is sent holds it.
+The hedge's task checks the upstream's own refusals (span, capabilities, params, budget, and closed circuit or rate-limit gates) before it sends, and any of them hands the window back to the next read, as does a hedge that admission refuses before it reaches the upstream; only a hedge that is sent holds it.
 
 **Limits**:
 

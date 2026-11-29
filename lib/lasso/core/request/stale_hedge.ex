@@ -17,8 +17,9 @@ defmodule Lasso.RPC.StaleHedge do
   The window is a claim row in `:lasso_stale_hedges`, taken on the client path before the task
   starts. A hedge that is sent keeps it until it expires with the evidence, so one whose outcome
   records nothing still waits out the window. A hedge the route refuses before sending (a
-  declared request budget, an unsupported method, a read outside its limits, closed gates)
-  hands the window back. The row counts the hedges dispatched upstream since the node started.
+  declared request budget, an unsupported method, a read outside its limits, closed gates), or
+  one that admission refuses before it reaches the upstream, hands the window back. The row
+  counts the hedges dispatched upstream since the node started.
 
   Trace and debug reads are never hedged, and logs reads only within the route's learned or
   declared span. A missing table refuses every hedge.
@@ -113,8 +114,10 @@ defmodule Lasso.RPC.StaleHedge do
 
       with false <- small_budget?(config),
            {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
-           true <- eligible?(target, method, params) do
-        send_hedge(target, {chain_id, method, params}, timeout_ms, key)
+           true <- eligible?(target, method, params),
+           true <- dispatched?(send_hedge(target, {chain_id, method, params}, timeout_ms)) do
+        :ets.update_counter(@table, key, {3, 1})
+        :ets.update_element(@table, key, {4, true})
       else
         _refused -> reopen(key)
       end
@@ -175,11 +178,12 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> false
   end
 
-  # A hedge that refuses before sending leaves the window to the next read.
+  # A hedge that refuses or is refused before reaching the upstream leaves the window to the
+  # next read.
   defp reopen(key),
     do: :ets.update_element(@table, key, {2, System.monotonic_time(:millisecond) - 1})
 
-  defp send_hedge(target, {chain_id, method, params}, timeout_ms, key) do
+  defp send_hedge(target, {chain_id, method, params}, timeout_ms) do
     opts = %RequestOptions{
       profile: target.profile,
       captured_channel: target,
@@ -198,10 +202,11 @@ defmodule Lasso.RPC.StaleHedge do
       _other -> :ok
     end
 
-    with {_status, _response, %RequestContext{execution_envelope: %{dispatch_count: sent}}}
-         when sent > 0 <- result do
-      :ets.update_counter(@table, key, {3, 1})
-      :ets.update_element(@table, key, {4, true})
-    end
+    result
   end
+
+  defp dispatched?({_status, _response, %RequestContext{execution_envelope: envelope}}),
+    do: envelope.dispatch_count > 0
+
+  defp dispatched?(_result), do: false
 end
