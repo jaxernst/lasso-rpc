@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- A provider `request_budget` can declare a quota below one request per second. `requests_per_second` accepts any number from 1/86400 (one request a day) to 1000000, such as `0.0833` for a plan that allows five requests a minute; integers keep working as before. `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up, so `0.0833` gets a burst of 1. Tokens refill continuously and a request needs one whole token: with `0.0833` and a burst of 1, one request is admitted, the next is refused with `retry_after_ms` near 12000, and the next admission arrives about 12 s later. A value outside these bounds fails the load or reload with an error naming the field, where a `burst` above 1000000 used to be accepted. Writing an unchanged rate as `5.0` instead of `5` keeps the spent bucket on reload. See [outbound request budget](docs/CONFIGURATION.md#outbound-request-budget).
+
 ## [0.11.0] - 2026-11-28
 
 ### Changed

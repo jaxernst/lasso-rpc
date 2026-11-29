@@ -127,7 +127,7 @@ defmodule Lasso.Providers.Catalog do
           identity = InstanceId.derive(chain_id, provider)
 
           case Map.fetch(acc, identity) do
-            {:ok, ^config} ->
+            {:ok, declared} when declared == config ->
               acc
 
             {:ok, _other} ->
@@ -138,10 +138,12 @@ defmodule Lasso.Providers.Catalog do
           end
       end
 
+    # A bucket survives a rebuild while its budget is numerically unchanged, so republishing a
+    # profile, or writing `5` as `5.0`, does not refill a spent quota.
     Enum.each(budgets, fn {identity, config} ->
       bucket =
         case Map.get((snapshot() || %{})[:request_budgets] || %{}, identity) do
-          %{config: ^config} = existing -> existing
+          %{config: previous} = existing when previous == config -> %{existing | config: config}
           _ -> UpstreamAdmission.new_budget(config, identity)
         end
 

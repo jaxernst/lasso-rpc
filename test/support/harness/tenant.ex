@@ -54,11 +54,14 @@ defmodule Lasso.Test.Harness.Tenant do
     tenant
   end
 
-  @doc "Rejects an invalid owned file replacement while its live configuration keeps serving."
+  @doc """
+  Rejects an invalid owned file replacement while its live configuration keeps serving, and
+  returns the reload's error reason.
+  """
   def reject_replace!(tenant, providers, opts) do
     write_replacement!(tenant, providers, opts)
-    assert {:error, _reason} = Lasso.Diagnostics.reload_profiles()
-    tenant
+    assert {:error, reason} = Lasso.Diagnostics.reload_profiles()
+    reason
   end
 
   @doc "Returns the owned provider's operator knowledge report in the shared report shape."
