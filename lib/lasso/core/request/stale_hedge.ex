@@ -15,11 +15,10 @@ defmodule Lasso.RPC.StaleHedge do
 
   A route takes at most one hedge per family and transport per evidence lifetime on this node.
   The window is a claim row in `:lasso_stale_hedges`, taken on the client path before the task
-  starts. It expires with the evidence, so a hedge whose outcome records nothing still waits out
-  the window. A route that cannot take the read at all (an unsupported method, an unknown logs
-  span, a declared request budget) keeps the claim without a send, so later reads skip it after
-  one lookup. A read the route would reject, or a route whose gates refuse it right now, hands
-  the window back. The row counts the hedges dispatched upstream since the node started.
+  starts. A hedge that is sent keeps it until it expires with the evidence, so one whose outcome
+  records nothing still waits out the window. A hedge the route refuses before sending (a
+  declared request budget, an unsupported method, a read outside its limits, closed gates)
+  hands the window back. The row counts the hedges dispatched upstream since the node started.
 
   Trace and debug reads are never hedged, and logs reads only within the route's learned or
   declared span. A missing table refuses every hedge.
@@ -105,53 +104,43 @@ defmodule Lasso.RPC.StaleHedge do
 
   defp start(cursor, config, key, ctx) do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
-    {opts, chain_id, method, params} = {ctx.opts, ctx.chain_id, ctx.method, ctx.params}
+    {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
 
     Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
-      deadline_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
+      # Preparation gets its own cap. A lookup that runs out sends nothing, so it records no
+      # evidence; one that finishes leaves the send its full timeout.
+      prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
 
-      with {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: deadline_us}),
-           :ok <- admit(target, config, method, params) do
-        send_hedge(target, {chain_id, method, params}, opts, timeout_ms, deadline_us, key)
+      with false <- small_budget?(config),
+           {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
+           true <- eligible?(target, method, params) do
+        send_hedge(target, {chain_id, method, params}, timeout_ms, key)
       else
-        :route_refuses -> :ok
-        _read_or_route_unavailable -> reopen(key)
+        _refused -> reopen(key)
       end
     end)
-  end
-
-  defp admit(target, config, method, params) do
-    cond do
-      small_budget?(config) or not AdapterFilter.method_supported?(target, method) ->
-        :route_refuses
-
-      method == "eth_getLogs" and AdapterFilter.logs_span_limit(target) == nil ->
-        :route_refuses
-
-      method == "eth_getLogs" and not logs_span_within_limit?(target, params) ->
-        :read_refuses
-
-      AdapterFilter.validate_params(target, method, params) != :ok ->
-        :read_refuses
-
-      true ->
-        :ok
-    end
   end
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
   defp small_budget?(config), do: Map.get(config, :request_budget) != nil
 
-  # A logs hedge needs both ends of the range as block numbers, so its cost is bounded by the
-  # route's span limit. `latest` counts only against a qualified head; other tags never do.
+  defp eligible?(target, method, params) do
+    AdapterFilter.method_supported?(target, method) and
+      (method != "eth_getLogs" or logs_span_within_limit?(target, params)) and
+      AdapterFilter.validate_params(target, method, params) == :ok
+  end
+
+  # A logs hedge needs a known span and both ends of the range as block numbers within it, so
+  # its cost is bounded. `latest` counts only against a qualified head; other tags never do.
   defp logs_span_within_limit?(target, params) do
     head = %{profile: target.profile, chain_id: target.chain_id}
 
-    with [%{} = filter] <- List.wrap(params),
+    with limit when is_integer(limit) <- AdapterFilter.logs_span_limit(target),
+         [%{} = filter] <- List.wrap(params),
          {:ok, from} <- logs_bound(Map.get(filter, "fromBlock", "latest"), head),
          {:ok, to} <- logs_bound(Map.get(filter, "toBlock", "latest"), head) do
-      to >= from and to - from <= AdapterFilter.logs_span_limit(target)
+      to >= from and to - from <= limit
     else
       _unbounded -> false
     end
@@ -186,29 +175,21 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> false
   end
 
-  # A read the route would reject, or a route its gates refuse right now, leaves the window to
-  # the next read.
+  # A hedge that refuses before sending leaves the window to the next read.
   defp reopen(key),
     do: :ets.update_element(@table, key, {2, System.monotonic_time(:millisecond) - 1})
 
-  defp send_hedge(target, {chain_id, method, params}, client_opts, timeout_ms, deadline_us, key) do
+  defp send_hedge(target, {chain_id, method, params}, timeout_ms, key) do
     opts = %RequestOptions{
-      client_opts
-      | profile: target.profile,
-        captured_channel: target,
-        provider_override: nil,
-        transport: target.transport,
-        request_origin: :system,
-        timeout_ms: timeout_ms,
-        request_id: nil,
-        jsonrpc_id: nil,
-        jsonrpc_id_present?: false,
-        observation_activity: nil,
-        request_context: nil,
-        plug_start_time: nil
+      profile: target.profile,
+      captured_channel: target,
+      transport: target.transport,
+      request_origin: :system,
+      timeout_ms: timeout_ms,
+      request_id: "stale-hedge:#{System.unique_integer([:positive, :monotonic])}"
     }
 
-    scope = ExecutionScope.local(self(), deadline_us)
+    scope = ExecutionScope.local(self(), System.monotonic_time(:microsecond) + timeout_ms * 1_000)
     result = RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
 
     case result do
