@@ -16,4 +16,5 @@ For the log case, put a primary with `request_budget: {requests_per_second: 0.08
 
 - A read of `[10000, 10000]` must return the peer's log after one send to each.
 - A read of `[1000, 1999]` must return `[]` after one send to the primary only.
+- With a second peer ahead of that one at 10,130, which no longer keeps block 10,000, a read of `[10000, 10000]` must return the log from the peer at 10,000 after one send to the primary and one to that peer, and none to the peer at 10,130.
 - Over 1,000 reads with 900 ranges ending at block 10,000 or 9,999 and 100 ranges of old history, the peer must receive 900 log requests; over 1,000 reads of old history it must receive none. The primary receives every read.

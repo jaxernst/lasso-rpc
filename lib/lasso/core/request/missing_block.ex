@@ -123,7 +123,7 @@ defmodule Lasso.RPC.MissingBlock do
       ) do
     with height when is_integer(height) <- height(ctx),
          true <- Success.empty_array_result?(result) do
-      propagation_gap?(head, channel, height)
+      gap_routes(head, channel, height) != []
     else
       _legitimate_empty -> false
     end
@@ -131,21 +131,26 @@ defmodule Lasso.RPC.MissingBlock do
 
   def missing?(ctx, answer, _head, _channel), do: missing?(ctx.method, answer)
 
-  defp propagation_gap?(%HeadSuitability{evidence: evidence, band: band}, channel, height) do
+  @doc """
+  The peer routes whose evidence shows an empty log answer's propagation gap,
+  and so the only routes its recovery may use.
+  """
+  @spec gap_routes(HeadSuitability.t(), map(), non_neg_integer()) :: [tuple()]
+  def gap_routes(%HeadSuitability{evidence: evidence, band: band}, channel, height) do
     peers =
-      for {{instance, _transport}, %{fresh?: true, height: observed}} <- evidence,
+      for {{instance, _transport} = route, %{fresh?: true, height: observed}} <- evidence,
           instance != channel.instance_id and is_integer(observed) and observed >= height,
-          do: observed
+          do: {route, observed}
 
     case Map.get(evidence, {channel.instance_id, channel.transport}) do
-      %{fresh?: true, height: observed} when is_integer(observed) ->
-        observed < height and peers != []
+      %{fresh?: true, height: observed} when is_integer(observed) and observed < height ->
+        Enum.map(peers, &elem(&1, 0))
 
       %{height: observed} when is_integer(observed) and observed >= height ->
-        false
+        []
 
       _no_head_evidence ->
-        Enum.any?(peers, &(&1 - height <= band))
+        for {route, observed} <- peers, observed - height <= band, do: route
     end
   end
 

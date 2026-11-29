@@ -166,6 +166,18 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end)
   end
 
+  test "an empty tip answer recovers through the in-band peer, not a further peer that pruned the block" do
+    far_head = @peer_head + 130
+
+    with_logs_world([far_head, @peer_head], fn tenant, [primary, far, near] = fleets ->
+      tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
+      {response, sent} = log_read(tenant, fleets, tip)
+      assert response.body["result"] == logs_at(@peer_head)
+      assert Enum.map(sent, & &1.fleet) == [primary.name, near.name]
+      refute far.name in Enum.map(sent, & &1.fleet)
+    end)
+  end
+
   # `tip_reads` ranges end at the peer's head or one block below it, inside the band of a 12 s
   # chain; the rest are 1,000-block ranges of history the peer no longer keeps.
   defp log_mix(tip_reads) do
@@ -209,18 +221,23 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     )
   end
 
-  defp with_logs_world(scenario) do
+  defp with_logs_world(peer_heads \\ [@peer_head], scenario) do
     primary = Fleet.start!(self(), "small-budget-logs-#{System.unique_integer([:positive])}")
-    peer = Fleet.start!(self(), "public-peer-#{System.unique_integer([:positive])}")
+
+    peers =
+      for head <- peer_heads do
+        peer = Fleet.start!(self(), "public-peer-#{System.unique_integer([:positive])}")
+        Fleet.script(peer, "eth_blockNumber", [], {:answer, hex(head)})
+        Fleet.script(peer, "eth_getLogs", [], {:respond, &peer_logs(&1, head)})
+        peer
+      end
 
     try do
       Fleet.script(primary, "eth_blockNumber", [], {:answer, hex(@primary_head)})
       Fleet.script(primary, "eth_getLogs", [], {:answer, []})
-      Fleet.script(peer, "eth_blockNumber", [], {:answer, hex(@peer_head)})
-      Fleet.script(peer, "eth_getLogs", [], {:respond, &peer_logs/1})
 
       tenant =
-        Tenant.open!([primary, peer],
+        Tenant.open!([primary | peers],
           chain: %{
             "block_time_ms" => 12_000,
             "monitoring" => %{
@@ -228,37 +245,37 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
               "chain_identity_interval_ms" => 0
             }
           },
-          providers: %{
-            # Five a minute, with a burst that covers every read so none is refused.
-            primary.name => %{
+          providers:
+            Map.new(peers, &{&1.name, %{"background_observations" => true}})
+            |> Map.put(primary.name, %{
+              # Five a minute, with a burst that covers every read so none is refused.
               "request_budget" => %{"requests_per_second" => 0.0833, "burst" => 2_100},
               "background_observations" => nil
-            },
-            peer.name => %{"background_observations" => true}
-          }
+            })
         )
 
       try do
-        Settle.await("the peer's head is observed", fn ->
-          case Enum.count(Fleet.drain(peer), &(&1.request["method"] == "eth_blockNumber")) do
-            0 -> :unobserved
-            polls -> {:ok, polls}
-          end
-        end)
+        for peer <- peers do
+          Settle.await("the peer's head is observed", fn ->
+            case Enum.count(Fleet.drain(peer), &(&1.request["method"] == "eth_blockNumber")) do
+              0 -> :unobserved
+              polls -> {:ok, polls}
+            end
+          end)
+        end
 
         assert background(primary) == []
-        scenario.(tenant, [primary, peer])
+        scenario.(tenant, [primary | peers])
       after
         Tenant.close!(tenant)
       end
     after
-      Fleet.stop(primary)
-      Fleet.stop(peer)
+      Enum.each([primary | peers], &Fleet.stop/1)
     end
   end
 
-  defp peer_logs(%{"params" => [%{"fromBlock" => from, "toBlock" => to}]}) do
-    if block(from) < @peer_head - @retained + 1,
+  defp peer_logs(%{"params" => [%{"fromBlock" => from, "toBlock" => to}]}, head) do
+    if block(from) < head - @retained + 1,
       do: {:error, 4444, "pruned history unavailable"},
       else: {:answer, logs_at(block(to))}
   end
