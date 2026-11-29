@@ -351,9 +351,14 @@ defmodule Lasso.RPC.Selection do
     entry = &Map.fetch!(entries_by_key, {&1.instance_id, &1.transport})
 
     hedge =
-      with %Channel{} <- hedge,
-           {candidate, transport} = entry.(hedge),
-           do: {:ranked, candidate, transport}
+      case hedge do
+        %Channel{} ->
+          {candidate, transport} = entry.(hedge)
+          {:ranked, candidate, transport}
+
+        none ->
+          none
+      end
 
     {Enum.map(ranked, entry), hedge}
   end

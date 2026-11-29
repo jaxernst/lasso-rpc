@@ -2,8 +2,8 @@ defmodule Lasso.Diagnostics do
   @moduledoc "Operator-facing snapshots of local runtime health."
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.Catalog
   alias Lasso.Core.Support.CredentialHealth
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.StaleHedge
 
   @doc "Reloads configured profiles and synchronously reconciles their runtime."
