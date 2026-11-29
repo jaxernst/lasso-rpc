@@ -2436,7 +2436,7 @@ defmodule Lasso.Config.ConfigStore do
           Map.get(attrs, :request_budget, Map.get(attrs, "request_budget"))
         ),
       background_observations:
-        Map.get(attrs, :background_observations, Map.get(attrs, "background_observations", true)),
+        Map.get(attrs, :background_observations, Map.get(attrs, "background_observations")),
       observation_overrides:
         Map.get(attrs, :observation_overrides, Map.get(attrs, "observation_overrides")),
       chain_identity_interval_ms:

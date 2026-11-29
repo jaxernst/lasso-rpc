@@ -107,7 +107,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 |-------|------|---------|-------------|
 | `probe_interval_ms` | integer | `max(2 * block_time_ms, 5000)`, or 12000 without `block_time_ms` | Legacy fallback for the HTTP head-poll interval. |
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
-| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. |
+| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
 | `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while WebSocket head evidence is fresh; `0` disables backup polling. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
@@ -121,6 +121,45 @@ answer counts whenever it is higher than that transport's last observation; a
 with background observations off keeps head evidence while it serves those reads.
 
 The new intervals accept `0` to disable that activity, or at least 1000 ms. When profiles share a physical upstream, Core uses the shortest positive interval requested by an enabled reference. A disabled reference does not turn off another profile's observations. After a YAML reload, the worker applies the new demand without restarting client requests.
+
+#### Small request budgets
+
+A head poll every 12 s alone spends a budget of five requests a minute, leaving
+nothing for client requests. So a provider entry whose own `request_budget`
+declares `requests_per_second` below 1 gets no periodic head polls, no
+chain-identity probes and no `newHeads` observation, whatever the chain's
+`monitoring` defaults say. Only settings written on that provider entry bring
+work back:
+
+| Written on the provider entry | Effect |
+|-------------------------------|--------|
+| `background_observations: true`, at provider level or in `observation_overrides` | All background observation, at the resolved intervals, as for any other provider |
+| A positive `observation_overrides.http_heads_interval_ms`, or the legacy `block_poll_interval_ms` | Head work: HTTP head polls at that interval, backup polling, and `newHeads` observation if the chain or provider enables it. A legacy interval is never shorter than the chain's `probe_interval_ms` |
+| `subscribe_new_heads: true`, at provider level or in `observation_overrides` | The same head work, with HTTP polls at the resolved head interval |
+| A positive `observation_overrides.chain_identity_interval_ms`, or the legacy provider `chain_identity_interval_ms` | Chain-identity probes at that interval. A legacy interval is never shorter than the chain's `probe_interval_ms` |
+
+Head settings never bring identity probes back, and an identity interval never
+brings head work back. Chain-level `monitoring.background_observations: false`
+still turns everything off. A budget of exactly 1, or none, keeps the usual
+behaviour. The provider still learns its height from the head reads routed to
+it, as with `background_observations: false`.
+
+Without a fresh head, such a provider keeps its strategy position for block
+reads even while it lags. Its `[]` answer to a numeric-range `eth_getLogs` gets
+one extra send to a provider whose fresh head has reached `toBlock`, while
+`toBlock` is within the [agreement band](ROUTING.md#head-freshness) of that
+head; an empty answer for an older range stands, so history reads stay at one
+request.
+
+A routed request that times out still schedules one probe of that upstream. The
+probe draws on the same budget: it is sent when a token is available and
+skipped when the budget is spent, without counting as a provider failure.
+
+The rule reads each reference's own declaration. When several profiles share
+the upstream, a reference without a `request_budget` inherits the shared bucket
+but not this default, so it keeps observing and its polls and probes spend the
+budget another profile declared. Declare the same budget on every reference, or
+set `background_observations: false` on the others, to keep the upstream idle.
 
 ### Selection
 
@@ -231,7 +270,7 @@ providers:
 | `ws_url` | string | No | WebSocket RPC endpoint URL. Required for subscriptions |
 | `archival` | boolean | No | Whether this provider serves historical data (default: true) |
 | `subscribe_new_heads` | boolean | No | Override chain-level `subscribe_new_heads` for this provider |
-| `request_budget` | map | No | Per-node outbound JSON-RPC token bucket: `requests_per_second` is a number from 1/86400 (one request a day) to 1000000, such as `5` or `0.0833` (one request every 12 s); optional `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up. Values outside these bounds fail the load or reload with an error naming the field. Shared by HTTP, WebSocket, client attempts and background work; omitted means unlimited unless another reference to the same upstream declares a budget |
+| `request_budget` | map | No | Per-node outbound JSON-RPC token bucket: `requests_per_second` is a number from 1/86400 (one request a day) to 1000000, such as `5` or `0.0833` (one request every 12 s); optional `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up. Values outside these bounds fail the load or reload with an error naming the field. Shared by HTTP, WebSocket, client attempts and background work; omitted means unlimited unless another reference to the same upstream declares a budget. Below one request per second, this reference gets no background observations by default; see [Small request budgets](#small-request-budgets) |
 | `background_observations` | boolean | No | `false` removes this provider reference's periodic identity checks, block-height polls, and `newHeads` demand (default: true). Shared upstreams may still observe for another enabled reference; client requests and subscriptions remain available, and a routed request that times out still schedules one probe of that upstream |
 | `observation_overrides` | map | No | Sparse per-provider overrides for `background_observations`, `subscribe_new_heads`, and the HTTP head, backup, and chain-identity intervals |
 | `capabilities` | map | No | Provider capabilities (see Capabilities below) |

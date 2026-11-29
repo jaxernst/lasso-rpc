@@ -377,8 +377,7 @@ defmodule Lasso.Config.Backend.File do
   defp parse_subscribe_new_heads("false"), do: false
   defp parse_subscribe_new_heads(_), do: nil
 
-  defp parse_background_observations(nil), do: true
-  defp parse_background_observations(value) when is_boolean(value), do: value
+  defp parse_background_observations(value) when is_boolean(value) or is_nil(value), do: value
 
   defp parse_archival(nil), do: true
   defp parse_archival(value) when is_boolean(value), do: value

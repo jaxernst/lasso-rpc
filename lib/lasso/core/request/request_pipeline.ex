@@ -2045,7 +2045,7 @@ defmodule Lasso.RPC.RequestPipeline do
         cursor = cap_recovery_cursor(cursor, ctx.execution_envelope)
         ctx = record_missing_attempt(ctx, channel, fact, result)
 
-        case alternate(cursor, ctx, routes, 8) do
+        case alternate(cursor, ctx, routes) do
           {%Channel{} = alternate, _rest, ctx} ->
             :ok = NullRecovery.decision(ctx, :proposed)
 
@@ -2112,14 +2112,12 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp alternate(_cursor, ctx, _routes, 0), do: {nil, [], ctx}
-
-  defp alternate(cursor, ctx, routes, budget) do
+  defp alternate(cursor, ctx, routes) do
     case pop_candidate(cursor, ctx) do
       {%Channel{} = channel, rest, ctx} ->
         if MapSet.member?(routes, {channel.instance_id, channel.transport}),
           do: {channel, rest, ctx},
-          else: alternate(rest, ctx, routes, budget - 1)
+          else: alternate(rest, ctx, routes)
 
       {nil, rest, ctx} ->
         {nil, rest, ctx}

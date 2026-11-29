@@ -37,7 +37,7 @@ defmodule Lasso.RPC.NullRecovery do
          nil <- ctx.null_recovery,
          height when is_integer(height) <- MissingBlock.height(ctx),
          true <- missing?(ctx, result, head, channel) do
-      routes = alternates(head, height, channel)
+      routes = alternates(ctx, result, head, height, channel)
 
       if MapSet.size(routes) == 0,
         do: {:declined, :no_fresh_evidence},
@@ -62,15 +62,25 @@ defmodule Lasso.RPC.NullRecovery do
 
   def holds_original?(_ctx, _error), do: false
 
+  # An empty log answer recovers only through the peers that showed its gap.
+  defp alternates(
+         %{method: "eth_getLogs"},
+         %Success{},
+         %HeadSuitability{} = head,
+         height,
+         channel
+       ),
+       do: MapSet.new(MissingBlock.gap_routes(head, channel, height))
+
   # Routes on other physical instances whose fresh observation reached the block.
-  defp alternates(%HeadSuitability{evidence: evidence}, height, channel) do
+  defp alternates(_ctx, _result, %HeadSuitability{evidence: evidence}, height, channel) do
     for {{instance_id, _transport} = route, %{fresh?: true, height: observed}} <- evidence,
         instance_id != channel.instance_id and is_integer(observed) and observed >= height,
         into: MapSet.new(),
         do: route
   end
 
-  defp alternates(_head, _height, _channel), do: MapSet.new()
+  defp alternates(_ctx, _result, _head, _height, _channel), do: MapSet.new()
 
   @doc "Why an alternate cannot be sent within the request's existing limits, if so."
   @spec denial(ExecutionEnvelope.t()) :: atom() | nil

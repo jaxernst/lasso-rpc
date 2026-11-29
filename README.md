@@ -312,7 +312,9 @@ client requests try another provider and background polls skip the tick without
 penalizing provider health. If every eligible route is spent, Lasso returns
 `-32005` with a retry delay. WebSocket notifications and upgrades do not spend
 tokens. `requests_per_second` can be below one, such as `0.0833` for one
-request every 12 s. Omit `burst` for one second's allowance rounded up to a
+request every 12 s; such a provider gets no background tracking unless its own
+entry asks for it, so its tokens go to client requests (see
+[small request budgets](docs/CONFIGURATION.md#small-request-budgets)). Omit `burst` for one second's allowance rounded up to a
 whole request, or omit `request_budget` for unlimited outbound requests.
 Provider details show admitted/refused totals per upstream. See
 [outbound budgets](docs/CONFIGURATION.md#outbound-request-budget) for identity,

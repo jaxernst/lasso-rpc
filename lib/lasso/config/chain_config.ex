@@ -73,7 +73,7 @@ defmodule Lasso.Config.ChainConfig do
             capabilities: map() | nil,
             subscribe_new_heads: boolean() | nil,
             archival: boolean(),
-            background_observations: boolean(),
+            background_observations: boolean() | nil,
             observation_overrides: map() | nil,
             request_budget: map() | nil,
             chain_identity_interval_ms: pos_integer() | nil,
@@ -102,8 +102,8 @@ defmodule Lasso.Config.ChainConfig do
       :observation_overrides,
       :chain_identity_interval_ms,
       :block_poll_interval_ms,
+      :background_observations,
       archival: true,
-      background_observations: true,
       sharing_mode: :auto
     ]
   end
