@@ -2,6 +2,7 @@ defmodule Lasso.Config.FileSchema do
   @moduledoc "Validates YAML fields before conversion to runtime configuration."
 
   alias Lasso.Config.ChainConfig
+  alias Lasso.Core.Transport.UpstreamAdmission
 
   @metadata %{
     "name" => :string,
@@ -63,7 +64,7 @@ defmodule Lasso.Config.FileSchema do
       "http_backup_interval_ms" => :observation_interval,
       "chain_identity_interval_ms" => :observation_interval
     },
-    "request_budget" => %{"requests_per_second" => :positive, "burst" => :positive},
+    "request_budget" => %{"requests_per_second" => :budget_rate, "burst" => :budget_burst},
     "archival" => :boolean,
     "sharing_mode" => {:enum, ["auto", "isolated"]},
     "api_key" => :secret,
@@ -231,6 +232,17 @@ defmodule Lasso.Config.FileSchema do
       else: validate!(value, :observation_positive, path)
   end
 
+  defp validate!(value, :budget_rate, path) do
+    unless UpstreamAdmission.budget_rate?(value),
+      do:
+        invalid!(path, "expected a number from 1/86400 to 1000000; found #{found_number(value)}")
+  end
+
+  defp validate!(value, :budget_burst, path) do
+    unless UpstreamAdmission.budget_burst?(value),
+      do: invalid!(path, "expected an integer from 1 to 1000000; found #{found_number(value)}")
+  end
+
   defp validate!(value, :integer, _) when is_integer(value), do: :ok
   defp validate!(value, :boolean, _) when is_boolean(value), do: :ok
   defp validate!(value, :string, _) when is_binary(value) and byte_size(value) > 0, do: :ok
@@ -339,6 +351,9 @@ defmodule Lasso.Config.FileSchema do
   defp found(value) when is_map(value), do: "mapping"
   defp found(value) when is_list(value), do: "list"
   defp found(_value), do: "other type"
+
+  defp found_number(value) when is_number(value), do: inspect(value)
+  defp found_number(value), do: found(value)
 
   defp require_keys!(value, keys, path) do
     Enum.each(keys, fn key ->

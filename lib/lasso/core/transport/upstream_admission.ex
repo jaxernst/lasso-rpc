@@ -45,32 +45,59 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
           | :response_byte_capacity
           | :unknown_lease
 
-  @type budget_config :: %{requests_per_second: pos_integer(), burst: pos_integer()}
+  # The bucket's schedule is signed 64-bit microseconds. A rate between one request a day and
+  # one a microsecond with a burst of at most a million keeps the whole schedule far inside it.
+  @max_budget_rate 1_000_000
+  @min_budget_rate_seconds 86_400
+  @max_budget_burst 1_000_000
+
+  @budget_keys [:requests_per_second, :burst, "requests_per_second", "burst"]
+
+  @type budget_config :: %{requests_per_second: pos_integer() | float(), burst: pos_integer()}
   @type budget :: %{
           config: budget_config(),
           identity: String.t(),
           counters: :atomics.atomics_ref()
         }
 
+  @doc """
+  Reads a provider's `request_budget`: a positive `requests_per_second`, integer or float and
+  kept as written, from one request a day to a million a second, and an optional positive
+  integer `burst` of at most a million that defaults to the rate rounded up.
+  """
   @spec normalize_budget(term()) :: budget_config() | nil
   def normalize_budget(nil), do: nil
 
   def normalize_budget(value) when is_map(value) do
     rate = Map.get(value, :requests_per_second, Map.get(value, "requests_per_second"))
-    burst = Map.get(value, :burst, Map.get(value, "burst", rate))
+    burst = Map.get(value, :burst, Map.get(value, "burst", default_burst(rate)))
 
-    unless Enum.all?(
-             Map.keys(value),
-             &(&1 in [:requests_per_second, :burst, "requests_per_second", "burst"])
-           ) and
-             is_integer(rate) and rate > 0 and is_integer(burst) and burst > 0 do
-      raise ArgumentError, "request_budget requires positive requests_per_second and burst"
+    unless Enum.all?(Map.keys(value), &(&1 in @budget_keys)) and budget_rate?(rate) and
+             budget_burst?(burst) do
+      raise ArgumentError,
+            "request_budget requires a requests_per_second from 1/86400 to 1000000 and an integer burst from 1 to 1000000"
     end
 
     %{requests_per_second: rate, burst: burst}
   end
 
   def normalize_budget(_), do: raise(ArgumentError, "request_budget must be a mapping")
+
+  @doc false
+  @spec budget_rate?(term()) :: boolean()
+  def budget_rate?(rate),
+    do:
+      is_number(rate) and rate > 0 and rate <= @max_budget_rate and
+        rate * @min_budget_rate_seconds >= 1
+
+  @doc false
+  @spec budget_burst?(term()) :: boolean()
+  def budget_burst?(burst), do: is_integer(burst) and burst in 1..@max_budget_burst//1
+
+  defp default_burst(rate) when is_number(rate) and rate > 0 and rate <= @max_budget_rate,
+    do: ceil(rate)
+
+  defp default_burst(rate), do: rate
 
   @spec new_budget(budget_config(), String.t()) :: budget()
   def new_budget(config, identity) do
@@ -108,16 +135,14 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     })
   end
 
+  # The bucket is a virtual schedule: it holds when the next token is due, which is continuous
+  # refill capped at `burst` with a send admitted once a whole token has accrued. A send moves
+  # the schedule one interval later and is refused when that would run more than `burst`
+  # intervals ahead.
   defp debit_budget(bucket) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
-
-    interval =
-      max(
-        1,
-        div(1_000_000 + bucket.config.requests_per_second - 1, bucket.config.requests_per_second)
-      )
-
+    interval = ceil(1_000_000 / bucket.config.requests_per_second)
     next = max(previous, now) + interval
     excess = next - now - bucket.config.burst * interval
 
