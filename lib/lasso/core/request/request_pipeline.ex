@@ -435,9 +435,10 @@ defmodule Lasso.RPC.RequestPipeline do
             )
 
           %Channel{} = channel ->
-            StaleHedge.maybe_start(channel, remaining, ctx)
             ctx = RequestContext.mark_upstream_start(ctx)
-            attempt_channels({channel, remaining}, ctx, [], caller_guard)
+            result = attempt_channels({channel, remaining}, ctx, [], caller_guard)
+            StaleHedge.maybe_start(remaining, result)
+            result
         end
 
       {:error, :caller_abandoned} ->

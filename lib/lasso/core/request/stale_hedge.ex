@@ -3,20 +3,23 @@ defmodule Lasso.RPC.StaleHedge do
   Measures a route that has no current latency evidence by sending a copy of a client read to
   it, without touching the client's answer.
 
-  A replay-safe client read that goes to a measured route may carry a hedge: the same read,
-  pinned to a reliable route of the same profile that the ranking left without current evidence,
-  sent as a `request_origin: :system` request from its own task. The hedge's answer is released
-  and dropped. Its outcome lands in the route's system evidence for the read's family, which
-  ranks client reads that lack current client evidence, so the route can earn traffic again.
-  System evidence is keyed by upstream instance, so every profile on this node that includes
-  the route ranks on it, as with head polls.
+  A replay-safe client read that went to a measured route may carry a hedge: the same read,
+  pinned to a reliable route of the same profile that the ranking left without current evidence
+  and that the read did not try, sent as a `request_origin: :system` request from its own task
+  once the client read has its answer. It never competes with that read for capacity. The hedge
+  gets the timeout an ordinary read of the method gets, from the moment it is sent. Its answer is
+  released and dropped. Its outcome lands in the route's system evidence for the read's family,
+  which ranks client reads that lack current client evidence, so the route can earn traffic
+  again. System evidence is keyed by upstream instance, so every profile on this node that
+  includes the route ranks on it, as with head polls.
 
-  A route takes at most one hedge per family per evidence lifetime on this node. The window is a
-  claim row in `:lasso_stale_hedges` that expires with the evidence and is never released early,
-  so a hedge whose outcome records nothing still waits out the window. A route that cannot take
-  the read at all (an unsupported method, an unknown logs span, a declared request budget)
-  claims the window without a send, so later reads skip it cheaply. The row also counts sends
-  since the node started.
+  A route takes at most one hedge per family and transport per evidence lifetime on this node.
+  The window is a claim row in `:lasso_stale_hedges`, taken on the client path before the task
+  starts. It expires with the evidence, so a hedge whose outcome records nothing still waits out
+  the window. A route that cannot take the read at all (an unsupported method, an unknown logs
+  span, a declared request budget) keeps the claim without a send, so later reads skip it after
+  one lookup. A read the route would reject, or a route whose gates refuse it right now, hands
+  the window back. The row counts the hedges dispatched upstream since the node started.
 
   Trace and debug reads are never hedged, and logs reads only within the route's learned or
   declared span. A missing table refuses every hedge.
@@ -26,14 +29,14 @@ defmodule Lasso.RPC.StaleHedge do
 
   alias Lasso.RPC.{
     AttemptProjection,
-    Channel,
-    ExecutionEnvelope,
+    RequestContext,
     RequestOptions,
     RequestPipeline
   }
 
+  alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.RPC.Providers.AdapterFilter
+  alias Lasso.RPC.Providers.{AdapterFilter, AdapterHelpers}
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.CandidateCursor
@@ -45,30 +48,23 @@ defmodule Lasso.RPC.StaleHedge do
   def create_table!, do: :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
 
   @doc """
-  Starts a hedge for the cursor's stale route when the client read and the route admit one.
-  Never blocks on the hedge and never changes `ctx`.
+  Claims the hedge window for the cursor's stale route once the client read has its answer, and
+  starts the hedge in its own task. The caller pays only the claim; the task materializes the
+  route, applies its gates and sends.
   """
-  @spec maybe_start(Channel.t(), CandidateCursor.t() | term(), map()) :: :ok
+  @spec maybe_start(CandidateCursor.t() | term(), RequestPipeline.result()) :: :ok
   def maybe_start(
-        %Channel{} = selected,
         %CandidateCursor{hedge: {:ranked, candidate, transport}} = cursor,
-        ctx
+        {_status, _response, %RequestContext{} = ctx}
       ) do
-    family = Workload.family(ctx.method)
-    key = {ctx.chain_id, candidate.instance_id, transport, family}
-    now_ms = System.monotonic_time(:millisecond)
+    key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
     with true <- ctx.opts.request_origin == :client,
          true <- ctx.execution_envelope.execution_safety == :replay_safe,
-         true <- family in @hedged_families,
-         true <- candidate.instance_id != selected.instance_id,
-         true <- window_open?(key, now_ms),
-         {:ok, target} <- CandidateCursor.hedge_channel(cursor) do
-      case admit(target, candidate.config, ctx) do
-        :ok -> if claim(key, now_ms, 1), do: send_hedge(target, ctx)
-        :route_refuses -> claim(key, now_ms, 0)
-        :read_refuses -> :skip
-      end
+         true <- elem(key, 3) in @hedged_families,
+         false <- RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
+         true <- claim(key) do
+      start(cursor, candidate.config, key, ctx)
     end
 
     :ok
@@ -78,11 +74,11 @@ defmodule Lasso.RPC.StaleHedge do
       :ok
   end
 
-  def maybe_start(_selected, _cursor, _ctx), do: :ok
+  def maybe_start(_cursor, _result), do: :ok
 
   @doc """
-  Hedges sent per route on this node for `chain_id`: `window` counts the families whose claim
-  is still held, `total` every send since the node started.
+  Hedges dispatched per route on this node for `chain_id`: `window` counts the families whose
+  claim is held after a dispatch, `total` every dispatch since the node started.
   """
   @spec counts(pos_integer()) :: %{
           {binary(), :http | :ws} => %{window: non_neg_integer(), total: non_neg_integer()}
@@ -107,18 +103,35 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> %{}
   end
 
-  defp admit(target, config, ctx) do
+  defp start(cursor, config, key, ctx) do
+    timeout_ms = MethodPolicy.timeout_for(ctx.method)
+    {opts, chain_id, method, params} = {ctx.opts, ctx.chain_id, ctx.method, ctx.params}
+
+    Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
+      deadline_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
+
+      with {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: deadline_us}),
+           :ok <- admit(target, config, method, params) do
+        send_hedge(target, {chain_id, method, params}, opts, timeout_ms, deadline_us, key)
+      else
+        :route_refuses -> :ok
+        _read_or_route_unavailable -> reopen(key)
+      end
+    end)
+  end
+
+  defp admit(target, config, method, params) do
     cond do
-      small_budget?(config) ->
+      small_budget?(config) or not AdapterFilter.method_supported?(target, method) ->
         :route_refuses
 
-      not AdapterFilter.method_supported?(target, ctx.method) ->
+      method == "eth_getLogs" and AdapterFilter.logs_span_limit(target) == nil ->
         :route_refuses
 
-      ctx.method == "eth_getLogs" and AdapterFilter.logs_span_limit(target) == nil ->
-        :route_refuses
+      method == "eth_getLogs" and not logs_span_within_limit?(target, params) ->
+        :read_refuses
 
-      AdapterFilter.validate_params(target, ctx.method, ctx.params) != :ok ->
+      AdapterFilter.validate_params(target, method, params) != :ok ->
         :read_refuses
 
       true ->
@@ -130,6 +143,24 @@ defmodule Lasso.RPC.StaleHedge do
   # This is the one place that decides which budgets are small enough to skip.
   defp small_budget?(config), do: Map.get(config, :request_budget) != nil
 
+  # A logs hedge needs both ends of the range as block numbers, so its cost is bounded by the
+  # route's span limit. `latest` counts only against a qualified head; other tags never do.
+  defp logs_span_within_limit?(target, params) do
+    head = %{profile: target.profile, chain_id: target.chain_id}
+
+    with [%{} = filter] <- List.wrap(params),
+         {:ok, from} <- logs_bound(Map.get(filter, "fromBlock", "latest"), head),
+         {:ok, to} <- logs_bound(Map.get(filter, "toBlock", "latest"), head) do
+      to >= from and to - from <= AdapterFilter.logs_span_limit(target)
+    else
+      _unbounded -> false
+    end
+  end
+
+  defp logs_bound("latest", head), do: AdapterHelpers.parse_block_number("latest", head)
+  defp logs_bound("0x" <> _ = bound, head), do: AdapterHelpers.parse_block_number(bound, head)
+  defp logs_bound(_bound, _head), do: :error
+
   defp window_open?(key, now_ms) do
     case :ets.lookup(@table, key) do
       [{^key, expires_ms, _sends, _sent?}] -> expires_ms <= now_ms
@@ -139,32 +170,36 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> false
   end
 
-  # Claims the window once: a concurrent read that loses the insert or the replacement sends
+  # Claims the window once: a concurrent read that loses the insert or the replacement starts
   # nothing.
-  defp claim(key, now_ms, sends) do
+  defp claim(key) do
+    now_ms = System.monotonic_time(:millisecond)
     expires_ms = now_ms + AttemptProjection.evidence_lifetime_ms()
-    sent? = sends > 0
 
-    :ets.insert_new(@table, {key, expires_ms, sends, sent?}) or
-      :ets.select_replace(@table, [
-        {{key, :"$1", :"$2", :_}, [{:<, :"$1", now_ms}],
-         [{{{:const, key}, expires_ms, {:+, :"$2", sends}, sent?}}]}
-      ]) == 1
+    window_open?(key, now_ms) and
+      (:ets.insert_new(@table, {key, expires_ms, 0, false}) or
+         :ets.select_replace(@table, [
+           {{key, :"$1", :"$2", :_}, [{:<, :"$1", now_ms}],
+            [{{{:const, key}, expires_ms, :"$2", false}}]}
+         ]) == 1)
   rescue
     ArgumentError -> false
   end
 
-  defp send_hedge(target, ctx) do
-    remaining_ms = max(ExecutionEnvelope.remaining_ms(ctx.execution_envelope), 1)
+  # A read the route would reject, or a route its gates refuse right now, leaves the window to
+  # the next read.
+  defp reopen(key),
+    do: :ets.update_element(@table, key, {2, System.monotonic_time(:millisecond) - 1})
 
+  defp send_hedge(target, {chain_id, method, params}, client_opts, timeout_ms, deadline_us, key) do
     opts = %RequestOptions{
-      ctx.opts
+      client_opts
       | profile: target.profile,
         captured_channel: target,
         provider_override: nil,
         transport: target.transport,
         request_origin: :system,
-        timeout_ms: remaining_ms,
+        timeout_ms: timeout_ms,
         request_id: nil,
         jsonrpc_id: nil,
         jsonrpc_id_present?: false,
@@ -173,17 +208,19 @@ defmodule Lasso.RPC.StaleHedge do
         plug_start_time: nil
     }
 
-    deadline_us = System.monotonic_time(:microsecond) + remaining_ms * 1_000
-    {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
+    scope = ExecutionScope.local(self(), deadline_us)
+    result = RequestPipeline.execute_owned(scope, chain_id, method, params, opts)
 
-    Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
-      scope = ExecutionScope.local(self(), deadline_us)
+    case result do
+      {:ok, %Success{} = response, _ctx} -> Success.release_capacity(response, :stale_hedge)
+      {:error, error, _ctx} -> Capacity.release(error, :stale_hedge)
+      _other -> :ok
+    end
 
-      case RequestPipeline.execute_owned(scope, chain_id, method, params, opts) do
-        {:ok, %Success{} = response, _ctx} -> Success.release_capacity(response, :stale_hedge)
-        {:error, error, _ctx} -> Capacity.release(error, :stale_hedge)
-        _other -> :ok
-      end
-    end)
+    with {_status, _response, %RequestContext{execution_envelope: %{dispatch_count: sent}}}
+         when sent > 0 <- result do
+      :ets.update_counter(@table, key, {3, 1})
+      :ets.update_element(@table, key, {4, true})
+    end
   end
 end

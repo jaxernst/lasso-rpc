@@ -1,10 +1,10 @@
 # core-routing-4
 
-- `core-routing-4` Balanced-fast weights reliable providers by their mean latency, timeouts included, ranks providers without current latency evidence after them and measures one of them with a hedge beside a replay-safe read, and unreliable ones last; latency-weighted is its alias.
+- `core-routing-4` Balanced-fast weights reliable providers by their mean latency, timeouts included, ranks providers without current latency evidence after them and measures one of them with a hedge once a replay-safe read has its answer, and unreliable ones last; latency-weighted is its alias.
 
 [Area and shared preconditions](README.md).
 
-Guard: `harness/test/fastest_unproven_share_test.exs` uses real HTTP RPC and owned fixture upstreams. Its balanced-fast case checks the hedge and the unreliable-last order; latency weighting among several measured upstreams stays covered by selection tests.
+Guard: `harness/test/fastest_unproven_share_test.exs` uses real HTTP RPC and owned fixture upstreams. Its balanced-fast cases check the hedge and the unreliable-last order, a read served at the node's last admission slot while its hedge hangs, a stale HTTP route hedged beside its upstream's measured WebSocket route, one claim per transport, and logs hedges only for block-number ranges; latency weighting among several measured upstreams stays covered by selection tests.
 
 ## Driving it with the harness
 

@@ -1,5 +1,6 @@
 defmodule Lasso.Harness.FastestUnprovenShareTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Transport.UpstreamAdmission, as: Admission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
 
@@ -63,7 +64,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       assert request_sends(unproven) == 1
       assert request_sends(failing) == 3
 
-      assert {:ok, hedges} = Lasso.Diagnostics.hedges(tenant.profile, 31_337)
+      hedges = await_hedges(tenant, {unproven.name, :http}, 1)
       assert hedges[{unproven.name, :http}] == %{window: 1, total: 1}
       assert hedges[{failing.name, :http}] == %{window: 0, total: 0}
       assert hedges[{measured.name, :http}] == %{window: 0, total: 0}
@@ -71,6 +72,174 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       Tenant.close!(tenant)
       Enum.each(fleets, &Fleet.stop/1)
     end
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a read that takes the node's last admission slot is served while its hedge hangs" do
+    world(["a-best", "z-stale"], fn _tenant, url, [best, stale] ->
+      measure!([best, stale], url <> "?provider_override=" <> best.name, best)
+      Fleet.script(stale, @method, [], {:hold, :hedge})
+
+      # Ordinary traffic to other upstreams holds every node admission slot but one.
+      stats = Admission.stats()
+
+      leases =
+        for n <- 1..(stats.node_limit - stats.node_inflight - 1) do
+          {:ok, lease} = Admission.acquire({:hedge_load, n}, "load-#{n}")
+          lease
+        end
+
+      try do
+        assert Admission.stats().node_inflight == stats.node_limit - 1
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+        Settle.await("the hedge holds at the stale upstream", fn ->
+          if request_sends(stale) == 1, do: {:ok, :held}, else: {:error, :waiting}
+        end)
+      after
+        Fleet.release(stale, :hedge, {:answer, "0x10"})
+        Enum.each(leases, &Admission.release(&1, :hedge_load_done))
+      end
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "an upstream's stale HTTP route is hedged beside its measured WebSocket route" do
+    world(["dual"], [ws: ["dual"]], fn tenant, url, [dual] ->
+      await_websocket!(url, dual)
+      measure!([dual], url <> "?transport=ws&provider_override=" <> dual.name, dual)
+      Fleet.drain(dual)
+
+      {response, sends} = request([dual], url)
+      assert response.body["result"] == "0x10"
+      assert Enum.any?(sends, &(&1.transport == :ws))
+
+      Settle.await("the HTTP route's hedge arrives", fn ->
+        http =
+          Enum.count(
+            Fleet.drain(dual),
+            &(&1.transport == :http and &1.request["method"] == @method)
+          )
+
+        if http >= 1, do: {:ok, http}, else: {:error, :waiting}
+      end)
+
+      assert await_hedges(tenant, {dual.name, :http}, 1)[{dual.name, :http}].total == 1
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "an upstream's HTTP and WebSocket routes each take their own hedge in one window" do
+    world(["a-measured", "z-dual"], [ws: ["z-dual"]], fn tenant, url, [measured, dual] ->
+      await_websocket!(url, dual)
+      measure!([measured, dual], url <> "?provider_override=" <> measured.name, measured)
+      Fleet.script(dual, @method, [], {:error, -32_000, "internal server error"})
+
+      for _ <- 1..40 do
+        {response, _sends} = request([measured, dual], url)
+        assert response.body["result"] == "0x10"
+      end
+
+      hedges = await_hedges(tenant, {dual.name, :ws}, 1)
+      assert hedges[{dual.name, :http}] == %{window: 1, total: 1}
+      assert hedges[{dual.name, :ws}] == %{window: 1, total: 1}
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a logs read is hedged only when both ends of its range are block numbers" do
+    overrides = %{"z-stale" => %{"limits" => %{"logs_span" => 1_000}}}
+
+    world(["a-measured", "z-stale"], [providers: overrides], fn tenant, url, [measured, stale] ->
+      for fleet <- [measured, stale], do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+
+      for _ <- 1..3 do
+        response =
+          Rpc.call(%{rpc_url: url <> "?provider_override=" <> measured.name}, "eth_getLogs", [
+            logs_filter("0x1", "0x10")
+          ])
+
+        assert response.body["result"] == []
+      end
+
+      for {from, to} <- [
+            {"earliest", "0x10"},
+            {"finalized", "0x10"},
+            {"0x1", "safe"},
+            {"0x1", "pending"}
+          ] do
+        assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter(from, to)]).body["result"] ==
+                 []
+      end
+
+      assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
+
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x10")]).body["result"] ==
+               []
+
+      await_hedges(tenant, {stale.name, :http}, 1)
+
+      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x10"}]}}] =
+               Enum.filter(Fleet.drain(stale), &(&1.request["method"] == "eth_getLogs"))
+    end)
+  end
+
+  defp world(names, opts \\ [], scenario) do
+    fleets = Enum.map(names, &Fleet.start!(self(), &1))
+
+    overrides = Keyword.get(opts, :providers, %{})
+
+    providers =
+      for fleet <- fleets, fleet.name in Keyword.get(opts, :ws, []), into: overrides do
+        {fleet.name, Map.put(Map.get(overrides, fleet.name, %{}), "ws_url", fleet.ws_url)}
+      end
+
+    try do
+      tenant = Tenant.open!(fleets, providers: providers)
+
+      try do
+        scenario.(tenant, String.replace(tenant.rpc_url, "/priority/", "/balanced-fast/"), fleets)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  defp measure!(fleets, url, fleet) do
+    for _ <- 1..3 do
+      {response, sends} = request(fleets, url)
+      assert response.body["result"] == "0x10"
+      assert Enum.all?(sends, &(&1.fleet == fleet.name))
+    end
+  end
+
+  # A basic-family read proves the WebSocket connection without measuring the state family.
+  defp await_websocket!(url, fleet) do
+    url = url <> "?transport=ws&provider_override=" <> fleet.name
+
+    Settle.await("#{fleet.name} WebSocket route answers", fn ->
+      case Rpc.call(%{rpc_url: url}, "eth_gasPrice", []) do
+        %{body: %{"result" => "0x10"}} -> {:ok, :ready}
+        other -> {:error, other}
+      end
+    end)
+  end
+
+  defp logs_filter(from, to), do: %{"fromBlock" => from, "toBlock" => to}
+
+  defp hedges!(tenant) do
+    assert {:ok, hedges} = Lasso.Diagnostics.hedges(tenant.profile, 31_337)
+    hedges
+  end
+
+  # A hedge is counted once its upstream answers, which may land after the read that started it.
+  defp await_hedges(tenant, route, total) do
+    Settle.await("#{inspect(route)} hedges counted", fn ->
+      hedges = hedges!(tenant)
+      if hedges[route].total == total, do: {:ok, hedges}, else: {:error, hedges}
+    end)
   end
 
   defp request_sends(fleet) do

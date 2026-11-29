@@ -42,9 +42,9 @@ defmodule Lasso.Diagnostics do
   def credential_health_stats, do: CredentialHealth.stats()
 
   @doc """
-  Stale-route hedges this node sent to each upstream of a profile's chain, by
+  Stale-route hedges this node dispatched to each upstream of a profile's chain, by
   `{provider_id, transport}`: `window` counts the read families hedged within the current
-  evidence lifetime, `total` every hedge since the node started. Hedges are counted per
+  evidence lifetime, `total` every hedge dispatched since the node started. Hedges are counted per
   upstream, so a route the profile shares with another profile also counts that profile's.
   """
   @spec hedges(String.t(), pos_integer()) :: {:ok, map()} | {:error, :profile_not_found}
