@@ -50,6 +50,7 @@ defmodule Lasso.RPC.RequestPipeline do
     Selection.CandidateCursor,
     Selection.Exhaustion,
     Selection.SiblingLast,
+    StaleHedge,
     TransportRegistry
   }
 
@@ -435,7 +436,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
           %Channel{} = channel ->
             ctx = RequestContext.mark_upstream_start(ctx)
-            attempt_channels({channel, remaining}, ctx, [], caller_guard)
+            result = attempt_channels({channel, remaining}, ctx, [], caller_guard)
+            StaleHedge.maybe_start(remaining, result)
+            result
         end
 
       {:error, :caller_abandoned} ->

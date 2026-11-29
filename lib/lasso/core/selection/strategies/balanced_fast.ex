@@ -3,16 +3,20 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   Orders reliable upstreams by a weighted random permutation, spreading load while favoring the
   quickest providers. Upstreams with recent failure evidence follow, ordered the same way.
 
-  Weights are dimensionless latency ratios over the best current evidence each upstream has:
-  client samples, else the same family's system prior, raised to an exponent. This strategy
-  uses 3.0 (`:balanced_fast_beta`); `Fastest` ranks through `rank/6` at a sharper exponent.
+  Weights are dimensionless ratios of each upstream's mean latency, from client samples, else the
+  same family's system evidence, raised to an exponent. The mean counts successes and timeouts at
+  the time they took, so an upstream that answers quickly but sometimes hangs until the attempt
+  times out ranks behind a slower one that always answers. Fast errors and rate limits leave it
+  alone. This strategy uses 3.0 (`:balanced_fast_beta`); `Fastest` ranks through `rank/6` at a
+  sharper exponent. Exponential-race keys produce a correct weighted permutation without a
+  weight floor or hidden success-rate multiplier.
 
-  An upstream is unproven when it has no latency evidence or only stale evidence. One unproven
-  upstream joins each group's permutation at 1/8 of the quickest's weight, so it earns a sample
-  instead of being starved and a route whose evidence expired is challenged again, while one that
-  only fails costs a small share of first picks; the group's other unproven upstreams follow its
-  permutation. Sampling uses exponential-race keys, which produces a correct weighted
-  permutation without a weight floor or hidden success-rate multiplier.
+  An upstream is stale when it has no current latency evidence: none yet, or only expired
+  evidence. Stale upstreams follow the measured ones in their group in random order, and client
+  reads do not measure them while a measured upstream answers. `hedge_target/2` offers one
+  stale reliable upstream to `Lasso.RPC.StaleHedge`, which measures it with a system read beside
+  the client's, so a route whose evidence expired can earn traffic back. An upstream with
+  current failure evidence is never offered.
   """
 
   @behaviour Lasso.RPC.Strategy
@@ -20,7 +24,6 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   alias Lasso.RPC.{RoutingEvidence, StrategyContext}
 
   @default_beta 3.0
-  @unproven_weight 1 / 8
 
   @impl true
   def prepare_context(_profile, chain_id, _method, timeout) do
@@ -56,29 +59,39 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
     {unreliable, reliable} =
       Enum.split_with(channels, &match?(%{state: :unreliable}, summary(summaries, &1)))
 
-    weighted_available(reliable, summaries, beta) ++
-      weighted_available(unreliable, summaries, beta)
+    ordered(reliable, summaries, beta) ++ ordered(unreliable, summaries, beta)
   end
 
-  defp weighted_available(channels, summaries, beta) do
-    {measured, unproven} = Enum.split_with(channels, &measured?(summary(summaries, &1)))
-    # One unproven upstream per request competes with the measured ones, so this ranking never
-    # puts two unproven upstreams ahead of a proven one in the same group.
-    {sampled, deferred} = unproven |> Enum.shuffle() |> Enum.split(1)
-    latencies = Enum.map(measured, &summary(summaries, &1).successful_mean_latency_ms)
+  @impl true
+  def hedge_target([first | rest], %{routing_summaries: summaries}) when is_map(summaries) do
+    if measured?(summary(summaries, first)) do
+      case Enum.filter(rest, &(summary(summaries, &1) |> stale_reliable?())) do
+        [] -> nil
+        stale -> Enum.random(stale)
+      end
+    end
+  end
+
+  def hedge_target(_ranked, _ctx), do: nil
+
+  defp ordered(channels, summaries, beta) do
+    {measured, stale} = Enum.split_with(channels, &measured?(summary(summaries, &1)))
+    latencies = Enum.map(measured, &summary(summaries, &1).mean_latency_ms)
 
     measured
     |> Enum.zip(relative_weights(latencies, beta))
-    |> Enum.concat(Enum.map(sampled, &{&1, @unproven_weight}))
     |> weighted_permutation()
-    |> Enum.concat(deferred)
+    |> Enum.concat(Enum.shuffle(stale))
   end
 
   # Stale evidence no longer measures the route. As in qualification, a zero mean is not a usable
   # latency measurement.
   defp measured?(%{state: :stale}), do: false
-  defp measured?(%{successful_mean_latency_ms: mean}) when is_number(mean), do: mean > 0
+  defp measured?(%{mean_latency_ms: mean}) when is_number(mean), do: mean > 0
   defp measured?(_summary), do: false
+
+  defp stale_reliable?(%{state: :unreliable}), do: false
+  defp stale_reliable?(summary), do: not measured?(summary)
 
   defp summary(summaries, channel), do: RoutingEvidence.summary_for_channel(summaries, channel)
 

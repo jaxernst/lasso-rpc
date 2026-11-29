@@ -48,4 +48,12 @@ defmodule Lasso.RPC.Strategy do
               profile :: String.t(),
               chain_id :: pos_integer()
             ) :: [Channel.t()]
+
+  @doc """
+  Picks a route from `ranked` that has no current latency evidence and should be measured by a
+  `Lasso.RPC.StaleHedge` beside the read, or nil.
+  """
+  @callback hedge_target(ranked :: [Channel.t()], ctx :: context()) :: Channel.t() | nil
+
+  @optional_callbacks hedge_target: 2
 end

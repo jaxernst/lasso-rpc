@@ -1,47 +1,292 @@
 defmodule Lasso.Harness.FastestUnprovenShareTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Transport.UpstreamAdmission, as: Admission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
-  @moduletag feature: ["core-routing-9"]
 
   @method "eth_getBalance"
   @params ["0x" <> String.duplicate("22", 20), "latest"]
 
-  test "fastest gives an unproven upstream that only returns errors a small share of first picks" do
-    fleets = [measured, broken] = Enum.map(["a-measured", "z-broken"], &Fleet.start!(self(), &1))
+  @tag feature: ["core-routing-9"]
+  test "fastest hedges an unproven upstream once per evidence lifetime and never an unreliable one" do
+    hedges_once("fastest")
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "balanced-fast hedges an unproven upstream once per evidence lifetime and never an unreliable one" do
+    hedges_once("balanced-fast")
+  end
+
+  defp hedges_once(strategy) do
+    fleets =
+      [measured, failing, unproven] =
+      Enum.map(["a-measured", "m-failing", "z-unproven"], &Fleet.start!(self(), &1))
+
     tenant = Tenant.open!(fleets)
-    fastest = String.replace(tenant.rpc_url, "/priority/", "/fastest/")
+    url = String.replace(tenant.rpc_url, "/priority/", "/#{strategy}/")
 
     try do
       for _ <- 1..3 do
         {response, [%{fleet: name}]} =
-          request(fleets, fastest <> "?provider_override=" <> measured.name)
+          request(fleets, url <> "?provider_override=" <> measured.name)
 
         assert name == measured.name
         assert response.body["result"] == "0x10"
       end
 
-      # -32000 with unrecognized wording is unclassified, so it records no evidence and the
-      # broken upstream stays unproven for the whole run.
-      Fleet.script(broken, @method, [], {:error, -32_000, "internal server error"})
+      # Three consecutive 503s give the failing upstream current unreliable client evidence,
+      # below the circuit's server-error threshold, so only that evidence keeps it unhedged.
+      for _ <- 1..3 do
+        Fleet.script(failing, @method, [{:status, 503, [], "unavailable"}])
+        {response, _sends} = request(fleets, url <> "?provider_override=" <> failing.name)
+        assert response.body["error"]
+      end
 
-      firsts =
-        Enum.count(1..200, fn _ ->
-          {response, sends} = request(fleets, fastest)
+      # -32000 with unrecognized wording is unclassified, so it records no evidence and the
+      # unproven upstream stays without latency evidence for the whole run.
+      Fleet.script(unproven, @method, [], {:error, -32_000, "internal server error"})
+
+      sends =
+        Enum.flat_map(1..200, fn _ ->
+          {response, sends} = request(fleets, url)
           assert response.body["result"] == "0x10"
-          Enum.any?(sends, &(&1.fleet == broken.name))
+          sends
         end)
 
-      # The broken upstream reaches a read only when it ranks first, and it weighs 1/8 of the
-      # only measured one, so each read reaches it with probability 1/9, independently. Its count
-      # is Binomial(200, 1/9), which exceeds 53 with probability below 4.4e-10. At the weight of
-      # the quickest it would be Binomial(200, 1/2), which stays at or below 53 with probability
-      # below 2e-11.
-      assert firsts <= 53, "the broken upstream was reached on #{firsts} of 200 reads"
+      # Every answer came from the measured upstream. The hedge runs beside one read, so its send
+      # may land in a read's window or after the last one.
+      assert Enum.all?(sends, &(&1.fleet in [measured.name, unproven.name]))
+
+      Settle.await("the unproven upstream's hedge arrives", fn ->
+        if request_sends(unproven) >= 1, do: {:ok, :sent}, else: {:error, :waiting}
+      end)
+
+      assert request_sends(unproven) == 1
+      assert request_sends(failing) == 3
+
+      hedges = await_hedges(tenant, {unproven.name, :http}, 1)
+      assert hedges[{unproven.name, :http}] == %{window: 1, total: 1}
+      assert hedges[{failing.name, :http}] == %{window: 0, total: 0}
+      assert hedges[{measured.name, :http}] == %{window: 0, total: 0}
     after
       Tenant.close!(tenant)
       Enum.each(fleets, &Fleet.stop/1)
     end
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a read that takes the node's last admission slot is served while its hedge hangs" do
+    world(["a-best", "z-stale"], fn _tenant, url, [best, stale] ->
+      measure!([best, stale], url <> "?provider_override=" <> best.name, best)
+      Fleet.script(stale, @method, [], {:hold, :hedge})
+
+      # Ordinary traffic to other upstreams holds every node admission slot but one.
+      stats = Admission.stats()
+
+      leases =
+        for n <- 1..(stats.node_limit - stats.node_inflight - 1) do
+          {:ok, lease} = Admission.acquire({:hedge_load, n}, "load-#{n}")
+          lease
+        end
+
+      try do
+        assert Admission.stats().node_inflight == stats.node_limit - 1
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+        Settle.await("the hedge holds at the stale upstream", fn ->
+          if request_sends(stale) == 1, do: {:ok, :held}, else: {:error, :waiting}
+        end)
+      after
+        Fleet.release(stale, :hedge, {:answer, "0x10"})
+        Enum.each(leases, &Admission.release(&1, :hedge_load_done))
+      end
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a hedge that admission refuses before dispatch leaves the window to the next read" do
+    world(["a-best", "z-stale"], fn tenant, url, [best, stale] ->
+      measure!([best, stale], url <> "?provider_override=" <> best.name, best)
+
+      [instance_id] =
+        for provider <- Lasso.Providers.Catalog.get_profile_providers(tenant.profile, 31_337),
+            provider.provider_id == stale.name,
+            do: provider.instance_id
+
+      # Ordinary traffic holds every admission slot the stale upstream's origin has.
+      %URI{host: host, port: port} = URI.parse(stale.url)
+
+      leases =
+        Stream.repeatedly(fn -> Admission.acquire({:http, host, port}, instance_id) end)
+        |> Enum.take_while(&match?({:ok, _lease}, &1))
+        |> Enum.map(fn {:ok, lease} -> lease end)
+
+      rejected = Admission.stats().upstream_rejected
+
+      try do
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+        Settle.await("admission refuses the hedge", fn ->
+          if Admission.stats().upstream_rejected > rejected,
+            do: {:ok, :refused},
+            else: {:error, :waiting}
+        end)
+      after
+        Enum.each(leases, &Admission.release(&1, :hedge_load_done))
+      end
+
+      assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
+      assert request_sends(stale) == 0
+
+      assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+      assert await_hedges(tenant, {stale.name, :http}, 1)[{stale.name, :http}].window == 1
+      assert request_sends(stale) == 1
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "an upstream's stale HTTP route is hedged beside its measured WebSocket route" do
+    world(["dual"], [ws: ["dual"]], fn tenant, url, [dual] ->
+      await_websocket!(url, dual)
+      measure!([dual], url <> "?transport=ws&provider_override=" <> dual.name, dual)
+      Fleet.drain(dual)
+
+      {response, sends} = request([dual], url)
+      assert response.body["result"] == "0x10"
+      assert Enum.any?(sends, &(&1.transport == :ws))
+
+      Settle.await("the HTTP route's hedge arrives", fn ->
+        http =
+          Enum.count(
+            Fleet.drain(dual),
+            &(&1.transport == :http and &1.request["method"] == @method)
+          )
+
+        if http >= 1, do: {:ok, http}, else: {:error, :waiting}
+      end)
+
+      assert await_hedges(tenant, {dual.name, :http}, 1)[{dual.name, :http}].total == 1
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "an upstream's HTTP and WebSocket routes each take their own hedge in one window" do
+    world(["a-measured", "z-dual"], [ws: ["z-dual"]], fn tenant, url, [measured, dual] ->
+      await_websocket!(url, dual)
+      measure!([measured, dual], url <> "?provider_override=" <> measured.name, measured)
+      Fleet.script(dual, @method, [], {:error, -32_000, "internal server error"})
+
+      for _ <- 1..40 do
+        {response, _sends} = request([measured, dual], url)
+        assert response.body["result"] == "0x10"
+      end
+
+      hedges = await_hedges(tenant, {dual.name, :ws}, 1)
+      assert hedges[{dual.name, :http}] == %{window: 1, total: 1}
+      assert hedges[{dual.name, :ws}] == %{window: 1, total: 1}
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a logs read is hedged only when both ends of its range are block numbers" do
+    overrides = %{"z-stale" => %{"limits" => %{"logs_span" => 1_000}}}
+
+    world(["a-measured", "z-stale"], [providers: overrides], fn tenant, url, [measured, stale] ->
+      for fleet <- [measured, stale], do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+
+      for _ <- 1..3 do
+        response =
+          Rpc.call(%{rpc_url: url <> "?provider_override=" <> measured.name}, "eth_getLogs", [
+            logs_filter("0x1", "0x10")
+          ])
+
+        assert response.body["result"] == []
+      end
+
+      for {from, to} <- [
+            {"earliest", "0x10"},
+            {"finalized", "0x10"},
+            {"0x1", "safe"},
+            {"0x1", "pending"}
+          ] do
+        assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter(from, to)]).body["result"] ==
+                 []
+      end
+
+      assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
+
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x10")]).body["result"] ==
+               []
+
+      await_hedges(tenant, {stale.name, :http}, 1)
+
+      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x10"}]}}] =
+               Enum.filter(Fleet.drain(stale), &(&1.request["method"] == "eth_getLogs"))
+    end)
+  end
+
+  defp world(names, opts \\ [], scenario) do
+    fleets = Enum.map(names, &Fleet.start!(self(), &1))
+
+    overrides = Keyword.get(opts, :providers, %{})
+
+    providers =
+      for fleet <- fleets, fleet.name in Keyword.get(opts, :ws, []), into: overrides do
+        {fleet.name, Map.put(Map.get(overrides, fleet.name, %{}), "ws_url", fleet.ws_url)}
+      end
+
+    try do
+      tenant = Tenant.open!(fleets, providers: providers)
+
+      try do
+        scenario.(tenant, String.replace(tenant.rpc_url, "/priority/", "/balanced-fast/"), fleets)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  defp measure!(fleets, url, fleet) do
+    for _ <- 1..3 do
+      {response, sends} = request(fleets, url)
+      assert response.body["result"] == "0x10"
+      assert Enum.all?(sends, &(&1.fleet == fleet.name))
+    end
+  end
+
+  # A basic-family read proves the WebSocket connection without measuring the state family.
+  defp await_websocket!(url, fleet) do
+    url = url <> "?transport=ws&provider_override=" <> fleet.name
+
+    Settle.await("#{fleet.name} WebSocket route answers", fn ->
+      case Rpc.call(%{rpc_url: url}, "eth_gasPrice", []) do
+        %{body: %{"result" => "0x10"}} -> {:ok, :ready}
+        other -> {:error, other}
+      end
+    end)
+  end
+
+  defp logs_filter(from, to), do: %{"fromBlock" => from, "toBlock" => to}
+
+  defp hedges!(tenant) do
+    assert {:ok, hedges} = Lasso.Diagnostics.hedges(tenant.profile, 31_337)
+    hedges
+  end
+
+  # A hedge is counted once its upstream answers, which may land after the read that started it.
+  defp await_hedges(tenant, route, total) do
+    Settle.await("#{inspect(route)} hedges counted", fn ->
+      hedges = hedges!(tenant)
+      if hedges[route].total == total, do: {:ok, hedges}, else: {:error, hedges}
+    end)
+  end
+
+  defp request_sends(fleet) do
+    fleet
+    |> Fleet.drain()
+    |> Enum.count(&(&1.request["method"] == @method and &1.request["params"] == @params))
   end
 
   defp request(fleets, url) do

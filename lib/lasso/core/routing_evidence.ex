@@ -49,7 +49,7 @@ defmodule Lasso.RPC.RoutingEvidence do
 
   @doc false
   @spec qualified?(Summary.t() | nil) :: boolean()
-  def qualified?(%Summary{state: :qualified, successful_mean_latency_ms: mean})
+  def qualified?(%Summary{state: :qualified, mean_latency_ms: mean})
       when is_number(mean) and mean > 0,
       do: true
 
