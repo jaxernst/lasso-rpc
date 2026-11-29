@@ -7,11 +7,13 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.11.0] - 2026-11-28
+
 ### Changed
 
 - A read of past state behind full nodes that keep only recent state now reaches an archive. A pruned-state refusal (such as geth's `missing trie node`) to a replay-safe state, proof or trace read below the accepted head no longer spends one of the read's dispatches; the walk stays bounded by the admission cap and the request deadline. Block, receipt and log reads, and reads at the head, still spend it.
-- Learned historical depth applies per resource class instead of per method, so a cutoff learned from `eth_getBalance` refusals also covers `eth_call`, `eth_getCode` and `eth_getStorageAt` of the same state. `eth_getBalance` joins the `state` class. In the trial kit's pruned-history scenario (L1), refusals fell from 20 to 25 per run to 10 to 16.
-- A route held back by a learned method refusal is now a last resort for the rest of the request instead of being dropped after the first dispatch. It is tried only after every ordinary candidate has been tried and while dispatch budget remains, so a read whose other routes fail no longer errors with budget unspent. Custom strategies' candidate lists keep such a route as their last entry too. A learned deferral is withdrawn once enough accepted successes from its route outweigh its refusals, and otherwise expires within an hour. Routes deferred by a learned span limit or historical depth already wait behind the ordinary routes of their availability tier.
+- Learned historical depth applies per resource class instead of per method, so a cutoff learned from `eth_getBalance` refusals also covers `eth_call`, `eth_getCode` and `eth_getStorageAt` of the same state. `eth_getBalance` joins the `state` class, `eth_feeHistory` counts as a block read, and a read that names its block by hash takes its method's class. In the trial kit's pruned-history scenario (L1), refusals fell from 20 to 25 per run to 10 to 16.
+- A route held back by a learned method refusal is now a last resort for the rest of the request instead of being dropped after the first dispatch. It is tried only after every ordinary candidate has been tried and while dispatch budget remains, so a read whose other routes fail no longer errors with budget unspent. Custom strategies' candidate lists keep such a route as their last entry too. A learned method refusal is withdrawn once accepted successes from its route make up more than a fifth of its recent outcomes, and otherwise lapses an hour after the refusals behind it. Routes deferred by a learned span limit or historical depth already wait behind the ordinary routes of their availability tier.
 
 ### Fixed
 
@@ -24,6 +26,17 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Learned outcome statistics move to version 3. Version-2 rows load unchanged, except rows for the retired `balance` class, which are dropped and relearned.
 - Learned historical depth moves to version 4. Version-2 and version-3 rows are dropped and relearned.
+- No configuration changes are required. A container deployment upgrades from v0.10.0 with the new image alone.
+- Expect traffic to move: a state read below the head can reach an archive after several pruned-state refusals, a route held back by a learned method refusal is tried last instead of skipped, and WebSocket requests time out at their method's deadline.
+
+### Known issues
+
+- A provider a few blocks behind can still go first for a fixed block it hasn't reached. Its empty log list reaches the client, and so does its `null` when the client learned that block somewhere other than Lasso's `eth_blockNumber` ([#460](https://github.com/jaxernst/lasso-rpc/issues/460)).
+- A `header not found` answer fails over to the next provider but doesn't get the extra send to a provider known to have the block. When that provider is half-open, the read can fail without trying it ([#458](https://github.com/jaxernst/lasso-rpc/issues/458)).
+- A route that answers `eth_blockNumber` far above the chain can win missing-block recovery's one extra send over an honest route that reported the block, so the read returns `null` ([#465](https://github.com/jaxernst/lasso-rpc/issues/465)).
+- With an even number of upstreams in a head round, a lagging one can become the mark ([#451](https://github.com/jaxernst/lasso-rpc/issues/451)).
+- A pooled HTTP connection can be reused just after the upstream's keep-alive closed it, failing that attempt over ([#450](https://github.com/jaxernst/lasso-rpc/issues/450)).
+- With a transaction fallback to read providers, the `retry_after_ms` hint on a send that reached no upstream covers only the read providers ([#446](https://github.com/jaxernst/lasso-rpc/issues/446)).
 
 ## [0.10.0] - 2026-11-27
 
@@ -724,7 +737,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.10.0...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.11.0...HEAD
+[0.11.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.9.0...v0.10.0
 [0.9.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.8.6...v0.9.0
 [0.8.6]: https://github.com/jaxernst/lasso-rpc/compare/v0.8.5...v0.8.6
