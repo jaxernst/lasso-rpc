@@ -134,9 +134,9 @@ work back:
 | Written on the provider entry | Effect |
 |-------------------------------|--------|
 | `background_observations: true`, at provider level or in `observation_overrides` | All background observation, at the resolved intervals, as for any other provider |
-| A positive `observation_overrides.http_heads_interval_ms`, or the legacy `block_poll_interval_ms` | Head work: HTTP head polls at that interval, backup polling, and `newHeads` observation if the chain or provider enables it |
+| A positive `observation_overrides.http_heads_interval_ms`, or the legacy `block_poll_interval_ms` | Head work: HTTP head polls at that interval, backup polling, and `newHeads` observation if the chain or provider enables it. A legacy interval is never shorter than the chain's `probe_interval_ms` |
 | `subscribe_new_heads: true`, at provider level or in `observation_overrides` | The same head work, with HTTP polls at the resolved head interval |
-| A positive `observation_overrides.chain_identity_interval_ms`, or the legacy provider `chain_identity_interval_ms` | Chain-identity probes at that interval |
+| A positive `observation_overrides.chain_identity_interval_ms`, or the legacy provider `chain_identity_interval_ms` | Chain-identity probes at that interval. A legacy interval is never shorter than the chain's `probe_interval_ms` |
 
 Head settings never bring identity probes back, and an identity interval never
 brings head work back. Chain-level `monitoring.background_observations: false`
