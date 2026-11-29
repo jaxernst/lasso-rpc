@@ -166,15 +166,17 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end)
   end
 
-  test "an empty tip answer recovers through the in-band peer, not a further peer that pruned the block" do
-    far_head = @peer_head + 130
+  test "an empty tip answer recovers through the in-band peer, past every further peer that pruned the block" do
+    # Eight further peers fill the request's ten candidates with the primary and the in-band
+    # peer, so recovery has to reach the last candidate.
+    far_heads = List.duplicate(@peer_head + 130, 8)
 
-    with_logs_world([far_head, @peer_head], fn tenant, [primary, far, near] = fleets ->
+    with_logs_world(far_heads ++ [@peer_head], fn tenant, [primary | peers] = fleets ->
+      near = List.last(peers)
       tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
       {response, sent} = log_read(tenant, fleets, tip)
       assert response.body["result"] == logs_at(@peer_head)
       assert Enum.map(sent, & &1.fleet) == [primary.name, near.name]
-      refute far.name in Enum.map(sent, & &1.fleet)
     end)
   end
 
