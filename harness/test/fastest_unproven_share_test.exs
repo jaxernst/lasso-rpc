@@ -2,23 +2,32 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   use ExUnit.Case, async: false
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
-  @moduletag feature: ["core-routing-9"]
 
   @method "eth_getBalance"
   @params ["0x" <> String.duplicate("22", 20), "latest"]
 
+  @tag feature: ["core-routing-9"]
   test "fastest hedges an unproven upstream once per evidence lifetime and never an unreliable one" do
+    hedges_once("fastest")
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "balanced-fast hedges an unproven upstream once per evidence lifetime and never an unreliable one" do
+    hedges_once("balanced-fast")
+  end
+
+  defp hedges_once(strategy) do
     fleets =
       [measured, failing, unproven] =
       Enum.map(["a-measured", "m-failing", "z-unproven"], &Fleet.start!(self(), &1))
 
     tenant = Tenant.open!(fleets)
-    fastest = String.replace(tenant.rpc_url, "/priority/", "/fastest/")
+    url = String.replace(tenant.rpc_url, "/priority/", "/#{strategy}/")
 
     try do
       for _ <- 1..3 do
         {response, [%{fleet: name}]} =
-          request(fleets, fastest <> "?provider_override=" <> measured.name)
+          request(fleets, url <> "?provider_override=" <> measured.name)
 
         assert name == measured.name
         assert response.body["result"] == "0x10"
@@ -28,7 +37,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       # below the circuit's server-error threshold, so only that evidence keeps it unhedged.
       for _ <- 1..3 do
         Fleet.script(failing, @method, [{:status, 503, [], "unavailable"}])
-        {response, _sends} = request(fleets, fastest <> "?provider_override=" <> failing.name)
+        {response, _sends} = request(fleets, url <> "?provider_override=" <> failing.name)
         assert response.body["error"]
       end
 
@@ -38,7 +47,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
 
       sends =
         Enum.flat_map(1..200, fn _ ->
-          {response, sends} = request(fleets, fastest)
+          {response, sends} = request(fleets, url)
           assert response.body["result"] == "0x10"
           sends
         end)

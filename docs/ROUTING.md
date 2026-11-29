@@ -284,6 +284,8 @@ An upstream that refuses for a reason every read shares, an unsupported method, 
 **Limits**:
 
 - A stale trace or debug route, and a logs route with no known span, is measured again only when client traffic or evidence expiry reaches it: through failover, or once every route's evidence in the family has expired and reads spread across them again. This costs latency, not reads.
+- For that reason, trace reads measured on a slow route stay there: with a 900 ms route measured and a recovered 27 ms route stale beside hung ones, reads keep going to the 900 ms route until evidence expiry or failover reaches the fast one. Sending client reads to stale routes would find the fast route sooner, but some of those reads would land on the hung routes and fail. This costs latency, not reads.
+- A hedge is system work and takes a node upstream admission slot, as head polls and probes do, holding it for at most the read's remaining deadline. At saturation, a hedge held by a hung route can refuse a client read that would otherwise have fit. Since each route takes at most one hedge per family and transport every five minutes, hedges hold at most four slots per route at once, reached only when every route is stale and hung.
 - Both transports are hedged. A stale WebSocket route takes its hedge over its own connection, pinned the same way as an HTTP one, and has its own window.
 - A hedge doubles the upstream sends of the read it rides on. Per upstream that is at most one extra read per family and transport every five minutes on each node, whatever the traffic.
 - A hedge that times out makes the upstream's system evidence unreliable, so it takes no client reads and no hedges until that evidence expires five minutes later.
