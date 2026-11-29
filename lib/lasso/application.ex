@@ -43,6 +43,7 @@ defmodule Lasso.Application do
       write_concurrency: true
     ])
 
+    Lasso.RPC.StaleHedge.create_table!()
     CircuitBreakerStorage.create_tables!()
     Lasso.RPC.HeadPolicy.create_table!()
     Lasso.RPC.HeadRecovery.create_table!()

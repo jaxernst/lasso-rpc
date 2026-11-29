@@ -606,13 +606,13 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 **:fastest**
 
-- The balanced-fast permutation at exponent 8: the quickest measured upstream takes nearly all traffic, and one unproven upstream per request still earns a sample
+- The balanced-fast permutation at exponent 8: the quickest measured upstream takes nearly all traffic, and unmeasured upstreams follow the measured ones while a stale-route hedge measures them
 - Reads published routing-evidence summaries rather than BenchmarkStore lifetime averages
 
 **:balanced_fast** (default)
 
 - Scale-free relative latency weights with exponential-race permutation
-- Reliable upstreams are weighted on their best latency evidence; unreliable ones follow
+- Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
 
 ### Selection API
 

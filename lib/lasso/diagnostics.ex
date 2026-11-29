@@ -2,7 +2,9 @@ defmodule Lasso.Diagnostics do
   @moduledoc "Operator-facing snapshots of local runtime health."
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Providers.Catalog
   alias Lasso.Core.Support.CredentialHealth
+  alias Lasso.RPC.StaleHedge
 
   @doc "Reloads configured profiles and synchronously reconciles their runtime."
   @spec reload_profiles() :: :ok | {:error, term()}
@@ -38,11 +40,34 @@ defmodule Lasso.Diagnostics do
   @doc "Returns queue occupancy and dropped credential observations on this node."
   @spec credential_health_stats() :: map()
   def credential_health_stats, do: CredentialHealth.stats()
+
+  @doc """
+  Stale-route hedges this node sent to each upstream of a profile's chain, by
+  `{provider_id, transport}`: `window` counts the read families hedged within the current
+  evidence lifetime, `total` every hedge since the node started. Hedges are counted per
+  upstream, so a route the profile shares with another profile also counts that profile's.
+  """
+  @spec hedges(String.t(), pos_integer()) :: {:ok, map()} | {:error, :profile_not_found}
+  def hedges(profile, chain_id) do
+    case Catalog.get_routing_plan(Catalog.snapshot(), profile, chain_id) do
+      {:ok, plan} ->
+        counts = StaleHedge.counts(chain_id)
+
+        {:ok,
+         for provider <- plan.providers, transport <- provider.transports, into: %{} do
+           {{provider.id, transport},
+            Map.get(counts, {provider.instance_id, transport}, %{window: 0, total: 0})}
+         end}
+
+      _ ->
+        {:error, :profile_not_found}
+    end
+  end
+
   @doc "Local, body-free learned hints for a configured upstream, grouped by transport."
   @spec provider_knowledge(String.t(), pos_integer(), String.t()) ::
           {:ok, map()} | {:error, atom()}
   def provider_knowledge(profile, chain_id, provider_id) do
-    alias Lasso.Providers.Catalog
     alias Lasso.RPC.{ProviderKnowledge, TransportRegistry}
 
     with {:ok, plan} <- Catalog.get_routing_plan(Catalog.snapshot(), profile, chain_id),

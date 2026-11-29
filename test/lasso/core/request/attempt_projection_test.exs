@@ -75,7 +75,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert after_rejection.usable_successes == before.usable_successes
     assert after_rejection.comparable_attempts == before.comparable_attempts
     assert after_rejection.total_failures == before.total_failures
-    assert after_rejection.successful_mean_latency_ms == before.successful_mean_latency_ms
+    assert after_rejection.mean_latency_ms == before.mean_latency_ms
 
     assert {:ok,
             %{outcome: :neutral_error, elapsed_io_ms: 0.01, error_category: :block_not_available}} =
@@ -408,7 +408,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     scope = AttemptProjection.scope_state(@profile, @chain_id)
     row = AttemptProjection.route_state(scope, "projection-instance", :http)
 
-    assert row.successful_mean_latency_ms == 133.75
+    assert row.mean_latency_ms == 133.75
     assert row.successful_p95_latency_ms == nil
   end
 
@@ -429,7 +429,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     row = AttemptProjection.route_state(scope, "projection-instance", :http)
 
     assert row.usable_successes == 2
-    assert row.successful_mean_latency_ms == 100.0
+    assert row.mean_latency_ms == 100.0
     assert row.observed_at_us == 200
   end
 
@@ -464,7 +464,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     row = AttemptProjection.route_state(scope, "projection-instance", :http)
 
     assert row.usable_successes == 16
-    assert_in_delta row.successful_mean_latency_ms, 47.488, 0.001
+    assert_in_delta row.mean_latency_ms, 47.488, 0.001
     assert row.observed_at_us == 16
   end
 
@@ -566,7 +566,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert prior.state == :unqualified
     assert prior.support_source == :system_prior
     assert prior.comparable_attempts == 0
-    assert prior.successful_mean_latency_ms == 20.0
+    assert prior.mean_latency_ms == 20.0
 
     for stamp <- 200..202 do
       assert :ok =
@@ -585,10 +585,10 @@ defmodule Lasso.RPC.AttemptProjectionTest do
 
     assert authoritative.state == :qualified
     assert authoritative.support_source == :client_attempt
-    assert authoritative.successful_mean_latency_ms == 80.0
+    assert authoritative.mean_latency_ms == 80.0
     assert client.usable_successes == 3
     assert system.usable_successes == 3
-    assert system.successful_mean_latency_ms == 20.0
+    assert system.mean_latency_ms == 20.0
   end
 
   test "one physical system prior serves every profile that references the route" do
@@ -625,7 +625,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert system_summary.state == :qualified
     assert system_summary.support_source == :system_attempt
     assert system_summary.usable_successes == 3
-    assert system_summary.successful_mean_latency_ms == 20.0
+    assert system_summary.mean_latency_ms == 20.0
 
     client_summary =
       AttemptProjection.batch_summaries(
@@ -640,7 +640,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     assert client_summary.support_source == :system_prior
     assert client_summary.comparable_attempts == 0
     assert client_summary.usable_successes == 0
-    assert client_summary.successful_mean_latency_ms == 20.0
+    assert client_summary.mean_latency_ms == 20.0
   end
 
   test "client evidence remains profile scoped and local system evidence overrides the shared prior" do
@@ -709,7 +709,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
       |> Map.fetch!({"shared-instance", :http})
 
     assert peer_system.state == :qualified
-    assert peer_system.successful_mean_latency_ms == 40.0
+    assert peer_system.mean_latency_ms == 40.0
   end
 
   test "shared system priors remain transport isolated and fixed cardinality" do

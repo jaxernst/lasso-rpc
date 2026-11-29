@@ -63,6 +63,18 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     not MethodConstraints.disallowed?(method) and provider_supports_method?(channel, method)
   end
 
+  @doc "The declared or learned `eth_getLogs` block span a channel serves, when one is known."
+  @spec logs_span_limit(Channel.t()) :: pos_integer() | nil
+  def logs_span_limit(%Channel{} = channel) do
+    scope =
+      ProviderKnowledge.capability_scope(channel, lookup_capabilities(channel), "eth_getLogs")
+
+    case ProviderKnowledge.span_limit(scope, :logs) do
+      {:ok, %{value: limit}} when is_integer(limit) and limit > 0 -> limit
+      _ -> nil
+    end
+  end
+
   # Private Implementation
 
   defp do_filter_channels(channels, method) do

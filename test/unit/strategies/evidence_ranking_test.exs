@@ -22,7 +22,7 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
     :ok
   end
 
-  test "fastest counts stale evidence as unproven and samples one unproven route per request" do
+  test "fastest ranks stale and unmeasured routes behind every measured one" do
     channels = channels(["stale", "slow", "fast", "unknown"])
 
     put_summaries(%{
@@ -34,22 +34,15 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
     ctx = Fastest.prepare_context("public", 1, "eth_getBalance", 5_000)
     :rand.seed(:exsss, {11, 12, 13})
 
-    rankings =
-      for _ <- 1..200 do
+    for _ <- 1..200 do
+      ranked =
         channels
         |> Fastest.rank_channels("eth_getBalance", ctx, "public", 1)
         |> Enum.map(& &1.provider_id)
-      end
 
-    for ranked <- rankings do
-      assert Enum.sort(ranked) == ["fast", "slow", "stale", "unknown"]
-      assert List.last(ranked) in ["stale", "unknown"]
-      assert Enum.count(Enum.take_while(ranked, &(&1 != "fast")), &(&1 != "slow")) <= 1
+      assert ranked |> Enum.take(2) |> Enum.sort() == ["fast", "slow"]
+      assert ranked |> Enum.drop(2) |> Enum.sort() == ["stale", "unknown"]
     end
-
-    sampled_first = rankings |> Enum.map(&hd/1) |> Enum.frequencies()
-    assert sampled_first["stale"] > 0
-    assert sampled_first["unknown"] > 0
   end
 
   test "fastest weights measured routes by mean latency at exponent eight" do
@@ -184,15 +177,44 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
     end
   end
 
-  test "balanced fast tries at most one unmeasured route ahead of a measured one" do
+  test "balanced fast ranks no unmeasured route ahead of a measured one" do
     channels = channels(["cold-a", "cold-b", "measured"])
     put_summaries(%{{"measured-instance", :http} => summary("measured", :qualified, 50.0, 60.0)})
     ctx = BalancedFast.prepare_context("public", 1, "eth_getBalance", 5_000)
 
     for _ <- 1..200 do
       ranked = BalancedFast.rank_channels(channels, "eth_getBalance", ctx, "public", 1)
-      assert Enum.find_index(ranked, &(&1.provider_id == "measured")) <= 1
+      assert hd(ranked).provider_id == "measured"
     end
+  end
+
+  test "the hedge target is a stale reliable route behind a measured first pick" do
+    channels = channels(["stale", "unknown", "fast", "failing"])
+
+    summaries = %{
+      {"stale-instance", :http} => summary("stale", :stale, 1.0, 2.0),
+      {"fast-instance", :http} => summary("fast", :qualified, 200.0, nil),
+      {"failing-instance", :http} => summary("failing", :unreliable, 5.0, nil)
+    }
+
+    ctx = %{
+      Fastest.prepare_context("public", 1, "eth_getBalance", 2_000)
+      | routing_summaries: summaries
+    }
+
+    :rand.seed(:exsss, {51, 52, 53})
+
+    targets =
+      for _ <- 1..500, into: MapSet.new() do
+        ranked = Fastest.rank_channels(channels, "eth_getBalance", ctx, "public", 1)
+        assert hd(ranked).provider_id == "fast"
+        Fastest.hedge_target(ranked, ctx).provider_id
+      end
+
+    assert targets == MapSet.new(["stale", "unknown"])
+
+    cold = Enum.reject(channels, &(&1.provider_id == "fast"))
+    assert BalancedFast.hedge_target(cold, ctx) == nil
   end
 
   test "balanced fast treats a zero mean latency as unmeasured instead of failing" do
@@ -232,7 +254,7 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
       transport: :http,
       workload_key: :client,
       state: state,
-      successful_mean_latency_ms: mean,
+      mean_latency_ms: mean,
       successful_p95_latency_ms: p95,
       comparable_attempts: 100,
       usable_successes: 99,
@@ -284,7 +306,7 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
            |> Map.merge(%{
              observed_at_us: observed_at_us,
              oldest_observed_at_us: observed_at_us,
-             successful_mean_latency_ms: summary.successful_mean_latency_ms,
+             mean_latency_ms: summary.mean_latency_ms,
              successful_p95_latency_ms: summary.successful_p95_latency_ms
            })}
         )

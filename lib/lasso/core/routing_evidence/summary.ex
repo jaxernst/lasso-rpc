@@ -15,7 +15,7 @@ defmodule Lasso.RPC.RoutingEvidence.Summary do
           state: state(),
           comparable_attempts: non_neg_integer(),
           usable_successes: non_neg_integer(),
-          successful_mean_latency_ms: number() | nil,
+          mean_latency_ms: number() | nil,
           successful_p95_latency_ms: number() | nil,
           last_observed_at_ms: integer() | nil,
           oldest_observed_at_ms: integer() | nil,
@@ -36,7 +36,7 @@ defmodule Lasso.RPC.RoutingEvidence.Summary do
               [
                 comparable_attempts: 0,
                 usable_successes: 0,
-                successful_mean_latency_ms: nil,
+                mean_latency_ms: nil,
                 successful_p95_latency_ms: nil,
                 last_observed_at_ms: nil,
                 oldest_observed_at_ms: nil

@@ -24,7 +24,19 @@ defmodule Lasso.RPC.AttemptProjection do
   @control_retries 4
   @probation_deliveries 32
   @routing_evidence_max_age_us 300_000_000
-  @failing_evidence_max_age_us 3_600_000_000
+  @estimate_fields [
+    :oldest_observed_at_us,
+    :status,
+    :consecutive_failures,
+    :consecutive_successes,
+    :last_error_category,
+    :comparable_attempts,
+    :usable_successes,
+    :recent_success_probability,
+    :recent_failure_rate,
+    :mean_latency_ms,
+    :successful_p95_latency_ms
+  ]
   @latency_ewma_weight 8
   @reliability_ewma_weight 8
   @failure_rate_ewma_weight 64
@@ -229,6 +241,10 @@ defmodule Lasso.RPC.AttemptProjection do
     ]
   end
 
+  @doc "How long routing evidence stays current after its latest observation."
+  @spec evidence_lifetime_ms() :: pos_integer()
+  def evidence_lifetime_ms, do: div(@routing_evidence_max_age_us, 1_000)
+
   @spec scope_state(binary(), pos_integer()) :: scope_state()
   def scope_state(profile, chain_id)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
@@ -322,7 +338,7 @@ defmodule Lasso.RPC.AttemptProjection do
     with row when not is_nil(row) <- route_record(scope, instance_id, transport),
          %{recent_failure_rate: rate} = partition when is_number(rate) <-
            partition_state(row, workload),
-         false <- row_stale?(partition, workload, now_us) do
+         false <- routing_evidence_stale?(partition.observed_at_us, now_us) do
       rate
     else
       _other -> nil
@@ -647,18 +663,9 @@ defmodule Lasso.RPC.AttemptProjection do
   defp update_system_prior(_key, _generation, _event, _delta, 0), do: :contended
 
   defp apply_system_prior_delta(current, event, delta) do
-    delta = Map.put(delta, :observed_at_us, event.emitted_at_us)
-
     current
     |> Map.put(:revision, increment(current.revision))
-    |> Map.put(:observed_at_us, max_floor(current.observed_at_us, event.emitted_at_us))
-    |> Map.put(
-      :oldest_observed_at_us,
-      min_observation(current.oldest_observed_at_us, event.emitted_at_us)
-    )
-    |> Map.put(:comparable_attempts, increment(current.comparable_attempts))
-    |> apply_aggregate(delta)
-    |> apply_latest_state(event.emitted_at_us, delta)
+    |> observe(event.emitted_at_us, delta)
   end
 
   defp await_control_barrier(nil), do: :ok
@@ -672,38 +679,16 @@ defmodule Lasso.RPC.AttemptProjection do
   end
 
   defp apply_delta(current, event, delta, :client) do
-    delta = Map.put(delta, :observed_at_us, event.emitted_at_us)
-
     current
     |> Map.put(:revision, increment(current.revision))
-    |> Map.put(:observed_at_us, max_floor(current.observed_at_us, event.emitted_at_us))
-    |> Map.put(
-      :oldest_observed_at_us,
-      min_observation(current.oldest_observed_at_us, event.emitted_at_us)
-    )
-    |> Map.put(:comparable_attempts, increment(current.comparable_attempts))
-    |> apply_aggregate(delta)
-    |> apply_latest_state(event.emitted_at_us, delta)
+    |> observe(event.emitted_at_us, delta)
   end
 
   defp apply_delta(current, event, delta, :system) do
-    delta = Map.put(delta, :observed_at_us, event.emitted_at_us)
-
-    system =
-      current.system
-      |> Map.put(:observed_at_us, max_floor(current.system.observed_at_us, event.emitted_at_us))
-      |> Map.put(
-        :oldest_observed_at_us,
-        min_observation(current.system.oldest_observed_at_us, event.emitted_at_us)
-      )
-      |> Map.put(:comparable_attempts, increment(current.system.comparable_attempts))
-      |> apply_aggregate(delta)
-      |> apply_latest_state(event.emitted_at_us, delta)
-
     current
     |> Map.put(:revision, increment(current.revision))
-    |> Map.put(:system, system)
-    |> apply_shared_admission(delta)
+    |> Map.put(:system, observe(current.system, event.emitted_at_us, delta))
+    |> apply_shared_admission(Map.put(delta, :observed_at_us, event.emitted_at_us))
   end
 
   defp apply_delta(%{family_workload: _} = current, event, delta, _workload),
@@ -711,6 +696,32 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp apply_delta(current, event, delta, _workload),
     do: apply_shared_admission(current, Map.put(delta, :observed_at_us, event.emitted_at_us))
+
+  defp observe(partition, emitted_at_us, delta) do
+    delta = Map.put(delta, :observed_at_us, emitted_at_us)
+    partition = renew_stale_estimate(partition, emitted_at_us)
+
+    partition
+    |> Map.put(:observed_at_us, max_floor(partition.observed_at_us, emitted_at_us))
+    |> Map.put(
+      :oldest_observed_at_us,
+      min_observation(partition.oldest_observed_at_us, emitted_at_us)
+    )
+    |> Map.put(:comparable_attempts, increment(partition.comparable_attempts))
+    |> apply_aggregate(delta)
+    |> apply_latest_state(emitted_at_us, delta)
+  end
+
+  # An observation that arrives after the evidence lifetime starts a new estimate instead of
+  # blending into the expired one, so a route that answers again is measured on what it does now.
+  defp renew_stale_estimate(%{observed_at_us: observed_at_us} = partition, emitted_at_us)
+       when is_integer(observed_at_us) do
+    if routing_evidence_stale?(observed_at_us, emitted_at_us),
+      do: Map.merge(partition, Map.take(default_partition(), @estimate_fields)),
+      else: partition
+  end
+
+  defp renew_stale_estimate(partition, _emitted_at_us), do: partition
 
   defp apply_shared_admission(row, %{kind: :rate_limit, retry_after_ms: retry_after_ms} = delta) do
     observed_at_us = Map.fetch!(delta, :observed_at_us)
@@ -735,16 +746,10 @@ defmodule Lasso.RPC.AttemptProjection do
     successes = increment(row.usable_successes)
 
     if observed_at_us >= row.observed_at_us do
-      mean =
-        case row.successful_mean_latency_ms do
-          nil -> latency_ms
-          previous -> previous + (latency_ms - previous) / @latency_ewma_weight
-        end
-
       %{
         row
         | usable_successes: successes,
-          successful_mean_latency_ms: mean,
+          mean_latency_ms: mean_latency(row.mean_latency_ms, latency_ms),
           successful_p95_latency_ms: nil,
           recent_success_probability:
             recent_success_probability(row.recent_success_probability, 1.0),
@@ -755,13 +760,14 @@ defmodule Lasso.RPC.AttemptProjection do
     end
   end
 
-  defp apply_aggregate(row, %{kind: :failure, observed_at_us: observed_at_us}) do
+  defp apply_aggregate(row, %{kind: :failure, observed_at_us: observed_at_us} = delta) do
     row = %{row | total_failures: increment(row.total_failures)}
 
     if observed_at_us >= row.observed_at_us do
       %{
         row
-        | recent_success_probability:
+        | mean_latency_ms: mean_latency(row.mean_latency_ms, delta[:latency_ms]),
+          recent_success_probability:
             recent_success_probability(row.recent_success_probability, 0.0),
           recent_failure_rate: raise_failure_rate(row.recent_failure_rate)
       }
@@ -796,6 +802,13 @@ defmodule Lasso.RPC.AttemptProjection do
   end
 
   defp apply_aggregate(row, %{kind: :neutral}), do: row
+
+  # Successes and timeouts count at the time they took, so a route that sometimes hangs pays for
+  # the waits; a fast error or rate limit leaves the mean alone, since failing over from it is
+  # cheap and its few milliseconds would make a slow route look quick.
+  defp mean_latency(mean, nil), do: mean
+  defp mean_latency(nil, latency_ms), do: latency_ms
+  defp mean_latency(mean, latency_ms), do: mean + (latency_ms - mean) / @latency_ewma_weight
 
   defp recent_success_probability(nil, outcome), do: outcome
 
@@ -861,13 +874,20 @@ defmodule Lasso.RPC.AttemptProjection do
   defp control_delta(%AttemptTerminal.InvalidResponse{}),
     do: %{kind: :failure, category: :protocol_error}
 
-  defp control_delta(%AttemptTerminal.TransportFailure{dispatch_certainty: :dispatched} = fact),
-    do: %{kind: :failure, category: transport_category(fact.reason)}
+  defp control_delta(%AttemptTerminal.TransportFailure{dispatch_certainty: :dispatched} = fact) do
+    case transport_category(fact.reason) do
+      :timeout -> timeout(fact.io_duration_us)
+      category -> %{kind: :failure, category: category}
+    end
+  end
 
-  defp control_delta(%AttemptTerminal.Deadline{dispatch_certainty: :dispatched}),
-    do: %{kind: :failure, category: :timeout}
+  defp control_delta(%AttemptTerminal.Deadline{dispatch_certainty: :dispatched} = fact),
+    do: timeout(fact.censoring_boundary_us)
 
   defp control_delta(_fact), do: %{kind: :neutral}
+
+  defp timeout(nil), do: %{kind: :failure, category: :timeout}
+  defp timeout(us), do: %{kind: :failure, category: :timeout, latency_ms: us / 1_000}
 
   defp advance_scope(identity, emitted_at_us, retries) when retries > 0 do
     key = scope_key(identity.profile, identity.chain_id)
@@ -1244,7 +1264,7 @@ defmodule Lasso.RPC.AttemptProjection do
       total_rate_limits: 0,
       recent_success_probability: nil,
       recent_failure_rate: nil,
-      successful_mean_latency_ms: nil,
+      mean_latency_ms: nil,
       successful_p95_latency_ms: nil
     }
   end
@@ -1616,7 +1636,7 @@ defmodule Lasso.RPC.AttemptProjection do
        do: nil
 
   defp summary(row, instance_id, transport, chain_id, workload_key, now_us) do
-    stale? = row_stale?(row, workload_key, now_us)
+    stale? = routing_evidence_stale?(row.observed_at_us, now_us)
 
     state =
       cond do
@@ -1644,7 +1664,7 @@ defmodule Lasso.RPC.AttemptProjection do
       state: state,
       comparable_attempts: row.comparable_attempts,
       usable_successes: row.usable_successes,
-      successful_mean_latency_ms: row.successful_mean_latency_ms,
+      mean_latency_ms: row.mean_latency_ms,
       successful_p95_latency_ms: row.successful_p95_latency_ms,
       last_observed_at_ms: div(row.observed_at_us, 1_000),
       oldest_observed_at_ms: div(row.oldest_observed_at_us, 1_000),
@@ -1677,7 +1697,7 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp attach_system_prior(%Summary{state: :stale} = primary, prior) do
     attach_fresh_prior(
-      %{primary | successful_mean_latency_ms: nil, successful_p95_latency_ms: nil},
+      %{primary | mean_latency_ms: nil, successful_p95_latency_ms: nil},
       prior
     )
   end
@@ -1692,13 +1712,13 @@ defmodule Lasso.RPC.AttemptProjection do
   defp attach_fresh_prior(%Summary{} = primary, %Summary{state: :stale}), do: primary
 
   defp attach_fresh_prior(%Summary{} = primary, %Summary{} = prior) do
-    if is_number(primary.successful_mean_latency_ms) do
+    if is_number(primary.mean_latency_ms) do
       primary
     else
       %{
         primary
         | state: prior_backed_state(primary.state, prior),
-          successful_mean_latency_ms: prior.successful_mean_latency_ms,
+          mean_latency_ms: prior.mean_latency_ms,
           successful_p95_latency_ms: prior.successful_p95_latency_ms,
           last_observed_at_ms: prior.last_observed_at_ms,
           oldest_observed_at_ms: prior.oldest_observed_at_ms,
@@ -1719,24 +1739,6 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp routing_evidence_stale?(observed_at_us, now_us),
     do: now_us - observed_at_us >= @routing_evidence_max_age_us
-
-  # Stale evidence makes a route a sampling candidate again. Each consecutive client failure after
-  # the first doubles how long a failing route's evidence stays current, up to an hour, so a route
-  # that never answers is re-sampled a few times a day; any success resets the count. System
-  # evidence keeps the fixed lifetime: probes and head polls run on their own cadence, so a longer
-  # lifetime would only hide a recovery they have not observed yet.
-  defp row_stale?(row, workload, now_us),
-    do: now_us - row.observed_at_us >= evidence_max_age_us(row.consecutive_failures, workload)
-
-  defp evidence_max_age_us(failures, workload) do
-    if Workload.system?(workload),
-      do: @routing_evidence_max_age_us,
-      else:
-        min(
-          @routing_evidence_max_age_us * 2 ** min(max(failures - 1, 0), 4),
-          @failing_evidence_max_age_us
-        )
-  end
 
   defp diagnostic_attempt?(%__MODULE__{qualification: :policy_rejected}), do: true
   defp diagnostic_attempt?(%__MODULE__{fact: fact}), do: diagnostic_attempt?(fact)

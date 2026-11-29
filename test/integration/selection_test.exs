@@ -832,7 +832,7 @@ defmodule Lasso.RPC.SelectionTest do
             String.to_existing_atom(workload)
           )
 
-        assert summaries[{instance, :http}].successful_mean_latency_ms == 10.0
+        assert summaries[{instance, :http}].mean_latency_ms == 10.0
 
         if method == "eth_call" do
           for state_method <- ["eth_getBalance", "eth_getCode"] do

@@ -1,6 +1,6 @@
 # core-routing-4
 
-- `core-routing-4` Balanced-fast weights reliable providers by their best latency evidence and ranks unreliable ones after them; latency-weighted is its alias. **unguarded**.
+- `core-routing-4` Balanced-fast weights reliable providers by their mean latency, timeouts included, ranks providers without current latency evidence after them and measures one of them with a hedge beside a replay-safe read, and unreliable ones last; latency-weighted is its alias. **unguarded**.
 
 [Area and shared preconditions](README.md).
 

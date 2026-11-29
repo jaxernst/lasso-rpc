@@ -264,15 +264,13 @@ defmodule Lasso.RPC.Selection do
         {_transport, workload_key, filters, head_snapshot} = routing_inputs(plan, method, opts)
         opts = Keyword.put(opts, :head_suitability, filters.head_suitability)
 
-        CandidateCursor.new_ranked(
-          snapshot,
-          plan,
-          method,
-          opts,
-          ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters),
-          filters,
-          head_snapshot
-        )
+        {ranked, hedge} =
+          ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters)
+
+        cursor =
+          CandidateCursor.new_ranked(snapshot, plan, method, opts, ranked, filters, head_snapshot)
+
+        %{cursor | hedge: hedge}
 
       {:unavailable, _} = failure ->
         failure
@@ -336,19 +334,28 @@ defmodule Lasso.RPC.Selection do
         {{channel.instance_id, transport}, {candidate, transport}}
       end)
 
-    entries
-    |> Enum.map(&elem(&1, 0))
-    |> filter_capable_channels(method)
-    |> rank_capable_channels(
-      candidates,
-      Keyword.fetch!(opts, :strategy),
-      method,
-      plan,
-      Keyword.get(opts, :timeout, 30_000),
-      workload_key,
-      strategy_mod
-    )
-    |> Enum.map(&Map.fetch!(entries_by_key, {&1.instance_id, &1.transport}))
+    {ranked, hedge} =
+      entries
+      |> Enum.map(&elem(&1, 0))
+      |> filter_capable_channels(method)
+      |> rank_capable_channels(
+        candidates,
+        Keyword.fetch!(opts, :strategy),
+        method,
+        plan,
+        Keyword.get(opts, :timeout, 30_000),
+        workload_key,
+        strategy_mod
+      )
+
+    entry = &Map.fetch!(entries_by_key, {&1.instance_id, &1.transport})
+
+    hedge =
+      with %Channel{} <- hedge,
+           {candidate, transport} = entry.(hedge),
+           do: {:ranked, candidate, transport}
+
+    {Enum.map(ranked, entry), hedge}
   end
 
   defp ranking_channel(plan, candidate, transport) do
@@ -424,7 +431,7 @@ defmodule Lasso.RPC.Selection do
 
     strategy_mod = StrategyRegistry.resolve(strategy)
 
-    ordered_channels =
+    {ordered_channels, _hedge} =
       rank_capable_channels(
         channels,
         candidates,
@@ -474,7 +481,7 @@ defmodule Lasso.RPC.Selection do
        )
        when strategy in [:fastest, :priority, :load_balanced, :balanced_fast] do
     maybe_record_single_channel_degradation(channel, candidates, strategy, plan, workload_key)
-    [channel]
+    {[channel], nil}
   end
 
   defp rank_capable_channels(
@@ -494,16 +501,24 @@ defmodule Lasso.RPC.Selection do
 
     if Enum.any?(candidates, & &1.learned_feedback_degraded?) and
          strategy in [:fastest, :balanced_fast] do
-      Enum.sort_by(channels, &{&1.provider_id, &1.transport})
+      {Enum.sort_by(channels, &{&1.provider_id, &1.transport}), nil}
     else
-      strategy_mod.rank_channels(
-        channels,
-        method,
-        prepared_ctx,
-        plan.profile,
-        plan.chain_id
-      )
+      ranked =
+        strategy_mod.rank_channels(
+          channels,
+          method,
+          prepared_ctx,
+          plan.profile,
+          plan.chain_id
+        )
+
+      {ranked, hedge_target(strategy_mod, ranked, prepared_ctx)}
     end
+  end
+
+  defp hedge_target(strategy_mod, ranked, ctx) do
+    if function_exported?(strategy_mod, :hedge_target, 2),
+      do: strategy_mod.hedge_target(ranked, ctx)
   end
 
   defp maybe_record_single_channel_degradation(
