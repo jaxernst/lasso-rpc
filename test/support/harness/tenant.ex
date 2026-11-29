@@ -3,6 +3,10 @@ defmodule Lasso.Test.Harness.Tenant do
   import ExUnit.Assertions
   alias Lasso.Test.Harness.{Rpc, Settle}
 
+  @doc """
+  Publishes an owned file profile for `providers`. A `nil` field in `opts[:providers]` leaves
+  that field out of the provider entry, as if the operator never wrote it.
+  """
   def open!(providers, opts \\ []) do
     slug = "harness-#{System.unique_integer([:positive])}"
     file = Path.join(System.fetch_env!("LASSO_PROFILES_DIR"), slug <> ".yml")
@@ -118,6 +122,7 @@ defmodule Lasso.Test.Harness.Tenant do
                 "url" => fleet.url,
                 "capabilities" => capabilities
               })
+              |> Map.reject(fn {_field, value} -> is_nil(value) end)
             end)
         }
       }

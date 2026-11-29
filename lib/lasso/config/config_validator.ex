@@ -257,7 +257,9 @@ defmodule Lasso.Config.ConfigValidator do
   defp validate_provider_observation_settings(providers) do
     Enum.reduce_while(providers, :ok, fn provider, :ok ->
       with :ok <- ObservationConfig.validate_overrides(provider.observation_overrides),
-           true <- is_boolean(provider.background_observations),
+           true <-
+             is_boolean(provider.background_observations) or
+               is_nil(provider.background_observations),
            :ok <- validate_optional_observation_interval(provider.block_poll_interval_ms),
            :ok <- validate_optional_observation_interval(provider.chain_identity_interval_ms) do
         {:cont, :ok}

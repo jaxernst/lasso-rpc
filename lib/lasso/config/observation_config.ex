@@ -119,18 +119,18 @@ defmodule Lasso.Config.ObservationConfig do
         legacy_overrides(chain, provider)
       end
 
-    provider = if is_map(raw_overrides), do: %{}, else: provider
+    legacy = if is_map(raw_overrides), do: %{}, else: provider
     legacy_interval = get(monitoring, :probe_interval_ms, 12_000) || 12_000
-    legacy_http = max(legacy_interval, get(provider, :block_poll_interval_ms, 0) || 0)
-    legacy_identity = max(legacy_interval, get(provider, :chain_identity_interval_ms, 0) || 0)
+    legacy_http = max(legacy_interval, get(legacy, :block_poll_interval_ms, 0) || 0)
+    legacy_identity = max(legacy_interval, get(legacy, :chain_identity_interval_ms, 0) || 0)
     websocket = get(chain, :websocket, %{}) || %{}
-    legacy_ws = value(provider, :subscribe_new_heads, get(websocket, :subscribe_new_heads, true))
+    legacy_ws = value(legacy, :subscribe_new_heads, get(websocket, :subscribe_new_heads, true))
     legacy_ws = if legacy_subscription_paused?(chain, monitoring), do: false, else: legacy_ws
 
-    %{
+    policy = %{
       background_observations:
         get(monitoring, :background_observations, true) != false and
-          get(provider, :background_observations, true) != false and
+          get(legacy, :background_observations, true) != false and
           get(overrides, :background_observations, true) != false,
       http_heads_interval_ms:
         resolve_value(overrides, monitoring, :http_heads_interval_ms, legacy_http),
@@ -144,7 +144,50 @@ defmodule Lasso.Config.ObservationConfig do
         (is_map(raw_overrides) or not legacy_subscription_paused?(chain, monitoring)) and
           resolve_value(overrides, monitoring, :subscribe_new_heads, legacy_ws)
     }
+
+    if small_budget?(provider) and not observations_requested?(provider, overrides),
+      do: without_idle_work(policy, overrides),
+      else: policy
   end
+
+  @doc """
+  Whether a provider entry declares a `request_budget` below one request a second, a budget
+  that periodic observation alone could spend.
+  """
+  @spec small_budget?(map()) :: boolean()
+  def small_budget?(provider) do
+    case get(provider, :request_budget) do
+      budget when is_map(budget) -> get(budget, :requests_per_second, 1) < 1
+      _ -> false
+    end
+  end
+
+  # Only a value written on the provider entry counts; chain and profile defaults do not.
+  defp observations_requested?(provider, overrides),
+    do:
+      get(provider, :background_observations) == true or
+        get(overrides, :background_observations) == true
+
+  # `overrides` holds only what the provider entry wrote, including its legacy fields, so a
+  # head interval or `subscribe_new_heads: true` there brings head work back and an identity
+  # interval there brings identity checks back.
+  defp without_idle_work(policy, overrides) do
+    heads? =
+      positive?(get(overrides, :http_heads_interval_ms)) or
+        get(overrides, :subscribe_new_heads) == true
+
+    identity? = positive?(get(overrides, :chain_identity_interval_ms))
+
+    %{
+      policy
+      | background_observations: policy.background_observations and (heads? or identity?),
+        http_heads_interval_ms: if(heads?, do: policy.http_heads_interval_ms, else: 0),
+        subscribe_new_heads: heads? and policy.subscribe_new_heads,
+        chain_identity_interval_ms: if(identity?, do: policy.chain_identity_interval_ms, else: 0)
+    }
+  end
+
+  defp positive?(value), do: is_integer(value) and value > 0
 
   @doc "Decodes atom or string keys without inventing missing canonical settings."
   @spec monitoring(map() | nil, ChainConfig.Monitoring.t()) :: ChainConfig.Monitoring.t()
