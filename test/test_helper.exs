@@ -36,7 +36,10 @@ end
 
 TestStartupValidator.validate_test_environment!()
 
-Mox.defmock(Lasso.RPC.HttpClientMock, for: Lasso.RPC.Transport.HTTP.Client)
+Mox.defmock(Lasso.RPC.HttpClientMock,
+  for: Lasso.RPC.Transport.HTTP.Client,
+  skip_optional_callbacks: [deferred_dispatch?: 0]
+)
 
 # Note: HTTP client mock is available but NOT set by default
 # Integration tests use real Finch client (configured in config/test.exs)

@@ -132,9 +132,6 @@ defmodule Lasso.RPC.Transports.WebSocket do
   end
 
   @impl true
-  def deferred_dispatch?, do: true
-
-  @impl true
   def request(channel, rpc_request, timeout \\ 30_000) do
     %{instance_id: instance_id, provider_id: provider_id} = channel
 

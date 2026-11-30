@@ -70,9 +70,6 @@ defmodule Lasso.RPC.Transports.HTTP do
   end
 
   @impl true
-  def deferred_dispatch?, do: HttpClient.deferred_dispatch?()
-
-  @impl true
   def request(channel, rpc_request, timeout \\ 30_000) do
     method = Map.get(rpc_request, "method")
     params = Map.get(rpc_request, "params", [])

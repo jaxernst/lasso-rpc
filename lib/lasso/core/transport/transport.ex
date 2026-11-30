@@ -64,9 +64,7 @@ defmodule Lasso.RPC.Transport do
               {:ok, rpc_response, non_neg_integer()}
               | {:error, term(), non_neg_integer()}
 
-  @callback deferred_dispatch?() :: boolean()
-
-  @optional_callbacks deferred_dispatch?: 0, request_prepared: 3
+  @optional_callbacks request_prepared: 3
 
   @doc """
   Starts a streaming subscription (WebSocket only).
