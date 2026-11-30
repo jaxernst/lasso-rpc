@@ -335,6 +335,43 @@ defmodule Lasso.Config.FileSchema do
   end
 
   @doc """
+  Checks that a runtime provider entry can be built at all: a mapping keyed by atoms or
+  strings, with a string `id` and a well-formed `request_budget`. Malformed input then
+  returns a configuration error instead of raising while the provider is built.
+  """
+  @spec validate_provider_shape(term(), String.t(), term(), pos_integer()) ::
+          :ok | {:error, term()}
+  def validate_provider_shape(%_{} = provider, profile, chain, index),
+    do: provider |> Map.from_struct() |> validate_provider_shape(profile, chain, index)
+
+  def validate_provider_shape(provider, profile, chain, index) when is_map(provider) do
+    base = "profile.#{profile}.chains.#{chain}.providers"
+
+    case Enum.find(Map.keys(provider), &(not (is_atom(&1) or is_binary(&1)))) do
+      nil -> :ok
+      key -> invalid!(key_path(provider_path(base, %{}, index), key), "unsupported field")
+    end
+
+    id = Map.get(provider, :id, Map.get(provider, "id"))
+    path = provider_path(base, %{"id" => id}, index)
+    validate!(id, :string, path <> ".id")
+
+    budget = Map.get(provider, :request_budget, Map.get(provider, "request_budget"))
+
+    with {:error, reason} <- UpstreamAdmission.read_budget(budget),
+         do: invalid!(path <> ".request_budget", reason)
+
+    :ok
+  catch
+    {:invalid_profile_config, _, _} = error -> {:error, error}
+  end
+
+  def validate_provider_shape(_provider, profile, chain, index) do
+    path = provider_path("profile.#{profile}.chains.#{chain}.providers", %{}, index)
+    {:error, {:invalid_profile_config, path, "expected mapping"}}
+  end
+
+  @doc """
   Checks a runtime chain's `routes` and its providers' `role` as a profile file's are
   checked. Errors name the path relative to the chain.
   """

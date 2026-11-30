@@ -219,6 +219,34 @@ defmodule Lasso.Test.Harness.RoutesTest do
                  })
       end
 
+      # Malformed provider input returns an error before anything is built from it.
+      for providers <- [
+            [{:node}],
+            [%{node | id: {:node}}],
+            [Map.put(node, {:bad}, true)],
+            [Map.put(node, :request_budget, %{{:bad} => true})],
+            [Map.put(node, :request_budget, %{requests_per_second: 0})],
+            :node
+          ] do
+        assert {:error, {:invalid_profile_config, _path, _reason}} =
+                 Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
+                   providers: providers
+                 })
+      end
+
+      for attrs <- [%{{:bad} => true}, %{headers: %{{:bad} => "x"}}] do
+        assert {:error, {:invalid_profile_config, _path, _reason}} =
+                 Lasso.Providers.add_provider(
+                   profile,
+                   31_337,
+                   Map.merge(%{id: "added", url: "http://127.0.0.1:9/added"}, attrs),
+                   []
+                 )
+
+        assert {:error, {:invalid_profile_config, _path, _reason}} =
+                 Lasso.Providers.update_provider(profile, 31_337, "paid", attrs, [])
+      end
+
       assert Process.whereis(Lasso.Config.ConfigStore) == store
 
       assert :ok =
