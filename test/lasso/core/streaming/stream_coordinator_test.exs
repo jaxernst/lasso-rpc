@@ -42,7 +42,16 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorTest do
   end
 
   defp successful_backfill_provider(_profile, _chain_id, excluded) do
-    {:ok, List.last(excluded)}
+    {:ok,
+     Lasso.RPC.Channel.new(
+       "test",
+       1,
+       List.last(excluded),
+       :http,
+       self(),
+       Lasso.RPC.Transports.HTTP,
+       instance_id: List.last(excluded)
+     )}
   end
 
   defp successful_replacement(_profile, _chain_id, _key, provider_id, coordinator_pid) do

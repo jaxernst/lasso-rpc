@@ -380,11 +380,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp validate_provider_constraint(_state, _subscription_key, nil), do: :ok
 
   defp validate_provider_constraint(state, subscription_key, provider_id) do
-    case Selection.provider(
-           Selection.capture(state.profile, state.chain_id),
-           provider_id,
-           :replay_safe
-         ) do
+    case Selection.provider(subscription_capture(state.profile, state.chain_id), provider_id) do
       {:ok, _, _, provider} ->
         validate_constrained_provider(state, subscription_key, provider)
 
@@ -418,7 +414,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp new_heads_capable?(state, provider_id) do
-    Selection.providers(Selection.capture(state.profile, state.chain_id), :replay_safe)
+    Selection.providers(subscription_capture(state.profile, state.chain_id))
     |> Enum.any?(&(&1.id == provider_id and &1.subscribe_new_heads == true))
   end
 
@@ -1577,16 +1573,31 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
+  # Upstream subscriptions route as eth_subscribe requests.
+  defp subscription_capture(profile, chain_id),
+    do: profile |> Selection.capture(chain_id) |> Selection.route("eth_subscribe")
+
   defp read_instance_id(profile, chain_id, provider_id) do
-    case Selection.provider(Selection.capture(profile, chain_id), provider_id, :replay_safe) do
+    case Selection.provider(subscription_capture(profile, chain_id), provider_id) do
       {:ok, _, provider, _} -> provider.instance_id
       _ -> nil
     end
   end
 
+  # An active source the eth_subscribe route no longer reaches loses its authority to serve:
+  # it fails over to a source the route allows, or ends when none is configured for the
+  # entry. It keeps serving only while it is still configured and a replacement is not yet
+  # available.
   defp reconcile_read_membership(state) do
-    capture = Selection.capture(state.profile, state.chain_id)
-    members = Selection.providers(capture, :replay_safe)
+    case Selection.capture(state.profile, state.chain_id) do
+      {:ok, _, _} = capture -> reconcile_read_membership(state, capture)
+      _unavailable -> state
+    end
+  end
+
+  defp reconcile_read_membership(state, capture) do
+    profile_ids = MapSet.new(Selection.providers(capture), & &1.id)
+    members = Selection.providers(Selection.route(capture, "eth_subscribe"))
 
     Enum.reduce(state.keys, state, fn {key, entry}, acc ->
       if entry.status == :active and
@@ -1594,13 +1605,23 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
              members,
              &(&1.id == entry.primary_provider_id and &1.instance_id == entry.instance_id)
            ) do
-        case pick_next_provider(acc, key, entry.primary_provider_id) do
-          nil ->
-            schedule_membership_reconciliation(acc)
+        configured =
+          for provider <- members,
+              :ws in provider.transports,
+              entry.provider_constraint in [nil, provider.id],
+              entry.subscription_key != {:newHeads} or provider.subscribe_new_heads,
+              do: provider.id
 
-          replacement ->
-            dispatch_failover(acc, key, entry.primary_provider_id, replacement)
-        end
+        primary_configured? =
+          configured != [] and MapSet.member?(profile_ids, entry.primary_provider_id)
+
+        replacement =
+          pick_next_provider(acc, key, entry.primary_provider_id) ||
+            if(not primary_configured?, do: List.first(configured))
+
+        if replacement || not primary_configured?,
+          do: dispatch_failover(acc, key, entry.primary_provider_id, replacement),
+          else: schedule_membership_reconciliation(acc)
       else
         acc
       end

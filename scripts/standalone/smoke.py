@@ -105,12 +105,12 @@ chains:
   chain_{CHAIN_ID}:
     chain_id: {CHAIN_ID}
     block_time_ms: 2000
-    transactions:
-      providers: ["up1"]
-      fallback: none
+    routes:
+      sends: {{only: ["up1"]}}
     providers:
       - id: "up1"
         url: "http://127.0.0.1:{UPSTREAM_PORTS[0]}"
+        role: reserved
       - id: "up2"
         url: "http://127.0.0.1:{UPSTREAM_PORTS[1]}"
 """

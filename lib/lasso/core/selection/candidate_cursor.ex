@@ -120,9 +120,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       when is_list(ranked_candidates) and
              (is_struct(head_snapshot, HeadSnapshot) or head_snapshot == :unavailable) do
     descriptors =
-      Enum.map(ranked_candidates, fn {candidate, transport} ->
-        {:ranked, candidate, transport}
-      end)
+      plan
+      |> RoutingPlan.route_first(ranked_candidates, fn {candidate, _transport} -> candidate.id end)
+      |> Enum.map(fn {candidate, transport} -> {:ranked, candidate, transport} end)
 
     limit = Keyword.get(opts, :limit, 1000)
 
@@ -723,7 +723,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     Map.put(cursor, field, Map.put(queues, key, queue))
   end
 
+  # A route's listed providers lead in the order written; the strategy orders the rest.
   defp build_descriptors(plan, strategy, transport, filters, learned_scope) do
+    descriptors = order_descriptors(plan, strategy, transport, filters, learned_scope)
+    RoutingPlan.route_first(plan, descriptors, fn {provider, _transport} -> provider.id end)
+  end
+
+  defp order_descriptors(plan, strategy, transport, filters, learned_scope) do
     exclude = MapSet.new(filters.exclude)
     transports = transports_to_check(transport)
 

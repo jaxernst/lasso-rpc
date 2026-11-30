@@ -820,15 +820,14 @@ defmodule Lasso.Config.ConfigStore do
         {:reply, {:error, :already_exists}, state}
 
       {:error, :not_found} ->
-        chain_config = normalize_chain_config(chain_id, chain_attrs)
-
         validation =
-          with :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config) do
-            validate_provider_headers(chain_config.providers)
-          end
+          with {:ok, chain_config} <- normalize_runtime_chain(chain_id, chain_attrs),
+               :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config),
+               :ok <- validate_provider_headers(chain_config.providers),
+               do: {:ok, chain_config}
 
         case validation do
-          :ok ->
+          {:ok, chain_config} ->
             ensure_profile_in_list(profile_id)
             add_chain_to_profile(profile_id, chain_id, chain_config)
             Logger.debug("Registered chain #{chain_id} in profile #{profile_id} (runtime)")
@@ -1716,7 +1715,7 @@ defmodule Lasso.Config.ConfigStore do
 
       true ->
         with :ok <- validate_chain_aliases(chains, MapSet.new(ids)),
-             :ok <- validate_profile_transactions(chains),
+             :ok <- validate_profile_routing(chains),
              :ok <- validate_profile_provider_placeholders(chains) do
           validate_profile_provider_headers(chains)
         end
@@ -1725,11 +1724,41 @@ defmodule Lasso.Config.ConfigStore do
 
   defp validate_profile_spec(_), do: {:error, :invalid_profile_spec}
 
-  defp validate_profile_transactions(chains) do
-    Enum.reduce_while(chains, :ok, fn {_, chain}, :ok ->
-      case ChainConfig.Transactions.validate(chain.transactions, chain.providers) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
+  # A runtime chain writes `routes` and each provider's `role` as a profile file does, and its
+  # routing is checked and built as a file's is.
+  defp normalize_runtime_chain(chain_id, attrs) do
+    chain_config = normalize_chain_config(chain_id, attrs)
+
+    chain =
+      reject_nil(%{
+        "routes" => Map.get(attrs, :routes, Map.get(attrs, "routes")),
+        "providers" =>
+          for provider <- Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
+            reject_nil(%{
+              "id" => Map.get(provider, :id) || Map.get(provider, "id"),
+              "role" => Map.get(provider, :role, Map.get(provider, "role"))
+            })
+          end
+      })
+
+    with :ok <- Lasso.Config.FileSchema.validate_routes(chain),
+         {:ok, routing} <- ChainConfig.Routing.from_chain(chain, chain_config.providers) do
+      {:ok, %{chain_config | routing: routing}}
+    else
+      {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
+    end
+  end
+
+  defp reject_nil(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
+
+  defp validate_profile_routing(chains) do
+    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
+      case ChainConfig.Routing.validate(Map.get(chain, :routing), chain.providers) do
+        :ok ->
+          {:cont, :ok}
+
+        {:error, path, reason} ->
+          {:halt, {:error, {:invalid_routing, "#{chain_name}.#{path}", reason}}}
       end
     end)
   end
@@ -2344,10 +2373,6 @@ defmodule Lasso.Config.ConfigStore do
         |> normalize_url_aliases(),
       providers: Enum.map(providers_attrs, &normalize_provider_config/1),
       websocket: normalize_websocket_config(websocket_attrs),
-      transactions:
-        ChainConfig.Transactions.parse(
-          Map.get(attrs, :transactions, Map.get(attrs, "transactions"))
-        ),
       selection: normalize_selection_config(selection_attrs),
       monitoring: normalize_monitoring_config(monitoring_attrs, block_time_ms)
     }

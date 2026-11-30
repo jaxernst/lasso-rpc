@@ -22,12 +22,18 @@ defmodule Lasso.Config.ConfigValidator do
 
     with :ok <- validate_basic_structure(chain_config),
          :ok <- validate_chain_id(chain_config.chain_id),
-         :ok <-
-           ChainConfig.Transactions.validate(chain_config.transactions, chain_config.providers),
+         :ok <- validate_routing(chain_config),
          :ok <- ObservationConfig.validate_monitoring(chain_config.monitoring),
          :ok <- validate_providers(chain_config.providers, skip_connectivity),
          :ok <- validate_provider_priorities(chain_config.providers) do
       validate_websocket_settings(chain_config.websocket)
+    end
+  end
+
+  defp validate_routing(chain_config) do
+    case ChainConfig.Routing.validate(chain_config.routing, chain_config.providers) do
+      :ok -> :ok
+      {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
     end
   end
 

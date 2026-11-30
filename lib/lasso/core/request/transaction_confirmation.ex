@@ -9,7 +9,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.RPC.{AttemptTerminal, ExecutionEnvelope, RequestContext, Selection}
   alias Lasso.RPC.Response.{Capacity, Success}
 
-  @doc "Confirms the send outcome and attaches transaction policy metadata to errors."
+  @doc "Confirms the send outcome and attaches the send's route metadata to errors."
   @spec confirm(
           Lasso.RPC.RequestPipeline.result(),
           ExecutionScope.t(),
@@ -44,13 +44,12 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
          {:error, %JError{category: :provider_error} = error,
           %{
             execution_envelope: %{execution_safety: :raw_transaction_broadcast, dispatch_count: 0},
-            routing_capture: {:ok, _, %{transactions: policy}}
+            routing_capture: {:ok, _, %{route: %{}}}
           } = ctx},
          _scope,
          _guard,
          _callbacks
-       )
-       when not is_nil(policy),
+       ),
        do: {:error, transaction_error_hint(error, ctx), ctx}
 
   defp confirm_raw_transaction(
@@ -66,14 +65,13 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
          {:error, error,
           %{
             method: "eth_sendRawTransaction",
-            routing_capture: {:ok, _, %{transactions: policy}},
+            routing_capture: {:ok, _, %{route: %{}}},
             execution_envelope: %{dispatch_count: 0}
           } = ctx},
          _scope,
          _guard,
          _callbacks
-       )
-       when not is_nil(policy),
+       ),
        do: {:error, transaction_error_hint(error, ctx), ctx}
 
   # Once an earlier send may have broadcast the transaction, the final answer
@@ -144,12 +142,12 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   defp confirm_raw_transaction(result, _scope, _guard, _callbacks), do: result
 
   defp decorate_send_error({:error, %JError{} = error, ctx} = result) do
-    case RequestContext.send_policy_metadata(ctx) do
+    case RequestContext.send_route_metadata(ctx) do
       nil ->
         result
 
-      policy ->
-        data = Map.put(TransactionOutcome.data_map(error.data), :send_policy, policy)
+      route ->
+        data = Map.put(TransactionOutcome.data_map(error.data), :route, route)
         {:error, %{error | data: data, raw_response: nil}, ctx}
     end
   end
@@ -158,9 +156,9 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
   # The route that answered last, then each earlier send that may have
   # broadcast the transaction, as a channel or nil when the route is gone.
-  # Routes resolve from the whole captured plan because an earlier send may
-  # belong to another send phase. Pinning them keeps read failover from turning
-  # a lookup into peer checks; with no route, any route may answer.
+  # Routes resolve from the send's captured view, which holds every provider
+  # the send could reach. Pinning them keeps read failover from turning a
+  # lookup into peer checks; with no route, any route in that view may answer.
   defp transaction_lookup_channels(_ctx, _broadcasts, nil, _callbacks), do: []
 
   defp transaction_lookup_channels(ctx, broadcasts, hash, callbacks) do
@@ -174,8 +172,6 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
       [] ->
         Selection.select_channels(ctx.routing_profile, ctx.chain_id, "eth_getTransactionByHash",
           captured_selection: ctx.routing_capture,
-          execution_safety: ctx.execution_envelope.execution_safety,
-          send_phase: ctx.send_phase,
           strategy: ctx.opts.strategy,
           transport: ctx.opts.transport || :both,
           limit: 1,
@@ -240,7 +236,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
   defp transaction_error_hint(error, ctx) do
     transaction_provider_unavailable? =
-      not is_nil(RequestContext.transaction_policy(ctx)) and
+      not is_nil(RequestContext.send_route_metadata(ctx)) and
         ctx.execution_envelope.dispatch_count == 0 and
         error.category == :provider_error
 
@@ -297,12 +293,18 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     retry_ms = data[:retry_after_ms] || data["retry_after_ms"]
     retry = if retry_ms, do: " Retry after #{div(retry_ms + 999, 1000)}s.", else: ""
 
-    fallback =
-      if RequestContext.transaction_policy(ctx).fallback == "read_providers",
-        do: "enabled",
-        else: "disabled"
+    reach =
+      case RequestContext.send_route_metadata(ctx) do
+        %{mode: "only", key: key, providers: ids} ->
+          "the #{key} route sends only to #{length(ids)} #{plural(ids, "provider")} and none is available"
 
-    "No transaction provider available on chain #{ctx.chain_id}: all #{length(RequestContext.transaction_policy(ctx).providers)} configured transaction providers are unavailable and read-provider fallback is #{fallback}." <>
-      retry
+        %{key: key} ->
+          "no provider the #{key} route prefers, and none in the general pool, is available"
+      end
+
+    "No transaction provider available on chain #{ctx.chain_id}: #{reach}." <> retry
   end
+
+  defp plural([_], noun), do: noun
+  defp plural(_items, noun), do: noun <> "s"
 end

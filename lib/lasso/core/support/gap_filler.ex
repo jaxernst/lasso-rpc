@@ -9,22 +9,26 @@ defmodule Lasso.Core.Support.GapFiller do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
 
   defmodule Plan do
     @moduledoc false
 
+    alias Lasso.RPC.Channel
+
+    # The source is captured once, as the channel chosen at selection, and is the plan's only
+    # record of its instance, provider and transport. Every backfill request goes over that
+    # channel, so the head read and the replay reach the same upstream.
     @enforce_keys [
       :profile,
       :chain_id,
-      :provider_id,
+      :channel,
       :caller_pid,
       :started_at_us,
       :deadline_us,
       :requester
     ]
-    defstruct @enforce_keys ++ [transport: :http]
+    defstruct @enforce_keys
 
     @type requester ::
             (ExecutionScope.t(), pos_integer(), String.t(), list(), RequestOptions.t() -> term())
@@ -32,53 +36,43 @@ defmodule Lasso.Core.Support.GapFiller do
     @type t :: %__MODULE__{
             profile: String.t(),
             chain_id: pos_integer(),
-            provider_id: String.t(),
+            channel: Channel.t(),
             caller_pid: pid(),
             started_at_us: integer(),
             deadline_us: integer(),
-            requester: requester(),
-            transport: :http | :ws
+            requester: requester()
           }
 
-    @spec new(String.t(), pos_integer(), String.t(), pid(), non_neg_integer(), keyword()) :: t()
-    def new(profile, chain_id, provider_id, caller_pid, timeout_ms, opts \\ [])
+    @spec new(String.t(), pos_integer(), Channel.t(), pid(), non_neg_integer(), keyword()) :: t()
+    def new(profile, chain_id, %Channel{} = channel, caller_pid, timeout_ms, opts \\ [])
         when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and
-               is_binary(provider_id) and is_pid(caller_pid) and is_integer(timeout_ms) and
-               timeout_ms >= 0 do
+               is_pid(caller_pid) and is_integer(timeout_ms) and timeout_ms >= 0 do
       started_at_us = Keyword.get(opts, :started_at_us, System.monotonic_time(:microsecond))
       deadline_us = Keyword.get(opts, :deadline_us) || started_at_us + timeout_ms * 1_000
 
       %__MODULE__{
         profile: profile,
         chain_id: chain_id,
-        provider_id: provider_id,
+        channel: channel,
         caller_pid: caller_pid,
         started_at_us: started_at_us,
         deadline_us: deadline_us,
         requester: Keyword.get(opts, :requester, &RequestPipeline.execute_owned/5)
       }
     end
-  end
 
-  @type backfill_opts :: [
-          timeout_ms: non_neg_integer(),
-          profile: String.t(),
-          caller_pid: pid(),
-          deadline_us: integer(),
-          requester: Plan.requester()
-        ]
+    @doc """
+    The plan sent over another captured channel, as a replacement's own head read is, with the
+    same owner and deadline.
+    """
+    @spec on(t(), Channel.t()) :: t()
+    def on(%__MODULE__{} = plan, %Channel{} = channel), do: %{plan | channel: channel}
+  end
 
   @spec fetch_head(Plan.t()) :: {:ok, non_neg_integer()} | {:error, term()}
   def fetch_head(%Plan{} = plan) do
     with {:ok, result} <- request(plan, "eth_blockNumber", []),
          do: decode_block_number(result)
-  end
-
-  @spec ensure_blocks(pos_integer(), String.t(), pos_integer(), pos_integer(), backfill_opts()) ::
-          {:ok, list()} | {:error, term()}
-  def ensure_blocks(chain_id, provider_id, from_n, to_n, opts \\ []) do
-    plan = plan_from_opts(chain_id, provider_id, opts)
-    ensure_blocks(plan, from_n, to_n)
   end
 
   @spec ensure_blocks(Plan.t(), pos_integer(), pos_integer()) ::
@@ -105,19 +99,6 @@ defmodule Lasso.Core.Support.GapFiller do
   end
 
   def ensure_blocks(%Plan{}, _from, _to), do: {:ok, []}
-
-  @spec ensure_logs(
-          pos_integer(),
-          String.t(),
-          map(),
-          pos_integer(),
-          pos_integer(),
-          backfill_opts()
-        ) :: {:ok, list()} | {:error, term()}
-  def ensure_logs(chain_id, provider_id, filter, from_n, to_n, opts \\ []) do
-    plan = plan_from_opts(chain_id, provider_id, opts)
-    ensure_logs(plan, filter, from_n, to_n)
-  end
 
   @spec ensure_logs(Plan.t(), map(), pos_integer(), pos_integer()) ::
           {:ok, list()} | {:error, term()}
@@ -265,7 +246,7 @@ defmodule Lasso.Core.Support.GapFiller do
       LogRangeLimit.translate(
         "eth_getLogs",
         ErrorNormalizer.normalize({:response_limit, :response_too_large},
-          provider_id: plan.provider_id,
+          provider_id: plan.channel.provider_id,
           context: :transport,
           transport: :http
         )
@@ -304,8 +285,9 @@ defmodule Lasso.Core.Support.GapFiller do
       opts = %RequestOptions{
         profile: plan.profile,
         strategy: :priority,
-        provider_override: plan.provider_id,
-        transport: plan.transport,
+        provider_override: plan.channel.provider_id,
+        captured_channel: plan.channel,
+        transport: plan.channel.transport,
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
@@ -344,9 +326,7 @@ defmodule Lasso.Core.Support.GapFiller do
          terminal_reason: :circuit_open,
          execution_envelope: %{dispatch_count: 0}
        }) do
-    instance_id = Catalog.lookup_instance_id(plan.profile, plan.chain_id, plan.provider_id)
-
-    case Snapshot.lookup({instance_id, :http}) do
+    case Snapshot.lookup({plan.channel.instance_id, :http}) do
       {:ok, %{opened_by_category: :connect_failure}} -> true
       {:ok, %{state: :closed}} -> true
       _ -> false
@@ -360,17 +340,6 @@ defmodule Lasso.Core.Support.GapFiller do
       remaining when remaining > 0 -> {:ok, remaining}
       _expired -> {:error, :deadline_exhausted}
     end
-  end
-
-  defp plan_from_opts(chain_id, provider_id, opts) do
-    timeout_ms = Keyword.get(opts, :timeout_ms, 30_000)
-    profile = Keyword.get(opts, :profile, "public")
-    caller_pid = Keyword.get(opts, :caller_pid, self())
-
-    Plan.new(profile, chain_id, provider_id, caller_pid, timeout_ms,
-      deadline_us: Keyword.get(opts, :deadline_us),
-      requester: Keyword.get(opts, :requester, &RequestPipeline.execute_owned/5)
-    )
   end
 
   defp decode_block_number(value) when is_binary(value) do

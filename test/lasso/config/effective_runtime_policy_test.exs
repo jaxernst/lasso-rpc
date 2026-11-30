@@ -61,7 +61,12 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
          {"public", chain, {:newHeads},
           [
             primary_provider_id: "old",
-            backfill_provider_selector: fn _, _, _ -> {:ok, "http"} end,
+            backfill_provider_selector: fn _, _, _ ->
+              {:ok,
+               Lasso.RPC.Channel.new("test", 1, "http", :http, self(), Lasso.RPC.Transports.HTTP,
+                 instance_id: "http"
+               )}
+            end,
             replacement_requester: fn _, _, _, provider, coordinator ->
               send(coordinator, {:subscription_confirmed, provider, "sub"})
             end,

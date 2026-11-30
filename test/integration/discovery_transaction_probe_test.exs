@@ -97,7 +97,11 @@ defmodule Lasso.Discovery.TransactionProbeTest do
 
     assert raw_tx.status == :unverifiable
     assert raw_tx.duration_ms == 0
-    assert MethodSupport.count_by_status(results).unverifiable == 1
+
+    unverifiable_sends =
+      Enum.filter(MethodRegistry.category_methods(:mempool), &MethodRegistry.unverifiable?/1)
+
+    assert MethodSupport.count_by_status(results).unverifiable == length(unverifiable_sends)
 
     assert %{status: :unverifiable} =
              MethodSupport.probe_http_method(url, "eth_sendTransaction", 2_000)
@@ -108,7 +112,7 @@ defmodule Lasso.Discovery.TransactionProbeTest do
     received = drain_methods([])
     assert "eth_blockNumber" in received
     assert "eth_getLogs" in received
-    refute "eth_sendRawTransaction" in received
+    for method <- unverifiable_sends, do: refute(method in received)
     refute "eth_sendTransaction" in received
 
     for method <- Lasso.Config.MethodConstraints.stateful_filter_methods() do
@@ -117,7 +121,7 @@ defmodule Lasso.Discovery.TransactionProbeTest do
     end
 
     formatted = Formatter.format_table(%{url: url, methods: results})
-    assert formatted =~ "Cannot verify safely: 1"
+    assert formatted =~ "Cannot verify safely: #{length(unverifiable_sends)}"
     assert formatted =~ "eth_sendRawTransaction"
   end
 

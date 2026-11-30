@@ -82,9 +82,21 @@ defmodule Lasso.RPC.MethodRegistry do
       "eth_blobBaseFee"
     ],
 
-    # Mempool/pending transaction methods
+    # Transaction submission and bundle simulation. trace_rawTransaction is a trace-API method,
+    # so it stays under trace, where providers refuse it, while `send_methods/0` routes it as
+    # a send.
     mempool: [
-      "eth_sendRawTransaction"
+      "eth_sendRawTransaction",
+      "eth_sendRawTransactionSync",
+      "eth_sendRawTransactionConditional",
+      "eth_sendPrivateRawTransaction",
+      "eth_sendPrivateTransaction",
+      "eth_cancelPrivateTransaction",
+      "eth_sendBundle",
+      "mev_sendBundle",
+      "eth_cancelBundle",
+      "eth_callBundle",
+      "mev_simBundle"
     ],
 
     # Filter/log methods - HIGHEST FAILURE RATE

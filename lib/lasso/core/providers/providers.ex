@@ -297,6 +297,15 @@ defmodule Lasso.Providers do
         do: "providers." <> Lasso.URLMask.mask_in_string(data["id"]),
         else: "providers"
 
+    # A reservation belongs to the chain's routing, published with the routes that name the
+    # provider, so a provider change cannot carry one.
+    if Map.has_key?(data, "role"),
+      do:
+        throw(
+          {:invalid_profile_config, path <> ".role",
+           "cannot be set on a running provider; reserve it in the chain's routing with the routes that name it"}
+        )
+
     Lasso.Config.FileSchema.validate_provider_entry!(data, path)
 
     provider = Lasso.Config.Backend.File.parse_provider(data)

@@ -3,7 +3,7 @@ defmodule Lasso.Core.Support.GapFillerTest do
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.GapFiller
-  alias Lasso.RPC.Response
+  alias Lasso.RPC.{Channel, Response}
 
   test "canonical passthrough responses are decoded for internal backfill" do
     requester = fn _scope, _chain_id, method, _params, _opts ->
@@ -18,7 +18,10 @@ defmodule Lasso.Core.Support.GapFillerTest do
       {:ok, %Response.Success{id: method, jsonrpc: "2.0", raw_bytes: raw_bytes}, %{}}
     end
 
-    plan = GapFiller.Plan.new("tenant", 1, "provider", self(), 5_000, requester: requester)
+    plan =
+      GapFiller.Plan.new("tenant", 1, channel("tenant", 1, "provider"), self(), 5_000,
+        requester: requester
+      )
 
     assert {:ok, 3} = GapFiller.fetch_head(plan)
     assert {:ok, [%{"number" => "0x3"}]} = GapFiller.ensure_blocks(plan, 3, 3)
@@ -46,7 +49,12 @@ defmodule Lasso.Core.Support.GapFillerTest do
     end
 
     plan =
-      GapFiller.Plan.new("tenant-a", chain_id, "http-fixed", self(), 5_000,
+      GapFiller.Plan.new(
+        "tenant-a",
+        chain_id,
+        channel("tenant-a", chain_id, "http-fixed"),
+        self(),
+        5_000,
         started_at_us: started_at_us,
         deadline_us: deadline_us,
         requester: requester
@@ -106,7 +114,15 @@ defmodule Lasso.Core.Support.GapFillerTest do
       {:ok, %{"number" => number}, %{}}
     end
 
-    plan = GapFiller.Plan.new("tenant", chain_id, "provider", self(), 5_000, requester: requester)
+    plan =
+      GapFiller.Plan.new(
+        "tenant",
+        chain_id,
+        channel("tenant", chain_id, "provider"),
+        self(),
+        5_000,
+        requester: requester
+      )
 
     assert {:ok, [%{"number" => "0x1"}]} = GapFiller.ensure_blocks(plan, 1, 1)
     refute_receive :synchronous_backfill_handler_ran, 0
@@ -138,7 +154,10 @@ defmodule Lasso.Core.Support.GapFillerTest do
       end
     end
 
-    plan = GapFiller.Plan.new("tenant", 1, "provider", self(), 5_000, requester: requester)
+    plan =
+      GapFiller.Plan.new("tenant", 1, channel("tenant", 1, "provider"), self(), 5_000,
+        requester: requester
+      )
 
     assert {:error, :upstream_failed} = GapFiller.ensure_blocks(plan, 1, 3)
     assert_receive {:requested_block, "0x1"}
@@ -151,7 +170,7 @@ defmodule Lasso.Core.Support.GapFillerTest do
     now_us = System.monotonic_time(:microsecond)
 
     plan =
-      GapFiller.Plan.new("tenant", 1, "provider", self(), 0,
+      GapFiller.Plan.new("tenant", 1, channel("tenant", 1, "provider"), self(), 0,
         started_at_us: now_us,
         deadline_us: now_us,
         requester: fn _scope, _chain_id, _method, _params, _opts ->
@@ -181,7 +200,7 @@ defmodule Lasso.Core.Support.GapFillerTest do
     on_exit(fn -> if Process.alive?(caller), do: send(caller, :stop) end)
 
     plan =
-      GapFiller.Plan.new("tenant-b", 10, "provider-b", caller, 5_000,
+      GapFiller.Plan.new("tenant-b", 10, channel("tenant-b", 10, "provider-b"), caller, 5_000,
         deadline_us: deadline_us,
         requester: requester
       )
@@ -212,7 +231,7 @@ defmodule Lasso.Core.Support.GapFillerTest do
     assert_receive {:DOWN, ^ref, :process, ^caller, _reason}
 
     plan =
-      GapFiller.Plan.new("tenant", 1, "provider", caller, 5_000,
+      GapFiller.Plan.new("tenant", 1, channel("tenant", 1, "provider"), caller, 5_000,
         requester: fn _scope, _chain_id, _method, _params, _opts ->
           flunk("requester invoked after caller death")
         end
@@ -220,4 +239,10 @@ defmodule Lasso.Core.Support.GapFillerTest do
 
     assert {:error, :caller_abandoned} = GapFiller.fetch_head(plan)
   end
+
+  defp channel(profile, chain_id, provider_id),
+    do:
+      Channel.new(profile, chain_id, provider_id, :http, self(), Lasso.RPC.Transports.HTTP,
+        instance_id: provider_id
+      )
 end

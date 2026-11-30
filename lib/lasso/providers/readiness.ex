@@ -50,7 +50,7 @@ defmodule Lasso.Providers.Readiness do
       case Catalog.get_routing_plan(catalog, profile, chain_id) do
         {:ok, plan} ->
           plan
-          |> RoutingPlan.for_request(:replay_safe)
+          |> RoutingPlan.general_pool()
           |> CandidateListing.list_routing_candidates_from_plan(
             SelectionFilters.new(
               protocol: :http,

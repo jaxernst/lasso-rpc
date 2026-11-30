@@ -24,7 +24,6 @@ defmodule Lasso.RPC.Selection do
   alias Lasso.RPC.{
     AttemptProjection,
     Channel,
-    ExecutionEnvelope,
     RoutingEvidence,
     RoutingPlan,
     Selection.CandidateCursor,
@@ -133,13 +132,9 @@ defmodule Lasso.RPC.Selection do
           end)
 
         ordered =
-          strategy_mod.rank_channels(
-            channels,
-            method,
-            prepared_ctx,
-            plan.profile,
-            plan.chain_id
-          )
+          channels
+          |> strategy_mod.rank_channels(method, prepared_ctx, plan.profile, plan.chain_id)
+          |> then(&RoutingPlan.route_first(plan, &1, fn channel -> channel.provider_id end))
 
         case {selection_snapshot_current?(snapshot, candidates), List.first(ordered)} do
           {true, %Channel{provider_id: pid}} ->
@@ -210,7 +205,6 @@ defmodule Lasso.RPC.Selection do
     do: select_channels_from_plan(Catalog.snapshot(), plan, method, opts)
 
   defp select_channels_from_plan(snapshot, %RoutingPlan{} = plan, method, opts) do
-    plan = RoutingPlan.for_request(plan, request_view(method, opts))
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
 
@@ -448,6 +442,9 @@ defmodule Lasso.RPC.Selection do
         strategy_mod
       )
 
+    # A route's written order applies within each availability tier, as the cursor orders it,
+    # so a listed provider that is rate limited or half open never leads a healthy one.
+    ordered_channels = RoutingPlan.route_first(plan, ordered_channels, & &1.provider_id)
     head = Keyword.get(opts, :head_suitability)
     attempted = MapSet.new(Keyword.get(opts, :attempted_instances, []))
     # A registry override that resolves to load-balanced gets its fallback diversity too.
@@ -675,49 +672,39 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  @doc "Resolves every consumer against the same captured request-class view."
-  @spec resolve(tuple(), atom() | {atom(), atom()}) :: tuple()
-  def resolve({:ok, snapshot, plan}, request),
-    do: {:ok, snapshot, RoutingPlan.for_request(plan, request)}
+  @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
+  @spec route(tuple(), String.t(), atom() | nil) :: tuple()
+  def route(capture, method, class \\ nil)
 
-  def resolve({:unavailable, _} = unavailable, _request), do: unavailable
+  def route({:ok, snapshot, plan}, method, class),
+    do: {:ok, snapshot, RoutingPlan.for_request(plan, method, class)}
 
-  @spec policy(tuple() | nil) :: map() | nil
-  def policy({:ok, _, plan}), do: plan.transactions
-  def policy(_), do: nil
+  def route({:unavailable, _} = unavailable, _method, _class), do: unavailable
 
-  @spec policy_metadata(tuple() | nil, atom()) :: map() | nil
-  def policy_metadata(capture, phase) do
-    case capture do
-      {:ok, _, %{transactions: policy, providers: providers}} when not is_nil(policy) ->
-        missing = policy.providers -- Enum.map(providers, & &1.id)
+  @doc "Narrows a capture to the providers one source may use for every method in `methods`."
+  @spec route_all(tuple(), [String.t(), ...]) :: tuple()
+  def route_all({:ok, snapshot, plan}, methods),
+    do: {:ok, snapshot, RoutingPlan.for_requests(plan, methods)}
 
-        metadata = %{
-          providers: policy.providers,
-          fallback: policy.fallback,
-          phase: Atom.to_string(phase)
-        }
+  def route_all({:unavailable, _} = unavailable, _methods), do: unavailable
 
-        if missing == [],
-          do: metadata,
-          else: Map.merge(metadata, %{degraded: true, unavailable_providers: missing})
+  @doc "Narrows a capture to the chain's general pool, which serves requests no route covers."
+  @spec general_pool(tuple()) :: tuple()
+  def general_pool({:ok, snapshot, plan}), do: {:ok, snapshot, RoutingPlan.general_pool(plan)}
+  def general_pool({:unavailable, _} = unavailable), do: unavailable
 
-      _ ->
-        nil
-    end
-  end
+  @doc "The captured request's route, as response and error metadata; nil when unrouted."
+  @spec route_metadata(tuple() | nil) :: map() | nil
+  def route_metadata({:ok, _, plan}), do: RoutingPlan.route_metadata(plan)
+  def route_metadata(_), do: nil
 
-  @spec providers(tuple(), atom() | {atom(), atom()}) :: [map()]
-  def providers(capture, request) do
-    case resolve(capture, request) do
-      {:ok, _, plan} -> plan.providers
-      _ -> []
-    end
-  end
+  @spec providers(tuple()) :: [map()]
+  def providers({:ok, _, plan}), do: plan.providers
+  def providers(_capture), do: []
 
-  @spec provider(tuple(), String.t(), atom() | {atom(), atom()}) :: tuple()
-  def provider(capture, provider_id, request) do
-    with {:ok, snapshot, plan} <- resolve(capture, request),
+  @spec provider(tuple(), String.t()) :: tuple()
+  def provider(capture, provider_id) do
+    with {:ok, snapshot, plan} <- capture,
          provider when not is_nil(provider) <- Enum.find(plan.providers, &(&1.id == provider_id)) do
       {:ok, snapshot, provider, provider.config}
     else
@@ -725,17 +712,37 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp request_view(method, opts),
-    do:
-      {Keyword.get(opts, :execution_safety, ExecutionEnvelope.classify(method)),
-       Keyword.get(opts, :send_phase, :providers)}
+  @doc """
+  The channel a captured provider serves over `transport`, bound to the capture's provider
+  config, instance and generation. `opts` may carry a `:deadline_us`.
+  """
+  @spec channel(tuple(), String.t(), :http | :ws, keyword()) ::
+          {:ok, Channel.t()} | {:error, term()}
+  def channel(capture, provider_id, transport, opts \\ []) do
+    with {:ok, _snapshot, plan} <- capture,
+         %{transports: transports} = provider <-
+           Enum.find(plan.providers, &(&1.id == provider_id)) || {:error, :not_found},
+         true <- transport in transports || {:error, :transport_unavailable} do
+      TransportRegistry.get_channel(
+        plan.profile,
+        plan.chain_id,
+        provider_id,
+        transport,
+        Keyword.take(opts, [:deadline_us]) ++
+          [
+            provider_config: provider.config,
+            instance_id: provider.instance_id,
+            route_generation: plan.generation
+          ]
+      )
+    else
+      {:unavailable, _} -> {:error, :not_found}
+      error -> error
+    end
+  end
 
   defp capture_selection_snapshot(profile, chain_id, method, opts),
-    do:
-      resolve(
-        Keyword.get(opts, :captured_selection) || capture(profile, chain_id),
-        request_view(method, opts)
-      )
+    do: Keyword.get(opts, :captured_selection) || route(capture(profile, chain_id), method)
 
   defp selection_unavailable(snapshot, reason) do
     {:unavailable,

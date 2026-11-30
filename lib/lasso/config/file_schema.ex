@@ -47,6 +47,7 @@ defmodule Lasso.Config.FileSchema do
          "category" => :string
        }}
   }
+  @routes {:routes, %{"only" => {:list, :string}, "prefer" => {:list, :string}}}
   @provider %{
     "id" => :slug,
     "name" => :string,
@@ -67,6 +68,7 @@ defmodule Lasso.Config.FileSchema do
     "request_budget" => %{"requests_per_second" => :budget_rate, "burst" => :budget_burst},
     "archival" => :boolean,
     "sharing_mode" => {:enum, ["auto", "isolated"]},
+    "role" => {:enum, ["reserved"]},
     "api_key" => :secret,
     "headers" => :headers,
     "auth_headers" => :headers,
@@ -79,10 +81,7 @@ defmodule Lasso.Config.FileSchema do
     "aliases" => {:list, :string},
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
-    "transactions" => %{
-      "providers" => {:list, :string},
-      "fallback" => {:enum, ["none", "read_providers"]}
-    },
+    "routes" => @routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
     "selection" => %{"max_lag_blocks" => :retired, "archival_threshold" => :nonnegative},
@@ -127,6 +126,15 @@ defmodule Lasso.Config.FileSchema do
     Enum.each(chains, fn {name, chain} ->
       path = "chains.#{name}"
       validate!(name, :slug, "chain key")
+
+      if Map.has_key?(chain, "transactions"),
+        do:
+          invalid!(
+            path <> ".transactions",
+            "is replaced by provider role: reserved and chain routes; " <>
+              "write routes: {sends: {only: [relay]}} and role: reserved on each relay"
+          )
+
       validate!(chain, @chain, path)
       require_keys!(chain, ["chain_id", "providers"], path)
       reject_pair!(chain, "url_aliases", "aliases", path)
@@ -191,11 +199,11 @@ defmodule Lasso.Config.FileSchema do
     Enum.each(value, fn {key, field} ->
       case Map.fetch(schema, key) do
         {:ok, type} ->
-          validate!(field, type, path <> ".#{key}")
+          validate!(field, type, key_path(path, key))
 
         :error ->
           invalid!(
-            path <> ".#{key}",
+            key_path(path, key),
             "unsupported field; expected one of #{Enum.join(Enum.sort(Map.keys(schema)), ", ")}"
           )
       end
@@ -211,6 +219,15 @@ defmodule Lasso.Config.FileSchema do
   defp validate!(value, {:enum, values}, path) do
     unless value in values,
       do: invalid!(path, "expected one of #{inspect(values)}; found #{found(value)}")
+  end
+
+  # Route keys are method names, so the mapping's keys are checked against the method
+  # registry; `ChainConfig.Routing` checks each route against the chain's providers.
+  defp validate!(value, {:routes, entry}, path) when is_map(value) and not is_struct(value) do
+    Enum.each(value, fn {key, route} ->
+      if reason = ChainConfig.Routing.key_error(key), do: invalid!(key_path(path, key), reason)
+      validate!(route, entry, key_path(path, key))
+    end)
   end
 
   # A retired field still loads so an upgrade never takes a profile offline; the
@@ -317,6 +334,28 @@ defmodule Lasso.Config.FileSchema do
     {:invalid_profile_config, _, _} = error -> {:error, error}
   end
 
+  @doc """
+  Checks a runtime chain's `routes` and its providers' `role` as a profile file's are
+  checked. Errors name the path relative to the chain.
+  """
+  @spec validate_routes(map()) :: :ok | {:error, String.t(), String.t()}
+  def validate_routes(chain) do
+    if Map.has_key?(chain, "routes"), do: validate!(chain["routes"], @routes, "routes")
+
+    for {provider, index} <- Enum.with_index(chain["providers"], 1),
+        Map.has_key?(provider, "role"),
+        do:
+          validate!(
+            provider["role"],
+            @provider["role"],
+            provider_path("providers", provider, index) <> ".role"
+          )
+
+    :ok
+  catch
+    {:invalid_profile_config, path, reason} -> {:error, path, reason}
+  end
+
   defp validate_headers!(provider, path) do
     case Lasso.Providers.ProviderHeaders.validation_detail(provider) do
       :ok ->
@@ -326,6 +365,11 @@ defmodule Lasso.Config.FileSchema do
         invalid!(path <> ".#{field}", "expected #{expected}; found #{actual}")
     end
   end
+
+  # Runtime input can key a map with any term, so a key that is not a string is shown
+  # as one rather than interpolated.
+  defp key_path(path, key) when is_binary(key), do: path <> "." <> key
+  defp key_path(path, key), do: path <> "." <> inspect(key)
 
   defp provider_path(path, %{"id" => id}, _index) when is_binary(id),
     do: path <> ".#{Lasso.URLMask.mask_in_string(id)}"
@@ -340,6 +384,7 @@ defmodule Lasso.Config.FileSchema do
   defp expected(:secret), do: "nonempty string"
   defp expected(:slug), do: "URL-safe identifier string"
   defp expected({:list, _}), do: "list"
+  defp expected({:routes, _}), do: "mapping keyed by method name or sends"
   defp expected(type) when is_map(type), do: "mapping"
   defp expected(type), do: to_string(type)
 

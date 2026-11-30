@@ -15,7 +15,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
 
-  alias Lasso.RPC.{ExecutionEnvelope, Selection}
+  alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection}
 
   alias Lasso.Core.Streaming.{
     Backfill,
@@ -111,17 +111,15 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       backfill_requester:
         Keyword.get(opts, :backfill_requester, &Lasso.RPC.RequestPipeline.execute_owned/5),
       backfill_provider_selector:
-        Keyword.get(
-          opts,
-          :backfill_provider_selector,
-          &pick_failover_http_provider/4
-        ),
+        Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
+          &pick_failover_http_provider(&1, &2, &3, &4, backfill_methods(key))
+        end),
       live_backfill_provider_selector:
-        Keyword.get(
-          opts,
-          :live_backfill_provider_selector,
-          Keyword.get(opts, :backfill_provider_selector, &pick_backfill_http_provider/4)
-        ),
+        Keyword.get_lazy(opts, :live_backfill_provider_selector, fn ->
+          Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
+            &pick_backfill_http_provider(&1, &2, &3, &4, backfill_methods(key))
+          end)
+        end),
       replacement_requester:
         Keyword.get(opts, :replacement_requester, &request_pool_replacement/5),
       # Failover state machine
@@ -750,8 +748,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
            provider_id,
            []
          ) do
-      {:ok, http_provider} ->
-        start_live_reorg_backfill(state, provider_id, http_provider, pending_events, details)
+      {:ok, channel} ->
+        start_live_reorg_backfill(state, provider_id, channel, pending_events, details)
 
       {:error, reason} ->
         failover_uncertified_live_provider(state, provider_id, pending_events, reason)
@@ -787,7 +785,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp start_live_reorg_backfill(state, provider_id, http_provider, pending_events, details) do
+  defp start_live_reorg_backfill(state, provider_id, channel, pending_events, details) do
+    http_provider = channel.provider_id
     started_at_us = System.monotonic_time(:microsecond)
 
     deadline_us =
@@ -802,7 +801,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         GapFiller.Plan.new(
           state.profile,
           state.chain_id,
-          http_provider,
+          channel,
           self(),
           min(state.backfill_timeout, remaining_ms),
           deadline_us: deadline_us,
@@ -898,12 +897,12 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
              new_provider_id,
              excluded_providers
            ) do
-        {:ok, http_provider} ->
+        {:ok, channel} ->
           start_replacement(
             state,
             old_provider_id,
             new_provider_id,
-            http_provider,
+            channel,
             held_logs,
             recent_failures,
             budget
@@ -924,7 +923,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
          state,
          old_provider_id,
          new_provider_id,
-         http_provider,
+         channel,
          held_logs,
          recent_failures,
          budget
@@ -942,7 +941,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       GapFiller.Plan.new(
         state.profile,
         state.chain_id,
-        http_provider,
+        channel,
         self(),
         min(state.backfill_timeout, remaining_ms),
         started_at_us: started_at_us,
@@ -973,7 +972,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     failover_context = %{
       old_provider_id: old_provider_id,
       new_provider_id: new_provider_id,
-      http_provider_id: http_provider,
+      http_provider_id: channel.provider_id,
       backfill_owner_id: nil,
       backfill_owner_pid: nil,
       backfill_owner_ref: nil,
@@ -1060,7 +1059,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             context.continuity_marker,
             context.continuity_snapshot,
             owner_id,
-            &select_backfill_retry/4
+            &select_backfill_retry(&1, &2, &3, &4, backfill_methods(key))
           )
 
         send(coordinator_pid, {:backfill_result, owner_id, self(), result})
@@ -1624,6 +1623,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
 
     retryable? = match?({:connection_admission, _}, reason)
     previous = context.backfill_context
+
     retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
     retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
 
@@ -1632,27 +1632,32 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         do: previous.excluded_providers,
         else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
 
-    selection =
-      select_backfill_retry(
-        state.profile,
-        state.chain_id,
-        context.new_provider_id,
-        Enum.uniq(excluded ++ retries)
-      )
+    capture = backfill_capture(state.profile, state.chain_id, backfill_methods(state.key))
+    queued = Enum.uniq(excluded ++ retries)
+    selection = backfill_source(capture, context.new_provider_id, queued, queued)
 
+    # A queued source may have left the backfill routes since it was queued, so the delayed
+    # retry takes the first one the same capture still allows.
     {selection, delayed?} =
       case {selection, retries} do
-        {{:error, :no_http_provider}, [provider | _]} -> {{:ok, provider}, true}
-        _ -> {selection, false}
+        {{:error, :no_http_provider}, [_ | _]} ->
+          {Enum.find_value(retries, selection, fn provider_id ->
+             with {:error, _} <- backfill_source(capture, provider_id, [], nil), do: nil
+           end), true}
+
+        _ ->
+          {selection, false}
       end
 
     with remaining_ms when remaining_ms > 0 <- recovery_remaining_ms(state.recovery_deadline_us),
-         {:ok, provider_id} <- selection do
+         {:ok, channel} <- selection do
+      provider_id = channel.provider_id
+
       plan =
         GapFiller.Plan.new(
           state.profile,
           state.chain_id,
-          provider_id,
+          channel,
           self(),
           min(state.backfill_timeout, remaining_ms),
           deadline_us: state.recovery_deadline_us,
@@ -1831,7 +1836,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   defp ws_provider_count(profile, chain_id) do
-    Selection.providers(Selection.capture(profile, chain_id), :replay_safe)
+    profile
+    |> Selection.capture(chain_id)
+    |> Selection.route("eth_subscribe")
+    |> Selection.providers()
     |> Enum.count(&(:ws in &1.transports))
   end
 
@@ -1845,51 +1853,74 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp select_backfill_retry(profile, chain_id, preferred, excluded) do
-    case pick_best_http_provider(profile, chain_id, excluded) do
-      {:ok, _} = selected ->
-        selected
+  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods),
+    do:
+      backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, excluded)
 
-      {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded)
-    end
-  end
-
-  defp pick_failover_http_provider(profile, chain_id, preferred, excluded) do
-    case pick_best_http_provider(profile, chain_id, Enum.uniq([preferred | excluded])) do
-      {:ok, provider_id} ->
-        {:ok, provider_id}
-
-      {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded)
-    end
-  end
-
-  defp pick_best_http_provider(profile, chain_id, excluded) do
-    case Selection.select_provider(
-           profile,
-           chain_id,
-           "eth_getBlockByNumber",
-           strategy: :fastest,
-           protocol: :http,
-           exclude: excluded,
-           request_origin: :system
-         ) do
-      {:ok, provider_id} -> {:ok, provider_id}
-      _ -> {:error, :no_http_provider}
-    end
-  end
+  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods),
+    do:
+      backfill_source(
+        backfill_capture(profile, chain_id, methods),
+        preferred,
+        excluded,
+        Enum.uniq([preferred | excluded])
+      )
 
   @doc false
-  @spec pick_backfill_http_provider(String.t(), pos_integer(), String.t(), [String.t()]) ::
-          {:ok, String.t()} | {:error, :no_http_provider}
-  def pick_backfill_http_provider(profile, chain_id, preferred, excluded) do
-    with false <- preferred in excluded,
-         {:ok, _, _provider, %{url: url}} when is_binary(url) <-
-           Selection.provider(Selection.capture(profile, chain_id), preferred, :replay_safe) do
-      {:ok, preferred}
+  @spec pick_backfill_http_provider(String.t(), pos_integer(), String.t(), [String.t()], [
+          String.t()
+        ]) ::
+          {:ok, Channel.t()} | {:error, :no_http_provider}
+  def pick_backfill_http_provider(
+        profile,
+        chain_id,
+        preferred,
+        excluded,
+        methods \\ ["eth_getBlockByNumber"]
+      ),
+      do: backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, nil)
+
+  # A backfill sends every one of its methods over one channel: log streams also replay
+  # eth_getLogs. A selection attempt takes one capture, narrowed to the providers each of
+  # those methods' routes allows, for every choice it makes.
+  defp backfill_capture(profile, chain_id, methods),
+    do: profile |> Selection.capture(chain_id) |> Selection.route_all(methods)
+
+  # The ranked choice, then the preferred provider. A nil ranking exclusion takes the
+  # preferred provider alone.
+  defp backfill_source(capture, preferred, excluded, ranked_exclusion) do
+    with :none <- ranked_backfill_source(capture, ranked_exclusion),
+         false <- preferred in excluded,
+         {:ok, %Channel{}} = selected <- Selection.channel(capture, preferred, :http) do
+      selected
     else
+      {:ok, %Channel{}} = selected -> selected
       _ -> {:error, :no_http_provider}
+    end
+  end
+
+  defp ranked_backfill_source({:ok, _snapshot, plan} = capture, excluded)
+       when is_list(excluded) do
+    case Selection.select_channels(plan.profile, plan.chain_id, "eth_getBlockByNumber",
+           strategy: :fastest,
+           transport: :http,
+           exclude: excluded,
+           include_half_open: false,
+           request_origin: :system,
+           limit: 1,
+           captured_selection: capture
+         ) do
+      [channel | _] -> {:ok, channel}
+      [] -> :none
+    end
+  end
+
+  defp ranked_backfill_source(_capture, _excluded), do: :none
+
+  defp backfill_methods(key) do
+    case subscription_key(key) do
+      {:logs, _filter} -> ["eth_getBlockByNumber", "eth_getLogs"]
+      _new_heads -> ["eth_getBlockByNumber"]
     end
   end
 

@@ -446,26 +446,53 @@ The provider ID must match a provider configured in the profile. Health checks a
 
 This is useful for debugging, testing specific provider behavior, or implementing custom provider selection logic outside of Lasso.
 
-## Transaction providers
+## Routes
 
-When a chain declares [`transactions`](CONFIGURATION.md#transaction-providers),
-every request uses one side of its providers. Sends
-([execution classes](RPC_STANDARDS.md#execution-classes)) go only to the
-transaction providers, one at a time, and ignore head lag because a send-only
-provider may report a stale head. Reads, subscriptions and block recovery never
-use them; a subscription on a provider that becomes a transaction provider moves
-to a read provider. Every selection step, including pins and retries, works on
-that side alone. Background checks sit outside request routing: the `eth_chainId`
-identity probe still reaches every provider, and a transaction provider with a
-`ws_url` keeps its `newHeads` head subscription. Neither carries transaction
-data. `background_observations: false` on the provider disables both periodic
-checks, though a routed request to it that times out still schedules one probe
-of that upstream.
+When a chain declares [`routes` or reserved providers](CONFIGURATION.md#routes-and-reserved-providers),
+each request is narrowed once, when it is classified, to the providers its one
+route lets it reach: an `only` route's listed providers, a `prefer` route's
+listed providers and then the general pool, or the general pool when no route
+applies. A reserved provider is never in the general pool. Every later step,
+including cursors, pins, retries, the stale-route hedge, the hash lookup after a
+failed send and the retry hint, works on that set alone.
 
-Sending fails closed: when no transaction provider can take a send, the request
-fails instead of reaching another provider. `fallback: read_providers` adds a
-second phase over the profile's read providers once the transaction providers are
-exhausted, within the same deadline and dispatch budget. The two sides are never
-ranked together, and neither phase leaves the profile. Hash lookups after a
-failed send go to the upstreams that answered or may have broadcast it, in
-either phase; with none, one lookup stays in the current phase.
+Listed providers are tried in the order written, ahead of the pool, which the URL
+strategy orders. Availability tiers and learned effects still move a degraded or
+refusing provider back, and a learned refuser's last-resort reach stays inside
+the set: it never crosses an `only` route and never reaches a reserved provider.
+A provider whose declared capabilities refuse the routed method is left out.
+Sends ignore head lag because a send-only provider may report a stale head;
+circuits, transport admission and budgets still apply.
+
+Subscriptions route as `eth_subscribe` and never move to a provider outside that
+route. When a reload takes an active subscription's provider out of the route, a
+pinned subscription stops at once. An unpinned one fails over to a provider the
+route allows, and ends when no provider the route allows is configured for it.
+
+After a routing change, an unpinned subscription keeps its current source until
+a source its `eth_subscribe` route allows can take it, so delivery isn't
+interrupted. A provider the change excluded or reserved keeps serving that
+stream only while no allowed source is connected.
+
+Gap backfill for a subscription uses a source the `eth_getBlockByNumber` route
+reaches, and for a `logs` subscription the `eth_getLogs` route too. Every backfill
+read, the head height included, goes over the channel chosen for that source, so
+the replay reaches the upstream that was selected and a reserved archive needs no
+`eth_blockNumber` route. A backfill that waits out a connection admission refusal
+retries the first queued source the backfill routes still allow, and takes a fresh
+channel for it.
+
+A listed provider missing from the providers captured for a request, because the
+chain's published configuration does not hold it or its declared capabilities
+refuse the method, is reported in the route metadata's `unavailable_providers`.
+Health does not put a provider there: one with an open circuit or a rate limit is
+skipped by selection. The request fails closed when nothing it may reach can
+serve it.
+
+Background checks sit outside request routing: the `eth_chainId` identity probe
+still reaches every provider, and a reserved provider with a `ws_url` keeps its
+`newHeads` head subscription. Neither carries request data. HTTP head polls go
+through the router as a pin, so a reserved provider that no `eth_blockNumber`
+route names reports heads only over WebSocket. `background_observations: false`
+on the provider disables the periodic checks, though a routed request to it that
+times out still schedules one probe of that upstream.
