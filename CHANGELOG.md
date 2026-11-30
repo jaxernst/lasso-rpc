@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A provider with `role: reserved` gets no chain-identity probes or `newHeads` observation unless its own entry asks, as a provider with a budget below one request per second already doesn't, and no head polls are scheduled for it. A reserved provider serves only the routes that name it, so idle observation was most of its other traffic: in an 8 s idle run at `chain_identity_interval_ms: 5000`, it received three `eth_chainId` probes. Head polls were already refused before reaching it, since a pin outside its routes is refused. `background_observations: true` or an identity interval on its entry brings identity probes back. See [routes and reserved providers](docs/CONFIGURATION.md#routes-and-reserved-providers).
+- A provider with `role: reserved` gets no head polls, chain-identity probes or `newHeads` observation unless its own entry asks, the rule a provider with a budget below one request per second already follows, and the same entry settings bring that work back. A reserved provider serves only the routes that name it, so idle observation was most of its other traffic: in an 8 s idle run at `chain_identity_interval_ms: 5000`, it received three `eth_chainId` probes. HTTP head polls still reach it only when an `eth_blockNumber` route names it. See [routes and reserved providers](docs/CONFIGURATION.md#routes-and-reserved-providers).
 
 ## [0.12.0] - 2026-11-30
 

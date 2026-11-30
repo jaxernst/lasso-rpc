@@ -622,10 +622,11 @@ chains:
 - A reserved provider serves only the routes that name it. Every other provider
   is in the general pool, which serves requests no route covers.
 - A reserved provider gets no head polls, chain-identity probes or `newHeads`
-  observation, whatever the chain's `monitoring` defaults say. Its height comes
-  from the head reads routed to it. `background_observations: true` or an
-  identity interval on its entry brings identity probes back; head polls are
-  pinned reads outside its routes, so it never takes them.
+  observation, whatever the chain's `monitoring` defaults say, and its height
+  comes from the head reads routed to it. Settings on its own entry bring work
+  back as for a [small request budget](#small-request-budgets). HTTP head polls
+  go through the router as a pin, so they reach a reserved provider only when an
+  `eth_blockNumber` route names it; a `newHeads` subscription does not need one.
 - A provider whose declared capabilities refuse a routed request is never sent
   it, and a learned refusal only moves it back.
 

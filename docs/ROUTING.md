@@ -489,10 +489,12 @@ Health does not put a provider there: one with an open circuit or a rate limit i
 skipped by selection. The request fails closed when nothing it may reach can
 serve it.
 
-Background checks sit outside request routing: the `eth_chainId` identity probe
-still reaches every provider, and a reserved provider with a `ws_url` keeps its
-`newHeads` head subscription. Neither carries request data. HTTP head polls go
-through the router as a pin, so a reserved provider that no `eth_blockNumber`
-route names reports heads only over WebSocket. `background_observations: false`
-on the provider disables the periodic checks, though a routed request to it that
-times out still schedules one probe of that upstream.
+A reserved provider gets no background observation unless its own entry asks:
+no `eth_chainId` identity probes, `newHeads` subscription or HTTP head polls,
+whatever the chain's `monitoring` defaults say. Its entry brings that work back
+as for a [small request budget](CONFIGURATION.md#small-request-budgets). Identity
+probes and a `newHeads` subscription sit outside request routing and carry no
+request data. HTTP head polls go through the router as a pin, so even when asked
+for they reach a reserved provider only when an `eth_blockNumber` route names
+it. A routed request to it that times out still schedules one probe of that
+upstream.
