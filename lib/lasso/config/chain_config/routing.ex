@@ -37,7 +37,7 @@ defmodule Lasso.Config.ChainConfig.Routing do
   def from_chain(chain_data, providers) do
     reserved = for %{"role" => "reserved", "id" => id} <- chain_data["providers"] || [], do: id
 
-    with {:ok, routes} <- routes(chain_data["routes"] || %{}) do
+    with {:ok, routes} <- routes(Map.get(chain_data, "routes", %{})) do
       routing = nonempty(%__MODULE__{reserved: reserved, routes: routes})
 
       case validate(routing, providers) do

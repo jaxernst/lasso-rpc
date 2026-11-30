@@ -1584,8 +1584,20 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
+  # An active source the eth_subscribe route no longer reaches loses its authority to serve:
+  # it fails over to a source the route allows, or ends when none is configured for the
+  # entry. It keeps serving only while it is still configured and a replacement is not yet
+  # available.
   defp reconcile_read_membership(state) do
-    members = Selection.providers(subscription_capture(state.profile, state.chain_id))
+    case Selection.capture(state.profile, state.chain_id) do
+      {:ok, _, _} = capture -> reconcile_read_membership(state, capture)
+      _unavailable -> state
+    end
+  end
+
+  defp reconcile_read_membership(state, capture) do
+    profile_ids = MapSet.new(Selection.providers(capture), & &1.id)
+    members = Selection.providers(Selection.route(capture, "eth_subscribe"))
 
     Enum.reduce(state.keys, state, fn {key, entry}, acc ->
       if entry.status == :active and
@@ -1593,13 +1605,23 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
              members,
              &(&1.id == entry.primary_provider_id and &1.instance_id == entry.instance_id)
            ) do
-        case pick_next_provider(acc, key, entry.primary_provider_id) do
-          nil ->
-            schedule_membership_reconciliation(acc)
+        configured =
+          for provider <- members,
+              :ws in provider.transports,
+              entry.provider_constraint in [nil, provider.id],
+              entry.subscription_key != {:newHeads} or provider.subscribe_new_heads,
+              do: provider.id
 
-          replacement ->
-            dispatch_failover(acc, key, entry.primary_provider_id, replacement)
-        end
+        primary_configured? =
+          configured != [] and MapSet.member?(profile_ids, entry.primary_provider_id)
+
+        replacement =
+          pick_next_provider(acc, key, entry.primary_provider_id) ||
+            if(not primary_configured?, do: List.first(configured))
+
+        if replacement || not primary_configured?,
+          do: dispatch_failover(acc, key, entry.primary_provider_id, replacement),
+          else: schedule_membership_reconciliation(acc)
       else
         acc
       end

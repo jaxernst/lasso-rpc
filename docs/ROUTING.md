@@ -464,8 +464,11 @@ A provider whose declared capabilities refuse the routed method is left out.
 Sends ignore head lag because a send-only provider may report a stale head;
 circuits, transport admission and budgets still apply.
 
-Subscriptions route as `eth_subscribe`, and a subscription on a provider that
-becomes reserved moves to the general pool. Gap backfill for a subscription uses
+Subscriptions route as `eth_subscribe`. When a reload takes an active
+subscription's provider out of that route, the provider stops serving it at once:
+the subscription fails over to a provider the route allows, or ends when it was
+pinned to that provider or no provider the route allows is configured for it. It
+never falls back outside the route. Gap backfill for a subscription uses
 a source the `eth_getBlockByNumber` route reaches, and for a `logs` subscription
 the `eth_getLogs` route too. A listed provider that is not ready is reported in
 the route metadata's `unavailable_providers`; the request fails closed when

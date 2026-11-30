@@ -1,5 +1,6 @@
 defmodule Lasso.Test.Harness.RoutesTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Streaming.UpstreamSubscriptionPool, as: Pool
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
@@ -60,7 +61,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
   end
 
   test "a learned refuser's last-resort reach never crosses an only route or reaches a reserved provider" do
-    world(~w(listed outside spare), fn tenant,
+    world(~w(listed spare outside), fn tenant,
                                        %{
                                          "listed" => listed,
                                          "outside" => outside,
@@ -68,14 +69,13 @@ defmodule Lasso.Test.Harness.RoutesTest do
                                        } = fleets ->
       learn(tenant, outside, "eth_getCode")
       learn(tenant, spare, "eth_getCode")
-      Fleet.script(outside, "eth_getCode", [], {:answer, "0x11"})
-      Fleet.script(spare, "eth_getCode", [], {:answer, "0x11"})
       Fleet.script(listed, "eth_getCode", [], @unavailable)
+      Fleet.script(spare, "eth_getCode", [], {:answer, "0x11"})
+      Fleet.script(outside, "eth_getCode", [], {:answer, "0x11"})
 
-      # With no route, the learned refusers are the read's last resort.
-      {response, sends} = call(tenant, fleets, "eth_getCode", balance())
-      assert %{"result" => "0x11"} = response
-      assert "listed" in sends
+      # With no route, the learned refusers are the read's last resort, spare first by priority.
+      assert {%{"result" => "0x11"}, ["listed", "spare"]} =
+               call(tenant, fleets, "eth_getCode", balance())
 
       route!(
         tenant,
@@ -86,8 +86,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
       assert {%{"error" => _}, ["listed"]} = call(tenant, fleets, "eth_getCode", balance())
 
-      # Without the method route, the reserved refuser stays out and the pool's refuser is
-      # the last resort.
+      # With no route for the read, spare is reserved for sends alone. The last resort that
+      # reached it first above now reaches outside: spare is out of the narrowed set.
       route!(tenant, fleets, %{"sends" => %{"only" => ["spare"]}}, ["spare"])
 
       assert {%{"result" => "0x11"}, ["listed", "outside"]} =
@@ -105,7 +105,10 @@ defmodule Lasso.Test.Harness.RoutesTest do
              "which this chain does not have"},
             {%{"paid" => blocked}, %{"eth_getLogs" => %{"only" => ["paid"]}},
              "routes.eth_getLogs.only", "declares that it refuses eth_getLogs"},
+            {%{"paid" => mempool_refuser()}, %{"eth_callBundle" => %{"only" => ["paid"]}},
+             "routes.eth_callBundle.only", "declares that it refuses eth_callBundle"},
             {%{}, %{"reads" => %{"only" => ["paid"]}}, "routes.reads", "is not a route key"},
+            {%{}, false, "routes", "must be a mapping"},
             {%{"own" => %{"role" => "backup"}}, %{}, "role", ""}
           ] do
         reason =
@@ -119,6 +122,100 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
         assert {%{"result" => "0x10"}, ["own"]} =
                  call(tenant, fleets, "eth_getBalance", balance())
+      end
+    end)
+  end
+
+  test "each batch entry takes its own route" do
+    world(~w(own paid), fn tenant, %{"own" => own, "paid" => paid} = fleets ->
+      route!(tenant, fleets, %{"eth_getLogs" => %{"only" => ["paid"]}})
+      Fleet.script(paid, "eth_getLogs", [], {:answer, []})
+      Fleet.script(own, "eth_call", [], {:answer, "0x02"})
+      before = cursors(fleets)
+
+      response =
+        batch(tenant, [{"eth_getLogs", logs()}, {"eth_call", [%{"to" => address()}, "latest"]}])
+
+      assert Enum.sort_by(response, & &1["id"]) |> Enum.map(& &1["result"]) == [[], "0x02"]
+      assert reached(fleets, before, "eth_getLogs") == ["paid"]
+      assert reached(fleets, before, "eth_call") == ["own"]
+    end)
+  end
+
+  test "a provider declaring mempool unsupported is never sent a routed bundle simulation" do
+    world(~w(node paid relay), fn tenant, %{"relay" => relay} = fleets ->
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{"node" => mempool_refuser(), "relay" => %{"role" => "reserved"}},
+        chain: %{"routes" => %{"sends" => %{"prefer" => ["relay"]}}}
+      )
+
+      Fleet.script(relay, "eth_callBundle", [], @unavailable)
+      params = [%{"txs" => ["0x02f86c01"], "blockNumber" => "0x1"}]
+
+      assert {%{"result" => "0x10"}, ["paid", "relay"]} =
+               call(tenant, fleets, "eth_callBundle", params)
+
+      # A sends route is checked against eth_sendRawTransaction, so a relay that refuses only
+      # bundle simulations or the trace API still loads.
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: %{
+          "relay" => %{
+            "role" => "reserved",
+            "capabilities" => %{
+              "unsupported_categories" => ["trace"],
+              "unsupported_methods" => ["eth_callBundle"]
+            }
+          }
+        },
+        chain: %{"routes" => %{"sends" => %{"only" => ["relay"]}}}
+      )
+    end)
+  end
+
+  test "a pinned subscription stops serving once a reload takes its provider out of the eth_subscribe route" do
+    world(~w(own paid), fn tenant, %{"paid" => paid} = fleets ->
+      ws = subscribable(tenant, fleets)
+      wire = wire!(tenant, "provider/paid")
+
+      try do
+        {subscription, upstream} = subscribe!(wire, paid)
+        Fleet.notify(upstream, head(1000))
+        assert_head(wire, subscription, 1000)
+
+        reserve_for_sends!(tenant, fleets, ws, "paid")
+        await_not_serving(tenant, "paid")
+
+        Fleet.notify(upstream, head(1001))
+        refute 1001 in heads(wire, subscription)
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "an unpinned subscription fails over to a source the route allows when its provider is reserved" do
+    world(~w(paid own), fn tenant, %{"paid" => paid, "own" => own} = fleets ->
+      ws = subscribable(tenant, fleets)
+      wire = wire!(tenant, "priority")
+
+      try do
+        {subscription, upstream} = subscribe!(wire, paid)
+        Fleet.notify(upstream, head(1000))
+        assert_head(wire, subscription, 1000)
+
+        completed = Settle.listen([:lasso, :subs, :failover, :completed])
+        reserve_for_sends!(tenant, fleets, ws, "paid")
+        replacement = upstream_subscription(own)
+        Settle.event(completed, &(&1.chain_id == 31_337 and &1.key == "{:newHeads}"))
+        await_not_serving(tenant, "paid")
+
+        Fleet.notify(upstream, head(1002))
+        Fleet.notify(replacement, head(1001))
+        received = heads(wire, subscription)
+        assert 1001 in received
+        refute 1002 in received
+      after
+        Rpc.close!(wire)
       end
     end)
   end
@@ -198,6 +295,131 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
     {response.body, sends |> Enum.map(& &1.fleet) |> Enum.sort()}
   end
+
+  defp subscribable(tenant, fleets) do
+    for fleet <- fleets.ordered do
+      Fleet.script(fleet, "eth_getBlockByNumber", [], {:answer, head(1000)})
+      Fleet.script(fleet, "eth_blockNumber", [], {:answer, "0x3e8"})
+    end
+
+    ws =
+      Map.new(fleets.ordered, &{&1.name, %{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}})
+
+    Tenant.replace!(tenant, fleets.ordered, providers: ws)
+    ws
+  end
+
+  defp reserve_for_sends!(tenant, fleets, ws, name) do
+    Tenant.replace!(tenant, fleets.ordered,
+      providers: Map.update!(ws, name, &Map.put(&1, "role", "reserved")),
+      chain: %{"routes" => %{"sends" => %{"only" => [name]}}}
+    )
+  end
+
+  defp wire!(tenant, path) do
+    uri = %{
+      URI.parse(tenant.rpc_url)
+      | scheme: "ws",
+        path: "/ws/rpc/profile/#{tenant.profile}/#{path}/31337",
+        query: nil
+    }
+
+    Rpc.wire!(URI.to_string(uri))
+  end
+
+  defp subscribe!(wire, fleet) do
+    Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+    ref = wire.reference
+    assert_receive {:rpc_frame, ^ref, {:text, bytes}}, 5_000
+    {Jason.decode!(bytes)["result"], upstream_subscription(fleet)}
+  end
+
+  defp upstream_subscription(fleet) do
+    Settle.await("#{fleet.name} upstream subscription", fn ->
+      case Enum.find(Fleet.drain(fleet), &(&1.request["method"] == "eth_subscribe")) do
+        nil -> :pending
+        report -> {:ok, report}
+      end
+    end)
+  end
+
+  # Joins the pool's membership reconciliation after a reload.
+  defp await_not_serving(tenant, name) do
+    Settle.await("#{name} no longer serves a subscription", fn ->
+      pool = :sys.get_state(Pool.via(tenant.profile, 31_337))
+
+      if Enum.any?(
+           Map.values(pool.keys),
+           &(&1.status == :active and &1.primary_provider_id == name)
+         ),
+         do: :pending,
+         else: {:ok, :settled}
+    end)
+  end
+
+  defp head(height) do
+    hex = fn n -> "0x" <> String.pad_leading(Integer.to_string(n, 16), 64, "0") end
+
+    %{
+      "number" => "0x" <> Integer.to_string(height, 16),
+      "hash" => hex.(height),
+      "parentHash" => hex.(height - 1),
+      "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+    }
+  end
+
+  defp assert_head(wire, subscription, height),
+    do: assert(height in heads(wire, subscription, height))
+
+  # The heights delivered on `subscription` within a second, or until `height` arrives.
+  defp heads(wire, subscription, height \\ nil, acc \\ []) do
+    ref = wire.reference
+
+    receive do
+      {:rpc_frame, ^ref, {:text, bytes}} ->
+        case Jason.decode!(bytes) do
+          %{"params" => %{"subscription" => ^subscription, "result" => %{"number" => number}}} ->
+            observed = String.to_integer(String.replace_prefix(number, "0x", ""), 16)
+
+            if observed == height,
+              do: [observed | acc],
+              else: heads(wire, subscription, height, [observed | acc])
+
+          _other ->
+            heads(wire, subscription, height, acc)
+        end
+    after
+      1_000 -> acc
+    end
+  end
+
+  defp batch(tenant, entries) do
+    body =
+      for {{method, params}, id} <- Enum.with_index(entries),
+          do: %{jsonrpc: "2.0", id: id, method: method, params: params}
+
+    {:ok, response} =
+      Finch.build(
+        :post,
+        tenant.rpc_url,
+        [{"content-type", "application/json"}],
+        Jason.encode!(body)
+      )
+      |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
+
+    Jason.decode!(response.body)
+  end
+
+  defp cursors(fleets), do: Enum.map(fleets.ordered, &length(Fleet.drain(&1)))
+
+  defp reached(fleets, cursors, method) do
+    for {fleet, cursor} <- Enum.zip(fleets.ordered, cursors),
+        report <- fleet |> Fleet.drain() |> Enum.drop(cursor),
+        report.request["method"] == method,
+        do: fleet.name
+  end
+
+  defp mempool_refuser, do: %{"capabilities" => %{"unsupported_categories" => ["mempool"]}}
 
   defp balance, do: [address(), "latest"]
   defp logs, do: [%{"fromBlock" => "0x1", "toBlock" => "0x2", "address" => address()}]

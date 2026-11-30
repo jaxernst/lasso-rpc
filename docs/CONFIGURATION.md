@@ -624,12 +624,18 @@ chains:
 - A provider whose declared capabilities refuse a routed request is never sent
   it, and a learned refusal only moves it back.
 
-A load or reload fails, naming the field, on an unknown route key, an empty
+A load or reload fails, naming the field, on a `routes` value that is not a
+mapping, an unknown route key, an empty
 list, a provider named twice, a route with both `only` and `prefer`, a `role`
 other than `reserved`, a route naming a provider the chain does not have or one
 whose declared capabilities refuse the route's requests, and a reserved
-provider no route names, which would serve nothing. The last valid
-configuration keeps serving.
+provider no route names, which would serve nothing.
+
+That refusal covers the whole load, not one chain. At startup, a misspelled
+provider ID in one route stops every profile from loading, including chains
+and profiles that are valid, and Lasso does not start. A hot reload with the
+same mistake fails and keeps the current configuration serving. Check a
+changed profile with a reload before restarting on it.
 
 To keep signed transactions on private relays, reserve them and route `sends`
 to them, as in [the private-send example](../config/examples/private-sends.yml):
