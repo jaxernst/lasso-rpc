@@ -66,22 +66,33 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   integer `burst` of at most a million that defaults to the rate rounded up.
   """
   @spec normalize_budget(term()) :: budget_config() | nil
-  def normalize_budget(nil), do: nil
+  def normalize_budget(value) do
+    case read_budget(value) do
+      {:ok, budget} -> budget
+      {:error, reason} -> raise ArgumentError, reason
+    end
+  end
 
-  def normalize_budget(value) when is_map(value) do
+  @doc """
+  Reads a `request_budget` as `normalize_budget/1` does, returning the reason instead of
+  raising when it is malformed.
+  """
+  @spec read_budget(term()) :: {:ok, budget_config() | nil} | {:error, String.t()}
+  def read_budget(nil), do: {:ok, nil}
+
+  def read_budget(value) when is_map(value) and not is_struct(value) do
     rate = Map.get(value, :requests_per_second, Map.get(value, "requests_per_second"))
     burst = Map.get(value, :burst, Map.get(value, "burst", default_burst(rate)))
 
-    unless Enum.all?(Map.keys(value), &(&1 in @budget_keys)) and budget_rate?(rate) and
-             budget_burst?(burst) do
-      raise ArgumentError,
-            "request_budget requires a requests_per_second from 1/86400 to 1000000 and an integer burst from 1 to 1000000"
-    end
-
-    %{requests_per_second: rate, burst: burst}
+    if Enum.all?(Map.keys(value), &(&1 in @budget_keys)) and budget_rate?(rate) and
+         budget_burst?(burst),
+       do: {:ok, %{requests_per_second: rate, burst: burst}},
+       else:
+         {:error,
+          "request_budget requires a requests_per_second from 1/86400 to 1000000 and an integer burst from 1 to 1000000"}
   end
 
-  def normalize_budget(_), do: raise(ArgumentError, "request_budget must be a mapping")
+  def read_budget(_), do: {:error, "request_budget must be a mapping"}
 
   @doc false
   @spec budget_rate?(term()) :: boolean()

@@ -334,8 +334,9 @@ defmodule Lasso.Providers do
   defp stored_provider_attrs(provider),
     do: Map.reject(provider, fn {_key, value} -> is_nil(value) end)
 
+  # A key that is neither an atom nor a string stays as given, so the schema refuses it.
   defp stringify(map) when is_map(map) and not is_struct(map),
-    do: Map.new(map, fn {key, value} -> {to_string(key), stringify(value)} end)
+    do: Map.new(map, fn {key, value} -> {stringify_key(key), stringify(value)} end)
 
   defp stringify(list) when is_list(list), do: Enum.map(list, &stringify/1)
 
@@ -343,6 +344,9 @@ defmodule Lasso.Providers do
     do: Atom.to_string(value)
 
   defp stringify(value), do: value
+
+  defp stringify_key(key) when is_atom(key) or is_binary(key), do: to_string(key)
+  defp stringify_key(key), do: key
 
   defp check_not_duplicate(profile, chain_name, provider_id) do
     case get_provider(profile, chain_name, provider_id) do

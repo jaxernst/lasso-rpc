@@ -32,7 +32,7 @@ defmodule Lasso.Config.ConfigStore do
   require Logger
 
   alias Lasso.Config.Backend
-  alias Lasso.Config.{ChainAlias, ChainConfig}
+  alias Lasso.Config.{ChainAlias, ChainConfig, FileSchema}
   alias Lasso.Config.ChainConfig.Provider
   alias Lasso.Config.ConfigStore.Owner
   alias Lasso.Config.ProfileMeta
@@ -821,7 +821,7 @@ defmodule Lasso.Config.ConfigStore do
 
       {:error, :not_found} ->
         validation =
-          with {:ok, chain_config} <- normalize_runtime_chain(chain_id, chain_attrs),
+          with {:ok, chain_config} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
                :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config),
                :ok <- validate_provider_headers(chain_config.providers),
                do: {:ok, chain_config}
@@ -860,16 +860,24 @@ defmodule Lasso.Config.ConfigStore do
         state
       ) do
     with {:ok, chain_config} <- get_chain(profile_id, chain_id),
+         index = length(chain_config.providers) + 1,
+         :ok <-
+           FileSchema.validate_provider_shape(
+             provider_attrs,
+             profile_id,
+             chain_id,
+             index
+           ),
          provider_config <- normalize_provider_config(provider_attrs),
          :ok <- validate_provider_not_exists(chain_config, provider_config.id),
          updated_chain <- add_provider_to_chain(chain_config, provider_config),
          :ok <- ChainConfig.validate_no_unresolved_placeholders(updated_chain),
          :ok <-
-           Lasso.Config.FileSchema.validate_provider(
+           FileSchema.validate_provider(
              provider_config,
              profile_id,
              chain_id,
-             length(chain_config.providers) + 1
+             index
            ),
          :ok <- validate_provider_chain_candidate(profile_id, chain_id, updated_chain) do
       update_chain_in_profile(profile_id, chain_id, updated_chain)
@@ -1726,7 +1734,32 @@ defmodule Lasso.Config.ConfigStore do
 
   # A runtime chain writes `routes` and each provider's `role` as a profile file does, and its
   # routing is checked and built as a file's is.
-  defp normalize_runtime_chain(chain_id, attrs) do
+  defp normalize_runtime_chain(profile_id, chain_id, attrs) do
+    with :ok <- validate_runtime_providers(profile_id, chain_id, attrs) do
+      build_runtime_chain(chain_id, attrs)
+    end
+  end
+
+  defp validate_runtime_providers(profile_id, chain_id, attrs) do
+    case Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
+      providers when is_list(providers) ->
+        providers
+        |> Enum.with_index(1)
+        |> Enum.find_value(:ok, fn {provider, index} ->
+          case FileSchema.validate_provider_shape(provider, profile_id, chain_id, index) do
+            :ok -> nil
+            error -> error
+          end
+        end)
+
+      _providers ->
+        {:error,
+         {:invalid_profile_config, "profile.#{profile_id}.chains.#{chain_id}.providers",
+          "expected list"}}
+    end
+  end
+
+  defp build_runtime_chain(chain_id, attrs) do
     chain_config = normalize_chain_config(chain_id, attrs)
 
     chain =
@@ -1741,7 +1774,7 @@ defmodule Lasso.Config.ConfigStore do
           end
       })
 
-    with :ok <- Lasso.Config.FileSchema.validate_routes(chain),
+    with :ok <- FileSchema.validate_routes(chain),
          {:ok, routing} <- ChainConfig.Routing.from_chain(chain, chain_config.providers) do
       {:ok, %{chain_config | routing: routing}}
     else
