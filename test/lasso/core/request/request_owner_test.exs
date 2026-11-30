@@ -618,6 +618,59 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     assert %AttemptTerminal.Deadline{} = outcome.fact
   end
 
+  # The cutoff closes the attempt without draining the mailbox, so a completion
+  # stamped before D but queued behind the marker loses to the deadline.
+  @tag :manual_clock
+  test "a completion stamped before D but queued behind the cutoff marker is expired",
+       %{manual_clock: clock} do
+    test_pid = self()
+
+    owner =
+      spawn(fn ->
+        Process.put(:request_test_clock, clock)
+        :erlang.trace(self(), true, [:call, {:tracer, test_pid}])
+        deadline_us = deadline_after(100)
+
+        outcome =
+          RequestOwner.execute(identity(), deadline_us, fn ->
+            send(test_pid, {:transport_waiting, self(), deadline_us})
+            assert_receive :complete, 1_000
+            success_terminal(AttemptProtocol.context())
+            {:ok, :timely}
+          end)
+
+        send(test_pid, {:owner_outcome, outcome})
+      end)
+
+    assert_receive {:transport_waiting, task, deadline_us}, 1_000
+    assert :erlang.suspend_process(owner)
+
+    assert_receive {:trace, ^owner, :call,
+                    {:erlang, :send_after, [_delay, ^owner, marker, _opts]}},
+                   1_000
+
+    send(owner, marker)
+    send(task, :complete)
+
+    await_mailbox(owner, fn messages ->
+      Enum.any?(
+        messages,
+        &match?(
+          {_task_ref, %RequestOwner.AttemptCompletion{completed_at_us: stamp}}
+          when stamp < deadline_us,
+          &1
+        )
+      )
+    end)
+
+    :atomics.put(elem(clock, 0), 1, deadline_us)
+    assert :erlang.resume_process(owner)
+
+    assert_receive {:owner_outcome, outcome}, 1_000
+    assert outcome.result == {:error, :deadline_expired}
+    assert %AttemptTerminal.Deadline{} = outcome.fact
+  end
+
   test "a caller already down prevents transport task creation" do
     test_pid = self()
     caller = spawn(fn -> :ok end)
