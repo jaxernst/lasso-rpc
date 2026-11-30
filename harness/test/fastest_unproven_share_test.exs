@@ -138,9 +138,20 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
       assert request_sends(stale) == 0
 
-      assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
-      assert await_hedges(tenant, {stale.name, :http}, 1)[{stale.name, :http}].window == 1
-      assert request_sends(stale) == 1
+      # The refused hedge's task hands the window back after admission counts the refusal, so
+      # a read can still find it held for a moment. A later read takes it well inside the
+      # five-minute window a sent hedge would hold. Once that hedge measures the stale
+      # upstream, client reads may go to it too, so the hedge count is what proves one send.
+      Settle.await("a later read hedges the stale upstream", fn ->
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+        case hedges!(tenant)[{stale.name, :http}] do
+          %{window: 1} -> {:ok, :hedged}
+          _ -> {:error, :waiting}
+        end
+      end)
+
+      assert %{window: 1, total: 1} = hedges!(tenant)[{stale.name, :http}]
     end)
   end
 
