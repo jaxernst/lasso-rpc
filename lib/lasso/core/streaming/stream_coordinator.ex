@@ -1641,16 +1641,23 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         backfill_methods(state.key)
       )
 
+    # A queued source may have left the backfill routes since it was queued, so the delayed
+    # retry takes the first one they still allow.
     {selection, delayed?} =
       case {selection, retries} do
-        {{:error, :no_http_provider}, [provider_id | _]} ->
-          {pick_backfill_http_provider(
-             state.profile,
-             state.chain_id,
-             provider_id,
-             [],
-             backfill_methods(state.key)
-           ), true}
+        {{:error, :no_http_provider}, [_ | _]} ->
+          {Enum.find_value(retries, selection, fn provider_id ->
+             case pick_backfill_http_provider(
+                    state.profile,
+                    state.chain_id,
+                    provider_id,
+                    [],
+                    backfill_methods(state.key)
+                  ) do
+               {:ok, _channel} = selected -> selected
+               {:error, :no_http_provider} -> nil
+             end
+           end), true}
 
         _ ->
           {selection, false}

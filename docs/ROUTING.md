@@ -478,7 +478,9 @@ Gap backfill for a subscription uses a source the `eth_getBlockByNumber` route
 reaches, and for a `logs` subscription the `eth_getLogs` route too. Every backfill
 read, the head height included, goes over the channel chosen for that source, so
 the replay reaches the upstream that was selected and a reserved archive needs no
-`eth_blockNumber` route.
+`eth_blockNumber` route. A backfill that waits out a connection admission refusal
+retries the first queued source the backfill routes still allow, and takes a fresh
+channel for it.
 
 A listed provider missing from the providers captured for a request, because the
 chain's published configuration does not hold it or its declared capabilities

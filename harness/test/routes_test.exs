@@ -345,6 +345,69 @@ defmodule Lasso.Test.Harness.RoutesTest do
     end)
   end
 
+  test "a delayed backfill retry takes the first queued source the backfill routes still allow" do
+    world(~w(paid own archive mirror), fn tenant, %{"paid" => paid, "own" => own} = fleets ->
+      sources = [fleets["archive"], fleets["mirror"]]
+
+      for fleet <- fleets.ordered do
+        Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block/1})
+        Fleet.script(fleet, "eth_blockNumber", [], {:answer, "0x3e8"})
+      end
+
+      ws =
+        Map.new([paid, own], &{&1.name, %{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}})
+
+      backfill = &%{"eth_getBlockByNumber" => %{"only" => &1}}
+
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: ws,
+        chain: %{"routes" => backfill.(~w(archive mirror))}
+      )
+
+      wire = wire!(tenant, "priority")
+
+      try do
+        {subscription, upstream} = subscribe!(wire, paid)
+        Fleet.notify(upstream, head(1000))
+        assert_head(wire, subscription, 1000)
+
+        Fleet.script(own, "eth_blockNumber", [], {:answer, "0x3e9"})
+
+        for fleet <- sources,
+            do: Fleet.script(fleet, "eth_blockNumber", [{:hold, :head}], {:answer, "0x3e9"})
+
+        completed = Settle.listen([:lasso, :subs, :failover, :completed])
+        reserved = Map.update!(ws, "paid", &Map.put(&1, "role", "reserved"))
+        sends = %{"sends" => %{"only" => ["paid"]}}
+
+        Tenant.replace!(tenant, fleets.ordered,
+          providers: reserved,
+          chain: %{"routes" => Map.merge(sends, backfill.(~w(archive mirror)))}
+        )
+
+        # The first source's blocks are refused at connection admission, which queues it, and
+        # the retry moves to the other source.
+        first = held_head(sources)
+        refuse_connections!(tenant, first)
+        [second] = sources -- [first]
+        ^second = held_head([second])
+
+        # The queued first source leaves the backfill route, and the second is refused too.
+        Tenant.replace!(tenant, fleets.ordered,
+          providers: reserved,
+          chain: %{"routes" => Map.merge(sends, backfill.([second.name]))}
+        )
+
+        refuse_connections!(tenant, second)
+        upstream_subscription(own)
+        Settle.event(completed, &(&1.chain_id == 31_337 and &1.key == "{:newHeads}"), 10_000)
+        assert_head(wire, subscription, 1001)
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
   test "a chain transactions block is refused with the route that replaces it" do
     world(~w(own relay), fn tenant, fleets ->
       reason =
@@ -440,6 +503,38 @@ defmodule Lasso.Test.Harness.RoutesTest do
       chain: %{"routes" => %{"sends" => %{"only" => [name]}}}
     )
   end
+
+  # Only the backfill sources hold their head read, so the hold names the source reached.
+  defp held_head(fleets) do
+    receive do
+      {:fleet, pid, %{action: {:hold, :head}}} -> Enum.find(fleets, &(&1.pid == pid))
+    after
+      5_000 -> flunk("no backfill head read reached #{Enum.map_join(fleets, ", ", & &1.name)}")
+    end
+  end
+
+  # Opens the source's HTTP circuit with connection failures while its backfill head read is
+  # held, then answers the read, so the source's next backfill request meets the open circuit.
+  defp refuse_connections!(tenant, fleet) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+    breaker = {instance, :http}
+    pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+    :ok = Fleet.suspend_listener(fleet)
+
+    Settle.await("#{fleet.name} connection circuit open", fn ->
+      Rpc.call(pinned, "web3_clientVersion")
+
+      if Lasso.Core.Support.CircuitBreaker.get_state(breaker).state == :open,
+        do: {:ok, :open},
+        else: :pending
+    end)
+
+    :ok = Fleet.resume_listener(fleet)
+    :ok = Fleet.release(fleet, :head, {:answer, "0x3e9"})
+  end
+
+  defp block(%{"params" => ["0x" <> number | _]}),
+    do: {:answer, head(String.to_integer(number, 16))}
 
   defp wire!(tenant, path) do
     uri = %{
