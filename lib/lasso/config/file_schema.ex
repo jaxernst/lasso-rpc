@@ -199,11 +199,11 @@ defmodule Lasso.Config.FileSchema do
     Enum.each(value, fn {key, field} ->
       case Map.fetch(schema, key) do
         {:ok, type} ->
-          validate!(field, type, path <> ".#{key}")
+          validate!(field, type, key_path(path, key))
 
         :error ->
           invalid!(
-            path <> ".#{key}",
+            key_path(path, key),
             "unsupported field; expected one of #{Enum.join(Enum.sort(Map.keys(schema)), ", ")}"
           )
       end
@@ -225,8 +225,8 @@ defmodule Lasso.Config.FileSchema do
   # registry; `ChainConfig.Routing` checks each route against the chain's providers.
   defp validate!(value, {:routes, entry}, path) when is_map(value) and not is_struct(value) do
     Enum.each(value, fn {key, route} ->
-      if reason = ChainConfig.Routing.key_error(key), do: invalid!(path <> ".#{key}", reason)
-      validate!(route, entry, path <> ".#{key}")
+      if reason = ChainConfig.Routing.key_error(key), do: invalid!(key_path(path, key), reason)
+      validate!(route, entry, key_path(path, key))
     end)
   end
 
@@ -365,6 +365,11 @@ defmodule Lasso.Config.FileSchema do
         invalid!(path <> ".#{field}", "expected #{expected}; found #{actual}")
     end
   end
+
+  # Runtime input can key a map with any term, so a key that is not a string is shown
+  # as one rather than interpolated.
+  defp key_path(path, key) when is_binary(key), do: path <> "." <> key
+  defp key_path(path, key), do: path <> "." <> inspect(key)
 
   defp provider_path(path, %{"id" => id}, _index) when is_binary(id),
     do: path <> ".#{Lasso.URLMask.mask_in_string(id)}"

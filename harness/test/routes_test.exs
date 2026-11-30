@@ -160,6 +160,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
       assert reason =~ "declares that it refuses eth_getLogs"
       assert {_logs, ["paid"]} = call(tenant, fleets, "eth_getLogs", logs())
 
+      store = Process.whereis(Lasso.Config.ConfigStore)
+
       # A profile update publishes built routing, so a struct the file schema never saw is
       # checked before publication and the working read keeps its provider.
       {:ok, backend} =
@@ -180,7 +182,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
               routes: %{"eth_getLogs" => {:only, ["paid", "paid"]}}
             },
             %Lasso.Config.ChainConfig.Routing{reserved: "own", routes: %{}},
-            %Lasso.Config.ChainConfig.Routing{routes: false}
+            %Lasso.Config.ChainConfig.Routing{routes: false},
+            %Lasso.Config.ChainConfig.Routing{routes: %{{:eth, :getBalance} => {:only, ["own"]}}}
           ] do
         assert {:error, reason} =
                  Lasso.Config.ConfigStore.update_profile(%{
@@ -196,8 +199,6 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
       chain_id = 900_000 + System.unique_integer([:positive])
 
-      store = Process.whereis(Lasso.Config.ConfigStore)
-
       relay = %{id: "relay", url: "http://127.0.0.1:9/relay", role: "reserved"}
       node = %{id: "node", url: "http://127.0.0.1:9/node"}
 
@@ -207,7 +208,9 @@ defmodule Lasso.Test.Harness.RoutesTest do
             {[node, relay], %{"sends" => %{"only" => ["missing"]}}},
             {[node, relay], %{}},
             {[node, %{relay | role: "archive"}], %{"sends" => %{"only" => ["relay"]}}},
-            {[node, %{relay | role: false}], %{"sends" => %{"only" => ["relay"]}}}
+            {[node, %{relay | role: false}], %{"sends" => %{"only" => ["relay"]}}},
+            {[node, relay], %{{:eth, :getBalance} => %{"only" => ["node"]}}},
+            {[node, relay], %{"sends" => %{{:only} => ["relay"]}}}
           ] do
         assert {:error, {:invalid_routing, _path, _reason}} =
                  Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{

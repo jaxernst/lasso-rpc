@@ -108,9 +108,14 @@ defmodule Lasso.Config.ChainConfig.Routing do
 
   defp route_error(key, route) do
     case {key_error(key), route} do
-      {nil, {mode, ids}} when mode in [:only, :prefer] -> ids_error("routes.#{key}.#{mode}", ids)
-      {nil, _route} -> {:error, "routes.#{key}", "must set exactly one of only or prefer"}
-      {reason, _route} -> {:error, "routes.#{key}", reason}
+      {nil, {mode, ids}} when mode in [:only, :prefer] ->
+        ids_error("routes.#{key}.#{mode}", ids)
+
+      {nil, _route} ->
+        {:error, "routes.#{key}", "must set exactly one of only or prefer"}
+
+      {reason, _route} ->
+        {:error, "routes." <> if(is_binary(key), do: key, else: inspect(key)), reason}
     end
   end
 
