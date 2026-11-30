@@ -625,9 +625,8 @@ chains:
   it, and a learned refusal only moves it back.
 
 A load or reload fails, naming the field, on a `routes` value that is not a
-mapping, an unknown route key, an empty
-list, a provider named twice, a route with both `only` and `prefer`, a `role`
-other than `reserved`, a route naming a provider the chain does not have or one
+mapping, an unknown route key, a route that does not set exactly one of `only`
+and `prefer`, an empty list, a `role` other than `reserved`, a route naming a provider the chain does not have or one
 whose declared capabilities refuse the route's requests, and a reserved
 provider no route names, which would serve nothing.
 
@@ -636,6 +635,9 @@ provider ID in one route stops every profile from loading, including chains
 and profiles that are valid, and Lasso does not start. A hot reload with the
 same mistake fails and keeps the current configuration serving. Check a
 changed profile with a reload before restarting on it.
+
+Runtime provider changes and chains registered at runtime go through the same
+checks; see [runtime provider management](API_REFERENCE.md#runtime-provider-management).
 
 To keep signed transactions on private relays, reserve them and route `sends`
 to them, as in [the private-send example](../config/examples/private-sends.yml):

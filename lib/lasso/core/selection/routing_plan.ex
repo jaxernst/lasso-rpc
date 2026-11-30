@@ -80,12 +80,21 @@ defmodule Lasso.RPC.RoutingPlan do
   def general_pool(%__MODULE__{routing: nil} = plan), do: plan
   def general_pool(%__MODULE__{} = plan), do: %{project(plan, pool(plan)) | route: nil}
 
-  @doc "The provider IDs one source may use for every method in `methods`."
-  @spec reachable_ids(t(), [String.t()]) :: MapSet.t(String.t())
-  def reachable_ids(%__MODULE__{} = plan, methods) do
-    methods
-    |> Enum.map(&MapSet.new(for_request(plan, &1).providers, fn provider -> provider.id end))
-    |> Enum.reduce(&MapSet.intersection/2)
+  @doc """
+  The plan narrowed to the providers one source may use for every method in `methods`,
+  ordered by the first method's route.
+  """
+  @spec for_requests(t(), [String.t(), ...]) :: t()
+  def for_requests(%__MODULE__{} = plan, [method | others]) do
+    narrowed = for_request(plan, method)
+
+    reachable =
+      Enum.reduce(others, narrowed.providers, fn other, providers ->
+        allowed = MapSet.new(for_request(plan, other).providers, & &1.id)
+        Enum.filter(providers, &MapSet.member?(allowed, &1.id))
+      end)
+
+    project(narrowed, reachable)
   end
 
   @doc """

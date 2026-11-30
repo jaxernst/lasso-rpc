@@ -47,6 +47,7 @@ defmodule Lasso.Config.FileSchema do
          "category" => :string
        }}
   }
+  @routes {:routes, %{"only" => {:list, :string}, "prefer" => {:list, :string}}}
   @provider %{
     "id" => :slug,
     "name" => :string,
@@ -80,7 +81,7 @@ defmodule Lasso.Config.FileSchema do
     "aliases" => {:list, :string},
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
-    "routes" => :routes,
+    "routes" => @routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
     "selection" => %{"max_lag_blocks" => :retired, "archival_threshold" => :nonnegative},
@@ -220,8 +221,20 @@ defmodule Lasso.Config.FileSchema do
       do: invalid!(path, "expected one of #{inspect(values)}; found #{found(value)}")
   end
 
-  # Routes are checked against the chain's parsed providers when the chain is built.
-  defp validate!(_value, :routes, _), do: :ok
+  # Route keys are method names, so the mapping's keys are checked against the method
+  # registry; `ChainConfig.Routing` checks each route against the chain's providers.
+  defp validate!(value, {:routes, entry}, path) when is_map(value) and not is_struct(value) do
+    Enum.each(value, fn {key, route} ->
+      unless ChainConfig.Routing.key?(key),
+        do:
+          invalid!(
+            path <> ".#{key}",
+            "is not a route key: use a JSON-RPC method name Lasso knows, or sends for transaction submission"
+          )
+
+      validate!(route, entry, path <> ".#{key}")
+    end)
+  end
 
   # A retired field still loads so an upgrade never takes a profile offline; the
   # loader warns that it has no effect.
@@ -327,6 +340,19 @@ defmodule Lasso.Config.FileSchema do
     {:invalid_profile_config, _, _} = error -> {:error, error}
   end
 
+  @doc "Checks a runtime chain's routing document against the file schema for routes."
+  @spec validate_routing(term()) :: {:ok, map()} | {:error, String.t(), String.t()}
+  def validate_routing(document) when is_map(document) and not is_struct(document) do
+    document = Map.new(document, fn {key, value} -> {to_string(key), value} end)
+    validate!(document, %{"reserved" => {:list, :string}, "routes" => @routes}, "routing")
+    {:ok, document}
+  catch
+    {:invalid_profile_config, path, reason} -> {:error, path, reason}
+  end
+
+  def validate_routing(_document),
+    do: {:error, "routing", "expected a mapping of reserved and routes"}
+
   defp validate_headers!(provider, path) do
     case Lasso.Providers.ProviderHeaders.validation_detail(provider) do
       :ok ->
@@ -350,6 +376,7 @@ defmodule Lasso.Config.FileSchema do
   defp expected(:secret), do: "nonempty string"
   defp expected(:slug), do: "URL-safe identifier string"
   defp expected({:list, _}), do: "list"
+  defp expected({:routes, _}), do: "mapping keyed by method name or sends"
   defp expected(type) when is_map(type), do: "mapping"
   defp expected(type), do: to_string(type)
 

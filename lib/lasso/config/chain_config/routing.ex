@@ -25,26 +25,69 @@ defmodule Lasso.Config.ChainConfig.Routing do
 
   @groups ~w(sends)
   @modes %{"only" => :only, "prefer" => :prefer}
-  @shape "must be {only: [...]} or {prefer: [...]}"
 
   @doc """
-  Builds a YAML chain's routing from its `routes` and its providers' `role`, rejecting what
-  is malformed and what contradicts the chain's providers. Errors name the offending path
-  relative to the chain. A chain with neither routes nor reserved providers has no routing.
+  Builds a YAML chain's routing from its `routes` and its providers' `role`, after
+  `Lasso.Config.FileSchema` has checked their shape. Errors name the offending path relative
+  to the chain. A chain with neither routes nor reserved providers has no routing.
   """
   @spec from_chain(map(), [Lasso.Config.ChainConfig.Provider.t()]) ::
           {:ok, t() | nil} | {:error, String.t(), String.t()}
   def from_chain(chain_data, providers) do
     reserved = for %{"role" => "reserved", "id" => id} <- chain_data["providers"] || [], do: id
+    build(reserved, chain_data["routes"] || %{}, providers)
+  end
 
-    with {:ok, routes} <- routes(Map.get(chain_data, "routes", %{})) do
-      routing = nonempty(%__MODULE__{reserved: reserved, routes: routes})
+  @doc """
+  Builds a runtime chain's routing from its document form, `%{reserved: [...], routes: ...}`
+  with routes written as in a profile file, under the same checks as a file. Routing already
+  built, as `ConfigStore.get_chain/2` returns it, is checked against the chain's providers.
+  """
+  @spec from_document(term(), [Lasso.Config.ChainConfig.Provider.t()]) ::
+          {:ok, t() | nil} | {:error, String.t(), String.t()}
+  def from_document(nil, _providers), do: {:ok, nil}
 
-      case validate(routing, providers) do
-        :ok -> {:ok, routing}
-        error -> error
-      end
+  def from_document(%__MODULE__{} = routing, providers), do: checked(routing, providers)
+
+  def from_document(document, providers) do
+    with {:ok, document} <- Lasso.Config.FileSchema.validate_routing(document),
+         do: build(document["reserved"] || [], document["routes"] || %{}, providers)
+  end
+
+  @doc "Whether a key names a route: a JSON-RPC method Lasso knows, or `sends`."
+  @spec key?(term()) :: boolean()
+  def key?(key),
+    do:
+      key in @groups or key in MethodRegistry.all_methods() or
+        key in MethodRegistry.send_methods()
+
+  defp build(reserved, routes, providers) do
+    with {:ok, routes} <- routes(routes),
+         do: checked(%__MODULE__{reserved: Enum.uniq(reserved), routes: routes}, providers)
+  end
+
+  defp checked(routing, providers) do
+    routing = nonempty(routing)
+
+    case validate(routing, providers) do
+      :ok -> {:ok, routing}
+      error -> error
     end
+  end
+
+  defp routes(routes) do
+    Enum.reduce_while(Enum.sort(routes), {:ok, %{}}, fn {key, entry}, {:ok, acc} ->
+      case Map.to_list(entry) do
+        [{mode, [_ | _] = ids}] ->
+          {:cont, {:ok, Map.put(acc, key, {Map.fetch!(@modes, mode), Enum.uniq(ids)})}}
+
+        [{mode, []}] ->
+          {:halt, {:error, "routes.#{key}.#{mode}", "must name at least one provider"}}
+
+        _ ->
+          {:halt, {:error, "routes.#{key}", "must set exactly one of only or prefer"}}
+      end
+    end)
   end
 
   @doc """
@@ -122,72 +165,6 @@ defmodule Lasso.Config.ChainConfig.Routing do
 
   defp group(method, _class),
     do: if(method in MethodRegistry.send_methods(), do: "sends")
-
-  defp routes(routes) when is_map(routes) do
-    routes
-    |> Enum.sort()
-    |> Enum.reduce_while({:ok, %{}}, fn {key, value}, {:ok, acc} ->
-      case route_entry(to_string(key), value) do
-        {:ok, route} -> {:cont, {:ok, Map.put(acc, to_string(key), route)}}
-        error -> {:halt, error}
-      end
-    end)
-  end
-
-  defp routes(_), do: {:error, "routes", "must be a mapping keyed by method name or sends"}
-
-  defp route_entry(key, value) do
-    path = "routes." <> key
-
-    cond do
-      not route_key?(key) ->
-        {:error, path,
-         "is not a route key: use a JSON-RPC method name Lasso knows, or sends for transaction submission"}
-
-      not is_map(value) ->
-        {:error, path, @shape}
-
-      true ->
-        case Map.new(value, fn {mode, ids} -> {to_string(mode), ids} end) do
-          %{"only" => _, "prefer" => _} ->
-            {:error, path, "sets both only and prefer; a route is one or the other"}
-
-          %{} = entry when map_size(entry) == 1 ->
-            [{mode, ids}] = Map.to_list(entry)
-
-            with {:ok, mode} <- mode(mode, path),
-                 {:ok, ids} <- names(ids, "#{path}.#{mode}") do
-              {:ok, {mode, ids}}
-            end
-
-          _ ->
-            {:error, path, @shape}
-        end
-    end
-  end
-
-  defp route_key?(key),
-    do:
-      key in @groups or key in MethodRegistry.all_methods() or
-        key in MethodRegistry.send_methods()
-
-  defp mode(mode, path) do
-    case Map.fetch(@modes, mode) do
-      {:ok, mode} -> {:ok, mode}
-      :error -> {:error, path, @shape}
-    end
-  end
-
-  defp names([_ | _] = ids, path) do
-    cond do
-      not Enum.all?(ids, &is_binary/1) -> {:error, path, "must list provider names"}
-      Enum.uniq(ids) != ids -> {:error, path, "names a provider twice"}
-      true -> {:ok, ids}
-    end
-  end
-
-  defp names([], path), do: {:error, path, "must name at least one provider"}
-  defp names(_ids, path), do: {:error, path, "must list provider names"}
 
   defp nonempty(%__MODULE__{reserved: [], routes: routes}) when map_size(routes) == 0, do: nil
   defp nonempty(routing), do: routing

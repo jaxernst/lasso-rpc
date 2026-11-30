@@ -470,9 +470,15 @@ the subscription fails over to a provider the route allows, or ends when it was
 pinned to that provider or no provider the route allows is configured for it. It
 never falls back outside the route. Gap backfill for a subscription uses
 a source the `eth_getBlockByNumber` route reaches, and for a `logs` subscription
-the `eth_getLogs` route too. A listed provider that is not ready is reported in
-the route metadata's `unavailable_providers`; the request fails closed when
-nothing it may reach can serve it.
+the `eth_getLogs` route too. Backfill reads that source's head height from the
+source itself, so a reserved archive needs no `eth_blockNumber` route.
+
+A listed provider missing from the providers captured for a request, because the
+chain's published configuration does not hold it or its declared capabilities
+refuse the method, is reported in the route metadata's `unavailable_providers`.
+Health does not put a provider there: one with an open circuit or a rate limit is
+skipped by selection. The request fails closed when nothing it may reach can
+serve it.
 
 Background checks sit outside request routing: the `eth_chainId` identity probe
 still reaches every provider, and a reserved provider with a `ws_url` keeps its

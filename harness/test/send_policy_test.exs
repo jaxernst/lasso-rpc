@@ -557,7 +557,6 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       for routes <- [
             %{"sends" => %{"only" => []}},
             %{"sends" => %{"only" => ["missing"]}},
-            %{"sends" => %{"only" => [relay.name, relay.name]}},
             %{"sends" => %{"only" => [relay.name], "prefer" => [public.name]}},
             %{"sends" => %{"first" => [relay.name]}}
           ] do

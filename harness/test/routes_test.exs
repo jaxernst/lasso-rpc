@@ -108,7 +108,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
             {%{"paid" => mempool_refuser()}, %{"eth_callBundle" => %{"only" => ["paid"]}},
              "routes.eth_callBundle.only", "declares that it refuses eth_callBundle"},
             {%{}, %{"reads" => %{"only" => ["paid"]}}, "routes.reads", "is not a route key"},
-            {%{}, false, "routes", "must be a mapping"},
+            {%{}, false, "routes", "expected mapping keyed by method name or sends"},
             {%{"own" => %{"role" => "backup"}}, %{}, "role", ""}
           ] do
         reason =
@@ -122,6 +122,77 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
         assert {%{"result" => "0x10"}, ["own"]} =
                  call(tenant, fleets, "eth_getBalance", balance())
+      end
+    end)
+  end
+
+  test "runtime provider changes and runtime chains meet the checks a file meets" do
+    world(~w(own paid), fn tenant, fleets ->
+      route!(tenant, fleets, %{"eth_getLogs" => %{"only" => ["paid"]}})
+      profile = Lasso.Config.ProfileId.for_system(tenant.profile)
+
+      assert {:error, {:invalid_profile_config, path, reason}} =
+               Lasso.Providers.update_provider(
+                 profile,
+                 31_337,
+                 "paid",
+                 %{
+                   role: "reserved"
+                 },
+                 []
+               )
+
+      assert path =~ "paid.role"
+      assert reason =~ "reserve it in the chain's routing"
+
+      assert {:error, {:invalid_routing, path, reason}} =
+               Lasso.Providers.update_provider(
+                 profile,
+                 31_337,
+                 "paid",
+                 %{
+                   capabilities: %{unsupported_methods: ["eth_getLogs"]}
+                 },
+                 []
+               )
+
+      assert path =~ "routes.eth_getLogs.only"
+      assert reason =~ "declares that it refuses eth_getLogs"
+      assert {_logs, ["paid"]} = call(tenant, fleets, "eth_getLogs", logs())
+
+      chain_id = 900_000 + System.unique_integer([:positive])
+
+      providers = [
+        %{id: "node", url: "http://127.0.0.1:9/node"},
+        %{id: "relay", url: "http://127.0.0.1:9/relay"}
+      ]
+
+      for routing <- [
+            %{routes: false},
+            %{routes: %{"sends" => %{"only" => ["missing"]}}},
+            %{reserved: ["relay"]},
+            :sends
+          ] do
+        assert {:error, {:invalid_routing, _path, _reason}} =
+                 Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
+                   providers: providers,
+                   routing: routing
+                 })
+      end
+
+      routing = %{reserved: ["relay"], routes: %{"sends" => %{"only" => ["relay"]}}}
+
+      assert :ok =
+               Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
+                 providers: providers,
+                 routing: routing
+               })
+
+      try do
+        assert {:ok, %{routing: %{reserved: ["relay"], routes: %{"sends" => {:only, ["relay"]}}}}} =
+                 Lasso.Config.ConfigStore.get_chain(profile, chain_id)
+      after
+        Lasso.Config.ConfigStore.unregister_chain_runtime(profile, chain_id)
       end
     end)
   end
@@ -214,6 +285,51 @@ defmodule Lasso.Test.Harness.RoutesTest do
         received = heads(wire, subscription)
         assert 1001 in received
         refute 1002 in received
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "a failover backfills from a reserved archive whose routes leave eth_blockNumber unnamed" do
+    world(~w(paid own archive), fn tenant,
+                                   %{"paid" => paid, "own" => own, "archive" => archive} = fleets ->
+      ws = subscribable(tenant, fleets)
+
+      archived = %{
+        "eth_getBlockByNumber" => %{"only" => ["archive"]},
+        "eth_getLogs" => %{"only" => ["archive"]}
+      }
+
+      Tenant.replace!(tenant, fleets.ordered,
+        providers: Map.update!(ws, "archive", &Map.put(&1, "role", "reserved")),
+        chain: %{"routes" => archived}
+      )
+
+      wire = wire!(tenant, "priority")
+
+      try do
+        {subscription, upstream} = subscribe!(wire, paid)
+        Fleet.notify(upstream, head(1000))
+        assert_head(wire, subscription, 1000)
+        Fleet.drain(archive)
+
+        completed = Settle.listen([:lasso, :subs, :failover, :completed])
+
+        Tenant.replace!(tenant, fleets.ordered,
+          providers:
+            ws
+            |> Map.update!("archive", &Map.put(&1, "role", "reserved"))
+            |> Map.update!("paid", &Map.put(&1, "role", "reserved")),
+          chain: %{"routes" => Map.put(archived, "sends", %{"only" => ["paid"]})}
+        )
+
+        replacement = upstream_subscription(own)
+        Settle.event(completed, &(&1.chain_id == 31_337 and &1.key == "{:newHeads}"))
+        assert "eth_blockNumber" in Enum.map(Fleet.drain(archive), & &1.request["method"])
+
+        Fleet.notify(replacement, head(1001))
+        assert_head(wire, subscription, 1001)
       after
         Rpc.close!(wire)
       end

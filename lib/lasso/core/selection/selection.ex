@@ -48,6 +48,7 @@ defmodule Lasso.RPC.Selection do
   - :exclude => [provider_id] (default [])
   - :include_half_open => boolean (default false)
   - :timeout => ms (default 30_000)
+  - :captured_selection => a capture already narrowed for this selection
 
   Returns {:ok, provider_id} or {:error, reason}
   """
@@ -64,7 +65,8 @@ defmodule Lasso.RPC.Selection do
       include_half_open: Keyword.get(opts, :include_half_open, false),
       timeout: Keyword.get(opts, :timeout, 30_000),
       requires_subscribe_new_heads: Keyword.get(opts, :requires_subscribe_new_heads, false),
-      request_origin: Keyword.get(opts, :request_origin, :client)
+      request_origin: Keyword.get(opts, :request_origin, :client),
+      captured_selection: Keyword.get(opts, :captured_selection)
     }
 
     select_provider_from_plan(profile, chain_id, method, params, selection_opts)
@@ -248,7 +250,7 @@ defmodule Lasso.RPC.Selection do
       )
 
     if selection_snapshot_current?(snapshot, provider_candidates),
-      do: plan |> RoutingPlan.route_first(final_channels, & &1.provider_id) |> Enum.take(limit),
+      do: Enum.take(final_channels, limit),
       else: []
   end
 
@@ -442,6 +444,9 @@ defmodule Lasso.RPC.Selection do
         strategy_mod
       )
 
+    # A route's written order applies within each availability tier, as the cursor orders it,
+    # so a listed provider that is rate limited or half open never leads a healthy one.
+    ordered_channels = RoutingPlan.route_first(plan, ordered_channels, & &1.provider_id)
     head = Keyword.get(opts, :head_suitability)
     attempted = MapSet.new(Keyword.get(opts, :attempted_instances, []))
     # A registry override that resolves to load-balanced gets its fallback diversity too.
@@ -677,6 +682,13 @@ defmodule Lasso.RPC.Selection do
     do: {:ok, snapshot, RoutingPlan.for_request(plan, method, class)}
 
   def route({:unavailable, _} = unavailable, _method, _class), do: unavailable
+
+  @doc "Narrows a capture to the providers one source may use for every method in `methods`."
+  @spec route_all(tuple(), [String.t(), ...]) :: tuple()
+  def route_all({:ok, snapshot, plan}, methods),
+    do: {:ok, snapshot, RoutingPlan.for_requests(plan, methods)}
+
+  def route_all({:unavailable, _} = unavailable, _methods), do: unavailable
 
   @doc "Narrows a capture to the chain's general pool, which serves requests no route covers."
   @spec general_pool(tuple()) :: tuple()

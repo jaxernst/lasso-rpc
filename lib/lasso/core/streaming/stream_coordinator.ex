@@ -15,7 +15,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
 
-  alias Lasso.RPC.{ExecutionEnvelope, RoutingPlan, Selection}
+  alias Lasso.RPC.{ExecutionEnvelope, Selection}
 
   alias Lasso.Core.Streaming.{
     Backfill,
@@ -1847,40 +1847,19 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods) do
-    case pick_best_http_provider(profile, chain_id, excluded, methods) do
-      {:ok, _} = selected ->
-        selected
+  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods),
+    do: backfill_source(profile, chain_id, preferred, excluded, methods, excluded)
 
-      {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded, methods)
-    end
-  end
-
-  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods) do
-    case pick_best_http_provider(profile, chain_id, Enum.uniq([preferred | excluded]), methods) do
-      {:ok, provider_id} ->
-        {:ok, provider_id}
-
-      {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded, methods)
-    end
-  end
-
-  defp pick_best_http_provider(profile, chain_id, excluded, methods) do
-    case Selection.select_provider(
-           profile,
-           chain_id,
-           "eth_getBlockByNumber",
-           strategy: :fastest,
-           protocol: :http,
-           exclude: excluded ++ unreachable_backfill_sources(profile, chain_id, methods),
-           request_origin: :system
-         ) do
-      {:ok, provider_id} -> {:ok, provider_id}
-      _ -> {:error, :no_http_provider}
-    end
-  end
+  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods),
+    do:
+      backfill_source(
+        profile,
+        chain_id,
+        preferred,
+        excluded,
+        methods,
+        Enum.uniq([preferred | excluded])
+      )
 
   @doc false
   @spec pick_backfill_http_provider(String.t(), pos_integer(), String.t(), [String.t()], [
@@ -1893,39 +1872,43 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         preferred,
         excluded,
         methods \\ ["eth_getBlockByNumber"]
-      ) do
-    capture = Selection.capture(profile, chain_id)
+      ),
+      do: backfill_source(profile, chain_id, preferred, excluded, methods, nil)
 
-    with false <- preferred in excluded,
-         false <- preferred in unreachable_backfill_sources(profile, chain_id, methods),
+  # A backfill pins every one of its methods to one source: log streams also replay
+  # eth_getLogs. One capture, narrowed to the providers each of those methods' routes allows,
+  # supplies the ranked choice and then the preferred provider. A nil ranking exclusion
+  # takes the preferred provider alone.
+  defp backfill_source(profile, chain_id, preferred, excluded, methods, ranked_exclusion) do
+    capture = profile |> Selection.capture(chain_id) |> Selection.route_all(methods)
+
+    with {:error, _} <- ranked_backfill_source(profile, chain_id, capture, ranked_exclusion),
+         false <- preferred in excluded,
          {:ok, _, _provider, %{url: url}} when is_binary(url) <-
-           Selection.provider(Selection.route(capture, "eth_getBlockByNumber"), preferred) do
+           Selection.provider(capture, preferred) do
       {:ok, preferred}
     else
+      {:ok, _provider_id} = selected -> selected
       _ -> {:error, :no_http_provider}
     end
   end
 
-  # A backfill pins every one of its methods to one source: log streams also replay
-  # eth_getLogs. The source must be a provider each of those methods' routes allows.
+  defp ranked_backfill_source(_profile, _chain_id, _capture, nil), do: {:error, :preferred_only}
+
+  defp ranked_backfill_source(profile, chain_id, capture, excluded) do
+    Selection.select_provider(profile, chain_id, "eth_getBlockByNumber",
+      strategy: :fastest,
+      protocol: :http,
+      exclude: excluded,
+      request_origin: :system,
+      captured_selection: capture
+    )
+  end
+
   defp backfill_methods(key) do
     case subscription_key(key) do
       {:logs, _filter} -> ["eth_getBlockByNumber", "eth_getLogs"]
       _new_heads -> ["eth_getBlockByNumber"]
-    end
-  end
-
-  defp unreachable_backfill_sources(profile, chain_id, methods) do
-    case Selection.capture(profile, chain_id) do
-      {:ok, _snapshot, plan} ->
-        reachable = RoutingPlan.reachable_ids(plan, methods)
-
-        for provider <- plan.providers,
-            not MapSet.member?(reachable, provider.id),
-            do: provider.id
-
-      {:unavailable, _} ->
-        []
     end
   end
 

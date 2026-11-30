@@ -10,7 +10,7 @@ defmodule Lasso.Core.Support.GapFiller do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response, TransportRegistry}
 
   defmodule Plan do
     @moduledoc false
@@ -70,8 +70,24 @@ defmodule Lasso.Core.Support.GapFiller do
 
   @spec fetch_head(Plan.t()) :: {:ok, non_neg_integer()} | {:error, term()}
   def fetch_head(%Plan{} = plan) do
-    with {:ok, result} <- request(plan, "eth_blockNumber", []),
+    with {:ok, result} <- request(plan, "eth_blockNumber", [], source_channel(plan)),
          do: decode_block_number(result)
+  end
+
+  # The head read is the source's own height, not a routed read: it goes straight to the
+  # chosen source, which the block and log routes already admitted, so a reserved source
+  # serves it without an eth_blockNumber route.
+  defp source_channel(plan) do
+    case TransportRegistry.get_channel(
+           plan.profile,
+           plan.chain_id,
+           plan.provider_id,
+           plan.transport,
+           deadline_us: plan.deadline_us
+         ) do
+      {:ok, channel} -> channel
+      {:error, reason} -> {:unavailable, %{reason: reason}}
+    end
   end
 
   @spec ensure_blocks(pos_integer(), String.t(), pos_integer(), pos_integer(), backfill_opts()) ::
@@ -283,8 +299,8 @@ defmodule Lasso.Core.Support.GapFiller do
     end
   end
 
-  defp request(plan, method, params) do
-    with {:ok, result, _bytes, held} <- held_request(plan, method, params) do
+  defp request(plan, method, params, channel \\ nil) do
+    with {:ok, result, _bytes, held} <- held_request(plan, method, params, channel) do
       release(held, :backfill_consumed)
       {:ok, result}
     end
@@ -293,7 +309,7 @@ defmodule Lasso.Core.Support.GapFiller do
   # A decoded result keeps its response lease, returned as `held` for the caller to release,
   # with its size: the raw bytes the transport caps, or the encoded size of a requester's
   # decoded result.
-  defp held_request(plan, method, params) do
+  defp held_request(plan, method, params, channel \\ nil) do
     with {:ok, timeout_ms} <- remaining_timeout_ms(plan.deadline_us),
          true <- Process.alive?(plan.caller_pid) or {:error, :caller_abandoned} do
       scope =
@@ -305,6 +321,7 @@ defmodule Lasso.Core.Support.GapFiller do
         profile: plan.profile,
         strategy: :priority,
         provider_override: plan.provider_id,
+        captured_channel: channel,
         transport: plan.transport,
         failover_on_override: false,
         timeout_ms: timeout_ms,

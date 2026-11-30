@@ -436,7 +436,7 @@ Preflight responses are cached for 24 hours.
 
 ## Route errors and metadata
 
-Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is absent from the runtime-ready pool, `route` also reports `unavailable_providers: [provider_id]`.
+Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is missing from the providers captured for the request, because the chain's published configuration does not hold it or its declared capabilities refuse the method, `route` also reports `unavailable_providers: [provider_id]`. The field does not report health: a listed provider with an open circuit or a rate limit stays out of it and is skipped by selection.
 
 When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest circuit recovery among the providers the route allows on the requested transport.
 
@@ -467,6 +467,13 @@ changed in the meantime. Explicit `nil` deletes an optional setting, such as
 Both functions reject unknown keys, including nested keys, and validate the full
 candidate catalog (including shared upstream budget conflicts) before publication.
 Invalid input returns `{:error, reason}` without changing the active configuration.
+Neither accepts `role`: a reservation is published with the routes that name the
+provider, so it is declared in the chain's routing. Both refuse a change the
+chain's routes contradict, such as declaring `eth_getLogs` unsupported on the only
+provider an `eth_getLogs` route names. `ConfigStore.register_chain_runtime/3`
+takes routing as `routing: %{reserved: [...], routes: %{...}}`, with routes
+written as in a profile file and checked as a file's are; any other shape returns
+`{:error, {:invalid_routing, path, reason}}`.
 YAML reload uses the same candidate catalog checks. WebSocket-only providers are
 supported in both paths, and existing WebSocket connections use the current
 published upstream budget on every send.
