@@ -27,8 +27,8 @@ defmodule Lasso.Config.ChainConfig.Routing do
   @modes %{"only" => :only, "prefer" => :prefer}
 
   @doc """
-  Builds a YAML chain's routing from its `routes` and its providers' `role`, after
-  `Lasso.Config.FileSchema` has checked their shape. Errors name the offending path relative
+  Builds a chain's routing from its `routes` and its providers' `role`, written as in a
+  profile file, after `Lasso.Config.FileSchema` has checked their shape. Errors name the offending path relative
   to the chain. A chain with neither routes nor reserved providers has no routing.
   """
   @spec from_chain(map(), [Lasso.Config.ChainConfig.Provider.t()]) ::
@@ -36,19 +36,6 @@ defmodule Lasso.Config.ChainConfig.Routing do
   def from_chain(chain_data, providers) do
     reserved = for %{"role" => "reserved", "id" => id} <- chain_data["providers"] || [], do: id
     build(reserved, chain_data["routes"] || %{}, providers)
-  end
-
-  @doc """
-  Builds a runtime chain's routing from its document form, `%{reserved: [...], routes: ...}`
-  with routes written as in a profile file, under the same checks as a file.
-  """
-  @spec from_document(term(), [Lasso.Config.ChainConfig.Provider.t()]) ::
-          {:ok, t() | nil} | {:error, String.t(), String.t()}
-  def from_document(nil, _providers), do: {:ok, nil}
-
-  def from_document(document, providers) do
-    with {:ok, document} <- Lasso.Config.FileSchema.validate_routing(document),
-         do: build(document["reserved"] || [], document["routes"] || %{}, providers)
   end
 
   @doc "Whether a key names a route: a JSON-RPC method Lasso knows, or `sends`."

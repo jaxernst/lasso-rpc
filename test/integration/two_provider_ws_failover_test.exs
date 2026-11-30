@@ -137,6 +137,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     end
 
     if context[:reserved_relay] do
+      relay = List.last(fleets).name
       {:ok, config} = ConfigStore.get_chain("public", chain)
       :ok = ConfigStore.unregister_chain_runtime("public", chain)
 
@@ -144,9 +145,14 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         ConfigStore.register_chain_runtime(
           "public",
           chain,
-          Map.put(Map.from_struct(config), :routing, %{
-            reserved: [List.last(fleets).name],
-            routes: %{"sends" => %{"only" => [List.last(fleets).name]}}
+          Map.merge(Map.from_struct(config), %{
+            providers:
+              Enum.map(config.providers, fn provider ->
+                if provider.id == relay,
+                  do: Map.put(Map.from_struct(provider), :role, "reserved"),
+                  else: provider
+              end),
+            routes: %{"sends" => %{"only" => [relay]}}
           })
         )
 

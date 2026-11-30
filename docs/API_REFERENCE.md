@@ -471,9 +471,8 @@ Neither accepts `role`: a reservation is published with the routes that name the
 provider, so it is declared in the chain's routing. Both refuse a change the
 chain's routes contradict, such as declaring `eth_getLogs` unsupported on the only
 provider an `eth_getLogs` route names. `ConfigStore.register_chain_runtime/3`
-takes routing as `routing: %{reserved: [...], routes: %{...}}`, with routes
-written as in a profile file and checked as a file's are; any other shape,
-including a built `%Lasso.Config.ChainConfig.Routing{}`, returns
+takes a chain's `routes` and each provider's `role: "reserved"` as a profile
+file writes them, under the same checks as a file; an invalid one returns
 `{:error, {:invalid_routing, path, reason}}`.
 YAML reload uses the same candidate catalog checks. WebSocket-only providers are
 supported in both paths, and existing WebSocket connections use the current

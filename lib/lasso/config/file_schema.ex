@@ -340,18 +340,27 @@ defmodule Lasso.Config.FileSchema do
     {:invalid_profile_config, _, _} = error -> {:error, error}
   end
 
-  @doc "Checks a runtime chain's routing document against the file schema for routes."
-  @spec validate_routing(term()) :: {:ok, map()} | {:error, String.t(), String.t()}
-  def validate_routing(document) when is_map(document) and not is_struct(document) do
-    document = Map.new(document, fn {key, value} -> {to_string(key), value} end)
-    validate!(document, %{"reserved" => {:list, :string}, "routes" => @routes}, "routing")
-    {:ok, document}
+  @doc """
+  Checks a runtime chain's `routes` and its providers' `role` as a profile file's are
+  checked. Errors name the path relative to the chain.
+  """
+  @spec validate_routes(map()) :: :ok | {:error, String.t(), String.t()}
+  def validate_routes(chain) do
+    if Map.has_key?(chain, "routes"), do: validate!(chain["routes"], @routes, "routes")
+
+    for {provider, index} <- Enum.with_index(chain["providers"], 1),
+        Map.has_key?(provider, "role"),
+        do:
+          validate!(
+            provider["role"],
+            @provider["role"],
+            provider_path("providers", provider, index) <> ".role"
+          )
+
+    :ok
   catch
     {:invalid_profile_config, path, reason} -> {:error, path, reason}
   end
-
-  def validate_routing(_document),
-    do: {:error, "routing", "expected a mapping of reserved and routes"}
 
   defp validate_headers!(provider, path) do
     case Lasso.Providers.ProviderHeaders.validation_detail(provider) do

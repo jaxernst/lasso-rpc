@@ -29,7 +29,9 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
                "public",
                chain,
                Map.merge(Map.from_struct(config), %{
-                 routing: %{reserved: ["relay"], routes: %{"sends" => %{"only" => ["relay"]}}}
+                 providers:
+                   Enum.map(config.providers, &Map.put(Map.from_struct(&1), :role, "reserved")),
+                 routes: %{"sends" => %{"only" => ["relay"]}}
                })
              )
 

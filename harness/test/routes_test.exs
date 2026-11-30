@@ -162,39 +162,31 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
       chain_id = 900_000 + System.unique_integer([:positive])
 
-      providers = [
-        %{id: "node", url: "http://127.0.0.1:9/node"},
-        %{id: "relay", url: "http://127.0.0.1:9/relay"}
-      ]
-
       store = Process.whereis(Lasso.Config.ConfigStore)
 
-      for routing <- [
-            %{routes: false},
-            %{routes: %{"sends" => %{"only" => ["missing"]}}},
-            %{reserved: ["relay"]},
-            :sends,
-            %Lasso.Config.ChainConfig.Routing{
-              reserved: ["relay"],
-              routes: %{"reads" => {:only, ["relay"]}}
-            },
-            %Lasso.Config.ChainConfig.Routing{routes: false}
+      relay = %{id: "relay", url: "http://127.0.0.1:9/relay", role: "reserved"}
+      node = %{id: "node", url: "http://127.0.0.1:9/node"}
+
+      for {providers, routes} <- [
+            {[node, relay], false},
+            {[node, relay], %{"reads" => %{"only" => ["relay"]}}},
+            {[node, relay], %{"sends" => %{"only" => ["missing"]}}},
+            {[node, relay], %{}},
+            {[node, %{relay | role: "archive"}], %{"sends" => %{"only" => ["relay"]}}}
           ] do
         assert {:error, {:invalid_routing, _path, _reason}} =
                  Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
                    providers: providers,
-                   routing: routing
+                   routes: routes
                  })
       end
 
       assert Process.whereis(Lasso.Config.ConfigStore) == store
 
-      routing = %{reserved: ["relay"], routes: %{"sends" => %{"only" => ["relay"]}}}
-
       assert :ok =
                Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
-                 providers: providers,
-                 routing: routing
+                 providers: [node, relay],
+                 routes: %{"sends" => %{"only" => ["relay"]}}
                })
 
       try do

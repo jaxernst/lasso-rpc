@@ -1724,15 +1724,32 @@ defmodule Lasso.Config.ConfigStore do
 
   defp validate_profile_spec(_), do: {:error, :invalid_profile_spec}
 
-  # Runtime routing arrives in document form and is built under the same checks as a file.
+  # A runtime chain writes `routes` and each provider's `role` as a profile file does, and its
+  # routing is checked and built as a file's is.
   defp normalize_runtime_chain(chain_id, attrs) do
     chain_config = normalize_chain_config(chain_id, attrs)
 
-    case ChainConfig.Routing.from_document(chain_config.routing, chain_config.providers) do
-      {:ok, routing} -> {:ok, %{chain_config | routing: routing}}
+    chain =
+      reject_nil(%{
+        "routes" => Map.get(attrs, :routes, Map.get(attrs, "routes")),
+        "providers" =>
+          for provider <- Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
+            reject_nil(%{
+              "id" => Map.get(provider, :id) || Map.get(provider, "id"),
+              "role" => Map.get(provider, :role) || Map.get(provider, "role")
+            })
+          end
+      })
+
+    with :ok <- Lasso.Config.FileSchema.validate_routes(chain),
+         {:ok, routing} <- ChainConfig.Routing.from_chain(chain, chain_config.providers) do
+      {:ok, %{chain_config | routing: routing}}
+    else
       {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
     end
   end
+
+  defp reject_nil(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
 
   defp validate_profile_routing(chains) do
     Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
@@ -2356,7 +2373,6 @@ defmodule Lasso.Config.ConfigStore do
         |> normalize_url_aliases(),
       providers: Enum.map(providers_attrs, &normalize_provider_config/1),
       websocket: normalize_websocket_config(websocket_attrs),
-      routing: Map.get(attrs, :routing, Map.get(attrs, "routing")),
       selection: normalize_selection_config(selection_attrs),
       monitoring: normalize_monitoring_config(monitoring_attrs, block_time_ms)
     }
