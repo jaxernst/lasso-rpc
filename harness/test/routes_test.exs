@@ -206,7 +206,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
             {[node, relay], %{"reads" => %{"only" => ["relay"]}}},
             {[node, relay], %{"sends" => %{"only" => ["missing"]}}},
             {[node, relay], %{}},
-            {[node, %{relay | role: "archive"}], %{"sends" => %{"only" => ["relay"]}}}
+            {[node, %{relay | role: "archive"}], %{"sends" => %{"only" => ["relay"]}}},
+            {[node, %{relay | role: false}], %{"sends" => %{"only" => ["relay"]}}}
           ] do
         assert {:error, {:invalid_routing, _path, _reason}} =
                  Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{

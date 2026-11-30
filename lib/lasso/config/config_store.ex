@@ -1736,7 +1736,7 @@ defmodule Lasso.Config.ConfigStore do
           for provider <- Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
             reject_nil(%{
               "id" => Map.get(provider, :id) || Map.get(provider, "id"),
-              "role" => Map.get(provider, :role) || Map.get(provider, "role")
+              "role" => Map.get(provider, :role, Map.get(provider, "role"))
             })
           end
       })
