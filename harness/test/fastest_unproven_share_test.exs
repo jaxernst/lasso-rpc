@@ -104,6 +104,23 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   @tag feature: ["core-routing-4"]
+  test "a read is answered on time while the node's task supervisor is stalled" do
+    world(["a-best", "z-stale"], fn tenant, url, [best, stale] ->
+      measure!([best, stale], url <> "?provider_override=" <> best.name, best)
+      :ok = :sys.suspend(Lasso.TaskSupervisor)
+
+      try do
+        {elapsed_us, response} = :timer.tc(fn -> Rpc.call(%{rpc_url: url}, @method, @params) end)
+        assert response.body["result"] == "0x10"
+        assert elapsed_us < 1_000_000
+        await_hedges(tenant, {stale.name, :http}, 1)
+      after
+        :sys.resume(Lasso.TaskSupervisor)
+      end
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
   test "a hedge that admission refuses before dispatch leaves the window to the next read" do
     world(["a-best", "z-stale"], fn tenant, url, [best, stale] ->
       measure!([best, stale], url <> "?provider_override=" <> best.name, best)

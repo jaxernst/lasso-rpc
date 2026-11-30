@@ -113,7 +113,9 @@ defmodule Lasso.RPC.StaleHedge do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
 
-    Task.Supervisor.start_child(Lasso.TaskSupervisor, fn ->
+    # A plain spawn: starting the hedge never waits on or exits through another process, so it
+    # cannot delay or lose the client's answer. Its own deadline bounds its lifetime.
+    Task.start(fn ->
       # Preparation gets its own cap. A lookup that runs out sends nothing, so it records no
       # evidence; one that finishes leaves the send its full timeout.
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
