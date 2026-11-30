@@ -81,10 +81,10 @@ will serve that range. A successful fallback still returns its result.
 ## Transaction sends
 
 A registered send makes up to three sends to distinct upstreams, one at a time,
-within the request deadline. With a chain [`transactions`](CONFIGURATION.md#transaction-providers)
-block, sends go only to the listed providers, then to the read providers once
-those are exhausted when it sets `fallback: read_providers`
-([routing](ROUTING.md#transaction-providers)). A null send result stays null.
+within the request deadline. With a chain [`sends` route](CONFIGURATION.md#routes-and-reserved-providers),
+sends go only to the providers that route allows: the listed ones under `only`,
+and the general pool after them under `prefer` ([routing](ROUTING.md#routes)).
+A null send result stays null.
 
 `eth_sendRawTransaction` resends the same signed bytes unless the rejection is on
 the stop list in the [transaction-outcome module](../lib/lasso/core/support/transaction_outcome.ex):

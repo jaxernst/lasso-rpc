@@ -15,7 +15,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
 
-  alias Lasso.RPC.{ExecutionEnvelope, Selection}
+  alias Lasso.RPC.{ExecutionEnvelope, RoutingPlan, Selection}
 
   alias Lasso.Core.Streaming.{
     Backfill,
@@ -111,17 +111,15 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       backfill_requester:
         Keyword.get(opts, :backfill_requester, &Lasso.RPC.RequestPipeline.execute_owned/5),
       backfill_provider_selector:
-        Keyword.get(
-          opts,
-          :backfill_provider_selector,
-          &pick_failover_http_provider/4
-        ),
+        Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
+          &pick_failover_http_provider(&1, &2, &3, &4, backfill_methods(key))
+        end),
       live_backfill_provider_selector:
-        Keyword.get(
-          opts,
-          :live_backfill_provider_selector,
-          Keyword.get(opts, :backfill_provider_selector, &pick_backfill_http_provider/4)
-        ),
+        Keyword.get_lazy(opts, :live_backfill_provider_selector, fn ->
+          Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
+            &pick_backfill_http_provider(&1, &2, &3, &4, backfill_methods(key))
+          end)
+        end),
       replacement_requester:
         Keyword.get(opts, :replacement_requester, &request_pool_replacement/5),
       # Failover state machine
@@ -1060,7 +1058,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             context.continuity_marker,
             context.continuity_snapshot,
             owner_id,
-            &select_backfill_retry/4
+            &select_backfill_retry(&1, &2, &3, &4, backfill_methods(key))
           )
 
         send(coordinator_pid, {:backfill_result, owner_id, self(), result})
@@ -1637,7 +1635,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         state.profile,
         state.chain_id,
         context.new_provider_id,
-        Enum.uniq(excluded ++ retries)
+        Enum.uniq(excluded ++ retries),
+        backfill_methods(state.key)
       )
 
     {selection, delayed?} =
@@ -1831,7 +1830,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   defp ws_provider_count(profile, chain_id) do
-    Selection.providers(Selection.capture(profile, chain_id), :replay_safe)
+    profile
+    |> Selection.capture(chain_id)
+    |> Selection.route("eth_subscribe")
+    |> Selection.providers()
     |> Enum.count(&(:ws in &1.transports))
   end
 
@@ -1845,34 +1847,34 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp select_backfill_retry(profile, chain_id, preferred, excluded) do
-    case pick_best_http_provider(profile, chain_id, excluded) do
+  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods) do
+    case pick_best_http_provider(profile, chain_id, excluded, methods) do
       {:ok, _} = selected ->
         selected
 
       {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded)
+        pick_backfill_http_provider(profile, chain_id, preferred, excluded, methods)
     end
   end
 
-  defp pick_failover_http_provider(profile, chain_id, preferred, excluded) do
-    case pick_best_http_provider(profile, chain_id, Enum.uniq([preferred | excluded])) do
+  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods) do
+    case pick_best_http_provider(profile, chain_id, Enum.uniq([preferred | excluded]), methods) do
       {:ok, provider_id} ->
         {:ok, provider_id}
 
       {:error, :no_http_provider} ->
-        pick_backfill_http_provider(profile, chain_id, preferred, excluded)
+        pick_backfill_http_provider(profile, chain_id, preferred, excluded, methods)
     end
   end
 
-  defp pick_best_http_provider(profile, chain_id, excluded) do
+  defp pick_best_http_provider(profile, chain_id, excluded, methods) do
     case Selection.select_provider(
            profile,
            chain_id,
            "eth_getBlockByNumber",
            strategy: :fastest,
            protocol: :http,
-           exclude: excluded,
+           exclude: excluded ++ unreachable_backfill_sources(profile, chain_id, methods),
            request_origin: :system
          ) do
       {:ok, provider_id} -> {:ok, provider_id}
@@ -1881,15 +1883,49 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   @doc false
-  @spec pick_backfill_http_provider(String.t(), pos_integer(), String.t(), [String.t()]) ::
+  @spec pick_backfill_http_provider(String.t(), pos_integer(), String.t(), [String.t()], [
+          String.t()
+        ]) ::
           {:ok, String.t()} | {:error, :no_http_provider}
-  def pick_backfill_http_provider(profile, chain_id, preferred, excluded) do
+  def pick_backfill_http_provider(
+        profile,
+        chain_id,
+        preferred,
+        excluded,
+        methods \\ ["eth_getBlockByNumber"]
+      ) do
+    capture = Selection.capture(profile, chain_id)
+
     with false <- preferred in excluded,
+         false <- preferred in unreachable_backfill_sources(profile, chain_id, methods),
          {:ok, _, _provider, %{url: url}} when is_binary(url) <-
-           Selection.provider(Selection.capture(profile, chain_id), preferred, :replay_safe) do
+           Selection.provider(Selection.route(capture, "eth_getBlockByNumber"), preferred) do
       {:ok, preferred}
     else
       _ -> {:error, :no_http_provider}
+    end
+  end
+
+  # A backfill pins every one of its methods to one source: log streams also replay
+  # eth_getLogs. The source must be a provider each of those methods' routes allows.
+  defp backfill_methods(key) do
+    case subscription_key(key) do
+      {:logs, _filter} -> ["eth_getBlockByNumber", "eth_getLogs"]
+      _new_heads -> ["eth_getBlockByNumber"]
+    end
+  end
+
+  defp unreachable_backfill_sources(profile, chain_id, methods) do
+    case Selection.capture(profile, chain_id) do
+      {:ok, _snapshot, plan} ->
+        reachable = RoutingPlan.reachable_ids(plan, methods)
+
+        for provider <- plan.providers,
+            not MapSet.member?(reachable, provider.id),
+            do: provider.id
+
+      {:unavailable, _} ->
+        []
     end
   end
 

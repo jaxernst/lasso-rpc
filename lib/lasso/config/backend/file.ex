@@ -312,6 +312,8 @@ defmodule Lasso.Config.Backend.File do
   end
 
   defp parse_chain_config(chain_name, chain_data) do
+    providers = parse_providers(chain_data["providers"] || [])
+
     %ChainConfig{
       chain_id: chain_data["chain_id"],
       name: chain_data["name"] || chain_name,
@@ -319,8 +321,8 @@ defmodule Lasso.Config.Backend.File do
       url_aliases: parse_url_aliases(chain_name, chain_data),
       block_time_ms: chain_data["block_time_ms"],
       head_policy: Map.get(chain_data, "head_policy", "off"),
-      providers: parse_providers(chain_data["providers"] || []),
-      transactions: ChainConfig.Transactions.parse(chain_data["transactions"]),
+      providers: providers,
+      routing: parse_routing!(chain_name, chain_data, providers),
       selection: parse_selection(chain_data["selection"]),
       monitoring: parse_monitoring(chain_data["monitoring"] || %{}, chain_data["block_time_ms"]),
       websocket: parse_websocket(chain_data["websocket"], chain_data),
@@ -329,6 +331,16 @@ defmodule Lasso.Config.Backend.File do
   end
 
   defp parse_providers(providers_data), do: Enum.map(providers_data, &parse_provider/1)
+
+  defp parse_routing!(chain_name, chain_data, providers) do
+    case ChainConfig.Routing.from_chain(chain_data, providers) do
+      {:ok, routing} ->
+        routing
+
+      {:error, path, reason} ->
+        throw({:invalid_profile_config, "chains.#{chain_name}.#{path}", reason})
+    end
+  end
 
   @doc false
   @spec parse_provider(map()) :: ChainConfig.Provider.t()

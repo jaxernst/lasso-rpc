@@ -434,13 +434,13 @@ All origins are allowed (`*`). Allowed headers:
 
 Preflight responses are cached for 24 hours.
 
-## Transaction send errors and metadata
+## Route errors and metadata
 
-With a chain `transactions` block, opt-in `lasso_meta` on send responses includes `send_policy: {providers: [provider_id], fallback: "none", phase: "providers"}`; the fallback phase uses `phase: "fallback"`. Error data carries the same object, and selected-provider metadata names the provider that received the send.
+Every response to a request under a [route](CONFIGURATION.md#routes-and-reserved-providers) includes `route: {key: "sends", mode: "only", providers: [provider_id]}` in opt-in `lasso_meta`. Send-class error data carries the same object, and selected-provider metadata names the provider that received the send. When a listed provider is absent from the runtime-ready pool, `route` also reports `unavailable_providers: [provider_id]`.
 
-When no send could be dispatched under that block, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest circuit recovery among the transaction providers on the requested transport.
+When no send could be dispatched under a `sends` route, the request returns JSON-RPC `-32000` with `reason: "transaction_providers_unavailable"`, `error_type: "transaction_provider_unavailable"`, `retryable: true` and `upstream_attempts: 0`. `retry_after_ms`, when present, is the soonest circuit recovery among the providers the route allows on the requested transport.
 
-When dispatched sends fail and no hash lookup finds the transaction, the request returns the last upstream error, with `send_policy` naming the phase in its data under a policy. After an ambiguous outcome, a send classified only by its signed bytes returns `-32000` with the message `Upstream dispatch outcome is indeterminate` instead, as does an `eth_sendRawTransactionSync` that timed out after dispatch and an `eth_sendRawTransaction` whose earlier send may have broadcast the transaction when a required lookup stayed unknown and none found the hash (`null` from every required lookup keeps the rejection); `data.upstream_message`, when present, is a shortened copy of the upstream message. A send pin outside the transaction providers returns `-32602` with `pin_outside_transaction_providers`; a read pin to a transaction provider returns `-32602` with `transaction_provider_send_only`.
+When dispatched sends fail and no hash lookup finds the transaction, the request returns the last upstream error, with `route` in its data under a route. After an ambiguous outcome, a send classified only by its signed bytes returns `-32000` with the message `Upstream dispatch outcome is indeterminate` instead, as does an `eth_sendRawTransactionSync` that timed out after dispatch and an `eth_sendRawTransaction` whose earlier send may have broadcast the transaction when a required lookup stayed unknown and none found the hash (`null` from every required lookup keeps the rejection); `data.upstream_message`, when present, is a shortened copy of the upstream message. A pin to a provider an `only` route does not list returns `-32602` with `pin_outside_route`; a pin to a reserved provider the request's route does not name returns `-32602` with `provider_reserved`.
 
 ## Runtime provider management
 

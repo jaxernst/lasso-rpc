@@ -24,7 +24,6 @@ defmodule Lasso.RPC.Selection do
   alias Lasso.RPC.{
     AttemptProjection,
     Channel,
-    ExecutionEnvelope,
     RoutingEvidence,
     RoutingPlan,
     Selection.CandidateCursor,
@@ -133,13 +132,9 @@ defmodule Lasso.RPC.Selection do
           end)
 
         ordered =
-          strategy_mod.rank_channels(
-            channels,
-            method,
-            prepared_ctx,
-            plan.profile,
-            plan.chain_id
-          )
+          channels
+          |> strategy_mod.rank_channels(method, prepared_ctx, plan.profile, plan.chain_id)
+          |> then(&RoutingPlan.route_first(plan, &1, fn channel -> channel.provider_id end))
 
         case {selection_snapshot_current?(snapshot, candidates), List.first(ordered)} do
           {true, %Channel{provider_id: pid}} ->
@@ -210,7 +205,6 @@ defmodule Lasso.RPC.Selection do
     do: select_channels_from_plan(Catalog.snapshot(), plan, method, opts)
 
   defp select_channels_from_plan(snapshot, %RoutingPlan{} = plan, method, opts) do
-    plan = RoutingPlan.for_request(plan, request_view(method, opts))
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
 
@@ -254,7 +248,7 @@ defmodule Lasso.RPC.Selection do
       )
 
     if selection_snapshot_current?(snapshot, provider_candidates),
-      do: Enum.take(final_channels, limit),
+      do: plan |> RoutingPlan.route_first(final_channels, & &1.provider_id) |> Enum.take(limit),
       else: []
   end
 
@@ -675,49 +669,32 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  @doc "Resolves every consumer against the same captured request-class view."
-  @spec resolve(tuple(), atom() | {atom(), atom()}) :: tuple()
-  def resolve({:ok, snapshot, plan}, request),
-    do: {:ok, snapshot, RoutingPlan.for_request(plan, request)}
+  @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
+  @spec route(tuple(), String.t(), atom() | nil) :: tuple()
+  def route(capture, method, class \\ nil)
 
-  def resolve({:unavailable, _} = unavailable, _request), do: unavailable
+  def route({:ok, snapshot, plan}, method, class),
+    do: {:ok, snapshot, RoutingPlan.for_request(plan, method, class)}
 
-  @spec policy(tuple() | nil) :: map() | nil
-  def policy({:ok, _, plan}), do: plan.transactions
-  def policy(_), do: nil
+  def route({:unavailable, _} = unavailable, _method, _class), do: unavailable
 
-  @spec policy_metadata(tuple() | nil, atom()) :: map() | nil
-  def policy_metadata(capture, phase) do
-    case capture do
-      {:ok, _, %{transactions: policy, providers: providers}} when not is_nil(policy) ->
-        missing = policy.providers -- Enum.map(providers, & &1.id)
+  @doc "Narrows a capture to the chain's general pool, which serves requests no route covers."
+  @spec general_pool(tuple()) :: tuple()
+  def general_pool({:ok, snapshot, plan}), do: {:ok, snapshot, RoutingPlan.general_pool(plan)}
+  def general_pool({:unavailable, _} = unavailable), do: unavailable
 
-        metadata = %{
-          providers: policy.providers,
-          fallback: policy.fallback,
-          phase: Atom.to_string(phase)
-        }
+  @doc "The captured request's route, as response and error metadata; nil when unrouted."
+  @spec route_metadata(tuple() | nil) :: map() | nil
+  def route_metadata({:ok, _, plan}), do: RoutingPlan.route_metadata(plan)
+  def route_metadata(_), do: nil
 
-        if missing == [],
-          do: metadata,
-          else: Map.merge(metadata, %{degraded: true, unavailable_providers: missing})
+  @spec providers(tuple()) :: [map()]
+  def providers({:ok, _, plan}), do: plan.providers
+  def providers(_capture), do: []
 
-      _ ->
-        nil
-    end
-  end
-
-  @spec providers(tuple(), atom() | {atom(), atom()}) :: [map()]
-  def providers(capture, request) do
-    case resolve(capture, request) do
-      {:ok, _, plan} -> plan.providers
-      _ -> []
-    end
-  end
-
-  @spec provider(tuple(), String.t(), atom() | {atom(), atom()}) :: tuple()
-  def provider(capture, provider_id, request) do
-    with {:ok, snapshot, plan} <- resolve(capture, request),
+  @spec provider(tuple(), String.t()) :: tuple()
+  def provider(capture, provider_id) do
+    with {:ok, snapshot, plan} <- capture,
          provider when not is_nil(provider) <- Enum.find(plan.providers, &(&1.id == provider_id)) do
       {:ok, snapshot, provider, provider.config}
     else
@@ -725,17 +702,8 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp request_view(method, opts),
-    do:
-      {Keyword.get(opts, :execution_safety, ExecutionEnvelope.classify(method)),
-       Keyword.get(opts, :send_phase, :providers)}
-
   defp capture_selection_snapshot(profile, chain_id, method, opts),
-    do:
-      resolve(
-        Keyword.get(opts, :captured_selection) || capture(profile, chain_id),
-        request_view(method, opts)
-      )
+    do: Keyword.get(opts, :captured_selection) || route(capture(profile, chain_id), method)
 
   defp selection_unavailable(snapshot, reason) do
     {:unavailable,

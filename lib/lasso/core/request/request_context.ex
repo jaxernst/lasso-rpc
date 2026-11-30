@@ -139,26 +139,22 @@ defmodule Lasso.RPC.RequestContext do
           bypass_param_limits: boolean()
         }
 
-  @spec transaction_policy(t()) :: map() | nil
-  def transaction_policy(
+  @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
+  @spec send_route_metadata(t()) :: map() | nil
+  def send_route_metadata(
         %{execution_envelope: %{execution_safety: :raw_transaction_broadcast}} = ctx
       ),
-      do: Selection.policy(ctx.routing_capture)
+      do: Selection.route_metadata(ctx.routing_capture)
 
-  def transaction_policy(_ctx), do: nil
+  def send_route_metadata(_ctx), do: nil
 
-  @spec send_policy_metadata(t()) :: map() | nil
-  def send_policy_metadata(
-        %{execution_envelope: %{execution_safety: :raw_transaction_broadcast}} = ctx
-      ),
-      do: Selection.policy_metadata(ctx.routing_capture, ctx.send_phase)
-
-  def send_policy_metadata(_ctx), do: nil
+  @doc "The captured route of any request, as metadata; nil when no route applies."
+  @spec route_metadata(t()) :: map() | nil
+  def route_metadata(ctx), do: Selection.route_metadata(ctx.routing_capture)
 
   @derive {Inspect, except: [:routing_capture]}
   defstruct request_id: nil,
             routing_capture: nil,
-            send_phase: :providers,
             account_id: nil,
             chain_id: nil,
             method: nil,

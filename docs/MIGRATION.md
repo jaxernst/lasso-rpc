@@ -103,9 +103,9 @@ subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider
 at a time, within the deadline; a quota refusal, or a `-32601` to
 `eth_sendRawTransaction`, does not count. With
-[transaction providers](ROUTING.md#transaction-providers), those sends stay with
-the listed providers unless `fallback: read_providers` passes them on to the
-read providers once the listed ones are exhausted.
+a [`sends` route](ROUTING.md#routes), those sends stay with the listed providers
+under `only`, or pass on to the general pool once they are exhausted under
+`prefer`.
 
 Default deadlines range from one second for simple identity/head methods to
 longer budgets for proofs and trace/debug calls; unknown methods default to ten

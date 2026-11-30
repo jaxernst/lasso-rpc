@@ -17,7 +17,7 @@ defmodule Lasso.Providers.CandidateListing do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.{Catalog, InstanceState}
-  alias Lasso.RPC.{AttemptProjection, Channel, RoutingPlan, SelectionFilters}
+  alias Lasso.RPC.{AttemptProjection, Channel, RoutingPlan, Selection, SelectionFilters}
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RoutingEvidence.Workload
 
@@ -242,8 +242,9 @@ defmodule Lasso.Providers.CandidateListing do
           {:ok, non_neg_integer() | nil}
   def get_min_recovery_time(profile, chain_id, opts) do
     profile
-    |> Lasso.RPC.Selection.capture(chain_id)
-    |> Lasso.RPC.Selection.providers(:replay_safe)
+    |> Selection.capture(chain_id)
+    |> Selection.general_pool()
+    |> Selection.providers()
     |> get_min_recovery_time(opts)
   end
 

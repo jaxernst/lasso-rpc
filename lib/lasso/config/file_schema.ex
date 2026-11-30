@@ -67,6 +67,7 @@ defmodule Lasso.Config.FileSchema do
     "request_budget" => %{"requests_per_second" => :budget_rate, "burst" => :budget_burst},
     "archival" => :boolean,
     "sharing_mode" => {:enum, ["auto", "isolated"]},
+    "role" => {:enum, ["reserved"]},
     "api_key" => :secret,
     "headers" => :headers,
     "auth_headers" => :headers,
@@ -79,10 +80,7 @@ defmodule Lasso.Config.FileSchema do
     "aliases" => {:list, :string},
     "block_time_ms" => :positive,
     "head_policy" => {:enum, ["off", "local", "global"]},
-    "transactions" => %{
-      "providers" => {:list, :string},
-      "fallback" => {:enum, ["none", "read_providers"]}
-    },
+    "routes" => :routes,
     "providers" => {:list, @provider},
     "monitoring" => @monitoring,
     "selection" => %{"max_lag_blocks" => :retired, "archival_threshold" => :nonnegative},
@@ -127,6 +125,15 @@ defmodule Lasso.Config.FileSchema do
     Enum.each(chains, fn {name, chain} ->
       path = "chains.#{name}"
       validate!(name, :slug, "chain key")
+
+      if Map.has_key?(chain, "transactions"),
+        do:
+          invalid!(
+            path <> ".transactions",
+            "is replaced by provider role: reserved and chain routes; " <>
+              "write routes: {sends: {only: [relay]}} and role: reserved on each relay"
+          )
+
       validate!(chain, @chain, path)
       require_keys!(chain, ["chain_id", "providers"], path)
       reject_pair!(chain, "url_aliases", "aliases", path)
@@ -212,6 +219,9 @@ defmodule Lasso.Config.FileSchema do
     unless value in values,
       do: invalid!(path, "expected one of #{inspect(values)}; found #{found(value)}")
   end
+
+  # Routes are checked against the chain's parsed providers when the chain is built.
+  defp validate!(_value, :routes, _), do: :ok
 
   # A retired field still loads so an upgrade never takes a profile offline; the
   # loader warns that it has no effect.

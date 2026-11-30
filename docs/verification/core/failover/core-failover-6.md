@@ -21,6 +21,6 @@ Configure an owned file profile with one or two fixture upstreams under `priorit
 - The same first send, with both lookups answering `null`. The client receives the second upstream's `"nonce too low"` with the check-the-hash guidance.
 - A recognized rejection on the first upstream (`"replacement transaction underpriced"`) then `"nonce too low"` on the second, or a single upstream's rejection, keeps one lookup on the upstream that answered last.
 
-`harness/test/send_policy_test.exs` covers the same rule across send phases: a transaction provider answers `"internal server error"`, the read-provider fallback answers `"nonce too low"`, and only the transaction provider's lookup finds the hash. The client receives the hash with the fallback phase in its send policy metadata.
+`harness/test/send_policy_test.exs` covers the same rule under a `sends` `prefer` route: the reserved relay answers `"internal server error"`, the general pool answers `"nonce too low"`, and only the relay's lookup finds the hash. The client receives the hash with the route in its metadata.
 
 The oracle is the result body and which fixture received each send and lookup. The hash lookups, not the rejection wording, decide success: a rejection stands only once every send that may have broadcast the transaction reports it absent.

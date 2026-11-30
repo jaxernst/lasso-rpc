@@ -11,18 +11,19 @@ slug: private-sends
 chains:
   ethereum:
     chain_id: 1
-    transactions:
-      providers: [flashbots_fast, mevblocker_fast]
-      fallback: none
+    routes:
+      sends: {only: [flashbots_fast, mevblocker_fast]}
     providers:
       - id: flashbots_fast
         name: Flashbots Protect fast
         url: https://rpc.flashbots.net/fast
         priority: 1
+        role: reserved
       - id: mevblocker_fast
         name: MEV Blocker fast
         url: https://rpc.mevblocker.io/fast
         priority: 2
+        role: reserved
       - id: publicnode
         name: PublicNode reads
         url: https://ethereum-rpc.publicnode.com

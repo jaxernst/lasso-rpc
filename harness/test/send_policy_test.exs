@@ -97,7 +97,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "all signed envelope types are found in nested params without accepting wrong arities" do
     journey(fn tenant, [public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider))
+      Tenant.replace!(tenant, fleets, routed(provider))
 
       for {method, params, expected} <- [
             {"vendor_legacy",
@@ -177,7 +177,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "signed envelope methods stay in the transaction set and ambiguous responses end indeterminate" do
     journey(fn tenant, [public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider, true))
+      Tenant.replace!(tenant, fleets, routed(provider, true))
       params = ["0x02e2018001028252089411111111111111111111111111111111111111118080c0800101"]
 
       for {failure, index} <-
@@ -210,9 +210,9 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
-  test "signed envelope refusals retain the single dispatch limit under a policy" do
+  test "signed envelope refusals retain the single dispatch limit under a send route" do
     journey(fn tenant, [public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider, true))
+      Tenant.replace!(tenant, fleets, routed(provider, true))
 
       for {failure, code, method} <- [
             {{:error, -32601, "method not found"}, -32601, "vendor_refusal"},
@@ -235,7 +235,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "plain-text native-send throttling preserves shared read routes" do
     journey(fn tenant, [_public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider))
+      Tenant.replace!(tenant, fleets, routed(provider))
 
       reader =
         Tenant.open!(fleets, providers: Map.new(fleets, &{&1.name, %{"heads" => "passive"}}))
@@ -249,8 +249,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
           response = Rpc.call(tenant, method, [@raw])
           assert response.body["error"]["code"] == -32005
 
-          assert response.body["error"]["data"]["send_policy"] ==
-                   metadata(provider, false, "providers")
+          assert response.body["error"]["data"]["route"] == metadata(provider, false)
 
           assert names(ledger(fleets, before, method)) == [provider.name]
           assert ledger(fleets, before, @lookup) == []
@@ -264,9 +263,9 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
-  test "native-send fallback errors include the terminal policy phase without hash confirmation" do
+  test "native-send errors under a prefer route carry the route without hash confirmation" do
     journey(fn tenant, [public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider, true))
+      Tenant.replace!(tenant, fleets, routed(provider, true))
       method = "eth_sendBundle"
       params = [%{"txs" => [@raw], "blockNumber" => "0x1"}]
       Fleet.script(provider, method, [], {:error, -32005, "transaction provider quota"})
@@ -275,7 +274,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       response = Rpc.call(tenant, method, params)
       assert response.body["error"]["code"] == -32602
       assert response.body["error"]["message"] == "fallback native rejection"
-      assert response.body["error"]["data"]["send_policy"] == metadata(provider, true, "fallback")
+      assert response.body["error"]["data"]["route"] == metadata(provider, true)
 
       assert Enum.sort(names(ledger(fleets, before, method))) ==
                Enum.sort([provider.name, public.name])
@@ -286,7 +285,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "relay-native sends stay with transaction providers and preserve upstream results" do
     journey(fn tenant, [public, provider] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(provider))
+      Tenant.replace!(tenant, fleets, routed(provider))
 
       for {method, params} <- [
             {"eth_sendRawTransactionConditional", [@raw, %{}]},
@@ -305,8 +304,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
         response = Rpc.call(%{rpc_url: tenant.rpc_url <> "?include_meta=body"}, method, params)
         assert response.body["result"] == result
 
-        assert response.body["lasso_meta"]["send_policy"] ==
-                 metadata(provider, false, "providers")
+        assert response.body["lasso_meta"]["route"] == metadata(provider, false)
 
         assert names(ledger(fleets, before, method)) == [provider.name]
         assert ledger(fleets, before, @lookup) == []
@@ -317,8 +315,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
         assert response.body["error"]["code"] == -32602
         assert response.body["error"]["message"] == "native rejection"
 
-        assert response.body["error"]["data"]["send_policy"] ==
-                 metadata(provider, false, "providers")
+        assert response.body["error"]["data"]["route"] == metadata(provider, false)
 
         assert names(ledger(fleets, before, method)) == [provider.name]
         assert ledger(fleets, before, @lookup) == []
@@ -334,10 +331,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     journey(fn tenant, [public, relay] = fleets ->
       overrides = Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}})
 
-      Tenant.replace!(tenant, fleets,
-        providers: overrides,
-        chain: policy(relay, true)
-      )
+      Tenant.replace!(tenant, fleets, routed(relay, true, overrides))
 
       tokens = Enum.map(1..192, fn _ -> make_ref() end)
       Fleet.script(public, "vendor_hold", Enum.map(tokens, &{:hold, &1}))
@@ -380,7 +374,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
         assert response.body["error"]["message"] == "relay quota"
         assert response.body["error"]["data"]["retry_after_ms"] == 1234
         assert response.body["error"]["data"]["provider_detail"] == "retain-me"
-        assert response.body["error"]["data"]["send_policy"] == metadata(relay, true, "fallback")
+        assert response.body["error"]["data"]["route"] == metadata(relay, true)
         assert names(ledger(fleets, before, @send)) == [relay.name]
       after
         for token <- tokens, do: Fleet.release(public, token, {:answer, "released"})
@@ -392,7 +386,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "a dispatched invalid-params rejection still confirms a known transaction" do
     journey(fn tenant, [_public, relay] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(relay))
+      Tenant.replace!(tenant, fleets, routed(relay))
       Fleet.script(relay, @send, [], {:error, -32602, "invalid transaction"})
       Fleet.script(relay, @lookup, [], {:answer, %{"hash" => hash()}})
       before = cursors(fleets)
@@ -404,7 +398,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "a fallback rejection confirms the hash on the transaction provider that may have broadcast it" do
     journey(fn tenant, [public, relay] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(relay, true))
+      Tenant.replace!(tenant, fleets, routed(relay, true))
       Fleet.script(relay, @send, [], {:error, -32000, "internal server error"})
       Fleet.script(public, @send, [], {:error, -32000, "nonce too low"})
       Fleet.script(relay, @lookup, [], {:answer, %{"hash" => hash()}})
@@ -412,13 +406,13 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       response = submit(tenant, fleets)
       refute response.body["error"]
       assert response.body["result"] == hash()
-      assert response.body["lasso_meta"]["send_policy"] == metadata(relay, true, "fallback")
+      assert response.body["lasso_meta"]["route"] == metadata(relay, true)
       assert names(ledger(fleets, before, @send)) == [public.name, relay.name]
       assert names(ledger(fleets, before, @lookup)) == [public.name, relay.name]
     end)
   end
 
-  test "an unset policy preserves zero-dispatch confirmation behavior" do
+  test "an unrouted chain preserves zero-dispatch confirmation behavior" do
     journey(fn tenant, [public, relay] = fleets ->
       overrides = %{relay.name => %{"ws_url" => relay.ws_url, "heads" => "passive"}}
       Tenant.replace!(tenant, fleets, providers: overrides)
@@ -440,7 +434,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
-  test "stored chain policy bounds dispatch, pins, reads, recovery and public fallback" do
+  test "a send route bounds dispatch, pins, reads, recovery and pool fallback" do
     journey(fn tenant, [public, relay] = fleets ->
       # An unset chain retains priority routing to the public provider.
       assert submit(tenant, fleets).body["result"] == hash()
@@ -452,14 +446,14 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert Rpc.call(pinned(tenant, public), "eth_blockNumber").body["result"] == "0x1000"
       assert Rpc.call(pinned(tenant, relay), "eth_blockNumber").body["result"] == "0x1"
 
-      Tenant.replace!(tenant, fleets, chain: policy(relay))
+      Tenant.replace!(tenant, fleets, routed(relay))
 
       # Relay head evidence trails the read provider but still admits a send.
       before = cursors(fleets)
       accepted = submit(tenant, fleets)
       assert accepted.body["result"] == hash()
       assert accepted.body["lasso_meta"]["selected_provider"]["id"] == relay.name
-      assert accepted.body["lasso_meta"]["send_policy"] == metadata(relay, false, "providers")
+      assert accepted.body["lasso_meta"]["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) |> names() == [relay.name]
 
       before = cursors(fleets)
@@ -469,8 +463,8 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       Fleet.script(relay, @lookup, [], {:answer, %{"hash" => hash()}})
 
       for {fleet, method, params, reason} <- [
-            {public, @send, [@raw], "pin_outside_transaction_providers"},
-            {relay, "eth_getBalance", @balance, "transaction_provider_send_only"}
+            {public, @send, [@raw], "pin_outside_route"},
+            {relay, "eth_getBalance", @balance, "provider_reserved"}
           ] do
         before = cursors(fleets)
         response = Rpc.call(pinned(tenant, fleet), method, params)
@@ -490,14 +484,14 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       before = cursors(fleets)
       response = submit(tenant, fleets)
       assert response.body["result"] == nil
-      assert response.body["lasso_meta"]["send_policy"] == metadata(relay, false, "providers")
+      assert response.body["lasso_meta"]["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) |> names() == [relay.name]
       refute public.name in names(ledger(fleets, before, @lookup))
 
       Fleet.script(relay, @send, [], unavailable())
       before = cursors(fleets)
       response = submit(tenant, fleets)
-      assert response.body["error"]["data"]["send_policy"] == metadata(relay, false, "providers")
+      assert response.body["error"]["data"]["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) |> names() == [relay.name]
       refute public.name in names(ledger(fleets, before, @lookup))
 
@@ -509,7 +503,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert ledger(fleets, before, @send) |> names() == [relay.name]
       Fleet.script(relay, @lookup, [], {:answer, nil})
 
-      Tenant.replace!(tenant, fleets, chain: policy(relay, true))
+      Tenant.replace!(tenant, fleets, routed(relay, true))
       token = make_ref()
       Fleet.script(relay, @send, [{:hold, token}], unavailable())
       before = cursors(fleets)
@@ -523,12 +517,12 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert :ok = Fleet.release(relay, token, unavailable())
       response = Task.await(task, 5_000)
       assert response.body["result"] == hash(), inspect(response.body)
-      assert response.body["lasso_meta"]["send_policy"] == metadata(relay, true, "fallback")
+      assert response.body["lasso_meta"]["route"] == metadata(relay, true)
 
       assert Enum.sort(names(ledger(fleets, before, @send))) ==
                Enum.sort([public.name, relay.name])
 
-      Tenant.replace!(tenant, fleets, chain: policy(relay))
+      Tenant.replace!(tenant, fleets, routed(relay))
 
       Fleet.script(relay, @lookup, [], unavailable())
 
@@ -560,21 +554,24 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert ledger(fleets, before, "eth_sendPrivateRawTransaction") == []
       assert ledger(fleets, before, @lookup) == []
 
-      for block <- [
-            %{"providers" => []},
-            %{"providers" => ["missing"]},
-            %{"providers" => [relay.name, relay.name]},
-            %{"providers" => [relay.name, public.name]},
-            %{"providers" => [relay.name], "fallback" => "yes"}
+      for routes <- [
+            %{"sends" => %{"only" => []}},
+            %{"sends" => %{"only" => ["missing"]}},
+            %{"sends" => %{"only" => [relay.name, relay.name]}},
+            %{"sends" => %{"only" => [relay.name], "prefer" => [public.name]}},
+            %{"sends" => %{"first" => [relay.name]}}
           ] do
-        Tenant.reject_replace!(tenant, fleets, chain: %{"transactions" => block})
+        Tenant.reject_replace!(tenant, fleets,
+          providers: %{relay.name => %{"role" => "reserved"}},
+          chain: %{"routes" => routes}
+        )
       end
     end)
   end
 
   test "a held relay send times out without public sends or hash disclosure" do
     journey(fn tenant, [public, relay] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(relay))
+      Tenant.replace!(tenant, fleets, routed(relay))
       token = make_ref()
       Fleet.script(relay, @send, [], {:hold, token})
       before = cursors(fleets)
@@ -585,7 +582,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
                       %{request: %{"method" => @send}, action: {:hold, ^token}}}
 
       response = Task.await(task, 5_000)
-      assert response.body["error"]["data"]["send_policy"] == metadata(relay, false, "providers")
+      assert response.body["error"]["data"]["route"] == metadata(relay, false)
       assert ledger(fleets, before, @send) |> names() == [relay.name]
       refute public.name in names(ledger(fleets, before, @lookup))
       Fleet.release(relay, token, {:answer, hash()})
@@ -594,7 +591,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "an unresponsive relay leaves deadline for public fallback" do
     journey(fn tenant, [public, relay] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(relay, true))
+      Tenant.replace!(tenant, fleets, routed(relay, true))
       token = make_ref()
       Fleet.script(relay, @send, [], {:hold, token})
       before = cursors(fleets)
@@ -610,7 +607,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "empty public selection preserves the relay rejection and read readiness" do
     journey(fn tenant, [public, relay] = fleets ->
-      Tenant.replace!(tenant, fleets, chain: policy(relay, true))
+      Tenant.replace!(tenant, fleets, routed(relay, true))
       instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31337, public.name)
       breaker = {instance, :http}
       Lasso.Core.Support.CircuitBreaker.open(breaker)
@@ -627,7 +624,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
         assert response.body["error"]["code"] == -32005
         assert response.body["error"]["message"] == "relay quota"
         assert response.body["error"]["data"]["retry_after_ms"] == 1234
-        assert response.body["error"]["data"]["send_policy"] == metadata(relay, true, "fallback")
+        assert response.body["error"]["data"]["route"] == metadata(relay, true)
 
         assert %{status: "not_ready", eligible_upstreams: 0} =
                  Lasso.Providers.Readiness.check_chain(tenant.profile, 31337)
@@ -637,7 +634,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
-  test "a retained subscription moves to the read view after a policy update" do
+  test "a retained subscription leaves a provider once it is reserved" do
     fleets = Enum.map(["ws-relay", "ws-read"], &Fleet.start!(self(), &1))
     [relay, read] = fleets
 
@@ -688,7 +685,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
           else: :pending
       end)
 
-      Tenant.replace!(tenant, fleets, providers: overrides, chain: policy(relay))
+      Tenant.replace!(tenant, fleets, routed(relay, false, overrides))
 
       Settle.await("membership reconciliation pending", fn ->
         pool = Lasso.Core.Streaming.UpstreamSubscriptionPool.via(tenant.profile, 31337)
@@ -784,19 +781,25 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   defp pinned(tenant, fleet), do: %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
 
-  defp policy(relay, fallback \\ false),
-    do: %{
-      "transactions" => %{
-        "providers" => [relay.name],
-        "fallback" => if(fallback, do: "read_providers", else: "none")
+  defp routed(relay, prefer \\ false, providers \\ %{}),
+    do: [
+      providers:
+        Map.update(
+          providers,
+          relay.name,
+          %{"role" => "reserved"},
+          &Map.put(&1, "role", "reserved")
+        ),
+      chain: %{
+        "routes" => %{"sends" => %{if(prefer, do: "prefer", else: "only") => [relay.name]}}
       }
-    }
+    ]
 
-  defp metadata(relay, fallback, phase),
+  defp metadata(relay, prefer),
     do: %{
-      "providers" => [relay.name],
-      "fallback" => if(fallback, do: "read_providers", else: "none"),
-      "phase" => phase
+      "key" => "sends",
+      "mode" => if(prefer, do: "prefer", else: "only"),
+      "providers" => [relay.name]
     }
 
   defp unavailable, do: {:status, 503, [], "Service Unavailable"}

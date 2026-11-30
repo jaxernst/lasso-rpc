@@ -10,7 +10,11 @@ defmodule Lasso.RPC.RoutingPlan do
     :archival_threshold,
     :head_scope
   ]
-  defstruct @enforce_keys ++ [transactions: nil]
+  defstruct @enforce_keys ++ [routing: nil, route: nil]
+
+  alias Lasso.Config.ChainConfig.Routing
+  alias Lasso.RPC.MethodRegistry
+  alias Lasso.RPC.Providers.Capabilities
 
   @type provider :: %{
           required(:id) => String.t(),
@@ -34,30 +38,90 @@ defmodule Lasso.RPC.RoutingPlan do
           provider_priorities: %{String.t() => non_neg_integer()},
           archival_threshold: non_neg_integer(),
           head_scope: Lasso.Observations.HeadScope.t(),
-          transactions: Lasso.Config.ChainConfig.Transactions.t() | nil
+          routing: Routing.t() | nil,
+          route: Routing.route() | nil
         }
+
   @doc """
-  Narrows a plan to the providers one request class selects from in a send phase.
-  `:captured` keeps every captured provider, for routes a request already used in any phase.
+  Narrows a plan to the providers one request may reach, recording the route it resolved
+  to. `only` keeps the listed providers in written order; `prefer` puts them first and then
+  the general pool; with no route the general pool serves it. A reserved provider appears
+  only where a route names it, and a provider whose declared capabilities refuse a routed
+  method is removed. `class` is the request's execution safety, classified from the method
+  when not given.
   """
-  @spec for_request(t(), atom() | {atom(), atom()}) :: t()
-  def for_request(%__MODULE__{transactions: nil} = plan, _request), do: plan
-  def for_request(plan, :captured), do: plan
+  @spec for_request(t(), String.t(), atom() | nil) :: t()
+  def for_request(plan, method, class \\ nil)
+  def for_request(%__MODULE__{routing: nil} = plan, _method, _class), do: plan
 
-  def for_request(plan, {class, phase}) do
-    transaction_providers? = class == :raw_transaction_broadcast and phase == :providers
+  def for_request(%__MODULE__{} = plan, method, class) when is_binary(method) do
+    class = class || elem(MethodRegistry.classify(method), 0)
 
-    providers =
-      Enum.filter(plan.providers, fn provider ->
-        provider.id in plan.transactions.providers == transaction_providers?
-      end)
+    case Routing.route(plan.routing, method, class) do
+      nil ->
+        general_pool(plan)
 
+      %{mode: mode, providers: ids} = route ->
+        listed = for id <- ids, provider <- plan.providers, provider.id == id, do: provider
+        pool = if mode == :prefer, do: Enum.reject(pool(plan), &(&1.id in ids)), else: []
+
+        providers =
+          Enum.filter(
+            listed ++ pool,
+            &(Capabilities.supports_method?(method, &1.capabilities) == :ok)
+          )
+
+        %{project(plan, providers) | route: route}
+    end
+  end
+
+  @doc "The plan narrowed to the chain's general pool: every provider that is not reserved."
+  @spec general_pool(t()) :: t()
+  def general_pool(%__MODULE__{routing: nil} = plan), do: plan
+  def general_pool(%__MODULE__{} = plan), do: %{project(plan, pool(plan)) | route: nil}
+
+  @doc "The provider IDs one source may use for every method in `methods`."
+  @spec reachable_ids(t(), [String.t()]) :: MapSet.t(String.t())
+  def reachable_ids(%__MODULE__{} = plan, methods) do
+    methods
+    |> Enum.map(&MapSet.new(for_request(plan, &1).providers, fn provider -> provider.id end))
+    |> Enum.reduce(&MapSet.intersection/2)
+  end
+
+  @doc """
+  Puts a route's listed items first, in the order written, keeping the given order for the
+  rest. With no route the order is unchanged.
+  """
+  @spec route_first(t(), [item], (item -> String.t())) :: [item] when item: term()
+  def route_first(%__MODULE__{route: nil}, items, _id), do: items
+
+  def route_first(%__MODULE__{route: %{providers: ids}}, items, id) do
+    positions = ids |> Enum.with_index() |> Map.new()
+    {listed, rest} = Enum.split_with(items, &Map.has_key?(positions, id.(&1)))
+    Enum.sort_by(listed, &Map.fetch!(positions, id.(&1))) ++ rest
+  end
+
+  @doc "The route's metadata for responses and errors: its key, mode and listed providers."
+  @spec route_metadata(t()) :: map() | nil
+  def route_metadata(%__MODULE__{route: nil}), do: nil
+
+  def route_metadata(%__MODULE__{route: route} = plan) do
+    present = MapSet.new(plan.providers, & &1.id)
+    metadata = %{key: route.key, mode: Atom.to_string(route.mode), providers: route.providers}
+
+    case Enum.reject(route.providers, &MapSet.member?(present, &1)) do
+      [] -> metadata
+      unavailable -> Map.put(metadata, :unavailable_providers, unavailable)
+    end
+  end
+
+  defp pool(plan), do: Enum.reject(plan.providers, &Routing.reserved?(plan.routing, &1.id))
+
+  defp project(plan, providers) do
     %{
       plan
       | providers: providers,
         provider_priorities: Map.take(plan.provider_priorities, Enum.map(providers, & &1.id))
     }
   end
-
-  def for_request(plan, class), do: for_request(plan, {class, :providers})
 end

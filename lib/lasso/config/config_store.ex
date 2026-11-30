@@ -823,7 +823,8 @@ defmodule Lasso.Config.ConfigStore do
         chain_config = normalize_chain_config(chain_id, chain_attrs)
 
         validation =
-          with :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config) do
+          with :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config),
+               :ok <- validate_runtime_routing(chain_config) do
             validate_provider_headers(chain_config.providers)
           end
 
@@ -1716,7 +1717,6 @@ defmodule Lasso.Config.ConfigStore do
 
       true ->
         with :ok <- validate_chain_aliases(chains, MapSet.new(ids)),
-             :ok <- validate_profile_transactions(chains),
              :ok <- validate_profile_provider_placeholders(chains) do
           validate_profile_provider_headers(chains)
         end
@@ -1725,13 +1725,11 @@ defmodule Lasso.Config.ConfigStore do
 
   defp validate_profile_spec(_), do: {:error, :invalid_profile_spec}
 
-  defp validate_profile_transactions(chains) do
-    Enum.reduce_while(chains, :ok, fn {_, chain}, :ok ->
-      case ChainConfig.Transactions.validate(chain.transactions, chain.providers) do
-        :ok -> {:cont, :ok}
-        error -> {:halt, error}
-      end
-    end)
+  defp validate_runtime_routing(chain_config) do
+    case ChainConfig.Routing.validate(chain_config.routing, chain_config.providers) do
+      :ok -> :ok
+      {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
+    end
   end
 
   defp validate_profile_provider_placeholders(chains) do
@@ -2344,10 +2342,7 @@ defmodule Lasso.Config.ConfigStore do
         |> normalize_url_aliases(),
       providers: Enum.map(providers_attrs, &normalize_provider_config/1),
       websocket: normalize_websocket_config(websocket_attrs),
-      transactions:
-        ChainConfig.Transactions.parse(
-          Map.get(attrs, :transactions, Map.get(attrs, "transactions"))
-        ),
+      routing: Map.get(attrs, :routing, Map.get(attrs, "routing")),
       selection: normalize_selection_config(selection_attrs),
       monitoring: normalize_monitoring_config(monitoring_attrs, block_time_ms)
     }

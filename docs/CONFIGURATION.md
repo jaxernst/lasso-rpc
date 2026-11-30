@@ -594,23 +594,70 @@ remains off. The four settled effects accept no `shadow` mode. Knowledge uses
 node-local memory, no durable knowledge store, and no background model service.
 See [routing](ROUTING.md#learned-provider-limits) for evidence and safety rules.
 
-## Transaction providers
+## Routes and reserved providers
 
-A chain may declare `transactions: {providers: [provider_id], fallback: none}`.
-Each listed ID must name a send-capable provider on that chain, without
-duplicates, and at least one other provider must remain to serve reads.
-`fallback` is `none` (the default) or `read_providers`. Omit the block for
-ordinary routing; the stock public profile leaves it unset. See
-[the private-send example](../config/examples/private-sends.yml), and
-[routing](ROUTING.md#transaction-providers) for how requests use the two sides.
+A chain's `routes` say who serves one kind of request, and a provider's
+`role: reserved` takes it out of the chain's general pool. A chain that keeps
+history only on one provider routes its log reads there:
 
-Transaction providers and their downstream builders still see every transaction
-sent to them, and a wallet that rebroadcasts through another endpoint bypasses
-the boundary. `fallback: read_providers` hands the signed transaction to read
-providers, which normally broadcast it to the public mempool.
+```yaml
+chains:
+  ethereum:
+    routes:
+      eth_getLogs: {only: [archive]}
+    providers:
+      - id: node
+        url: https://node.example
+      - id: archive
+        url: https://archive.example
+```
 
-Reads stay outside the boundary. `eth_call` and `eth_estimateGas` send their
-calldata to a read provider, so simulating through Lasso shows that provider your
-intent before you sign; simulate locally when that matters. Polling a private
-transaction's hash through a read provider ties the hash to your connection and
-timing.
+- A route key is a JSON-RPC method name Lasso knows, or `sends`, which covers
+  every request that carries a signed transaction: the registry's send methods
+  and unknown methods whose params hold signed bytes. A method's own route
+  beats `sends`.
+- `only` sends the request to the listed providers, in the order written.
+  `prefer` tries them first, in the order written, then the general pool in the
+  URL strategy's order.
+- A reserved provider serves only the routes that name it. Every other provider
+  is in the general pool, which serves requests no route covers.
+- A provider whose declared capabilities refuse a routed request is never sent
+  it, and a learned refusal only moves it back.
+
+A load or reload fails, naming the field, on an unknown route key, an empty
+list, a provider named twice, a route with both `only` and `prefer`, a `role`
+other than `reserved`, a route naming a provider the chain does not have or one
+whose declared capabilities refuse the route's requests, and a reserved
+provider no route names, which would serve nothing. The last valid
+configuration keeps serving.
+
+To keep signed transactions on private relays, reserve them and route `sends`
+to them, as in [the private-send example](../config/examples/private-sends.yml):
+
+```yaml
+    routes:
+      sends: {only: [relay_a, relay_b]}
+    providers:
+      - id: relay_a
+        role: reserved
+      - id: relay_b
+        role: reserved
+```
+
+`prefer` instead of `only` lets a send reach the general pool once the relays
+are exhausted, within the same deadline and dispatch budget. Relays and their
+downstream builders still see every transaction sent to them, and a wallet that
+rebroadcasts through another endpoint bypasses the boundary. The general pool
+normally broadcasts what it receives to the public mempool.
+
+Reads stay outside a `sends` route. `eth_call` and `eth_estimateGas` send their
+calldata to a pool provider, so simulating through Lasso shows that provider
+your intent before you sign; simulate locally when that matters. Polling a
+private transaction's hash through a pool provider ties the hash to your
+connection and timing.
+
+A chain `transactions` block fails to load. Replace
+`transactions: {providers: [relay], fallback: none}` with
+`routes: {sends: {only: [relay]}}` and `role: reserved` on each listed provider;
+`fallback: read_providers` becomes `prefer` in place of `only`. See
+[routing](ROUTING.md#routes) for how requests use routes.

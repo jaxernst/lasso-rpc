@@ -21,7 +21,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   require Logger
 
-  alias Lasso.Config.{MethodConstraints, ProfileValidator}
+  alias Lasso.Config.{ChainConfig, MethodConstraints, ProfileValidator}
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
@@ -46,6 +46,7 @@ defmodule Lasso.RPC.RequestPipeline do
     RequestContext,
     RequestProjection,
     RequestTerminal,
+    RoutingPlan,
     Selection,
     Selection.CandidateCursor,
     Selection.Exhaustion,
@@ -204,7 +205,6 @@ defmodule Lasso.RPC.RequestPipeline do
       route.provider_id,
       route.transport,
       ctx.execution_envelope.deadline_us,
-      :captured,
       ctx.routing_capture
     )
     |> List.first()
@@ -281,18 +281,28 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp capture_routing(%{routing_capture: nil} = ctx),
-    do: %{ctx | routing_capture: Selection.capture(ctx.routing_profile, ctx.chain_id)}
+  # The request is narrowed once, as soon as it is classified, to the providers its route lets
+  # it reach; every later selection, pin, lookup and retry hint reads that view.
+  defp capture_routing(
+         %{routing_capture: nil, execution_envelope: %{execution_safety: class}} = ctx
+       ) do
+    capture =
+      ctx.routing_profile
+      |> Selection.capture(ctx.chain_id)
+      |> Selection.route(ctx.method, class)
+
+    %{ctx | routing_capture: capture}
+  end
 
   defp capture_routing(ctx), do: ctx
 
   defp pin_error_message(ctx, provider_id, chain_id, profile) do
     case pin_error_data(ctx, provider_id, chain_id, profile) do
-      %{reason: "pin_outside_transaction_providers"} ->
-        "Provider '#{provider_id}' is not a transaction provider on chain #{chain_id}"
+      %{reason: "pin_outside_route", route: %{key: key}} ->
+        "Provider '#{provider_id}' is outside the #{key} route on chain #{chain_id}"
 
-      %{reason: "transaction_provider_send_only"} ->
-        "Provider '#{provider_id}' serves transaction sends only on chain #{chain_id}"
+      %{reason: "provider_reserved"} ->
+        "Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}"
 
       _ ->
         "Provider '#{provider_id}' not found"
@@ -303,31 +313,26 @@ defmodule Lasso.RPC.RequestPipeline do
     data = %{provider_id: provider_id, chain_id: chain_id, profile: profile}
 
     case ctx.routing_capture do
-      {:ok, _snapshot, %{transactions: policy, providers: providers}} when not is_nil(policy) ->
-        if Enum.any?(providers, &(&1.id == provider_id)) do
-          if ctx.execution_envelope.execution_safety == :raw_transaction_broadcast do
+      {:ok, _snapshot, %{route: %{mode: :only} = route} = plan} ->
+        if provider_id in route.providers,
+          do: data,
+          else:
             Map.merge(data, %{
-              reason: "pin_outside_transaction_providers",
-              send_policy: RequestContext.send_policy_metadata(ctx)
+              reason: "pin_outside_route",
+              route: RoutingPlan.route_metadata(plan)
             })
-          else
-            Map.put(data, :reason, "transaction_provider_send_only")
-          end
-        else
-          data
-        end
+
+      {:ok, _snapshot, %{routing: routing}} ->
+        if ChainConfig.Routing.reserved?(routing, provider_id),
+          do: Map.put(data, :reason, "provider_reserved"),
+          else: data
 
       _ ->
         data
     end
   end
 
-  defp routing_selection_options(ctx),
-    do: [
-      execution_safety: ctx.execution_envelope.execution_safety,
-      send_phase: ctx.send_phase,
-      captured_selection: ctx.routing_capture
-    ]
+  defp routing_selection_options(ctx), do: [captured_selection: ctx.routing_capture]
 
   defp product_policy_error do
     JError.new(-32_601, "Method not supported by proxy",
@@ -361,11 +366,7 @@ defmodule Lasso.RPC.RequestPipeline do
          },
          ctx
        ) do
-    case Selection.provider(
-           ctx.routing_capture,
-           provider_id,
-           ctx.execution_envelope.execution_safety
-         ) do
+    case Selection.provider(ctx.routing_capture, provider_id) do
       {:ok, _snapshot, _provider, _instance} ->
         :ok
 
@@ -429,7 +430,6 @@ defmodule Lasso.RPC.RequestPipeline do
           nil ->
             handle_no_channels(
               ctx,
-              caller_guard,
               selection_exhaustion_reason(candidates),
               if(match?(%CandidateCursor{}, remaining), do: remaining, else: candidates)
             )
@@ -521,7 +521,6 @@ defmodule Lasso.RPC.RequestPipeline do
           provider_id,
           opts.transport,
           deadline_us,
-          ctx.execution_envelope.execution_safety,
           ctx.routing_capture
         )
 
@@ -806,17 +805,12 @@ defmodule Lasso.RPC.RequestPipeline do
   defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),
     do: return_original_null(ctx, :alternate_unavailable, caller_guard)
 
-  defp exhausted(ctx, caller_guard) do
+  defp exhausted(ctx, _caller_guard) do
     log_exhaustion(ctx)
 
     {reason, jerr} = exhaustion_error(ctx)
 
-    advance_or_exhaust(
-      %{ctx | terminal_reason: ctx.terminal_reason || reason},
-      reason,
-      jerr,
-      caller_guard
-    )
+    finalize_profile_exhaustion(%{ctx | terminal_reason: ctx.terminal_reason || reason}, jerr)
   end
 
   defp exhaustion_error(ctx) do
@@ -1012,7 +1006,7 @@ defmodule Lasso.RPC.RequestPipeline do
            instance_id,
            channel.transport,
            reserved_at_us,
-           fallback_channel_available?(rest_channels, ctx) or fallback_profile_available?(ctx)
+           fallback_channel_available?(rest_channels, ctx)
          ) do
       {:ok, envelope, attempt_timeout_ms} ->
         # A full remaining-time allocation keeps the exact absolute cutoff.
@@ -1269,16 +1263,11 @@ defmodule Lasso.RPC.RequestPipeline do
          _rest_channels,
          ctx,
          :dispatch_budget_exhausted,
-         caller_guard
+         _caller_guard
        ) do
     ctx = %{ctx | terminal_reason: :dispatch_budget_exhausted}
 
-    advance_or_exhaust(
-      ctx,
-      :dispatch_budget_exhausted,
-      dispatch_exhaustion_error(ctx),
-      caller_guard
-    )
+    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
   end
 
   defp handle_dispatch_rejection(_rest_channels, ctx, reason, _caller_guard),
@@ -1734,20 +1723,8 @@ defmodule Lasso.RPC.RequestPipeline do
             end
 
           {nil, _remaining, ctx} ->
-            if fallback_profile_available?(ctx) do
-              case ClaimAudit.start(ctx, outcome, channel, caller_guard) do
-                {:ok, ctx} ->
-                  ctx = record_owner_failure(ctx, channel, outcome.fact, reason)
-                  :ok = ClaimAudit.decision(ctx, :fallback_proposed)
-                  advance_or_exhaust(ctx, :claim_audit, reason, caller_guard)
-
-                {:error, :extra_send_spent} ->
-                  handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
-              end
-            else
-              :ok = ClaimAudit.decision(ctx, :no_peer)
-              handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
-            end
+            :ok = ClaimAudit.decision(ctx, :no_peer)
+            handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
         end
     end
   end
@@ -1799,16 +1776,6 @@ defmodule Lasso.RPC.RequestPipeline do
           ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
         ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
         handle_dispatch_rejection([], ctx, :dispatch_budget_exhausted, caller_guard)
-
-      fallback_profile_available?(ctx) ->
-        ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
-
-        advance_or_exhaust(
-          ctx,
-          extract_error_category(reason),
-          JError.from(reason, provider_id: channel.provider_id, transport: channel.transport),
-          caller_guard
-        )
 
       match?(%AttemptTerminal.PredispatchFailure{}, outcome.fact) ->
         attempt_channels([], ctx, [], caller_guard)
@@ -2220,12 +2187,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @spec handle_no_channels(
           RequestContext.t(),
-          ExecutionScope.CallerGuard.t() | nil,
           atom(),
           selection_source()
         ) ::
           result()
-  defp handle_no_channels(ctx, caller_guard, reason, candidates) do
+  defp handle_no_channels(ctx, reason, candidates) do
     profile =
       ctx.routing_profile ||
         if(ctx.opts, do: ctx.opts.profile, else: ProfileValidator.default_profile())
@@ -2268,64 +2234,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     Exhaustion.record(ctx, candidates, reason)
 
-    advance_or_exhaust(
-      %{ctx | terminal_reason: :no_candidates},
-      :no_channels,
-      jerr,
-      caller_guard
-    )
+    finalize_profile_exhaustion(%{ctx | terminal_reason: :no_candidates}, jerr)
   end
-
-  defp advance_or_exhaust(
-         %{opts: %{provider_override: provider_id, captured_channel: captured}} = ctx,
-         _reason,
-         terminal_error,
-         _caller_guard
-       )
-       when is_binary(provider_id) or not is_nil(captured),
-       do: finalize_profile_exhaustion(ctx, terminal_error)
-
-  defp advance_or_exhaust(
-         %{
-           routing_capture: {:ok, _, %{transactions: policy}},
-           execution_envelope: %{execution_safety: :raw_transaction_broadcast}
-         } = ctx,
-         _reason,
-         error,
-         guard
-       )
-       when not is_nil(policy) do
-    if policy.fallback == "read_providers" and ctx.send_phase == :providers and
-         ExecutionEnvelope.remaining_ms(ctx.execution_envelope) > 0 and
-         ctx.execution_envelope.dispatch_count < ctx.execution_envelope.dispatch_limit do
-      ctx = %{ctx | send_phase: :fallback}
-      execute_pipeline(build_channel_source(ctx.opts), ctx, guard)
-    else
-      finalize_profile_exhaustion(ctx, error)
-    end
-  end
-
-  defp advance_or_exhaust(ctx, _reason, terminal_error, _caller_guard),
-    do: finalize_profile_exhaustion(ctx, terminal_error)
-
-  defp fallback_profile_available?(%{
-         opts: %{provider_override: provider_id, captured_channel: captured}
-       })
-       when is_binary(provider_id) or not is_nil(captured),
-       do: false
-
-  defp fallback_profile_available?(
-         %{
-           routing_capture: {:ok, _, %{transactions: policy}},
-           execution_envelope: %{execution_safety: :raw_transaction_broadcast}
-         } = ctx
-       )
-       when not is_nil(policy),
-       do:
-         policy.fallback == "read_providers" and ctx.send_phase == :providers and
-           ctx.execution_envelope.dispatch_count < ctx.execution_envelope.dispatch_limit
-
-  defp fallback_profile_available?(_ctx), do: false
 
   defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
     ctx = %{ctx | terminal_reason: ctx.terminal_reason || :providers_exhausted}
@@ -2342,11 +2252,10 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp policy_dispatched_error(%{
-         routing_capture: {:ok, _, %{transactions: policy}},
+         routing_capture: {:ok, _, %{route: %{}}},
          execution_envelope: %{execution_safety: :raw_transaction_broadcast},
          last_attempt_error: %JError{} = error
-       })
-       when not is_nil(policy),
+       }),
        do: error
 
   defp policy_dispatched_error(_ctx), do: nil
@@ -2388,13 +2297,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp retire_last_error(
          %{
-           routing_capture: {:ok, _, %{transactions: policy}},
+           routing_capture: {:ok, _, %{route: %{}}},
            execution_envelope: %{execution_safety: :raw_transaction_broadcast},
            last_attempt_error: %JError{}
          } = ctx,
          :retry_started
-       )
-       when not is_nil(policy),
+       ),
        do: ctx
 
   defp retire_last_error(%{last_attempt_error: %JError{} = error} = ctx, reason) do
@@ -2892,7 +2800,6 @@ defmodule Lasso.RPC.RequestPipeline do
           String.t(),
           atom() | nil,
           integer(),
-          atom() | {atom(), atom()},
           term()
         ) ::
           [
@@ -2904,10 +2811,9 @@ defmodule Lasso.RPC.RequestPipeline do
          provider_id,
          transport_override,
          deadline_us,
-         class,
          captured
        ) do
-    case Selection.provider(captured, provider_id, class) do
+    case Selection.provider(captured, provider_id) do
       {:ok, snapshot, provider, instance} ->
         transports = if transport_override, do: [transport_override], else: [:http, :ws]
 
@@ -2968,10 +2874,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:ok, min_time} =
       CandidateListing.get_min_recovery_time(
-        Selection.providers(
-          ctx.routing_capture,
-          {ctx.execution_envelope.execution_safety, ctx.send_phase}
-        ),
+        Selection.providers(ctx.routing_capture),
         transport: transport
       )
 

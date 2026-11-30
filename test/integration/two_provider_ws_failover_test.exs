@@ -23,8 +23,8 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     assert_continuity(context)
   end
 
-  @tag stalled_replacement: true, transactions: true
-  test "transaction policy prefers independent HTTP replay before replacement fallback",
+  @tag stalled_replacement: true, reserved_relay: true
+  test "a reserved relay leaves replay to independent HTTP providers before replacement fallback",
        context do
     assert_continuity(context)
   end
@@ -66,7 +66,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         else: [a, b]
 
     fleets =
-      if context[:transactions],
+      if context[:reserved_relay],
         do: fleets ++ [Fleet.start!(self(), "relay-#{chain}")],
         else: fleets
 
@@ -136,7 +136,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
       end
     end
 
-    if context[:transactions] do
+    if context[:reserved_relay] do
       {:ok, config} = ConfigStore.get_chain("public", chain)
       :ok = ConfigStore.unregister_chain_runtime("public", chain)
 
@@ -144,9 +144,9 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         ConfigStore.register_chain_runtime(
           "public",
           chain,
-          Map.put(Map.from_struct(config), :transactions, %{
-            providers: [List.last(fleets).name],
-            fallback: "none"
+          Map.put(Map.from_struct(config), :routing, %Lasso.Config.ChainConfig.Routing{
+            reserved: [List.last(fleets).name],
+            routes: %{"sends" => {:only, [List.last(fleets).name]}}
           })
         )
 
@@ -154,7 +154,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     end
 
     if context[:stalled_replacement] do
-      action = if context[:transactions], do: {:disconnect, 1011}, else: {:hold, :blocked}
+      action = if context[:reserved_relay], do: {:disconnect, 1011}, else: {:hold, :blocked}
       Fleet.script(b, "eth_blockNumber", [], action)
     end
 
@@ -224,7 +224,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         assert_head!(wire, subscription, 101)
         assert_head!(wire, subscription, 102)
 
-        if context[:transactions] do
+        if context[:reserved_relay] do
           refute Enum.any?(Fleet.drain(b), fn call ->
                    call.transport == :http and call.request["method"] == "eth_blockNumber"
                  end)

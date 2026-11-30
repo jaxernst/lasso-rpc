@@ -582,7 +582,7 @@ defmodule Lasso.Providers.Catalog do
       chain_id: chain_id,
       generation: generation,
       providers: providers,
-      transactions: chain_config.transactions,
+      routing: chain_config.routing,
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
       head_scope: head_scope,
       archival_threshold:
