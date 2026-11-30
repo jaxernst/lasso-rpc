@@ -15,7 +15,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Events.Subscription
 
-  alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection, TransportRegistry}
+  alias Lasso.RPC.{Channel, ExecutionEnvelope, Selection}
 
   alias Lasso.Core.Streaming.{
     Backfill,
@@ -1632,31 +1632,17 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         do: previous.excluded_providers,
         else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
 
-    selection =
-      select_backfill_retry(
-        state.profile,
-        state.chain_id,
-        context.new_provider_id,
-        Enum.uniq(excluded ++ retries),
-        backfill_methods(state.key)
-      )
+    capture = backfill_capture(state.profile, state.chain_id, backfill_methods(state.key))
+    queued = Enum.uniq(excluded ++ retries)
+    selection = backfill_source(capture, context.new_provider_id, queued, queued)
 
     # A queued source may have left the backfill routes since it was queued, so the delayed
-    # retry takes the first one they still allow.
+    # retry takes the first one the same capture still allows.
     {selection, delayed?} =
       case {selection, retries} do
         {{:error, :no_http_provider}, [_ | _]} ->
           {Enum.find_value(retries, selection, fn provider_id ->
-             case pick_backfill_http_provider(
-                    state.profile,
-                    state.chain_id,
-                    provider_id,
-                    [],
-                    backfill_methods(state.key)
-                  ) do
-               {:ok, _channel} = selected -> selected
-               {:error, :no_http_provider} -> nil
-             end
+             with {:error, _} <- backfill_source(capture, provider_id, [], nil), do: nil
            end), true}
 
         _ ->
@@ -1868,16 +1854,15 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   end
 
   defp select_backfill_retry(profile, chain_id, preferred, excluded, methods),
-    do: backfill_source(profile, chain_id, preferred, excluded, methods, excluded)
+    do:
+      backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, excluded)
 
   defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods),
     do:
       backfill_source(
-        profile,
-        chain_id,
+        backfill_capture(profile, chain_id, methods),
         preferred,
         excluded,
-        methods,
         Enum.uniq([preferred | excluded])
       )
 
@@ -1893,18 +1878,20 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         excluded,
         methods \\ ["eth_getBlockByNumber"]
       ),
-      do: backfill_source(profile, chain_id, preferred, excluded, methods, nil)
+      do: backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, nil)
 
   # A backfill sends every one of its methods over one channel: log streams also replay
-  # eth_getLogs. One capture, narrowed to the providers each of those methods' routes allows,
-  # supplies the ranked choice and then the preferred provider. A nil ranking exclusion
-  # takes the preferred provider alone.
-  defp backfill_source(profile, chain_id, preferred, excluded, methods, ranked_exclusion) do
-    capture = profile |> Selection.capture(chain_id) |> Selection.route_all(methods)
+  # eth_getLogs. A selection attempt takes one capture, narrowed to the providers each of
+  # those methods' routes allows, for every choice it makes.
+  defp backfill_capture(profile, chain_id, methods),
+    do: profile |> Selection.capture(chain_id) |> Selection.route_all(methods)
 
-    with :none <- ranked_backfill_source(profile, chain_id, capture, ranked_exclusion),
+  # The ranked choice, then the preferred provider. A nil ranking exclusion takes the
+  # preferred provider alone.
+  defp backfill_source(capture, preferred, excluded, ranked_exclusion) do
+    with :none <- ranked_backfill_source(capture, ranked_exclusion),
          false <- preferred in excluded,
-         {:ok, %Channel{}} = selected <- preferred_backfill_channel(capture, preferred) do
+         {:ok, %Channel{}} = selected <- Selection.channel(capture, preferred, :http) do
       selected
     else
       {:ok, %Channel{}} = selected -> selected
@@ -1912,10 +1899,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp ranked_backfill_source(_profile, _chain_id, _capture, nil), do: :none
-
-  defp ranked_backfill_source(profile, chain_id, capture, excluded) do
-    case Selection.select_channels(profile, chain_id, "eth_getBlockByNumber",
+  defp ranked_backfill_source({:ok, _snapshot, plan} = capture, excluded)
+       when is_list(excluded) do
+    case Selection.select_channels(plan.profile, plan.chain_id, "eth_getBlockByNumber",
            strategy: :fastest,
            transport: :http,
            exclude: excluded,
@@ -1929,22 +1915,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp preferred_backfill_channel({:ok, _snapshot, plan}, preferred) do
-    case Enum.find(plan.providers, &(&1.id == preferred)) do
-      %{config: %{url: url}} = provider when is_binary(url) ->
-        TransportRegistry.get_channel_from_plan(
-          plan,
-          Map.put(provider, :route_generation, plan.generation),
-          :http,
-          "eth_getBlockByNumber"
-        )
-
-      _ ->
-        {:error, :no_http_provider}
-    end
-  end
-
-  defp preferred_backfill_channel(_capture, _preferred), do: {:error, :no_http_provider}
+  defp ranked_backfill_source(_capture, _excluded), do: :none
 
   defp backfill_methods(key) do
     case subscription_key(key) do

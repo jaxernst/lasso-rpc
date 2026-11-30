@@ -712,6 +712,35 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
+  @doc """
+  The channel a captured provider serves over `transport`, bound to the capture's provider
+  config, instance and generation. `opts` may carry a `:deadline_us`.
+  """
+  @spec channel(tuple(), String.t(), :http | :ws, keyword()) ::
+          {:ok, Channel.t()} | {:error, term()}
+  def channel(capture, provider_id, transport, opts \\ []) do
+    with {:ok, _snapshot, plan} <- capture,
+         %{transports: transports} = provider <-
+           Enum.find(plan.providers, &(&1.id == provider_id)) || {:error, :not_found},
+         true <- transport in transports || {:error, :transport_unavailable} do
+      TransportRegistry.get_channel(
+        plan.profile,
+        plan.chain_id,
+        provider_id,
+        transport,
+        Keyword.take(opts, [:deadline_us]) ++
+          [
+            provider_config: provider.config,
+            instance_id: provider.instance_id,
+            route_generation: plan.generation
+          ]
+      )
+    else
+      {:unavailable, _} -> {:error, :not_found}
+      error -> error
+    end
+  end
+
   defp capture_selection_snapshot(profile, chain_id, method, opts),
     do: Keyword.get(opts, :captured_selection) || route(capture(profile, chain_id), method)
 

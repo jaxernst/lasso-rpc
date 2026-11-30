@@ -51,8 +51,7 @@ defmodule Lasso.RPC.RequestPipeline do
     Selection.CandidateCursor,
     Selection.Exhaustion,
     Selection.SiblingLast,
-    StaleHedge,
-    TransportRegistry
+    StaleHedge
   }
 
   alias Lasso.RPC.ProviderKnowledge.Decision, as: LearningDecision
@@ -200,8 +199,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp transaction_route_channel(ctx, route) do
     get_provider_channels(
-      route.profile,
-      ctx.chain_id,
       route.provider_id,
       route.transport,
       ctx.execution_envelope.deadline_us,
@@ -516,8 +513,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
       primary_channels =
         get_provider_channels(
-          profile,
-          chain_id,
           provider_id,
           opts.transport,
           deadline_us,
@@ -2794,57 +2789,17 @@ defmodule Lasso.RPC.RequestPipeline do
     finalize_error(error, %{ctx | terminal_reason: :invalid_request})
   end
 
-  @spec get_provider_channels(
-          String.t(),
-          chain_id(),
-          String.t(),
-          atom() | nil,
-          integer(),
-          term()
-        ) ::
-          [
-            Channel.t()
-          ]
-  defp get_provider_channels(
-         profile,
-         chain_id,
-         provider_id,
-         transport_override,
-         deadline_us,
-         captured
-       ) do
-    case Selection.provider(captured, provider_id) do
-      {:ok, snapshot, provider, instance} ->
-        transports = if transport_override, do: [transport_override], else: [:http, :ws]
-
-        channels =
-          for transport <- transports,
-              channel =
-                fetch_channel_safe(profile, chain_id, provider_id, transport,
-                  provider_config: instance,
-                  deadline_us: deadline_us,
-                  instance_id: provider.instance_id,
-                  route_generation: snapshot.generation
-                ),
-              not is_nil(channel),
-              do: channel
-
-        channels
-
-      _unavailable ->
-        []
-    end
+  @spec get_provider_channels(String.t(), atom() | nil, integer(), term()) :: [Channel.t()]
+  defp get_provider_channels(provider_id, transport_override, deadline_us, captured) do
+    for transport <- if(transport_override, do: [transport_override], else: [:http, :ws]),
+        {:ok, channel} <- [captured_channel(captured, provider_id, transport, deadline_us)],
+        do: channel
   end
 
-  @spec fetch_channel_safe(String.t(), chain_id(), String.t(), atom(), keyword()) ::
-          Channel.t() | nil
-  defp fetch_channel_safe(profile, chain_id, provider_id, transport, opts) do
-    case TransportRegistry.get_channel(profile, chain_id, provider_id, transport, opts) do
-      {:ok, channel} -> channel
-      {:error, _} -> nil
-    end
+  defp captured_channel(captured, provider_id, transport, deadline_us) do
+    Selection.channel(captured, provider_id, transport, deadline_us: deadline_us)
   catch
-    :exit, _ -> nil
+    :exit, reason -> {:error, reason}
   end
 
   @spec build_exhaustion_error_message(method(), non_neg_integer() | nil, chain_id()) ::
