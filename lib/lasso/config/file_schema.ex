@@ -225,13 +225,7 @@ defmodule Lasso.Config.FileSchema do
   # registry; `ChainConfig.Routing` checks each route against the chain's providers.
   defp validate!(value, {:routes, entry}, path) when is_map(value) and not is_struct(value) do
     Enum.each(value, fn {key, route} ->
-      unless ChainConfig.Routing.key?(key),
-        do:
-          invalid!(
-            path <> ".#{key}",
-            "is not a route key: use a JSON-RPC method name Lasso knows, or sends for transaction submission"
-          )
-
+      if reason = ChainConfig.Routing.key_error(key), do: invalid!(path <> ".#{key}", reason)
       validate!(route, entry, path <> ".#{key}")
     end)
   end

@@ -38,12 +38,14 @@ defmodule Lasso.Config.ChainConfig.Routing do
     build(reserved, chain_data["routes"] || %{}, providers)
   end
 
-  @doc "Whether a key names a route: a JSON-RPC method Lasso knows, or `sends`."
-  @spec key?(term()) :: boolean()
-  def key?(key),
-    do:
-      key in @groups or key in MethodRegistry.all_methods() or
-        key in MethodRegistry.send_methods()
+  @doc "Why a key cannot name a route, or nil when it is a JSON-RPC method Lasso knows or `sends`."
+  @spec key_error(term()) :: String.t() | nil
+  def key_error(key) do
+    unless key in @groups or key in MethodRegistry.all_methods() or
+             key in MethodRegistry.send_methods(),
+           do:
+             "is not a route key: use a JSON-RPC method name Lasso knows, or sends for transaction submission"
+  end
 
   defp build(reserved, routes, providers) do
     with {:ok, routes} <- routes(routes),
@@ -62,13 +64,8 @@ defmodule Lasso.Config.ChainConfig.Routing do
   defp routes(routes) do
     Enum.reduce_while(Enum.sort(routes), {:ok, %{}}, fn {key, entry}, {:ok, acc} ->
       case Map.to_list(entry) do
-        [{mode, [_ | _] = ids}] ->
-          if Enum.uniq(ids) == ids,
-            do: {:cont, {:ok, Map.put(acc, key, {Map.fetch!(@modes, mode), ids})}},
-            else: {:halt, {:error, "routes.#{key}.#{mode}", "names a provider twice"}}
-
-        [{mode, []}] ->
-          {:halt, {:error, "routes.#{key}.#{mode}", "must name at least one provider"}}
+        [{mode, ids}] ->
+          {:cont, {:ok, Map.put(acc, key, {Map.fetch!(@modes, mode), ids})}}
 
         _ ->
           {:halt, {:error, "routes.#{key}", "must set exactly one of only or prefer"}}
@@ -77,15 +74,58 @@ defmodule Lasso.Config.ChainConfig.Routing do
   end
 
   @doc """
-  Rejects routing the chain's providers contradict: a route naming a provider the chain does
-  not have, or one whose declared capabilities refuse the route's requests, and a reserved
-  provider no route names, which would serve nothing.
+  Rejects routing that is malformed or that the chain's providers contradict. A route must be
+  keyed by a JSON-RPC method or `sends` and be `only` or `prefer` a nonempty list of distinct
+  provider IDs, and `reserved` a list of provider IDs. A route must not name a provider the
+  chain does not have or one whose declared capabilities refuse the route's requests, and a
+  reserved provider must have a route, or it would serve nothing. Every built routing is
+  checked here before it is published, whether it came from a file, a runtime chain or a
+  profile update.
   """
   @spec validate(t() | nil, [Lasso.Config.ChainConfig.Provider.t()]) ::
           :ok | {:error, String.t(), String.t()}
   def validate(nil, _providers), do: :ok
 
   def validate(%__MODULE__{} = routing, providers) do
+    with :ok <- structure(routing), do: contradiction(routing, providers)
+  end
+
+  def validate(_routing, _providers),
+    do: {:error, "routing", "expected a built routing or nil"}
+
+  defp structure(%__MODULE__{reserved: reserved, routes: routes}) do
+    cond do
+      not ids?(reserved) ->
+        {:error, "reserved", "expected a list of provider IDs"}
+
+      not is_map(routes) ->
+        {:error, "routes", "expected a mapping of route keys to routes"}
+
+      true ->
+        Enum.find_value(Enum.sort(routes), :ok, fn {key, route} -> route_error(key, route) end)
+    end
+  end
+
+  defp route_error(key, route) do
+    case {key_error(key), route} do
+      {nil, {mode, ids}} when mode in [:only, :prefer] -> ids_error("routes.#{key}.#{mode}", ids)
+      {nil, _route} -> {:error, "routes.#{key}", "must set exactly one of only or prefer"}
+      {reason, _route} -> {:error, "routes.#{key}", reason}
+    end
+  end
+
+  defp ids_error(path, ids) do
+    cond do
+      not ids?(ids) -> {:error, path, "expected a list of provider IDs"}
+      ids == [] -> {:error, path, "must name at least one provider"}
+      Enum.uniq(ids) != ids -> {:error, path, "names a provider twice"}
+      true -> nil
+    end
+  end
+
+  defp ids?(ids), do: is_list(ids) and Enum.all?(ids, &(is_binary(&1) and &1 != ""))
+
+  defp contradiction(routing, providers) do
     by_id = Map.new(providers, &{&1.id, &1})
     named = routing.routes |> Map.values() |> Enum.flat_map(&elem(&1, 1)) |> MapSet.new()
 

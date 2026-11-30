@@ -126,7 +126,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
     end)
   end
 
-  test "runtime provider changes and runtime chains meet the checks a file meets" do
+  test "runtime provider changes, runtime chains and profile updates meet the checks a file meets" do
     world(~w(own paid), fn tenant, fleets ->
       route!(tenant, fleets, %{"eth_getLogs" => %{"only" => ["paid"]}})
       profile = Lasso.Config.ProfileId.for_system(tenant.profile)
@@ -159,6 +159,40 @@ defmodule Lasso.Test.Harness.RoutesTest do
       assert path =~ "routes.eth_getLogs.only"
       assert reason =~ "declares that it refuses eth_getLogs"
       assert {_logs, ["paid"]} = call(tenant, fleets, "eth_getLogs", logs())
+
+      # A profile update publishes built routing, so a struct the file schema never saw is
+      # checked before publication and the working read keeps its provider.
+      {:ok, backend} =
+        Lasso.Config.Backend.File.init(profiles_dir: System.fetch_env!("LASSO_PROFILES_DIR"))
+
+      {:ok, specs} = Lasso.Config.Backend.File.load_all(backend)
+      spec = Enum.find(specs, &(&1.slug == tenant.profile))
+      [{name, chain}] = Map.to_list(spec.chains)
+
+      for routing <- [
+            %Lasso.Config.ChainConfig.Routing{
+              reserved: ["own"],
+              routes: %{"reads" => {:only, ["own"]}}
+            },
+            %Lasso.Config.ChainConfig.Routing{routes: %{"eth_getLogs" => {:only, []}}},
+            %Lasso.Config.ChainConfig.Routing{routes: %{"eth_getLogs" => {:first, ["paid"]}}},
+            %Lasso.Config.ChainConfig.Routing{
+              routes: %{"eth_getLogs" => {:only, ["paid", "paid"]}}
+            },
+            %Lasso.Config.ChainConfig.Routing{reserved: "own", routes: %{}},
+            %Lasso.Config.ChainConfig.Routing{routes: false}
+          ] do
+        assert {:error, reason} =
+                 Lasso.Config.ConfigStore.update_profile(%{
+                   spec
+                   | chains: %{name => %{chain | routing: routing}}
+                 })
+
+        assert inspect(reason) =~ "invalid_routing"
+
+        assert {%{"result" => "0x10"}, ["own"]} =
+                 call(tenant, fleets, "eth_getBalance", balance())
+      end
 
       chain_id = 900_000 + System.unique_integer([:positive])
 
