@@ -167,11 +167,18 @@ defmodule Lasso.Test.Harness.RoutesTest do
         %{id: "relay", url: "http://127.0.0.1:9/relay"}
       ]
 
+      store = Process.whereis(Lasso.Config.ConfigStore)
+
       for routing <- [
             %{routes: false},
             %{routes: %{"sends" => %{"only" => ["missing"]}}},
             %{reserved: ["relay"]},
-            :sends
+            :sends,
+            %Lasso.Config.ChainConfig.Routing{
+              reserved: ["relay"],
+              routes: %{"reads" => {:only, ["relay"]}}
+            },
+            %Lasso.Config.ChainConfig.Routing{routes: false}
           ] do
         assert {:error, {:invalid_routing, _path, _reason}} =
                  Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
@@ -179,6 +186,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
                    routing: routing
                  })
       end
+
+      assert Process.whereis(Lasso.Config.ConfigStore) == store
 
       routing = %{reserved: ["relay"], routes: %{"sends" => %{"only" => ["relay"]}}}
 

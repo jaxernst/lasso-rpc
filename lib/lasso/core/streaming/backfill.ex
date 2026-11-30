@@ -39,7 +39,7 @@ defmodule Lasso.Core.Streaming.Backfill do
             coverage_start: non_neg_integer() | nil,
             boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
             excluded_providers: [String.t()],
-            admission_retries: [Lasso.RPC.Channel.t()],
+            admission_retries: [String.t()],
             plan: GapFiller.Plan.t()
           }
   end
@@ -214,8 +214,8 @@ defmodule Lasso.Core.Streaming.Backfill do
           case select_retry.(
                  ctx.profile,
                  ctx.chain_id,
-                 ctx.plan.provider_id,
-                 [ctx.plan.provider_id | ctx.excluded_providers]
+                 ctx.plan.channel.provider_id,
+                 [ctx.plan.channel.provider_id | ctx.excluded_providers]
                ) do
             {:ok, _channel} ->
               {:error, :source_behind_observed_head}
@@ -248,7 +248,7 @@ defmodule Lasso.Core.Streaming.Backfill do
         |> Enum.sort_by(&decode_hex(Map.get(&1, "number", "0x0")))
 
       with :ok <- validate_canonical_branch(blocks) do
-        emit_backfill_events(ctx.plan, owner_id, ctx.plan.provider_id, blocks)
+        emit_backfill_events(ctx.plan, owner_id, ctx.plan.channel.provider_id, blocks)
       end
     end
   end
@@ -469,7 +469,7 @@ defmodule Lasso.Core.Streaming.Backfill do
   defp ensure_history_complete(_snapshot), do: :ok
 
   defp backfill_log_range(ctx, filter, snapshot, from_n, to_n, owner_id) do
-    provider_id = ctx.plan.provider_id
+    provider_id = ctx.plan.channel.provider_id
     retained_logs = Map.get(snapshot, :logs, [])
 
     with {:ok, orphaned_logs} <- find_orphaned_logs(ctx.plan, retained_logs) do

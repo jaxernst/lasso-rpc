@@ -16,15 +16,13 @@ defmodule Lasso.Core.Support.GapFiller do
 
     alias Lasso.RPC.Channel
 
-    # The source is captured once, as the channel chosen at selection, and every backfill
-    # request goes over that channel, so the head read and the replay reach the same upstream.
+    # The source is captured once, as the channel chosen at selection, and is the plan's only
+    # record of its instance, provider and transport. Every backfill request goes over that
+    # channel, so the head read and the replay reach the same upstream.
     @enforce_keys [
       :profile,
       :chain_id,
-      :instance_id,
-      :provider_id,
       :channel,
-      :transport,
       :caller_pid,
       :started_at_us,
       :deadline_us,
@@ -38,10 +36,7 @@ defmodule Lasso.Core.Support.GapFiller do
     @type t :: %__MODULE__{
             profile: String.t(),
             chain_id: pos_integer(),
-            instance_id: String.t() | nil,
-            provider_id: String.t(),
             channel: Channel.t(),
-            transport: :http | :ws,
             caller_pid: pid(),
             started_at_us: integer(),
             deadline_us: integer(),
@@ -58,10 +53,7 @@ defmodule Lasso.Core.Support.GapFiller do
       %__MODULE__{
         profile: profile,
         chain_id: chain_id,
-        instance_id: channel.instance_id,
-        provider_id: channel.provider_id,
         channel: channel,
-        transport: channel.transport,
         caller_pid: caller_pid,
         started_at_us: started_at_us,
         deadline_us: deadline_us,
@@ -69,16 +61,12 @@ defmodule Lasso.Core.Support.GapFiller do
       }
     end
 
-    @doc "The plan sent over another captured channel, as a replacement's own head read is."
+    @doc """
+    The plan sent over another captured channel, as a replacement's own head read is, with the
+    same owner and deadline.
+    """
     @spec on(t(), Channel.t()) :: t()
-    def on(%__MODULE__{} = plan, %Channel{} = channel),
-      do: %{
-        plan
-        | instance_id: channel.instance_id,
-          provider_id: channel.provider_id,
-          channel: channel,
-          transport: channel.transport
-      }
+    def on(%__MODULE__{} = plan, %Channel{} = channel), do: %{plan | channel: channel}
   end
 
   @spec fetch_head(Plan.t()) :: {:ok, non_neg_integer()} | {:error, term()}
@@ -258,7 +246,7 @@ defmodule Lasso.Core.Support.GapFiller do
       LogRangeLimit.translate(
         "eth_getLogs",
         ErrorNormalizer.normalize({:response_limit, :response_too_large},
-          provider_id: plan.provider_id,
+          provider_id: plan.channel.provider_id,
           context: :transport,
           transport: :http
         )
@@ -297,9 +285,9 @@ defmodule Lasso.Core.Support.GapFiller do
       opts = %RequestOptions{
         profile: plan.profile,
         strategy: :priority,
-        provider_override: plan.provider_id,
+        provider_override: plan.channel.provider_id,
         captured_channel: plan.channel,
-        transport: plan.transport,
+        transport: plan.channel.transport,
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
@@ -338,7 +326,7 @@ defmodule Lasso.Core.Support.GapFiller do
          terminal_reason: :circuit_open,
          execution_envelope: %{dispatch_count: 0}
        }) do
-    case Snapshot.lookup({plan.instance_id, :http}) do
+    case Snapshot.lookup({plan.channel.instance_id, :http}) do
       {:ok, %{opened_by_category: :connect_failure}} -> true
       {:ok, %{state: :closed}} -> true
       _ -> false

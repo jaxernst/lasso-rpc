@@ -40,14 +40,11 @@ defmodule Lasso.Config.ChainConfig.Routing do
 
   @doc """
   Builds a runtime chain's routing from its document form, `%{reserved: [...], routes: ...}`
-  with routes written as in a profile file, under the same checks as a file. Routing already
-  built, as `ConfigStore.get_chain/2` returns it, is checked against the chain's providers.
+  with routes written as in a profile file, under the same checks as a file.
   """
   @spec from_document(term(), [Lasso.Config.ChainConfig.Provider.t()]) ::
           {:ok, t() | nil} | {:error, String.t(), String.t()}
   def from_document(nil, _providers), do: {:ok, nil}
-
-  def from_document(%__MODULE__{} = routing, providers), do: checked(routing, providers)
 
   def from_document(document, providers) do
     with {:ok, document} <- Lasso.Config.FileSchema.validate_routing(document),

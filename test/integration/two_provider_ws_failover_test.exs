@@ -144,9 +144,9 @@ defmodule Lasso.TwoProviderWsFailoverTest do
         ConfigStore.register_chain_runtime(
           "public",
           chain,
-          Map.put(Map.from_struct(config), :routing, %Lasso.Config.ChainConfig.Routing{
+          Map.put(Map.from_struct(config), :routing, %{
             reserved: [List.last(fleets).name],
-            routes: %{"sends" => {:only, [List.last(fleets).name]}}
+            routes: %{"sends" => %{"only" => [List.last(fleets).name]}}
           })
         )
 

@@ -503,7 +503,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     assert state.failover_context.backfill_owner_pid == owner_pid
     assert state.failover_context.http_provider_id == "http-fixed"
     assert state.failover_context.backfill_plan.profile == profile
-    assert state.failover_context.backfill_plan.provider_id == "http-fixed"
+    assert state.failover_context.backfill_plan.channel.provider_id == "http-fixed"
     assert state.failover_context.backfill_plan.caller_pid == pid
 
     refute owner_pid in elem(Process.info(pid, :links), 1)

@@ -1624,10 +1624,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     retryable? = match?({:connection_admission, _}, reason)
     previous = context.backfill_context
 
-    retries =
-      Enum.reject(previous.admission_retries, &(&1.provider_id == context.http_provider_id))
-
-    retries = if retryable?, do: retries ++ [context.backfill_plan.channel], else: retries
+    retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
+    retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
 
     excluded =
       if retryable?,
@@ -1639,14 +1637,20 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         state.profile,
         state.chain_id,
         context.new_provider_id,
-        Enum.uniq(excluded ++ Enum.map(retries, & &1.provider_id)),
+        Enum.uniq(excluded ++ retries),
         backfill_methods(state.key)
       )
 
     {selection, delayed?} =
       case {selection, retries} do
-        {{:error, :no_http_provider}, [channel | _]} ->
-          {{:ok, channel}, true}
+        {{:error, :no_http_provider}, [provider_id | _]} ->
+          {pick_backfill_http_provider(
+             state.profile,
+             state.chain_id,
+             provider_id,
+             [],
+             backfill_methods(state.key)
+           ), true}
 
         _ ->
           {selection, false}

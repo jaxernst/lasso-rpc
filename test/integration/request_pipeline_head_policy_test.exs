@@ -2,7 +2,6 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
   use Lasso.Test.LassoIntegrationCase
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
-  alias Lasso.Config.ChainConfig.Routing
   alias Lasso.Config.ConfigStore
   alias Lasso.JSONRPC.{Error, Quantity}
   alias Lasso.Providers.{Catalog, HeadEvidence}
@@ -30,7 +29,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
                "public",
                chain,
                Map.merge(Map.from_struct(config), %{
-                 routing: %Routing{reserved: ["relay"], routes: %{"sends" => {:only, ["relay"]}}}
+                 routing: %{reserved: ["relay"], routes: %{"sends" => %{"only" => ["relay"]}}}
                })
              )
 
