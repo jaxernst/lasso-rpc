@@ -145,10 +145,16 @@ defmodule Lasso.Config.ObservationConfig do
           resolve_value(overrides, monitoring, :subscribe_new_heads, legacy_ws)
     }
 
-    if small_budget?(provider) and not observations_requested?(provider, overrides),
-      do: without_idle_work(policy, overrides),
-      else: policy
+    if (small_budget?(provider) or reserved?(chain, provider)) and
+         not observations_requested?(provider, overrides),
+       do: without_idle_work(policy, overrides),
+       else: policy
   end
+
+  # A reserved provider serves only the routes that name it, so idle observation would be most
+  # of the traffic it receives.
+  defp reserved?(chain, provider),
+    do: ChainConfig.Routing.reserved?(get(chain, :routing), get(provider, :id))
 
   @doc """
   Whether a provider entry declares a `request_budget` below one request a second, a budget

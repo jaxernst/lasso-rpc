@@ -107,7 +107,7 @@ Controls probe frequency and the dashboard lag status threshold. Shared upstream
 |-------|------|---------|-------------|
 | `probe_interval_ms` | integer | `max(2 * block_time_ms, 5000)`, or 12000 without `block_time_ms` | Legacy fallback for the HTTP head-poll interval. |
 | `lag_alert_threshold_blocks` | integer | 3 | Dashboard lag status threshold for qualified profile-scoped transport evidence; this setting does not emit lag warning logs. |
-| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
+| `background_observations` | boolean | true | Enable periodic head polling, chain-identity probes, and configured `newHeads` observation. Client requests remain separate, and a routed request that times out still schedules one probe of that upstream. A provider with a `request_budget` below one request per second, or with `role: reserved`, gets none of this unless its own entry asks; see [Small request budgets](#small-request-budgets). |
 | `http_heads_interval_ms` | integer | `probe_interval_ms` | Normal HTTP head-poll interval; `0` disables periodic head polling. A chain polls its upstreams together in one round at the shortest interval its upstreams request, and each upstream polls in the rounds where its own interval is due. An upstream fed by `newHeads` answers each round with its latest head instead of polling. |
 | `http_backup_interval_ms` | integer | 3 × normal interval | HTTP head-poll interval while WebSocket head evidence is fresh; `0` disables backup polling. |
 | `chain_identity_interval_ms` | integer | 1800000 (30 min) | Interval for `eth_chainId` probes; `0` disables periodic identity probes. A routed request that times out still schedules one probe of its upstream, so liveness does not wait for this interval. |
@@ -621,6 +621,12 @@ chains:
   URL strategy's order.
 - A reserved provider serves only the routes that name it. Every other provider
   is in the general pool, which serves requests no route covers.
+- A reserved provider gets no head polls, chain-identity probes or `newHeads`
+  observation, whatever the chain's `monitoring` defaults say, and its height
+  comes from the head reads routed to it. Settings on its own entry bring work
+  back as for a [small request budget](#small-request-budgets). HTTP head polls
+  go through the router as a pin, so they reach a reserved provider only when an
+  `eth_blockNumber` route names it; a `newHeads` subscription does not need one.
 - A provider whose declared capabilities refuse a routed request is never sent
   it, and a learned refusal only moves it back.
 
