@@ -103,6 +103,8 @@ jobs:
           name: standalone-${{ matrix.target }}
           path: dist/
           if-no-files-found: error
+          # Only later jobs in this run read it; published archives live on the release.
+          retention-days: 1
 
   clean-linux:
     needs: build
@@ -267,6 +269,7 @@ jobs:
           path: |
             dist/*.sha256
             dist/*.spdx.json
+          retention-days: 1
 
   publish:
     if: inputs.tag || github.event_name == 'release'
