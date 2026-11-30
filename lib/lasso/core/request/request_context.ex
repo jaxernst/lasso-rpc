@@ -69,8 +69,6 @@ defmodule Lasso.RPC.RequestContext do
           selection_latency_ms: float() | nil,
           retries: non_neg_integer(),
           circuit_breaker_state: :open | :half_open | :closed | nil,
-          routing_capacity: :customer_owned | :lasso_public_shared | nil,
-          shared_capacity_denials: non_neg_integer(),
           # Track repeated error categories to detect universal failures
           repeated_error_categories: %{atom() => non_neg_integer()},
 
@@ -179,8 +177,6 @@ defmodule Lasso.RPC.RequestContext do
             selection_latency_ms: nil,
             retries: 0,
             circuit_breaker_state: nil,
-            routing_capacity: nil,
-            shared_capacity_denials: 0,
             repeated_error_categories: %{},
             executed_channel: nil,
             attempted_channels: [],
@@ -543,12 +539,6 @@ defmodule Lasso.RPC.RequestContext do
   @spec increment_retries(t()) :: t()
   def increment_retries(%__MODULE__{} = ctx) do
     %{ctx | retries: ctx.retries + 1}
-  end
-
-  @doc "Records one candidate rejected by the shared upstream capacity boundary."
-  @spec record_shared_capacity_denial(t()) :: t()
-  def record_shared_capacity_denial(%__MODULE__{} = ctx) do
-    %{ctx | shared_capacity_denials: ctx.shared_capacity_denials + 1}
   end
 
   @doc """

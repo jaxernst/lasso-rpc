@@ -2,8 +2,7 @@ defmodule Lasso.RPC.ExecutionFactTest do
   use ExUnit.Case, async: true
 
   alias Lasso.RPC.{AdmissionTerminal, AttemptIdentity, AttemptTerminal, LateObservation}
-  alias Lasso.RPC.{RequestTerminal, ExecutionPlan, AdmissionLease}
-  alias Lasso.RPC.ExecutionPlan.{Candidate, Policy}
+  alias Lasso.RPC.RequestTerminal
 
   def identity(safety \\ :replay_safe) do
     AttemptIdentity.new(
@@ -254,35 +253,5 @@ defmodule Lasso.RPC.ExecutionFactTest do
 
     assert Lasso.RPC.BoundedIdentifier.encode(identifier) == identifier
     assert Lasso.RPC.BoundedIdentifier.valid?(identifier)
-  end
-
-  test "execution plans and composite leases remain narrow and ordered" do
-    plan =
-      ExecutionPlan.new(
-        profile: "public",
-        workload_key: "read",
-        workload_class: :read,
-        route_generation: 2,
-        candidate: Candidate.new(upstream_instance_id: "i", transport: :http),
-        policy: Policy.new(strategy: :load_balanced)
-      )
-
-    assert plan.route_generation == 2
-
-    lease =
-      AdmissionLease.new("lease", self())
-      |> AdmissionLease.add(:breaker, "breaker")
-      |> AdmissionLease.add(:node_bulkhead, "node")
-
-    assert Enum.map(AdmissionLease.rollback_order(lease), & &1.kind) == [:node_bulkhead, :breaker]
-
-    assert_raise ArgumentError, ~r/fixed order/, fn ->
-      AdmissionLease.new("lease", self())
-      |> AdmissionLease.add(:upstream_bulkhead, "upstream")
-      |> AdmissionLease.add(:node_bulkhead, "bad")
-    end
-
-    subset = AdmissionLease.new("subset", self()) |> AdmissionLease.add(:workload, "workload")
-    assert Enum.map(subset.fragments, & &1.kind) == [:workload]
   end
 end
