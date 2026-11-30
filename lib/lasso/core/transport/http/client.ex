@@ -11,6 +11,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
       config :lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch
   """
 
+  alias Lasso.Core.Transport.AttemptProtocol
+
   @type provider_config :: %{required(:url) => String.t(), optional(:api_key) => String.t()}
   @type json_map :: map()
   @type method :: String.t()
@@ -39,16 +41,14 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
   @callback request_prepared(provider_config, prepared_request, opts) ::
               {:ok, raw_response() | retained_raw_response()} | {:error, error_reason}
 
+  @doc """
+  Returns true when the adapter marks the attempt's send started, through
+  `Lasso.Core.Transport.AttemptProtocol`, just before it writes. The facade
+  marks the send started before calling any other adapter.
+  """
   @callback deferred_dispatch?() :: boolean()
 
   @optional_callbacks deferred_dispatch?: 0, request_prepared: 3
-
-  @doc false
-  @spec deferred_dispatch?() :: boolean()
-  def deferred_dispatch? do
-    adapter = adapter()
-    function_exported?(adapter, :deferred_dispatch?, 0) and adapter.deferred_dispatch?()
-  end
 
   @doc false
   @spec prepare_provider(provider_config) :: provider_config
@@ -64,7 +64,11 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
   @spec request(provider_config, method, params, opts) ::
           {:ok, raw_response() | retained_raw_response()} | {:error, error_reason}
   def request(provider_config, method, params, opts \\ []) do
-    adapter().request(provider_config, method, params, opts)
+    adapter = adapter()
+
+    with :ok <- start_send(adapter, opts) do
+      adapter.request(provider_config, method, params, opts)
+    end
   end
 
   @doc false
@@ -73,21 +77,53 @@ defmodule Lasso.RPC.Transport.HTTP.Client do
   def request_prepared(provider_config, %Lasso.RPC.PreparedRequest{} = prepared, opts \\ []) do
     adapter = adapter()
 
-    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :request_prepared, 3) do
-      adapter.request_prepared(provider_config, prepared, opts)
-    else
-      case Lasso.RPC.PreparedRequest.to_legacy_map(prepared) do
-        {:ok, rpc_request} ->
-          adapter.request(
-            provider_config,
-            Map.get(rpc_request, "method"),
-            Map.get(rpc_request, "params", []),
-            Keyword.put(opts, :request_id, prepared.transport_id)
-          )
-
-        {:error, reason} ->
-          {:error, {:encode_error, inspect(reason)}}
+    with :ok <- start_send(adapter, opts) do
+      if Code.ensure_loaded?(adapter) and function_exported?(adapter, :request_prepared, 3) do
+        adapter.request_prepared(provider_config, prepared, opts)
+      else
+        request_legacy(adapter, provider_config, prepared, opts)
       end
+    end
+  end
+
+  defp request_legacy(adapter, provider_config, prepared, opts) do
+    case Lasso.RPC.PreparedRequest.to_legacy_map(prepared) do
+      {:ok, rpc_request} ->
+        adapter.request(
+          provider_config,
+          Map.get(rpc_request, "method"),
+          Map.get(rpc_request, "params", []),
+          Keyword.put(opts, :request_id, prepared.transport_id)
+        )
+
+      {:error, reason} ->
+        {:error, {:encode_error, inspect(reason)}}
+    end
+  end
+
+  # An adapter with deferred dispatch marks the send itself just before it
+  # writes. Any other adapter gives no signal, so the send counts as started
+  # before the adapter receives the request, and a cutoff can never prove it
+  # unsent.
+  defp start_send(adapter, opts) do
+    if Code.ensure_loaded?(adapter) and function_exported?(adapter, :deferred_dispatch?, 0) and
+         adapter.deferred_dispatch?(),
+       do: :ok,
+       else: mark_started(Keyword.get(opts, :attempt_dispatch))
+  end
+
+  defp mark_started(context) do
+    case AttemptProtocol.send_started(context) do
+      :ok ->
+        :ok
+
+      {:error, :deadline_expired} ->
+        AttemptProtocol.predispatch_failure(context, :deadline)
+        {:error, {:local_capacity_rejection, :deadline}}
+
+      {:error, :owner_down} ->
+        AttemptProtocol.predispatch_failure(context, :local)
+        {:error, {:local_capacity_rejection, :dispatch_cancelled}}
     end
   end
 

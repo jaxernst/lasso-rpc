@@ -4,7 +4,7 @@
 
 [Area and shared preconditions](README.md).
 
-Guard: `harness/test/retry_decision_test.exs` uses real HTTP RPC and owned fixture upstreams. An unknown method answered with an internal error or a malformed reply ends `-32000 "Upstream dispatch outcome is indeterminate"`; one refused with `-32005` or `-32601` returns that refusal. An unregistered method carrying signed bytes, held by its upstream, ends indeterminate after 60% of its method deadline. Each makes one send.
+Guard: `harness/test/retry_decision_test.exs` uses real HTTP RPC and owned fixture upstreams. An unknown method answered with an internal error or a malformed reply ends `-32000 "Upstream dispatch outcome is indeterminate"`; one refused with `-32005` or `-32601` returns that refusal. An unregistered method carrying signed bytes, held by its upstream, ends indeterminate after 60% of its method deadline. Each makes one send. `harness/test/adapter_dispatch_gate_test.exs` holds the same signed request in a configured HTTP client that never reports when it writes; it still ends indeterminate after one submission.
 
 ## Driving it with the harness
 
