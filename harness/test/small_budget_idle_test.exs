@@ -98,6 +98,33 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end
   end
 
+  # A head poll is a pinned system read, and a pin outside the routes that name a reserved
+  # provider is refused, so a reserved provider never takes head polls; its entry can ask for
+  # identity probes back.
+  test "a reserved provider gets no idle observation unless its own entry asks for identity probes" do
+    for {fields, identity?} <- [{%{}, false}, {%{"background_observations" => true}, true}] do
+      with_fleets(2, fn [pool, relay] = fleets ->
+        tenant =
+          Tenant.open!(fleets,
+            chain: Map.put(@observing_chain, "routes", %{"sends" => %{"only" => [relay.name]}}),
+            providers: %{
+              pool.name => %{"background_observations" => nil},
+              relay.name =>
+                Map.merge(%{"role" => "reserved", "background_observations" => nil}, fields)
+            }
+          )
+
+        try do
+          observed = observe(relay)
+          refute "eth_blockNumber" in observed, inspect(fields)
+          assert "eth_chainId" in observed == identity?, inspect(fields)
+        after
+          Tenant.close!(tenant)
+        end
+      end)
+    end
+  end
+
   test "an unbudgeted reference to the same upstream keeps observing and spends the shared budget" do
     with_fleet(fn [metered] = fleets ->
       budgeted =
@@ -328,13 +355,17 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end
   end
 
-  defp with_fleet(scenario) do
-    fleet = Fleet.start!(self(), "small-budget-#{System.unique_integer([:positive])}")
+  defp with_fleet(scenario), do: with_fleets(1, scenario)
+
+  defp with_fleets(count, scenario) do
+    fleets =
+      for n <- 1..count,
+          do: Fleet.start!(self(), "small-budget-#{n}-#{System.unique_integer([:positive])}")
 
     try do
-      scenario.([fleet])
+      scenario.(fleets)
     after
-      Fleet.stop(fleet)
+      Enum.each(fleets, &Fleet.stop/1)
     end
   end
 end
