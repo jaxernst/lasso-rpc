@@ -25,7 +25,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Runtime provider registration returns `{:error, {:invalid_profile_config, path, reason}}` for a provider entry that is not a mapping, has a key that is neither an atom nor a string, has a non-string `id`, or has a malformed `request_budget`. This covers `ConfigStore.register_chain_runtime/3`, `Lasso.Providers.add_provider/4` and `update_provider/5`. Before, several of these inputs raised inside the configuration store, and a few such calls in a row could stop the node's endpoint.
+- Runtime provider registration returns `{:error, {:invalid_profile_config, path, reason}}` for a provider with a key that is neither an atom nor a string, a non-string `id`, or a malformed `request_budget`, through `ConfigStore.register_chain_runtime/3`, `Lasso.Providers.add_provider/4` and `update_provider/5`. `register_chain_runtime/3` also returns it for a provider entry that is not a mapping. Before, several of these inputs raised inside the configuration store, and a few such calls in a row could stop the node's endpoint.
 
 ### Compatibility
 
