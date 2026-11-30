@@ -83,8 +83,7 @@ defmodule Lasso.RPC.RequestPipeline do
     :breaker_receipt_stale,
     :breaker_admission_timeout,
     :breaker_unavailable,
-    :circuit_open,
-    :shared_public_capacity_exhausted
+    :circuit_open
   ]
 
   @doc """
@@ -826,19 +825,6 @@ defmodule Lasso.RPC.RequestPipeline do
      )}
   end
 
-  defp ordinary_exhaustion_error(%RequestContext{shared_capacity_denials: count})
-       when count > 0 do
-    {
-      :shared_public_capacity_exhausted,
-      JError.new(-32_005, "Shared public fallback capacity exhausted",
-        category: :rate_limit,
-        retriable?: true,
-        breaker_penalty?: false,
-        data: %{shared_capacity_denials: count, capacity: :shared_public}
-      )
-    }
-  end
-
   defp ordinary_exhaustion_error(
          %{
            execution_envelope: %{
@@ -890,7 +876,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     case CircuitBreaker.admit(breaker_id, ctx.execution_envelope.deadline_us) do
       {:ok, receipt} ->
-        admit_shared_capacity(
+        admit_chain_identity(
           channel,
           instance_id,
           rest_channels,
@@ -914,7 +900,7 @@ defmodule Lasso.RPC.RequestPipeline do
     attempt_channels(rest_channels, ctx, [], caller_guard)
   end
 
-  defp admit_shared_capacity(channel, instance_id, rest_channels, ctx, receipt, caller_guard) do
+  defp admit_chain_identity(channel, instance_id, rest_channels, ctx, receipt, caller_guard) do
     case check_chain_identity(channel, ctx) do
       :ok ->
         admit_identity_checked_capacity(
@@ -2165,7 +2151,6 @@ defmodule Lasso.RPC.RequestPipeline do
       method: ctx.method,
       request_id: ctx.request_id,
       attempts: length(ctx.attempted_channels),
-      shared_capacity_denials: ctx.shared_capacity_denials,
       terminal_reason: ctx.terminal_reason
     )
   end
