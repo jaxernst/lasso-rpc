@@ -48,7 +48,6 @@ defmodule Lasso.RPC.Selection do
   - :exclude => [provider_id] (default [])
   - :include_half_open => boolean (default false)
   - :timeout => ms (default 30_000)
-  - :captured_selection => a capture already narrowed for this selection
 
   Returns {:ok, provider_id} or {:error, reason}
   """
@@ -65,8 +64,7 @@ defmodule Lasso.RPC.Selection do
       include_half_open: Keyword.get(opts, :include_half_open, false),
       timeout: Keyword.get(opts, :timeout, 30_000),
       requires_subscribe_new_heads: Keyword.get(opts, :requires_subscribe_new_heads, false),
-      request_origin: Keyword.get(opts, :request_origin, :client),
-      captured_selection: Keyword.get(opts, :captured_selection)
+      request_origin: Keyword.get(opts, :request_origin, :client)
     }
 
     select_provider_from_plan(profile, chain_id, method, params, selection_opts)

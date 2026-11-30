@@ -626,7 +626,8 @@ chains:
 
 A load or reload fails, naming the field, on a `routes` value that is not a
 mapping, an unknown route key, a route that does not set exactly one of `only`
-and `prefer`, an empty list, a `role` other than `reserved`, a route naming a provider the chain does not have or one
+and `prefer`, an empty list, a provider named twice, a `role` other than
+`reserved`, a route naming a provider the chain does not have or one
 whose declared capabilities refuse the route's requests, and a reserved
 provider no route names, which would serve nothing.
 

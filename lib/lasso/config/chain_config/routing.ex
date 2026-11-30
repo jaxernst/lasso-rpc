@@ -79,7 +79,9 @@ defmodule Lasso.Config.ChainConfig.Routing do
     Enum.reduce_while(Enum.sort(routes), {:ok, %{}}, fn {key, entry}, {:ok, acc} ->
       case Map.to_list(entry) do
         [{mode, [_ | _] = ids}] ->
-          {:cont, {:ok, Map.put(acc, key, {Map.fetch!(@modes, mode), Enum.uniq(ids)})}}
+          if Enum.uniq(ids) == ids,
+            do: {:cont, {:ok, Map.put(acc, key, {Map.fetch!(@modes, mode), ids})}},
+            else: {:halt, {:error, "routes.#{key}.#{mode}", "names a provider twice"}}
 
         [{mode, []}] ->
           {:halt, {:error, "routes.#{key}.#{mode}", "must name at least one provider"}}

@@ -68,7 +68,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
     selector = fn selected_profile, selected_chain, excluded ->
       send(test_pid, {:provider_selection, self(), selected_profile, selected_chain, excluded})
-      {:ok, "http-fixed"}
+      {:ok, http_source("http-fixed")}
     end
 
     replacement = fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
@@ -311,12 +311,16 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
     Catalog.build_from_config()
 
+    channel = Channel.new(profile, chain_id, "ws-new", :http, self(), Lasso.RPC.Transports.HTTP)
+    :ets.insert(:transport_channel_cache, {{profile, chain_id, "ws-new", :http}, channel})
+
     on_exit(fn ->
+      :ets.delete(:transport_channel_cache, {profile, chain_id, "ws-new", :http})
       ConfigStore.unregister_chain_runtime(profile, chain_id)
       Catalog.build_from_config()
     end)
 
-    assert {:ok, "ws-new"} =
+    assert {:ok, %Channel{provider_id: "ws-new", transport: :http}} =
              StreamCoordinator.pick_backfill_http_provider(
                profile,
                chain_id,
@@ -372,7 +376,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          backfill_provider_selector: fn ^profile, ^chain_id, preferred, _excluded ->
            if preferred == "ws-only",
              do: {:error, :no_http_provider},
-             else: {:ok, preferred}
+             else: {:ok, http_source(preferred)}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -427,7 +431,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          backfill_provider_selector: fn ^profile, ^chain_id, preferred, _excluded ->
            if preferred == "ws-only",
              do: {:error, :no_http_provider},
-             else: {:ok, preferred}
+             else: {:ok, http_source(preferred)}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -573,7 +577,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
     end
 
-    selector = fn _profile, _chain_id, _excluded -> {:ok, "http-fixed"} end
+    selector = fn _profile, _chain_id, _excluded -> {:ok, http_source("http-fixed")} end
 
     start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "client-sub", self(), key)
@@ -661,7 +665,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          primary_provider_id: "ws-old",
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: replacement}
       )
@@ -728,7 +732,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: requester,
          backfill_provider_selector: fn ^profile, ^chain_id, "ws-live", [] ->
-           {:ok, "ws-live"}
+           {:ok, http_source("ws-live")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, _provider, _coordinator ->
            send(test_pid, :unexpected_replacement)
@@ -782,7 +786,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: canonical_requester(canonical, 100),
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -845,7 +849,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -931,7 +935,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -997,7 +1001,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: canonical_requester(canonical, 103),
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -1080,7 +1084,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -1132,7 +1136,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -1173,7 +1177,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          recovery_timeout_ms: 100,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -1217,7 +1221,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          continuity_budget: budget,
          backfill_provider_selector: fn _profile, _chain_id, _preferred, _excluded ->
            send(test_pid, :unexpected_http_selection)
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end}
       )
 
@@ -1279,7 +1283,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -1345,7 +1349,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -1395,7 +1399,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_backfill_blocks: 8,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -1439,7 +1443,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -1495,7 +1499,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, provider_id, coordinator_pid ->
            send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
@@ -1652,7 +1656,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          max_failover_attempts: 1,
          backfill_requester: requester,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: replacement}
       )
@@ -1682,7 +1686,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
          primary_provider_id: "ws-old",
          recovery_timeout_ms: 20,
          backfill_provider_selector: fn _profile, _chain_id, _excluded ->
-           {:ok, "http-fixed"}
+           {:ok, http_source("http-fixed")}
          end,
          replacement_requester: fn _profile, _chain_id, _key, _provider, _coordinator ->
            :ok
@@ -1968,7 +1972,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       send(observer, {:live_select, self()})
 
       receive do
-        :go -> {:ok, "http-fixed"}
+        :go -> {:ok, http_source("http-fixed")}
       end
     end
 
@@ -2100,7 +2104,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     coordinator_opts =
       [
         primary_provider_id: "ws-old",
-        backfill_provider_selector: fn _, _, _ -> {:ok, "http-bad"} end,
+        backfill_provider_selector: fn _, _, _ -> {:ok, http_source("http-bad")} end,
         replacement_requester: replacement,
         backfill_requester: requester,
         max_failover_attempts: 1,
@@ -2115,4 +2119,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     GenServer.cast(pid, {:provider_unhealthy, "ws-old", "ws-new"})
     pid
   end
+
+  defp http_source(provider_id),
+    do:
+      Channel.new("test", 1, provider_id, :http, self(), Lasso.RPC.Transports.HTTP,
+        instance_id: provider_id
+      )
 end

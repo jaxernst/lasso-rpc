@@ -5,6 +5,7 @@ defmodule Lasso.Integration.BackfillResponseContractTest do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers
+  alias Lasso.RPC.TransportRegistry
 
   @moduletag :integration
 
@@ -48,14 +49,30 @@ defmodule Lasso.Integration.BackfillResponseContractTest do
 
     on_exit(fn -> :telemetry.detach(handler_id) end)
 
-    plan = GapFiller.Plan.new("public", chain, provider_id, self(), 5_000)
+    plan =
+      GapFiller.Plan.new(
+        "public",
+        chain,
+        http_channel("public", chain, provider_id),
+        self(),
+        5_000
+      )
+
     assert {:ok, 100} = GapFiller.fetch_head(plan)
     assert_receive {:capacity_released, %{reason: :backfill_consumed}}, 1_000
   end
 
   test "malformed upstream quantities return an error without crashing backfill" do
     {chain, provider_id} = start_provider(head: "0xGG", logs: [])
-    plan = GapFiller.Plan.new("public", chain, provider_id, self(), 5_000)
+
+    plan =
+      GapFiller.Plan.new(
+        "public",
+        chain,
+        http_channel("public", chain, provider_id),
+        self(),
+        5_000
+      )
 
     assert {:error, {:invalid_block_number, "0xGG"}} = GapFiller.fetch_head(plan)
   end
@@ -67,7 +84,15 @@ defmodule Lasso.Integration.BackfillResponseContractTest do
     ]
 
     {chain, provider_id} = start_provider(head: "0x2", logs: logs)
-    plan = GapFiller.Plan.new("public", chain, provider_id, self(), 5_000)
+
+    plan =
+      GapFiller.Plan.new(
+        "public",
+        chain,
+        http_channel("public", chain, provider_id),
+        self(),
+        5_000
+      )
 
     assert {:ok, sorted} = GapFiller.ensure_logs(plan, %{}, 1, 2)
     assert Enum.sort(sorted) == Enum.sort(logs)
@@ -112,5 +137,10 @@ defmodule Lasso.Integration.BackfillResponseContractTest do
              )
 
     {chain, provider_id}
+  end
+
+  defp http_channel(profile, chain_id, provider_id) do
+    {:ok, channel} = TransportRegistry.get_channel(profile, chain_id, provider_id, :http)
+    channel
   end
 end

@@ -9,6 +9,7 @@ defmodule Lasso.Core.Streaming.Backfill do
   alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Streaming.Ingress
   alias Lasso.Core.Support.{ContinuityPolicy, GapFiller}
+  alias Lasso.RPC.TransportRegistry
 
   defmodule Context do
     @moduledoc false
@@ -38,7 +39,7 @@ defmodule Lasso.Core.Streaming.Backfill do
             coverage_start: non_neg_integer() | nil,
             boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
             excluded_providers: [String.t()],
-            admission_retries: [String.t()],
+            admission_retries: [Lasso.RPC.Channel.t()],
             plan: GapFiller.Plan.t()
           }
   end
@@ -50,7 +51,7 @@ defmodule Lasso.Core.Streaming.Backfill do
           map(),
           reference(),
           (String.t(), pos_integer(), String.t(), [String.t()] ->
-             {:ok, String.t()} | {:error, :no_http_provider})
+             {:ok, Lasso.RPC.Channel.t()} | {:error, :no_http_provider})
         ) :: {:ok, non_neg_integer(), non_neg_integer()} | {:error, term()}
   def run(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry) do
     execute_backfill(ctx, key, continuity_marker, continuity_snapshot, owner_id, select_retry)
@@ -99,12 +100,17 @@ defmodule Lasso.Core.Streaming.Backfill do
     deadline_us =
       System.monotonic_time(:microsecond) + MethodPolicy.timeout_for("eth_blockNumber") * 1_000
 
-    GapFiller.fetch_head(%{
-      plan
-      | provider_id: provider_id,
-        transport: :ws,
-        deadline_us: min(deadline_us, plan.deadline_us)
-    })
+    deadline_us = min(deadline_us, plan.deadline_us)
+
+    case TransportRegistry.get_channel(plan.profile, plan.chain_id, provider_id, :ws,
+           deadline_us: deadline_us
+         ) do
+      {:ok, channel} ->
+        GapFiller.fetch_head(%{GapFiller.Plan.on(plan, channel) | deadline_us: deadline_us})
+
+      {:error, _reason} ->
+        {:error, :no_socket_channel}
+    end
   end
 
   # A `logs` stream that has delivered nothing replays from its coverage start, the first head
@@ -211,7 +217,7 @@ defmodule Lasso.Core.Streaming.Backfill do
                  ctx.plan.provider_id,
                  [ctx.plan.provider_id | ctx.excluded_providers]
                ) do
-            {:ok, _provider_id} ->
+            {:ok, _channel} ->
               {:error, :source_behind_observed_head}
 
             {:error, :no_http_provider} ->

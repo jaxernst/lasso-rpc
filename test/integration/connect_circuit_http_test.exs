@@ -8,6 +8,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
   alias Lasso.Core.Support.GapFiller
   alias Lasso.Providers
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.TransportRegistry
   alias Lasso.Test.Eventually
 
   defmodule Upstream do
@@ -180,7 +181,15 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       result
     end
 
-    plan = GapFiller.Plan.new("public", ctx.chain, ctx.a.id, self(), 30_000, requester: requester)
+    plan =
+      GapFiller.Plan.new(
+        "public",
+        ctx.chain,
+        http_channel("public", ctx.chain, ctx.a.id),
+        self(),
+        30_000,
+        requester: requester
+      )
 
     try do
       assert {:error, {:connection_admission, _}} = GapFiller.ensure_blocks(plan, 1, 3)
@@ -216,5 +225,10 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
     Jason.decode!(response.body)
+  end
+
+  defp http_channel(profile, chain_id, provider_id) do
+    {:ok, channel} = TransportRegistry.get_channel(profile, chain_id, provider_id, :http)
+    channel
   end
 end
