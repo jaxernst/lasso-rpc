@@ -13,8 +13,6 @@ defmodule Lasso.Core.Support.ErrorResolution do
   legacy records have an unknown dimension; no learner admission follows from it.
   """
 
-  alias Lasso.Core.Support.ErrorClassification
-
   @enforce_keys [
     :code,
     :category,
@@ -59,29 +57,5 @@ defmodule Lasso.Core.Support.ErrorResolution do
 
   @doc "Maps a resolved control category into the canonical application-error vocabulary."
   @spec application_category(atom()) :: atom()
-  def application_category(:rate_limit), do: :quota
-  def application_category(:local_capacity_rejection), do: :local_safety
-
-  def application_category(category)
-      when category in [:unclassified_server_error, :unknown_error],
-      do: :ambiguous
-
-  def application_category(category)
-      when category in [
-             :deterministic,
-             :ambiguous,
-             :quota,
-             :capability,
-             :provider_failure,
-             :local_safety
-           ],
-      do: category
-
-  def application_category(category) do
-    cond do
-      ErrorClassification.breaker_penalty?(category) -> :provider_failure
-      ErrorClassification.retriable_for_category?(category) -> :capability
-      true -> :deterministic
-    end
-  end
+  defdelegate application_category(category), to: LassoCore.Classify
 end

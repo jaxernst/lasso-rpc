@@ -13,12 +13,11 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   """
 
   alias Lasso.Core.Support.{ErrorClassification, ErrorResolution}
+  alias LassoCore.Classify
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Providers.Capabilities
 
   require Logger
-
-  @max_classification_message_graphemes 4_096
 
   @spec classify(integer(), String.t() | nil, keyword()) :: %{
           category: atom(),
@@ -34,21 +33,20 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   @spec resolve(integer(), String.t() | nil, keyword()) :: ErrorResolution.t()
   def resolve(code, message, opts \\ []) do
     original_message = message
-    message = bounded_message(message)
+    message = Classify.bounded_message(message)
     provider_id = Keyword.get(opts, :provider_id)
     profile = Keyword.get(opts, :profile)
     chain = Keyword.get(opts, :chain_id) || Keyword.get(opts, :chain)
     capabilities = Keyword.get(opts, :provider_capabilities)
     data = Keyword.get(opts, :data)
 
-    {baseline_category, baseline_path, baseline_claim} =
-      ErrorClassification.categorize_with_claim(code, original_message, data)
+    {baseline_category, baseline_path, _baseline_claim} =
+      baseline =
+      Classify.baseline(code, original_message, message, data, Keyword.get(opts, :http_status))
 
-    {baseline_category, baseline_path} =
-      status_baseline(Keyword.get(opts, :http_status), message, baseline_category, baseline_path)
-
-    {category, classification_path} =
-      if definitive_baseline_evidence?(baseline_category, baseline_path) do
+    {_category, classification_path} =
+      chosen =
+      if Classify.definitive_baseline?(baseline_category, baseline_path) do
         {baseline_category, baseline_path}
       else
         classify_with_path(code, message, data, provider_id, profile, chain, capabilities)
@@ -58,26 +56,13 @@ defmodule Lasso.Core.Support.ErrorClassifier do
       classification_path == :provider_rule and
         shared_control_scope?(opts, profile, chain, provider_id)
 
-    control_category = if shared_control?, do: baseline_category, else: category
-
-    retriable? = ErrorClassification.retriable_for_category?(category)
-    breaker_penalty? = ErrorClassification.breaker_penalty?(category)
-
-    resolution = %ErrorResolution{
-      code: code,
-      category: category,
-      control_category: control_category,
-      shared_control?: shared_control?,
-      classification_path: classification_path,
-      baseline_category: baseline_category,
-      baseline_path: baseline_path,
-      constraint_claim:
-        if(classification_path == :provider_rule, do: :unknown, else: baseline_claim),
-      retriable?: retriable?,
-      breaker_penalty?: breaker_penalty?,
-      provider_health_failure?: ErrorClassification.provider_health_failure?(category),
-      scope: %{profile: profile, chain_id: chain, provider_id: provider_id}
-    }
+    resolution =
+      struct!(
+        ErrorResolution,
+        code
+        |> Classify.resolution(baseline, chosen, shared_control?)
+        |> Map.put(:scope, %{profile: profile, chain_id: chain, provider_id: provider_id})
+      )
 
     if Keyword.get(opts, :emit?, true), do: observe(resolution, message, data)
     resolution
@@ -86,7 +71,7 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   @doc "Emits the legacy classification observation after a prepared error is retained."
   @spec observe(ErrorResolution.t(), String.t() | nil, term()) :: :ok
   def observe(%ErrorResolution{} = resolution, message, data) do
-    message_fingerprint = message |> bounded_message() |> message_fingerprint()
+    message_fingerprint = message |> Classify.bounded_message() |> message_fingerprint()
     provider_id = resolution.scope.provider_id
 
     emit_classification_telemetry(
@@ -128,38 +113,6 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   defp classify_with_path(code, message, data, _provider_id, _profile, _chain, _capabilities) do
     ErrorClassification.categorize_with_path(code, message, data)
   end
-
-  defp status_baseline(status, message, category, :definitive_code)
-       when status in [401, 403] and category in [:invalid_request, :parse_error],
-       do: {credential_refusal_category(message), :http_status}
-
-  defp status_baseline(_status, _message, category, path), do: {category, path}
-
-  defp credential_refusal_category(message) do
-    case ErrorClassification.categorize(-32_000, message) do
-      category
-      when category in [
-             :execution_revert,
-             :invalid_params,
-             :unknown_error,
-             :unclassified_server_error
-           ] ->
-        :auth_error
-
-      category ->
-        category
-    end
-  end
-
-  defp definitive_baseline_evidence?(_category, :http_status), do: true
-
-  defp definitive_baseline_evidence?(:execution_revert, path)
-       when path in [:data_selector, :definitive_code, :message_pattern],
-       do: true
-
-  defp definitive_baseline_evidence?(_category, :definitive_code), do: true
-  defp definitive_baseline_evidence?(:rate_limit, :definitive_capacity_message), do: true
-  defp definitive_baseline_evidence?(_category, _path), do: false
 
   defp classify_from_capabilities(code, message, data, provider_id, capabilities) do
     case Capabilities.classify_error(code, message, capabilities) do
@@ -253,11 +206,6 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   defp data_kind(data) when is_boolean(data), do: :boolean
   defp data_kind(data) when is_number(data), do: :number
   defp data_kind(_data), do: :other
-
-  defp bounded_message(message) when is_binary(message),
-    do: String.slice(message, 0, @max_classification_message_graphemes)
-
-  defp bounded_message(message), do: message
 
   defp lookup_capabilities(profile, chain, provider_id)
        when is_binary(profile) and is_integer(chain) do

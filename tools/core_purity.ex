@@ -19,7 +19,10 @@ defmodule LassoCore.Purity do
     Integer,
     Tuple,
     Record,
+    String,
     String.Chars,
+    Regex,
+    Access,
     ArgumentError,
     Base,
     :binary,
@@ -86,7 +89,9 @@ defmodule LassoCore.Purity do
     {:erlang, :halt},
     {:erlang, :display},
     {:erlang, :binary_to_atom},
-    {:erlang, :list_to_atom}
+    {:erlang, :list_to_atom},
+    {String, :to_atom},
+    {String, :to_existing_atom}
   ]
 
   @compiler_functions [

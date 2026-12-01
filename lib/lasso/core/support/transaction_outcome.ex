@@ -1,200 +1,41 @@
 defmodule Lasso.Core.Support.TransactionOutcome do
   @moduledoc """
-  Stop or fail over an identical signed transaction. Wording never proves success.
-
-  The stop list covers rejections that another upstream would repeat for the
-  same signed bytes. Nonce-too-high stops, and every unlisted rejection fails
-  over, regardless of the client's validation order or JSON-RPC code. A hash
-  lookup after the final rejection, not this list, decides whether the
-  transaction was accepted.
+  Signed-transaction errors built from the rejection rules in
+  `LassoCore.Classify.Transaction`, the evidence-lookup hash and the retained hints.
   """
 
-  alias Lasso.Core.Support.{ErrorClassification, ErrorResolution}
-
-  # Wording is drawn from execution client sources and captured gateway rewrites.
-  @rules [
-    # geth, reth, Erigon, Nethermind and Besu.
-    {:already_known, :stop, ["already known", "existing txn with same hash"]},
-    # Includes the Arbitrum Nitro sequencer and Besu -32001.
-    {:nonce_low, :stop, ["nonce too low", "nonce is too low", "nonce has already been used"]},
-    {:nonce_high, :stop, ["nonce too high"]},
-    # Balance-before-nonce clients still get the evidence lookup.
-    {:insufficient_funds, :stop,
-     [
-       "insufficient funds",
-       "insufficient balance for transfer",
-       "upfront gas cost exceeds account balance"
-     ]},
-    # All execution client families.
-    {:intrinsic_gas, :stop,
-     [
-       "intrinsic gas too low",
-       "intrinsicgas",
-       "intrinsic gas exceeds gas limit",
-       "floor data gas",
-       "gas below floor data cost"
-     ]},
-    # Nethermind's enum and Besu's fixed message included.
-    {:tip_above_cap, :stop,
-     [
-       "max priority fee per gas higher than max fee per gas",
-       "max priority fee per gas exceeds max fee per gas",
-       "invalidmaxpriorityfeepergas"
-     ]},
-    # Arbitrum Nitro prechecker and sequencer.
-    {:fee_cap, :stop,
-     ["max fee per gas less than block base fee", "fee cap less than block base fee"]},
-    # All execution client families.
-    {:invalid_sender, :stop,
-     [
-       "invalid sender",
-       "invalid chain id",
-       "tx for different chain",
-       "wrong chainid",
-       "invalidtxchainid",
-       "invalid transaction signature",
-       "invalidtxsignature",
-       "invalid signature",
-       "failed to recover sender",
-       "invalid transaction v, r, s values"
-     ]},
-    # Client RLP errors and gateway rewrites; Besu's misleading block wording is
-    # an RLP rejection.
-    {:malformed_rlp, :stop,
-     [
-       "rlp:",
-       "typed transaction too short",
-       "failed to decode signed transaction",
-       "empty transaction data",
-       "invalid rlp",
-       "short input",
-       "trailing bytes",
-       "input too short",
-       "unmarshal transaction failed",
-       "reading transaction object failed",
-       "long list prefix used for short list",
-       "invalid block param (block not found)"
-     ]},
-    # Includes unknown-type decoder variants.
-    {:unsupported_type, :stop,
-     [
-       "transaction type not supported",
-       "unsupported transaction type",
-       "invalid transaction type",
-       "unknown transaction type",
-       "typed transaction has unknown type",
-       "unexpected tx type",
-       "fork supporting this transaction type is not activated"
-     ]},
-    # Includes Besu's -32005 collision.
-    {:block_gas_limit, :stop,
-     [
-       "exceeds block gas limit",
-       "gas limit exceeds block gas limit",
-       "gas limit is too high",
-       "transaction gas limit too high",
-       "gas limit too high",
-       "transaction gas limit cap exceeded",
-       "txgaslimitcapexceeded",
-       "gas limit reached"
-     ]},
-    # Replacement precedes bare underpriced.
-    {:replacement_underpriced, :failover,
-     ["replacement transaction underpriced", "could not replace existing tx"]},
-    {:underpriced, :failover,
-     [
-       "underpriced",
-       "transaction gas price below minimum",
-       "priority fee below minimum",
-       "gas price below configured minimum gas price",
-       "fee too low"
-     ]},
-    # Account slot, subpool and delegation limits.
-    {:pool_capacity, :failover,
-     [
-       "txpool is full",
-       "sub-pool is full",
-       "blobs limit in txpool is full",
-       "spammer",
-       "account limit exceeded",
-       "address already reserved",
-       "pending transaction type conflict",
-       "future transaction tries to replace pending",
-       "in-flight transaction limit reached",
-       "gapped-nonce tx",
-       "gapped-nonce transaction",
-       "delegation nonce gap",
-       "authority already reserved",
-       "delegation authority has pending transaction"
-     ]},
-    # Managed-provider throughput wording.
-    {:capacity, :failover, ["rate limit", "compute units per second", "request rate exceeded"]}
-  ]
+  alias Lasso.Core.Support.ErrorResolution
+  alias LassoCore.Classify.Transaction
 
   @spec classify(integer() | nil, binary() | nil) :: {:stop | :failover, atom()}
-  def classify(code, message) do
-    message = String.downcase(message || "")
-
-    cond do
-      Regex.match?(~r/\bknown transaction\b/, message) ->
-        {:stop, :already_known}
-
-      rule =
-          Enum.find(@rules, fn {reason, _, patterns} ->
-            Enum.any?(patterns, &String.contains?(message, &1)) and
-                (reason != :insufficient_funds or not provider_account_refusal?(message))
-          end) ->
-        {reason, action, _} = rule
-        {action, reason}
-
-      ErrorClassification.quota_exhausted?(message) ->
-        {:failover, :capacity}
-
-      code in [429, -32_005] ->
-        {:failover, :capacity}
-
-      true ->
-        {:failover, :other}
-    end
-  end
+  defdelegate classify(code, message), to: Transaction
 
   @doc "Explicit error properties that bypass the generic classifier."
   @spec error_options(integer() | nil, binary() | nil) :: keyword()
   def error_options(code, message) do
-    {action, reason} = classify(code, message)
+    {action, reason} = Transaction.classify(code, message)
 
-    [category: category(action, reason), retriable?: action == :failover, breaker_penalty?: false]
+    [
+      category: Transaction.category(action, reason),
+      retriable?: action == :failover,
+      breaker_penalty?: false
+    ]
   end
 
   @doc "Project a transaction rejection into canonical attempt control properties."
   @spec resolve(integer() | nil, binary() | nil, keyword()) :: ErrorResolution.t()
   def resolve(code, message, opts) do
-    properties = error_options(code, message)
-    {_action, reason} = classify(code, message)
-    category = properties[:category]
-
-    %ErrorResolution{
-      code: code,
-      category: category,
-      control_category: category,
-      shared_control?: false,
-      classification_path: :transaction_outcome,
-      baseline_category: category,
-      baseline_path: reason,
-      retriable?: properties[:retriable?],
-      breaker_penalty?: false,
-      provider_health_failure?: reason == :capacity,
-      scope: %{
+    struct!(
+      ErrorResolution,
+      code
+      |> Transaction.resolution(message)
+      |> Map.put(:scope, %{
         profile: opts[:profile],
         chain_id: opts[:chain_id],
         provider_id: opts[:provider_id]
-      }
-    }
+      })
+    )
   end
-
-  defp category(:stop, _reason), do: :deterministic
-  defp category(:failover, :capacity), do: :quota
-  defp category(:failover, _reason), do: :ambiguous
 
   @doc "Normalize a sendRaw transport failure without applying JSON-RPC code fallbacks."
   @spec transport_error(term(), keyword()) :: Lasso.JSONRPC.Error.t()
@@ -294,7 +135,7 @@ defmodule Lasso.Core.Support.TransactionOutcome do
       }),
       do: reason
 
-  def reason(error), do: elem(classify(error.code, error.message), 1)
+  def reason(error), do: elem(Transaction.classify(error.code, error.message), 1)
 
   @doc "Preserve scalar upstream error data when adding Lasso's hints."
   @spec data_map(term()) :: map()
@@ -355,9 +196,4 @@ defmodule Lasso.Core.Support.TransactionOutcome do
   end
 
   defp take_item(_, _, _), do: :error
-
-  # A resend of identical signed bytes is safe, so account top-up advice fails
-  # over here even though reads keep it terminal.
-  defp provider_account_refusal?(message),
-    do: ErrorClassification.provider_billing?(message) or message =~ ~r/\btop[- ]?up\b/
 end
