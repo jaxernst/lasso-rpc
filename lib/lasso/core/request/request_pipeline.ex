@@ -63,7 +63,9 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.Ending
+  alias LassoCore.{Ending, ErrorChoice}
+
+  require LassoCore.ErrorChoice
 
   # Type definitions
   @type chain_id :: pos_integer()
@@ -810,55 +812,8 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp exhaustion_error(ctx) do
-    {reason, error} = ordinary_exhaustion_error(ctx)
-    {reason, exhaustion_advice(ctx, error)}
-  end
-
-  defp ordinary_exhaustion_error(%{budget_refusals: [_ | _], non_budget_attempts: 0} = ctx) do
-    {:upstream_request_budget_exhausted,
-     JError.new(-32_005, "Upstream request budget exhausted",
-       category: :local_capacity_rejection,
-       retriable?: true,
-       breaker_penalty?: false,
-       data: %{
-         reason: :upstream_request_budget_exhausted,
-         retry_after_ms: max(1, ctx.budget_retry_at_ms - System.monotonic_time(:millisecond))
-       }
-     )}
-  end
-
-  defp ordinary_exhaustion_error(
-         %{
-           execution_envelope: %{
-             execution_safety: :replay_safe,
-             dispatch_count: count,
-             dispatch_limit: limit
-           }
-         } = ctx
-       )
-       when count >= limit,
-       do: {:providers_exhausted, dispatch_exhaustion_error(ctx)}
-
-  defp ordinary_exhaustion_error(%{head_policy: %{last_error: %JError{} = error}}),
-    do: {:providers_exhausted, error}
-
-  defp ordinary_exhaustion_error(ctx) do
-    {
-      :providers_exhausted,
-      JError.new(-32_000, "No available upstream completed the request within the routing policy",
-        category: :provider_error,
-        retriable?: true,
-        breaker_penalty?: false,
-        data: %{
-          reason:
-            if(ctx.execution_envelope.dispatch_count > 0,
-              do: :upstream_attempts_exhausted,
-              else: :admission_unavailable
-            ),
-          upstream_attempts: ctx.execution_envelope.dispatch_count
-        }
-      )
-    }
+    {reason, choice} = ErrorChoice.exhaustion(error_facts(ctx))
+    {reason, render_error(choice, ctx, nil)}
   end
 
   @spec execute_on_channel(
@@ -1758,7 +1713,7 @@ defmodule Lasso.RPC.RequestPipeline do
       match?(%AttemptTerminal.PredispatchFailure{}, outcome.fact) ->
         attempt_channels([], ctx, [], caller_guard)
 
-      mixed_method_not_found?(ctx, reason) ->
+      ErrorChoice.mixed_method_not_found?(error_facts(ctx), error_category(reason)) ->
         ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
         attempt_channels([], ctx, [], caller_guard)
 
@@ -1794,42 +1749,45 @@ defmodule Lasso.RPC.RequestPipeline do
   defp owner_error(%{result: result, fact: fact}),
     do: Ending.owner_error(result, fact_latency_ms(fact))
 
-  defp owner_terminal_error(
-         %{projection: %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate}},
-         channel
-       ),
-       do: TransactionConfirmation.indeterminate_dispatch_error(channel.provider_id)
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.Deadline{}}, channel) do
-    JError.new(-32_007, "Request timeout",
-      provider_id: channel.provider_id,
-      category: :timeout,
-      retriable?: true,
-      breaker_penalty?: true
-    )
-  end
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.Cancelled{}}, channel) do
-    JError.new(-32_000, "Request cancelled",
-      provider_id: channel.provider_id,
-      category: :cancelled,
-      retriable?: false,
-      breaker_penalty?: false
-    )
-  end
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.InvalidResponse{}}, channel) do
-    JError.new(-32_000, "Invalid upstream response",
-      provider_id: channel.provider_id,
-      category: :provider_error,
-      retriable?: true,
-      breaker_penalty?: true
-    )
-  end
-
   defp owner_terminal_error(outcome, channel) do
-    {reason, _latency_ms} = owner_error(outcome)
-    JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
+    unsafe? =
+      match?(
+        %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate},
+        Map.get(outcome, :projection)
+      )
+
+    case ErrorChoice.owner_terminal(unsafe?, ExecutionEnding.from_fact(Map.get(outcome, :fact))) do
+      :indeterminate_dispatch ->
+        TransactionConfirmation.indeterminate_dispatch_error(channel.provider_id)
+
+      :attempt_timeout ->
+        JError.new(-32_007, "Request timeout",
+          provider_id: channel.provider_id,
+          category: :timeout,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      :cancelled ->
+        JError.new(-32_000, "Request cancelled",
+          provider_id: channel.provider_id,
+          category: :cancelled,
+          retriable?: false,
+          breaker_penalty?: false
+        )
+
+      :invalid_response ->
+        JError.new(-32_000, "Invalid upstream response",
+          provider_id: channel.provider_id,
+          category: :provider_error,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      :from_reason ->
+        {reason, _latency_ms} = owner_error(outcome)
+        JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
+    end
   end
 
   defp record_owner_failure(ctx, channel, fact, reason, exhaustion_category \\ nil) do
@@ -2173,13 +2131,7 @@ defmodule Lasso.RPC.RequestPipeline do
     jerr =
       JError.new(-32_000, message,
         category: :provider_error,
-        retriable?:
-          reason not in [
-            :archive_required,
-            :transport_unavailable,
-            :no_providers_configured,
-            :providers_excluded
-          ],
+        retriable?: ErrorChoice.no_candidates_retriable?(reason),
         breaker_penalty?: false,
         data: data
       )
@@ -2192,13 +2144,11 @@ defmodule Lasso.RPC.RequestPipeline do
   defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
     ctx = %{ctx | terminal_reason: ctx.terminal_reason || :providers_exhausted}
 
-    terminal_error =
-      if ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit and
-           ctx.execution_envelope.execution_safety == :replay_safe,
-         do: elem(exhaustion_error(ctx), 1),
-         else: ctx.log_range_error || policy_dispatched_error(ctx) || terminal_error
+    {choice, adopt?} =
+      ErrorChoice.profile_exhaustion(error_facts(ctx), terminal_error.category)
 
-    {terminal_error, ctx} = method_not_found_terminal(terminal_error, ctx)
+    terminal_error = render_error(choice, ctx, terminal_error)
+    ctx = if adopt?, do: RequestContext.adopt_terminal_response(ctx), else: ctx
 
     finalize_error(terminal_error, ctx)
   end
@@ -2217,41 +2167,6 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp policy_dispatched_error(_ctx), do: nil
-
-  # The caller learns the method is unsupported only when every upstream the request reached
-  # said so and the context still holds the latest rejection whole. That rejection is then
-  # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
-  # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
-  # diagnostic summary, never becomes the answer.
-  defp method_not_found_terminal(%JError{category: :provider_error} = generic, ctx) do
-    if rejection_is_answer?(ctx),
-      do: {ctx.last_attempt_error, RequestContext.adopt_terminal_response(ctx)},
-      else: {generic, ctx}
-  end
-
-  defp method_not_found_terminal(%JError{category: :method_not_found} = rejection, ctx) do
-    if rejection_is_answer?(ctx),
-      do: {rejection, RequestContext.adopt_terminal_response(ctx)},
-      else: {elem(exhaustion_error(ctx), 1), ctx}
-  end
-
-  defp method_not_found_terminal(terminal_error, ctx), do: {terminal_error, ctx}
-
-  defp rejection_is_answer?(%RequestContext{
-         last_attempt_error: %JError{category: :method_not_found},
-         terminal_attempt_fact: %AttemptTerminal.Response{},
-         attempted_channels: [_ | _] = attempts
-       }),
-       do: Enum.all?(attempts, &(&1.category == :method_not_found))
-
-  defp rejection_is_answer?(_ctx), do: false
-
-  defp mixed_method_not_found?(%RequestContext{attempted_channels: attempts}, %JError{
-         category: :method_not_found
-       }),
-       do: Enum.any?(attempts, &(&1.category != :method_not_found))
-
-  defp mixed_method_not_found?(_ctx, _reason), do: false
 
   defp retire_last_error(
          %{
@@ -2310,7 +2225,7 @@ defmodule Lasso.RPC.RequestPipeline do
         })
 
       {:error, :deadline_exhausted} ->
-        finalize_selected_error(exhaustion_advice(ctx, bounded_error(:deadline_exhausted)), %{
+        finalize_selected_error(advised_error(ctx, {:bounded, :deadline_exhausted}, nil), %{
           ctx
           | terminal_reason: :deadline_exhausted,
             public_response_attempt: nil
@@ -2323,7 +2238,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     jerr =
       if ctx.terminal_reason == :deadline_exhausted and jerr.category != :cancelled,
-        do: exhaustion_advice(ctx, jerr),
+        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
         else: jerr
 
     previous = ctx.last_attempt_error
@@ -2390,22 +2305,112 @@ defmodule Lasso.RPC.RequestPipeline do
       Exhaustion.log_failure(ctx, [], reason)
     end
 
-    finalize_error(exhaustion_advice(ctx, bounded_error(reason)), %{ctx | terminal_reason: reason})
+    finalize_error(advised_error(ctx, {:bounded, reason}, nil), %{ctx | terminal_reason: reason})
   end
 
-  defp bounded_error(reason) do
-    bounded_errors = %{
-      deadline_exhausted: {"Request deadline exhausted", :timeout},
-      dispatch_budget_exhausted: {"Request dispatch budget exhausted", :provider_error},
-      candidate_budget_exhausted: {
-        "Candidate admission budget exhausted",
-        :local_capacity_rejection
+  # The caller learns the method is unsupported only when every upstream the request reached
+  # said so and the context still holds the latest rejection whole. That rejection is then
+  # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
+  # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
+  # diagnostic summary, never becomes the answer. The choice is `LassoCore.ErrorChoice`'s.
+  defp error_facts(ctx) do
+    envelope = ctx.execution_envelope
+
+    ErrorChoice.facts(
+      method: ctx.method,
+      execution_safety: envelope.execution_safety,
+      dispatch_count: envelope.dispatch_count,
+      dispatch_limit: envelope.dispatch_limit,
+      budget_only?: match?(%{budget_refusals: [_ | _], non_budget_attempts: 0}, ctx),
+      head_policy_error: held_category(head_policy_error(ctx)),
+      last_attempt_error: held_category(ctx.last_attempt_error),
+      log_range_error: held_category(ctx.log_range_error),
+      policy_dispatched?: not is_nil(policy_dispatched_error(ctx)),
+      terminal_response?: match?(%AttemptTerminal.Response{}, ctx.terminal_attempt_fact),
+      attempt_categories: Enum.map(ctx.attempted_channels, & &1.category),
+      last_attempt:
+        case List.last(ctx.attempted_channels) do
+          %{code: code, category: category} -> {:some, {option(code), option(category)}}
+          _none -> :none
+        end
+    )
+  end
+
+  defp head_policy_error(%{head_policy: %{last_error: %JError{} = error}}), do: error
+  defp head_policy_error(_ctx), do: nil
+
+  defp held_category(%JError{category: category}), do: {:some, category}
+  defp held_category(_error), do: :none
+
+  defp error_category(%JError{category: category}), do: category
+  defp error_category(_reason), do: nil
+
+  defp option(nil), do: :none
+  defp option(value), do: {:some, value}
+
+  defp advised_error(ctx, choice, given),
+    do: ctx |> error_facts() |> ErrorChoice.advice(choice) |> render_error(ctx, given)
+
+  defp dispatch_exhaustion_error(ctx),
+    do: ctx |> error_facts() |> ErrorChoice.dispatch_exhaustion() |> render_error(ctx, nil)
+
+  defp render_error({:held, :head_policy, retry}, ctx, _given),
+    do: retry_flag(head_policy_error(ctx), retry)
+
+  defp render_error({:held, :last_attempt, retry}, ctx, _given),
+    do: retry_flag(ctx.last_attempt_error, retry)
+
+  defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
+  defp render_error({:held, :given, _retry}, _ctx, given), do: given
+  defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
+
+  defp render_error(:budget_exhausted, ctx, _given) do
+    JError.new(-32_005, "Upstream request budget exhausted",
+      category: :local_capacity_rejection,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{
+        reason: :upstream_request_budget_exhausted,
+        retry_after_ms: max(1, ctx.budget_retry_at_ms - System.monotonic_time(:millisecond))
       }
-    }
+    )
+  end
 
-    {message, category} = Map.fetch!(bounded_errors, reason)
+  defp render_error({:last_attempt_summary, code, category}, ctx, _given) do
+    %{channel: channel} = List.last(ctx.attempted_channels)
 
-    code = if category == :local_capacity_rejection, do: -32_005, else: -32_000
+    JError.new(option_value(code, -32_000), "Request dispatch budget exhausted",
+      provider_id: channel.provider_id,
+      transport: channel.transport,
+      category: option_value(category, :provider_error),
+      retriable?: false
+    )
+  end
+
+  defp render_error({:no_upstream_completed, reason}, ctx, _given) do
+    JError.new(-32_000, "No available upstream completed the request within the routing policy",
+      category: :provider_error,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: reason, upstream_attempts: ctx.execution_envelope.dispatch_count}
+    )
+  end
+
+  defp retry_flag(error, :as_is), do: error
+  defp retry_flag(error, :not_retriable), do: %{error | retriable?: false}
+
+  defp option_value({:some, value}, _default), do: value
+  defp option_value(:none, default), do: default
+
+  defp bounded_error(reason) do
+    {code, category} = ErrorChoice.bounded(reason)
+
+    message =
+      case reason do
+        :deadline_exhausted -> "Request deadline exhausted"
+        :dispatch_budget_exhausted -> "Request dispatch budget exhausted"
+        :candidate_budget_exhausted -> "Candidate admission budget exhausted"
+      end
 
     JError.new(code, message,
       category: category,
@@ -2413,41 +2418,6 @@ defmodule Lasso.RPC.RequestPipeline do
       data: %{reason: reason}
     )
   end
-
-  defp exhaustion_advice(
-         %RequestContext{method: "eth_getLogs", log_range_error: %JError{} = error},
-         _fallback
-       ),
-       do: error
-
-  defp exhaustion_advice(_ctx, fallback), do: fallback
-
-  defp dispatch_exhaustion_error(ctx),
-    do: exhaustion_advice(ctx, ordinary_dispatch_exhaustion_error(ctx))
-
-  defp ordinary_dispatch_exhaustion_error(%{head_policy: %{last_error: %JError{} = error}}),
-    do: %{error | retriable?: false}
-
-  defp ordinary_dispatch_exhaustion_error(
-         %RequestContext{last_attempt_error: %JError{} = error} = ctx
-       ) do
-    if error.category == :method_not_found and not rejection_is_answer?(ctx),
-      do: bounded_error(:dispatch_budget_exhausted),
-      else: %{error | retriable?: false}
-  end
-
-  defp ordinary_dispatch_exhaustion_error(%RequestContext{attempted_channels: [_ | _] = attempts}) do
-    %{channel: channel, category: category, code: code} = List.last(attempts)
-
-    JError.new(code || -32_000, "Request dispatch budget exhausted",
-      provider_id: channel.provider_id,
-      transport: channel.transport,
-      category: category || :provider_error,
-      retriable?: false
-    )
-  end
-
-  defp ordinary_dispatch_exhaustion_error(_ctx), do: bounded_error(:dispatch_budget_exhausted)
 
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
@@ -2506,98 +2476,64 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc "Materializes the single request terminal from the final public outcome."
   @spec build_request_terminal(:ok | :error, term(), RequestContext.t()) :: RequestTerminal.t()
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{
-          terminal_attempt_projection: %ExecutionProjector{
-            recommended_action: :finish_unsafe_indeterminate
-          }
-        } = ctx
-      ) do
-    RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx))
-  end
+  def build_request_terminal(status, value, ctx) do
+    value_facts =
+      case value do
+        %JError{category: category, data: data} ->
+          {:some, {category, match?(%{policy: "global"}, data)}}
 
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{terminal_attempt_fact: %AttemptTerminal.Cancelled{reason: reason}} = ctx
+        _other ->
+          :none
+      end
+
+    cancelled_reason =
+      case Map.get(ctx, :terminal_attempt_fact) do
+        %AttemptTerminal.Cancelled{reason: reason} -> {:some, reason}
+        _other -> :none
+      end
+
+    ending =
+      ErrorChoice.request_ending(
+        status,
+        match?(
+          %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate},
+          Map.get(ctx, :terminal_attempt_projection)
+        ),
+        cancelled_reason,
+        Map.get(ctx, :terminal_reason),
+        match?(%AttemptTerminal.Response{}, Map.get(ctx, :public_response_attempt)),
+        value_facts,
+        match?(%{head_policy: %{mode: "global"}}, ctx)
       )
-      when reason in [:caller_abandoned, :owner_shutdown] do
-    RequestTerminal.CallerAbandonment.new(
-      request_terminal_attrs(ctx),
-      ctx.request_dispatch_certainty
-    )
-  end
 
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{terminal_reason: :caller_abandoned} = ctx
-      ) do
-    RequestTerminal.CallerAbandonment.new(
-      request_terminal_attrs(ctx),
-      ctx.request_dispatch_certainty
-    )
-  end
+    case ending do
+      :unsafe_indeterminate_exhaustion ->
+        RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx))
 
-  def build_request_terminal(
-        :ok,
-        _value,
-        %RequestContext{
-          public_response_attempt: %AttemptTerminal.Response{} = attempt
-        } = ctx
-      ) do
-    build_upstream_request_terminal(ctx, attempt)
-  end
+      :caller_abandonment ->
+        RequestTerminal.CallerAbandonment.new(
+          request_terminal_attrs(ctx),
+          ctx.request_dispatch_certainty
+        )
 
-  def build_request_terminal(
-        :error,
-        _value,
-        %RequestContext{
-          public_response_attempt: %AttemptTerminal.Response{} = attempt
-        } = ctx
-      ) do
-    build_upstream_request_terminal(ctx, attempt)
-  end
+      :upstream_response ->
+        build_upstream_request_terminal(ctx, ctx.public_response_attempt)
 
-  def build_request_terminal(
-        :error,
-        %JError{category: :timeout},
-        %RequestContext{} = ctx
-      ) do
-    RequestTerminal.Deadline.new(request_terminal_attrs(ctx), ctx.request_dispatch_certainty)
-  end
+      :deadline ->
+        RequestTerminal.Deadline.new(request_terminal_attrs(ctx), ctx.request_dispatch_certainty)
 
-  def build_request_terminal(:error, %JError{category: :invalid_params}, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :invalid_request)
-  end
+      {:local_failure, reason} ->
+        RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), reason)
 
-  def build_request_terminal(:error, %JError{category: :local_capacity_rejection}, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :capacity)
-  end
+      {:local_success, reason} ->
+        RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), reason)
 
-  def build_request_terminal(
-        :error,
-        %JError{category: :block_not_available, data: %{policy: "global"}},
-        ctx
-      ) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :block_publication)
-  end
-
-  def build_request_terminal(:ok, _value, %{head_policy: %{mode: "global"}} = ctx) do
-    RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), :published_block)
-  end
-
-  def build_request_terminal(:error, %JError{}, ctx) do
-    RequestTerminal.OrdinaryExhaustion.new(
-      request_terminal_attrs(ctx),
-      final_exhaustion_reason(ctx)
-    )
-  end
-
-  def build_request_terminal(_status, _value, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :internal)
+      :ordinary_exhaustion ->
+        RequestTerminal.OrdinaryExhaustion.new(
+          request_terminal_attrs(ctx),
+          final_exhaustion_reason(ctx)
+        )
+    end
   end
 
   defp build_upstream_request_terminal(ctx, attempt) do
