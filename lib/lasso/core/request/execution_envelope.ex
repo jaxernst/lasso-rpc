@@ -5,7 +5,8 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   Callers replace the envelope with the value returned by admission and dispatch
   accounting functions. The absolute monotonic deadline is never extended. The rules live
   in `LassoCore.Budget`; this module supplies the clock, the method classification and the
-  execution nonce where a caller leaves them out.
+  execution nonce where a caller leaves them out, and carries the dispatched channels as a
+  `MapSet`, which the core sees as a list.
   """
 
   alias Lasso.RPC.MethodRegistry
@@ -24,7 +25,7 @@ defmodule Lasso.RPC.ExecutionEnvelope do
           dispatch_count: non_neg_integer(),
           candidate_admission_limit: pos_integer(),
           candidate_admission_count: non_neg_integer(),
-          dispatched_channels: term(),
+          dispatched_channels: MapSet.t({String.t(), :http | :ws}),
           extra_send: :available | :spent
         }
 
@@ -43,7 +44,7 @@ defmodule Lasso.RPC.ExecutionEnvelope do
                 dispatch_count: 0,
                 candidate_admission_limit: Budget.max_candidate_admissions(),
                 candidate_admission_count: 0,
-                dispatched_channels: [],
+                dispatched_channels: MapSet.new(),
                 extra_send: :available
               ]
 
@@ -75,10 +76,8 @@ defmodule Lasso.RPC.ExecutionEnvelope do
 
     nonce = Base.url_encode64(:erlang.term_to_binary(make_ref()), padding: false)
 
-    struct!(
-      __MODULE__,
-      Budget.new(request_id, timeout_ms, classification, started_at_us, deadline, nonce)
-    )
+    budget = Budget.new(request_id, timeout_ms, classification, started_at_us, deadline, nonce)
+    struct!(__MODULE__, %{budget | dispatched_channels: MapSet.new(budget.dispatched_channels)})
   end
 
   @spec classify(String.t()) :: execution_safety()
@@ -86,14 +85,14 @@ defmodule Lasso.RPC.ExecutionEnvelope do
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
   def remaining_ms(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)),
-    do: Budget.remaining_ms(envelope, now_us)
+    do: Budget.remaining_ms(budget(envelope), now_us)
 
   @doc false
   @spec cap_deadline(t(), integer() | nil) :: t()
   def cap_deadline(%__MODULE__{} = envelope, nil), do: envelope
 
   def cap_deadline(%__MODULE__{} = envelope, deadline_us) when is_integer(deadline_us),
-    do: Budget.cap_deadline(envelope, deadline_us)
+    do: envelope(envelope, Budget.cap_deadline(budget(envelope), deadline_us))
 
   @doc """
   Spends the request's one exploratory extra send, shared by the interventions
@@ -102,15 +101,21 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   send still reserves within the deadline and dispatch limit.
   """
   @spec spend_extra_send(t()) :: {:ok, t()} | {:error, :extra_send_spent}
-  def spend_extra_send(%__MODULE__{} = envelope), do: Budget.spend_extra_send(envelope)
+  def spend_extra_send(%__MODULE__{} = envelope) do
+    with {:ok, budget} <- Budget.spend_extra_send(budget(envelope)),
+         do: {:ok, envelope(envelope, budget)}
+  end
 
   @spec enter_fallback_phase(t()) :: t()
-  def enter_fallback_phase(%__MODULE__{} = envelope), do: Budget.enter_fallback_phase(envelope)
+  def enter_fallback_phase(%__MODULE__{} = envelope),
+    do: envelope(envelope, Budget.enter_fallback_phase(budget(envelope)))
 
   @spec admit_candidate(t(), integer()) ::
           {:ok, t()} | {:error, :candidate_budget_exhausted | :deadline_exhausted}
-  def admit_candidate(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)),
-    do: Budget.admit_candidate(envelope, now_us)
+  def admit_candidate(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)) do
+    with {:ok, budget} <- Budget.admit_candidate(budget(envelope), now_us),
+         do: {:ok, envelope(envelope, budget)}
+  end
 
   @spec reserve_dispatch(t(), String.t(), :http | :ws, integer(), boolean()) ::
           {:ok, t(), pos_integer()}
@@ -121,15 +126,40 @@ defmodule Lasso.RPC.ExecutionEnvelope do
         transport,
         now_us \\ System.monotonic_time(:microsecond),
         fallback_available? \\ true
-      ),
-      do: Budget.reserve_dispatch(envelope, instance_id, transport, now_us, fallback_available?)
+      ) do
+    with {:ok, budget, attempt_timeout_ms} <-
+           Budget.reserve_dispatch(
+             budget(envelope),
+             instance_id,
+             transport,
+             now_us,
+             fallback_available?
+           ),
+         do: {:ok, envelope(envelope, budget), attempt_timeout_ms}
+  end
+
+  @doc """
+  The absolute cutoff for an attempt reserved at `reserved_at_us` with `attempt_timeout_ms`.
+  """
+  @spec attempt_deadline_us(t(), integer(), pos_integer()) :: integer()
+  def attempt_deadline_us(%__MODULE__{} = envelope, reserved_at_us, attempt_timeout_ms),
+    do: Budget.attempt_deadline_us(budget(envelope), reserved_at_us, attempt_timeout_ms)
 
   @spec release_dispatch(t(), String.t(), :http | :ws) :: t()
   def release_dispatch(%__MODULE__{} = envelope, instance_id, transport),
-    do: Budget.release_dispatch(envelope, instance_id, transport)
+    do: envelope(envelope, Budget.release_dispatch(budget(envelope), instance_id, transport))
 
   @doc "Exclude a definitive refusal from the send budget, retaining dispatch evidence."
   @spec exclude_refused_dispatch(t()) :: t()
   def exclude_refused_dispatch(%__MODULE__{} = envelope),
-    do: Budget.exclude_refused_dispatch(envelope)
+    do: envelope(envelope, Budget.exclude_refused_dispatch(budget(envelope)))
+
+  defp budget(envelope) do
+    envelope
+    |> Map.from_struct()
+    |> Map.update!(:dispatched_channels, &MapSet.to_list/1)
+  end
+
+  defp envelope(envelope, budget),
+    do: struct!(envelope, %{budget | dispatched_channels: MapSet.new(budget.dispatched_channels)})
 end

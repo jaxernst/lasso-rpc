@@ -6,8 +6,7 @@ defmodule LassoCore.Budget do
   functions. The absolute monotonic deadline is never extended. Every time is monotonic
   microseconds read by the caller.
 
-  `new/6` returns a plain map. Every other function accepts any map with the same keys,
-  such as the shell's envelope struct, and returns it updated with its other keys intact.
+  Every function takes and returns the plain map `new/6` builds.
   """
 
   @minimum_attempt_ms 25

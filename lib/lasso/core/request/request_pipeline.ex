@@ -948,7 +948,7 @@ defmodule Lasso.RPC.RequestPipeline do
          ) do
       {:ok, envelope, attempt_timeout_ms} ->
         allocated_deadline_us =
-          LassoCore.Budget.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)
+          ExecutionEnvelope.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)
 
         execute_owned_channel(
           channel,
