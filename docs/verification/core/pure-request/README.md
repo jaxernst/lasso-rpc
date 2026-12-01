@@ -358,12 +358,12 @@ representation or paired fixtures on both targets.
 
 ## Differential coverage before C2
 
-**Tests unstable in base.** The five-base recording lists 26 tests (24 in the first base set).
+**Tests unstable in base.** The five-base recording lists 26 tests (24 in the first base set), and repeated runs of one test add a 27th.
 Each has a plan, so C2 is compared on all of them:
 
 | Tests | Why base varies | Plan |
 |---|---|---|
-| Head freshness (11), head poll quota backoff (1) | background head polls run until a condition holds, so the number of identical polls varies | compare the requests each test makes and the observations after it settles; background poll sends are counted as present or absent per upstream, not by number |
+| Head freshness (12), head poll quota backoff (1) | background head polls run until a condition holds, so the number of identical polls varies | compare the requests each test makes and the observations after it settles; background poll sends are counted as present or absent per upstream, not by number |
 | Load-balanced deferral (2), fastest unproven share (1) | random rank | seed each request's draws from the harness; with draws crossing as data at move 17, base and branch take the same draws in the same order, and a different count is a difference |
 | Send cutoff race (3) | they sweep offsets around a cutoff on purpose | compare the test's own asserted outcomes, the far offsets, and the at-most-once property for every offset |
 | Send policy (4), missing-block recovery (1), request budget (1) | deadline timing and the silent-upstream race | rerun three base recordings after the silent-upstream change is merged; any test still unstable is a named race with its own plan |
