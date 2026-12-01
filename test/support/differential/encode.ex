@@ -39,7 +39,8 @@ defmodule Lasso.Test.Differential.Encode do
                    captured_at_ms valid_through_ms budget_retry_at_ms request_budget_ms
                    remaining_ms block_age_ms timeout_ms original_timeout_ms expires_at_ms
                    rate_limit_expiry_ms rate_limit_observed_at_us age_ms lag_age_ms
-                   failure_window_ms censoring_boundary_ms)a
+                   failure_window_ms censoring_boundary_ms computed_at_ms
+                   latest_observed_at_ms reference_observed_at_ms)a
   @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
 
   @counter_fields Map.merge(

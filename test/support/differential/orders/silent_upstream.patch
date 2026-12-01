@@ -1,13 +1,14 @@
 --- a/lib/lasso/core/transport/http/adapters/finch.ex	2026-12-01 00:35:02
 +++ b/lib/lasso/core/transport/http/adapters/finch.ex	2026-12-01 00:35:02
-@@ -399,7 +399,9 @@
+@@ -399,7 +399,10 @@
          end)
        )
  
 -    case Task.yield(task, timeout_ms) do
 +    # Forced order for the trace differential: an attempt's transport never gives up on its
-+    # own; the attempt owner's cutoff always ends a silent upstream.
-+    case Task.yield(task, if(context, do: :infinity, else: timeout_ms)) do
++    # own, and an adapter called without one waits past the floored cutoff it was given; the
++    # attempt owner's cutoff always ends a silent upstream.
++    case Task.yield(task, if(context, do: :infinity, else: timeout_ms + 5)) do
        {:ok, {{:returned, result}, state}} ->
          DispatchTracker.merge_attempt(context, state)
          result

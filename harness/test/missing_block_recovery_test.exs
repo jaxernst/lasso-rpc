@@ -14,9 +14,12 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   test "a block the client was just told about is recovered from the route that told it" do
     world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
       deferred!(tenant, fleets, laggard)
+      # The laggard's head was observed no later than this, so its credit grows from here at
+      # one block every 20 ms at least.
+      observed_by = System.monotonic_time(:millisecond)
 
       for round <- 1..@rounds do
-        credited!(tenant, fleets, laggard, @start + 2 * round)
+        credited!(tenant, fleets, laggard, @start + 2 * round, observed_by)
         # A client polls the head faster than once per 250 ms, then reads the block it saw.
         height = advance(tenant, head, 2)
         params = [hex(height), false]
@@ -90,6 +93,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         )
 
       try do
+        Settle.identified(fleets)
         action.(tenant, fleets, head)
       after
         Tenant.close!(tenant)
@@ -136,7 +140,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   defp deferred!(tenant, fleets, laggard) do
-    Settle.await("the round keeps head reads off the laggard", fn ->
+    Settle.rounds("the round keeps head reads off the laggard", tenant, fn ->
       case sends(tenant, fleets, "eth_blockNumber", []) do
         [name] = sent when name != laggard.name -> {:ok, sent}
         other -> other
@@ -147,9 +151,13 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   # The peers support block @start at any age, so the laggard goes first for it only once
   # no round has polled for the 50 blocks of credit it needs. The second peer, polled in
   # those rounds alone, is then credited past `height` too, so the laggard going first for
-  # `height` shows its own credit reaches it. No head read lands between the two reads.
-  defp credited!(tenant, fleets, laggard, height) do
-    Settle.await("the laggard's credit reaches block #{height}", fn ->
+  # `height` shows its own credit reaches it. No head read lands between the two reads. Under
+  # the trace differential the reads come once, 200 ms after the laggard's credit reaches
+  # `height` even if its head was observed at `observed_by`.
+  defp credited!(tenant, fleets, laggard, height, observed_by) do
+    credited_at = observed_by + (height - @behind) * 20 + 200
+
+    Settle.at("the laggard's credit reaches block #{height}", credited_at, fn ->
       head_reads = head_reads(fleets)
       supported = sends(tenant, fleets, "eth_getBlockByNumber", [hex(@start), false])
       target = sends(tenant, fleets, "eth_getBlockByNumber", [hex(height), false])

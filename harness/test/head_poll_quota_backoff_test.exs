@@ -19,6 +19,10 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
       for name <- ["poll-quota-429", "poll-throttle-429", "poll-backup"],
           do: Fleet.start!(self(), "#{name}-#{unique}")
 
+    # The backup answers each round after the throttled route, so its head is the newest
+    # observation in every run.
+    Fleet.pace(backup, 20)
+
     try do
       tenant =
         Tenant.open!(fleets,

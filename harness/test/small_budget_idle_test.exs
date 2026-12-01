@@ -87,8 +87,10 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
             providers: %{metered.name => Map.put_new(fields, "background_observations", nil)}
           )
 
+        # A short window keeps the two idle observations, which share the budget, from running
+        # it dry, so which of them a refusal falls on never decides how many probes are sent.
         try do
-          observed = observe(metered)
+          observed = observe(metered, 1_500)
           assert "eth_blockNumber" in observed, inspect(fields)
           assert "eth_chainId" in observed, inspect(fields)
         after
@@ -253,9 +255,12 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
   defp with_logs_world(peer_heads \\ [@peer_head], scenario) do
     primary = Fleet.start!(self(), "small-budget-logs-#{Lasso.Test.Harness.Unique.integer()}")
 
+    # Each peer answers 15 ms after the one before it, so the newest of equal heads is the same
+    # in every run.
     peers =
-      for head <- peer_heads do
+      for {head, i} <- Enum.with_index(peer_heads) do
         peer = Fleet.start!(self(), "public-peer-#{Lasso.Test.Harness.Unique.integer()}")
+        Fleet.pace(peer, i * 15)
         Fleet.script(peer, "eth_blockNumber", [], {:answer, hex(head)})
         Fleet.script(peer, "eth_getLogs", [], {:respond, &peer_logs(&1, head)})
         peer
@@ -293,6 +298,8 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
           end)
         end
 
+        # The slowest peer answers its first poll a pace step per peer after it arrives.
+        wait_until(System.monotonic_time(:millisecond) + length(peers) * 15 + 50)
         assert background(primary) == []
         scenario.(tenant, [primary | peers])
       after
@@ -314,10 +321,10 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
   defp block("0x" <> digits), do: String.to_integer(digits, 16)
   defp hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
 
-  defp observe(fleet) do
+  defp observe(fleet, observe_ms \\ @observe_ms) do
     Fleet.drain(fleet)
     count = length(Fleet.drain(fleet))
-    wait_until(System.monotonic_time(:millisecond) + @observe_ms)
+    wait_until(System.monotonic_time(:millisecond) + observe_ms)
     fleet |> Fleet.drain() |> Enum.drop(count) |> methods()
   end
 

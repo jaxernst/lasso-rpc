@@ -440,6 +440,10 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "a send route bounds dispatch, pins, reads, recovery and pool fallback" do
     journey(fn tenant, [public, relay] = fleets ->
+      # The relay answers each head round after the public provider, so its head is the
+      # newest observation in every run.
+      Fleet.pace(relay, 20)
+
       # An unset chain retains priority routing to the public provider.
       assert submit(tenant, fleets).body["result"] == hash()
       assert sends(public) != []

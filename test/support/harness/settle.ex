@@ -51,6 +51,26 @@ defmodule Lasso.Test.Harness.Settle do
   end
 
   @doc """
+  Waits until each fleet has received the chain-identity probe its upstream gets on joining a
+  chain. The probe scheduler visits one upstream per tick, so a test that ends before every
+  visit would otherwise record a probe in some runs and not others.
+  """
+  def identified(fleets) do
+    for fleet <- fleets do
+      await("#{fleet.name} identity probe", fn ->
+        if Enum.any?(
+             Lasso.Test.Harness.Fleet.drain(fleet),
+             &(&1.request["method"] == "eth_chainId")
+           ),
+           do: {:ok, :probed},
+           else: :unprobed
+      end)
+    end
+
+    :ok
+  end
+
+  @doc """
   Like `await/3` for a condition a head round decides. Under the trace differential each check
   first waits for one more round verdict on the tenant's profile, so the checks follow the
   rounds rather than the clock.
@@ -72,6 +92,20 @@ defmodule Lasso.Test.Harness.Settle do
         assert now() < deadline, "settle deadline: #{name}; last surface: #{inspect(other)}"
         check_rounds(name, profile, predicate, deadline, round + 1)
     end
+  end
+
+  @doc """
+  Under the trace differential, waits for the tenant's next head-round verdict and then half
+  of `interval_ms`, so what the caller does next lands midway between two rounds in every run.
+  Otherwise returns at once.
+  """
+  def between_rounds(tenant, interval_ms) do
+    if Recorder.attached?() do
+      :ok = Recorder.verdicts(tenant.profile, Recorder.verdict_count(tenant.profile) + 1, 5_000)
+      Process.sleep(div(interval_ms, 2))
+    end
+
+    :ok
   end
 
   @doc """

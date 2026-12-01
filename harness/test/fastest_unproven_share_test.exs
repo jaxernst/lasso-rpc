@@ -159,13 +159,13 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       # a read can still find it held for a moment. A later read takes it well inside the
       # five-minute window a sent hedge would hold. Once that hedge measures the stale
       # upstream, client reads may go to it too, so the hedge count is what proves one send.
-      Settle.await("a later read hedges the stale upstream", fn ->
-        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+      # Under the trace differential the one read comes 100 ms after the refusal, long after the
+      # window is handed back.
+      handed_back_at = System.monotonic_time(:millisecond) + 100
 
-        case hedges!(tenant)[{stale.name, :http}] do
-          %{window: 1} -> {:ok, :hedged}
-          _ -> {:error, :waiting}
-        end
+      Settle.at("a later read hedges the stale upstream", handed_back_at, fn ->
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+        hedged(tenant, {stale.name, :http}, System.monotonic_time(:millisecond) + 500)
       end)
 
       assert %{window: 1, total: 1} = hedges!(tenant)[{stale.name, :http}]
@@ -221,6 +221,11 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
 
     world(["a-measured", "z-stale"], [providers: overrides], fn tenant, url, [measured, stale] ->
       for fleet <- [measured, stale], do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+
+      # A basic-family read proves the stale route can take a hedge without measuring its logs
+      # family, so the reads below never find it still starting.
+      pinned = %{rpc_url: url <> "?provider_override=" <> stale.name}
+      assert Rpc.call(pinned, "eth_gasPrice", []).body["result"] == "0x10"
 
       for _ <- 1..3 do
         response =
@@ -298,6 +303,24 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   defp logs_filter(from, to), do: %{"fromBlock" => from, "toBlock" => to}
+
+  # The read's hedge is sent after the read answers, so its window is counted shortly after.
+  defp hedged(tenant, route, until_ms) do
+    case hedges!(tenant)[route] do
+      %{window: 1} ->
+        {:ok, :hedged}
+
+      other ->
+        if System.monotonic_time(:millisecond) < until_ms do
+          receive do
+          after
+            10 -> hedged(tenant, route, until_ms)
+          end
+        else
+          {:error, other}
+        end
+    end
+  end
 
   defp hedges!(tenant) do
     assert {:ok, hedges} = Lasso.Diagnostics.hedges(tenant.profile, 31_337)

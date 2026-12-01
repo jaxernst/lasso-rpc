@@ -103,6 +103,17 @@ defmodule Lasso.Test.Differential.Recorder do
   def verdicts(profile, count, timeout),
     do: GenServer.call(__MODULE__, {:verdicts, profile, count}, timeout)
 
+  @doc "How many head-round verdicts the profile has stored so far, once every earlier one is counted."
+  def verdict_count(profile) do
+    ref = :erlang.trace_delivered(:all)
+
+    receive do
+      {:trace_delivered, :all, ^ref} -> :ok
+    end
+
+    GenServer.call(__MODULE__, {:verdict_count, profile}, :infinity)
+  end
+
   @doc "How many soon probes Lasso has asked for so far, once every earlier call is counted."
   def soon_probes do
     ref = :erlang.trace_delivered(:all)
@@ -195,6 +206,9 @@ defmodule Lasso.Test.Differential.Recorder do
   def handle_call(:soon_probes, _from, state),
     do:
       {:reply, Map.fetch!(state.hits, {Lasso.Providers.ProbeCoordinator, :probe_soon, 2}), state}
+
+  def handle_call({:verdict_count, profile}, _from, state),
+    do: {:reply, Map.get(state.verdicts, profile, 0), state}
 
   def handle_call({:verdicts, profile, count}, from, state) do
     if Map.get(state.verdicts, profile, 0) >= count,

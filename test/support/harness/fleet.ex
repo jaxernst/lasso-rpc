@@ -24,6 +24,13 @@ defmodule Lasso.Test.Harness.Fleet do
 
   def release(f, token, action), do: GenServer.call(f.pid, {:release, token, action})
 
+  @doc """
+  Delays every later answer by `delay_ms`. Upstreams a head round asks together then answer in
+  a fixed order, and their latencies stay apart, so neither which answer is newest nor which
+  upstream is fastest follows the scheduler.
+  """
+  def pace(f, delay_ms), do: GenServer.call(f.pid, {:pace, delay_ms})
+
   def notify(%{connection: pid, action: {:answer, subscription}}, result),
     do: send(pid, {:fixture_notification, subscription, result})
 
@@ -74,7 +81,8 @@ defmodule Lasso.Test.Harness.Fleet do
        name: name,
        scripts: %{},
        calls: [],
-       holds: %{}
+       holds: %{},
+       delay_ms: 0
      }}
   end
 
@@ -138,6 +146,7 @@ defmodule Lasso.Test.Harness.Fleet do
     do: {:reply, :ok, put_in(s.scripts[method], {calls, fallback})}
 
   def handle_call(:drain, _, s), do: {:reply, Enum.reverse(s.calls), s}
+  def handle_call({:pace, delay_ms}, _, s), do: {:reply, :ok, %{s | delay_ms: delay_ms}}
 
   def handle_call({:release, token, action}, _, s) do
     case Map.pop(s.holds, token) do
@@ -194,7 +203,9 @@ defmodule Lasso.Test.Harness.Fleet do
         _ -> s
       end
 
-    {:reply, action, s}
+    if s.delay_ms > 0,
+      do: {:reply, {:after, s.delay_ms, action}, s},
+      else: {:reply, action, s}
   end
 
   defp default("eth_chainId"), do: {:answer, "0x7a69"}
@@ -285,6 +296,11 @@ defmodule Lasso.Test.Harness.Fleet do
       do: {:reply, {:close, 1011, "scripted disconnect"}, fleet}
 
     def websocket_info(_, fleet), do: {:ok, fleet}
+
+    defp released({:after, delay_ms, action}) do
+      Process.sleep(delay_ms)
+      released(action)
+    end
 
     defp released({:hold, token}) do
       receive do

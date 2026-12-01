@@ -73,10 +73,18 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     # A 20 ms block time caps the band at 20 blocks and makes request time worth many blocks
     # of credit. Pinned reads keep the current routes' observations new while the primary's
     # ages, so crediting that age would undefer the primary within a few hundred milliseconds.
+    test = self()
+
     world(
       fn tenant, [primary, current | _rest] = fleets ->
         lead(tenant, fleets)
         pinned = %{rpc_url: tenant.rpc_url <> "?provider_override=" <> current.name}
+
+        # Each read is credited whole blocks of age since the round's polls, so the window
+        # starts a fixed 605 ms after them: 5 ms into a block, and before the 1,000 ms of age
+        # that would credit the primary up to the current head.
+        assert_received {:polled, polled_at}
+        Process.sleep(max(polled_at + 605 - System.monotonic_time(:millisecond), 0))
 
         Settle.window(1_000, fn ->
           assert %{body: %{"result" => result}} = Rpc.call(pinned, "eth_blockNumber")
@@ -86,7 +94,21 @@ defmodule Lasso.Harness.HeadFreshnessTest do
         end)
       end,
       behind: @current - 50,
-      chain: %{"block_time_ms" => 20}
+      chain: %{"block_time_ms" => 20},
+      # On a 20 ms chain paced answers would put whole blocks between the round's polls.
+      paced: false,
+      before_open: fn [primary | _current] ->
+        Fleet.script(
+          primary,
+          "eth_blockNumber",
+          [],
+          {:respond,
+           fn _ ->
+             send(test, {:polled, System.monotonic_time(:millisecond)})
+             {:answer, hex(@current - 50)}
+           end}
+        )
+      end
     )
   end
 
@@ -114,7 +136,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   end
 
   test "another profile's rounds leave a profile's measured lag in place" do
-    slow = fleets!("freshness-slow", [@behind, @current, @current])
+    slow = paced!("freshness-slow", [@behind, @current, @current])
     fast = fleets!("freshness-fast", [@current, @current, @current])
 
     try do
@@ -164,7 +186,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   end
 
   test "a profile with background observations off keeps strategy order on judged upstreams" do
-    [primary | _current] = fleets = fleets!("freshness-shared", [@behind, @current, @current])
+    [primary | _current] = fleets = paced!("freshness-shared", [@behind, @current, @current])
 
     try do
       heads_off = Tenant.open!(fleets)
@@ -232,10 +254,15 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     heights = [@current - 20, @current, @current + 11, @current + 11, @current + 11]
     [_laggard, early | peers] = fleets = fleets!("freshness-skew", heights)
 
-    for {fleet, height} <- Enum.zip(fleets, heights),
-        fleet in peers,
+    # The peers answer 20 ms apart, so the newest of their equal heads is the same in every run.
+    for {fleet, i} <- Enum.with_index(peers),
         do:
-          Fleet.script(fleet, "eth_blockNumber", [], {:respond, fn _ -> late(fleet, height) end})
+          Fleet.script(
+            fleet,
+            "eth_blockNumber",
+            [],
+            {:respond, fn _ -> late(fleet, @current + 11, 2_800 + i * 20) end}
+          )
 
     try do
       tenant = open!(fleets, %{"block_time_ms" => 250})
@@ -303,6 +330,8 @@ defmodule Lasso.Harness.HeadFreshnessTest do
           Settle.window(2_000, fn ->
             for height <- [@behind + 1, @behind] do
               Fleet.notify(subscription, head(height))
+              # The read follows the head it was just told about, not the one before it.
+              Process.sleep(40)
               assert [sent] = sends(tenant, fleets, "eth_getBalance", [@address, "latest"])
               assert sent == peer.name
             end
@@ -351,7 +380,14 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   # once when the tenant opens; its long interval keeps later rounds out of the sends.
   defp world(action, opts \\ []) do
     heights = [Keyword.get(opts, :behind, @behind), @current, @current]
-    fleets = fleets!("freshness", Enum.take(heights, Keyword.get(opts, :upstreams, 3)))
+    heights = Enum.take(heights, Keyword.get(opts, :upstreams, 3))
+
+    fleets =
+      if Keyword.get(opts, :paced, true),
+        do: paced!("freshness", heights),
+        else: fleets!("freshness", heights)
+
+    Keyword.get(opts, :before_open, fn _fleets -> :ok end).(fleets)
 
     try do
       tenant = open!(fleets, Keyword.get(opts, :chain, %{}))
@@ -374,23 +410,35 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     end
   end
 
+  # Each upstream answers 20 ms after the one before it, so the newest of two equal heads and
+  # the faster of two current upstreams are the same in every run.
+  defp paced!(prefix, heights) do
+    fleets = fleets!(prefix, heights)
+    for {fleet, i} <- Enum.with_index(fleets), do: Fleet.pace(fleet, i * 20)
+    fleets
+  end
+
   # A retired lag limit still loads and no longer excludes the lagging route.
   defp open!(fleets, chain \\ %{}, providers \\ %{}) do
-    Tenant.open!(fleets,
-      chain:
-        Map.merge(
-          %{
-            "selection" => %{"max_lag_blocks" => 10},
-            "monitoring" => %{"http_heads_interval_ms" => 600_000}
-          },
-          chain
-        ),
-      providers:
-        Map.new(fleets, fn fleet ->
-          {fleet.name,
-           Map.merge(%{"background_observations" => true}, Map.get(providers, fleet.name, %{}))}
-        end)
-    )
+    tenant =
+      Tenant.open!(fleets,
+        chain:
+          Map.merge(
+            %{
+              "selection" => %{"max_lag_blocks" => 10},
+              "monitoring" => %{"http_heads_interval_ms" => 600_000}
+            },
+            chain
+          ),
+        providers:
+          Map.new(fleets, fn fleet ->
+            {fleet.name,
+             Map.merge(%{"background_observations" => true}, Map.get(providers, fleet.name, %{}))}
+          end)
+      )
+
+    Settle.identified(fleets)
+    tenant
   end
 
   defp subscription!(fleet) do
@@ -431,11 +479,11 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   defp head_polls(fleet),
     do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == "eth_blockNumber"))
 
-  defp late(fleet, height) do
+  defp late(fleet, height, delay_ms) do
     token = make_ref()
 
     {:ok, _timer} =
-      :timer.apply_after(2_800, Fleet, :release, [fleet, token, {:answer, hex(height)}])
+      :timer.apply_after(delay_ms, Fleet, :release, [fleet, token, {:answer, hex(height)}])
 
     {:hold, token}
   end

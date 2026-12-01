@@ -29,6 +29,9 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     fleets =
       for name <- ["probe-limited", "probe-backup"], do: Fleet.start!(self(), "#{name}-#{unique}")
 
+    # The backup answers each round after the limited route, so its head is the newest of the two.
+    Fleet.pace(List.last(fleets), 20)
+
     try do
       tenant =
         Tenant.open!(fleets,
@@ -48,13 +51,16 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
 
   # The probe's 429 is held and timed from just before its release, so a late
   # observer only lengthens the measurement. Reads resume checking only after
-  # `quiet_ms`, which keeps a long cooldown from costing thousands of reads. A trace
-  # differential reads once well inside the expected hold and once well after it.
+  # `quiet_ms`, which keeps a long cooldown from costing thousands of reads. Holding or
+  # releasing a route changes which upstreams vote on the head at the next round, so a trace
+  # differential releases the 429 midway between rounds and reads once well inside the
+  # expected hold and once well after it, each before the round that follows.
   defp held_ms(tenant, fleets, fleet, backup, headers, hold_ms, quiet_ms \\ 0) do
     token = make_ref()
     pid = fleet.pid
     Fleet.script(fleet, "eth_chainId", [{:hold, token}])
     assert_receive {:fleet, ^pid, %{action: {:hold, ^token}}}, 5_000
+    Settle.between_rounds(tenant, 1_000)
 
     sent_at = System.monotonic_time(:millisecond)
     :ok = Fleet.release(fleet, token, {:status, 429, headers, @limited})
