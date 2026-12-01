@@ -6,7 +6,7 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.{RoutingPlan, Selection.CandidateCursor}
+  alias Lasso.RPC.{Facts, RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Recovery
 
@@ -119,18 +119,10 @@ defmodule Lasso.RPC.MissingBlock do
 
   @doc false
   # Answers a recovery rule's questions from the request, its answer, the head evidence and
-  # the answering channel, reading each fact only when the rule asks for it.
+  # the answering channel.
   @spec recovery((map() -> term()), map(), map() | nil, term(), term(), map() | nil) :: term()
-  def recovery(rule, facts, ctx, answer, head, channel) do
-    case rule.(facts) do
-      {:read, key} ->
-        value = recovery_fact(key, facts, ctx, answer, head, channel)
-        recovery(rule, Map.put(facts, key, value), ctx, answer, head, channel)
-
-      verdict ->
-        verdict
-    end
-  end
+  def recovery(rule, facts, ctx, answer, head, channel),
+    do: Facts.ask(rule, &recovery_fact(&1, &2, ctx, answer, head, channel), facts)
 
   defp recovery_fact(:origin, _facts, ctx, _answer, _head, _channel),
     do: ctx.opts.request_origin

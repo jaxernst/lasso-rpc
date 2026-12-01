@@ -9,6 +9,7 @@ defmodule LassoCore.Recovery do
   """
 
   require Record
+  alias LassoCore.Facts
 
   @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
   @return_margin_ms 25
@@ -25,7 +26,6 @@ defmodule LassoCore.Recovery do
             height: {:some, integer()} | :none
           )
   @type head :: record(:head, observations: [observation()], band: integer())
-  @type facts :: %{optional(atom()) => term()}
 
   @spec return_margin_ms() :: pos_integer()
   def return_margin_ms, do: @return_margin_ms
@@ -51,15 +51,13 @@ defmodule LassoCore.Recovery do
   own head. An unobserved route's empty answer for a range that ended further back stands, so
   history reads keep one send.
 
-  The rule asks for each fact as it reaches it: while it needs one `facts` lacks, it answers
-  `{:read, key}`, and the shell adds that fact and asks again, so a fact the rule never reaches
-  is never read. Keys: `:kind` (`:success`, `:block_not_available` or `:other`), `:method`,
+  Asks for its facts as `LassoCore.Facts` describes. Keys: `:kind` (`:success`, `:block_not_available` or `:other`), `:method`,
   `:head?` (whether head evidence was captured), `:height` (`{:some, height}` or `:none`),
   `:checked?` (the `answer_check/1` fact of a success), `:head` and `:route`.
   """
-  @spec missing(facts()) :: boolean() | {:read, atom()}
+  @spec missing(Facts.t()) :: boolean() | {:read, atom()}
   def missing(facts) do
-    case read(facts, :kind) do
+    case Facts.read(facts, :kind) do
       {:ok, :success} -> success_missing(facts)
       {:ok, :block_not_available} -> true
       {:ok, _other} -> false
@@ -68,8 +66,8 @@ defmodule LassoCore.Recovery do
   end
 
   defp success_missing(facts) do
-    with {:ok, method} <- read(facts, :method),
-         {:ok, head?} <- read(facts, :head?) do
+    with {:ok, method} <- Facts.read(facts, :method),
+         {:ok, head?} <- Facts.read(facts, :head?) do
       cond do
         method == "eth_getLogs" and head? -> log_gap?(facts)
         method in @null_methods -> checked?(facts)
@@ -79,10 +77,10 @@ defmodule LassoCore.Recovery do
   end
 
   defp log_gap?(facts) do
-    with {:ok, {:some, height}} <- read(facts, :height),
-         {:ok, true} <- read(facts, :checked?),
-         {:ok, head} <- read(facts, :head),
-         {:ok, route} <- read(facts, :route) do
+    with {:ok, {:some, height}} <- Facts.read(facts, :height),
+         {:ok, true} <- Facts.read(facts, :checked?),
+         {:ok, head} <- Facts.read(facts, :head),
+         {:ok, route} <- Facts.read(facts, :route) do
       gap_routes(head, route, height) != []
     else
       {:read, key} -> {:read, key}
@@ -91,7 +89,7 @@ defmodule LassoCore.Recovery do
   end
 
   defp checked?(facts) do
-    with {:ok, checked?} <- read(facts, :checked?), do: checked?
+    with {:ok, checked?} <- Facts.read(facts, :checked?), do: checked?
   end
 
   @doc """
@@ -126,16 +124,16 @@ defmodule LassoCore.Recovery do
 
   Asks for facts as `missing/1` does, adding `:origin`, `:head_policy?` and `:recovering?`.
   """
-  @spec assess(facts()) ::
+  @spec assess(Facts.t()) ::
           :ordinary
           | {:declined, :no_fresh_evidence}
           | {:recover, integer(), [route()]}
           | {:read, atom()}
   def assess(facts) do
-    with {:ok, :client} <- read(facts, :origin),
-         {:ok, false} <- read(facts, :head_policy?),
-         {:ok, false} <- read(facts, :recovering?),
-         {:ok, {:some, height}} <- read(facts, :height),
+    with {:ok, :client} <- Facts.read(facts, :origin),
+         {:ok, false} <- Facts.read(facts, :head_policy?),
+         {:ok, false} <- Facts.read(facts, :recovering?),
+         {:ok, {:some, height}} <- Facts.read(facts, :height),
          true <- missing(facts),
          routes when is_list(routes) <- alternates(facts, height) do
       if routes == [], do: {:declined, :no_fresh_evidence}, else: {:recover, height, routes}
@@ -146,11 +144,11 @@ defmodule LassoCore.Recovery do
   end
 
   defp alternates(facts, height) do
-    with {:ok, kind} <- read(facts, :kind),
+    with {:ok, kind} <- Facts.read(facts, :kind),
          {:ok, log_answer?} <- log_answer?(facts, kind),
-         {:ok, true} <- read(facts, :head?),
-         {:ok, head} <- read(facts, :head),
-         {:ok, route} <- read(facts, :route) do
+         {:ok, true} <- Facts.read(facts, :head?),
+         {:ok, head} <- Facts.read(facts, :head),
+         {:ok, route} <- Facts.read(facts, :route) do
       if log_answer?,
         do: gap_routes(head, route, height),
         else: fresh_peers(head, route, height)
@@ -161,7 +159,7 @@ defmodule LassoCore.Recovery do
   end
 
   defp log_answer?(facts, :success) do
-    with {:ok, method} <- read(facts, :method), do: {:ok, method == "eth_getLogs"}
+    with {:ok, method} <- Facts.read(facts, :method), do: {:ok, method == "eth_getLogs"}
   end
 
   defp log_answer?(_facts, _kind), do: {:ok, false}
@@ -171,12 +169,5 @@ defmodule LassoCore.Recovery do
           observations,
         instance != instance_id and observed >= height,
         do: peer
-  end
-
-  defp read(facts, key) do
-    case facts do
-      %{^key => value} -> {:ok, value}
-      _missing -> {:read, key}
-    end
   end
 end

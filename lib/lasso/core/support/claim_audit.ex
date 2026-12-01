@@ -14,7 +14,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, ExecutionEnvelope, RequestContext}
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, ExecutionEnvelope, Facts, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.Claim
@@ -55,19 +55,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   @doc "Assesses a canonical upstream response without granting physical-send permission."
   @spec assess(map(), map()) :: atom()
-  def assess(%{fact: fact} = outcome, ctx), do: claim(%{}, fact, outcome, ctx)
+  def assess(%{fact: fact} = outcome, ctx),
+    do: Facts.ask(&Claim.assess/1, fn key, _facts -> claim_fact(key, fact, outcome, ctx) end)
+
   def assess(_outcome, _ctx), do: :not_application_claim
-
-  # Answers the claim rule's questions, reading each fact only when the rule asks for it.
-  defp claim(facts, fact, outcome, ctx) do
-    case Claim.assess(facts) do
-      {:read, key} ->
-        claim(Map.put(facts, key, claim_fact(key, fact, outcome, ctx)), fact, outcome, ctx)
-
-      eligibility ->
-        eligibility
-    end
-  end
 
   defp claim_fact(:response_kind, %AttemptTerminal.Response{kind: kind}, _outcome, _ctx),
     do: kind

@@ -1096,19 +1096,32 @@ defmodule LeafParity.Cases do
        ], &RequestPipeline.leaf_bounded_error/1},
       {{RequestPipeline, :leaf_possible_broadcast?, 2}, broadcast,
        fn {ctx, outcome} -> RequestPipeline.leaf_possible_broadcast?(ctx, outcome) end},
-      {{RequestPipeline, :leaf_pruned_state_refusal?, 2}, pruned,
-       fn {safety, facts, fact} ->
-         ctx =
-           context("eth_getBalance",
-             execution_envelope: %{envelope("eth_getBalance") | execution_safety: safety},
-             block_facts: facts
-           )
+      {{RequestPipeline, :leaf_pruned_state_refusal?, 2},
+       pruned ++
+         for(
+           safety <- [:unknown, :replay_safe],
+           extra <- [%{}, %{block_facts: %{resource: :state, block: {:number, 1}}}],
+           outcome <- [nil, %{}],
+           do:
+             {:partial, Map.put(extra, :execution_envelope, %{execution_safety: safety}), outcome}
+         ),
+       fn
+         # Requests and outcomes missing what a decision never reaches.
+         {:partial, ctx, outcome} ->
+           RequestPipeline.leaf_pruned_state_refusal?(ctx, outcome)
 
-         RequestPipeline.leaf_pruned_state_refusal?(ctx, %{
-           fact: fact,
-           result:
-             {:error, JError.new(-32_000, "missing trie node", category: :block_not_available)}
-         })
+         {safety, facts, fact} ->
+           ctx =
+             context("eth_getBalance",
+               execution_envelope: %{envelope("eth_getBalance") | execution_safety: safety},
+               block_facts: facts
+             )
+
+           RequestPipeline.leaf_pruned_state_refusal?(ctx, %{
+             fact: fact,
+             result:
+               {:error, JError.new(-32_000, "missing trie node", category: :block_not_available)}
+           })
        end},
       {{RequestPipeline, :leaf_owner_error, 1}, outcomes, &RequestPipeline.leaf_owner_error/1},
       {{RequestPipeline, :leaf_owner_terminal_error, 2}, outcomes,

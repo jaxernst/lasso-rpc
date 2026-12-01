@@ -62,8 +62,8 @@ defmodule Lasso.RPC.ExecutionEnding do
   def from_fact(%RequestTerminal.Deadline{dispatch_certainty: certainty}),
     do: Ending.request(kind: :deadline, dispatch_certainty: {:some, certainty})
 
-  def from_fact(%RequestTerminal.CallerAbandonment{}),
-    do: Ending.request(kind: :caller_abandonment)
+  def from_fact(%RequestTerminal.CallerAbandonment{dispatch_certainty: certainty}),
+    do: Ending.request(kind: :caller_abandonment, dispatch_certainty: {:some, certainty})
 
   def from_fact(%RequestTerminal.UnsafeIndeterminateExhaustion{}),
     do: Ending.request(kind: :unsafe_indeterminate_exhaustion)
@@ -71,7 +71,10 @@ defmodule Lasso.RPC.ExecutionEnding do
   def from_fact(%RequestTerminal.OrdinaryExhaustion{}),
     do: Ending.request(kind: :ordinary_exhaustion)
 
-  def from_fact(_fact), do: :unknown
+  def from_fact(%{dispatch_certainty: certainty}),
+    do: Ending.unknown(dispatch_certainty: {:some, certainty})
+
+  def from_fact(_fact), do: Ending.unknown()
 
   # Only the projection weighs an attempt's execution safety, and it reads the identity itself.
   defp safety(%{execution_safety: safety}), do: safety

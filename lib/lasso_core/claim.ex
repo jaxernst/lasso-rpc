@@ -8,13 +8,11 @@ defmodule LassoCore.Claim do
   crosses into these rules.
   """
 
-  require Record
+  alias LassoCore.Facts
   require LassoCore.Ending
   alias LassoCore.Ending
 
   @claim_categories [:invalid_request, :parse_error, :invalid_params, :client_error]
-
-  @type facts :: %{optional(atom()) => term()}
 
   @doc "The audit mode a configured value selects: only `:off` and `:on` are honoured."
   @spec mode(term()) :: :off | :on
@@ -24,15 +22,14 @@ defmodule LassoCore.Claim do
   @doc """
   Assesses a canonical upstream response without granting physical-send permission.
 
-  The rule asks for each fact as it reaches it: while it needs one `facts` lacks, it answers
-  `{:read, key}`, and the shell adds that fact and asks again. Keys: `:response_kind` (the
+  Asks for its facts as `LassoCore.Facts` describes. Keys: `:response_kind` (the
   attempt's response kind, or `:none` when it ended without one), `:resolution` (the error's
   `{baseline_path, category}`, or `:none`), `:error_code`, `:execution_safety`, `:prepared?`
   and `:override_prohibits_failover?`.
   """
-  @spec assess(facts()) :: atom() | {:read, atom()}
+  @spec assess(Facts.t()) :: atom() | {:read, atom()}
   def assess(facts) do
-    case read(facts, :response_kind) do
+    case Facts.read(facts, :response_kind) do
       {:ok, :application_error} -> resolved_claim(facts)
       {:ok, _kind} -> :not_application_claim
       asked -> asked
@@ -40,7 +37,7 @@ defmodule LassoCore.Claim do
   end
 
   defp resolved_claim(facts) do
-    case read(facts, :resolution) do
+    case Facts.read(facts, :resolution) do
       {:ok, {:some, {:data_selector, _category}}} -> :structural_revert
       {:ok, {:some, {_path, category}}} -> code_claim(facts, category)
       {:ok, :none} -> :missing_resolution
@@ -49,7 +46,7 @@ defmodule LassoCore.Claim do
   end
 
   defp code_claim(facts, category) do
-    case read(facts, :error_code) do
+    case Facts.read(facts, :error_code) do
       {:ok, code} when code == 3 -> :execution_code
       {:ok, _code} when category == :local_capacity_rejection -> :local_safety
       {:ok, _code} -> safety_claim(facts, category)
@@ -58,7 +55,7 @@ defmodule LassoCore.Claim do
   end
 
   defp safety_claim(facts, category) do
-    case read(facts, :execution_safety) do
+    case Facts.read(facts, :execution_safety) do
       {:ok, :replay_safe} -> prepared_claim(facts, category)
       {:ok, _safety} -> :unsafe_execution
       asked -> asked
@@ -66,7 +63,7 @@ defmodule LassoCore.Claim do
   end
 
   defp prepared_claim(facts, category) do
-    case read(facts, :prepared?) do
+    case Facts.read(facts, :prepared?) do
       {:ok, true} -> policy_claim(facts, category)
       {:ok, false} -> :unproven_envelope
       asked -> asked
@@ -74,7 +71,7 @@ defmodule LassoCore.Claim do
   end
 
   defp policy_claim(facts, category) do
-    case read(facts, :override_prohibits_failover?) do
+    case Facts.read(facts, :override_prohibits_failover?) do
       {:ok, true} -> :operator_policy
       {:ok, false} -> category_claim(category)
       asked -> asked
@@ -84,13 +81,6 @@ defmodule LassoCore.Claim do
   defp category_claim(:execution_revert), do: :message_revert_shadow_only
   defp category_claim(category) when category in @claim_categories, do: :eligible_claim
   defp category_claim(_category), do: :ordinary_policy
-
-  defp read(facts, key) do
-    case facts do
-      %{^key => value} -> {:ok, value}
-      _missing -> {:read, key}
-    end
-  end
 
   @doc "How a peer's vendor relates to the original's. Unknown vendors prove nothing."
   @spec vendor_relation({:some, atom()} | :none, {:some, atom()} | :none) ::
@@ -139,5 +129,6 @@ defmodule LassoCore.Claim do
   defp certainty(Ending.deadline(dispatch_certainty: certainty)), do: {:some, certainty}
   defp certainty(Ending.cancelled(dispatch_certainty: certainty)), do: {:some, certainty}
   defp certainty(Ending.request(dispatch_certainty: certainty)), do: certainty
+  defp certainty(Ending.unknown(dispatch_certainty: certainty)), do: certainty
   defp certainty(_ending), do: :none
 end

@@ -38,6 +38,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionEnding,
     ExecutionEnvelope,
     ExecutionProjector,
+    Facts,
     HeadPolicy,
     MissingBlock,
     NullRecovery,
@@ -1342,16 +1343,18 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp possible_broadcast?(%{method: "eth_sendRawTransaction"}, %{fact: fact} = outcome) do
-    rejection =
-      case owner_error(outcome) do
-        {%JError{} = error, _latency_ms} -> {:some, TransactionOutcome.reason(error)}
-        _ -> :none
-      end
-
-    Ending.possible_broadcast?(ExecutionEnding.from_fact(fact), rejection)
+    ending = ExecutionEnding.from_fact(fact)
+    Facts.ask(&Ending.possible_broadcast?(ending, &1), fn :rejection, _ -> rejection(outcome) end)
   end
 
   defp possible_broadcast?(_ctx, _outcome), do: false
+
+  defp rejection(outcome) do
+    case owner_error(outcome) do
+      {%JError{} = error, _latency_ms} -> {:some, TransactionOutcome.reason(error)}
+      _ -> :none
+    end
+  end
 
   defp record_budget_outcome(ctx, _channel, %{result: {:ok, _result, _latency}}), do: ctx
 
@@ -1382,11 +1385,11 @@ defmodule Lasso.RPC.RequestPipeline do
   # and names why, so the read walks past full nodes to an archive within the
   # admission cap. History reads keep spending the budget.
   defp pruned_state_refusal?(ctx, outcome) do
-    Ending.pruned_state_refusal?(
-      ctx.execution_envelope.execution_safety,
-      historical_state_read?(ctx),
-      Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
-    )
+    Facts.ask(&Ending.pruned_state_refusal?/1, fn
+      :execution_safety, _ -> ctx.execution_envelope.execution_safety
+      :historical_read?, _ -> historical_state_read?(ctx)
+      :pruned_state?, _ -> Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
+    end)
   end
 
   # A block hash names a block that already exists. Any other selector counts

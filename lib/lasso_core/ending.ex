@@ -7,6 +7,7 @@ defmodule LassoCore.Ending do
   """
 
   require Record
+  alias LassoCore.Facts
 
   Record.defrecord(:admission, [:reason])
   Record.defrecord(:predispatch_failure, [:reason, :elapsed_us])
@@ -30,6 +31,7 @@ defmodule LassoCore.Ending do
   Record.defrecord(:deadline, [:dispatch_certainty, :execution_safety, :censoring_boundary_us])
   Record.defrecord(:cancelled, [:dispatch_certainty, :censoring_boundary_us])
   Record.defrecord(:request, [:kind, dispatch_certainty: :none])
+  Record.defrecord(:unknown, dispatch_certainty: :none)
 
   @type dispatch_certainty :: :dispatched | :indeterminate | :not_dispatched
   @type request_kind ::
@@ -69,7 +71,7 @@ defmodule LassoCore.Ending do
               kind: request_kind(),
               dispatch_certainty: {:some, dispatch_certainty()} | :none
             )
-          | :unknown
+          | record(:unknown, dispatch_certainty: {:some, atom()} | :none)
 
   @doc "The attempt's upstream time in milliseconds, or 0 when it has none."
   @spec latency_ms(t()) :: number()
@@ -94,32 +96,54 @@ defmodule LassoCore.Ending do
   def authoritative_not_dispatched?(request(dispatch_certainty: {:some, :not_dispatched})),
     do: true
 
+  def authoritative_not_dispatched?(unknown(dispatch_certainty: {:some, :not_dispatched})),
+    do: true
+
   def authoritative_not_dispatched?(_ending), do: false
 
   @doc """
   Whether a signed-transaction send with no recognized answer may have broadcast the
   transaction: an unclassified rejection, an invalid response, a timeout or a dispatched
-  transport failure. A refusal or a recognized rejection did not. `rejection` is the rejection
-  rule the attempt's error matched, or `:none` when the attempt has no error value to match.
+  transport failure. A refusal or a recognized rejection did not. Once the ending leaves only
+  the rejection to decide, the answer is `{:read, :rejection}` until `facts` holds it: the
+  rejection rule the attempt's error matched, or `:none` when it has no error value to match.
   """
-  @spec possible_broadcast?(t(), {:some, atom()} | :none) :: boolean()
-  def possible_broadcast?(ending, rejection) do
-    not authoritative_not_dispatched?(ending) and
-      not match?(response(kind: :success), ending) and
-      not match?(response(error_code: {:some, -32_601}), ending) and
-      case rejection do
-        {:some, reason} -> reason == :other
-        :none -> true
-      end
+  @spec possible_broadcast?(t(), Facts.t()) ::
+          boolean() | {:read, :rejection}
+  def possible_broadcast?(ending, facts) do
+    cond do
+      authoritative_not_dispatched?(ending) -> false
+      match?(response(kind: :success), ending) -> false
+      match?(response(error_code: {:some, -32_601}), ending) -> false
+      true -> unrecognized_rejection?(facts)
+    end
+  end
+
+  defp unrecognized_rejection?(facts) do
+    case Facts.read(facts, :rejection) do
+      {:ok, {:some, reason}} -> reason == :other
+      {:ok, :none} -> true
+      asked -> asked
+    end
   end
 
   @doc """
   A recognized pruned-state answer to a replay-safe read of a past block executed nothing and
   names why, so the read walks past full nodes to an archive within the admission cap.
+  Asks for `:execution_safety`, `:historical_read?` and `:pruned_state?` as
+  `LassoCore.Facts` describes.
   """
-  @spec pruned_state_refusal?(atom(), boolean(), boolean()) :: boolean()
-  def pruned_state_refusal?(execution_safety, historical_read?, pruned_state?),
-    do: execution_safety == :replay_safe and historical_read? and pruned_state?
+  @spec pruned_state_refusal?(Facts.t()) :: boolean() | {:read, atom()}
+  def pruned_state_refusal?(facts) do
+    with {:ok, :replay_safe} <- Facts.read(facts, :execution_safety),
+         {:ok, true} <- Facts.read(facts, :historical_read?),
+         {:ok, pruned_state?} <- Facts.read(facts, :pruned_state?) do
+      pruned_state?
+    else
+      {:read, key} -> {:read, key}
+      {:ok, _other} -> false
+    end
+  end
 
   @doc """
   The reason and latency of an attempt that did not succeed. A result of another shape is
