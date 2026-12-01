@@ -125,7 +125,7 @@ defmodule Lasso.Harness.LoadBalancedDeferralTest do
   defp address(n), do: "0x" <> (n |> Integer.to_string(16) |> String.pad_leading(40, "0"))
 
   defp world(names, dual_names \\ [], scenario) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleets = for name <- names, do: Fleet.start!(self(), "#{name}-#{unique}")
     dual = for {name, fleet} <- Enum.zip(names, fleets), name in dual_names, do: fleet
 

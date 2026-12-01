@@ -1,25 +1,31 @@
 defmodule Lasso.Test.Differential.Scenario do
   @moduledoc """
-  Seeded scenarios for the trace differential.
+  Seeded scenarios for the trace differential, sent through the public HTTP and WebSocket
+  endpoints.
 
   One seed fixes everything: two to five fake upstreams, what each answers and when, the
-  request's method kind, transport and deadline, the claim audit mode, and whether an
-  observation writer is slowed. Slow answers either land well inside their attempt or well
-  past the whole request, so a scenario's outcome does not hinge on scheduler timing. A
-  disconnected WebSocket reconnects on its own schedule, which decides the upstreams a later
-  confirmation lookup can reach, so WebSocket scenarios script no disconnects.
+  request's method kind and deadline, how the client sends it, the chain's head policy, the
+  claim audit mode, and whether an observation writer is slowed. Slow answers either land
+  well inside their attempt or well past the whole request, so a scenario's outcome does not
+  hinge on scheduler timing.
+
+  A WebSocket client may abandon its request: the first upstream holds the request past its
+  deadline and the client closes its socket once that upstream has it. An upstream may close
+  its WebSocket on a read; reads send no later lookup, so the reconnect schedule decides
+  nothing a scenario records.
   """
 
-  alias Lasso.RPC.{RequestOptions, RequestPipeline}
-  alias Lasso.RPC.Response.Capacity
-  alias Lasso.Test.Harness.{Fleet, Tenant}
+  alias Lasso.Test.Differential.Recorder
+  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
 
-  @signed "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c001a0" <>
-            String.duplicate("1", 64) <> "a0" <> String.duplicate("2", 64)
+  @signed "0x02f86c827a6980843b9aca00843b9aca0082520894" <>
+            String.duplicate("11", 20) <>
+            "8080c001a0" <> String.duplicate("11", 32) <> "a0" <> String.duplicate("22", 32)
   @hash "0x" <> String.duplicate("ab", 32)
   @address "0x1111111111111111111111111111111111111111"
 
-  @kinds [:read, :logs, :unknown, :raw, :raw_sync, :bundle, :once]
+  @kinds [:read, :call, :logs, :unknown, :raw, :raw_sync, :bundle, :once]
+  @reads [:read, :call, :logs, :unknown]
 
   @slow_events [
     [:lasso, :rpc, :claim_audit, :census],
@@ -32,30 +38,39 @@ defmodule Lasso.Test.Differential.Scenario do
     kind = pick(@kinds)
     count = Enum.random(2..5)
     timeout = pick([600, 1_000, 1_500])
-    transport = pick([:http, :http, :ws])
+    client = pick([:http, :http, :ws, :ws_abandoned])
 
     %{
       seed: seed,
       kind: kind,
-      transport: transport,
+      client: client,
       timeout_ms: timeout,
+      head_policy: pick(["off", "off", "local"]),
       claim_audit: pick([:off, :off, :on]),
-      slow_writer: pick([nil, nil, nil, {pick(@slow_events), pick([50, timeout + 200])}]),
+      slow_writer: pick([nil, nil, {pick(@slow_events), pick([50, timeout + 200])}]),
       upstreams:
         for index <- 1..count do
           %{
             name: "up#{index}",
-            actions: for(_ <- 1..Enum.random(1..3), do: action(kind, timeout, transport)),
+            actions: for(_ <- 1..Enum.random(1..3), do: action(kind, timeout, client != :http)),
             lookup: pick([{:answer, %{hash: @hash}}, {:answer, nil}, {:error, -32_000, "boom"}])
           }
         end
     }
+    |> held_for_abandonment()
   end
+
+  defp held_for_abandonment(%{client: :ws_abandoned, upstreams: [first | rest]} = scenario) do
+    held = {:slow, scenario.timeout_ms + 400, {:answer, answer(scenario.kind)}}
+    %{scenario | upstreams: [%{first | actions: [held | first.actions]} | rest]}
+  end
+
+  defp held_for_abandonment(scenario), do: scenario
 
   defp pick(list), do: Enum.random(list)
 
-  defp action(kind, timeout, transport) do
-    disconnect = if transport == :http, do: [{:disconnect, 1011}], else: []
+  defp action(kind, timeout, websocket?) do
+    disconnect = if not websocket? or kind in @reads, do: [{:disconnect, 1011}], else: []
 
     pick(
       [
@@ -87,6 +102,7 @@ defmodule Lasso.Test.Differential.Scenario do
   defp answer(_kind), do: "0x10"
 
   def request(%{kind: :read}), do: {"eth_getBalance", [@address, "latest"]}
+  def request(%{kind: :call}), do: {"eth_call", [%{"to" => @address, "data" => "0x"}, "latest"]}
   def request(%{kind: :logs}), do: {"eth_getLogs", [%{"fromBlock" => "0x1", "toBlock" => "0x9"}]}
   def request(%{kind: :unknown}), do: {"lasso_fixtureMethod", [@address]}
   def request(%{kind: :raw}), do: {"eth_sendRawTransaction", [@signed]}
@@ -113,23 +129,16 @@ defmodule Lasso.Test.Differential.Scenario do
       end
 
       tenant =
-        Tenant.open!(fleets, providers: Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}}))
+        Tenant.open!(fleets,
+          providers: Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}}),
+          chain: %{"head_policy" => scenario.head_policy}
+        )
 
       try do
-        if scenario.transport == :ws, do: Enum.each(fleets, &connected!(tenant, &1))
+        if scenario.client != :http, do: Enum.each(fleets, &connected!(tenant, &1))
 
-        with_environment(scenario, tenant, fn ->
-          opts = %RequestOptions{
-            profile: tenant.profile,
-            strategy: :priority,
-            transport: scenario.transport,
-            timeout_ms: scenario.timeout_ms
-          }
-
-          case RequestPipeline.execute_via_channels(31_337, method, params, opts) do
-            {:ok, response, _ctx} -> Capacity.release(response, :differential_complete)
-            {:error, _error, _ctx} -> :ok
-          end
+        with_environment(scenario, method, tenant, fn ->
+          send_request(scenario.client, tenant, hd(fleets), method, params)
         end)
 
         await_releasers(releasers)
@@ -139,6 +148,60 @@ defmodule Lasso.Test.Differential.Scenario do
     after
       Enum.each(fleets, &Fleet.stop/1)
       :ets.delete(releasers)
+    end
+  end
+
+  defp send_request(:http, tenant, _first, method, params),
+    do: Rpc.call(Tenant.credentials(tenant), method, params)
+
+  defp send_request(:ws, tenant, _first, method, params) do
+    wire = wire!(tenant)
+
+    try do
+      Rpc.send!(wire, method, params)
+      await_reply(wire)
+    after
+      Rpc.close!(wire)
+    end
+  end
+
+  defp send_request(:ws_abandoned, tenant, first, method, params) do
+    wire = wire!(tenant)
+    flush_arrivals()
+    Rpc.send!(wire, method, params)
+    pid = first.pid
+
+    receive do
+      {:fleet, ^pid, %{request: %{"method" => ^method}}} -> :ok
+    after
+      5_000 -> raise "the first upstream never received #{method}"
+    end
+
+    Rpc.close!(wire)
+    Recorder.received(1, :abandoned)
+  end
+
+  defp wire!(tenant) do
+    tenant.rpc_url
+    |> String.replace("http://", "ws://")
+    |> String.replace("/rpc/", "/ws/rpc/")
+    |> Rpc.wire!()
+  end
+
+  defp await_reply(%{reference: reference}) do
+    receive do
+      {:rpc_frame, ^reference, {:text, _text}} -> :ok
+      {:rpc_disconnect, ^reference, _reason} -> :ok
+    after
+      10_000 -> raise "no WebSocket reply"
+    end
+  end
+
+  defp flush_arrivals do
+    receive do
+      {:fleet, _pid, _report} -> flush_arrivals()
+    after
+      0 -> :ok
     end
   end
 
@@ -172,16 +235,19 @@ defmodule Lasso.Test.Differential.Scenario do
     :ok
   end
 
-  defp with_environment(scenario, tenant, fun) do
-    previous = Application.get_env(:lasso, :claim_audit_mode, :off)
+  defp with_environment(scenario, method, tenant, fun) do
+    claim_audit = Application.get_env(:lasso, :claim_audit_mode, :off)
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     Application.put_env(:lasso, :claim_audit_mode, scenario.claim_audit)
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, scenario.timeout_ms))
     handler = attach_slow_writer(scenario.slow_writer, tenant.profile)
 
     try do
       fun.()
     after
       if handler, do: :telemetry.detach(handler)
-      Application.put_env(:lasso, :claim_audit_mode, previous)
+      Application.put_env(:lasso, :method_timeouts, timeouts)
+      Application.put_env(:lasso, :claim_audit_mode, claim_audit)
     end
   end
 
@@ -194,8 +260,11 @@ defmodule Lasso.Test.Differential.Scenario do
   end
 
   @doc false
-  def slow_writer(_event, _measurements, metadata, {profile, delay}) do
-    if Map.get(metadata, :profile) in [profile, nil], do: Process.sleep(delay)
+  def slow_writer(event, _measurements, metadata, {profile, delay}) do
+    if Map.get(metadata, :profile) in [profile, nil] do
+      Recorder.note({:slowed, event})
+      Process.sleep(delay)
+    end
   end
 
   defp connected!(tenant, fleet, tries \\ 100) do

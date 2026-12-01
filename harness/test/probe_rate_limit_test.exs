@@ -24,7 +24,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
   end
 
   defp journey(fun) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
 
     fleets =
       for name <- ["probe-limited", "probe-backup"], do: Fleet.start!(self(), "#{name}-#{unique}")
@@ -81,7 +81,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
   defp read(tenant, fleets) do
     params = [
       "0x" <>
-        (System.unique_integer([:positive])
+        (Lasso.Test.Harness.Unique.integer()
          |> Integer.to_string(16)
          |> String.pad_leading(40, "0")),
       "latest"

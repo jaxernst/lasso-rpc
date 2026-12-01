@@ -12,7 +12,7 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
               %{error: %{code: 429, message: "Too many requests"}}}
 
   test "an HTTP 429 naming exhausted monthly capacity holds head polling for an hour" do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
 
     [quota, throttle, backup] =
       fleets =
@@ -114,7 +114,7 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
   defp read(tenant, fleets) do
     params = [
       "0x" <>
-        (System.unique_integer([:positive])
+        (Lasso.Test.Harness.Unique.integer()
          |> Integer.to_string(16)
          |> String.pad_leading(40, "0")),
       "latest"

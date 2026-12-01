@@ -2,22 +2,30 @@ defmodule Lasso.Test.Differential.Recorder do
   @moduledoc """
   Records what one build does with each client request, without touching its code.
 
-  Erlang call tracing watches the request entry point and every observation writer. A
-  request session is the outermost `RequestPipeline.execute_owned/5` call in one process,
-  including the confirmation lookups it runs inside itself. For each client session the
-  recorder keeps, in order, the observation writes and capacity releases made by its process,
-  the physical arrivals at each fake upstream (matched by the session's wire identifier), and
-  the caller's answer. Sessions belong to the test or scenario that was running when they
-  began. Background work of the runtime is not a client session and is not recorded.
+  Erlang call tracing watches the request entry point, capacity leases and every observation
+  writer. A request session is the outermost `RequestPipeline.execute_owned/5` call in one
+  process. The session owns that process from then until the process starts another session,
+  and every process it spawns, so effects completed on a worker or by the caller after the
+  pipeline returns stay with their request. Each session keeps one ledger, ordered by the
+  runtime's strictly monotonic trace timestamps and kept as one stream per process: writer calls with their arguments, telemetry
+  with measurements and metadata, lease grants, transfers and releases, and every physical
+  arrival at a fake upstream with its parameters. Arrivals no client request sent, such as
+  probes and head polls, are kept per test. The test clients report what the caller actually
+  received.
+
+  Values are encoded when the event is handled, so a fake upstream's name, a profile and an
+  instance are resolved while the fixture that owns them is alive. Background work that is not
+  a client request is not recorded.
   """
   use GenServer
 
-  alias Lasso.Test.Differential.Trace
+  alias Lasso.Test.Differential.Encode
 
   @entry {Lasso.RPC.RequestPipeline, :execute_owned, 5}
   @wire {Lasso.RPC.PreparedRequest, :new, 2}
-  @routes [{Lasso.RPC.Channel, :request, 3}, {Lasso.RPC.Channel, :request, 4}]
+  @routes [{Lasso.RPC.Channel, :request, 3}]
   @test_start {ExUnit.Runner, :run_test, 3}
+  @acquire {Lasso.Core.Transport.UpstreamAdmission, :acquire, 3}
 
   @writers [
     {Lasso.Core.Support.CircuitBreaker, :report_canonical, 3},
@@ -26,40 +34,55 @@ defmodule Lasso.Test.Differential.Recorder do
     {Lasso.RPC.ProviderKnowledge, :record_attempt, 5},
     {Lasso.RPC.ProviderKnowledge.ShadowAgreement, :observe, 5},
     {Lasso.RPC.ProviderKnowledge.ShadowAgreement, :record, 1},
+    {Lasso.RPC.ProviderKnowledge.AppliedEffects, :record, 4},
     {Lasso.RPC.ProviderKnowledge.AppliedEffects, :record_exclusion, 2},
     {Lasso.Core.Support.CredentialHealth, :observe_success, 1},
     {Lasso.Core.Support.CredentialHealth, :observe_failure, 1},
     {Lasso.RPC.Selection.Exhaustion, :record, 3},
     {Lasso.RPC.Selection.Exhaustion, :log_failure, 3},
     {Lasso.RPC.RequestProjection, :record_and_enqueue, 7},
+    {Lasso.Core.Transport.UpstreamAdmission, :transfer, 2},
     {Lasso.Core.Transport.UpstreamAdmission, :release, 2}
   ]
 
   @telemetry {:telemetry, :execute, 3}
 
-  def start do
-    {:ok, pid} = GenServer.start(__MODULE__, nil, name: __MODULE__)
-    pid
+  @doc "Every traced function; a recording in which one never ran is not evidence."
+  def trace_points, do: [@entry, @wire, @test_start, @acquire, @telemetry | @routes ++ @writers]
+
+  @doc "Starts the recorder and writes its recording to `file` after the suite."
+  def attach(file) do
+    {:ok, _pid} = GenServer.start(__MODULE__, nil, name: __MODULE__)
+    ExUnit.after_suite(fn _ -> File.write!(file, :erlang.term_to_binary(collect())) end)
   end
 
   @doc "Labels the sessions that start from now on, for scenarios run outside ExUnit's runner."
-  def label(label), do: GenServer.call(__MODULE__, {:label, label}, :infinity)
+  def label(label), do: call({:label, label})
 
-  @doc "Notes a fake upstream so routes can be named by it."
-  def upstream(name, urls) do
-    if pid = Process.whereis(__MODULE__), do: send(pid, {:upstream, name, urls})
-    :ok
-  end
+  @doc "Notes a fake upstream so its routes are named by it."
+  def upstream(name, urls), do: cast({:upstream, name, urls, stamp()})
 
-  @doc "Notes one physical arrival at a fake upstream."
-  def arrival(name, transport, request) do
-    if pid = Process.whereis(__MODULE__),
-      do: send(pid, {:arrival, name, transport, request["method"], request["id"]})
+  @doc "Notes a profile a fixture created."
+  def profile(slug), do: cast({:profile, slug})
 
-    :ok
-  end
+  @doc "Notes one physical arrival at a fake upstream and what it was scripted to do."
+  def arrival(name, transport, request, action),
+    do: cast({:arrival, name, transport, request, action, stamp()})
 
-  @doc "Waits until every trace message sent so far is handled and returns the sessions by label."
+  @doc "Notes a client request before it is sent."
+  def client(id, ingress, method, params, target),
+    do: cast({:client, self(), id, ingress, method, params, target, stamp()})
+
+  @doc "Notes what the client received for a request."
+  def received(id, output), do: cast({:received, id, output, stamp()})
+
+  @doc "Records a value a test computed, compared in order within the test."
+  def value(term), do: cast({:value, term})
+
+  @doc "Counts a named fixture event, such as a slowed writer actually delaying a request."
+  def note(name), do: cast({:note, name})
+
+  @doc "Waits until every trace message sent so far is handled and returns the recording."
   def collect do
     ref = :erlang.trace_delivered(:all)
 
@@ -70,151 +93,282 @@ defmodule Lasso.Test.Differential.Recorder do
     GenServer.call(__MODULE__, :collect, :infinity)
   end
 
+  defp call(message) do
+    if Process.whereis(__MODULE__), do: GenServer.call(__MODULE__, message, :infinity), else: :ok
+  end
+
+  defp cast(message) do
+    if pid = Process.whereis(__MODULE__), do: send(pid, message)
+    :ok
+  end
+
+  defp stamp, do: {System.monotonic_time(:nanosecond), System.unique_integer([:monotonic])}
+
   @impl true
   def init(_) do
-    for {module, _, _} <- [@entry, @wire, @test_start, @telemetry | @routes ++ @writers],
-        do: Code.ensure_loaded!(module)
+    for {module, function, arity} <- trace_points() do
+      Code.ensure_loaded!(module)
+
+      unless {function, arity} in module.module_info(:functions),
+        do: raise("trace point #{inspect(module)}.#{function}/#{arity} does not exist")
+    end
 
     :erlang.trace_pattern(@entry, [{:_, [], [{:return_trace}, {:exception_trace}]}], [:local])
-    :erlang.trace_pattern(@test_start, true, [:local])
+    :erlang.trace_pattern(@test_start, [{:_, [], [{:return_trace}]}], [:local])
+    :erlang.trace_pattern(@acquire, [{:_, [], [{:return_trace}]}], [:global])
 
     for mfa <- [@wire | @routes ++ @writers], do: :erlang.trace_pattern(mfa, true, [:global])
 
     :erlang.trace_pattern(@telemetry, [{[[:lasso | :_], :_, :_], [], []}], [:global])
-    :erlang.trace(:all, true, [:call, {:tracer, self()}])
-    :erlang.trace(self(), false, [:call])
+
+    :erlang.trace(:all, true, [
+      :call,
+      :procs,
+      :strict_monotonic_timestamp,
+      {:tracer, self()}
+    ])
+
+    :erlang.trace(self(), false, [:call, :procs])
 
     {:ok,
      %{
        label: nil,
+       labels: %{},
        stacks: %{},
+       owners: %{},
        sessions: %{},
-       order: [],
+       next: 0,
        wires: %{},
-       instances: %{},
-       upstreams: %{},
-       next: 0
+       leases: %{},
+       names: Encode.names(),
+       clients: %{},
+       pending: [],
+       hits: Map.new(trace_points(), &{&1, 0}),
+       values: %{},
+       background: %{},
+       notes: %{}
      }}
   end
 
   @impl true
-  def handle_call({:label, label}, _from, state), do: {:reply, :ok, %{state | label: label}}
+  def handle_call({:label, label}, _from, state), do: {:reply, :ok, start_label(state, label)}
 
   def handle_call(:collect, _from, state) do
     sessions =
-      state.order
-      |> Enum.reverse()
-      |> Enum.map(&Map.fetch!(state.sessions, &1))
+      state.sessions
+      |> Map.values()
       |> Enum.filter(& &1.client?)
-      |> Enum.map(&Trace.session(&1, state.instances, state.upstreams))
-      |> Enum.group_by(& &1.label, &Map.delete(&1, :label))
+      |> Enum.map(&Encode.finish(&1, state.clients))
 
-    {:reply, sessions, %{state | sessions: %{}, order: [], wires: %{}, stacks: %{}}}
+    recording = %{
+      build: System.get_env("LASSO_DIFF_BUILD"),
+      labels: state.labels,
+      sessions: Enum.group_by(sessions, & &1.label, &Map.delete(&1, :label)),
+      values: Map.new(state.values, fn {label, values} -> {label, Enum.reverse(values)} end),
+      background:
+        Map.new(state.background, fn {label, arrivals} -> {label, Enum.sort(arrivals)} end),
+      hits: state.hits,
+      notes: state.notes
+    }
+
+    {:reply, recording, state}
   end
 
   @impl true
-  def handle_info({:trace, _pid, :call, {ExUnit.Runner, :run_test, [_config, test, _]}}, state),
-    do: {:noreply, %{state | label: "#{inspect(test.module)} #{test.name}"}}
+  def handle_info({:trace_ts, _pid, :call, {ExUnit.Runner, :run_test, [_, test, _]} = mfa, _}, s),
+    do: {:noreply, s |> hit(mfa) |> start_label("#{inspect(test.module)} #{test.name}")}
 
-  def handle_info({:trace, pid, :call, {Lasso.RPC.RequestPipeline, :execute_owned, args}}, state) do
-    [_scope, _chain, method, _params, opts] = args
+  def handle_info({:trace_ts, _pid, :return_from, {ExUnit.Runner, :run_test, 3}, {_, test}, _}, s) do
+    label = "#{inspect(test.module)} #{test.name}"
+    {:noreply, %{s | labels: Map.put(s.labels, label, outcome(test.state))}}
+  end
 
-    case Map.get(state.stacks, pid, []) do
+  def handle_info(
+        {:trace_ts, pid, :call, {Lasso.RPC.RequestPipeline, :execute_owned, args}, ts},
+        s
+      ) do
+    s = hit(s, @entry)
+
+    case Map.get(s.stacks, pid, []) do
+      [] -> {:noreply, open_session(s, pid, args, ts)}
+      [id | _] = stack -> {:noreply, %{s | stacks: Map.put(s.stacks, pid, [id | stack])}}
+    end
+  end
+
+  def handle_info({:trace_ts, pid, kind, {Lasso.RPC.RequestPipeline, :execute_owned, 5}, v, _}, s)
+      when kind in [:return_from, :exception_from] do
+    case Map.get(s.stacks, pid, []) do
+      [id] ->
+        s = update(s, id, &Encode.answer(&1, kind, v, s.names))
+        {:noreply, %{s | stacks: Map.delete(s.stacks, pid)}}
+
+      [_ | stack] ->
+        {:noreply, %{s | stacks: Map.put(s.stacks, pid, stack)}}
+
       [] ->
-        id = state.next
+        {:noreply, s}
+    end
+  end
 
-        session = %{
-          label: state.label,
-          client?: opts.request_origin == :client,
-          method: method,
-          profile: opts.profile,
-          events: [],
-          arrivals: [],
-          answer: nil
-        }
+  def handle_info({:trace_ts, parent, :spawn, child, _mfa, _ts}, s) do
+    case Map.fetch(s.owners, parent) do
+      {:ok, id} ->
+        {:noreply, s |> own(child, id) |> update(id, &Encode.worker(&1, parent, child))}
 
-        {:noreply,
-         %{
-           state
-           | stacks: Map.put(state.stacks, pid, [id]),
-             sessions: Map.put(state.sessions, id, session),
-             order: [id | state.order],
-             next: id + 1
-         }}
+      :error ->
+        {:noreply, s}
+    end
+  end
 
-      [id | _] = stack ->
-        {:noreply, %{state | stacks: Map.put(state.stacks, pid, [id | stack])}}
+  def handle_info({:trace_ts, pid, :exit, _reason, _ts}, s),
+    do: {:noreply, %{s | owners: Map.delete(s.owners, pid), stacks: Map.delete(s.stacks, pid)}}
+
+  def handle_info(
+        {:trace_ts, pid, :call, {Lasso.RPC.PreparedRequest, :new, [_, wire]} = mfa, _},
+        s
+      ) do
+    s = hit(s, mfa)
+
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} -> {:noreply, %{s | wires: Map.put(s.wires, wire, id)}}
+      :error -> {:noreply, s}
     end
   end
 
   def handle_info(
-        {:trace, pid, kind, {Lasso.RPC.RequestPipeline, :execute_owned, 5}, value},
-        state
-      )
-      when kind in [:return_from, :exception_from] do
-    case Map.get(state.stacks, pid, []) do
-      [id] ->
-        state = update_session(state, id, &%{&1 | answer: {kind, value}})
-        {:noreply, %{state | stacks: Map.delete(state.stacks, pid)}}
+        {:trace_ts, _pid, :call, {Lasso.RPC.Channel, :request, [channel | _]} = mfa, _},
+        s
+      ),
+      do: {:noreply, %{hit(s, mfa) | names: Encode.channel(s.names, channel)}}
 
-      [_ | stack] ->
-        {:noreply, %{state | stacks: Map.put(state.stacks, pid, stack)}}
+  def handle_info({:trace_ts, pid, :return_from, @acquire, {:ok, lease}, ts}, s) do
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} ->
+        s = %{s | leases: Map.put(s.leases, lease.token, id)}
+        {:noreply, update(s, id, &Encode.lease(&1, pid, lease, ts))}
 
-      [] ->
-        {:noreply, state}
+      :error ->
+        {:noreply, s}
     end
   end
 
-  def handle_info({:trace, pid, :call, {Lasso.RPC.PreparedRequest, :new, [_, wire]}}, state) do
-    case Map.get(state.stacks, pid) do
-      [id | _] -> {:noreply, %{state | wires: Map.put(state.wires, wire, id)}}
-      _ -> {:noreply, state}
+  def handle_info({:trace_ts, pid, :return_from, @acquire, rejection, ts}, s) do
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} ->
+        {:noreply, update(s, id, &Encode.event(&1, pid, {:acquire, rejection}, ts, s.names))}
+
+      :error ->
+        {:noreply, s}
     end
   end
 
-  def handle_info({:trace, _pid, :call, {Lasso.RPC.Channel, :request, [channel | _]}}, state),
-    do: {:noreply, note_channel(state, channel)}
+  def handle_info({:trace_ts, pid, :call, {_module, _function, args} = mfa, ts}, s) do
+    s = s |> hit(mfa) |> note_channels(args)
 
-  def handle_info({:trace, pid, :call, {module, function, args}}, state) do
-    state = Enum.reduce(args, state, &note_channel(&2, &1))
+    case session_of(s, pid, mfa, args) do
+      {:ok, id} -> {:noreply, update(s, id, &Encode.event(&1, pid, mfa, ts, s.names))}
+      :error -> {:noreply, s}
+    end
+  end
 
-    case Map.get(state.stacks, pid) do
-      [id | _] ->
+  def handle_info({:upstream, name, urls, _stamp}, s),
+    do: {:noreply, %{s | names: Encode.upstream(s.names, name, urls)}}
+
+  def handle_info({:profile, slug}, s),
+    do: {:noreply, %{s | names: Encode.profile(s.names, slug)}}
+
+  def handle_info({:arrival, name, transport, request, action, stamp}, s) do
+    case Map.fetch(s.wires, request["id"]) do
+      {:ok, id} ->
+        arrival = {:arrival, name, transport, request["method"], request["params"], action}
+        {:noreply, update(s, id, &Encode.arrival(&1, arrival, stamp, s.names))}
+
+      :error ->
+        arrival =
+          Encode.term({name, transport, request["method"], request["params"], action}, s.names)
+
         {:noreply,
-         update_session(state, id, &%{&1 | events: [{module, function, args} | &1.events]})}
-
-      _ ->
-        {:noreply, state}
+         %{s | background: Map.update(s.background, s.label, [arrival], &[arrival | &1])}}
     end
   end
 
-  def handle_info({:upstream, name, urls}, state),
-    do:
-      {:noreply, %{state | upstreams: Enum.reduce(urls, state.upstreams, &Map.put(&2, &1, name))}}
+  def handle_info({:client, pid, id, ingress, method, params, target, stamp}, s) do
+    client = %{
+      label: s.label,
+      pid: pid,
+      ingress: ingress,
+      method: method,
+      params: Encode.term(params, s.names),
+      target: Encode.term(target, s.names),
+      output: :none,
+      stamp: stamp
+    }
 
-  def handle_info({:arrival, name, transport, method, wire}, state) do
-    case Map.get(state.wires, wire) do
-      nil ->
-        {:noreply, state}
-
-      id ->
-        {:noreply,
-         update_session(state, id, &%{&1 | arrivals: [{name, transport, method} | &1.arrivals]})}
-    end
+    {:noreply, %{s | clients: Map.update(s.clients, id, [client], &(&1 ++ [client]))}}
   end
 
-  def handle_info(_message, state), do: {:noreply, state}
+  def handle_info({:received, id, output, _stamp}, s) do
+    clients =
+      Map.update(s.clients, id, [], fn calls ->
+        case Enum.split_while(calls, &(&1.output != :none)) do
+          {done, [call | rest]} -> done ++ [%{call | output: Encode.term(output, s.names)} | rest]
+          {done, []} -> done
+        end
+      end)
 
-  defp update_session(state, id, fun) do
-    case Map.fetch(state.sessions, id) do
-      {:ok, session} -> %{state | sessions: Map.put(state.sessions, id, fun.(session))}
-      :error -> state
-    end
+    {:noreply, %{s | clients: clients}}
   end
 
-  defp note_channel(state, %Lasso.RPC.Channel{instance_id: id, provider_id: provider})
-       when is_binary(id),
-       do: %{state | instances: Map.put(state.instances, id, provider)}
+  def handle_info({:value, term}, s),
+    do: {:noreply, %{s | values: Map.update(s.values, s.label, [term], &[term | &1])}}
 
-  defp note_channel(state, _term), do: state
+  def handle_info({:note, name}, s),
+    do: {:noreply, %{s | notes: Map.update(s.notes, name, 1, &(&1 + 1))}}
+
+  def handle_info(_message, s), do: {:noreply, s}
+
+  defp start_label(s, label),
+    do: %{
+      s
+      | label: label,
+        labels: Map.put_new(s.labels, label, :running),
+        names: Encode.label(s.names)
+    }
+
+  defp outcome(nil), do: :passed
+  defp outcome({:failed, _}), do: :failed
+  defp outcome({:invalid, _}), do: :invalid
+  defp outcome({:skipped, _}), do: :skipped
+  defp outcome({:excluded, _}), do: :excluded
+
+  defp open_session(s, pid, [_scope, _chain, method, params, opts], ts) do
+    id = s.next
+    session = Encode.session(s.label, pid, method, params, opts, ts, s.names)
+
+    %{
+      own(s, pid, id)
+      | stacks: Map.put(s.stacks, pid, [id]),
+        sessions: Map.put(s.sessions, id, session),
+        next: id + 1
+    }
+  end
+
+  defp own(s, pid, id), do: %{s | owners: Map.put(s.owners, pid, id)}
+
+  # A lease belongs to the session that acquired it, whichever process releases it.
+  defp session_of(s, _pid, {Lasso.Core.Transport.UpstreamAdmission, _, _}, [lease | _])
+       when is_map_key(s.leases, lease.token),
+       do: Map.fetch(s.leases, lease.token)
+
+  defp session_of(s, pid, _mfa, _args), do: Map.fetch(s.owners, pid)
+
+  defp note_channels(s, args),
+    do: %{s | names: Enum.reduce(args, s.names, &Encode.channel(&2, &1))}
+
+  defp hit(s, {module, function, args}) when is_list(args),
+    do: hit(s, {module, function, length(args)})
+
+  defp hit(s, mfa), do: %{s | hits: Map.update(s.hits, mfa, 1, &(&1 + 1))}
+
+  defp update(s, id, fun), do: %{s | sessions: Map.update!(s.sessions, id, fun)}
 end

@@ -431,7 +431,7 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
         }
       end)
 
-    suffix = System.unique_integer([:positive])
+    suffix = Lasso.Test.Harness.Unique.integer()
     a = Fleet.start!(self(), "lagging-a-#{suffix}")
     b = Fleet.start!(self(), "lagging-b-#{suffix}")
     script(a, :a, chain)
@@ -1069,7 +1069,7 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
       fleet,
       "eth_subscribe",
       [],
-      respond.(fn _, _ -> {:answer, "0x#{id}#{System.unique_integer([:positive])}"} end)
+      respond.(fn _, _ -> {:answer, "0x#{id}#{Lasso.Test.Harness.Unique.integer()}"} end)
     )
   end
 

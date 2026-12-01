@@ -1,127 +1,234 @@
 defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
-  Compares two recorded runs, test by test and session by session.
+  Compares two recordings exactly.
 
-  A difference is any test or scenario whose sessions disagree in the caller's answer, the
-  physical arrivals at the fake upstreams, or the ordered observation writes and releases.
-  Approved rulings are the only exceptions, each named and as narrow as the ruling.
+  Both recordings must run the same tests with the same results, and every trace point must
+  have fired in each. Within a test, sessions are matched by request identity: how the
+  client sent the request (or that the test called the pipeline directly), the method, its
+  parameters and request options. Sessions with the same identity are compared as a sorted
+  multiset, so independent clients may start in any order. Matched sessions must be equal
+  with `===` in what the client received, what the pipeline returned and every ledger stream.
+  Values a test records itself must be equal and in the same order.
 
-  Harness tests name their fake upstreams and profiles with a unique integer suffix, such as
-  `hang-1-315139`, and fake blocks carry a wall-clock `timestamp`, so a numeric suffix of three
-  or more digits and every block timestamp are dropped before comparing.
-
-  Given more than two runs, all but the last are runs of the same base build: a test whose
-  sessions differ between the first base run and any other is unstable in base, is listed as
-  such, and is left out when the first base run is compared with the last run. A test missing
-  from one base run is not evidence either way.
+  With `--coverage`, each recording must also reach every scenario in `@minimums`.
   """
 
-  @rulings []
+  @minimums [
+    recovery: 1,
+    head_policy: 1,
+    claim_peer: 1,
+    signed_bytes_once: 1,
+    caller_abandoned: 1,
+    ws_disconnect: 1,
+    slowed_census: 1,
+    slowed_decision: 1,
+    slowed_capacity: 1
+  ]
 
-  def main([left, right]) do
-    report(files(left, right))
+  def main(args) do
+    {coverage?, [left, right]} =
+      case args do
+        ["--coverage" | files] -> {true, files}
+        files -> {false, files}
+      end
+
+    {left, right} = {read(left), read(right)}
+
+    for {recording, which} <- [{left, "first"}, {right, "second"}],
+        do:
+          IO.puts(
+            "#{which}: build #{inspect(Map.get(recording, :build))}\n  #{summary(recording)}"
+          )
+
+    failures =
+      unfired(left, "first") ++
+        unfired(right, "second") ++
+        short(left, "first", coverage?) ++
+        short(right, "second", coverage?) ++
+        differences(left, right)
+
+    for failure <- failures, do: IO.puts(failure <> "\n")
+    IO.puts("#{length(failures)} differences")
+    if failures != [], do: System.halt(1)
   end
 
-  def main([base | [_, _ | _] = rest]) do
-    {again, [branch]} = Enum.split(rest, -1)
-    base = read(base)
+  def read(file), do: file |> File.read!() |> :erlang.binary_to_term()
 
-    unstable =
-      again
-      |> Enum.flat_map(&runs(base, read(&1)))
-      |> Enum.reject(fn {_label, detail} -> String.starts_with?(detail, "only in") end)
-      |> Enum.map(&elem(&1, 0))
-      |> Enum.uniq()
-      |> Enum.sort()
-
-    for label <- unstable, do: IO.puts("UNSTABLE IN BASE #{label}")
-    IO.puts("#{length(unstable)} tests unstable in base\n")
-
-    report(runs(Map.drop(base, unstable), Map.drop(read(branch), unstable)))
+  defp unfired(recording, which) do
+    for {{module, function, arity}, 0} <- recording.hits,
+        do: "TRACE POINT #{inspect(module)}.#{function}/#{arity} never ran in the #{which} run"
   end
 
-  defp report(differences) do
-    for {label, detail} <- differences do
-      IO.puts("DIFF #{label}\n#{detail}\n")
-    end
+  @doc "Counts each scenario the minimums ask for."
+  def counts(recording) do
+    sessions = recording.sessions |> Map.values() |> List.flatten()
+    notes = recording.notes
 
-    IO.puts("#{length(differences)} differences")
-    if differences != [], do: System.halt(1)
+    %{
+      sessions: length(sessions),
+      recovery: Enum.count(sessions, &emitted?(&1, [:lasso, :rpc, :null_recovery, :decision])),
+      head_policy: Enum.count(sessions, &(&1.facts[:head_policy] == true)),
+      claim_peer:
+        Enum.count(sessions, &match?({:done, outcome} when outcome != nil, &1.facts[:claim])),
+      signed_bytes_once: Enum.count(sessions, &(&1.facts[:classified_by] == :signed_bytes)),
+      caller_abandoned: Enum.count(sessions, &(&1.received == :abandoned)),
+      ws_disconnect:
+        Enum.count(
+          sessions,
+          &Enum.any?(Map.get(&1.ledger, :upstreams, []), fn e -> ws_disconnect?(e) end)
+        ),
+      slowed_census: Map.get(notes, {:slowed, [:lasso, :rpc, :claim_audit, :census]}, 0),
+      slowed_decision: Map.get(notes, {:slowed, [:lasso, :rpc, :claim_audit, :decision]}, 0),
+      slowed_capacity: Map.get(notes, {:slowed, [:lasso, :rpc, :upstream_capacity]}, 0),
+      background_arrivals: recording.background |> Map.values() |> List.flatten() |> length()
+    }
   end
 
-  def files(left, right),
-    do: runs(read(left), read(right))
+  defp emitted?(session, event) do
+    session.ledger
+    |> Map.values()
+    |> Enum.any?(fn events ->
+      Enum.any?(events, &match?({:telemetry, :execute, [^event | _]}, &1))
+    end)
+  end
 
-  defp read(file), do: file |> File.read!() |> :erlang.binary_to_term() |> normalized()
+  defp ws_disconnect?({:arrival, _, :ws, _, _, {:disconnect, _}}), do: true
+  defp ws_disconnect?(_event), do: false
 
-  defp normalized(binary) when is_binary(binary),
-    do: String.replace(binary, ~r/-\d{3,}$/, "")
+  defp summary(recording) do
+    labels = Enum.frequencies(Map.values(recording.labels))
+    silent = Enum.count(recording.labels, fn {label, _} -> recording.sessions[label] == nil end)
 
-  defp normalized(list) when is_list(list), do: Enum.map(list, &normalized/1)
+    "tests #{inspect(labels)}, #{silent} without a client session\n  reached #{inspect(counts(recording))}"
+  end
 
-  defp normalized(tuple) when is_tuple(tuple),
-    do: tuple |> Tuple.to_list() |> normalized() |> List.to_tuple()
+  defp short(_recording, _which, false), do: []
 
-  defp normalized(map) when is_map(map),
-    do:
-      Map.new(map, fn
-        {"timestamp", _value} -> {"timestamp", :timestamp}
-        {key, value} -> {normalized(key), normalized(value)}
-      end)
+  defp short(recording, which, true) do
+    counts = counts(recording)
 
-  defp normalized(other), do: other
+    for {name, minimum} <- @minimums,
+        counts[name] < minimum,
+        do: "COVERAGE #{which} run: #{name} reached #{counts[name]} times, below #{minimum}"
+  end
 
-  def runs(left, right) do
-    labels = Enum.sort(Enum.uniq(Map.keys(left) ++ Map.keys(right)))
+  defp differences(left, right) do
+    labels = Enum.sort(Enum.uniq(Map.keys(left.labels) ++ Map.keys(right.labels)))
 
     Enum.flat_map(labels, fn label ->
-      case {Map.get(left, label), Map.get(right, label)} do
-        {nil, _} -> [{label, "only in the second run"}]
-        {_, nil} -> [{label, "only in the first run"}]
-        {a, b} -> sessions(label, a, b)
+      case {Map.get(left.labels, label), Map.get(right.labels, label)} do
+        {nil, _} ->
+          ["DIFF #{label}\n  only in the second run"]
+
+        {_, nil} ->
+          ["DIFF #{label}\n  only in the first run"]
+
+        {a, b} when a != b ->
+          ["DIFF #{label}\n  test #{a} in the first run, #{b} in the second"]
+
+        _ ->
+          values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
+            background(
+              label,
+              Map.get(left.background, label, []),
+              Map.get(right.background, label, [])
+            ) ++
+            sessions(label, Map.get(left.sessions, label, []), Map.get(right.sessions, label, []))
       end
     end)
   end
-
-  defp sessions(label, left, right) when length(left) != length(right),
-    do: [{label, "#{length(left)} sessions against #{length(right)}\n" <> methods(left, right)}]
 
   defp sessions(label, left, right) do
-    left
-    |> Enum.zip(right)
-    |> Enum.with_index()
-    |> Enum.flat_map(fn {{a, b}, index} ->
-      case session(a, b) do
-        :same -> []
-        {:differs, detail} -> [{label, "session #{index} (#{a.method}): " <> detail}]
-      end
+    left = Enum.group_by(left, & &1.identity)
+    right = Enum.group_by(right, & &1.identity)
+
+    (Map.keys(left) ++ Map.keys(right))
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.flat_map(fn identity ->
+      a = left |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
+      b = right |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
+
+      if a === b,
+        do: [],
+        else: ["DIFF #{label}\n  request #{short(identity)}\n" <> detail(a, b)]
     end)
   end
 
-  defp methods(left, right),
-    do:
-      "  first: #{inspect(Enum.map(left, & &1.method))}\n  second: #{inspect(Enum.map(right, & &1.method))}"
+  defp values(_label, a, b) when a === b, do: []
 
-  defp session(a, b) do
-    if Enum.any?(@rulings, & &1.(a, b)) do
-      :same
-    else
-      [:answer, :arrivals, :writes]
-      |> Enum.find(&(Map.get(a, &1) != Map.get(b, &1)))
-      |> case do
-        nil -> :same
-        field -> {:differs, field(field, Map.get(a, field), Map.get(b, field))}
-      end
-    end
+  defp values(label, a, b) do
+    index = Enum.find_index(Enum.zip(a, b), fn {x, y} -> x !== y end) || min(length(a), length(b))
+
+    [
+      "DIFF #{label}\n  value #{index} (#{length(a)} against #{length(b)})\n" <>
+        leaves(Enum.at(a, index), Enum.at(b, index))
+    ]
   end
 
-  defp field(:answer, a, b), do: "answer\n  first: #{inspect(a)}\n  second: #{inspect(b)}"
+  defp background(_label, a, b) when a === b, do: []
 
-  defp field(field, a, b) do
-    index = Enum.find_index(Enum.zip(a, b), fn {x, y} -> x != y end) || min(length(a), length(b))
+  defp background(label, a, b) do
+    {only_a, only_b} = {a -- b, b -- a}
 
-    "#{field} from position #{index} (#{length(a)} against #{length(b)})\n" <>
-      "  first: #{inspect(Enum.slice(a, index, 3), limit: 40)}\n" <>
-      "  second: #{inspect(Enum.slice(b, index, 3), limit: 40)}"
+    [
+      "DIFF #{label}\n  arrivals no client sent: #{length(only_a)} only in the first run, " <>
+        "#{length(only_b)} only in the second\n" <>
+        "    first: #{inspect(Enum.take(only_a, 3), limit: 12, printable_limit: 80)}\n" <>
+        "    second: #{inspect(Enum.take(only_b, 3), limit: 12, printable_limit: 80)}"
+    ]
   end
+
+  defp detail(a, b) when length(a) != length(b),
+    do: "  #{length(a)} sessions against #{length(b)}"
+
+  defp detail(a, b) do
+    {x, y} = a |> Enum.zip(b) |> Enum.find(fn {x, y} -> x !== y end)
+    field = Enum.find([:received, :answer, :ledger, :facts], &(Map.get(x, &1) !== Map.get(y, &1)))
+    field(field, Map.get(x, field), Map.get(y, field))
+  end
+
+  defp field(:ledger, a, b) do
+    actor = Enum.find(Enum.uniq(Map.keys(a) ++ Map.keys(b)), &(Map.get(a, &1) !== Map.get(b, &1)))
+    {x, y} = {Map.get(a, actor, []), Map.get(b, actor, [])}
+    index = Enum.find_index(Enum.zip(x, y), fn {p, q} -> p !== q end) || min(length(x), length(y))
+
+    "  ledger of #{inspect(actor)} from position #{index} (#{length(x)} against #{length(y)})\n" <>
+      leaves(Enum.at(x, index), Enum.at(y, index))
+  end
+
+  defp field(field, a, b), do: "  #{field}\n" <> leaves(a, b)
+
+  defp leaves(a, b) do
+    a
+    |> paths(b, [])
+    |> Enum.take(6)
+    |> Enum.map_join("\n", fn {path, x, y} ->
+      "    at #{inspect(Enum.reverse(path), limit: 20)}\n" <>
+        "      first: #{inspect(x, limit: 30, printable_limit: 160)}\n" <>
+        "      second: #{inspect(y, limit: 30, printable_limit: 160)}"
+    end)
+  end
+
+  defp paths(a, b, _path) when a === b, do: []
+
+  defp paths(a, b, path) when is_map(a) and is_map(b) do
+    (Map.keys(a) ++ Map.keys(b))
+    |> Enum.uniq()
+    |> Enum.flat_map(&paths(Map.get(a, &1, :missing), Map.get(b, &1, :missing), [&1 | path]))
+  end
+
+  defp paths(a, b, path) when is_tuple(a) and is_tuple(b) and tuple_size(a) == tuple_size(b),
+    do: paths(Tuple.to_list(a), Tuple.to_list(b), path)
+
+  defp paths(a, b, path) when is_list(a) and is_list(b) and length(a) == length(b) do
+    a
+    |> Enum.zip(b)
+    |> Enum.with_index()
+    |> Enum.flat_map(fn {{x, y}, index} -> paths(x, y, [index | path]) end)
+  end
+
+  defp paths(a, b, path), do: [{path, a, b}]
+
+  defp short(identity), do: inspect(identity, limit: 12, printable_limit: 120)
 end

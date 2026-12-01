@@ -183,7 +183,7 @@ defmodule Lasso.Harness.DeferralBudgetTest do
 
   defp unique_address do
     "0x" <>
-      (System.unique_integer([:positive])
+      (Lasso.Test.Harness.Unique.integer()
        |> Integer.to_string(16)
        |> String.pad_leading(40, "0"))
   end

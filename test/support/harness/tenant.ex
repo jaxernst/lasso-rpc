@@ -8,7 +8,8 @@ defmodule Lasso.Test.Harness.Tenant do
   that field out of the provider entry, as if the operator never wrote it.
   """
   def open!(providers, opts \\ []) do
-    slug = "harness-#{System.unique_integer([:positive])}"
+    slug = "harness-#{Lasso.Test.Harness.Unique.integer()}"
+    Lasso.Test.Differential.Recorder.profile(slug)
     file = Path.join(System.fetch_env!("LASSO_PROFILES_DIR"), slug <> ".yml")
 
     config = configuration(providers, opts)

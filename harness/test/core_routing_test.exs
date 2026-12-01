@@ -26,7 +26,7 @@ defmodule Lasso.Test.Harness.CoreRoutingTest do
       assert [%{fleet: "primary", transport: :http}] = first_sends
 
       Fleet.script(primary, "eth_getBalance", [{:status, 503, [], "<html>unavailable</html>"}])
-      id = "core-#{System.unique_integer([:positive])}"
+      id = "core-#{Lasso.Test.Harness.Unique.integer()}"
 
       {response, sends} =
         Settle.closed(

@@ -1,14 +1,17 @@
 defmodule Lasso.Test.Harness.Rpc do
   @moduledoc "Real Finch HTTP and Mint WebSocket clients for harness surfaces."
   alias Lasso.RPC.Transport.WebSocket.Client
+  alias Lasso.Test.Differential.Recorder
 
   def call(credentials, method, params \\ [], opts \\ []) do
     id =
       Keyword.get_lazy(opts, :id, fn ->
-        "harness-request-#{System.unique_integer([:positive])}"
+        {test, count} = Lasso.Test.Harness.Unique.sequence({method, params})
+        "harness-request-#{test}-#{:erlang.phash2({method, params})}-#{count}"
       end)
 
     request = %{jsonrpc: "2.0", id: id, method: method, params: params}
+    Recorder.client(id, :http, method, params, target(credentials.rpc_url))
 
     {:ok, response} =
       Finch.build(
@@ -25,17 +28,24 @@ defmodule Lasso.Test.Harness.Rpc do
         {:error, _} -> response.body
       end
 
+    Recorder.received(id, {response.status, body})
     %{id: id, status: response.status, headers: response.headers, body: body}
+  end
+
+  defp target(url) do
+    uri = URI.parse(url)
+    {String.split(uri.path, "/"), URI.decode_query(uri.query || "")}
   end
 
   @doc "Opens a real Mint socket; frames arrive as {:rpc_frame, reference, frame}."
   def wire!(url) do
     reference = make_ref()
     {:ok, pid} = Client.start_link(url, __MODULE__.Capture, {self(), reference}, owner: self())
-    %{pid: pid, reference: reference}
+    %{pid: pid, reference: reference, url: url}
   end
 
   def send!(wire, method, params \\ [], id \\ 1) do
+    Recorder.client(id, :ws, method, params, target(wire.url))
     Client.cast(wire.pid, {:send, %{jsonrpc: "2.0", id: id, method: method, params: params}})
   end
 
@@ -47,6 +57,10 @@ defmodule Lasso.Test.Harness.Rpc do
     def handle_connect(_, owner), do: {:ok, owner}
 
     def handle_frame(frame, {pid, ref} = owner) do
+      with {:text, text} <- frame,
+           {:ok, %{"id" => id} = reply} when not is_nil(id) <- Jason.decode(text),
+           do: Recorder.received(id, reply)
+
       send(pid, {:rpc_frame, ref, frame})
       {:ok, owner}
     end

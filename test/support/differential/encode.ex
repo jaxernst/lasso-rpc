@@ -1,0 +1,349 @@
+defmodule Lasso.Test.Differential.Encode do
+  @moduledoc """
+  Encodes recorded values into terms two builds must agree on exactly.
+
+  Every field is kept, with three kinds of value renamed rather than compared raw, because no
+  two runs share them:
+
+    * readings of a clock (`@clock_fields`) are dropped;
+    * runtime counters (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded
+      in base64, as in attempt and wire identifiers) are named by the order the session first
+      saw each value, so equal stays equal and different stays different;
+    * identifiers a fixture creates are named by the fixture: a fake upstream by its name
+      without the unique suffix the test gave it, its URLs and instances by that name, a
+      profile by the order the test opened it in.
+
+  Processes are named by their relation to the request: the requesting process, and each
+  worker by its parent and the order the parent spawned it. A capacity lease is named by the
+  order the session acquired it; the shard holding it is not part of it. Processes outside
+  the request, such as a shared server, are all `:unrelated_process`. A port, or any other
+  value with no encoding, fails the recording.
+
+  A session's ledger keeps one stream per process, each in the order the runtime timestamped
+  it, and the stream of physical arrivals at the fake upstreams. Each lease release also
+  records how many of the session's arrivals came before it.
+  """
+
+  @clock_fields ~w(started_at_us deadline_us dispatched_at_ms dispatched_at_us
+                   reserved_at_us latency_ms duration duration_ms duration_us
+                   monotonic_time system_time received_at_ms completed_at_ms
+                   observed_at_ms plug_start_time io_duration_us elapsed_us
+                   end_to_end_latency_ms start_time upstream_end censoring_boundary_us
+                   emitted_at_us selection_latency_ms selection_start upstream_start
+                   selection_end lasso_overhead_ms upstream_latency_ms request_start_ms
+                   captured_at_ms)a
+
+  @counter_fields %{epoch: :epoch, circuit_epoch: :epoch, request_id: :request_id, id: :id}
+
+  @token ~r/g[0-9A-Za-z_-]{24,}/
+
+  @release {Lasso.Core.Transport.UpstreamAdmission, :release}
+
+  @doc "Field names whose values are clock readings."
+  def clock_fields, do: @clock_fields
+
+  def names, do: %{ids: %{}, canonical: %{}, profiles: 0}
+
+  @doc "Starts a test's own naming scope: profile ordinals and suffix collisions are per test."
+  def label(names), do: %{names | canonical: %{}, profiles: 0}
+
+  def upstream(names, raw, urls) do
+    {canonical, names} = canonical(names, String.replace(raw, ~r/-\d{3,}$/, ""), raw)
+
+    ids =
+      urls
+      |> Enum.reduce(names.ids, fn url, ids ->
+        uri = URI.parse(url)
+
+        ids
+        |> Map.put(url, {:url, canonical})
+        |> Map.put({String.to_existing_atom(uri.scheme), uri.host, uri.port}, {:url, canonical})
+      end)
+      |> Map.put(raw, {:upstream, canonical})
+
+    %{names | ids: ids}
+  end
+
+  def profile(names, slug) do
+    ordinal = names.profiles + 1
+    %{names | profiles: ordinal, ids: Map.put(names.ids, slug, {:profile, ordinal})}
+  end
+
+  def channel(names, %{instance_id: instance, provider_id: provider})
+      when is_binary(instance) and is_binary(provider) do
+    case Map.fetch(names.ids, provider) do
+      {:ok, {:upstream, canonical}} ->
+        %{names | ids: Map.put(names.ids, instance, {:instance, canonical})}
+
+      _ ->
+        names
+    end
+  end
+
+  def channel(names, _term), do: names
+
+  defp canonical(names, base, raw) do
+    case Map.fetch(names.canonical, base) do
+      {:ok, ^raw} -> {base, names}
+      {:ok, _other} -> canonical(names, base <> "'", raw)
+      :error -> {base, %{names | canonical: Map.put(names.canonical, base, raw)}}
+    end
+  end
+
+  def session(label, pid, method, params, opts, stamp, names) do
+    session = %{
+      label: label,
+      client?: opts.request_origin == :client,
+      jsonrpc_id: opts.jsonrpc_id,
+      method: method,
+      stamp: stamp,
+      pids: %{pid => :requester},
+      children: %{},
+      refs: %{},
+      ordinals: %{},
+      leases: 0,
+      ledger: [],
+      answer: :unfinished,
+      facts: %{}
+    }
+
+    {request, session} =
+      encode({params, %{transport: opts.transport, strategy: opts.strategy}}, session, names)
+
+    Map.put(session, :request, request)
+  end
+
+  def worker(session, parent, child) do
+    parent = Map.fetch!(session.pids, parent)
+    ordinal = Map.get(session.children, parent, 0) + 1
+
+    %{
+      session
+      | children: Map.put(session.children, parent, ordinal),
+        pids: Map.put(session.pids, child, {parent, ordinal})
+    }
+  end
+
+  def lease(session, pid, lease, stamp) do
+    ordinal = session.leases + 1
+    refs = Map.put(session.refs, lease.token, {:lease, ordinal})
+    entry = {stamp, actor(session, pid), {:lease, ordinal}}
+    %{session | leases: ordinal, refs: refs, ledger: [entry | session.ledger]}
+  end
+
+  def event(session, pid, event, stamp, names) do
+    {encoded, session} = encode(event, session, names)
+    %{session | ledger: [{stamp, actor(session, pid), encoded} | session.ledger]}
+  end
+
+  def arrival(session, arrival, stamp, names) do
+    {encoded, session} = encode(arrival, session, names)
+    %{session | ledger: [{stamp, :upstreams, encoded} | session.ledger]}
+  end
+
+  defp actor(session, pid), do: Map.get(session.pids, pid, :unrelated_process)
+
+  def answer(session, :return_from, {status, response, ctx}, names) do
+    {encoded, session} = encode({status, response}, session, names)
+    %{session | answer: encoded, facts: facts(ctx)}
+  end
+
+  def answer(session, :exception_from, {class, reason}, names) do
+    {encoded, session} = encode({:raised, class, reason}, session, names)
+    %{session | answer: encoded}
+  end
+
+  defp facts(ctx) when is_map(ctx) do
+    %{
+      head_policy: Map.get(ctx, :head_policy) != nil,
+      claim: claim(Map.get(ctx, :claim_audit)),
+      classified_by: ctx |> Map.get(:execution_envelope, %{}) |> classified_by()
+    }
+  end
+
+  defp facts(_ctx), do: %{}
+
+  defp claim(%{status: status, outcome: outcome}), do: {status, outcome}
+  defp claim(_state), do: nil
+
+  defp classified_by(%{classified_by: classified_by}), do: classified_by
+  defp classified_by(_envelope), do: nil
+
+  @doc "The finished record of a session, joined with the client call that made it."
+  def finish(session, clients) do
+    client = client(session, clients)
+    ledger = Enum.sort(session.ledger)
+    arrivals = for {stamp, :upstreams, _} <- ledger, do: stamp
+
+    streams =
+      ledger
+      |> Enum.map(fn {stamp, actor, event} -> {actor, ordered(event, stamp, arrivals)} end)
+      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
+
+    %{
+      label: session.label,
+      identity: identity(session, client),
+      received: if(client, do: client.output, else: :not_a_client_call),
+      answer: session.answer,
+      ledger: streams,
+      facts: session.facts
+    }
+  end
+
+  defp ordered({module, :release, _args} = event, stamp, arrivals)
+       when {module, :release} == @release,
+       do: {event, arrivals_before: Enum.count(arrivals, &(&1 < stamp))}
+
+  defp ordered(event, _stamp, _arrivals), do: event
+
+  defp client(%{jsonrpc_id: nil}, _clients), do: nil
+
+  defp client(session, clients) do
+    clients
+    |> Map.get(session.jsonrpc_id, [])
+    |> Enum.filter(&(&1.label == session.label and &1.method == session.method))
+    |> Enum.min_by(&abs(elem(&1.stamp, 0) - elem(session.stamp, 0)), fn -> nil end)
+  end
+
+  defp identity(session, nil), do: {:direct, session.method, session.request}
+
+  defp identity(session, client),
+    do: {client.ingress, client.target, session.method, session.request}
+
+  @doc "Encodes a value outside any session."
+  def term(value, names) do
+    {encoded, _session} = encode(value, %{pids: %{}, refs: %{}, ordinals: %{}}, names)
+    encoded
+  end
+
+  defp encode(value, session, names) when is_binary(value) do
+    case Map.fetch(names.ids, value) do
+      {:ok, name} -> {name, session}
+      :error -> tokens(value, session)
+    end
+  end
+
+  defp encode(value, session, _names)
+       when is_atom(value) or is_number(value) or is_bitstring(value),
+       do: {value, session}
+
+  defp encode({_, _, _} = value, session, names) when is_map_key(names.ids, value),
+    do: {Map.fetch!(names.ids, value), session}
+
+  defp encode(%Lasso.Core.Transport.UpstreamAdmission.Lease{token: token}, session, names),
+    do: encode(token, session, names)
+
+  defp encode(value, session, _names) when is_pid(value),
+    do: {Map.get(session.pids, value, :unrelated_process), session}
+
+  defp encode(value, session, _names) when is_reference(value) do
+    case Map.fetch(session.refs, value) do
+      {:ok, name} ->
+        {name, session}
+
+      :error ->
+        name = {:ref, map_size(session.refs) + 1}
+        {name, %{session | refs: Map.put(session.refs, value, name)}}
+    end
+  end
+
+  defp encode(value, session, _names) when is_function(value) do
+    info = Function.info(value)
+
+    case info[:type] do
+      :external -> {{:fun, info[:module], info[:name], info[:arity]}, session}
+      :local -> {{:fun, info[:module], info[:arity]}, session}
+    end
+  end
+
+  defp encode(value, session, names) when is_list(value),
+    do: encode_list(value, session, names, [])
+
+  defp encode(value, session, names) when is_tuple(value) do
+    {items, session} = encode(Tuple.to_list(value), session, names)
+    {List.to_tuple(items), session}
+  end
+
+  defp encode(%{__struct__: module} = value, session, names) when is_atom(module) do
+    {fields, session} = encode(Map.from_struct(value), session, names)
+    {{:struct, module, fields}, session}
+  end
+
+  defp encode(value, session, names) when is_map(value) do
+    value
+    |> Enum.reject(fn {key, _} -> key in @clock_fields end)
+    |> Enum.sort()
+    |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
+      {encoded_key, session} = encode(key, session, names)
+      {item, session} = field(key, item, session, names)
+      {Map.put(map, encoded_key, item), session}
+    end)
+  end
+
+  defp encode(value, _session, _names),
+    do: raise(ArgumentError, "the differential cannot encode #{inspect(value)}")
+
+  defp field(key, value, session, names)
+       when is_map_key(@counter_fields, key) and (is_integer(value) or is_binary(value)),
+       do: ordinal(Map.fetch!(@counter_fields, key), value, session, names)
+
+  # A transport answers `{:ok | :error, value, io_latency_ms}`; the latency is a clock reading.
+  defp field(:result, {status, value, latency_ms}, session, names)
+       when status in [:ok, :error] and is_integer(latency_ms) do
+    {value, session} = encode(value, session, names)
+    {{status, value, :io_latency_ms}, session}
+  end
+
+  defp field(_key, value, session, names), do: encode(value, session, names)
+
+  defp ordinal(domain, value, session, names) do
+    with :error <- Map.fetch(names.ids, value),
+         :error <- Map.fetch(session.ordinals, {domain, value}) do
+      name = {domain, Enum.count(session.ordinals, fn {{d, _}, _} -> d == domain end) + 1}
+      {name, %{session | ordinals: Map.put(session.ordinals, {domain, value}, name)}}
+    else
+      {:ok, name} -> {name, session}
+    end
+  end
+
+  defp tokens(value, session) do
+    if String.valid?(value) and Regex.match?(@token, value) do
+      {parts, session} =
+        @token
+        |> Regex.split(value, include_captures: true)
+        |> Enum.map_reduce(session, fn part, session ->
+          if Regex.match?(@token, part) do
+            {{:token, n}, session} = ordinal(:token, part, session, %{ids: %{}})
+            {"<token #{n}>", session}
+          else
+            {part, session}
+          end
+        end)
+
+      {Enum.join(parts), session}
+    else
+      {value, session}
+    end
+  end
+
+  defp encode_list([], session, _names, acc), do: {Enum.reverse(acc), session}
+
+  defp encode_list([{key, _} | rest], session, names, acc) when key in @clock_fields,
+    do: encode_list(rest, session, names, acc)
+
+  defp encode_list([{key, value} | rest], session, names, acc)
+       when is_map_key(@counter_fields, key) do
+    {value, session} = field(key, value, session, names)
+    encode_list(rest, session, names, [{key, value} | acc])
+  end
+
+  defp encode_list([item | rest], session, names, acc) do
+    {item, session} = encode(item, session, names)
+    encode_list(rest, session, names, [item | acc])
+  end
+
+  defp encode_list(tail, session, names, acc) do
+    {tail, session} = encode(tail, session, names)
+    {Enum.reverse(acc) ++ tail, session}
+  end
+end

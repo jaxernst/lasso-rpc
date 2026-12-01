@@ -109,13 +109,13 @@ defmodule Lasso.Harness.RequestBudgetTest do
 
   defp unique_address do
     "0x" <>
-      (System.unique_integer([:positive])
+      (Lasso.Test.Harness.Unique.integer()
        |> Integer.to_string(16)
        |> String.pad_leading(40, "0"))
   end
 
   defp with_tenant(scenario) do
-    fleet = Fleet.start!(self(), "budget-#{System.unique_integer([:positive])}")
+    fleet = Fleet.start!(self(), "budget-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       scenario.([fleet])

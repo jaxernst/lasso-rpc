@@ -1,6 +1,6 @@
 defmodule Lasso.Test.Harness.Fleet do
   @moduledoc """
-  Real port-0 HTTP/WS upstreams with per-method action queues and an owned ledger.
+  Real loopback HTTP/WS upstreams with per-method action queues and an owned ledger.
 
   `drain/1` acknowledges all requests recorded before its reply; it does not wait
   for held responses or predict future sends. Retire the tenant before `stop/1`.
@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.Fleet do
   """
   use GenServer
 
-  @doc "Starts one owned HTTP/WS upstream on loopback port 0."
+  @doc "Starts one owned HTTP/WS upstream on loopback."
   def start!(owner, name) do
     {:ok, pid} = GenServer.start(__MODULE__, {owner, name})
     GenServer.call(pid, :endpoint)
@@ -38,10 +38,7 @@ defmodule Lasso.Test.Harness.Fleet do
   def init({owner, name}) do
     ref = {__MODULE__, make_ref()}
 
-    {:ok, _} =
-      :cowboy.start_clear(ref, %{socket_opts: [ip: {127, 0, 0, 1}, port: 0]}, %{
-        env: %{dispatch: :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])}
-      })
+    {:ok, _} = listen(ref)
 
     endpoint = %{
       pid: self(),
@@ -63,6 +60,26 @@ defmodule Lasso.Test.Harness.Fleet do
        calls: [],
        holds: %{}
      }}
+  end
+
+  defp listen(ref) do
+    options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port()]}
+    dispatch = :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])
+
+    case :cowboy.start_clear(ref, options, %{env: %{dispatch: dispatch}}) do
+      {:error, :eaddrinuse} -> listen(ref)
+      started -> started
+    end
+  end
+
+  # Under the trace differential every run must see the same URLs, so upstreams take ports in
+  # turn from the block the run was given instead of port 0, skipping one still held by an
+  # upstream a longer-lived owner started.
+  defp port do
+    case System.get_env("LASSO_DIFF_PORTS") do
+      nil -> 0
+      base -> String.to_integer(base) + rem(Lasso.Test.Harness.Unique.run_count(:port), 499)
+    end
   end
 
   @impl true
@@ -135,7 +152,7 @@ defmodule Lasso.Test.Harness.Fleet do
         other -> other
       end
 
-    Lasso.Test.Differential.Recorder.arrival(s.name, transport, request)
+    Lasso.Test.Differential.Recorder.arrival(s.name, transport, request, action)
     report = %{fleet: s.name, transport: transport, request: request, action: action}
     report = if transport == :ws, do: Map.put(report, :connection, pid), else: report
     send(s.owner, {:fleet, self(), report})

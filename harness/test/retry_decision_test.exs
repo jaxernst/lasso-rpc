@@ -140,7 +140,7 @@ defmodule Lasso.Test.Harness.RetryDecisionTest do
   test "pruned-state refusals at the current head spend three sends and never reach the archive" do
     fleets =
       for name <- ["full-a", "full-b", "full-c", "archive"],
-          do: Fleet.start!(self(), "#{name}-#{System.unique_integer([:positive])}")
+          do: Fleet.start!(self(), "#{name}-#{Lasso.Test.Harness.Unique.integer()}")
 
     {full_nodes, [archive]} = Enum.split(fleets, 3)
 

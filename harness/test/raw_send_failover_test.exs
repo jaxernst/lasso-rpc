@@ -304,7 +304,7 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
 
   defp submit(tenant, fleets, transport \\ :http, receive_ms \\ 5_000) do
     cursors = Enum.map(fleets, &length(Fleet.drain(&1)))
-    id = "signed-transaction-#{System.unique_integer([:positive])}"
+    id = "signed-transaction-#{Lasso.Test.Harness.Unique.integer()}"
 
     {body, sends} =
       Settle.closed(

@@ -251,11 +251,11 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
   end
 
   defp with_logs_world(peer_heads \\ [@peer_head], scenario) do
-    primary = Fleet.start!(self(), "small-budget-logs-#{System.unique_integer([:positive])}")
+    primary = Fleet.start!(self(), "small-budget-logs-#{Lasso.Test.Harness.Unique.integer()}")
 
     peers =
       for head <- peer_heads do
-        peer = Fleet.start!(self(), "public-peer-#{System.unique_integer([:positive])}")
+        peer = Fleet.start!(self(), "public-peer-#{Lasso.Test.Harness.Unique.integer()}")
         Fleet.script(peer, "eth_blockNumber", [], {:answer, hex(head)})
         Fleet.script(peer, "eth_getLogs", [], {:respond, &peer_logs(&1, head)})
         peer
@@ -332,7 +332,7 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
   defp served?(tenant, fleets) do
     params = [
       "0x" <>
-        (System.unique_integer([:positive])
+        (Lasso.Test.Harness.Unique.integer()
          |> Integer.to_string(16)
          |> String.pad_leading(40, "0")),
       "latest"
@@ -360,7 +360,7 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
   defp with_fleets(count, scenario) do
     fleets =
       for n <- 1..count,
-          do: Fleet.start!(self(), "small-budget-#{n}-#{System.unique_integer([:positive])}")
+          do: Fleet.start!(self(), "small-budget-#{n}-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       scenario.(fleets)

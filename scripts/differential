@@ -1,72 +1,86 @@
 #!/usr/bin/env bash
 # Trace differential between two builds of the application.
 #
-#   scripts/differential build NAME REV [PATCH]   compile REV's lib/ (or the working tree's, with
-#                                                  REV=worktree), optionally patched, into
-#                                                  _build/differential/NAME
-#   scripts/differential run NAME TRACE [ARGS]    run harness tests with NAME's modules loaded
-#                                                  (NAME=branch uses this build) and record TRACE
-#   scripts/differential compare TRACE TRACE      list every difference between two recordings
-#   scripts/differential compare BASE BASE... TRACE
-#                                                  the same, leaving out tests whose base
-#                                                  recordings already differ among themselves
+#   scripts/differential build NAME REV [PATCH]  build REV (or the working tree, with REV=worktree),
+#                                                 optionally patched, with the forced orders in
+#                                                 test/support/differential/orders, as its own application in
+#                                                 _build/differential/NAME, with this checkout's
+#                                                 test support and harness
+#   scripts/differential run NAME TRACE [ARGS]   run harness tests in NAME's build, recording TRACE
+#   scripts/differential compare [--coverage] TRACE TRACE
+#                                                 list every difference between two recordings;
+#                                                 --coverage also enforces the scenario minimums
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=_build/differential
+sources="lib config mix.exs mix.lock tools priv"
 
 build() {
-  local name=$1 rev=$2 patch=${3:-}
-  local out=$root/$name tree=$root/$name/tree
-  rm -rf "$out"
-  mkdir -p "$tree/_build/test/lib" "$out/ebin" "$out/consolidated"
+  local name=$1 rev=$2 patch=${3:-} identity
+  local tree=$root/$name
+  rm -rf "$tree"
+  mkdir -p "$tree/_build/test/lib" "$tree/test"
   if [ "$rev" = worktree ]; then
-    cp -R lib config "$tree/"
+    # shellcheck disable=SC2086
+    cp -R $sources "$tree/"
+    # shellcheck disable=SC2086
+    identity="worktree at $(git rev-parse --short HEAD), changes $(git diff HEAD -- $sources | shasum | cut -c1-12)"
   else
-    git archive "$rev" lib config | tar -x -C "$tree"
+    # shellcheck disable=SC2086
+    git archive "$rev" $sources | tar -x -C "$tree"
+    identity="$(git rev-parse --short "$rev")"
   fi
-  cp -R mix.exs mix.lock tools priv "$tree/"
-  mkdir -p "$tree/test"
+  # Where the application truly races, each patch in orders/ forces one order, the same in
+  # every build compared.
+  for order in test/support/differential/orders/*.patch; do
+    patch -s -d "$tree" -p1 < "$order"
+  done
+  if [ -n "$patch" ]; then
+    patch -s -d "$tree" -p1 < "$patch"
+    identity="$identity with $(basename "$patch") $(shasum < "$patch" | cut -c1-12)"
+  fi
   cp -R test/support "$tree/test/"
-  if [ -n "$patch" ]; then patch -s -d "$tree" -p1 < "$patch"; fi
+  cp -R harness "$tree/"
   cp -c -R deps "$tree/deps"
   for dep in _build/test/lib/*; do
     [ "$(basename "$dep")" = lasso ] || cp -c -R "$dep" "$tree/_build/test/lib/"
   done
   (cd "$tree" && MIX_ENV=test mix compile >/dev/null)
-  elixir -e '
-    [ebin, lib, out] = System.argv()
-    for beam <- Path.wildcard(Path.join(ebin, "*.beam")) do
-      {:ok, {_, [compile_info: info]}} = :beam_lib.chunks(String.to_charlist(beam), [:compile_info])
-      if String.starts_with?(to_string(info[:source]), lib), do: File.cp!(beam, Path.join(out, Path.basename(beam)))
-    end
-  ' "$tree/_build/test/lib/lasso/ebin" "$(cd "$tree" && pwd -P)/lib/" "$out/ebin"
-  cp "$tree"/_build/test/lib/lasso/consolidated/*.beam "$out/consolidated/"
-  rm -rf "$tree"
-  echo "$name: $(ls "$out/ebin" | wc -l | tr -d ' ') modules"
+  echo "$identity" > "$tree/BUILD"
+  echo "$name: $identity"
 }
 
 run() {
   local name=$1 trace=$2
   shift 2
-  local scratch=$root/run-$$
+  local tree=$root/$name
+  [ -f "$tree/BUILD" ] || { echo "no finished build named $name" >&2; return 2; }
+  mkdir -p "$(dirname "$trace")"
+  trace="$(cd "$(dirname "$trace")" && pwd -P)/$(basename "$trace")"
+  local scratch
+  scratch="$(pwd -P)/$root/run-$$"
   rm -rf "$scratch"
   mkdir -p "$scratch/profiles"
   cp test/support/profiles/*.yml "$scratch/profiles/"
+  # The endpoint takes the first port of a free block and the fake upstreams the 499 after it,
+  # so two runs started at once do not share ports.
   local port
   port=$(python3 -c '
 import socket
-for port in range(57000, 58000):
+for start in (57000, 57500):
     s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:
-        s.bind(("127.0.0.1", port)); print(port); break
+        s.bind(("127.0.0.1", start)); print(start); break
     except OSError:
         pass
     finally:
         s.close()')
-  local variant=""
-  [ "$name" = branch ] || variant="$(pwd -P)/$root/$name"
-  LASSO_DIFF_VARIANT=$variant LASSO_DIFF_TRACE=$trace LASSO_PROFILES_DIR="$(pwd -P)/$scratch/profiles" \
-    LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port mix test --no-start "$@" || status=$?
+  [ -n "$port" ] || { echo "no free port block" >&2; return 2; }
+  (cd "$tree" && LASSO_DIFF_BUILD="$(cat BUILD)" LASSO_DIFF_TRACE="$trace" \
+    LASSO_PROFILES_DIR="$scratch/profiles" LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port \
+    LASSO_DIFF_PORTS=$((port + 1)) \
+    mix test --no-start --seed 0 "$@") || status=$?
   rm -rf "$scratch"
   return "${status:-0}"
 }
@@ -81,5 +95,5 @@ case "$command" in
   build) build "$@" ;;
   run) run "$@" ;;
   compare) compare "$@" ;;
-  *) sed -n '2,10p' "$0"; exit 2 ;;
+  *) sed -n '2,12p' "$0"; exit 2 ;;
 esac
