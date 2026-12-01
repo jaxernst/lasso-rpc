@@ -87,31 +87,42 @@ defmodule Lasso.Test.Harness.Fleet do
   end
 
   defp listen(ref) do
-    {port, path} = address()
-    options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port]}
+    {ports, path} = address()
     dispatch = :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])
 
-    case :cowboy.start_clear(ref, options, %{env: %{dispatch: dispatch}}) do
-      {:error, :eaddrinuse} -> listen(ref)
+    ports
+    |> Enum.reduce_while({:error, :eaddrinuse}, fn port, _ ->
+      options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port]}
+
+      case :cowboy.start_clear(ref, options, %{env: %{dispatch: dispatch}}) do
+        {:error, :eaddrinuse} = busy -> {:cont, busy}
+        started -> {:halt, started}
+      end
+    end)
+    |> case do
       {:ok, listener} -> {:ok, listener, path}
       error -> error
     end
   end
 
   # Under the trace differential every run must see the same URLs, so upstreams take ports in
-  # turn from the block the run was given instead of port 0, skipping one still held by an
-  # upstream a longer-lived owner started. Each test starts at its own offset, so a test that
-  # starts more or fewer upstreams leaves the ports of the tests after it alone. Ports repeat
-  # across tests, so the path names the test and upstream: the node keys breaker and learned
-  # state by URL, and a later test must not inherit an earlier one's.
+  # turn from the block the run was given instead of port 0. Each test starts at its own
+  # offset, so a test that starts more or fewer upstreams leaves the ports of the tests after
+  # it alone. A port another process holds is skipped for the next one; the path keeps the
+  # upstream's draw, and the recording names the port by the upstream, so a skip changes
+  # nothing two runs compare. Ports repeat across tests, so the path names the test and
+  # upstream: the node keys breaker and learned state by URL, and a later test must not
+  # inherit an earlier one's.
   defp address do
     case System.get_env("LASSO_DIFF_PORTS") do
       nil ->
-        {0, ""}
+        {[0], ""}
 
       base ->
+        base = String.to_integer(base)
         {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
-        {String.to_integer(base) + rem(test * 16 + count, 499), "/u#{test}-#{count}"}
+        first = test * 16 + count
+        {Enum.map(0..498, &(base + rem(first + &1, 499))), "/u#{test}-#{count}"}
     end
   end
 

@@ -1,7 +1,7 @@
 defmodule Lasso.Test.Harness.SendCutoffRaceTest do
   use ExUnit.Case, async: false
   alias Lasso.Core.Transport.AttemptProtocol
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-failover-2"]
@@ -177,9 +177,12 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
         Fleet.script(first, @method, [], {:respond, fn _ -> {:hold, make_ref()} end})
         Fleet.script(second, @method, [], {:answer, "0x1"})
         cursors = Enum.map(fleets, &length(Fleet.drain(&1)))
+        accepted = Settle.listen([:lasso, :upstream_admission, :accepted])
+        released = Settle.listen([:lasso, :upstream_admission, :released])
         body = submit(path, tenant, fleets, hold)
         # An attempt cut off before its adapter wrote may still write afterwards.
         Process.sleep(300)
+        leases_returned(tenant, first, accepted, released)
 
         sends =
           Enum.zip(fleets, cursors)
@@ -193,6 +196,34 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
       end
     after
       Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  # The held upstream never answers, so an attempt granted a lease on it ends on its own
+  # timer. Teardown waits for every such lease to come back, so none is reclaimed by the
+  # tenant closing instead.
+  defp leases_returned(tenant, fleet, accepted, released) do
+    instance = instance(tenant, fleet)
+    granted = granted(accepted, instance, 0)
+    Settle.unlisten(accepted)
+
+    for _ <- 1..granted//1,
+        do: Settle.event(released, &(&1.upstream_instance_id == instance))
+
+    Settle.unlisten(released)
+  end
+
+  defp granted(%{id: ref} = listener, instance, n) do
+    receive do
+      # A request budget's admission is reported as accepted too, with its reason.
+      {:surface, ^ref, _event, _measurements, %{upstream_instance_id: ^instance} = metadata}
+      when not is_map_key(metadata, :reason) ->
+        granted(listener, instance, n + 1)
+
+      {:surface, ^ref, _event, _measurements, _metadata} ->
+        granted(listener, instance, n)
+    after
+      0 -> n
     end
   end
 

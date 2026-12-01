@@ -31,6 +31,12 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
       slow_writer: {[:lasso, :rpc, :upstream_capacity], 50},
       actions: [[{:status, 429, [], "Too Many Requests"}], [{:answer, "0x10"}]]
     },
+    "a route that rejects its credential fails over" => %{
+      kind: :read,
+      timeout_ms: 1_000,
+      slow_writer: nil,
+      actions: [[{:status, 401, [], "unauthorized"}], [{:answer, "0x10"}]]
+    },
     "a deadline shorter than one attempt sends nothing" => %{
       kind: :read,
       timeout_ms: 20,

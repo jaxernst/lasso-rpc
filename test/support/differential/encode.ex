@@ -15,7 +15,8 @@ defmodule Lasso.Test.Differential.Encode do
     * identifiers a fixture creates are named by the fixture: a fake upstream by its name
       without the unique suffix the test gave it, its URLs and instances by that name, a
       profile by the order the test opened it in, and a reading of the fixture's own clock
-      as `:fixture_clock`.
+      as `:fixture_clock`. An upstream's port is named with its URL wherever a value carries
+      it as an origin, since a port another process holds moves the upstream to the next.
 
   Processes are named by their relation to the request: the requesting process, and each
   worker by its parent and the order the parent spawned it. A capacity lease is named by the
@@ -121,6 +122,19 @@ defmodule Lasso.Test.Differential.Encode do
   end
 
   def channel(names, _term), do: names
+
+  @doc "Names every route instance a value carries beside its provider, at any depth."
+  def channels(names, %{__struct__: _} = value), do: channels(names, Map.from_struct(value))
+
+  def channels(names, value) when is_map(value),
+    do: value |> Map.values() |> Enum.reduce(channel(names, value), &channels(&2, &1))
+
+  def channels(names, [head | tail]), do: names |> channels(head) |> channels(tail)
+
+  def channels(names, value) when is_tuple(value),
+    do: value |> Tuple.to_list() |> Enum.reduce(names, &channels(&2, &1))
+
+  def channels(names, _value), do: names
 
   defp canonical(names, base, raw) do
     case Map.fetch(names.canonical, base) do
@@ -276,6 +290,14 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(%Lasso.Core.Transport.UpstreamAdmission.Lease{token: token}, session, names),
     do: encode(token, session, names)
 
+  # A fixture's origin, as in a prepared request: its port is named by the upstream, as its URL
+  # is, since a port another process holds moves the upstream to the next one.
+  defp encode(%{scheme: scheme, host: host, port: port} = value, session, names)
+       when is_map_key(names.ids, {scheme, host, port}) do
+    {encoded, session} = encode(Map.delete(value, :port), session, names)
+    {put_field(encoded, :port, Map.fetch!(names.ids, {scheme, host, port})), session}
+  end
+
   defp encode(value, session, _names) when is_pid(value),
     do: {Map.get(session.pids, value, :unrelated_process), session}
 
@@ -351,6 +373,11 @@ defmodule Lasso.Test.Differential.Encode do
        do: %{map | "retry_after_ms" => :clock_reading}
 
   defp retry_advice(map), do: map
+
+  defp put_field({:struct, module, fields}, key, value),
+    do: {:struct, module, Map.put(fields, key, value)}
+
+  defp put_field(fields, key, value), do: Map.put(fields, key, value)
 
   defp advised_in(message),
     do: Regex.replace(~r/Retry after \d+s\./, message, "Retry after <clock reading>.")

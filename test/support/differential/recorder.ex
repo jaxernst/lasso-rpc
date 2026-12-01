@@ -449,7 +449,7 @@ defmodule Lasso.Test.Differential.Recorder do
   defp session_of(s, pid, _mfa, _args), do: Map.fetch(s.owners, pid)
 
   defp note_channels(s, args),
-    do: %{s | names: Enum.reduce(args, s.names, &Encode.channel(&2, &1))}
+    do: %{s | names: Encode.channels(s.names, args)}
 
   defp hit(s, {module, function, args}) when is_list(args),
     do: hit(s, {module, function, length(args)})

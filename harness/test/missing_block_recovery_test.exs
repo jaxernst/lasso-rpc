@@ -152,10 +152,12 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   # no round has polled for the 50 blocks of credit it needs. The second peer, polled in
   # those rounds alone, is then credited past `height` too, so the laggard going first for
   # `height` shows its own credit reaches it. No head read lands between the two reads. Under
-  # the trace differential the reads come once, 200 ms after the laggard's credit reaches
-  # `height` even if its head was observed at `observed_by`.
+  # the trace differential the reads come once, 600 ms after the laggard's credit reaches
+  # `height` even if its head was observed at `observed_by`. The laggard's credited head is
+  # then 30 blocks or more past the client's, outside the 20-block band however long the
+  # requests take, so whether the head comparison counts it in agreement never varies.
   defp credited!(tenant, fleets, laggard, height, observed_by) do
-    credited_at = observed_by + (height - @behind) * 20 + 200
+    credited_at = observed_by + (height - @behind) * 20 + 600
 
     Settle.at("the laggard's credit reaches block #{height}", credited_at, fn ->
       head_reads = head_reads(fleets)
