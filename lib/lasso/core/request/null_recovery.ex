@@ -30,22 +30,19 @@ defmodule Lasso.RPC.NullRecovery do
   @spec assess(map(), Channel.t(), term(), HeadSuitability.t() | nil) ::
           :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), MapSet.t()}
   def assess(ctx, %Channel{} = channel, result, head) do
-    answer = if match?(%Success{}, result), do: {:ok, result}, else: {:error, result}
-
-    case Recovery.assess(
-           ctx.opts.request_origin,
-           not is_nil(ctx.head_policy),
-           not is_nil(ctx.null_recovery),
-           ctx.method,
-           MissingBlock.core_height(ctx),
-           MissingBlock.core_answer(ctx.method, answer),
-           MissingBlock.core_head(head),
-           MissingBlock.route(channel)
-         ) do
+    case MissingBlock.recovery(&Recovery.assess/1, %{}, ctx, answer(result), head, channel) do
       {:recover, height, routes} -> {:recover, height, MapSet.new(routes)}
       other -> other
     end
   end
+
+  @doc "The method-specific missing-answer predicate."
+  @spec missing?(map(), term(), HeadSuitability.t() | nil, Channel.t()) :: boolean()
+  def missing?(ctx, result, head, channel),
+    do: MissingBlock.recovery(&Recovery.missing/1, %{}, ctx, answer(result), head, channel)
+
+  defp answer(%Success{} = result), do: {:ok, result}
+  defp answer(result), do: {:error, result}
 
   @doc "Whether the held error still owns its response bytes during retry setup."
   @spec holds_original?(map(), term()) :: boolean()
@@ -75,7 +72,14 @@ defmodule Lasso.RPC.NullRecovery do
 
   @doc "Spends the extra send and keeps a return margin inside the request deadline."
   @spec reserve(ExecutionEnvelope.t()) :: ExecutionEnvelope.t()
-  def reserve(%ExecutionEnvelope{} = envelope), do: Recovery.reserve(envelope)
+  def reserve(%ExecutionEnvelope{} = envelope) do
+    {:ok, envelope} = ExecutionEnvelope.spend_extra_send(envelope)
+
+    ExecutionEnvelope.cap_deadline(
+      envelope,
+      envelope.deadline_us - Recovery.return_margin_ms() * 1_000
+    )
+  end
 
   @doc "Reports a recovery decision over the original missing answer."
   @spec decision(map(), atom()) :: :ok

@@ -14,21 +14,7 @@ defmodule LassoCore.Claim do
 
   @claim_categories [:invalid_request, :parse_error, :invalid_params, :client_error]
 
-  Record.defrecord(:facts, [
-    :ending,
-    :resolution,
-    :prepared?,
-    :override_prohibits_failover?
-  ])
-
-  @type resolution :: {:some, {atom(), atom()}} | :none
-  @type facts ::
-          record(:facts,
-            ending: Ending.t(),
-            resolution: resolution(),
-            prepared?: boolean(),
-            override_prohibits_failover?: boolean()
-          )
+  @type facts :: %{optional(atom()) => term()}
 
   @doc "The audit mode a configured value selects: only `:off` and `:on` are honoured."
   @spec mode(term()) :: :off | :on
@@ -36,37 +22,75 @@ defmodule LassoCore.Claim do
   def mode(_value), do: :off
 
   @doc """
-  Assesses a canonical upstream response without granting physical-send permission. The
-  resolution is the error's `{baseline_path, category}`, or `:none` when it has none.
-  """
-  @spec assess(facts()) :: atom()
-  def assess(
-        facts(
-          ending:
-            Ending.response(kind: :application_error, error_code: code, execution_safety: safety),
-          resolution: resolution
-        ) = facts
-      ) do
-    case resolution do
-      {:some, {baseline_path, category}} ->
-        cond do
-          baseline_path == :data_selector -> :structural_revert
-          code == {:some, 3} -> :execution_code
-          category == :local_capacity_rejection -> :local_safety
-          safety != :replay_safe -> :unsafe_execution
-          not facts(facts, :prepared?) -> :unproven_envelope
-          facts(facts, :override_prohibits_failover?) -> :operator_policy
-          category == :execution_revert -> :message_revert_shadow_only
-          category in @claim_categories -> :eligible_claim
-          true -> :ordinary_policy
-        end
+  Assesses a canonical upstream response without granting physical-send permission.
 
-      :none ->
-        :missing_resolution
+  The rule asks for each fact as it reaches it: while it needs one `facts` lacks, it answers
+  `{:read, key}`, and the shell adds that fact and asks again. Keys: `:response_kind` (the
+  attempt's response kind, or `:none` when it ended without one), `:resolution` (the error's
+  `{baseline_path, category}`, or `:none`), `:error_code`, `:execution_safety`, `:prepared?`
+  and `:override_prohibits_failover?`.
+  """
+  @spec assess(facts()) :: atom() | {:read, atom()}
+  def assess(facts) do
+    case read(facts, :response_kind) do
+      {:ok, :application_error} -> resolved_claim(facts)
+      {:ok, _kind} -> :not_application_claim
+      asked -> asked
     end
   end
 
-  def assess(_facts), do: :not_application_claim
+  defp resolved_claim(facts) do
+    case read(facts, :resolution) do
+      {:ok, {:some, {:data_selector, _category}}} -> :structural_revert
+      {:ok, {:some, {_path, category}}} -> code_claim(facts, category)
+      {:ok, :none} -> :missing_resolution
+      asked -> asked
+    end
+  end
+
+  defp code_claim(facts, category) do
+    case read(facts, :error_code) do
+      {:ok, code} when code == 3 -> :execution_code
+      {:ok, _code} when category == :local_capacity_rejection -> :local_safety
+      {:ok, _code} -> safety_claim(facts, category)
+      asked -> asked
+    end
+  end
+
+  defp safety_claim(facts, category) do
+    case read(facts, :execution_safety) do
+      {:ok, :replay_safe} -> prepared_claim(facts, category)
+      {:ok, _safety} -> :unsafe_execution
+      asked -> asked
+    end
+  end
+
+  defp prepared_claim(facts, category) do
+    case read(facts, :prepared?) do
+      {:ok, true} -> policy_claim(facts, category)
+      {:ok, false} -> :unproven_envelope
+      asked -> asked
+    end
+  end
+
+  defp policy_claim(facts, category) do
+    case read(facts, :override_prohibits_failover?) do
+      {:ok, true} -> :operator_policy
+      {:ok, false} -> category_claim(category)
+      asked -> asked
+    end
+  end
+
+  defp category_claim(:execution_revert), do: :message_revert_shadow_only
+  defp category_claim(category) when category in @claim_categories, do: :eligible_claim
+  defp category_claim(_category), do: :ordinary_policy
+
+  defp read(facts, key) do
+    case facts do
+      %{^key => value} -> {:ok, value}
+      _missing -> {:read, key}
+    end
+  end
 
   @doc "How a peer's vendor relates to the original's. Unknown vendors prove nothing."
   @spec vendor_relation({:some, atom()} | :none, {:some, atom()} | :none) ::

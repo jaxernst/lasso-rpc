@@ -14,12 +14,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{ExecutionEnding, ExecutionEnvelope, RequestContext}
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, ExecutionEnvelope, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.Claim
-
-  require LassoCore.Claim
 
   defmodule State do
     @moduledoc false
@@ -57,27 +55,41 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   @doc "Assesses a canonical upstream response without granting physical-send permission."
   @spec assess(map(), map()) :: atom()
-  def assess(%{fact: fact} = outcome, ctx) do
-    resolution =
-      case error(outcome) do
-        %JError{resolution: %ErrorResolution{} = resolution} ->
-          {:some, {resolution.baseline_path, resolution.category}}
+  def assess(%{fact: fact} = outcome, ctx), do: claim(%{}, fact, outcome, ctx)
+  def assess(_outcome, _ctx), do: :not_application_claim
 
-        _ ->
-          :none
-      end
+  # Answers the claim rule's questions, reading each fact only when the rule asks for it.
+  defp claim(facts, fact, outcome, ctx) do
+    case Claim.assess(facts) do
+      {:read, key} ->
+        claim(Map.put(facts, key, claim_fact(key, fact, outcome, ctx)), fact, outcome, ctx)
 
-    Claim.assess(
-      Claim.facts(
-        ending: ExecutionEnding.from_fact(fact),
-        resolution: resolution,
-        prepared?: not is_nil(ctx.prepared_request),
-        override_prohibits_failover?: override_prohibits_failover?(ctx)
-      )
-    )
+      eligibility ->
+        eligibility
+    end
   end
 
-  def assess(_outcome, _ctx), do: :not_application_claim
+  defp claim_fact(:response_kind, %AttemptTerminal.Response{kind: kind}, _outcome, _ctx),
+    do: kind
+
+  defp claim_fact(:response_kind, _fact, _outcome, _ctx), do: :none
+
+  defp claim_fact(:resolution, _fact, outcome, _ctx) do
+    case error(outcome) do
+      %JError{resolution: %ErrorResolution{} = resolution} ->
+        {:some, {resolution.baseline_path, resolution.category}}
+
+      _ ->
+        :none
+    end
+  end
+
+  defp claim_fact(:error_code, fact, _outcome, _ctx), do: fact.error_code
+  defp claim_fact(:execution_safety, fact, _outcome, _ctx), do: fact.identity.execution_safety
+  defp claim_fact(:prepared?, _fact, _outcome, ctx), do: not is_nil(ctx.prepared_request)
+
+  defp claim_fact(:override_prohibits_failover?, _fact, _outcome, ctx),
+    do: override_prohibits_failover?(ctx)
 
   @doc "Records one canonical attempt, including denominators and shadow-only revert claims."
   @spec census(map(), map(), map()) :: :ok

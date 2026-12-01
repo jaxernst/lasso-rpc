@@ -101,65 +101,94 @@ defmodule Lasso.RPC.MissingBlock do
 
   @doc "Whether a numeric-block answer reports a missing block."
   @spec missing?(String.t(), term()) :: boolean()
-  def missing?(method, answer), do: Recovery.missing?(method, core_answer(method, answer))
+  def missing?(method, answer),
+    do: recovery(&Recovery.missing/1, %{method: method, head?: false}, nil, answer, nil, nil)
 
   @doc "Whether an answer reports a missing block, with the phase's head evidence."
   @spec missing?(map(), term(), HeadSuitability.t() | nil, map()) :: boolean()
-  def missing?(ctx, answer, head, channel) do
-    Recovery.missing?(
-      ctx.method,
-      core_height(ctx),
-      core_answer(ctx.method, answer),
-      core_head(head),
-      route(channel)
-    )
-  end
+  def missing?(ctx, answer, head, channel),
+    do: recovery(&Recovery.missing/1, %{method: ctx.method}, ctx, answer, head, channel)
+
+  @doc """
+  The peer routes whose evidence shows an empty log answer's propagation gap,
+  and so the only routes its recovery may use.
+  """
+  @spec gap_routes(HeadSuitability.t(), map(), non_neg_integer()) :: [tuple()]
+  def gap_routes(%HeadSuitability{} = head, channel, height),
+    do: Recovery.gap_routes(core_head(head), {channel.instance_id, channel.transport}, height)
 
   @doc false
-  def core_height(ctx) do
+  # Answers a recovery rule's questions from the request, its answer, the head evidence and
+  # the answering channel, reading each fact only when the rule asks for it.
+  @spec recovery((map() -> term()), map(), map() | nil, term(), term(), map() | nil) :: term()
+  def recovery(rule, facts, ctx, answer, head, channel) do
+    case rule.(facts) do
+      {:read, key} ->
+        value = recovery_fact(key, facts, ctx, answer, head, channel)
+        recovery(rule, Map.put(facts, key, value), ctx, answer, head, channel)
+
+      verdict ->
+        verdict
+    end
+  end
+
+  defp recovery_fact(:origin, _facts, ctx, _answer, _head, _channel),
+    do: ctx.opts.request_origin
+
+  defp recovery_fact(:head_policy?, _facts, ctx, _answer, _head, _channel),
+    do: not is_nil(ctx.head_policy)
+
+  defp recovery_fact(:recovering?, _facts, ctx, _answer, _head, _channel),
+    do: not is_nil(ctx.null_recovery)
+
+  defp recovery_fact(:method, _facts, ctx, _answer, _head, _channel), do: ctx.method
+  defp recovery_fact(:kind, _facts, _ctx, {:ok, %Success{}}, _head, _channel), do: :success
+
+  defp recovery_fact(:kind, _facts, _ctx, {:error, %Error{category: :block_not_available}}, _, _),
+    do: :block_not_available
+
+  defp recovery_fact(:kind, _facts, _ctx, _answer, _head, _channel), do: :other
+
+  defp recovery_fact(:head?, _facts, _ctx, _answer, head, _channel),
+    do: match?(%HeadSuitability{}, head)
+
+  defp recovery_fact(:height, _facts, ctx, _answer, _head, _channel) do
     case height(ctx) do
       nil -> :none
       height -> {:some, height}
     end
   end
 
-  @doc false
-  def core_answer(method, {:ok, %Success{} = result}) do
-    checked? =
-      case Recovery.answer_check(method) do
-        :null_result -> Success.null_result?(result)
-        :empty_array -> Success.empty_array_result?(result)
-        :none -> false
-      end
-
-    Recovery.answer(kind: :success, checked?: checked?)
+  defp recovery_fact(:checked?, %{method: method}, _ctx, {:ok, result}, _head, _channel) do
+    case Recovery.answer_check(method) do
+      :null_result -> Success.null_result?(result)
+      :empty_array -> Success.empty_array_result?(result)
+      :none -> false
+    end
   end
 
-  def core_answer(_method, {:error, %Error{category: :block_not_available}}),
-    do: Recovery.answer(kind: :block_not_available)
+  defp recovery_fact(:head, _facts, _ctx, _answer, head, _channel), do: core_head(head)
 
-  def core_answer(_method, _answer), do: Recovery.answer(kind: :other)
+  defp recovery_fact(:route, _facts, _ctx, _answer, _head, channel),
+    do: {channel.instance_id, channel.transport}
 
-  @doc false
-  def core_head(%HeadSuitability{evidence: evidence, band: band}) do
-    observations =
-      for {route, observed} <- evidence do
-        height = Map.get(observed, :height)
-
-        Recovery.observation(
-          route: route,
-          fresh?: Map.get(observed, :fresh?) == true,
-          height: if(is_integer(height), do: {:some, height}, else: :none)
-        )
-      end
-
-    {:some, Recovery.head(observations: observations, band: band)}
+  defp core_head(%HeadSuitability{evidence: evidence, band: band}) do
+    observations = for {route, observed} <- evidence, do: observation(route, observed)
+    Recovery.head(observations: observations, band: band)
   end
 
-  def core_head(_head), do: :none
+  defp observation(route, %{} = observed) do
+    height = Map.get(observed, :height)
 
-  @doc false
-  def route(channel), do: {channel.instance_id, channel.transport}
+    Recovery.observation(
+      route: route,
+      fresh?: Map.get(observed, :fresh?) == true,
+      height: if(is_integer(height), do: {:some, height}, else: :none)
+    )
+  end
+
+  defp observation(route, _unavailable),
+    do: Recovery.observation(route: route, fresh?: false, height: :none)
 
   defp empty_logs?("eth_getLogs", {:ok, %Success{} = result}),
     do: Success.empty_array_result?(result)

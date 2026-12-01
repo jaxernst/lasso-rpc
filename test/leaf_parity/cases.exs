@@ -463,16 +463,41 @@ defmodule LeafParity.Cases do
           head <- Enum.take(heads, 7),
           do: {origin, policy, recovering, facts, method, result, head}
 
-    run_assess = fn {origin, policy, recovering, facts, method, result, head} ->
-      ctx =
-        context(method,
-          opts: options(request_origin: origin),
-          head_policy: policy,
-          null_recovery: recovering,
-          block_facts: facts
-        )
+    # Requests missing the fields a decision never reaches, so a read base skipped raises.
+    partial =
+      for ctx <- [
+            %{opts: %{request_origin: :internal}},
+            %{opts: %{request_origin: :client}, head_policy: :fixture},
+            %{opts: %{request_origin: :client}, head_policy: nil, null_recovery: nil},
+            %{
+              opts: %{request_origin: :client},
+              head_policy: nil,
+              null_recovery: nil,
+              block_facts: %{block: {:number, 10}}
+            }
+          ],
+          result <- [
+            success(:null),
+            JError.new(-32_000, "missing", category: :block_not_available),
+            JError.new(-32_602, "invalid params")
+          ],
+          head <- [nil | Enum.take(heads, 7)],
+          do: {:partial, ctx, result, head}
 
-      NullRecovery.assess(ctx, channel(), result, head)
+    run_assess = fn
+      {:partial, ctx, result, head} ->
+        NullRecovery.assess(ctx, channel(), result, head)
+
+      {origin, policy, recovering, facts, method, result, head} ->
+        ctx =
+          context(method,
+            opts: options(request_origin: origin),
+            head_policy: policy,
+            null_recovery: recovering,
+            block_facts: facts
+          )
+
+        NullRecovery.assess(ctx, channel(), result, head)
     end
 
     envelopes =
@@ -556,7 +581,7 @@ defmodule LeafParity.Cases do
            :recovered
          )
        end},
-      {{NullRecovery, :assess, 4}, assess, run_assess},
+      {{NullRecovery, :assess, 4}, assess ++ partial, run_assess},
       {{NullRecovery, :missing?, 4},
        for(
          method <- four_methods,
