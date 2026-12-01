@@ -35,6 +35,7 @@ defmodule Lasso.RPC.RequestPipeline do
     AttemptTerminal,
     BoundedIdentifier,
     Channel,
+    ExecutionEnding,
     ExecutionEnvelope,
     ExecutionProjector,
     HeadPolicy,
@@ -62,6 +63,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.Ending
 
   # Type definitions
   @type chain_id :: pos_integer()
@@ -1384,17 +1386,14 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  # A signed-transaction send with no recognized answer may have broadcast the
-  # transaction: an unclassified rejection, an invalid response, a timeout or a
-  # dispatched transport failure. A refusal or a recognized rejection did not.
   defp possible_broadcast?(%{method: "eth_sendRawTransaction"}, %{fact: fact} = outcome) do
-    not authoritative_not_dispatched?(fact) and
-      not match?(%AttemptTerminal.Response{kind: :success}, fact) and
-      not match?(%AttemptTerminal.Response{error_code: -32_601}, fact) and
+    rejection =
       case owner_error(outcome) do
-        {%JError{} = error, _latency_ms} -> TransactionOutcome.reason(error) == :other
-        _ -> true
+        {%JError{} = error, _latency_ms} -> {:some, TransactionOutcome.reason(error)}
+        _ -> :none
       end
+
+    Ending.possible_broadcast?(ExecutionEnding.from_fact(fact), rejection)
   end
 
   defp possible_broadcast?(_ctx, _outcome), do: false
@@ -1428,9 +1427,11 @@ defmodule Lasso.RPC.RequestPipeline do
   # and names why, so the read walks past full nodes to an archive within the
   # admission cap. History reads keep spending the budget.
   defp pruned_state_refusal?(ctx, outcome) do
-    ctx.execution_envelope.execution_safety == :replay_safe and
-      historical_state_read?(ctx) and
+    Ending.pruned_state_refusal?(
+      ctx.execution_envelope.execution_safety,
+      historical_state_read?(ctx),
       Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
+    )
   end
 
   # A block hash names a block that already exists. Any other selector counts
@@ -1790,13 +1791,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp record_public_response_attempt(ctx, _fact), do: ctx
 
-  defp owner_error(%{result: {:error, reason, _io_ms}, fact: fact}),
-    do: {reason, fact_latency_ms(fact)}
-
-  defp owner_error(%{result: {:error, reason}, fact: fact}), do: {reason, fact_latency_ms(fact)}
-
-  defp owner_error(%{result: other, fact: fact}),
-    do: {{:unexpected_attempt_result, result_kind(other)}, fact_latency_ms(fact)}
+  defp owner_error(%{result: result, fact: fact}),
+    do: Ending.owner_error(result, fact_latency_ms(fact))
 
   defp owner_terminal_error(
          %{projection: %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate}},
@@ -1894,24 +1890,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp observe_upstream_capacity(_channel, _fact, _error), do: :ok
 
-  defp fact_latency_ms(%AttemptTerminal.Response{io_duration_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.InvalidResponse{io_duration_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.PredispatchFailure{elapsed_us: us}), do: us / 1_000
+  defp fact_latency_ms(fact), do: fact |> ExecutionEnding.from_fact() |> Ending.latency_ms()
 
-  defp fact_latency_ms(%AttemptTerminal.TransportFailure{io_duration_us: us})
-       when is_integer(us),
-       do: us / 1_000
-
-  defp fact_latency_ms(%AttemptTerminal.Deadline{censoring_boundary_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.Cancelled{censoring_boundary_us: us}), do: us / 1_000
-  defp fact_latency_ms(_fact), do: 0
-
-  defp authoritative_not_dispatched?(%AttemptTerminal.PredispatchFailure{}), do: true
-
-  defp authoritative_not_dispatched?(%{dispatch_certainty: :not_dispatched}),
-    do: true
-
-  defp authoritative_not_dispatched?(_fact), do: false
+  defp authoritative_not_dispatched?(fact),
+    do: fact |> ExecutionEnding.from_fact() |> Ending.authoritative_not_dispatched?()
 
   defp fact_certainty(%AttemptTerminal.PredispatchFailure{}), do: :not_dispatched
   defp fact_certainty(%AttemptTerminal.Response{}), do: :dispatched
@@ -1922,12 +1904,6 @@ defmodule Lasso.RPC.RequestPipeline do
     rank = %{not_dispatched: 0, indeterminate: 1, dispatched: 2}
     if rank[right] > rank[left], do: right, else: left
   end
-
-  defp result_kind({:ok, _value}), do: :success
-  defp result_kind({:ok, _value, _latency}), do: :success
-  defp result_kind({:error, _reason}), do: :error
-  defp result_kind({:error, _reason, _latency}), do: :error
-  defp result_kind(_other), do: :unknown
 
   @spec handle_success(any(), number(), Channel.t(), RequestContext.t()) :: result()
   defp serve_success(
@@ -2228,11 +2204,17 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp policy_dispatched_error(%{
-         routing_capture: {:ok, _, %{route: %{}}},
-         execution_envelope: %{execution_safety: :raw_transaction_broadcast},
-         last_attempt_error: %JError{} = error
-       }),
+         routing_capture: capture,
+         execution_envelope: %{execution_safety: safety},
+         last_attempt_error: error
+       }) do
+    if Ending.policy_dispatched_error?(
+         match?({:ok, _, %{route: %{}}}, capture),
+         safety,
+         match?(%JError{}, error)
+       ),
        do: error
+  end
 
   defp policy_dispatched_error(_ctx), do: nil
 
