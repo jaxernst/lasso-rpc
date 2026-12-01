@@ -21,6 +21,31 @@ defmodule Lasso.RPC.ExecutionEnvelopeTest do
              ExecutionEnvelope.reserve_dispatch(second, "upstream-3", :http, 1_076_000)
   end
 
+  test "an attempt needs at least 25 whole milliseconds of the request" do
+    envelope = ExecutionEnvelope.new("request-1", "eth_call", 100, started_at_us: 1_000_000)
+
+    assert {:ok, _, 25} =
+             ExecutionEnvelope.reserve_dispatch(envelope, "one", :http, 1_075_000, false)
+
+    assert {:error, :deadline_exhausted} =
+             ExecutionEnvelope.reserve_dispatch(envelope, "one", :http, 1_075_001, false)
+  end
+
+  test "only the first replay-safe send with a fallback is shortened" do
+    envelope = ExecutionEnvelope.new("request-1", "eth_call", 1_000, started_at_us: 0)
+
+    assert {:ok, alone, 1_000} =
+             ExecutionEnvelope.reserve_dispatch(envelope, "one", :http, 0, false)
+
+    assert {:ok, first, 600} = ExecutionEnvelope.reserve_dispatch(envelope, "one", :http, 0, true)
+
+    assert {:ok, _, 399} =
+             ExecutionEnvelope.reserve_dispatch(first, "two", :http, 600_500, true)
+
+    assert ExecutionEnvelope.remaining_ms(first, 600_500) == 399
+    assert alone.deadline_us == first.deadline_us
+  end
+
   test "replay-safe work dispatches at most three distinct channels" do
     envelope = ExecutionEnvelope.new("request-1", "eth_call", 1_000, started_at_us: 0)
 
@@ -43,7 +68,10 @@ defmodule Lasso.RPC.ExecutionEnvelopeTest do
   test "unsafe and unknown methods permit one dispatch" do
     for method <- [
           "eth_sendTransaction",
+          "eth_accounts",
+          "eth_sign",
           "eth_newFilter",
+          "eth_newBlockFilter",
           "eth_getFilterChanges",
           "eth_uninstallFilter",
           "vendor_privateMethod"

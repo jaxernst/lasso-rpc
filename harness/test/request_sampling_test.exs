@@ -1,0 +1,180 @@
+defmodule Lasso.Test.Harness.RequestSamplingTest do
+  @moduledoc """
+  When a request reads claim audit mode, its deadline and its parameter refusals relative to
+  the observation writes that follow each attempt.
+  """
+  use ExUnit.Case, async: false
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.Response.{Capacity, Success}
+
+  @moduletag :harness
+  @moduletag feature: ["core-failover-3"]
+  @method "eth_getBalance"
+  @params ["0x1111111111111111111111111111111111111111", "latest"]
+  @census [:lasso, :rpc, :claim_audit, :census]
+
+  test "a census writer that turns claim audit off stops the claim before its peer is sent" do
+    {names, report} = claim_with_census_writer(:mode_off)
+
+    assert names == ["sampling-first"]
+    assert get_in(report, ["error", "code"]) == -32_602
+  end
+
+  test "a claim peer's answer is withheld when the writes after it cross the deadline" do
+    {names, report} = claim_with_census_writer(:cross_deadline)
+
+    assert names == ["sampling-first", "sampling-second"]
+    assert get_in(report, ["error", "data", "reason"]) == "deadline_exhausted"
+  end
+
+  test "a settled claim audit drops the original error from the returned context" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-first", "sampling-second"], [], fn [first, second], tenant ->
+      Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
+      Fleet.script(second, @method, [], {:answer, "0x42"})
+
+      assert {:ok, %Success{} = response, ctx} =
+               RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+
+      assert {:ok, "0x42"} = Success.decode_result(response)
+      Capacity.release(response, :test_complete)
+
+      assert ctx.claim_audit.status == :done
+      assert is_nil(ctx.claim_audit.original_error)
+    end)
+  end
+
+  test "a predispatch refusal clears the earlier parameter refusals" do
+    names = ["sampling-span-first", "sampling-no-send", "sampling-span-last"]
+    span_limit = %{"limits" => %{"logs_span" => 1}}
+    budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+    providers = Map.new(names, &{&1, if(&1 == "sampling-no-send", do: budget, else: span_limit)})
+
+    with_upstreams(names, [providers: providers], fn [first, unsent, last] = fleets, tenant ->
+      method = "eth_getLogs"
+      params = [%{"fromBlock" => "0x1", "toBlock" => "0x10"}]
+      Fleet.script(first, method, [], {:answer, []})
+      Fleet.script(last, method, [], {:answer, []})
+      Fleet.script(unsent, @method, [], {:answer, "0x42"})
+      opts = options(tenant)
+
+      assert {:ok, response, _ctx} =
+               RequestPipeline.execute_via_channels(31_337, @method, @params, %{
+                 opts
+                 | provider_override: unsent.name
+               })
+
+      Capacity.release(response, :test_complete)
+
+      {result, traffic} =
+        Settle.closed(
+          fn ->
+            RequestPipeline.execute_via_channels(31_337, method, params, %{
+              opts
+              | provider_override: first.name,
+                failover_on_override: true
+            })
+          end,
+          fleets,
+          %{method: method, params: params}
+        )
+
+      assert {:ok, response, ctx} = result
+      Capacity.release(response, :test_complete)
+      assert Enum.map(traffic, & &1.fleet) == [last.name]
+      assert ctx.execution_envelope.dispatch_count == 1
+    end)
+  end
+
+  defp claim_with_census_writer(writer) do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    put_env(:method_timeouts, Map.put(timeouts, @method, 600))
+
+    with_upstreams(["sampling-first", "sampling-second"], [], fn [first, second] = fleets,
+                                                                 tenant ->
+      Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
+      Fleet.script(second, @method, [], {:answer, "0x42"})
+
+      handler = make_ref()
+      config = {self(), tenant.profile, writer}
+      :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
+
+      try do
+        {response, sends} =
+          Settle.closed(
+            fn -> Rpc.call(Tenant.credentials(tenant), @method, @params) end,
+            fleets,
+            %{method: @method, params: @params}
+          )
+
+        assert_receive {:census_writer, ^writer}, 200
+        {Enum.map(sends, & &1.fleet), Map.take(response.body, ["result", "error"])}
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  @doc false
+  def census(
+        _event,
+        _measurements,
+        %{profile: profile, method: @method, eligibility: :eligible_claim},
+        {observer, profile, :mode_off}
+      ) do
+    Application.put_env(:lasso, :claim_audit_mode, :off)
+    send(observer, {:census_writer, :mode_off})
+  end
+
+  def census(
+        _event,
+        _measurements,
+        %{profile: profile, method: @method, audit_role: :peer, category: :none},
+        {observer, profile, :cross_deadline}
+      ) do
+    send(observer, {:census_writer, :cross_deadline})
+    Process.sleep(750)
+  end
+
+  def census(_event, _measurements, _metadata, _config), do: :ok
+
+  defp with_upstreams(names, tenant_opts, fun) do
+    fleets = Enum.map(names, &Fleet.start!(self(), &1))
+
+    try do
+      tenant = Tenant.open!(fleets, tenant_opts)
+
+      try do
+        fun.(fleets, tenant)
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  defp options(tenant),
+    do: %RequestOptions{
+      profile: tenant.profile,
+      strategy: :priority,
+      transport: :http,
+      timeout_ms: 2_000
+    }
+
+  defp put_env(key, value) do
+    previous = Application.fetch_env(:lasso, key)
+    Application.put_env(:lasso, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, old} -> Application.put_env(:lasso, key, old)
+        :error -> Application.delete_env(:lasso, key)
+      end
+    end)
+  end
+end
