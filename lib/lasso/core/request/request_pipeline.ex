@@ -990,12 +990,8 @@ defmodule Lasso.RPC.RequestPipeline do
            fallback_channel_available?(rest_channels, ctx)
          ) do
       {:ok, envelope, attempt_timeout_ms} ->
-        # A full remaining-time allocation keeps the exact absolute cutoff.
-        # Shorter attempt allocations preserve their reserved fallback share.
         allocated_deadline_us =
-          if attempt_timeout_ms == ExecutionEnvelope.remaining_ms(envelope, reserved_at_us),
-            do: envelope.deadline_us,
-            else: reserved_at_us + attempt_timeout_ms * 1_000
+          LassoCore.Budget.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)
 
         execute_owned_channel(
           channel,

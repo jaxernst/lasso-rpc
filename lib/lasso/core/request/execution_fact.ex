@@ -6,9 +6,9 @@ defmodule Lasso.RPC.ExecutionFact do
   from the external codec.
   """
 
-  alias Lasso.RPC.{BoundedIdentifier, ExecutionEnvelope}
+  alias Lasso.RPC.BoundedIdentifier
 
-  @max_admissions ExecutionEnvelope.max_candidate_admissions()
+  @max_admissions LassoCore.Budget.max_candidate_admissions()
   @dispatch_certainties [:not_dispatched, :indeterminate, :dispatched]
   @max_portable_integer 9_223_372_036_854_775_807
   @transports [:http, :ws]

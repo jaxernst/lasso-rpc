@@ -93,7 +93,7 @@ defmodule LassoCore.Purity do
     {Module, :__get_attribute__}
   ]
 
-  @compiler_modules [Module, :elixir_env, :elixir_def, :elixir_utils]
+  @compiler_modules [Module, Kernel.Typespec, :elixir_env, :elixir_def, :elixir_utils]
 
   @effect_ops [
     :loop_rec,

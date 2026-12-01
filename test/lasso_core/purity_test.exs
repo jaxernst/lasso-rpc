@@ -42,7 +42,9 @@ defmodule LassoCore.PurityTest do
                require Record
                Record.defrecord(:send_command, [:attempt, :deadline])
                @floor 25
+               @type attempt :: {:send_command, non_neg_integer(), integer()}
 
+               @spec next([term()], integer()) :: attempt()
                def next(attempts, deadline), do: send_command(attempt: length(attempts), deadline: deadline)
                def allowed?(remaining), do: remaining >= @floor
                def total(values), do: values |> Enum.map(&(&1 * 2)) |> Enum.sum()
