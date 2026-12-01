@@ -1,0 +1,1105 @@
+defmodule LeafParity.Cases do
+  @moduledoc """
+  Every exported function of the shell modules whose rules moved into the pure core, and the
+  pipeline's private choices, each called on the inputs from `LeafParity.Inputs`.
+  """
+
+  import LeafParity.Inputs
+
+  alias Lasso.Core.Support.{
+    ClaimAudit,
+    ErrorClassification,
+    ErrorClassifier,
+    ErrorNormalizer,
+    ErrorResolution,
+    TransactionOutcome
+  }
+
+  alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, MethodRegistry}
+  alias Lasso.RPC.{MissingBlock, NullRecovery, RequestPipeline}
+
+  @modules [
+    ExecutionEnvelope,
+    MethodRegistry,
+    ExecutionProjector,
+    MissingBlock,
+    NullRecovery,
+    ClaimAudit,
+    ErrorClassification,
+    ErrorClassifier,
+    ErrorNormalizer,
+    ErrorResolution,
+    TransactionOutcome,
+    ExecutionFact
+  ]
+
+  @events [
+    [:lasso, :rpc, :missing_block, :final],
+    [:lasso, :rpc, :missing_block, :original],
+    [:lasso, :rpc, :missing_block, :missing],
+    [:lasso, :rpc, :null_recovery, :decision],
+    [:lasso, :rpc, :claim_audit, :decision],
+    [:lasso, :rpc, :claim_audit, :census],
+    [:lasso, :error_classification, :classified],
+    [:lasso, :routing, :selection_exhausted]
+  ]
+
+  def record do
+    exports =
+      Map.new(@modules ++ [RequestPipeline], fn module ->
+        functions =
+          for {name, arity} <- module.__info__(:functions),
+              not String.starts_with?(Atom.to_string(name), ["__", "leaf_"]),
+              do: {name, arity}
+
+        {module, functions}
+      end)
+
+    cases = cases()
+    covered = MapSet.new(cases, &elem(&1, 0))
+
+    uncovered =
+      for module <- @modules,
+          {name, arity} <- exports[module],
+          not MapSet.member?(covered, {module, name, arity}),
+          do: {module, name, arity}
+
+    %{
+      exports: exports,
+      uncovered: uncovered,
+      cases:
+        Map.new(cases, fn {key, inputs, fun} ->
+          {key, Enum.map(inputs, &{&1, observe(fn -> fun.(&1) end)})}
+        end)
+    }
+  end
+
+  # The result, or the exception by type and message, with the telemetry the call emitted.
+  defp observe(fun) do
+    id = make_ref()
+    Process.put(:leaf_events, [])
+    :telemetry.attach_many(id, @events, &__MODULE__.event/4, nil)
+
+    result =
+      try do
+        {:ok, normalize(fun.())}
+      rescue
+        error -> exception(error)
+      catch
+        kind, value -> {kind, normalize(value)}
+      after
+        :telemetry.detach(id)
+      end
+
+    {result, Process.get(:leaf_events) |> Enum.reverse() |> normalize()}
+  end
+
+  # Where a lookup or clause lives may move with a rule, so a missing clause compares by type
+  # and a missing key by the key; a protocol's message lists the build's implementations.
+  defp exception(%FunctionClauseError{}), do: {:raise, FunctionClauseError}
+  defp exception(%KeyError{key: key}), do: {:raise, KeyError, normalize(key)}
+
+  defp exception(%Protocol.UndefinedError{protocol: protocol, value: value}),
+    do: {:raise, Protocol.UndefinedError, protocol, normalize(value)}
+
+  defp exception(error), do: {:raise, error.__struct__, Exception.message(error)}
+
+  @doc false
+  def event(event, measurements, metadata, _config),
+    do: Process.put(:leaf_events, [{event, measurements, metadata} | Process.get(:leaf_events)])
+
+  # An envelope's nonce is drawn per build; references and processes differ per VM.
+  defp normalize(%{execution_nonce: _} = map),
+    do: map |> Map.put(:execution_nonce, :nonce) |> normalize_map()
+
+  defp normalize(%_{} = struct), do: normalize_map(struct)
+  defp normalize(map) when is_map(map), do: normalize_map(map)
+  defp normalize(list) when is_list(list), do: normalize_list(list)
+
+  defp normalize(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&normalize/1) |> List.to_tuple()
+
+  defp normalize(ref) when is_reference(ref), do: :reference
+  defp normalize(pid) when is_pid(pid), do: :pid
+  defp normalize(fun) when is_function(fun), do: :function
+  defp normalize(value), do: value
+
+  defp normalize_list([head | tail]), do: [normalize(head) | normalize_list(tail)]
+  defp normalize_list([]), do: []
+  defp normalize_list(improper), do: normalize(improper)
+
+  defp normalize_map(%{__struct__: module} = struct) when module in [MapSet],
+    do: struct |> MapSet.to_list() |> normalize() |> then(&{MapSet, &1})
+
+  defp normalize_map(map), do: :maps.map(fn _key, value -> normalize(value) end, map)
+
+  def cases do
+    envelope_cases() ++
+      method_cases() ++
+      projector_cases() ++
+      recovery_cases() ++
+      claim_cases() ++
+      classification_cases() ++
+      fact_cases() ++
+      pipeline_cases()
+  end
+
+  defp envelope_cases do
+    starts = [past(), 0, future()]
+    timeouts = [0, 24, 25, 26, 41, 42, 50, 100, 1_200]
+    caps = [nil, past(), future(), :bad]
+
+    constructed =
+      for method <- methods(),
+          timeout <- timeouts,
+          cap <- caps,
+          start <- starts,
+          do: {method, timeout, start, cap}
+
+    construct = fn {method, timeout, start, cap} ->
+      opts = if cap, do: [started_at_us: start, deadline_us: cap], else: [started_at_us: start]
+      ExecutionEnvelope.new("leaf", method, timeout, opts)
+    end
+
+    # Reservations walk one budget through repeats, releases and transports, from fresh and
+    # from a carried envelope that already holds a dispatched channel.
+    steps = [
+      reserve: {"a", :http},
+      reserve: {"a", :http},
+      reserve: {"a", :ws},
+      reserve: {"b", :http},
+      release: {"a", :http},
+      reserve: {"a", :http},
+      release: {"c", :ws},
+      fallback: nil,
+      reserve: {"c", :http},
+      exclude: nil,
+      reserve: {"d", :ws},
+      spend: nil,
+      spend: nil,
+      admit: nil
+    ]
+
+    walk = fn envelope, now, fallback? ->
+      Enum.map_reduce(steps, envelope, fn
+        {:reserve, {id, transport}}, envelope ->
+          case ExecutionEnvelope.reserve_dispatch(envelope, id, transport, now, fallback?) do
+            {:ok, next, ms} -> {{:ok, ms}, next}
+            other -> {other, envelope}
+          end
+
+        {:release, {id, transport}}, envelope ->
+          next = ExecutionEnvelope.release_dispatch(envelope, id, transport)
+          {next, next}
+
+        {:fallback, _}, envelope ->
+          next = ExecutionEnvelope.enter_fallback_phase(envelope)
+          {next, next}
+
+        {:exclude, _}, envelope ->
+          next = ExecutionEnvelope.exclude_refused_dispatch(envelope)
+          {next, next}
+
+        {:spend, _}, envelope ->
+          case ExecutionEnvelope.spend_extra_send(envelope) do
+            {:ok, next} -> {{:ok, next}, next}
+            other -> {other, envelope}
+          end
+
+        {:admit, _}, envelope ->
+          case ExecutionEnvelope.admit_candidate(envelope, now) do
+            {:ok, next} -> {{:ok, next}, next}
+            other -> {other, envelope}
+          end
+      end)
+    end
+
+    walks =
+      for method <- Enum.take(methods(), 9),
+          timeout <- [24, 25, 26, 42, 100, 1_200],
+          elapsed_us <- [0, 999, 17_001, 41_999, 75_000],
+          fallback? <- [true, false],
+          carried? <- [false, true],
+          do: {method, timeout, elapsed_us, fallback?, carried?}
+
+    run_walk = fn {method, timeout, elapsed_us, fallback?, carried?} ->
+      envelope = ExecutionEnvelope.new("leaf", method, timeout, started_at_us: 0)
+
+      envelope =
+        if carried?,
+          do: %{envelope | dispatched_channels: MapSet.new([{"z", :http}]), dispatch_count: 1},
+          else: envelope
+
+      walk.(envelope, elapsed_us, fallback?)
+    end
+
+    single =
+      for method <- Enum.take(methods(), 4), timeout <- [0, 30, 1_000], do: {method, timeout}
+
+    fresh = fn {method, timeout} ->
+      ExecutionEnvelope.new("leaf", method, timeout, started_at_us: 0)
+    end
+
+    odd = [nil, %{}, %{deadline_us: 5}, :envelope]
+
+    [
+      {{ExecutionEnvelope, :new, 4}, constructed, construct},
+      {{ExecutionEnvelope, :new, 3}, single,
+       fn {m, t} ->
+         ExecutionEnvelope.new("leaf", m, t)
+         |> Map.take([
+           :dispatch_limit,
+           :execution_safety,
+           :classified_by,
+           :original_timeout_ms,
+           :dispatched_channels
+         ])
+       end},
+      {{ExecutionEnvelope, :reserve_dispatch, 5}, walks, run_walk},
+      {{ExecutionEnvelope, :reserve_dispatch, 4},
+       for(i <- single, now <- [0, 975_001, 999_999], do: {i, now}),
+       fn {i, now} -> ExecutionEnvelope.reserve_dispatch(fresh.(i), "a", :http, now) end},
+      {{ExecutionEnvelope, :reserve_dispatch, 3}, odd ++ [{"eth_getBalance", 1_000}],
+       fn
+         {_, _} = i ->
+           fresh.(i)
+           |> Map.put(:deadline_us, past())
+           |> ExecutionEnvelope.reserve_dispatch("a", :http)
+
+         odd ->
+           ExecutionEnvelope.reserve_dispatch(odd, "a", :http)
+       end},
+      {{ExecutionEnvelope, :release_dispatch, 3},
+       for(i <- single, set <- [MapSet.new(), MapSet.new([{"a", :http}])], do: {i, set}) ++ odd,
+       fn
+         {i, set} ->
+           ExecutionEnvelope.release_dispatch(
+             %{fresh.(i) | dispatched_channels: set, dispatch_count: MapSet.size(set)},
+             "a",
+             :http
+           )
+
+         odd ->
+           ExecutionEnvelope.release_dispatch(odd, "a", :http)
+       end},
+      {{ExecutionEnvelope, :remaining_ms, 2},
+       for(i <- single, now <- [-5_000, 0, 29_999, 30_001, 2_000_000], do: {i, now}),
+       fn {i, now} -> ExecutionEnvelope.remaining_ms(fresh.(i), now) end},
+      {{ExecutionEnvelope, :remaining_ms, 1}, [past(), future()] ++ odd,
+       fn
+         # An open deadline's remainder depends on when each build reads the clock.
+         start when is_integer(start) and start > 0 ->
+           ExecutionEnvelope.remaining_ms(
+             ExecutionEnvelope.new("leaf", "eth_call", 10, started_at_us: start)
+           ) > 0
+
+         start when is_integer(start) ->
+           ExecutionEnvelope.remaining_ms(
+             ExecutionEnvelope.new("leaf", "eth_call", 10, started_at_us: start)
+           )
+
+         odd ->
+           ExecutionEnvelope.remaining_ms(odd)
+       end},
+      {{ExecutionEnvelope, :cap_deadline, 2},
+       for(i <- single, cap <- [nil, -1, 0, 10_000, 5_000_000, :bad], do: {i, cap}) ++ odd,
+       fn
+         {i, cap} -> ExecutionEnvelope.cap_deadline(fresh.(i), cap)
+         odd -> ExecutionEnvelope.cap_deadline(odd, 5)
+       end},
+      {{ExecutionEnvelope, :spend_extra_send, 1}, single ++ odd,
+       fn
+         {_, _} = i -> fresh.(i) |> ExecutionEnvelope.spend_extra_send()
+         odd -> ExecutionEnvelope.spend_extra_send(odd)
+       end},
+      {{ExecutionEnvelope, :enter_fallback_phase, 1},
+       for(i <- single, count <- [0, 3, 14, 16], do: {i, count}) ++ odd,
+       fn
+         {i, count} ->
+           ExecutionEnvelope.enter_fallback_phase(%{fresh.(i) | dispatch_count: count})
+
+         odd ->
+           ExecutionEnvelope.enter_fallback_phase(odd)
+       end},
+      {{ExecutionEnvelope, :exclude_refused_dispatch, 1},
+       for(i <- single, limit <- [1, 3, 15, 16], do: {i, limit}) ++ odd,
+       fn
+         {i, limit} ->
+           ExecutionEnvelope.exclude_refused_dispatch(%{fresh.(i) | dispatch_limit: limit})
+
+         odd ->
+           ExecutionEnvelope.exclude_refused_dispatch(odd)
+       end},
+      {{ExecutionEnvelope, :admit_candidate, 2},
+       for(i <- single, now <- [0, 1_000_000], count <- [0, 15, 16], do: {i, now, count}),
+       fn {i, now, count} ->
+         ExecutionEnvelope.admit_candidate(%{fresh.(i) | candidate_admission_count: count}, now)
+       end},
+      {{ExecutionEnvelope, :admit_candidate, 1}, [past(), future()] ++ odd,
+       fn
+         start when is_integer(start) ->
+           ExecutionEnvelope.admit_candidate(
+             ExecutionEnvelope.new("leaf", "eth_call", 10, started_at_us: start)
+           )
+
+         odd ->
+           ExecutionEnvelope.admit_candidate(odd)
+       end},
+      {{ExecutionEnvelope, :classify, 1}, methods() ++ [nil], &ExecutionEnvelope.classify/1},
+      {{ExecutionEnvelope, :minimum_attempt_ms, 0}, [nil],
+       fn _ -> ExecutionEnvelope.minimum_attempt_ms() end},
+      {{ExecutionEnvelope, :max_candidate_admissions, 0}, [nil],
+       fn _ -> ExecutionEnvelope.max_candidate_admissions() end}
+    ]
+  end
+
+  defp method_cases do
+    pairs =
+      for method <- methods() ++ [nil, 5, "", "lasso_fixtureSubmit"],
+          param <- params(),
+          do: {method, param}
+
+    [
+      {{MethodRegistry, :classify, 2}, pairs,
+       fn {method, param} -> MethodRegistry.classify(method, param) end},
+      {{MethodRegistry, :classify, 1}, methods() ++ [nil, 5], &MethodRegistry.classify/1},
+      {{MethodRegistry, :method_category, 1}, methods() ++ [nil, 5],
+       &MethodRegistry.method_category/1},
+      {{MethodRegistry, :unverifiable?, 1}, methods() ++ [nil, 5],
+       &MethodRegistry.unverifiable?/1},
+      {{MethodRegistry, :category_methods, 1},
+       [:core, :filters, :subscriptions, :debug, :trace, :txpool, :send, :unknown, nil],
+       &MethodRegistry.category_methods/1},
+      {{MethodRegistry, :categories, 0}, [nil], fn _ -> MethodRegistry.categories() end},
+      # Its order follows an atom-keyed map's iteration, which each VM orders by atom index.
+      {{MethodRegistry, :all_methods, 0}, [nil],
+       fn _ -> Enum.sort(MethodRegistry.all_methods()) end},
+      {{MethodRegistry, :send_methods, 0}, [nil], fn _ -> MethodRegistry.send_methods() end},
+      {{MethodRegistry, :unverifiable_methods, 0}, [nil],
+       fn _ -> MethodRegistry.unverifiable_methods() end}
+    ]
+  end
+
+  defp projector_cases do
+    versions = [1, 1.0, 2, nil, "1", %{version: 1}]
+    project = for fact <- facts(), version <- versions, do: {fact, version}
+
+    [
+      {{ExecutionProjector, :project, 2}, project,
+       fn {fact, version} -> ExecutionProjector.project(fact, version) end},
+      {{ExecutionProjector, :project, 1}, facts(), &ExecutionProjector.project/1},
+      {{ExecutionProjector, :qualify, 2},
+       for(
+         fact <- Enum.take(facts(), 60),
+         qualifier <- [:accepted, :policy_rejected, :other],
+         do: {fact, qualifier}
+       ) ++
+         [{nil, :accepted}, {%{}, :policy_rejected}],
+       fn
+         {nil, qualifier} ->
+           ExecutionProjector.qualify(nil, qualifier)
+
+         {%{} = map, qualifier} when map_size(map) == 0 ->
+           ExecutionProjector.qualify(map, qualifier)
+
+         {fact, qualifier} ->
+           fact |> ExecutionProjector.project() |> ExecutionProjector.qualify(qualifier)
+       end}
+    ]
+  end
+
+  defp recovery_cases do
+    numeric = [
+      %{block: {:number, 10}},
+      %{range: {{:number, 2}, {:number, 10}}},
+      %{range: {{:number, 9}, {:number, 3}}},
+      %{block: {:number, -1}},
+      %{block: :latest},
+      nil
+    ]
+
+    answers = [
+      {:ok, success(:null)},
+      {:ok, success(:empty_array)},
+      {:ok, success(:value)},
+      {:error, JError.new(-32_000, "missing", category: :block_not_available)},
+      {:error, JError.new(-32_000, "other", category: :provider_error)},
+      :none,
+      nil
+    ]
+
+    heads = Enum.map(evidences(), &head/1) ++ [nil, %{evidence: %{}}]
+    channels = [channel(), channel("leaf-route", :ws), nil]
+    four_methods = ~w(eth_getLogs eth_getBlockByNumber eth_getBalance)
+
+    missing4 =
+      for method <- four_methods,
+          facts <- numeric,
+          answer <- answers,
+          head <- heads,
+          channel <- channels,
+          do: {method, facts, answer, head, channel}
+
+    run_missing4 = fn {method, facts, answer, head, channel} ->
+      MissingBlock.missing?(%{method: method, block_facts: facts}, answer, head, channel)
+    end
+
+    contexts =
+      for origin <- [:client, :system],
+          policy <- [nil, %{mode: "local"}],
+          recovering <- [nil, :state],
+          facts <- Enum.take(numeric, 3),
+          do: {origin, policy, recovering, facts}
+
+    assess =
+      for {origin, policy, recovering, facts} <- contexts,
+          method <- four_methods,
+          result <- [
+            success(:null),
+            success(:empty_array),
+            JError.new(-32_000, "missing", category: :block_not_available)
+          ],
+          head <- Enum.take(heads, 7),
+          do: {origin, policy, recovering, facts, method, result, head}
+
+    run_assess = fn {origin, policy, recovering, facts, method, result, head} ->
+      ctx =
+        context(method,
+          opts: options(request_origin: origin),
+          head_policy: policy,
+          null_recovery: recovering,
+          block_facts: facts
+        )
+
+      NullRecovery.assess(ctx, channel(), result, head)
+    end
+
+    envelopes =
+      for method <- ~w(eth_getBlockByNumber eth_getLogs),
+          count <- [0, 2, 3],
+          spent <- [:available, :spent],
+          deadline <- [past(), future()],
+          do: {method, count, spent, deadline}
+
+    make_envelope = fn {method, count, spent, deadline} ->
+      %{envelope(method) | dispatch_count: count, extra_send: spent, deadline_us: deadline}
+    end
+
+    census_ctx = fn facts ->
+      context("eth_getBlockByNumber",
+        block_facts: facts,
+        missing_block: %{original?: false, missing: nil}
+      )
+    end
+
+    [
+      {{MissingBlock, :missing?, 4}, missing4, run_missing4},
+      {{MissingBlock, :missing?, 2},
+       for(method <- four_methods ++ [nil], answer <- answers, do: {method, answer}),
+       fn {method, answer} -> MissingBlock.missing?(method, answer) end},
+      {{MissingBlock, :gap_routes, 3},
+       for(
+         head <- heads,
+         channel <- channels,
+         height <- [8, 10, 11, 31],
+         do: {head, channel, height}
+       ), fn {head, channel, height} -> MissingBlock.gap_routes(head, channel, height) end},
+      {{MissingBlock, :height, 1}, Enum.map(numeric, &%{block_facts: &1}) ++ [nil, %{}],
+       &MissingBlock.height/1},
+      {{MissingBlock, :candidate?, 2},
+       for(
+         method <- four_methods,
+         facts <- numeric,
+         answer <- answers,
+         do: {method, facts, answer}
+       ) ++ [nil],
+       fn
+         {method, facts, answer} ->
+           MissingBlock.candidate?(%{method: method, block_facts: facts}, %{result: answer})
+
+         nil ->
+           MissingBlock.candidate?(nil, nil)
+       end},
+      {{MissingBlock, :observe, 4},
+       for(
+         facts <- numeric,
+         answer <- answers,
+         head <- Enum.take(heads, 7),
+         do: {facts, answer, head}
+       ),
+       fn {facts, answer, head} ->
+         MissingBlock.observe(census_ctx.(facts), channel(), %{result: answer}, head)
+       end},
+      {{MissingBlock, :capture, 3}, [nil], fn _ -> :not_compared_reads_catalogue end},
+      {{MissingBlock, :finish, 3},
+       for(
+         status <- [:ok, :error],
+         value <- [success(:null), nil],
+         missing <- [nil, %{reason: :x}],
+         facts <- Enum.take(numeric, 2),
+         do: {status, value, missing, facts}
+       ),
+       fn {status, value, missing, facts} ->
+         ctx = %{
+           census_ctx.(facts)
+           | missing_block: %{original?: true, missing: missing},
+             executed_channel: nil
+         }
+
+         MissingBlock.finish(status, value, ctx)
+       end},
+      {{MissingBlock, :decision, 2}, [nil, %{reason: :x}],
+       fn missing ->
+         MissingBlock.decision(
+           %{census_ctx.(nil) | missing_block: %{original?: true, missing: missing}},
+           :recovered
+         )
+       end},
+      {{NullRecovery, :assess, 4}, assess, run_assess},
+      {{NullRecovery, :missing?, 4},
+       for(
+         method <- four_methods,
+         facts <- numeric,
+         {_, result} <- Enum.take(answers, 5),
+         head <- heads,
+         channel <- channels,
+         do: {method, facts, result, head, channel}
+       ),
+       fn {method, facts, result, head, channel} ->
+         NullRecovery.missing?(%{method: method, block_facts: facts}, result, head, channel)
+       end},
+      {{NullRecovery, :denial, 1}, envelopes ++ [nil],
+       fn
+         nil -> NullRecovery.denial(nil)
+         e -> NullRecovery.denial(make_envelope.(e))
+       end},
+      {{NullRecovery, :reserve, 1}, envelopes ++ [nil],
+       fn
+         nil -> NullRecovery.reserve(nil)
+         e -> NullRecovery.reserve(make_envelope.(e))
+       end},
+      {{NullRecovery, :holds_original?, 2}, Enum.take(errors(), 8),
+       fn error ->
+         NullRecovery.holds_original?(
+           %{null_recovery: struct(NullRecovery.State, original: error)},
+           error
+         )
+       end},
+      {{NullRecovery, :decision, 2}, [nil, %{reason: :x}],
+       fn missing ->
+         NullRecovery.decision(
+           %{census_ctx.(nil) | missing_block: %{original?: true, missing: missing}},
+           :declined
+         )
+       end}
+    ]
+  end
+
+  defp claim_cases do
+    application = Enum.filter(facts(), &match?(%{kind: :application_error}, &1))
+
+    outcomes =
+      for fact <- Enum.take(facts(), 80) ++ Enum.take(Enum.reverse(facts()), 19),
+          error <- [nil | Enum.drop(errors(), 21)],
+          do: {fact, error}
+
+    ctxs = [
+      context("eth_getBalance", prepared_request: :prepared),
+      context("eth_getBalance", prepared_request: nil),
+      context("eth_getBalance",
+        prepared_request: :prepared,
+        opts: options(provider_override: "p", failover_on_override: false)
+      ),
+      context("eth_getBalance",
+        prepared_request: :prepared,
+        opts: options(provider_override: "p", failover_on_override: true)
+      )
+    ]
+
+    state = fn error, deadline ->
+      %{
+        context("eth_getBalance")
+        | claim_audit:
+            struct(ClaimAudit.State,
+              original_error: error,
+              original_channel: channel(),
+              original_fact: hd(application),
+              dispatch_limit: 3
+            ),
+          execution_envelope: %{envelope("eth_getBalance") | deadline_us: deadline}
+      }
+    end
+
+    settle =
+      for error <- [JError.new(-32_602, "invalid", category: :invalid_params), nil],
+          deadline <- [past(), future()],
+          reason <- [nil, :caller_abandoned, :deadline_exhausted],
+          given <- Enum.take(errors(), 12),
+          do: {error, deadline, reason, given}
+
+    [
+      {{ClaimAudit, :assess, 2},
+       for(
+         {fact, error} <- outcomes,
+         ctx <- ctxs,
+         do: {%{fact: fact, result: {:error, error}}, ctx}
+       ) ++
+         [
+           {%{fact: nil}, %{}},
+           {%{}, %{}},
+           {%{fact: hd(application)}, %{}},
+           {%{fact: hd(application), result: {:error, Enum.at(errors(), 21)}}, %{}}
+         ], fn {outcome, ctx} -> ClaimAudit.assess(outcome, ctx) end},
+      {{ClaimAudit, :mode, 1}, ["leaf", nil], &ClaimAudit.mode/1},
+      {{ClaimAudit, :census, 3},
+       for(
+         fact <- Enum.take(application, 14),
+         error <- Enum.drop(errors(), 21),
+         do: {fact, error}
+       ),
+       fn {fact, error} ->
+         ClaimAudit.census(%{fact: fact, result: {:error, error}}, hd(ctxs), channel())
+       end},
+      {{ClaimAudit, :start, 4}, [nil], fn _ -> :not_compared_spends_budget_through_envelope end},
+      {{ClaimAudit, :preserve_budget, 1}, [hd(ctxs), %{}, state.(nil, future())],
+       &ClaimAudit.preserve_budget/1},
+      {{ClaimAudit, :vendor_group, 1},
+       [channel(), nil, %{template_provider_config: nil, transport: :http}],
+       &ClaimAudit.vendor_group/1},
+      {{ClaimAudit, :record_peer, 2},
+       for(vendor <- [nil, :alpha], status <- [:pending, :peer], do: {vendor, status}),
+       fn {vendor, status} ->
+         ctx = state.(nil, future())
+
+         ClaimAudit.record_peer(
+           %{ctx | claim_audit: %{ctx.claim_audit | original_vendor: vendor, status: status}},
+           channel()
+         )
+       end},
+      {{ClaimAudit, :holds_original?, 2}, Enum.take(errors(), 12),
+       fn error -> ClaimAudit.holds_original?(state.(error, future()), error) end},
+      {{ClaimAudit, :finish_success, 1}, Enum.take(errors(), 6),
+       fn error -> ClaimAudit.finish_success(state.(error, future())) end},
+      {{ClaimAudit, :finish_failure, 2}, settle,
+       fn {error, deadline, reason, given} ->
+         ClaimAudit.finish_failure(
+           %{state.(error, deadline) | terminal_reason: reason},
+           given || JError.new(-32_000, "x")
+         )
+       end},
+      {{ClaimAudit, :decision, 2}, [:applied, :peer_not_dispatched],
+       fn result -> ClaimAudit.decision(hd(ctxs), result) end}
+    ]
+  end
+
+  defp classification_cases do
+    messages = [
+      nil,
+      "",
+      "execution reverted",
+      "invalid params",
+      "too many requests",
+      "Too Many Requests",
+      "the plan does not support this",
+      "payment required",
+      "missing trie node",
+      "header not found",
+      "retry in 1.237s",
+      "try again in 2 seconds",
+      "nonce too low",
+      "already known",
+      "invalid nonce",
+      <<255>>,
+      "quota exhausted\n",
+      "query returned more than 10000 results",
+      "block range is too large",
+      String.duplicate("é", 600) <> " unauthorized",
+      false,
+      12
+    ]
+
+    codes = [
+      -32_700,
+      -32_603,
+      -32_602,
+      -32_601,
+      -32_600,
+      -32_000,
+      -32_001,
+      -32_005,
+      -32_007,
+      3,
+      3.0,
+      nil,
+      402,
+      429,
+      503,
+      -32_099
+    ]
+
+    datas = [
+      nil,
+      false,
+      %{},
+      "0x08c379a0",
+      %{"data" => "0x4e487b71"},
+      %{"status" => 402},
+      %{"retry_after" => "3"}
+    ]
+
+    triples = for code <- codes, message <- messages, data <- datas, do: {code, message, data}
+    pairs = for code <- codes, message <- messages, do: {code, message}
+
+    statuses = [nil, 200, 401, 402, 403, 408, 429, 500, 503]
+
+    reasons = [
+      :timeout,
+      :not_connected,
+      :connection_closed,
+      :connection_failed,
+      :no_channels_available,
+      {:rate_limit, %{status: 429, headers: [{"retry-after", "2"}]}},
+      {:rate_limit, %{status: 402}},
+      {:rate_limit, "slow down"},
+      {:network_error, :econnrefused},
+      {:upstream_request_budget_exhausted, 1_500},
+      {:local_capacity_rejection, :upstream_capacity},
+      {:response_limit, :response_bytes},
+      {:encode_error, :bad},
+      {:request_build_error, :bad},
+      {:server_error, %{status: 503, body: "x"}},
+      {:client_error, %{status: 400, body: "{\"error\":{\"code\":-32602,\"message\":\"bad\"}}"}},
+      {:client_error, %{status: 429, body: "x"}},
+      {:ws_upgrade_error, 429, [{"retry-after", "4"}]},
+      {:ws_upgrade_error, 408, []},
+      {:ws_upgrade_error, 503, []},
+      {:ws_upgrade_error, 401, []},
+      {:ws_close, 1011, "boom"},
+      {:ws_disconnect, {:remote, 1006, "gone"}},
+      {:ws_disconnect, :closed},
+      {:ws_exit, :killed},
+      {:health_check, :timeout},
+      %{"error" => %{"code" => -32_005, "message" => "limit"}},
+      %{"error" => %{"code" => 3, "message" => "execution reverted", "data" => "0x08c379a0"}},
+      :other,
+      nil
+    ]
+
+    headers = [
+      [],
+      [{"retry-after", "3"}],
+      [{"retry-after", "1.5"}],
+      [{"Retry-After", "-2"}],
+      [{"x-ratelimit-reset", "9"}],
+      nil
+    ]
+
+    [
+      {{ErrorClassification, :categorize, 2}, pairs,
+       fn {c, m} -> ErrorClassification.categorize(c, m) end},
+      {{ErrorClassification, :categorize, 3}, triples,
+       fn {c, m, d} -> ErrorClassification.categorize(c, m, d) end},
+      {{ErrorClassification, :categorize_with_claim, 2}, pairs,
+       fn {c, m} -> ErrorClassification.categorize_with_claim(c, m) end},
+      {{ErrorClassification, :categorize_with_claim, 3}, triples,
+       fn {c, m, d} -> ErrorClassification.categorize_with_claim(c, m, d) end},
+      {{ErrorClassification, :categorize_with_path, 2}, pairs,
+       fn {c, m} -> ErrorClassification.categorize_with_path(c, m) end},
+      {{ErrorClassification, :categorize_with_path, 3}, triples,
+       fn {c, m, d} -> ErrorClassification.categorize_with_path(c, m, d) end},
+      {{ErrorClassification, :retriable?, 2}, pairs,
+       fn {c, m} -> ErrorClassification.retriable?(c, m) end},
+      {{ErrorClassification, :retriable?, 3}, triples,
+       fn {c, m, d} -> ErrorClassification.retriable?(c, m, d) end},
+      {{ErrorClassification, :invalid_request_plan_restriction?, 3}, triples,
+       fn {c, m, d} -> ErrorClassification.invalid_request_plan_restriction?(c, m, d) end},
+      {{ErrorClassification, :breaker_penalty?, 1},
+       [
+         :rate_limit,
+         :provider_error,
+         :invalid_params,
+         :timeout,
+         :local_capacity_rejection,
+         nil,
+         false
+       ], &ErrorClassification.breaker_penalty?/1},
+      {{ErrorClassification, :retriable_for_category?, 1},
+       [:rate_limit, :provider_error, :invalid_params, :timeout, :cancelled, nil, false],
+       &ErrorClassification.retriable_for_category?/1},
+      {{ErrorClassification, :provider_billing?, 1}, messages ++ statuses,
+       &ErrorClassification.provider_billing?/1},
+      {{ErrorClassification, :provider_health_failure?, 1},
+       [:rate_limit, :provider_error, :timeout, :network_error, nil],
+       &ErrorClassification.provider_health_failure?/1},
+      {{ErrorClassification, :quota_exhausted?, 1}, messages ++ statuses,
+       &ErrorClassification.quota_exhausted?/1},
+      {{ErrorClassifier, :classify, 2}, pairs, fn {c, m} -> ErrorClassifier.classify(c, m) end},
+      {{ErrorClassifier, :classify, 3},
+       for({c, m, d} <- triples, s <- [nil, 429], do: {c, m, d, s}),
+       fn {c, m, d, s} -> ErrorClassifier.classify(c, m, data: d, http_status: s) end},
+      {{ErrorClassifier, :resolve, 2}, pairs, fn {c, m} -> ErrorClassifier.resolve(c, m) end},
+      {{ErrorClassifier, :resolve, 3},
+       for({c, m, d} <- triples, s <- [nil, 401, 429], do: {c, m, d, s}),
+       fn {c, m, d, s} ->
+         ErrorClassifier.resolve(c, m,
+           data: d,
+           http_status: s,
+           provider_id: "leaf-provider",
+           profile: "leaf",
+           chain_id: 1
+         )
+       end},
+      {{ErrorClassifier, :observe, 3}, Enum.take(pairs, 40),
+       fn {c, m} -> ErrorClassifier.observe(ErrorClassifier.resolve(c, m), :leaf, %{}) end},
+      {{ErrorNormalizer, :normalize, 1}, reasons ++ Enum.drop(errors(), 1),
+       &ErrorNormalizer.normalize/1},
+      {{ErrorNormalizer, :normalize, 2}, for(r <- reasons, t <- [:http, :ws], do: {r, t}),
+       fn {r, t} -> ErrorNormalizer.normalize(r, provider_id: "leaf-provider", transport: t) end},
+      {{ErrorNormalizer, :retry_after_ms, 2},
+       for(h <- headers, e <- [nil, %{"retry_after" => 5}, "retry in 1.2s"], do: {h, e}),
+       fn {h, e} -> ErrorNormalizer.retry_after_ms(h, e) end},
+      {{ErrorResolution, :application_category, 1},
+       [
+         :rate_limit,
+         :local_capacity_rejection,
+         :invalid_params,
+         :client_error,
+         :execution_revert,
+         :provider_error,
+         :timeout,
+         :method_not_found,
+         :capability_violation,
+         :block_not_available,
+         nil,
+         false
+       ], &ErrorResolution.application_category/1},
+      {{ErrorResolution, :classification, 1}, [resolution(:invalid_params), nil, %{}],
+       &ErrorResolution.classification/1},
+      {{TransactionOutcome, :classify, 2}, pairs,
+       fn {c, m} -> TransactionOutcome.classify(c, m) end},
+      {{TransactionOutcome, :reason, 1},
+       Enum.map(pairs, fn {c, m} -> %JError{code: c, message: m} end) ++ Enum.drop(errors(), 1),
+       &TransactionOutcome.reason/1},
+      {{TransactionOutcome, :error_options, 2}, pairs,
+       fn {c, m} -> TransactionOutcome.error_options(c, m) end},
+      {{TransactionOutcome, :resolve, 3},
+       for({c, m} <- pairs, d <- Enum.take(datas, 4), do: {c, m, d}),
+       fn {c, m, d} -> TransactionOutcome.resolve(c, m, data: d, provider_id: "leaf-provider") end},
+      {{TransactionOutcome, :transport_error, 2}, reasons ++ Enum.drop(errors(), 1),
+       fn r ->
+         TransactionOutcome.transport_error(r, provider_id: "leaf-provider", transport: :http)
+       end},
+      {{TransactionOutcome, :retry_after, 1},
+       [
+         nil,
+         %{data: nil},
+         %{data: %{retry_after_ms: 5}},
+         %{data: %{"retry_after_ms" => 7}},
+         %{data: "x"}
+       ], &TransactionOutcome.retry_after/1},
+      {{TransactionOutcome, :data_map, 1}, [nil, %{a: 1}, "x", 5],
+       &TransactionOutcome.data_map/1},
+      {{TransactionOutcome, :hash, 1}, [[signed()], ["0x"], ["0xzz"], [signed(), 1], nil, [5]],
+       &TransactionOutcome.hash/1}
+    ]
+  end
+
+  defp fact_cases do
+    [
+      {{ExecutionFact, :candidate_count!, 1}, [0, 1, 16, 17, -1, nil],
+       &ExecutionFact.candidate_count!/1},
+      {{ExecutionFact, :dispatch_count!, 1}, [0, 1, 16, 17, nil],
+       &ExecutionFact.dispatch_count!/1},
+      {{ExecutionFact, :certainty!, 1}, certainties() ++ [nil, :x], &ExecutionFact.certainty!/1},
+      {{ExecutionFact, :execution_safety!, 1}, safeties() ++ [nil],
+       &ExecutionFact.execution_safety!/1},
+      {{ExecutionFact, :transport!, 1}, [:http, :ws, nil], &ExecutionFact.transport!/1},
+      {{ExecutionFact, :member!, 3}, [:a, :b, nil], &ExecutionFact.member!(&1, :field, [:a])},
+      {{ExecutionFact, :bounded!, 2}, ["x", String.duplicate("x", 300), nil, 5],
+       &ExecutionFact.bounded!(&1, :field)},
+      {{ExecutionFact, :optional_bounded!, 2}, ["x", nil, 5],
+       &ExecutionFact.optional_bounded!(&1, :field)},
+      {{ExecutionFact, :optional_duration!, 2}, [0, 5, -1, nil, 1.5],
+       &ExecutionFact.optional_duration!(&1, :field)},
+      {{ExecutionFact, :non_negative!, 2}, [0, 5, -1, nil],
+       &ExecutionFact.non_negative!(&1, :field)},
+      {{ExecutionFact, :positive!, 2}, [0, 5, -1, nil], &ExecutionFact.positive!(&1, :field)}
+    ]
+  end
+
+  defp pipeline_cases do
+    channel = channel()
+    sends = ~w(eth_getLogs eth_getBalance eth_sendRawTransaction)
+
+    choice_contexts =
+      for method <- sends,
+          safety <- [:replay_safe, :raw_transaction_broadcast],
+          count <- [0, 3],
+          head <- [nil, %{last_error: JError.new(-32_000, "head", category: :provider_error)}],
+          last <- [
+            nil,
+            JError.new(-32_601, "unsupported", category: :method_not_found),
+            JError.new(-32_000, "last", category: :provider_error)
+          ],
+          range <- [
+            nil,
+            JError.new(-32_005, "range",
+              category: :capability_violation,
+              data: %{max_range: 1_000}
+            )
+          ],
+          attempts <- [
+            [],
+            [attempt(:method_not_found)],
+            [attempt(:method_not_found), attempt(:provider_error)],
+            [attempt(false, false)]
+          ],
+          budget <- [
+            {[], 0, nil},
+            {[
+               %{
+                 provider_id: "p",
+                 transport: :http,
+                 reason: :upstream_request_budget_exhausted,
+                 retry_after_ms: 1_500
+               }
+             ], 0, past()}
+          ],
+          capture <- [nil, {:ok, 1, %{route: %{}}}],
+          do: {method, safety, count, head, last, range, attempts, budget, capture}
+
+    build = fn {method, safety, count, head, last, range, attempts, {refusals, others, retry_at},
+                capture} ->
+      context(method,
+        execution_envelope: %{
+          envelope(method)
+          | execution_safety: safety,
+            dispatch_count: count,
+            dispatch_limit: 3
+        },
+        head_policy: head,
+        last_attempt_error: last,
+        log_range_error: range,
+        attempted_channels: attempts,
+        budget_refusals: refusals,
+        non_budget_attempts: others,
+        budget_retry_at_ms: retry_at,
+        routing_capture: capture,
+        terminal_attempt_fact:
+          struct(Lasso.RPC.AttemptTerminal.Response,
+            kind: :application_error,
+            identity: identity()
+          )
+      )
+    end
+
+    outcomes =
+      for fact <- facts(),
+          result <- [
+            {:error, JError.new(-32_000, "x", category: :provider_error)},
+            {:error, :timeout, 12},
+            {:ok, :value, 3},
+            :weird
+          ],
+          do: %{fact: fact, result: result}
+
+    broadcast_errors = [
+      JError.new(-32_000, "nonce too low", category: :client_error),
+      JError.new(-32_004, "Upstream transport failed", category: :network_error),
+      JError.new(-32_005, "response too large", category: :local_capacity_rejection),
+      %JError{code: -32_601, message: 123, category: :method_not_found},
+      %JError{code: -32_000, message: 123, category: :provider_error}
+    ]
+
+    broadcast =
+      for method <- ["eth_sendRawTransaction", "eth_getBalance"],
+          fact <- facts(),
+          error <- broadcast_errors,
+          do: {%{method: method}, %{fact: fact, result: {:error, error}}}
+
+    pruned =
+      for safety <- [:replay_safe, :unknown],
+          facts <- [%{resource: :state, block: {:number, 1}}, %{resource: :logs}, nil],
+          fact <- Enum.take(facts(), 50),
+          do: {safety, facts, fact}
+
+    terminal_contexts =
+      [
+        context("eth_getBalance"),
+        context("eth_getBalance", terminal_reason: :caller_abandoned),
+        context("eth_getBalance",
+          terminal_reason: :deadline_exhausted,
+          request_dispatch_certainty: :dispatched
+        ),
+        context("eth_getBalance", head_policy: %{mode: "global"}),
+        context("eth_sendRawTransaction", terminal_reason: :dispatch_budget_exhausted)
+      ]
+
+    terminal_contexts =
+      terminal_contexts ++ Enum.map(terminal_contexts, &Map.from_struct/1) ++ [%{}, nil]
+
+    [
+      {{RequestPipeline, :leaf_exhaustion_error, 1}, choice_contexts,
+       &RequestPipeline.leaf_exhaustion_error(build.(&1))},
+      {{RequestPipeline, :leaf_dispatch_exhaustion_error, 1}, choice_contexts,
+       &RequestPipeline.leaf_dispatch_exhaustion_error(build.(&1))},
+      {{RequestPipeline, :leaf_profile_exhaustion, 2},
+       for(
+         i <- Enum.take_every(choice_contexts, 3),
+         error <- [
+           JError.new(-32_000, "generic", category: :provider_error),
+           JError.new(-32_601, "unsupported", category: :method_not_found)
+         ],
+         do: {i, error}
+       ), fn {i, error} -> RequestPipeline.leaf_profile_exhaustion(build.(i), error) end},
+      {{RequestPipeline, :leaf_policy_dispatched_error, 1}, choice_contexts,
+       &RequestPipeline.leaf_policy_dispatched_error(build.(&1))},
+      {{RequestPipeline, :leaf_mixed_method_not_found?, 2},
+       for(
+         i <- Enum.take_every(choice_contexts, 5),
+         error <- Enum.take(errors(), 5),
+         do: {i, error}
+       ), fn {i, error} -> RequestPipeline.leaf_mixed_method_not_found?(build.(i), error) end},
+      {{RequestPipeline, :leaf_bounded_error, 1},
+       [
+         :deadline_exhausted,
+         :dispatch_budget_exhausted,
+         :caller_abandoned,
+         :candidate_budget_exhausted,
+         :other
+       ], &RequestPipeline.leaf_bounded_error/1},
+      {{RequestPipeline, :leaf_possible_broadcast?, 2}, broadcast,
+       fn {ctx, outcome} -> RequestPipeline.leaf_possible_broadcast?(ctx, outcome) end},
+      {{RequestPipeline, :leaf_pruned_state_refusal?, 2}, pruned,
+       fn {safety, facts, fact} ->
+         ctx =
+           context("eth_getBalance",
+             execution_envelope: %{envelope("eth_getBalance") | execution_safety: safety},
+             block_facts: facts
+           )
+
+         RequestPipeline.leaf_pruned_state_refusal?(ctx, %{
+           fact: fact,
+           result:
+             {:error, JError.new(-32_000, "missing trie node", category: :block_not_available)}
+         })
+       end},
+      {{RequestPipeline, :leaf_owner_error, 1}, outcomes, &RequestPipeline.leaf_owner_error/1},
+      {{RequestPipeline, :leaf_owner_terminal_error, 2}, outcomes,
+       &RequestPipeline.leaf_owner_terminal_error(&1, channel)},
+      {{RequestPipeline, :leaf_fact_latency_ms, 1}, facts(),
+       &RequestPipeline.leaf_fact_latency_ms/1},
+      {{RequestPipeline, :leaf_authoritative_not_dispatched?, 1}, facts(),
+       &RequestPipeline.leaf_authoritative_not_dispatched?/1},
+      {{RequestPipeline, :build_request_terminal, 3},
+       for(
+         status <- [:ok, :error, :other],
+         value <- Enum.take(errors(), 14),
+         ctx <- terminal_contexts,
+         do: {status, value, ctx}
+       ),
+       fn {status, value, ctx} -> RequestPipeline.build_request_terminal(status, value, ctx) end}
+    ]
+  end
+end
