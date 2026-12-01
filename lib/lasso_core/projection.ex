@@ -33,7 +33,11 @@ defmodule LassoCore.Projection do
   @spec version() :: pos_integer()
   def version, do: @version
 
-  @spec project(Ending.t(), term()) :: t()
+  @doc """
+  The projection of `ending` under policy `version`, or `:unsupported` when the version or
+  the ending has none.
+  """
+  @spec project(Ending.t(), term()) :: t() | :unsupported
   def project(Ending.admission(reason: reason), 1) do
     fallback? =
       reason in [
@@ -109,6 +113,16 @@ defmodule LassoCore.Projection do
 
   def project(Ending.request(kind: :ordinary_exhaustion), 1),
     do: build(false, :return_exhaustion_error, :none, :neutral, :ordinary_exhaustion)
+
+  def project(_ending, _version), do: :unsupported
+
+  @doc "Whether the projection of `ending` weighs the attempt's execution safety."
+  @spec weighs_safety?(Ending.t()) :: boolean()
+  def weighs_safety?(Ending.response(kind: kind)), do: kind == :application_error
+  def weighs_safety?(Ending.invalid_response()), do: true
+  def weighs_safety?(Ending.transport_failure()), do: true
+  def weighs_safety?(Ending.deadline()), do: true
+  def weighs_safety?(_ending), do: false
 
   @doc "Qualifies an upstream success's usability without changing the committed ending."
   @spec qualify(t(), :accepted | :policy_rejected) :: t()

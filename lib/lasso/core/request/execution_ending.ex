@@ -19,14 +19,14 @@ defmodule Lasso.RPC.ExecutionEnding do
       kind: response.kind,
       error_code: option(response.error_code),
       error_category: option(response.error_category),
-      execution_safety: response.identity.execution_safety,
+      execution_safety: safety(response.identity),
       io_duration_us: response.io_duration_us
     )
   end
 
   def from_fact(%AttemptTerminal.InvalidResponse{} = invalid) do
     Ending.invalid_response(
-      execution_safety: invalid.identity.execution_safety,
+      execution_safety: safety(invalid.identity),
       io_duration_us: invalid.io_duration_us
     )
   end
@@ -34,7 +34,7 @@ defmodule Lasso.RPC.ExecutionEnding do
   def from_fact(%AttemptTerminal.TransportFailure{} = failure) do
     Ending.transport_failure(
       dispatch_certainty: failure.dispatch_certainty,
-      execution_safety: failure.identity.execution_safety,
+      execution_safety: safety(failure.identity),
       io_duration_us:
         if(is_integer(failure.io_duration_us), do: {:some, failure.io_duration_us}, else: :none)
     )
@@ -43,7 +43,7 @@ defmodule Lasso.RPC.ExecutionEnding do
   def from_fact(%AttemptTerminal.Deadline{} = deadline) do
     Ending.deadline(
       dispatch_certainty: deadline.dispatch_certainty,
-      execution_safety: deadline.identity.execution_safety,
+      execution_safety: safety(deadline.identity),
       censoring_boundary_us: deadline.censoring_boundary_us
     )
   end
@@ -72,6 +72,10 @@ defmodule Lasso.RPC.ExecutionEnding do
     do: Ending.request(kind: :ordinary_exhaustion)
 
   def from_fact(_fact), do: :unknown
+
+  # Only the projection weighs an attempt's execution safety, and it reads the identity itself.
+  defp safety(%{execution_safety: safety}), do: safety
+  defp safety(_identity), do: nil
 
   defp option(nil), do: :none
   defp option(value), do: {:some, value}

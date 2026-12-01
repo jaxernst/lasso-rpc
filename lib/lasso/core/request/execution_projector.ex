@@ -24,11 +24,20 @@ defmodule Lasso.RPC.ExecutionProjector do
   @spec project(struct(), 1) :: t()
   def project(fact, version \\ Projection.version())
 
-  def project(fact, 1),
-    do: fact |> ExecutionEnding.from_fact() |> Projection.project(1) |> from_record()
+  def project(fact, 1) do
+    ending = ExecutionEnding.from_fact(fact)
 
-  def project(_fact, version),
-    do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")
+    # A projection that weighs execution safety reads it from the attempt's identity, so a
+    # fact without one raises rather than projecting as unclassified.
+    if Projection.weighs_safety?(ending), do: fact.identity.execution_safety
+
+    case Projection.project(ending, 1) do
+      :unsupported -> unsupported(1)
+      projection -> from_record(projection)
+    end
+  end
+
+  def project(_fact, version), do: unsupported(version)
 
   @doc "Qualifies response usability without changing the committed transport fact."
   @spec qualify(t(), :accepted | :policy_rejected) :: t()
@@ -36,6 +45,9 @@ defmodule Lasso.RPC.ExecutionProjector do
 
   def qualify(%__MODULE__{diagnostic: :upstream_success} = projection, :policy_rejected),
     do: projection |> to_record() |> Projection.qualify(:policy_rejected) |> from_record()
+
+  defp unsupported(version),
+    do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")
 
   defp from_record(record),
     do: struct!(__MODULE__, Projection.projection(record))

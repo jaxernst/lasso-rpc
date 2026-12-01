@@ -162,6 +162,8 @@ defmodule LeafParity.Inputs do
       ),
       struct(AttemptTerminal.Deadline, identity: nil, dispatch_certainty: :dispatched),
       struct(AttemptTerminal.Response, kind: :success),
+      struct(AttemptTerminal.Response, identity: nil, kind: :partial, io_duration_us: 10),
+      struct(AttemptTerminal.InvalidResponse, identity: nil, reason: :invalid_json),
       struct(AdmissionTerminal, reason: :capacity),
       struct(RequestTerminal.UpstreamResponse),
       struct(RequestTerminal.LocalSuccess),
