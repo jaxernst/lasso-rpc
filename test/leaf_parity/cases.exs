@@ -879,11 +879,35 @@ defmodule LeafParity.Cases do
        fn {c, m} -> ErrorClassifier.observe(ErrorClassifier.resolve(c, m), :leaf, %{}) end},
       {{ErrorNormalizer, :normalize, 1}, reasons ++ Enum.drop(errors(), 1),
        &ErrorNormalizer.normalize/1},
-      {{ErrorNormalizer, :normalize, 2}, for(r <- reasons, t <- [:http, :ws], do: {r, t}),
+      {{ErrorNormalizer, :normalize, 2},
+       for(
+         r <-
+           reasons ++
+             [
+               {:rate_limit, %{status: 429, retry_after: "7"}},
+               {:rate_limit, %{status: 429, retry_after_ms: 1_200}},
+               {:rate_limit, %{status: 429, body: "Try again in 60 seconds"}},
+               {:rate_limit, %{"retry_after" => "9"}},
+               {:rate_limit, URI.parse("http://leaf")}
+             ],
+         t <- [:http, :ws],
+         do: {r, t}
+       ),
        fn {r, t} -> ErrorNormalizer.normalize(r, provider_id: "leaf-provider", transport: t) end},
       {{ErrorNormalizer, :retry_after_ms, 2},
-       for(h <- headers, e <- [nil, %{"retry_after" => 5}, "retry in 1.2s"], do: {h, e}),
-       fn {h, e} -> ErrorNormalizer.retry_after_ms(h, e) end},
+       for(
+         h <- headers,
+         e <- [
+           nil,
+           %{"retry_after" => 5},
+           "retry in 1.2s",
+           %{error_data: %{"retry_after_ms" => 1_500}, error_message: nil},
+           %{error_data: %{"retry_after" => "30"}, error_message: "retry in 2s"},
+           %{error_data: nil, error_message: "Try again in 60 seconds"},
+           %{error_data: URI.parse("http://leaf"), error_message: "retry in 2s"}
+         ],
+         do: {h, e}
+       ), fn {h, e} -> ErrorNormalizer.retry_after_ms(h, e) end},
       {{ErrorResolution, :application_category, 1},
        [
          :rate_limit,

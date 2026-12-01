@@ -65,7 +65,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     # Extract retry-after hint if this is a rate limit error
     data =
       if resolution.category == :rate_limit do
-        RetryAfter.put(raw_data, error)
+        retry_hint(raw_data, error)
       else
         raw_data
       end
@@ -85,7 +85,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
   def normalize({:rate_limit, %{status: status} = payload}, opts) when status in [402, 429] do
     JError.new(-32_005, Map.get(payload, :message, rate_limit_message(status)),
-      data: RetryAfter.put(nil, payload),
+      data: retry_hint(nil, payload),
       original_code: Map.get(payload, :code, -32_005),
       provider_id: Keyword.get(opts, :provider_id),
       source: Keyword.get(opts, :context, :transport),
@@ -108,7 +108,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         normalized_json_rpc_error(code, message, data, payload, opts)
 
       {:raw, _code, _message} ->
-        data = payload |> public_transport_data() |> RetryAfter.put(payload)
+        data = payload |> public_transport_data() |> retry_hint(payload)
 
         JError.new(-32_005, "Rate limited by provider",
           data: data,
@@ -649,9 +649,27 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
     case Lasso.Discovery.ErrorClassifier.parse_retry_after(headers, nil) do
       delay when is_integer(delay) and delay > 0 -> RetryAfter.bounded(delay)
-      _ -> RetryAfter.from_body(error)
+      _ -> error |> keyed_body!() |> RetryAfter.from_body()
     end
   end
+
+  defp retry_hint(data, payload), do: RetryAfter.put(data, keyed!(payload, :retry_after_ms))
+
+  defp keyed_body!(%{error_data: data, error_message: _message} = error) do
+    keyed!(data, "retry_after_ms")
+    error
+  end
+
+  defp keyed_body!(error), do: error
+
+  # Retry hints are read from error data and payloads by key, which a struct without the
+  # Access behaviour refuses.
+  defp keyed!(%_{} = value, key) do
+    Access.get(value, key)
+    value
+  end
+
+  defp keyed!(value, _key), do: value
 
   # ===========================================================================
   # Private Helpers
