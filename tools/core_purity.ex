@@ -21,6 +21,8 @@ defmodule LassoCore.Purity do
     Record,
     String.Chars,
     ArgumentError,
+    Base,
+    :binary,
     :lists,
     :maps,
     :erlang
