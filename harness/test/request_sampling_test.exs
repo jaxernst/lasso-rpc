@@ -14,6 +14,8 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
   @census [:lasso, :rpc, :claim_audit, :census]
+  @block "eth_getBlockByNumber"
+  @latest ["latest", false]
 
   test "a census writer that turns claim audit off stops the claim before its peer is sent" do
     {names, report} = claim_with_census_writer(:mode_off)
@@ -27,6 +29,41 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
     assert names == ["sampling-first", "sampling-second"]
     assert get_in(report, ["error", "data", "reason"]) == "deadline_exhausted"
+  end
+
+  # Until ruling 1 is approved, an accepted answer under a head policy is checked against the
+  # deadline again after the writes that follow it.
+  test "a head-policy answer is withheld when the writes after it cross the deadline" do
+    head_policy_read(fn fleets, tenant, terminals ->
+      {response, sends} =
+        Settle.closed(
+          fn -> Rpc.call(Tenant.credentials(tenant), @block, @latest) end,
+          fleets,
+          %{method: @block, params: @latest}
+        )
+
+      assert_receive {:census_writer, :slow_success}, 200
+      assert Enum.map(sends, & &1.fleet) == ["sampling-head"]
+      assert get_in(response.body, ["error", "data", "reason"]) == "deadline_exhausted"
+      assert {_, _, %{result: :error}} = terminal(terminals, tenant)
+    end)
+  end
+
+  test "a caller gone while the writes after a head-policy answer run abandons the request" do
+    head_policy_read(fn [fleet], tenant, terminals ->
+      wire =
+        tenant.rpc_url
+        |> String.replace("http://", "ws://")
+        |> String.replace("/rpc/", "/ws/rpc/")
+        |> Rpc.wire!()
+
+      Rpc.send!(wire, @block, @latest)
+      assert_receive {:census_writer, :slow_success}, 2_000
+      Rpc.close!(wire)
+
+      assert {_, _, %{result: :error}} = terminal(terminals, tenant)
+      assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @block))
+    end)
   end
 
   test "a settled claim audit drops the original error from the returned context" do
@@ -89,6 +126,37 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
+  defp head_policy_read(fun) do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    put_env(:method_timeouts, Map.put(timeouts, @block, 600))
+
+    with_upstreams(["sampling-head"], [chain: %{"head_policy" => "local"}], fn [fleet] = fleets,
+                                                                               tenant ->
+      header = %{
+        "number" => "0x2710",
+        "hash" => "0x" <> String.duplicate("a", 64),
+        "timestamp" => Fleet.block_timestamp()
+      }
+
+      Fleet.script(fleet, @block, [], {:answer, header})
+      Fleet.drain(fleet)
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+      handler = make_ref()
+      config = {self(), tenant.profile, :slow_success}
+      :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
+
+      try do
+        fun.(fleets, tenant, terminals)
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  defp terminal(terminals, tenant),
+    do: Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @block))
+
   defp claim_with_census_writer(writer) do
     put_env(:claim_audit_mode, :on)
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
@@ -137,6 +205,16 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         {observer, profile, :cross_deadline}
       ) do
     send(observer, {:census_writer, :cross_deadline})
+    Process.sleep(750)
+  end
+
+  def census(
+        _event,
+        _measurements,
+        %{profile: profile, method: @block, category: :none},
+        {observer, profile, :slow_success}
+      ) do
+    send(observer, {:census_writer, :slow_success})
     Process.sleep(750)
   end
 

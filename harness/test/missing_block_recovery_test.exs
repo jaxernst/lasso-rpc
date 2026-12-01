@@ -7,6 +7,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   @behind 9_950
   @start 10_000
   @rounds 10
+  @census [:lasso, :rpc, :claim_audit, :census]
 
   # On a 20 ms chain the band is 20 blocks, so the round keeps the laggard 50 blocks behind
   # out of head reads. Age credit lifts its observation past the blocks the client reads,
@@ -68,6 +69,80 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
+  # Until ruling 1 is approved, a recovery alternate's answer is checked against the deadline
+  # again after the writes that follow it, and the held null is returned either way.
+  for {name, alternate} <- [{"block", :block}, {"null", :null}] do
+    test "an alternate's #{name} is withheld when the writes after it cross the deadline" do
+      world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+        deferred!(tenant, fleets, laggard)
+        observed_by = System.monotonic_time(:millisecond)
+        credited!(tenant, fleets, laggard, @start + 2, observed_by)
+        height = advance(tenant, head, 2)
+        params = [hex(height), false]
+
+        alternate(peer, head, unquote(alternate))
+
+        decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+        slowed = slow_second_census(tenant)
+
+        {response, sent} =
+          Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+            method: "eth_getBlockByNumber",
+            params: params
+          })
+
+        assert_receive {:census_slowed, ^slowed}, 200
+        assert %{"result" => nil} = response.body
+        assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+
+        Settle.event(
+          decisions,
+          &(&1.profile == tenant.profile and &1.result == :alternate_failed)
+        )
+      end)
+    end
+  end
+
+  defp slow_second_census(tenant) do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    put_env(:method_timeouts, Map.put(timeouts, "eth_getBlockByNumber", 600))
+    handler = make_ref()
+    config = {self(), handler, tenant.profile, :counters.new(1, [])}
+    :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
+    on_exit(fn -> :telemetry.detach(handler) end)
+    handler
+  end
+
+  @doc false
+  def census(
+        _event,
+        _measurements,
+        %{profile: profile, method: "eth_getBlockByNumber"},
+        {observer, handler, profile, seen}
+      ) do
+    :counters.add(seen, 1, 1)
+
+    if :counters.get(seen, 1) == 2 do
+      send(observer, {:census_slowed, handler})
+      Process.sleep(750)
+    end
+  end
+
+  def census(_event, _measurements, _metadata, _config), do: :ok
+
+  defp put_env(key, value) do
+    previous = Application.fetch_env(:lasso, key)
+    Application.put_env(:lasso, key, value)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, old} -> Application.put_env(:lasso, key, old)
+        :error -> Application.delete_env(:lasso, key)
+      end
+    end)
+  end
+
   defp world(roles, action) do
     head = :atomics.new(1, signed: false)
     :atomics.put(head, 1, @start)
@@ -118,6 +193,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
     Fleet.script(fleet, "eth_getBlockByNumber", [], blocks(head))
   end
+
+  defp alternate(_peer, _head, :block), do: :ok
+
+  defp alternate(peer, head, :null),
+    do: Fleet.script(peer, "eth_getBlockByNumber", [{:answer, nil}], blocks(head))
 
   defp blocks(head), do: {:respond, &block(&1, current(head))}
 
