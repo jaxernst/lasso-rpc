@@ -43,7 +43,7 @@ load-balanced random choice. Recording base several times and passing every base
 first (`scripts/differential compare base1.bin base2.bin base3.bin branch.bin`) lists those
 tests as unstable in base and compares the rest.
 
-`harness/test/differential_scenarios_test.exs` adds seeded scenarios (`--include
+`harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-200`): two to five upstreams
 with a random mix of answers, errors, statuses, malformed bodies, slow answers and
 disconnects, across plain reads, log reads, unknown methods, raw and synchronous raw
