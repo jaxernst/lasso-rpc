@@ -1,6 +1,6 @@
 # core-failover-3
 
-- `core-failover-3` Replay-safe method rejection may continue within the original attempt and deadline bounds. **unguarded**.
+- `core-failover-3` Replay-safe method rejection may continue within the original attempt and deadline bounds.
 
 [Area and shared preconditions](README.md).
 
