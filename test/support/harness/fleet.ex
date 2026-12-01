@@ -53,13 +53,14 @@ defmodule Lasso.Test.Harness.Fleet do
   def init({owner, name}) do
     ref = {__MODULE__, make_ref()}
 
-    {:ok, _} = listen(ref)
+    {:ok, _, path} = listen(ref)
+    authority = "127.0.0.1:#{:ranch.get_port(ref)}#{path}"
 
     endpoint = %{
       pid: self(),
       name: name,
-      url: "http://127.0.0.1:#{:ranch.get_port(ref)}",
-      ws_url: "ws://127.0.0.1:#{:ranch.get_port(ref)}/ws"
+      url: "http://#{authority}",
+      ws_url: "ws://#{authority}/ws"
     }
 
     Lasso.Test.Differential.Recorder.upstream(name, [endpoint.url, endpoint.ws_url])
@@ -78,27 +79,31 @@ defmodule Lasso.Test.Harness.Fleet do
   end
 
   defp listen(ref) do
-    options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port()]}
+    {port, path} = address()
+    options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port]}
     dispatch = :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])
 
     case :cowboy.start_clear(ref, options, %{env: %{dispatch: dispatch}}) do
       {:error, :eaddrinuse} -> listen(ref)
-      started -> started
+      {:ok, listener} -> {:ok, listener, path}
+      error -> error
     end
   end
 
   # Under the trace differential every run must see the same URLs, so upstreams take ports in
   # turn from the block the run was given instead of port 0, skipping one still held by an
   # upstream a longer-lived owner started. Each test starts at its own offset, so a test that
-  # starts more or fewer upstreams leaves the ports of the tests after it alone.
-  defp port do
+  # starts more or fewer upstreams leaves the ports of the tests after it alone. Ports repeat
+  # across tests, so the path names the test and upstream: the node keys breaker and learned
+  # state by URL, and a later test must not inherit an earlier one's.
+  defp address do
     case System.get_env("LASSO_DIFF_PORTS") do
       nil ->
-        0
+        {0, ""}
 
       base ->
         {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
-        String.to_integer(base) + rem(test * 16 + count, 499)
+        {String.to_integer(base) + rem(test * 16 + count, 499), "/u#{test}-#{count}"}
     end
   end
 
@@ -210,7 +215,7 @@ defmodule Lasso.Test.Harness.Fleet do
 
   defmodule Wire do
     def init(req, fleet) do
-      if :cowboy_req.path(req) == "/ws" do
+      if String.ends_with?(:cowboy_req.path(req), "/ws") do
         Lasso.Test.Harness.Fleet.connection_event(fleet, "fixture_upgrade")
         |> released()
 
