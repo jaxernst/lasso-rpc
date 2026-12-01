@@ -46,9 +46,17 @@ defmodule Lasso.Test.Differential.Recorder do
   ]
 
   @telemetry {:telemetry, :execute, 3}
+  @verdict {Lasso.BlockSync.Registry, :put_head_lags, 2}
+
+  # Logs a request that ran out of time between entry and its first candidate, which only a
+  # publication handoff wait reaches; it is compared whenever it runs.
+  @optional [{Lasso.RPC.Selection.Exhaustion, :log_failure, 3}]
 
   @doc "Every traced function; a recording in which one never ran is not evidence."
   def trace_points, do: [@entry, @wire, @test_start, @acquire, @telemetry | @routes ++ @writers]
+
+  @doc "Traced functions a recording must reach."
+  def required_trace_points, do: trace_points() -- @optional
 
   @doc "Starts the recorder and writes its recording to `file` after the suite."
   def attach(file) do
@@ -88,6 +96,27 @@ defmodule Lasso.Test.Differential.Recorder do
   @doc "Counts a named fixture event, such as a slowed writer actually delaying a request."
   def note(name), do: cast({:note, name})
 
+  @doc """
+  Returns once `count` head-round verdicts have been stored for the profile, so a fixture
+  reads after a known number of rounds rather than polling until one lands.
+  """
+  def verdicts(profile, count, timeout),
+    do: GenServer.call(__MODULE__, {:verdicts, profile, count}, timeout)
+
+  @doc "How many soon probes Lasso has asked for so far, once every earlier call is counted."
+  def soon_probes do
+    ref = :erlang.trace_delivered(:all)
+
+    receive do
+      {:trace_delivered, :all, ^ref} -> :ok
+    end
+
+    GenServer.call(__MODULE__, :soon_probes, :infinity)
+  end
+
+  @doc "Whether this run records a trace."
+  def attached?, do: Process.whereis(__MODULE__) != nil
+
   @doc "Waits until every trace message sent so far is handled and returns the recording."
   def collect do
     ref = :erlang.trace_delivered(:all)
@@ -112,7 +141,7 @@ defmodule Lasso.Test.Differential.Recorder do
 
   @impl true
   def init(_) do
-    for {module, function, arity} <- trace_points() do
+    for {module, function, arity} <- [@verdict | trace_points()] do
       Code.ensure_loaded!(module)
 
       unless {function, arity} in module.module_info(:functions),
@@ -122,6 +151,7 @@ defmodule Lasso.Test.Differential.Recorder do
     :erlang.trace_pattern(@entry, [{:_, [], [{:return_trace}, {:exception_trace}]}], [:local])
     :erlang.trace_pattern(@test_start, [{:_, [], [{:return_trace}]}], [:local])
     :erlang.trace_pattern(@acquire, [{:_, [], [{:return_trace}]}], [:global])
+    :erlang.trace_pattern(@verdict, [{:_, [], [{:return_trace}]}], [:global])
 
     for mfa <- [@wire | @routes ++ @writers], do: :erlang.trace_pattern(mfa, true, [:global])
 
@@ -152,12 +182,25 @@ defmodule Lasso.Test.Differential.Recorder do
        hits: Map.new(trace_points(), &{&1, 0}),
        values: %{},
        background: %{},
-       notes: %{}
+       notes: %{},
+       verdicts: %{},
+       verdict_calls: %{},
+       verdict_waiters: []
      }}
   end
 
   @impl true
   def handle_call({:label, label}, _from, state), do: {:reply, :ok, start_label(state, label)}
+
+  def handle_call(:soon_probes, _from, state),
+    do:
+      {:reply, Map.fetch!(state.hits, {Lasso.Providers.ProbeCoordinator, :probe_soon, 2}), state}
+
+  def handle_call({:verdicts, profile, count}, from, state) do
+    if Map.get(state.verdicts, profile, 0) >= count,
+      do: {:reply, :ok, state},
+      else: {:noreply, update_in(state.verdict_waiters, &[{profile, count, from} | &1])}
+  end
 
   def handle_call(:collect, _from, state) do
     sessions =
@@ -267,6 +310,25 @@ defmodule Lasso.Test.Differential.Recorder do
       :error ->
         {:noreply, s}
     end
+  end
+
+  def handle_info(
+        {:trace_ts, pid, :call, {Lasso.BlockSync.Registry, :put_head_lags, [scope, _lags]}, _},
+        s
+      ),
+      do: {:noreply, put_in(s.verdict_calls[pid], scope.profile_id)}
+
+  def handle_info({:trace_ts, pid, :return_from, @verdict, _result, _ts}, s) do
+    {profile, calls} = Map.pop(s.verdict_calls, pid)
+    verdicts = Map.update(s.verdicts, profile, 1, &(&1 + 1))
+
+    {ready, waiting} =
+      Enum.split_with(s.verdict_waiters, fn {p, count, _from} ->
+        Map.get(verdicts, p, 0) >= count
+      end)
+
+    for {_profile, _count, from} <- ready, do: GenServer.reply(from, :ok)
+    {:noreply, %{s | verdicts: verdicts, verdict_calls: calls, verdict_waiters: waiting}}
   end
 
   def handle_info({:trace_ts, pid, :call, {_module, _function, args} = mfa, ts}, s) do

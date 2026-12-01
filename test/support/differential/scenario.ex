@@ -139,7 +139,7 @@ defmodule Lasso.Test.Differential.Scenario do
         )
 
       try do
-        Enum.each(fleets, &connected!(tenant, &1))
+        Enum.each(fleets, &Tenant.connected!(tenant, &1))
 
         with_environment(scenario, method, tenant, fn ->
           send_request(scenario.client, tenant, hd(fleets), method, params)
@@ -268,33 +268,6 @@ defmodule Lasso.Test.Differential.Scenario do
     if Map.get(metadata, :profile) in [profile, nil] do
       Recorder.note({:slowed, event})
       Process.sleep(delay)
-    end
-  end
-
-  # Opens the upstream's channels once its WebSocket is up, so no background opener races the
-  # request to decide which configuration a channel carries.
-  defp connected!(tenant, fleet, tries \\ 100) do
-    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
-
-    connected? =
-      match?([{_, _}], Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance})) and
-        Lasso.RPC.Transport.WebSocket.Connection.status(instance).connected
-
-    cond do
-      connected? ->
-        for transport <- [:http, :ws] do
-          {:ok, _channel} =
-            Lasso.RPC.TransportRegistry.get_channel(tenant.profile, 31_337, fleet.name, transport)
-        end
-
-        :ok
-
-      tries > 0 ->
-        Process.sleep(20)
-        connected!(tenant, fleet, tries - 1)
-
-      true ->
-        raise "no connected WebSocket for #{fleet.name}"
     end
   end
 end

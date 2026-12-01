@@ -68,12 +68,13 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
         # With the quota route held, reads skip to the backup while the throttle is held
         # and return to the throttle once its cooldown ends; a late observer only
         # lengthens the measurement.
-        Settle.await("throttled route held", fn ->
+        Settle.at("throttled route held", sent_at + 200, fn ->
           if read(tenant, fleets) == [backup.name], do: {:ok, :held}
         end)
 
-        Settle.await(
+        Settle.at(
           "throttled route released",
+          sent_at + 1_300,
           fn -> if read(tenant, fleets) == [throttle.name], do: {:ok, :released} end,
           10_000
         )

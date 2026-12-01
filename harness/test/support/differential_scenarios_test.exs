@@ -16,4 +16,46 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
       Scenario.run(Scenario.generate(unquote(seed)))
     end
   end
+
+  # Scenarios the seeds reach too rarely to count on.
+  @fixed %{
+    "a rate-limited first route whose capacity writer is slowed past the deadline" => %{
+      kind: :read,
+      timeout_ms: 1_000,
+      slow_writer: {[:lasso, :rpc, :upstream_capacity], 1_200},
+      actions: [[{:error, -32_005, "limit exceeded"}], [{:answer, "0x10"}]]
+    },
+    "a rate-limited first route whose capacity writer is slowed briefly" => %{
+      kind: :read,
+      timeout_ms: 1_000,
+      slow_writer: {[:lasso, :rpc, :upstream_capacity], 50},
+      actions: [[{:status, 429, [], "Too Many Requests"}], [{:answer, "0x10"}]]
+    },
+    "a deadline shorter than one attempt sends nothing" => %{
+      kind: :read,
+      timeout_ms: 20,
+      slow_writer: nil,
+      actions: [[{:answer, "0x10"}], [{:answer, "0x10"}]]
+    }
+  }
+
+  for {name, fixed} <- @fixed do
+    test name do
+      fixed = unquote(Macro.escape(fixed))
+
+      Scenario.run(%{
+        seed: unquote(name),
+        kind: fixed.kind,
+        client: :http,
+        timeout_ms: fixed.timeout_ms,
+        head_policy: "off",
+        claim_audit: :off,
+        slow_writer: fixed.slow_writer,
+        upstreams:
+          for {actions, index} <- Enum.with_index(fixed.actions, 1) do
+            %{name: "up#{index}", actions: actions, lookup: {:answer, nil}}
+          end
+      })
+    end
+  end
 end

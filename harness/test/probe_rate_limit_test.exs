@@ -11,7 +11,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     journey(fn tenant, [primary, backup] = fleets ->
       assert_read(tenant, fleets, primary.name)
 
-      assert held_ms(tenant, fleets, primary, backup, [{"retry-after", "1"}]) < 1_500
+      assert held_ms(tenant, fleets, primary, backup, [{"retry-after", "1"}], 1_000) < 1_500
     end)
   end
 
@@ -19,7 +19,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     journey(fn tenant, [primary, backup] = fleets ->
       assert_read(tenant, fleets, primary.name)
 
-      assert held_ms(tenant, fleets, primary, backup, [], 29_000) in 30_000..31_500
+      assert held_ms(tenant, fleets, primary, backup, [], 30_000, 29_000) in 30_000..31_500
     end)
   end
 
@@ -48,8 +48,9 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
 
   # The probe's 429 is held and timed from just before its release, so a late
   # observer only lengthens the measurement. Reads resume checking only after
-  # `quiet_ms`, which keeps a long cooldown from costing thousands of reads.
-  defp held_ms(tenant, fleets, fleet, backup, headers, quiet_ms \\ 0) do
+  # `quiet_ms`, which keeps a long cooldown from costing thousands of reads. A trace
+  # differential reads once well inside the expected hold and once well after it.
+  defp held_ms(tenant, fleets, fleet, backup, headers, hold_ms, quiet_ms \\ 0) do
     token = make_ref()
     pid = fleet.pid
     Fleet.script(fleet, "eth_chainId", [{:hold, token}])
@@ -58,7 +59,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     sent_at = System.monotonic_time(:millisecond)
     :ok = Fleet.release(fleet, token, {:status, 429, headers, @limited})
 
-    Settle.await("the probe's 429 holds the route", fn ->
+    Settle.at("the probe's 429 holds the route", sent_at + 200, fn ->
       if read(tenant, fleets) == [backup.name], do: {:ok, :held}
     end)
 
@@ -67,8 +68,9 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
       max(0, sent_at + quiet_ms - System.monotonic_time(:millisecond)) -> :ok
     end
 
-    Settle.await(
+    Settle.at(
       "the cooldown ends and the route serves reads",
+      sent_at + hold_ms + 300,
       fn -> if read(tenant, fleets) == [fleet.name], do: {:ok, :released} end,
       40_000
     )

@@ -65,7 +65,8 @@ defmodule Lasso.Test.Differential.Compare do
     ]
 
   defp unfired(recording, which) do
-    for {{module, function, arity}, 0} <- recording.hits,
+    for {{module, function, arity} = mfa, 0} <- recording.hits,
+        mfa in Lasso.Test.Differential.Recorder.required_trace_points(),
         do: "TRACE POINT #{inspect(module)}.#{function}/#{arity} never ran in the #{which} run"
   end
 
@@ -133,11 +134,14 @@ defmodule Lasso.Test.Differential.Compare do
         {_, nil} ->
           ["DIFF #{label}\n  only in the first run"]
 
-        {a, b} when a != b ->
-          ["DIFF #{label}\n  test #{a} in the first run, #{b} in the second"]
+        {a, b} ->
+          result =
+            if a == b,
+              do: [],
+              else: ["DIFF #{label}\n  test #{a} in the first run, #{b} in the second"]
 
-        _ ->
-          values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
+          result ++
+            values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
             background(
               label,
               Map.get(left.background, label, []),

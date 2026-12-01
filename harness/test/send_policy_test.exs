@@ -421,6 +421,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       Tenant.replace!(tenant, fleets, providers: overrides)
       Fleet.script(relay, @lookup, [], {:answer, %{"hash" => hash()}})
       lookup = %{rpc_url: tenant.rpc_url <> "?provider=" <> relay.name <> "&transport=ws"}
+      Tenant.connected!(tenant, relay)
 
       Settle.await("unset WebSocket lookup ready", fn ->
         if Rpc.call(lookup, @lookup, [hash()]).body["result"] == %{"hash" => hash()},

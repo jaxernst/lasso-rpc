@@ -175,7 +175,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   @tag feature: ["core-routing-4"]
   test "an upstream's stale HTTP route is hedged beside its measured WebSocket route" do
     world(["dual"], [ws: ["dual"]], fn tenant, url, [dual] ->
-      await_websocket!(url, dual)
+      await_websocket!(tenant, url, dual)
       measure!([dual], url <> "?transport=ws&provider_override=" <> dual.name, dual)
       Fleet.drain(dual)
 
@@ -200,7 +200,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   @tag feature: ["core-routing-4"]
   test "an upstream's HTTP and WebSocket routes each take their own hedge in one window" do
     world(["a-measured", "z-dual"], [ws: ["z-dual"]], fn tenant, url, [measured, dual] ->
-      await_websocket!(url, dual)
+      await_websocket!(tenant, url, dual)
       measure!([measured, dual], url <> "?provider_override=" <> measured.name, measured)
       Fleet.script(dual, @method, [], {:error, -32_000, "internal server error"})
 
@@ -285,7 +285,8 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   # A basic-family read proves the WebSocket connection without measuring the state family.
-  defp await_websocket!(url, fleet) do
+  defp await_websocket!(tenant, url, fleet) do
+    Tenant.connected!(tenant, fleet)
     url = url <> "?transport=ws&provider_override=" <> fleet.name
 
     Settle.await("#{fleet.name} WebSocket route answers", fn ->

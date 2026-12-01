@@ -89,11 +89,16 @@ defmodule Lasso.Test.Harness.Fleet do
 
   # Under the trace differential every run must see the same URLs, so upstreams take ports in
   # turn from the block the run was given instead of port 0, skipping one still held by an
-  # upstream a longer-lived owner started.
+  # upstream a longer-lived owner started. Each test starts at its own offset, so a test that
+  # starts more or fewer upstreams leaves the ports of the tests after it alone.
   defp port do
     case System.get_env("LASSO_DIFF_PORTS") do
-      nil -> 0
-      base -> String.to_integer(base) + rem(Lasso.Test.Harness.Unique.run_count(:port), 499)
+      nil ->
+        0
+
+      base ->
+        {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
+        String.to_integer(base) + rem(test * 16 + count, 499)
     end
   end
 

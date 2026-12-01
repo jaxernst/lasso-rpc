@@ -331,15 +331,15 @@ defmodule Lasso.Test.Differential.Encode do
     do: raise(ArgumentError, "the differential cannot encode #{inspect(value)}")
 
   # An error's message states its advice in whole seconds.
+  defp retry_advice(%{message: message, data: %{reason: reason, retry_after_ms: ms}} = map)
+       when reason in @clock_advice and is_integer(ms) and ms > 1,
+       do: %{map | message: advised_in(message)}
+
   defp retry_advice(
          %{"message" => message, "data" => %{"reason" => reason, "retry_after_ms" => ms}} = map
        )
        when reason in @clock_advice and is_integer(ms) and ms > 1,
-       do: %{
-         map
-         | "message" =>
-             Regex.replace(~r/Retry after \d+s\./, message, "Retry after <clock reading>.")
-       }
+       do: %{map | "message" => advised_in(message)}
 
   defp retry_advice(%{reason: reason, retry_after_ms: ms} = map)
        when reason in @clock_advice and is_integer(ms) and ms > 1,
@@ -350,6 +350,9 @@ defmodule Lasso.Test.Differential.Encode do
        do: %{map | "retry_after_ms" => :clock_reading}
 
   defp retry_advice(map), do: map
+
+  defp advised_in(message),
+    do: Regex.replace(~r/Retry after \d+s\./, message, "Retry after <clock reading>.")
 
   defp field(key, value, session, names)
        when is_map_key(@counter_fields, key) and (is_integer(value) or is_binary(value)),

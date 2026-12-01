@@ -1,6 +1,7 @@
 defmodule Lasso.Test.Harness.Tenant do
   @moduledoc "File-backed adapter for an owned harness profile."
   import ExUnit.Assertions
+  alias Lasso.Test.Differential.Recorder
   alias Lasso.Test.Harness.{Rpc, Settle}
 
   @doc """
@@ -9,7 +10,7 @@ defmodule Lasso.Test.Harness.Tenant do
   """
   def open!(providers, opts \\ []) do
     slug = "harness-#{Lasso.Test.Harness.Unique.integer()}"
-    Lasso.Test.Differential.Recorder.profile(slug)
+    Recorder.profile(slug)
     file = Path.join(System.fetch_env!("LASSO_PROFILES_DIR"), slug <> ".yml")
 
     config = configuration(providers, opts)
@@ -26,7 +27,8 @@ defmodule Lasso.Test.Harness.Tenant do
       tenant = %{
         file: file,
         profile: slug,
-        rpc_url: "#{origin}/rpc/profile/#{slug}/priority/31337"
+        rpc_url: "#{origin}/rpc/profile/#{slug}/priority/31337",
+        soon_probes: soon_probes()
       }
 
       Settle.await("Core ready", fn ->
@@ -159,6 +161,7 @@ defmodule Lasso.Test.Harness.Tenant do
   def credentials(t), do: %{rpc_url: t.rpc_url}
 
   def close!(t) do
+    await_soon_probes(t)
     marker = Settle.listen([:lasso, :tenant, :retired])
 
     try do
@@ -176,4 +179,45 @@ defmodule Lasso.Test.Harness.Tenant do
       Settle.unlisten(marker)
     end
   end
+
+  @doc """
+  Waits for the upstream's WebSocket and opens its channels, so no background opener races a
+  request to decide which configuration a channel carries.
+  """
+  def connected!(tenant, fleet, tries \\ 100) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+
+    connected? =
+      match?([{_, _}], Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance})) and
+        Lasso.RPC.Transport.WebSocket.Connection.status(instance).connected
+
+    cond do
+      connected? ->
+        for transport <- [:http, :ws] do
+          {:ok, _channel} =
+            Lasso.RPC.TransportRegistry.get_channel(tenant.profile, 31_337, fleet.name, transport)
+        end
+
+        :ok
+
+      tries > 0 ->
+        Process.sleep(20)
+        connected!(tenant, fleet, tries - 1)
+
+      true ->
+        raise "no connected WebSocket for #{fleet.name}"
+    end
+  end
+
+  defp soon_probes,
+    do: if(Recorder.attached?(), do: Recorder.soon_probes(), else: 0)
+
+  # A failed attempt asks for its upstream to be probed at the coordinator's next tick, 200 ms
+  # away at most. Under the trace differential the tenant stays open until that probe has been
+  # sent, so whether it lands does not depend on how soon the test finishes.
+  defp await_soon_probes(%{soon_probes: before}) do
+    if soon_probes() > before, do: Process.sleep(500)
+  end
+
+  defp await_soon_probes(_tenant), do: :ok
 end

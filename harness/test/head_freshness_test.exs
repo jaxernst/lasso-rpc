@@ -77,16 +77,13 @@ defmodule Lasso.Harness.HeadFreshnessTest do
       fn tenant, [primary, current | _rest] = fleets ->
         lead(tenant, fleets)
         pinned = %{rpc_url: tenant.rpc_url <> "?provider_override=" <> current.name}
-        deadline = System.monotonic_time(:millisecond) + 1_000
 
-        Stream.repeatedly(fn ->
+        Settle.window(1_000, fn ->
           assert %{body: %{"result" => result}} = Rpc.call(pinned, "eth_blockNumber")
           assert result == hex(@current)
           assert [sent] = sends(tenant, fleets, "eth_getBalance", [@address, "latest"])
           assert sent != primary.name
         end)
-        |> Stream.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
-        |> Stream.run()
       end,
       behind: @current - 50,
       chain: %{"block_time_ms" => 20}
@@ -99,12 +96,16 @@ defmodule Lasso.Harness.HeadFreshnessTest do
         lead(tenant, fleets)
         Fleet.script(primary, "eth_blockNumber", [], {:answer, hex(@current)})
 
-        Settle.await("the next round returns latest reads to the caught-up primary", fn ->
-          case sends(tenant, fleets, "eth_getBalance", [@address, "latest"]) do
-            [name] = sent when name == primary.name -> {:ok, sent}
-            other -> other
+        Settle.rounds(
+          "the next round returns latest reads to the caught-up primary",
+          tenant,
+          fn ->
+            case sends(tenant, fleets, "eth_getBalance", [@address, "latest"]) do
+              [name] = sent when name == primary.name -> {:ok, sent}
+              other -> other
+            end
           end
-        end)
+        )
       end,
       upstreams: 2,
       behind: @current - 50,
@@ -148,14 +149,11 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     world(
       fn tenant, [primary | _current] = fleets ->
         lead(tenant, fleets)
-        deadline = System.monotonic_time(:millisecond) + 4_000
 
-        Stream.repeatedly(fn ->
+        Settle.window(4_000, fn ->
           assert [sent] = sends(tenant, fleets, "eth_getBalance", [@address, "latest"])
           assert sent != primary.name
         end)
-        |> Stream.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
-        |> Stream.run()
 
         assert Enum.all?(fleets, &(head_polls(&1) == 1))
       end,
@@ -300,18 +298,15 @@ defmodule Lasso.Harness.HeadFreshnessTest do
 
         # The peer's polls never answer, so no round can measure the primary again.
         Fleet.script(peer, "eth_blockNumber", [], {:respond, fn _ -> {:hold, make_ref()} end})
-        deadline = System.monotonic_time(:millisecond) + 2_000
 
         try do
-          Stream.repeatedly(fn ->
+          Settle.window(2_000, fn ->
             for height <- [@behind + 1, @behind] do
               Fleet.notify(subscription, head(height))
               assert [sent] = sends(tenant, fleets, "eth_getBalance", [@address, "latest"])
               assert sent == peer.name
             end
           end)
-          |> Stream.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
-          |> Stream.run()
         after
           for %{action: {:hold, token}} <- Fleet.drain(peer),
               do: Fleet.release(peer, token, {:answer, hex(@current)})
@@ -340,13 +335,10 @@ defmodule Lasso.Harness.HeadFreshnessTest do
         end)
 
         Fleet.notify(subscription!(witness), head(@current))
-        deadline = System.monotonic_time(:millisecond) + 1_500
 
-        Stream.repeatedly(fn ->
+        Settle.window(1_500, fn ->
           assert sends(tenant, fleets, "eth_getBalance", [@address, "latest"]) == [primary.name]
         end)
-        |> Stream.take_while(fn _ -> System.monotonic_time(:millisecond) < deadline end)
-        |> Stream.run()
       after
         Tenant.close!(tenant)
       end
@@ -414,7 +406,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
   defp lead(tenant, [primary | _current] = fleets) do
-    Settle.await("a round defers the lagging primary for latest reads", fn ->
+    Settle.rounds("a round defers the lagging primary for latest reads", tenant, fn ->
       case sends(tenant, fleets, "eth_getBalance", [@address, "latest"]) do
         [name] = sent when name != primary.name -> {:ok, sent}
         other -> other
