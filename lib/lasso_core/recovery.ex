@@ -98,21 +98,17 @@ defmodule LassoCore.Recovery do
   """
   @spec gap_routes(head(), route(), integer()) :: [route()]
   def gap_routes(head(observations: observations, band: band), {instance_id, _} = route, height) do
-    peers =
-      for observation(route: {instance, _} = peer, fresh?: true, height: {:some, observed}) <-
-            observations,
-          instance != instance_id and observed >= height,
-          do: {peer, observed}
+    peers = reached_peers(observations, instance_id, height)
 
-    case Enum.find(observations, &match?(observation(route: ^route), &1)) do
-      observation(fresh?: true, height: {:some, observed}) when observed < height ->
-        Enum.map(peers, &elem(&1, 0))
+    case :lists.search(&match?(observation(route: ^route), &1), observations) do
+      {:value, observation(fresh?: true, height: {:some, observed})} when observed < height ->
+        :lists.map(&elem(&1, 0), peers)
 
-      observation(height: {:some, observed}) when observed >= height ->
+      {:value, observation(height: {:some, observed})} when observed >= height ->
         []
 
       _no_head_evidence ->
-        for {peer, observed} <- peers, observed - height <= band, do: peer
+        :lists.flatmap(&in_band(&1, height, band), peers)
     end
   end
 
@@ -164,10 +160,23 @@ defmodule LassoCore.Recovery do
 
   defp log_answer?(_facts, _kind), do: {:ok, false}
 
-  defp fresh_peers(head(observations: observations), {instance_id, _transport}, height) do
-    for observation(route: {instance, _} = peer, fresh?: true, height: {:some, observed}) <-
-          observations,
-        instance != instance_id and observed >= height,
-        do: peer
-  end
+  defp fresh_peers(head(observations: observations), {instance_id, _transport}, height),
+    do: :lists.map(&elem(&1, 0), reached_peers(observations, instance_id, height))
+
+  # Each other instance's fresh route whose head reached the height, with that head.
+  defp reached_peers(observations, instance_id, height),
+    do: :lists.flatmap(&reached_peer(&1, instance_id, height), observations)
+
+  defp reached_peer(
+         observation(route: {instance, _} = peer, fresh?: true, height: {:some, observed}),
+         instance_id,
+         height
+       )
+       when instance != instance_id and observed >= height,
+       do: [{peer, observed}]
+
+  defp reached_peer(_observation, _instance_id, _height), do: []
+
+  defp in_band({peer, observed}, height, band),
+    do: if(observed - height <= band, do: [peer], else: [])
 end

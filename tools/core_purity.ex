@@ -15,6 +15,13 @@ defmodule LassoCore.Purity do
 
   Each core module records this file as an external resource, so editing the tracer
   recompiles and rechecks the whole core.
+
+  The tracer sees only what the compiler traces, so `Mix.Tasks.Compile.CorePurity` checks the
+  compiled modules too: every module named under `LassoCore.` was compiled from
+  `lib/lasso_core/`, every module compiled from there is named under it, and a core module's
+  compiled code calls only the functions allowed here and the Erlang functions they compile
+  to. A module created at compile time from a shell file, or a comprehension's enumeration
+  that expansion leaves for later passes, reaches only this check.
   """
 
   @namespace "Elixir.LassoCore."
@@ -70,45 +77,47 @@ defmodule LassoCore.Purity do
     {:erlang, :error, 1}
   ]
 
-  @values [
-    {Enum, :all?, 2},
-    {Enum, :any?, 2},
-    {Enum, :filter, 2},
-    {Enum, :find, 2},
-    {Enum, :find_value, 2},
-    {Enum, :flat_map, 2},
-    {Enum, :map, 2},
-    {Enum, :member?, 2},
-    {Enum, :reduce, 3},
-    {Enum, :uniq, 1},
-    {List, :delete, 2},
-    {:lists, :member, 2},
-    {Map, :fetch!, 2},
-    {Map, :get, 2},
-    {Map, :get, 3},
-    {Map, :has_key?, 2},
-    {Map, :put, 3},
-    {Map, :values, 1},
-    {Integer, :to_string, 1},
-    {String, :contains?, 2},
-    {String, :downcase, 1},
-    {String, :pad_trailing, 3},
-    {String, :slice, 3},
-    {String, :split, 2},
-    {String, :starts_with?, 2},
-    {String, :to_integer, 1},
-    {String, :trim_leading, 2},
-    {Regex, :compile!, 2},
-    {Regex, :match?, 2},
-    {Regex, :run, 2},
-    {Regex, :run, 3},
-    {Base, :decode16, 2},
-    {:binary, :decode_unsigned, 1},
-    {Record, :defrecord, 2},
-    {Record, :__access__, 4},
-    {Record, :__access__, 5},
-    {Record, :__record__, 5}
+  # Higher-order list functions, which take their function first. The function must be a
+  # literal `fn`, a capture of a local function or a capture of an allowed function.
+  @callbacks [
+    {:lists, :any, 2},
+    {:lists, :filter, 2},
+    {:lists, :flatmap, 2},
+    {:lists, :map, 2},
+    {:lists, :search, 2}
   ]
+
+  @values @callbacks ++
+            [
+              {List, :delete, 2},
+              {:lists, :member, 2},
+              {:lists, :uniq, 1},
+              {Map, :fetch!, 2},
+              {Map, :get, 2},
+              {Map, :get, 3},
+              {Map, :has_key?, 2},
+              {Map, :put, 3},
+              {Map, :values, 1},
+              {Integer, :to_string, 1},
+              {String, :contains?, 2},
+              {String, :downcase, 1},
+              {String, :pad_trailing, 3},
+              {String, :slice, 3},
+              {String, :split, 2},
+              {String, :starts_with?, 2},
+              {String, :to_integer, 1},
+              {String, :trim_leading, 2},
+              {Regex, :compile!, 2},
+              {Regex, :match?, 2},
+              {Regex, :run, 2},
+              {Regex, :run, 3},
+              {Base, :decode16, 2},
+              {:binary, :decode_unsigned, 1},
+              {Record, :defrecord, 2},
+              {Record, :__access__, 4},
+              {Record, :__access__, 5},
+              {Record, :__record__, 5}
+            ]
 
   @compiler [
     {Module, :__put_attribute__, 5},
@@ -120,7 +129,35 @@ defmodule LassoCore.Purity do
     {:elixir_env, :to_caller, 1}
   ]
 
+  # Erlang functions the allowed calls and operators compile to, and the module info functions
+  # every module defines. A compiled core module may import only these, the allowed functions
+  # and other core modules, which also covers code the expansion leaves for later passes, such
+  # as a comprehension's enumeration.
+  @compiled [
+    {:erlang, :+, 2},
+    {:erlang, :-, 2},
+    {:erlang, :*, 2},
+    {:erlang, :div, 2},
+    {:erlang, :==, 2},
+    {:erlang, :"=/=", 2},
+    {:erlang, :>=, 2},
+    {:erlang, :not, 1},
+    {:erlang, :max, 2},
+    {:erlang, :min, 2},
+    {:erlang, :byte_size, 1},
+    {:erlang, :binary_part, 3},
+    {:erlang, :binary_to_integer, 1},
+    {:erlang, :integer_to_binary, 1},
+    {:erlang, :map_get, 2},
+    {:erlang, :get_module_info, 1},
+    {:erlang, :get_module_info, 2},
+    {:maps, :values, 1},
+    {:lists, :reverse, 1}
+  ]
+
   @allowed MapSet.new(@language ++ @values ++ @compiler)
+  @imports MapSet.union(@allowed, MapSet.new(@compiled))
+  @callback_set MapSet.new(@callbacks)
   @modules MapSet.new(@language ++ @values ++ @compiler, &elem(&1, 0))
   @hooks [:on_load, :before_compile, :after_compile]
 
@@ -143,6 +180,34 @@ defmodule LassoCore.Purity do
   end
 
   def trace(_event, _env), do: :ok
+
+  @doc "Each way a compiled module, given as a beam file or its bytes, breaks the core's rules."
+  def compiled_violations(beam) do
+    {:ok, {module, [compile_info: info]}} = :beam_lib.chunks(beam, [:compile_info])
+    source = info |> Keyword.get(:source, ~c"") |> List.to_string()
+
+    case {core?(module), core_file?(source)} do
+      {true, true} ->
+        Enum.map(forbidden_imports(beam), &"#{inspect(module)} #{&1}")
+
+      {true, false} ->
+        ["#{inspect(module)} is compiled from #{source}, outside #{@folder}"]
+
+      {false, true} ->
+        ["#{inspect(module)} is compiled from #{@folder} outside the core namespace"]
+
+      {false, false} ->
+        []
+    end
+  end
+
+  defp forbidden_imports(beam) do
+    {:ok, {_module, [imports: imports]}} = :beam_lib.chunks(beam, [:imports])
+
+    for {module, name, arity} = import <- imports,
+        not core?(module) and not MapSet.member?(@imports, import),
+        do: "compiles to a call to #{inspect(module)}.#{name}/#{arity}"
+  end
 
   @doc "Whether a module belongs to the request core."
   def core?(module), do: String.starts_with?(Atom.to_string(module), @namespace)
@@ -167,8 +232,10 @@ defmodule LassoCore.Purity do
   defp check({:struct_expansion, meta, module, _keys}, env),
     do: violation("builds a #{inspect(module)} struct", meta, env)
 
-  defp check({:on_module, _bytecode, _ignore}, env) do
+  defp check({:on_module, bytecode, _ignore}, env) do
     unless core_file?(env.file), do: violation("is defined outside #{@folder}", [], env)
+
+    for description <- forbidden_imports(bytecode), do: violation(description, [], env)
 
     for hook <- @hooks,
         Module.get_attribute(env.module, hook) not in [nil, []],
@@ -211,6 +278,21 @@ defmodule LassoCore.Purity do
     node
   end
 
+  defp construct({{:., meta, [module, name]}, _, [callback | args]} = node, where, env)
+       when is_atom(module) do
+    if MapSet.member?(@callback_set, {module, name, length(args) + 1}) and
+         not static_callback?(callback),
+       do:
+         violation(
+           "passes #{inspect(module)}.#{name} a function that is not a literal fn or a capture " <>
+             "of a named function in #{where}",
+           meta,
+           env
+         )
+
+    node
+  end
+
   defp construct({{:., meta, [callee]}, _, _} = node, where, env) do
     violation("calls a function value #{Macro.to_string(callee)} in #{where}", meta, env)
     node
@@ -224,10 +306,45 @@ defmodule LassoCore.Purity do
 
   defp construct(node, _where, _env), do: node
 
+  defp static_callback?({:fn, _meta, _clauses}), do: true
+
+  defp static_callback?({:&, _, [{:/, _, [{name, _, context}, arity]}]})
+       when is_atom(name) and is_atom(context) and is_integer(arity),
+       do: true
+
+  defp static_callback?({:&, _, [{:/, _, [{{:., _, [module, name]}, _, []}, arity]}]})
+       when is_atom(module) and is_atom(name) and is_integer(arity),
+       do: core?(module) or MapSet.member?(@allowed, {module, name, arity})
+
+  defp static_callback?(_callback), do: false
+
   defp violation(description, meta, env) do
     raise CompileError,
       file: env.file,
       line: Keyword.get(meta, :line, env.line),
       description: "the request core must stay pure: #{inspect(env.module)} #{description}"
+  end
+end
+
+defmodule Mix.Tasks.Compile.CorePurity do
+  @moduledoc "Checks the compiled modules against `LassoCore.Purity`'s placement and call rules."
+  use Mix.Task.Compiler
+
+  @impl true
+  def run(_args) do
+    diagnostics =
+      for beam <- Path.wildcard(Path.join(Mix.Project.compile_path(), "*.beam")),
+          message <- LassoCore.Purity.compiled_violations(String.to_charlist(beam)) do
+        %Mix.Task.Compiler.Diagnostic{
+          compiler_name: "core_purity",
+          file: beam,
+          message: "the request core must stay pure: " <> message,
+          position: nil,
+          severity: :error
+        }
+      end
+
+    Enum.each(diagnostics, &Mix.shell().error(&1.message))
+    if diagnostics == [], do: {:noop, []}, else: {:error, diagnostics}
   end
 end

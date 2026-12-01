@@ -176,7 +176,7 @@ defmodule LassoCore.Budget do
     %{dispatch_count: count, dispatched_channels: channels} = budget
     channel_key = {instance_id, transport}
 
-    if channel_key in channels do
+    if :lists.member(channel_key, channels) do
       %{
         budget
         | dispatch_count: count - 1,
@@ -195,10 +195,10 @@ defmodule LassoCore.Budget do
 
   defp dispatched?(%{execution_safety: safety, dispatched_channels: channels}, {instance, _})
        when safety in [:raw_transaction_broadcast, :unknown, :subscription] do
-    Enum.any?(channels, fn {sent, _} -> sent == instance end)
+    :lists.any(fn {sent, _} -> sent == instance end, channels)
   end
 
-  defp dispatched?(%{dispatched_channels: channels}, key), do: key in channels
+  defp dispatched?(%{dispatched_channels: channels}, key), do: :lists.member(key, channels)
 
   # Only a registered send's contract makes rebroadcast safe; an unregistered
   # method carrying signed bytes may have other effects, so it executes once.

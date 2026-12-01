@@ -139,11 +139,7 @@ defmodule LassoCore.Classify.Transaction do
       Regex.match?(~r/\bknown transaction\b/, message) ->
         {:stop, :already_known}
 
-      rule =
-          Enum.find(@rules, fn {reason, _, patterns} ->
-            Enum.any?(patterns, &String.contains?(message, &1)) and
-                (reason != :insufficient_funds or not provider_account_refusal?(message))
-          end) ->
+      rule = matching_rule(message) ->
         {reason, action, _} = rule
         {action, reason}
 
@@ -182,6 +178,18 @@ defmodule LassoCore.Classify.Transaction do
       breaker_penalty?: false,
       provider_health_failure?: reason == :capacity
     }
+  end
+
+  defp matching_rule(message) do
+    case :lists.search(&rule_matches?(message, &1), @rules) do
+      {:value, rule} -> rule
+      false -> nil
+    end
+  end
+
+  defp rule_matches?(message, {reason, _action, patterns}) do
+    :lists.any(&String.contains?(message, &1), patterns) and
+      (reason != :insufficient_funds or not provider_account_refusal?(message))
   end
 
   # A resend of identical signed bytes is safe, so account top-up advice fails

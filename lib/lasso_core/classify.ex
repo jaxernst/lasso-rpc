@@ -500,9 +500,7 @@ defmodule LassoCore.Classify do
   def quota_exhausted?(message) when is_binary(message) do
     message = message |> bounded_message() |> String.downcase()
 
-    message
-    |> String.split(~r/[.;!]|\bbut\b/)
-    |> Enum.any?(&affirmative_quota_exhaustion?/1)
+    :lists.any(&affirmative_quota_exhaustion?/1, String.split(message, ~r/[.;!]|\bbut\b/))
   end
 
   def quota_exhausted?(_value), do: false
@@ -805,7 +803,7 @@ defmodule LassoCore.Classify do
   defp revert_data?(data) when is_binary(data) and byte_size(data) >= 10 do
     prefix = binary_part(data, 0, 10)
     lower = String.downcase(prefix)
-    Enum.any?(@revert_selectors, &String.starts_with?(lower, &1))
+    :lists.any(&String.starts_with?(lower, &1), @revert_selectors)
   end
 
   defp revert_data?(_), do: false
@@ -870,14 +868,17 @@ defmodule LassoCore.Classify do
   # Generic plan wording ("free tier") often accompanies an explicit dimension, so
   # the claim comes from every matching rule rather than the first one.
   defp capability_claim(message) do
-    case Enum.filter(@capability_violation_patterns, &capability_pattern_matches?(message, &1)) do
+    case :lists.filter(
+           &capability_pattern_matches?(message, &1),
+           @capability_violation_patterns
+         ) do
       [] -> {nil, :unknown}
       matches -> {:capability_violation, dimension_claim(matches)}
     end
   end
 
   defp dimension_claim(matches) do
-    case matches |> Enum.flat_map(&pattern_claim/1) |> Enum.uniq() do
+    case :lists.uniq(:lists.flatmap(&pattern_claim/1, matches)) do
       [claim] -> claim
       _none_or_conflicting -> :unknown
     end
@@ -897,7 +898,7 @@ defmodule LassoCore.Classify do
   defp pattern_matches?(message, pattern), do: String.contains?(message, pattern)
 
   defp contains_any?(message, patterns) do
-    Enum.any?(patterns, &pattern_matches?(message, &1))
+    :lists.any(&pattern_matches?(message, &1), patterns)
   end
 
   defp definitive_rate_limit_message?(message) do

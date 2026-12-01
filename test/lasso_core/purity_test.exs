@@ -41,6 +41,9 @@ defmodule LassoCore.PurityTest do
     "converts through a protocol" => "def f(x), do: to_string(x)",
     "interpolates" => "def f(x), do: \"value \#{x}\"",
     "counts an enumerable" => "def f(x), do: Enum.count(x)",
+    "maps through Enumerable" => "def f(x), do: Enum.map(x, &(&1 + 1))",
+    "passes a function value as a callback" => "def f(g, x), do: :lists.map(g, x)",
+    "passes a remote capture as a callback" => "def f(x), do: :lists.map(&System.get_env/1, x)",
     "reads through Access" => "def f(x), do: x[:key]",
     "applies" => "def f(x), do: apply(x, :run, [])",
     "dispatches on a runtime module" => "def f(module), do: module.run()",
@@ -107,7 +110,8 @@ defmodule LassoCore.PurityTest do
                  @spec next(non_neg_integer(), integer()) :: attempt()
                  def next(attempt, deadline), do: send_command(attempt: attempt + 1, deadline: deadline)
                  def allowed?(remaining), do: remaining >= @floor
-                 def total(values), do: Enum.reduce(values, 0, &(&1 * 2 + &2))
+                 def doubled(values), do: :lists.map(&(&1 * 2), values)
+                 def kept(values), do: :lists.filter(&allowed?/1, values)
                  def deadline(%{deadline_us: deadline_us}), do: deadline_us
                end
                """,
@@ -126,6 +130,38 @@ defmodule LassoCore.PurityTest do
         Code.compile_string("defmodule #{module} do\n#{unquote(body)}\nend", @file_in_core)
       end
     end
+  end
+
+  test "the compiled-module check catches what the tracer never saw" do
+    modules = [
+      {LassoCore.Untraced, @file_in_core, "def f, do: :lists.map(&(&1 + 1), [1])"},
+      {LassoCore.UntracedEffect, @file_in_core, "def f, do: Process.sleep(1)"},
+      {LassoCore.UntracedOutside, "lib/lasso/untraced.ex", "def f, do: 1"},
+      {Lasso.UntracedInside, @file_in_core, "def f, do: 1"}
+    ]
+
+    tracers = Code.get_compiler_option(:tracers)
+    Code.put_compiler_option(:tracers, [])
+
+    compiled =
+      try do
+        for {module, file, body} <- modules,
+            {^module, beam} <-
+              Code.compile_string("defmodule #{inspect(module)} do\n#{body}\nend", file),
+            do: LassoCore.Purity.compiled_violations(beam)
+      after
+        Code.put_compiler_option(:tracers, tracers)
+
+        for {module, _file, _body} <- modules do
+          :code.purge(module)
+          :code.delete(module)
+        end
+      end
+
+    assert [[], [effect], [outside], [inside]] = compiled
+    assert effect =~ "Process.sleep/1"
+    assert outside =~ "outside lib/lasso_core"
+    assert inside =~ "outside the core namespace"
   end
 
   test "a core module outside the core folder fails to compile" do

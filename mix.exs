@@ -12,6 +12,7 @@ defmodule Lasso.MixProject do
       listeners: [Phoenix.CodeReloader],
       elixirc_paths: elixirc_paths(Mix.env()),
       elixirc_options: [tracers: [LassoCore.Purity]],
+      compilers: Mix.compilers() ++ [:core_purity],
       test_paths:
         if(System.get_env("LASSO_TEST_HARNESS") == "1", do: ["harness/test"], else: ["test"]),
       releases: releases(),

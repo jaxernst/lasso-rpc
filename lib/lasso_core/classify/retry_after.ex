@@ -71,19 +71,27 @@ defmodule LassoCore.Classify.RetryAfter do
   def header_value(_), do: nil
 
   def websocket_data(headers) when is_list(headers) do
-    retry_after =
-      Enum.find_value(headers, fn
-        {name, value} when is_binary(name) ->
-          if String.downcase(name) == "retry-after", do: header_value(value)
-
-        _other ->
-          nil
-      end)
-
+    retry_after = first_retry_after(headers)
     if is_integer(retry_after), do: %{retry_after_ms: retry_after}, else: nil
   end
 
   def websocket_data(_headers), do: nil
+
+  # The first header that names retry-after with a usable value, as a find over the list.
+  defp first_retry_after([]), do: nil
+
+  defp first_retry_after([header | rest]) do
+    case retry_after_header(header) do
+      nil -> first_retry_after(rest)
+      value -> value
+    end
+  end
+
+  defp retry_after_header({name, value}) when is_binary(name) do
+    if String.downcase(name) == "retry-after", do: header_value(value)
+  end
+
+  defp retry_after_header(_other), do: nil
 
   defp seconds_to_ms(seconds) when is_number(seconds) and seconds >= 0,
     do: trunc(min(seconds, 600) * 1_000)
