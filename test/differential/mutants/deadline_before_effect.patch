@@ -1,0 +1,16 @@
+diff --git a/lib/lasso/core/request/request_pipeline.ex b/lib/lasso/core/request/request_pipeline.ex
+index 4a321a38e..0a692e7e7 100644
+--- a/lib/lasso/core/request/request_pipeline.ex
++++ b/lib/lasso/core/request/request_pipeline.ex
+@@ -1119,7 +1119,10 @@ defmodule Lasso.RPC.RequestPipeline do
+ 
+     projection = ExecutionProjector.qualify(outcome.projection, qualification)
+ 
+-    _control_result = CircuitBreaker.report_canonical(receipt, outcome.fact, projection)
++    _control_result =
++      if System.monotonic_time(:microsecond) < ctx.execution_envelope.deadline_us,
++        do: CircuitBreaker.report_canonical(receipt, outcome.fact, projection)
++
+     :ok = request_probe(outcome.fact, projection, channel)
+ 
+     _projection_result =

@@ -1,0 +1,82 @@
+#!/usr/bin/env bash
+# Trace differential between two builds of the application.
+#
+#   scripts/differential build NAME REV [PATCH]   compile REV's lib/ (or the working tree's, with
+#                                                  REV=worktree), optionally patched, into
+#                                                  _build/differential/NAME
+#   scripts/differential run NAME TRACE [ARGS]    run harness tests with NAME's modules loaded
+#                                                  (NAME=branch uses this build) and record TRACE
+#   scripts/differential compare TRACE TRACE      list every difference between two recordings
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=_build/differential
+
+build() {
+  local name=$1 rev=$2 patch=${3:-}
+  local out=$root/$name tree=$root/$name/tree
+  rm -rf "$out"
+  mkdir -p "$tree/_build/test/lib" "$out/ebin" "$out/consolidated"
+  if [ "$rev" = worktree ]; then
+    cp -R lib config "$tree/"
+  else
+    git archive "$rev" lib config | tar -x -C "$tree"
+  fi
+  cp -R mix.exs mix.lock tools priv "$tree/"
+  mkdir -p "$tree/test"
+  cp -R test/support "$tree/test/"
+  if [ -n "$patch" ]; then patch -s -d "$tree" -p1 < "$patch"; fi
+  cp -c -R deps "$tree/deps"
+  for dep in _build/test/lib/*; do
+    [ "$(basename "$dep")" = lasso ] || cp -c -R "$dep" "$tree/_build/test/lib/"
+  done
+  (cd "$tree" && MIX_ENV=test mix compile >/dev/null)
+  elixir -e '
+    [ebin, lib, out] = System.argv()
+    for beam <- Path.wildcard(Path.join(ebin, "*.beam")) do
+      {:ok, {_, [compile_info: info]}} = :beam_lib.chunks(String.to_charlist(beam), [:compile_info])
+      if String.starts_with?(to_string(info[:source]), lib), do: File.cp!(beam, Path.join(out, Path.basename(beam)))
+    end
+  ' "$tree/_build/test/lib/lasso/ebin" "$(cd "$tree" && pwd -P)/lib/" "$out/ebin"
+  cp "$tree"/_build/test/lib/lasso/consolidated/*.beam "$out/consolidated/"
+  rm -rf "$tree"
+  echo "$name: $(ls "$out/ebin" | wc -l | tr -d ' ') modules"
+}
+
+run() {
+  local name=$1 trace=$2
+  shift 2
+  local scratch=$root/run-$$
+  rm -rf "$scratch"
+  mkdir -p "$scratch/profiles"
+  cp test/support/profiles/*.yml "$scratch/profiles/"
+  local port
+  port=$(python3 -c '
+import socket
+for port in range(57000, 58000):
+    s = socket.socket()
+    try:
+        s.bind(("127.0.0.1", port)); print(port); break
+    except OSError:
+        pass
+    finally:
+        s.close()')
+  local variant=""
+  [ "$name" = branch ] || variant="$(pwd -P)/$root/$name"
+  LASSO_DIFF_VARIANT=$variant LASSO_DIFF_TRACE=$trace LASSO_PROFILES_DIR="$(pwd -P)/$scratch/profiles" \
+    LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port mix test --no-start "$@" || status=$?
+  rm -rf "$scratch"
+  return "${status:-0}"
+}
+
+compare() {
+  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$1" "$2"
+}
+
+command=${1:-}
+shift || true
+case "$command" in
+  build) build "$@" ;;
+  run) run "$@" ;;
+  compare) compare "$@" ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac

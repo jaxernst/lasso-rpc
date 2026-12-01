@@ -50,6 +50,8 @@ defmodule Lasso.Test.Harness.Fleet do
       ws_url: "ws://127.0.0.1:#{:ranch.get_port(ref)}/ws"
     }
 
+    Lasso.Test.Differential.Recorder.upstream(name, [endpoint.url, endpoint.ws_url])
+
     {:ok,
      %{
        owner: owner,
@@ -133,6 +135,7 @@ defmodule Lasso.Test.Harness.Fleet do
         other -> other
       end
 
+    Lasso.Test.Differential.Recorder.arrival(s.name, transport, request)
     report = %{fleet: s.name, transport: transport, request: request, action: action}
     report = if transport == :ws, do: Map.put(report, :connection, pid), else: report
     send(s.owner, {:fleet, self(), report})
