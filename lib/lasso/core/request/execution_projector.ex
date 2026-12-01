@@ -22,8 +22,13 @@ defmodule Lasso.RPC.ExecutionProjector do
   @type t :: %__MODULE__{}
 
   @spec project(struct(), 1) :: t()
-  def project(fact, version \\ Projection.version()),
-    do: fact |> ExecutionEnding.from_fact() |> Projection.project(version) |> from_record()
+  def project(fact, version \\ Projection.version())
+
+  def project(fact, 1),
+    do: fact |> ExecutionEnding.from_fact() |> Projection.project(1) |> from_record()
+
+  def project(_fact, version),
+    do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")
 
   @doc "Qualifies response usability without changing the committed transport fact."
   @spec qualify(t(), :accepted | :policy_rejected) :: t()

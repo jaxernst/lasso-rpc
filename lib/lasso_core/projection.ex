@@ -110,9 +110,6 @@ defmodule LassoCore.Projection do
   def project(Ending.request(kind: :ordinary_exhaustion), 1),
     do: build(false, :return_exhaustion_error, :none, :neutral, :ordinary_exhaustion)
 
-  def project(_ending, version),
-    do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")
-
   @doc "Qualifies an upstream success's usability without changing the committed ending."
   @spec qualify(t(), :accepted | :policy_rejected) :: t()
   def qualify(projection() = projection, :accepted), do: projection

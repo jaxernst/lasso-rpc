@@ -6,8 +6,8 @@ defmodule LassoCore.Classify.RetryAfter do
   """
 
   def from_body(%{error_data: data, error_message: message}) do
-    milliseconds = if is_map(data), do: data["retry_after_ms"]
-    seconds = if is_map(data), do: data["retry_after"]
+    milliseconds = if is_map(data), do: Map.get(data, "retry_after_ms")
+    seconds = if is_map(data), do: Map.get(data, "retry_after")
 
     bounded(milliseconds) ||
       body_retry_after_seconds(seconds) ||
@@ -32,23 +32,24 @@ defmodule LassoCore.Classify.RetryAfter do
 
   def from_payload(error_data) when is_map(error_data) do
     cond do
-      is_integer(error_data[:retry_after_ms]) and error_data[:retry_after_ms] >= 0 ->
-        min(error_data[:retry_after_ms], 600_000)
+      is_integer(Map.get(error_data, :retry_after_ms)) and
+          Map.get(error_data, :retry_after_ms) >= 0 ->
+        min(Map.get(error_data, :retry_after_ms), 600_000)
 
       # Standard Retry-After header (atom key)
       Map.has_key?(error_data, :retry_after) ->
-        header_value(error_data[:retry_after])
+        header_value(Map.get(error_data, :retry_after))
 
       # Standard Retry-After header (string key)
       Map.has_key?(error_data, "retry_after") ->
-        header_value(error_data["retry_after"])
+        header_value(Map.get(error_data, "retry_after"))
 
       # Provider-specific message parsing (e.g., "Try again in 60 seconds")
       is_binary(Map.get(error_data, :body)) ->
-        parse_retry_from_message(error_data[:body])
+        parse_retry_from_message(Map.get(error_data, :body))
 
       is_binary(Map.get(error_data, "body")) ->
-        parse_retry_from_message(error_data["body"])
+        parse_retry_from_message(Map.get(error_data, "body"))
 
       true ->
         nil

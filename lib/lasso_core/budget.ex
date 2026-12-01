@@ -82,13 +82,13 @@ defmodule LassoCore.Budget do
   end
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
-  def remaining_ms(budget, now_us) do
-    max(0, div(budget.deadline_us - now_us, 1_000))
+  def remaining_ms(%{deadline_us: deadline_us}, now_us) do
+    max(0, div(deadline_us - now_us, 1_000))
   end
 
   @spec cap_deadline(t(), integer()) :: t()
-  def cap_deadline(budget, deadline_us) when is_integer(deadline_us) do
-    %{budget | deadline_us: min(budget.deadline_us, deadline_us)}
+  def cap_deadline(%{deadline_us: current} = budget, deadline_us) when is_integer(deadline_us) do
+    %{budget | deadline_us: min(current, deadline_us)}
   end
 
   @doc """
@@ -104,12 +104,8 @@ defmodule LassoCore.Budget do
   def spend_extra_send(_budget), do: {:error, :extra_send_spent}
 
   @spec enter_fallback_phase(t()) :: t()
-  def enter_fallback_phase(%{execution_safety: :replay_safe} = budget) do
-    limit =
-      min(
-        budget.dispatch_count + @max_replay_safe_dispatches,
-        @max_candidate_admissions
-      )
+  def enter_fallback_phase(%{execution_safety: :replay_safe, dispatch_count: count} = budget) do
+    limit = min(count + @max_replay_safe_dispatches, @max_candidate_admissions)
 
     %{budget | dispatch_limit: limit}
   end
@@ -118,11 +114,14 @@ defmodule LassoCore.Budget do
 
   @spec admit_candidate(t(), integer()) ::
           {:ok, t()} | {:error, :candidate_budget_exhausted | :deadline_exhausted}
-  def admit_candidate(budget, now_us) when now_us >= budget.deadline_us,
+  def admit_candidate(%{deadline_us: deadline_us}, now_us) when now_us >= deadline_us,
     do: {:error, :deadline_exhausted}
 
-  def admit_candidate(%{candidate_admission_count: count} = budget, _now_us)
-      when count < budget.candidate_admission_limit do
+  def admit_candidate(
+        %{candidate_admission_count: count, candidate_admission_limit: limit} = budget,
+        _now_us
+      )
+      when count < limit do
     {:ok, %{budget | candidate_admission_count: count + 1}}
   end
 
@@ -132,6 +131,7 @@ defmodule LassoCore.Budget do
           {:ok, t(), pos_integer()}
           | {:error, :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch}
   def reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
+    %{dispatch_count: count, dispatch_limit: limit, dispatched_channels: channels} = budget
     remaining_ms = remaining_ms(budget, now_us)
     channel_key = {instance_id, transport}
 
@@ -139,7 +139,7 @@ defmodule LassoCore.Budget do
       remaining_ms < @minimum_attempt_ms ->
         {:error, :deadline_exhausted}
 
-      budget.dispatch_count >= budget.dispatch_limit ->
+      count >= limit ->
         {:error, :dispatch_budget_exhausted}
 
       dispatched?(budget, channel_key) ->
@@ -148,8 +148,8 @@ defmodule LassoCore.Budget do
       true ->
         updated = %{
           budget
-          | dispatch_count: budget.dispatch_count + 1,
-            dispatched_channels: [channel_key | budget.dispatched_channels]
+          | dispatch_count: count + 1,
+            dispatched_channels: [channel_key | channels]
         }
 
         {:ok, updated, attempt_timeout_ms(updated, remaining_ms, fallback_available?)}
@@ -162,21 +162,26 @@ defmodule LassoCore.Budget do
   allocations preserve their reserved fallback share.
   """
   @spec attempt_deadline_us(t(), integer(), pos_integer()) :: integer()
-  def attempt_deadline_us(budget, reserved_at_us, attempt_timeout_ms) do
+  def attempt_deadline_us(
+        %{deadline_us: deadline_us} = budget,
+        reserved_at_us,
+        attempt_timeout_ms
+      ) do
     if attempt_timeout_ms == remaining_ms(budget, reserved_at_us),
-      do: budget.deadline_us,
+      do: deadline_us,
       else: reserved_at_us + attempt_timeout_ms * 1_000
   end
 
   @spec release_dispatch(t(), String.t(), :http | :ws) :: t()
   def release_dispatch(budget, instance_id, transport) do
+    %{dispatch_count: count, dispatched_channels: channels} = budget
     channel_key = {instance_id, transport}
 
-    if channel_key in budget.dispatched_channels do
+    if channel_key in channels do
       %{
         budget
-        | dispatch_count: budget.dispatch_count - 1,
-          dispatched_channels: List.delete(budget.dispatched_channels, channel_key)
+        | dispatch_count: count - 1,
+          dispatched_channels: List.delete(channels, channel_key)
       }
     else
       budget
@@ -185,16 +190,16 @@ defmodule LassoCore.Budget do
 
   @doc "Exclude a definitive refusal from the send budget, retaining dispatch evidence."
   @spec exclude_refused_dispatch(t()) :: t()
-  def exclude_refused_dispatch(budget) do
-    %{budget | dispatch_limit: min(budget.dispatch_limit + 1, @max_candidate_admissions)}
+  def exclude_refused_dispatch(%{dispatch_limit: limit} = budget) do
+    %{budget | dispatch_limit: min(limit + 1, @max_candidate_admissions)}
   end
 
-  defp dispatched?(%{execution_safety: safety} = budget, {instance, _})
+  defp dispatched?(%{execution_safety: safety, dispatched_channels: channels}, {instance, _})
        when safety in [:raw_transaction_broadcast, :unknown, :subscription] do
-    Enum.any?(budget.dispatched_channels, fn {sent, _} -> sent == instance end)
+    Enum.any?(channels, fn {sent, _} -> sent == instance end)
   end
 
-  defp dispatched?(budget, key), do: key in budget.dispatched_channels
+  defp dispatched?(%{dispatched_channels: channels}, key), do: key in channels
 
   # Only a registered send's contract makes rebroadcast safe; an unregistered
   # method carrying signed bytes may have other effects, so it executes once.

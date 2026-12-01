@@ -185,15 +185,6 @@ defmodule LassoCore.MethodKind do
   @spec categories() :: %{atom() => [String.t()]}
   def categories, do: @standard_methods
 
-  @doc "Returns flattened list of all standard methods"
-  @spec all_methods() :: [String.t()]
-  def all_methods do
-    @standard_methods
-    |> Map.values()
-    |> List.flatten()
-    |> Enum.uniq()
-  end
-
   @doc "Returns methods in a specific category"
   @spec category_methods(atom()) :: [String.t()]
   def category_methods(category), do: Map.get(@standard_methods, category, [])

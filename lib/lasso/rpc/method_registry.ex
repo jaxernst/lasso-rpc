@@ -14,7 +14,7 @@ defmodule Lasso.RPC.MethodRegistry do
   defdelegate categories, to: MethodKind
 
   @doc "Returns flattened list of all standard methods"
-  defdelegate all_methods, to: MethodKind
+  def all_methods, do: MethodKind.categories() |> Map.values() |> List.flatten() |> Enum.uniq()
 
   @doc "Returns methods in a specific category"
   defdelegate category_methods(category), to: MethodKind

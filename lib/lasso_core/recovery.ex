@@ -135,8 +135,8 @@ defmodule LassoCore.Recovery do
   @doc "Spends the extra send and keeps a return margin inside the request deadline."
   @spec reserve(map()) :: map()
   def reserve(budget) do
-    {:ok, budget} = LassoCore.Budget.spend_extra_send(budget)
-    LassoCore.Budget.cap_deadline(budget, budget.deadline_us - @return_margin_ms * 1_000)
+    {:ok, %{deadline_us: deadline_us} = budget} = LassoCore.Budget.spend_extra_send(budget)
+    LassoCore.Budget.cap_deadline(budget, deadline_us - @return_margin_ms * 1_000)
   end
 
   defp alternates("eth_getLogs", answer(kind: :success), {:some, head() = head}, height, route),

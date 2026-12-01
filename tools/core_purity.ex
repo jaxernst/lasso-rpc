@@ -2,119 +2,145 @@ defmodule LassoCore.Purity do
   @moduledoc """
   Compile tracer that keeps the request core free of effects.
 
-  Every module under `LassoCore.` may call only other core modules and a short list of pure
-  standard modules. It may not name any other module, define a struct, read a clock, touch a
-  process, a table or the configuration, log, emit telemetry, receive a message or dispatch on a
-  module only known at runtime. A violation fails the build.
+  A module under `LassoCore.` lives in `lib/lasso_core/`, and every module defined there is
+  under `LassoCore.`. A core module may call other core modules and the functions listed
+  below, each by name and arity. It may not name any other module, define a struct or a
+  protocol, call a function value, call a module only known at runtime (including field
+  access on a value that might be a module), catch or throw, receive a message, or declare a
+  load or compilation hook. A violation fails the build.
+
+  The list holds only what the core needs. Clock, process, table, configuration, logging,
+  telemetry, randomness, atom creation, term-order sorting and open protocol conversion
+  (`inspect`, `to_string`, interpolation) stay out of it.
+
+  Each core module records this file as an external resource, so editing the tracer
+  recompiles and rechecks the whole core.
   """
 
   @namespace "Elixir.LassoCore."
+  @folder "lib/lasso_core/"
 
-  @pure_modules [
-    Kernel,
-    Kernel.SpecialForms,
-    Enum,
-    List,
-    Map,
-    Integer,
-    Tuple,
-    Record,
-    String,
-    String.Chars,
-    Regex,
-    Access,
-    ArgumentError,
-    Base,
-    :binary,
-    :lists,
-    :maps,
-    :erlang
+  @language [
+    {Kernel, :@, 1},
+    {Kernel, :def, 1},
+    {Kernel, :def, 2},
+    {Kernel, :defp, 2},
+    {Kernel, :defmacro, 2},
+    {Kernel, :if, 2},
+    {Kernel, :and, 2},
+    {Kernel, :or, 2},
+    {Kernel, :not, 1},
+    {Kernel, :in, 2},
+    {Kernel, :match?, 2},
+    {Kernel, :|>, 2},
+    {Kernel, :||, 2},
+    {Kernel, :<>, 2},
+    {Kernel, :sigil_r, 2},
+    {Kernel, :sigil_w, 2},
+    {Kernel, :==, 2},
+    {Kernel, :!=, 2},
+    {Kernel, :<, 2},
+    {Kernel, :<=, 2},
+    {Kernel, :>, 2},
+    {Kernel, :>=, 2},
+    {Kernel, :+, 2},
+    {Kernel, :-, 1},
+    {Kernel, :-, 2},
+    {Kernel, :*, 2},
+    {Kernel, :/, 2},
+    {Kernel, :div, 2},
+    {Kernel, :trunc, 1},
+    {Kernel, :max, 2},
+    {Kernel, :min, 2},
+    {Kernel, :++, 2},
+    {Kernel, :--, 2},
+    {Kernel, :=~, 2},
+    {Kernel, :elem, 2},
+    {Kernel, :byte_size, 1},
+    {Kernel, :binary_part, 3},
+    {Kernel, :is_binary, 1},
+    {Kernel, :is_integer, 1},
+    {Kernel, :is_list, 1},
+    {Kernel, :is_map, 1},
+    {Kernel, :is_number, 1},
+    {:erlang, :"=:=", 2},
+    {:erlang, :andalso, 2},
+    {:erlang, :orelse, 2},
+    {:erlang, :element, 2},
+    {:erlang, :error, 1}
   ]
 
-  @impure_functions [
-    {Kernel, :self},
-    {Kernel, :send},
-    {Kernel, :spawn},
-    {Kernel, :spawn_link},
-    {Kernel, :spawn_monitor},
-    {Kernel, :make_ref},
-    {Kernel, :node},
-    {Kernel, :apply},
-    {Kernel, :exit},
-    {Kernel, :dbg},
-    {Kernel, :defstruct},
-    {Kernel, :defexception},
-    {Kernel, :defprotocol},
-    {Kernel, :defimpl},
-    {:erlang, :self},
-    {:erlang, :send},
-    {:erlang, :send_after},
-    {:erlang, :start_timer},
-    {:erlang, :cancel_timer},
-    {:erlang, :read_timer},
-    {:erlang, :spawn},
-    {:erlang, :spawn_link},
-    {:erlang, :spawn_monitor},
-    {:erlang, :spawn_opt},
-    {:erlang, :make_ref},
-    {:erlang, :monotonic_time},
-    {:erlang, :system_time},
-    {:erlang, :time_offset},
-    {:erlang, :timestamp},
-    {:erlang, :now},
-    {:erlang, :unique_integer},
-    {:erlang, :put},
-    {:erlang, :get},
-    {:erlang, :erase},
-    {:erlang, :get_keys},
-    {:erlang, :process_flag},
-    {:erlang, :process_info},
-    {:erlang, :is_process_alive},
-    {:erlang, :link},
-    {:erlang, :unlink},
-    {:erlang, :monitor},
-    {:erlang, :demonitor},
-    {:erlang, :exit},
-    {:erlang, :register},
-    {:erlang, :unregister},
-    {:erlang, :whereis},
-    {:erlang, :node},
-    {:erlang, :nodes},
-    {:erlang, :apply},
-    {:erlang, :open_port},
-    {:erlang, :statistics},
-    {:erlang, :system_info},
-    {:erlang, :garbage_collect},
-    {:erlang, :group_leader},
-    {:erlang, :halt},
-    {:erlang, :display},
-    {:erlang, :binary_to_atom},
-    {:erlang, :list_to_atom},
-    {String, :to_atom},
-    {String, :to_existing_atom}
+  @values [
+    {Enum, :all?, 2},
+    {Enum, :any?, 2},
+    {Enum, :filter, 2},
+    {Enum, :find, 2},
+    {Enum, :find_value, 2},
+    {Enum, :flat_map, 2},
+    {Enum, :map, 2},
+    {Enum, :member?, 2},
+    {Enum, :reduce, 3},
+    {Enum, :uniq, 1},
+    {List, :delete, 2},
+    {List, :flatten, 1},
+    {:lists, :member, 2},
+    {Map, :fetch!, 2},
+    {Map, :get, 2},
+    {Map, :get, 3},
+    {Map, :has_key?, 2},
+    {Map, :put, 3},
+    {Map, :values, 1},
+    {Integer, :to_string, 1},
+    {String, :contains?, 2},
+    {String, :downcase, 1},
+    {String, :pad_trailing, 3},
+    {String, :slice, 3},
+    {String, :split, 2},
+    {String, :starts_with?, 2},
+    {String, :to_integer, 1},
+    {String, :trim_leading, 2},
+    {Regex, :compile!, 2},
+    {Regex, :match?, 2},
+    {Regex, :run, 2},
+    {Regex, :run, 3},
+    {Base, :decode16, 2},
+    {:binary, :decode_unsigned, 1},
+    {Record, :defrecord, 2},
+    {Record, :__access__, 4},
+    {Record, :__access__, 5},
+    {Record, :__record__, 5}
   ]
 
-  @compiler_functions [
-    {Module, :compile_definition_attributes},
-    {Module, :__put_attribute__},
-    {Module, :__get_attribute__}
+  @compiler [
+    {Module, :__put_attribute__, 5},
+    {Module, :__get_attribute__, 4},
+    {Module, :compile_definition_attributes, 6},
+    {Kernel.Typespec, :deftypespec, 6},
+    {:elixir_def, :store_definition, 3},
+    {:elixir_utils, :noop, 0},
+    {:elixir_env, :to_caller, 1}
   ]
 
-  @compiler_modules [Module, Kernel.Typespec, :elixir_env, :elixir_def, :elixir_utils]
+  @allowed MapSet.new(@language ++ @values ++ @compiler)
+  @modules MapSet.new(@language ++ @values ++ @compiler, &elem(&1, 0))
+  @hooks [:on_load, :before_compile, :after_compile]
 
-  @effect_ops [
-    :loop_rec,
-    :loop_rec_end,
-    :wait,
-    :wait_timeout,
-    :recv_marker_reserve,
-    :apply,
-    :apply_last
-  ]
+  @doc "Every function and macro a core module may call, by module, name and arity."
+  def allowed, do: @allowed
 
   @doc false
   def trace(event, %Macro.Env{module: module} = env) when is_atom(module) and module != nil do
-    if core?(module), do: check(event, env), else: :ok
+    cond do
+      core?(module) ->
+        ensure_resource(env)
+        check(event, env)
+
+      match?({:on_module, _, _}, event) and core_file?(env.file) ->
+        violation("is defined in #{@folder} outside the core namespace", [], env)
+
+      true ->
+        :ok
+    end
   end
 
   def trace(_event, _env), do: :ok
@@ -122,74 +148,82 @@ defmodule LassoCore.Purity do
   @doc "Whether a module belongs to the request core."
   def core?(module), do: String.starts_with?(Atom.to_string(module), @namespace)
 
-  defp check({kind, meta, module, name, _arity}, env)
-       when kind in [:remote_function, :remote_macro, :imported_function, :imported_macro],
-       do: call(module, name, meta, env)
+  @doc "Whether a source file lives in the core folder."
+  def core_file?(file), do: String.starts_with?(Path.relative_to_cwd(file), @folder)
 
-  defp check({kind, meta, module}, env) when kind in [:alias_reference],
-    do: reference(module, meta, env)
+  defp check({kind, meta, module, name, arity}, env)
+       when kind in [:remote_function, :remote_macro, :imported_function, :imported_macro] do
+    if core?(module) or MapSet.member?(@allowed, {module, name, arity}),
+      do: :ok,
+      else: violation("calls #{inspect(module)}.#{name}/#{arity}", meta, env)
+  end
 
-  defp check({:struct_expansion, meta, module, _keys}, env), do: reference(module, meta, env)
+  defp check({:alias_reference, meta, module}, env), do: reference(module, meta, env)
   defp check({:alias_expansion, meta, _as, module}, env), do: reference(module, meta, env)
   defp check({:alias, meta, module, _as, _opts}, env), do: reference(module, meta, env)
 
   defp check({kind, meta, module, _opts}, env) when kind in [:import, :require],
     do: reference(module, meta, env)
 
-  defp check({:on_module, bytecode, _ignore}, env), do: bytecode(bytecode, env)
-  defp check(_event, _env), do: :ok
+  defp check({:struct_expansion, meta, module, _keys}, env),
+    do: violation("builds a #{inspect(module)} struct", meta, env)
 
-  defp call(module, name, meta, env) do
-    cond do
-      {module, name} in @compiler_functions ->
-        :ok
+  defp check({:on_module, _bytecode, _ignore}, env) do
+    unless core_file?(env.file), do: violation("is defined outside #{@folder}", [], env)
 
-      is_nil(env.function) and module in @compiler_modules ->
-        :ok
+    for hook <- @hooks,
+        Module.get_attribute(env.module, hook) not in [nil, []],
+        do: violation("declares @#{hook}", [], env)
 
-      {module, name} in @impure_functions ->
-        violation("calls #{name_of(module, name)}", meta, env)
-
-      core?(module) or module in @pure_modules ->
-        :ok
-
-      true ->
-        violation("calls #{name_of(module, name)}", meta, env)
-    end
+    definitions(env)
   end
 
+  defp check(_event, _env), do: :ok
+
   defp reference(module, meta, env) do
-    if core?(module) or module in @pure_modules or module in @compiler_modules,
+    if core?(module) or MapSet.member?(@modules, module),
       do: :ok,
       else: violation("references #{inspect(module)}", meta, env)
   end
 
-  defp bytecode(bytecode, env) do
-    {:ok, {_, [imports: imports]}} = :beam_lib.chunks(bytecode, [:imports])
+  # Mix recompiles a module when one of its external resources changes.
+  defp ensure_resource(%Macro.Env{module: module, function: nil}) do
+    if Module.open?(module) and
+         __ENV__.file not in Module.get_attribute(module, :external_resource, []),
+       do: Module.put_attribute(module, :external_resource, __ENV__.file)
+  end
 
-    Enum.each(imports, fn {module, name, _arity} ->
-      if {module, name} in @impure_functions,
-        do: violation("calls #{name_of(module, name)}", [], env)
-    end)
+  defp ensure_resource(_env), do: :ok
 
-    {:beam_file, _, _, _, _, functions} = :beam_disasm.file(bytecode)
-
-    for {:function, name, arity, _entry, instructions} <- functions,
-        not String.starts_with?(Atom.to_string(name), "MACRO-"),
-        instruction <- instructions,
-        is_tuple(instruction) and elem(instruction, 0) in @effect_ops do
-      description =
-        if elem(instruction, 0) in [:apply, :apply_last],
-          do: "dispatches on a runtime module in #{name}/#{arity}",
-          else: "receives a message in #{name}/#{arity}"
-
-      violation(description, [], env)
+  # Constructs the tracer has no event for, read from the expanded definitions.
+  defp definitions(%Macro.Env{module: module} = env) do
+    for {name, arity} = definition <- Module.definitions_in(module),
+        {:v1, kind, _meta, clauses} = Module.get_definition(module, definition),
+        kind in [:def, :defp],
+        {_meta, args, guards, body} <- clauses do
+      Macro.prewalk([args, guards, body], &construct(&1, "#{name}/#{arity}", env))
     end
 
     :ok
   end
 
-  defp name_of(module, name), do: "#{inspect(module)}.#{name}"
+  defp construct({form, meta, _} = node, where, env) when form in [:try, :receive] do
+    violation("uses #{form} in #{where}", meta, env)
+    node
+  end
+
+  defp construct({{:., meta, [callee]}, _, _} = node, where, env) do
+    violation("calls a function value #{Macro.to_string(callee)} in #{where}", meta, env)
+    node
+  end
+
+  defp construct({{:., meta, [callee, name]}, _, _} = node, where, env)
+       when not is_atom(callee) do
+    violation("calls #{name} on a runtime value in #{where}", meta, env)
+    node
+  end
+
+  defp construct(node, _where, _env), do: node
 
   defp violation(description, meta, env) do
     raise CompileError,
