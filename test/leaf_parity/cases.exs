@@ -243,6 +243,25 @@ defmodule LeafParity.Cases do
 
     odd = [nil, %{}, %{deadline_us: 5}, :envelope]
 
+    # An attempt's cutoff from its reservation, at the allotted time and around it. Base
+    # computed it in the pipeline, reached through a bridge.
+    deadlines =
+      for {method, timeout, elapsed_us, fallback?, _carried?} <- walks,
+          shift <- [-1, 0, 1],
+          do: {method, timeout, elapsed_us, fallback?, shift}
+
+    run_deadline = fn {method, timeout, elapsed_us, fallback?, shift} ->
+      envelope = ExecutionEnvelope.new("leaf", method, timeout, started_at_us: 0)
+
+      case ExecutionEnvelope.reserve_dispatch(envelope, "a", :http, elapsed_us, fallback?) do
+        {:ok, envelope, ms} when ms + shift > 0 ->
+          RequestPipeline.leaf_attempt_deadline_us(envelope, elapsed_us, ms + shift)
+
+        other ->
+          other
+      end
+    end
+
     [
       {{ExecutionEnvelope, :new, 4}, constructed, construct},
       {{ExecutionEnvelope, :new, 3}, single,
@@ -257,6 +276,7 @@ defmodule LeafParity.Cases do
          ])
        end},
       {{ExecutionEnvelope, :reserve_dispatch, 5}, walks, run_walk},
+      {{ExecutionEnvelope, :attempt_deadline_us, 3}, deadlines, run_deadline},
       {{ExecutionEnvelope, :reserve_dispatch, 4},
        for(i <- single, now <- [0, 975_001, 999_999], do: {i, now}),
        fn {i, now} -> ExecutionEnvelope.reserve_dispatch(fresh.(i), "a", :http, now) end},
@@ -484,9 +504,9 @@ defmodule LeafParity.Cases do
           head <- [nil | Enum.take(heads, 7)],
           do: {:partial, ctx, result, head}
 
-    run_assess = fn
+    assess_input = fn
       {:partial, ctx, result, head} ->
-        NullRecovery.assess(ctx, channel(), result, head)
+        {ctx, result, head}
 
       {origin, policy, recovering, facts, method, result, head} ->
         ctx =
@@ -497,7 +517,40 @@ defmodule LeafParity.Cases do
             block_facts: facts
           )
 
-        NullRecovery.assess(ctx, channel(), result, head)
+        {ctx, result, head}
+    end
+
+    run_assess = fn input ->
+      {ctx, result, head} = assess_input.(input)
+      NullRecovery.assess(ctx, channel(), result, head)
+    end
+
+    # The adapter a recovery rule asks its questions through has no base counterpart. Base
+    # held the assessment in `NullRecovery.assess/4`, so the head's adapter, given that rule,
+    # answers the same inputs.
+    run_recovery = fn input ->
+      if function_exported?(Code.ensure_loaded!(MissingBlock), :recovery, 6) do
+        {ctx, result, head} = assess_input.(input)
+
+        answer =
+          if match?(%Lasso.RPC.Response.Success{}, result),
+            do: {:ok, result},
+            else: {:error, result}
+
+        case MissingBlock.recovery(
+               &LassoCore.Recovery.assess/1,
+               %{},
+               ctx,
+               answer,
+               head,
+               channel()
+             ) do
+          {:recover, height, routes} -> {:recover, height, MapSet.new(routes)}
+          other -> other
+        end
+      else
+        run_assess.(input)
+      end
     end
 
     envelopes =
@@ -582,6 +635,7 @@ defmodule LeafParity.Cases do
          )
        end},
       {{NullRecovery, :assess, 4}, assess ++ partial, run_assess},
+      {{MissingBlock, :recovery, 6}, assess ++ partial, run_recovery},
       {{NullRecovery, :missing?, 4},
        for(
          method <- four_methods,

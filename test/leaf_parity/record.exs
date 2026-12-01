@@ -24,6 +24,15 @@ mixed =
     do: "mixed_method_not_found?(ctx, reason)",
     else: "ErrorChoice.mixed_method_not_found?(error_facts(ctx), error_category(reason))"
 
+attempt_deadline =
+  case Regex.run(
+         ~r/allocated_deadline_us =\n\s+(if attempt_timeout_ms == .*?else: reserved_at_us \+ attempt_timeout_ms \* 1_000)\n/s,
+         source
+       ) do
+    [_, expression] -> expression
+    nil -> "ExecutionEnvelope.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)"
+  end
+
 bridges = """
   def leaf_exhaustion_error(ctx), do: exhaustion_error(ctx)
   def leaf_dispatch_exhaustion_error(ctx), do: dispatch_exhaustion_error(ctx)
@@ -36,6 +45,8 @@ bridges = """
   def leaf_policy_dispatched_error(ctx), do: policy_dispatched_error(ctx)
   def leaf_bounded_error(reason), do: bounded_error(reason)
   def leaf_mixed_method_not_found?(ctx, reason), do: #{mixed}
+  def leaf_attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms),
+    do: (#{attempt_deadline})
 #{profile_exhaustion}
 """
 
