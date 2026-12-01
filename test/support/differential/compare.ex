@@ -2,8 +2,8 @@ defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
   Compares two recordings exactly.
 
-  Both recordings must run the same tests with the same results, and every trace point must
-  have fired in each. Within a test, sessions are matched by request identity: how the
+  Both recordings must run on the same port block and the same tests with the same results,
+  and every trace point must have fired in each. Within a test, sessions are matched by request identity: how the
   client sent the request (or that the test called the pipeline directly), the method, its
   parameters and request options. Sessions with the same identity are compared as a sorted
   multiset, so independent clients may start in any order. Matched sessions must be equal
@@ -41,7 +41,8 @@ defmodule Lasso.Test.Differential.Compare do
           )
 
     failures =
-      unfired(left, "first") ++
+      port_block(left, right) ++
+        unfired(left, "first") ++
         unfired(right, "second") ++
         short(left, "first", coverage?) ++
         short(right, "second", coverage?) ++
@@ -53,6 +54,15 @@ defmodule Lasso.Test.Differential.Compare do
   end
 
   def read(file), do: file |> File.read!() |> :erlang.binary_to_term()
+
+  # Upstream instance identifiers hash their URLs, and the order of instances on equal footing
+  # follows those identifiers, so only runs on one port block compare.
+  defp port_block(%{port: port}, %{port: port}), do: []
+
+  defp port_block(left, right),
+    do: [
+      "PORT BLOCK the runs used ports #{inspect(Map.get(left, :port))} and #{inspect(Map.get(right, :port))}; run both on one block"
+    ]
 
   defp unfired(recording, which) do
     for {{module, function, arity}, 0} <- recording.hits,

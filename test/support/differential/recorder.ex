@@ -53,7 +53,10 @@ defmodule Lasso.Test.Differential.Recorder do
   @doc "Starts the recorder and writes its recording to `file` after the suite."
   def attach(file) do
     {:ok, _pid} = GenServer.start(__MODULE__, nil, name: __MODULE__)
-    ExUnit.after_suite(fn _ -> File.write!(file, :erlang.term_to_binary(collect())) end)
+
+    ExUnit.after_suite(fn _ ->
+      File.write!(file, :erlang.term_to_binary(collect(), [:compressed]))
+    end)
   end
 
   @doc "Labels the sessions that start from now on, for scenarios run outside ExUnit's runner."
@@ -165,6 +168,7 @@ defmodule Lasso.Test.Differential.Recorder do
 
     recording = %{
       build: System.get_env("LASSO_DIFF_BUILD"),
+      port: System.get_env("PORT"),
       labels: state.labels,
       sessions: Enum.group_by(sessions, & &1.label, &Map.delete(&1, :label)),
       values: Map.new(state.values, fn {label, values} -> {label, Enum.reverse(values)} end),

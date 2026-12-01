@@ -379,6 +379,9 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       after
         for token <- tokens, do: Fleet.release(public, token, {:answer, "released"})
 
+        # Every held request answers before its socket closes, so none is abandoned.
+        for _ <- tokens, do: assert_receive({:rpc_frame, _, {:text, _}}, 5_000)
+
         Enum.each(wires, &Rpc.close!/1)
       end
     end)

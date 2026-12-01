@@ -63,12 +63,13 @@ run() {
   mkdir -p "$scratch/profiles"
   cp test/support/profiles/*.yml "$scratch/profiles/"
   # Seed 0 runs modules in the order their files load, so the files load one at a time.
-  # The endpoint takes the first port of a free block and the fake upstreams the 499 after it,
-  # so two runs started at once do not share ports.
+  # The endpoint takes the first port of a block and the fake upstreams the 499 after it.
+  # Instance identifiers hash upstream URLs, so only runs on the same block compare;
+  # LASSO_DIFF_BLOCK picks one (57000 or 57500), otherwise the first free one is taken.
   local port
   port=$(python3 -c '
-import socket
-for start in (57000, 57500):
+import os, socket
+for start in [int(os.environ["LASSO_DIFF_BLOCK"])] if os.environ.get("LASSO_DIFF_BLOCK") else (57000, 57500):
     s = socket.socket()
     s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
     try:

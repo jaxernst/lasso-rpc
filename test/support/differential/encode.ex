@@ -6,9 +6,9 @@ defmodule Lasso.Test.Differential.Encode do
   two runs share them:
 
     * readings of a clock (`@clock_fields`, under an atom or a string key) are dropped, and
-      a request budget's retry advice is named `:clock_reading` above its floor of 1 ms: it
-      is how long until the budget refills, and an answer reaches the floor only once that
-      time has passed;
+      retry advice Lasso computes from its own clock, such as how long until a request budget
+      refills, is named `:clock_reading` above its floor of 1 ms, which an answer reaches only
+      once that time has passed;
     * runtime counters (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded
       in base64, as in attempt and wire identifiers) are named by the order the session first
       saw each value, so equal stays equal and different stays different;
@@ -37,7 +37,9 @@ defmodule Lasso.Test.Differential.Encode do
                    emitted_at_us selection_latency_ms selection_start upstream_start
                    selection_end lasso_overhead_ms upstream_latency_ms request_start_ms
                    captured_at_ms valid_through_ms budget_retry_at_ms request_budget_ms
-                   remaining_ms block_age_ms timeout_ms original_timeout_ms)a
+                   remaining_ms block_age_ms timeout_ms original_timeout_ms expires_at_ms
+                   rate_limit_expiry_ms rate_limit_observed_at_us age_ms lag_age_ms
+                   failure_window_ms censoring_boundary_ms)a
   @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
 
   @counter_fields Map.merge(
@@ -57,7 +59,13 @@ defmodule Lasso.Test.Differential.Encode do
   # alone, as a request identifier is.
   @token ~r/g[0-9A-Za-z_-]{24,}|(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])/
 
-  @budget_exhausted [:upstream_request_budget_exhausted, "upstream_request_budget_exhausted"]
+  # Errors whose retry advice Lasso computes from its own clock.
+  @clock_advice [
+    :upstream_request_budget_exhausted,
+    "upstream_request_budget_exhausted",
+    :transaction_providers_unavailable,
+    "transaction_providers_unavailable"
+  ]
 
   @release {Lasso.Core.Transport.UpstreamAdmission, :release}
 
@@ -304,7 +312,7 @@ defmodule Lasso.Test.Differential.Encode do
   end
 
   defp encode({reason, retry_after_ms}, session, _names)
-       when reason in @budget_exhausted and is_integer(retry_after_ms) and retry_after_ms > 1,
+       when reason in @clock_advice and is_integer(retry_after_ms) and retry_after_ms > 1,
        do: {{reason, :clock_reading}, session}
 
   defp encode(value, session, names) when is_map(value) do
@@ -322,12 +330,23 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(value, _session, _names),
     do: raise(ArgumentError, "the differential cannot encode #{inspect(value)}")
 
+  # An error's message states its advice in whole seconds.
+  defp retry_advice(
+         %{"message" => message, "data" => %{"reason" => reason, "retry_after_ms" => ms}} = map
+       )
+       when reason in @clock_advice and is_integer(ms) and ms > 1,
+       do: %{
+         map
+         | "message" =>
+             Regex.replace(~r/Retry after \d+s\./, message, "Retry after <clock reading>.")
+       }
+
   defp retry_advice(%{reason: reason, retry_after_ms: ms} = map)
-       when reason in @budget_exhausted and is_integer(ms) and ms > 1,
+       when reason in @clock_advice and is_integer(ms) and ms > 1,
        do: %{map | retry_after_ms: :clock_reading}
 
   defp retry_advice(%{"reason" => reason, "retry_after_ms" => ms} = map)
-       when reason in @budget_exhausted and is_integer(ms) and ms > 1,
+       when reason in @clock_advice and is_integer(ms) and ms > 1,
        do: %{map | "retry_after_ms" => :clock_reading}
 
   defp retry_advice(map), do: map
