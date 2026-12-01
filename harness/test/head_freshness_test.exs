@@ -411,7 +411,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   end
 
   defp head(height),
-    do: %{"number" => hex(height), "timestamp" => hex(System.system_time(:second))}
+    do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
   defp lead(tenant, [primary | _current] = fleets) do
     Settle.await("a round defers the lagging primary for latest reads", fn ->

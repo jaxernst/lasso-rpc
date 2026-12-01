@@ -5,13 +5,17 @@ defmodule Lasso.Test.Differential.Encode do
   Every field is kept, with three kinds of value renamed rather than compared raw, because no
   two runs share them:
 
-    * readings of a clock (`@clock_fields`) are dropped;
+    * readings of a clock (`@clock_fields`, under an atom or a string key) are dropped, and
+      a request budget's retry advice is named `:clock_reading` above its floor of 1 ms: it
+      is how long until the budget refills, and an answer reaches the floor only once that
+      time has passed;
     * runtime counters (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded
       in base64, as in attempt and wire identifiers) are named by the order the session first
       saw each value, so equal stays equal and different stays different;
     * identifiers a fixture creates are named by the fixture: a fake upstream by its name
       without the unique suffix the test gave it, its URLs and instances by that name, a
-      profile by the order the test opened it in.
+      profile by the order the test opened it in, and a reading of the fixture's own clock
+      as `:fixture_clock`.
 
   Processes are named by their relation to the request: the requesting process, and each
   worker by its parent and the order the parent spawned it. A capacity lease is named by the
@@ -24,6 +28,7 @@ defmodule Lasso.Test.Differential.Encode do
   records how many of the session's arrivals came before it.
   """
 
+  # A request's timeout is among them: a lookup made for a send gets the time the send has left.
   @clock_fields ~w(started_at_us deadline_us dispatched_at_ms dispatched_at_us
                    reserved_at_us latency_ms duration duration_ms duration_us
                    monotonic_time system_time received_at_ms completed_at_ms
@@ -31,21 +36,47 @@ defmodule Lasso.Test.Differential.Encode do
                    end_to_end_latency_ms start_time upstream_end censoring_boundary_us
                    emitted_at_us selection_latency_ms selection_start upstream_start
                    selection_end lasso_overhead_ms upstream_latency_ms request_start_ms
-                   captured_at_ms)a
+                   captured_at_ms valid_through_ms budget_retry_at_ms request_budget_ms
+                   remaining_ms block_age_ms timeout_ms original_timeout_ms)a
+  @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
 
-  @counter_fields %{epoch: :epoch, circuit_epoch: :epoch, request_id: :request_id, id: :id}
+  @counter_fields Map.merge(
+                    %{
+                      epoch: :epoch,
+                      circuit_epoch: :epoch,
+                      request_id: :request_id,
+                      id: :id,
+                      generation: :generation,
+                      route_generation: :generation,
+                      operation: :operation
+                    },
+                    %{"request_id" => :request_id, "route_generation" => :generation}
+                  )
 
-  @token ~r/g[0-9A-Za-z_-]{24,}/
+  # A runtime token is an Erlang term in URL-safe base64, or 32 lowercase hex digits standing
+  # alone, as a request identifier is.
+  @token ~r/g[0-9A-Za-z_-]{24,}|(?<![0-9A-Za-z])[0-9a-f]{32}(?![0-9A-Za-z])/
+
+  @budget_exhausted [:upstream_request_budget_exhausted, "upstream_request_budget_exhausted"]
 
   @release {Lasso.Core.Transport.UpstreamAdmission, :release}
 
-  @doc "Field names whose values are clock readings."
-  def clock_fields, do: @clock_fields
+  def names, do: %{ids: %{}, canonical: %{}, profiles: 0, clocks: []}
 
-  def names, do: %{ids: %{}, canonical: %{}, profiles: 0}
+  @doc """
+  Names values a fixture read from its clock, such as the timestamp of a block it serves, both
+  as whole values and inside the raw bytes that carry them.
+  """
+  def clock_reading(names, values) do
+    %{
+      names
+      | ids: Enum.reduce(values, names.ids, &Map.put(&2, &1, :fixture_clock)),
+        clocks: Enum.uniq(Enum.filter(values, &is_binary/1) ++ names.clocks)
+    }
+  end
 
-  @doc "Starts a test's own naming scope: profile ordinals and suffix collisions are per test."
-  def label(names), do: %{names | canonical: %{}, profiles: 0}
+  @doc "Starts a test's own naming scope: profile ordinals, suffix collisions and fixture clock readings are per test."
+  def label(names), do: %{names | canonical: %{}, profiles: 0, clocks: []}
 
   def upstream(names, raw, urls) do
     {canonical, names} = canonical(names, String.replace(raw, ~r/-\d{3,}$/, ""), raw)
@@ -219,9 +250,12 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(value, session, names) when is_binary(value) do
     case Map.fetch(names.ids, value) do
       {:ok, name} -> {name, session}
-      :error -> tokens(value, session)
+      :error -> value |> fixture_clocks(names.clocks) |> tokens(session)
     end
   end
+
+  defp encode(value, session, names) when is_integer(value) and is_map_key(names.ids, value),
+    do: {Map.fetch!(names.ids, value), session}
 
   defp encode(value, session, _names)
        when is_atom(value) or is_number(value) or is_bitstring(value),
@@ -269,9 +303,14 @@ defmodule Lasso.Test.Differential.Encode do
     {{:struct, module, fields}, session}
   end
 
+  defp encode({reason, retry_after_ms}, session, _names)
+       when reason in @budget_exhausted and is_integer(retry_after_ms) and retry_after_ms > 1,
+       do: {{reason, :clock_reading}, session}
+
   defp encode(value, session, names) when is_map(value) do
     value
-    |> Enum.reject(fn {key, _} -> key in @clock_fields end)
+    |> retry_advice()
+    |> Enum.reject(fn {key, _} -> key in @clock_names end)
     |> Enum.sort()
     |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
       {encoded_key, session} = encode(key, session, names)
@@ -282,6 +321,16 @@ defmodule Lasso.Test.Differential.Encode do
 
   defp encode(value, _session, _names),
     do: raise(ArgumentError, "the differential cannot encode #{inspect(value)}")
+
+  defp retry_advice(%{reason: reason, retry_after_ms: ms} = map)
+       when reason in @budget_exhausted and is_integer(ms) and ms > 1,
+       do: %{map | retry_after_ms: :clock_reading}
+
+  defp retry_advice(%{"reason" => reason, "retry_after_ms" => ms} = map)
+       when reason in @budget_exhausted and is_integer(ms) and ms > 1,
+       do: %{map | "retry_after_ms" => :clock_reading}
+
+  defp retry_advice(map), do: map
 
   defp field(key, value, session, names)
        when is_map_key(@counter_fields, key) and (is_integer(value) or is_binary(value)),
@@ -306,6 +355,9 @@ defmodule Lasso.Test.Differential.Encode do
     end
   end
 
+  defp fixture_clocks(value, []), do: value
+  defp fixture_clocks(value, clocks), do: String.replace(value, clocks, "<fixture clock>")
+
   defp tokens(value, session) do
     if String.valid?(value) and Regex.match?(@token, value) do
       {parts, session} =
@@ -328,7 +380,7 @@ defmodule Lasso.Test.Differential.Encode do
 
   defp encode_list([], session, _names, acc), do: {Enum.reverse(acc), session}
 
-  defp encode_list([{key, _} | rest], session, names, acc) when key in @clock_fields,
+  defp encode_list([{key, _} | rest], session, names, acc) when key in @clock_names,
     do: encode_list(rest, session, names, acc)
 
   defp encode_list([{key, value} | rest], session, names, acc)

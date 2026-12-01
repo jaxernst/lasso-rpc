@@ -724,7 +724,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       "number" => "0x" <> Integer.to_string(height, 16),
       "hash" => hex.(height),
       "parentHash" => hex.(height - 1),
-      "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      "timestamp" => Fleet.block_timestamp()
     }
   end
 

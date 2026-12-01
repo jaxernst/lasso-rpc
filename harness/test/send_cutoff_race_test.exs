@@ -151,12 +151,20 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
 
   defp sweep(path) do
     outcomes =
-      for offset <- @offsets_us, into: %{}, do: {offset, sample(path, {:entry, offset})}
+      for offset <- offsets(), into: %{}, do: {offset, sample(path, {:entry, offset})}
 
     if System.get_env("RACE_REPORT"),
       do: IO.puts("#{inspect(path)} #{inspect(Enum.sort(outcomes))}")
 
     outcomes
+  end
+
+  # Offsets near the cutoff race it. A trace differential compares two runs exactly, so it
+  # takes only the offsets far enough from the cutoff to force one order each.
+  defp offsets do
+    if System.get_env("LASSO_DIFF_TRACE"),
+      do: [-@past_cutoff_us, @past_cutoff_us],
+      else: @offsets_us
   end
 
   defp sample(path, hold) do

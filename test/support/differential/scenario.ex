@@ -9,6 +9,10 @@ defmodule Lasso.Test.Differential.Scenario do
   well inside their attempt or well past the whole request, so a scenario's outcome does not
   hinge on scheduler timing.
 
+  Every upstream's WebSocket is connected, and its channels opened, before the request is sent,
+  so the request's candidates and the configuration its channels carry never depend on how far
+  the connection got.
+
   A WebSocket client may abandon its request: the first upstream holds the request past its
   deadline and the client closes its socket once that upstream has it. An upstream may close
   its WebSocket on a read; reads send no later lookup, so the reconnect schedule decides
@@ -135,7 +139,7 @@ defmodule Lasso.Test.Differential.Scenario do
         )
 
       try do
-        if scenario.client != :http, do: Enum.each(fleets, &connected!(tenant, &1))
+        Enum.each(fleets, &connected!(tenant, &1))
 
         with_environment(scenario, method, tenant, fn ->
           send_request(scenario.client, tenant, hd(fleets), method, params)
@@ -267,6 +271,8 @@ defmodule Lasso.Test.Differential.Scenario do
     end
   end
 
+  # Opens the upstream's channels once its WebSocket is up, so no background opener races the
+  # request to decide which configuration a channel carries.
   defp connected!(tenant, fleet, tries \\ 100) do
     instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
 
@@ -276,6 +282,11 @@ defmodule Lasso.Test.Differential.Scenario do
 
     cond do
       connected? ->
+        for transport <- [:http, :ws] do
+          {:ok, _channel} =
+            Lasso.RPC.TransportRegistry.get_channel(tenant.profile, 31_337, fleet.name, transport)
+        end
+
         :ok
 
       tries > 0 ->

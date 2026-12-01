@@ -62,6 +62,7 @@ run() {
   rm -rf "$scratch"
   mkdir -p "$scratch/profiles"
   cp test/support/profiles/*.yml "$scratch/profiles/"
+  # Seed 0 runs modules in the order their files load, so the files load one at a time.
   # The endpoint takes the first port of a free block and the fake upstreams the 499 after it,
   # so two runs started at once do not share ports.
   local port
@@ -80,7 +81,7 @@ for start in (57000, 57500):
   (cd "$tree" && LASSO_DIFF_BUILD="$(cat BUILD)" LASSO_DIFF_TRACE="$trace" \
     LASSO_PROFILES_DIR="$scratch/profiles" LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port \
     LASSO_DIFF_PORTS=$((port + 1)) \
-    mix test --no-start --seed 0 "$@") || status=$?
+    mix test --no-start --seed 0 --max-requires 1 "$@") || status=$?
   rm -rf "$scratch"
   return "${status:-0}"
 }

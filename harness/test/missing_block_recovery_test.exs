@@ -129,7 +129,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
        do: %{
          "number" => hex(wanted),
          "hash" => "0x" <> String.pad_leading(Integer.to_string(wanted, 16), 64, "0"),
-         "timestamp" => hex(System.system_time(:second)),
+         "timestamp" => Fleet.block_timestamp(),
          "transactions" => []
        }
      )}

@@ -154,7 +154,7 @@ defmodule Lasso.Harness.LocalHeadReorgTest do
     %{
       "number" => "0x" <> Integer.to_string(height, 16),
       "hash" => "0x" <> String.duplicate(digit, 64),
-      "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      "timestamp" => Fleet.block_timestamp()
     }
   end
 end

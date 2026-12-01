@@ -34,6 +34,21 @@ defmodule Lasso.Test.Harness.Fleet do
 
   def connection_event(fleet, method), do: GenServer.call(fleet, {:connection_event, method})
 
+  @doc "The current time as a block's timestamp quantity, named by a recording rather than compared."
+  def block_timestamp do
+    seconds = System.system_time(:second)
+    hex = Integer.to_string(seconds, 16)
+
+    Lasso.Test.Differential.Recorder.clock_reading([
+      seconds,
+      seconds * 1_000,
+      "0x" <> hex,
+      "0x" <> String.downcase(hex)
+    ])
+
+    "0x" <> hex
+  end
+
   @impl true
   def init({owner, name}) do
     ref = {__MODULE__, make_ref()}
@@ -179,7 +194,7 @@ defmodule Lasso.Test.Harness.Fleet do
       {:answer,
        %{
          number: "0x3e8",
-         timestamp: "0x#{Integer.to_string(System.system_time(:second), 16)}",
+         timestamp: block_timestamp(),
          hash: "0x" <> String.duplicate("a", 64)
        }}
 

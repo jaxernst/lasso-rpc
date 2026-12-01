@@ -62,6 +62,9 @@ defmodule Lasso.Test.Differential.Recorder do
   @doc "Notes a fake upstream so its routes are named by it."
   def upstream(name, urls), do: cast({:upstream, name, urls, stamp()})
 
+  @doc "Notes values a fixture read from its clock, in each form a recording may meet them."
+  def clock_reading(values), do: cast({:clock_reading, values})
+
   @doc "Notes a profile a fixture created."
   def profile(slug), do: cast({:profile, slug})
 
@@ -273,6 +276,9 @@ defmodule Lasso.Test.Differential.Recorder do
 
   def handle_info({:upstream, name, urls, _stamp}, s),
     do: {:noreply, %{s | names: Encode.upstream(s.names, name, urls)}}
+
+  def handle_info({:clock_reading, values}, s),
+    do: {:noreply, %{s | names: Encode.clock_reading(s.names, values)}}
 
   def handle_info({:profile, slug}, s),
     do: {:noreply, %{s | names: Encode.profile(s.names, slug)}}
