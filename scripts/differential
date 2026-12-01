@@ -7,6 +7,9 @@
 #   scripts/differential run NAME TRACE [ARGS]    run harness tests with NAME's modules loaded
 #                                                  (NAME=branch uses this build) and record TRACE
 #   scripts/differential compare TRACE TRACE      list every difference between two recordings
+#   scripts/differential compare BASE BASE... TRACE
+#                                                  the same, leaving out tests whose base
+#                                                  recordings already differ among themselves
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=_build/differential
@@ -69,7 +72,7 @@ for port in range(57000, 58000):
 }
 
 compare() {
-  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$1" "$2"
+  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$@"
 }
 
 command=${1:-}
