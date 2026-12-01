@@ -82,7 +82,6 @@ defmodule LassoCore.Purity do
     {Enum, :reduce, 3},
     {Enum, :uniq, 1},
     {List, :delete, 2},
-    {List, :flatten, 1},
     {:lists, :member, 2},
     {Map, :fetch!, 2},
     {Map, :get, 2},
