@@ -48,6 +48,10 @@ defmodule Lasso.Test.Differential.Recorder do
   @telemetry {:telemetry, :execute, 3}
   @verdict {Lasso.BlockSync.Registry, :put_head_lags, 2}
 
+  # Each upstream instance is named by the fixture whose URL it was derived from, so a port
+  # another process holds, which changes the URL and the derived identifier, changes no name.
+  @instance {Lasso.Providers.InstanceId, :derive, 3}
+
   # Logs a request that ran out of time between entry and its first candidate, which only a
   # publication handoff wait reaches; it is compared whenever it runs.
   @optional [{Lasso.RPC.Selection.Exhaustion, :log_failure, 3}]
@@ -152,7 +156,7 @@ defmodule Lasso.Test.Differential.Recorder do
 
   @impl true
   def init(_) do
-    for {module, function, arity} <- [@verdict | trace_points()] do
+    for {module, function, arity} <- [@verdict, @instance | trace_points()] do
       Code.ensure_loaded!(module)
 
       unless {function, arity} in module.module_info(:functions),
@@ -163,6 +167,7 @@ defmodule Lasso.Test.Differential.Recorder do
     :erlang.trace_pattern(@test_start, [{:_, [], [{:return_trace}]}], [:local])
     :erlang.trace_pattern(@acquire, [{:_, [], [{:return_trace}]}], [:global])
     :erlang.trace_pattern(@verdict, [{:_, [], [{:return_trace}]}], [:global])
+    :erlang.trace_pattern(@instance, [{:_, [], [{:return_trace}]}], [:local])
 
     for mfa <- [@wire | @routes ++ @writers], do: :erlang.trace_pattern(mfa, true, [:global])
 
@@ -194,6 +199,7 @@ defmodule Lasso.Test.Differential.Recorder do
        values: %{},
        background: %{},
        notes: %{},
+       derivations: %{},
        verdicts: %{},
        verdict_calls: %{},
        verdict_waiters: []
@@ -345,6 +351,17 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | verdicts: verdicts, verdict_calls: calls, verdict_waiters: waiting}}
   end
 
+  def handle_info(
+        {:trace_ts, pid, :call, {Lasso.Providers.InstanceId, :derive, [_, config, _]}, _},
+        s
+      ),
+      do: {:noreply, %{s | derivations: Map.put(s.derivations, pid, config)}}
+
+  def handle_info({:trace_ts, pid, :return_from, @instance, instance, _ts}, s) do
+    {config, derivations} = Map.pop(s.derivations, pid)
+    {:noreply, %{s | derivations: derivations, names: Encode.instance(s.names, instance, config)}}
+  end
+
   def handle_info({:trace_ts, pid, :call, {_module, _function, args} = mfa, ts}, s) do
     s = s |> hit(mfa) |> note_channels(args)
 
@@ -393,10 +410,12 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | clients: Map.update(s.clients, id, [client], &(&1 ++ [client]))}}
   end
 
+  # Tests reuse JSON-RPC ids, and a call whose caller left never gets a reply, so a reply pairs
+  # only with an unanswered call of the running test.
   def handle_info({:received, id, output, _stamp}, s) do
     clients =
       Map.update(s.clients, id, [], fn calls ->
-        case Enum.split_while(calls, &(&1.output != :none)) do
+        case Enum.split_while(calls, &(&1.output != :none or &1.label != s.label)) do
           {done, [call | rest]} -> done ++ [%{call | output: Encode.term(output, s.names)} | rest]
           {done, []} -> done
         end

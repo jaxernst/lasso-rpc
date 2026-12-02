@@ -123,6 +123,19 @@ defmodule Lasso.Test.Differential.Encode do
 
   def channel(names, _term), do: names
 
+  @doc "Names an upstream instance by the fixture whose URL its configuration names."
+  def instance(names, instance, %{url: url} = config) when is_binary(instance) do
+    case Map.fetch(names.ids, url || Map.get(config, :ws_url)) do
+      {:ok, {:url, canonical}} ->
+        %{names | ids: Map.put_new(names.ids, instance, {:instance, canonical})}
+
+      _other ->
+        names
+    end
+  end
+
+  def instance(names, _instance, _config), do: names
+
   @doc "Names every route instance a value carries beside its provider, at any depth."
   def channels(names, %{__struct__: _} = value), do: channels(names, Map.from_struct(value))
 
@@ -287,6 +300,24 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode({_, _, _} = value, session, names) when is_map_key(names.ids, value),
     do: {Map.fetch!(names.ids, value), session}
 
+  # A head scope lists its instances and observers sorted by identifier. Identifiers hash the
+  # fixtures' URLs, so a sorted list is encoded as the set of its names; one out of order is
+  # kept as it is.
+  defp encode(
+         {tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms},
+         session,
+         names
+       )
+       when tag in [:head_scope, :head_snapshot_scope] and is_tuple(instances) and
+              is_tuple(observers) do
+    {[profile, chain, block_ms, fresh_ms, window_ms], session} =
+      encode([profile, chain, block_ms, fresh_ms, window_ms], session, names)
+
+    {instances, session} = id_set(Tuple.to_list(instances), session, names)
+    {observers, session} = id_set(Tuple.to_list(observers), session, names)
+    {{tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms}, session}
+  end
+
   defp encode(%Lasso.Core.Transport.UpstreamAdmission.Lease{token: token}, session, names),
     do: encode(token, session, names)
 
@@ -373,6 +404,14 @@ defmodule Lasso.Test.Differential.Encode do
        do: %{map | "retry_after_ms" => :clock_reading}
 
   defp retry_advice(map), do: map
+
+  defp id_set(ids, session, names) do
+    {encoded, session} = encode(ids, session, names)
+
+    if ids == Enum.sort(ids),
+      do: {{:sorted_ids, Enum.sort(encoded)}, session},
+      else: {List.to_tuple(encoded), session}
+  end
 
   defp put_field({:struct, module, fields}, key, value),
     do: {:struct, module, Map.put(fields, key, value)}
