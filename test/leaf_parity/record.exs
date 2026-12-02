@@ -397,6 +397,51 @@ effects_source
 |> String.replace(~r/end\z/, effects_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/provider_knowledge/effects.ex")
 
+# Candidate listing's gates and capability fallback, reached the same way.
+listing_source = File.read!("lib/lasso/providers/candidate_listing.ex")
+
+listing_bridges =
+  if listing_source =~ "Eligibility.gate(" do
+    """
+      def leaf_gate(observed, filters, mode), do: Eligibility.gate(observed, eligibility(filters), mode)
+      def leaf_capable(pairs), do: Eligibility.capable(pairs)
+      def leaf_resolve_gates?(mode, capable, gated), do: Eligibility.resolve_gates?(mode, capable, gated)
+    """
+  else
+    """
+      def leaf_gate(observed, filters, mode) do
+        protocol = Map.get(filters, :protocol)
+        include_half_open = Map.get(filters, :include_half_open, false)
+
+        observed
+        |> Enum.map(&filter_routing_gate_transports(&1, filters, mode))
+        |> Enum.filter(fn c ->
+          transport_available?(c, protocol) and
+            candidate_gate_ready?(c, protocol, include_half_open, filters, mode)
+        end)
+        |> filter_by_archival(Map.get(filters, :requires_archival))
+        |> filter_by_subscribe_new_heads(Map.get(filters, :requires_subscribe_new_heads))
+        |> filter_excluded(filters)
+      end
+
+      def leaf_capable(pairs) do
+        capable =
+          Enum.flat_map(pairs, fn {candidate, transports} ->
+            if transports == [], do: [], else: [%{candidate | transports: transports}]
+          end)
+
+        if capable == [], do: Enum.map(pairs, &elem(&1, 0)), else: capable
+      end
+
+      def leaf_resolve_gates?(mode, capable, gated), do: mode == :ranked and capable != gated
+    """
+  end
+
+listing_source
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, listing_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/providers/candidate_listing.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 

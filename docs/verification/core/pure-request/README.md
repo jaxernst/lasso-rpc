@@ -58,6 +58,7 @@ compiled modules:
 | `LassoCore.Request` | `Map.get/3` |
 | `LassoCore.Breaker` | `Map.get/3`, `Map.fetch!/2` |
 | `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `Map.has_key?/2`, `Map.put/3`, `:math.log/1`, `:math.pow/2` |
+| `LassoCore.Eligibility` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `Map.fetch!/2` |
 | `LassoCore.Analysis` | `Map.get/2,3`, `Map.has_key?/2`, `:lists.member/2` |
 | `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
 | `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head` | record accessors or nothing |
@@ -392,6 +393,18 @@ order, and the order by provider name and transport when learned feedback is deg
 keys may hold provider names, compared byte by byte, beside numbers. Leaf parity runs the
 tiering under twelve circuit and rate-limit tables with missing entries and unknown states,
 and the route order under routes that are absent, empty, partial or name a provider twice.
+
+`LassoCore.Eligibility` holds candidate listing's gates: a transport for the requested
+protocol, circuit readiness (half open only when asked), rate limits by protocol when they are
+excluded, archival and newHeads support, exclusions, the capability fallback that keeps every
+candidate when none supports the method, and whether a ranked listing must read its deferred
+gates. Each rule filters what the one before it kept, as base's pipeline did. The listing keeps
+the reads behind each candidate (connection state, breaker and rate-limit gates, learned route
+records) and the method capability check, and passes the filters as typed values: an absent
+protocol is `:any`, the gate switches are booleans and exclusions are `:none` or a list. Leaf
+parity compares the gating, the fallback and the re-gate decision with base's inline code over
+candidates with every transport set and gate state, every protocol and switch, each
+requirement and exclusion, in each listing mode.
 
 ### C4: gate close
 

@@ -143,6 +143,7 @@ defmodule LassoCore.Purity do
     {:erlang, :div, 2},
     {:erlang, :==, 2},
     {:erlang, :"=/=", 2},
+    {:erlang, :"/=", 2},
     {:erlang, :<, 2},
     {:erlang, :>, 2},
     {:erlang, :>=, 2},

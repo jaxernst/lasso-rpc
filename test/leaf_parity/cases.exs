@@ -27,6 +27,7 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.RequestAnalysis
+  alias Lasso.Providers.CandidateListing
   alias Lasso.RPC.RoutingEvidence.Summary
   alias Lasso.RPC.{RoutingPlan, Selection}
   alias Lasso.RPC.Strategies.{BalancedFast, LoadBalanced, Priority}
@@ -207,6 +208,7 @@ defmodule LeafParity.Cases do
       rank_cases() ++
       analysis_cases() ++
       strategy_cases() ++
+      eligibility_cases() ++
       pipeline_cases()
   end
 
@@ -1636,6 +1638,70 @@ defmodule LeafParity.Cases do
          seen <- seen_sets,
          do: {run, method, seen}
        ), fn {run, method, seen} -> LoadBalanced.order_fallbacks(run, method, seen) end}
+    ]
+  end
+
+  # Candidate gating over candidates with each transport set, circuit state and rate limit per
+  # transport, archival and newHeads configuration, under every protocol, both gate switches,
+  # each requirement and exclusions, in each listing mode; the capability fallback and the
+  # ranked re-gate decision over the gated sets.
+  defp eligibility_cases do
+    transport_sets = [[], [:http], [:ws], [:http, :ws]]
+    states = [:closed, :half_open, :open, :deferred]
+
+    candidates =
+      for {transports, t} <- Enum.with_index(transport_sets),
+          i <- 0..5,
+          do: %{
+            id: "p#{t}#{i}",
+            instance_id: "i#{t}",
+            transports: transports,
+            circuit_state: %{http: Enum.at(states, rem(i, 4)), ws: Enum.at(states, rem(i + t, 4))},
+            rate_limited: %{http: rem(i, 3) == 1, ws: rem(i + t, 2) == 1},
+            config: %{
+              archival: Enum.at([true, false, nil], rem(i + t, 3)),
+              subscribe_new_heads: rem(i, 2) == 0
+            }
+          }
+
+    sets = for start <- 0..23//4, do: Enum.slice(candidates, start, 7)
+
+    filter_sets =
+      for protocol <- [:http, :ws, :both, nil],
+          half_open <- [false, true],
+          limited <- [false, true],
+          {archival, subscribe} <- [{false, false}, {true, false}, {nil, true}],
+          exclude <- [nil, [], ["p10", "p32"]],
+          do: %{
+            protocol: protocol,
+            include_half_open: half_open,
+            exclude_rate_limited: limited,
+            requires_archival: archival,
+            requires_subscribe_new_heads: subscribe,
+            exclude: exclude
+          }
+
+    pairs =
+      for set <- sets,
+          k <- 0..2,
+          do: for({c, j} <- Enum.with_index(set), do: {c, Enum.take(c.transports, rem(j + k, 3))})
+
+    [
+      {{CandidateListing, :leaf_gate, 3},
+       for(
+         set <- sets,
+         filters <- filter_sets,
+         mode <- [:full, :routing, :ranked],
+         do: {set, filters, mode}
+       ), fn {set, filters, mode} -> CandidateListing.leaf_gate(set, filters, mode) end},
+      {{CandidateListing, :leaf_capable, 1}, pairs, &CandidateListing.leaf_capable/1},
+      {{CandidateListing, :leaf_resolve_gates?, 3},
+       for(
+         set <- sets,
+         other <- [[], Enum.take(set, 3)],
+         mode <- [:full, :routing, :ranked],
+         do: {set, other, mode}
+       ), fn {set, other, mode} -> CandidateListing.leaf_resolve_gates?(mode, other, set) end}
     ]
   end
 

@@ -20,6 +20,7 @@ defmodule Lasso.Providers.CandidateListing do
   alias Lasso.RPC.{AttemptProjection, Channel, RoutingPlan, Selection, SelectionFilters}
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.Eligibility
 
   @doc """
   Lists provider candidates for a (profile, chain_id) pair, filtered by selection criteria.
@@ -133,7 +134,6 @@ defmodule Lasso.Providers.CandidateListing do
        ) do
     protocol = Map.get(filters, :protocol)
     workload_key = filters |> Map.get(:workload_key, :client) |> Workload.normalize()
-    include_half_open = Map.get(filters, :include_half_open, false)
 
     learned_scope =
       learned_scope || AttemptProjection.scope_state(plan.profile, plan.chain_id, plan.generation)
@@ -144,25 +144,11 @@ defmodule Lasso.Providers.CandidateListing do
         &build_candidate(&1, learned_scope, plan, protocol, workload_key, mode)
       )
 
-    gate_candidates =
-      observed_candidates
-      |> Enum.map(&filter_routing_gate_transports(&1, filters, mode))
-      |> Enum.filter(fn c ->
-        transport_available?(c, protocol) and
-          candidate_gate_ready?(c, protocol, include_half_open, filters, mode)
-      end)
-      |> filter_by_archival(Map.get(filters, :requires_archival))
-      |> filter_by_subscribe_new_heads(Map.get(filters, :requires_subscribe_new_heads))
-      |> filter_excluded(filters)
-
+    gate_candidates = Eligibility.gate(observed_candidates, eligibility(filters), mode)
     candidates = filter_by_method(gate_candidates, plan, Map.get(filters, :method))
 
-    # Deferred ranking avoids gate reads on the common path. When method
-    # capability changes the candidate set, resolve the real transport gates
-    # before the all-routes availability decision so an open sibling cannot mask
-    # fallback.
     result =
-      if mode == :ranked and candidates != gate_candidates do
+      if Eligibility.resolve_gates?(mode, candidates, gate_candidates) do
         do_list_candidates(plan, filters, :routing, learned_scope)
       else
         candidates
@@ -175,30 +161,43 @@ defmodule Lasso.Providers.CandidateListing do
     do: candidates
 
   defp filter_by_method(candidates, plan, method) do
-    capable =
-      Enum.flat_map(candidates, fn candidate ->
-        transports =
-          Enum.filter(candidate.transports, fn transport ->
-            channel = %Channel{
-              profile: plan.profile,
-              chain_id: plan.chain_id,
-              provider_id: candidate.id,
-              instance_id: candidate.instance_id,
-              route_generation: plan.generation,
-              transport: transport,
-              provider_capabilities: Map.get(candidate.config, :capabilities)
-            }
-
-            AdapterFilter.method_supported?(channel, method)
-          end)
-
-        if transports == [], do: [], else: [%{candidate | transports: transports}]
-      end)
-
-    # Preserve the existing capability fail-open only when no eligible route
-    # supports the method. Head fallback must otherwise compare capable routes.
-    if capable == [], do: candidates, else: capable
+    candidates
+    |> Enum.map(fn candidate ->
+      {candidate, Enum.filter(candidate.transports, &method_supported?(plan, candidate, &1, method))}
+    end)
+    |> Eligibility.capable()
   end
+
+  defp method_supported?(plan, candidate, transport, method) do
+    channel = %Channel{
+      profile: plan.profile,
+      chain_id: plan.chain_id,
+      provider_id: candidate.id,
+      instance_id: candidate.instance_id,
+      route_generation: plan.generation,
+      transport: transport,
+      provider_capabilities: Map.get(candidate.config, :capabilities)
+    }
+
+    AdapterFilter.method_supported?(channel, method)
+  end
+
+  defp eligibility(filters) do
+    %{
+      protocol: protocol(Map.get(filters, :protocol)),
+      include_half_open: Map.get(filters, :include_half_open, false) not in [nil, false],
+      exclude_rate_limited: Map.get(filters, :exclude_rate_limited, false) not in [nil, false],
+      requires_archival: Map.get(filters, :requires_archival) == true,
+      requires_subscribe_new_heads: Map.get(filters, :requires_subscribe_new_heads) == true,
+      exclude: exclusions(Map.get(filters, :exclude))
+    }
+  end
+
+  defp protocol(nil), do: :any
+  defp protocol(protocol), do: protocol
+
+  defp exclusions(ids) when is_list(ids), do: {:some, ids}
+  defp exclusions(_ids), do: :none
 
   @doc "Returns the soonest open-circuit recovery among the supplied routing view."
   @spec get_min_recovery_time([map()], keyword()) :: {:ok, non_neg_integer() | nil}
@@ -315,15 +314,6 @@ defmodule Lasso.Providers.CandidateListing do
     })
   end
 
-  defp transport_available?(candidate, protocol) do
-    case protocol do
-      :http -> :http in candidate.transports
-      :ws -> :ws in candidate.transports
-      :both -> candidate.transports != []
-      nil -> candidate.transports != []
-    end
-  end
-
   defp live_transports(provider, protocol) do
     provider.transports
     |> Enum.filter(fn
@@ -375,98 +365,8 @@ defmodule Lasso.Providers.CandidateListing do
     {%{http: http_cb, ws: ws_cb}, %{http: http_rl, ws: ws_rl}}
   end
 
-  # Head fallback considers only transports that can actually be materialized.
-  # Ranked modes defer these gates until cursor admission.
-  defp filter_routing_gate_transports(candidate, filters, :routing) do
-    include_half_open = Map.get(filters, :include_half_open, false)
-    exclude_rate_limited = Map.get(filters, :exclude_rate_limited, false)
-
-    transports =
-      Enum.filter(candidate.transports, fn transport ->
-        cb_ready?(Map.fetch!(candidate.circuit_state, transport), include_half_open) and
-          (not exclude_rate_limited or
-             not Map.fetch!(candidate.rate_limited, transport))
-      end)
-
-    %{candidate | transports: transports}
-  end
-
-  defp filter_routing_gate_transports(candidate, _filters, _mode), do: candidate
-
-  defp candidate_gate_ready?(_candidate, _protocol, _include_half_open, _filters, mode)
-       when mode in [:routing, :ranked],
-       do: true
-
-  defp candidate_gate_ready?(candidate, protocol, include_half_open, filters, _mode) do
-    circuit_breaker_ready?(candidate, protocol, include_half_open) and
-      rate_limit_ok?(candidate, protocol, filters)
-  end
-
   defp ws_instance_connected?(instance_id) do
     InstanceState.read_ws_status(instance_id).status == :connected
   end
 
-  defp circuit_breaker_ready?(candidate, protocol, include_half_open) do
-    cs = candidate.circuit_state
-
-    case protocol do
-      :http ->
-        cb_ready?(cs.http, include_half_open)
-
-      :ws ->
-        cb_ready?(cs.ws, include_half_open)
-
-      p when p in [:both, nil] ->
-        has_http = :http in candidate.transports
-        has_ws = :ws in candidate.transports
-
-        if include_half_open do
-          (has_http and cs.http in [:closed, :half_open]) or
-            (has_ws and cs.ws in [:closed, :half_open])
-        else
-          (has_http and cs.http == :closed) or (has_ws and cs.ws == :closed)
-        end
-    end
-  end
-
-  defp cb_ready?(cb_state, include_half_open) do
-    if include_half_open, do: cb_state in [:closed, :half_open], else: cb_state == :closed
-  end
-
-  defp rate_limit_ok?(candidate, protocol, filters) do
-    if Map.get(filters, :exclude_rate_limited, false) do
-      rl = candidate.rate_limited
-
-      case protocol do
-        :http -> not rl.http
-        :ws -> not rl.ws
-        :both -> not rl.http and not rl.ws
-        nil -> not rl.http or not rl.ws
-      end
-    else
-      true
-    end
-  end
-
-  defp filter_by_archival(candidates, true) do
-    Enum.filter(candidates, fn c -> c.config.archival != false end)
-  end
-
-  defp filter_by_archival(candidates, _), do: candidates
-
-  defp filter_by_subscribe_new_heads(candidates, true) do
-    Enum.filter(candidates, fn c -> c.config.subscribe_new_heads == true end)
-  end
-
-  defp filter_by_subscribe_new_heads(candidates, _), do: candidates
-
-  defp filter_excluded(candidates, filters) do
-    case Map.get(filters, :exclude) do
-      exclude_list when is_list(exclude_list) ->
-        Enum.filter(candidates, &(&1.id not in exclude_list))
-
-      _ ->
-        candidates
-    end
-  end
 end
