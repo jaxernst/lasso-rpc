@@ -45,6 +45,16 @@ defmodule Lasso.Test.Differential.Recorder do
     {Lasso.Core.Transport.UpstreamAdmission, :release, 2}
   ]
 
+  @exhaustion_reads [
+    :request_id,
+    :opts,
+    :chain_id,
+    :method,
+    :fallback_depth,
+    :selection_start,
+    :selection_latency_ms
+  ]
+
   @telemetry {:telemetry, :execute, 3}
   @verdict {Lasso.BlockSync.Registry, :put_head_lags, 2}
 
@@ -362,7 +372,8 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | derivations: derivations, names: Encode.instance(s.names, instance, config)}}
   end
 
-  def handle_info({:trace_ts, pid, :call, {_module, _function, args} = mfa, ts}, s) do
+  def handle_info({:trace_ts, pid, :call, {_module, _function, _args} = call, ts}, s) do
+    {_module, _function, args} = mfa = view(call)
     s = s |> hit(mfa) |> note_channels(args)
 
     case session_of(s, pid, mfa, args) do
@@ -466,6 +477,28 @@ defmodule Lasso.Test.Differential.Recorder do
        do: Map.fetch(s.leases, lease.token)
 
   defp session_of(s, pid, _mfa, _args), do: Map.fetch(s.owners, pid)
+
+  # A writer handed the whole request context reads only these of its fields, so the recording
+  # keeps those and the rest of the context may change shape without a difference.
+  defp view({Lasso.RPC.ProviderKnowledge = m, :record_attempt = f, [channel, ctx | rest]}),
+    do: {m, f, [channel, knowledge_reads(ctx) | rest]}
+
+  defp view({Lasso.RPC.ProviderKnowledge.ShadowAgreement = m, f, [ctx | rest]}),
+    do: {m, f, [Map.take(ctx, [:shadow_predictions]) | rest]}
+
+  defp view({Lasso.RPC.Selection.Exhaustion = m, f, [ctx | rest]}),
+    do: {m, f, [Map.take(ctx, @exhaustion_reads) | rest]}
+
+  defp view(call), do: call
+
+  defp nonce(%{request: %{budget: budget}}), do: budget.execution_nonce
+  defp nonce(ctx), do: ctx.execution_envelope.execution_nonce
+
+  defp knowledge_reads(ctx) do
+    ctx
+    |> Map.take([:method, :params, :request_facts, :block_facts, :opts])
+    |> Map.put(:execution_nonce, nonce(ctx))
+  end
 
   defp note_channels(s, args),
     do: %{s | names: Encode.channels(s.names, args)}

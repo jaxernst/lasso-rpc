@@ -44,6 +44,12 @@ defmodule Lasso.Test.Differential.Encode do
                    latest_observed_at_ms reference_observed_at_ms)a
   @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
 
+  @decision_fields ~w(attempted_instance_transports phase_attempt_count retries
+                      repeated_error_categories attempted_channels possible_broadcasts
+                      budget_refusals budget_retry_at_ms non_budget_attempts
+                      refused_vendor_groups terminal_reason request_dispatch_certainty
+                      bypass_param_limits)a
+
   @counter_fields Map.merge(
                     %{
                       epoch: :epoch,
@@ -224,11 +230,15 @@ defmodule Lasso.Test.Differential.Encode do
     %{
       head_policy: Map.get(ctx, :head_policy) != nil,
       claim: claim(Map.get(ctx, :claim_audit)),
-      classified_by: ctx |> Map.get(:execution_envelope, %{}) |> classified_by()
+      classified_by: ctx |> budget() |> classified_by()
     }
   end
 
   defp facts(_ctx), do: %{}
+
+  # The budget sits in the context's own field in base and in its decision state in the branch.
+  defp budget(%{request: %{budget: budget}}), do: budget
+  defp budget(ctx), do: Map.get(ctx, :execution_envelope, %{})
 
   defp claim(%{status: status, outcome: outcome}), do: {status, outcome}
   defp claim(_state), do: nil
@@ -360,6 +370,11 @@ defmodule Lasso.Test.Differential.Encode do
     {List.to_tuple(items), session}
   end
 
+  defp encode(%Lasso.RPC.RequestContext{} = ctx, session, names) do
+    {fields, session} = encode(context_record(ctx), session, names)
+    {{:struct, Lasso.RPC.RequestContext, fields}, session}
+  end
+
   defp encode(%{__struct__: module} = value, session, names) when is_atom(module) do
     {fields, session} = encode(Map.from_struct(value), session, names)
     {{:struct, module, fields}, session}
@@ -412,6 +427,44 @@ defmodule Lasso.Test.Differential.Encode do
       do: {{:sorted_ids, Enum.sort(encoded)}, session},
       else: {List.to_tuple(encoded), session}
   end
+
+  # A request context keeps what its attempts established either in fields of its own beside an
+  # envelope holding its budget, or in one decision record holding both. It is encoded as the
+  # record, whose budget carries neither the request's identifier nor its start, which the
+  # context states once.
+  defp context_record(ctx), do: ctx |> Map.from_struct() |> decision_record()
+
+  defp decision_record(%{request: %{budget: budget} = request} = fields),
+    do: %{fields | request: %{request | budget: budget_record(budget)}}
+
+  defp decision_record(%{execution_envelope: envelope} = fields) do
+    fields
+    |> Map.drop([:execution_envelope | @decision_fields])
+    |> Map.put(:request, decision_fields(fields, envelope))
+  end
+
+  defp decision_record(fields), do: fields
+
+  # A context with no budget yet has no decision record; its own fields then hold their initial
+  # values unless something wrote to them, which the recording keeps.
+  defp decision_fields(fields, nil) do
+    state = Map.take(fields, @decision_fields)
+    if state == initial_decision_fields(), do: nil, else: state
+  end
+
+  defp decision_fields(fields, envelope),
+    do: fields |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(envelope))
+
+  defp initial_decision_fields,
+    do: Lasso.RPC.RequestContext |> struct() |> Map.take(@decision_fields)
+
+  defp budget_record(%{dispatched_channels: channels} = budget) do
+    budget
+    |> Map.drop([:__struct__, :request_id, :started_at_us])
+    |> Map.put(:dispatched_channels, channels |> Enum.to_list() |> Enum.sort())
+  end
+
+  defp budget_record(budget), do: budget
 
   defp put_field({:struct, module, fields}, key, value),
     do: {:struct, module, Map.put(fields, key, value)}
