@@ -25,7 +25,7 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.RequestContext
-  alias Lasso.RPC.{MissingBlock, NullRecovery, RequestPipeline}
+  alias Lasso.RPC.{HeadPolicy, MissingBlock, NullRecovery, RequestPipeline}
 
   @modules [
     ExecutionEnvelope,
@@ -196,6 +196,7 @@ defmodule LeafParity.Cases do
       finch_cases() ++
       http_cases() ++
       ws_cases() ++
+      head_cases() ++
       pipeline_cases()
   end
 
@@ -1365,6 +1366,69 @@ defmodule LeafParity.Cases do
 
   # Every reply a WebSocket send settles, each send refusal, each request deadline, and each
   # run of messages a send awaits, all inside an attempt context.
+  # The local head checks in order at each boundary, the preferred height, the retry target,
+  # the refusal text, the recovery gap and the age limit.
+  defp head_cases do
+    now = 1_700_000_000_000
+    second = div(now, 1_000)
+
+    checks =
+      for height <- [99, 100, 101],
+          target <- [nil, 100],
+          minimum <- [nil, 100],
+          stamp <- [second - 61, second - 60, second - 30, second, second + 15, second + 16],
+          max_age <- [48_000, 60_000],
+          do: {height, stamp, now, target, minimum, max_age}
+
+    policies =
+      for recovery <- [nil, %{height: 99}, %{height: 100}, %{height: 101}],
+          minimum <- [nil, 100],
+          do: %{head_policy: %{mode: "local", recovery: recovery, minimum_height: minimum}}
+
+    acquisitions = [
+      {"eth_blockNumber", []},
+      {"eth_blockNumber", [1]},
+      {"eth_getBlockByNumber", ["latest", true]},
+      {"eth_getBlockByNumber", ["latest", false]},
+      {"eth_getBlockByNumber", ["latest", "x"]},
+      {"eth_getBlockByNumber", ["0x1", false]},
+      {"eth_getBlockByNumber", ["latest"]},
+      {"eth_call", []},
+      {nil, nil}
+    ]
+
+    reasons = [
+      :invalid_head_response,
+      :target_mismatch,
+      :head_too_old,
+      :head_in_future,
+      :head_regression,
+      :block_hash_changed,
+      :floor_unavailable,
+      :invalid_quantity,
+      "head_too_old",
+      nil
+    ]
+
+    [
+      {{HeadPolicy, :leaf_check, 6}, checks,
+       fn {h, s, n, t, m, a} -> HeadPolicy.leaf_check(h, s, n, t, m, a) end},
+      {{HeadPolicy, :selection_options, 1},
+       policies ++ [%{head_policy: nil}, %{head_policy: %{mode: "global"}}],
+       &HeadPolicy.selection_options/1},
+      {{HeadPolicy, :acquisition?, 2}, acquisitions,
+       fn {m, p} -> HeadPolicy.acquisition?(m, p) end},
+      {{HeadPolicy, :leaf_target, 2}, for(e <- [nil, :error], m <- [nil, 100], do: {e, m}),
+       fn {e, m} -> HeadPolicy.leaf_target(e, m) end},
+      {{HeadPolicy, :leaf_reason, 1}, reasons, &HeadPolicy.leaf_reason/1},
+      {{HeadPolicy, :leaf_recovery_gap, 2},
+       for(r <- [nil, %{height: 99}, %{height: 100}, %{height: 105}], do: {r, 100}),
+       fn {r, h} -> HeadPolicy.leaf_recovery_gap(r, h) end},
+      {{HeadPolicy, :leaf_max_age, 1}, [nil, 0, -1, 1, 2_000, 12_000, 15_000, 20_000, 1.5, "x"],
+       &HeadPolicy.leaf_max_age/1}
+    ]
+  end
+
   defp ws_cases do
     bodies = [
       ~s({"jsonrpc":"2.0","id":1,"result":"0x1"}),

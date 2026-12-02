@@ -305,6 +305,60 @@ ws_bridges = """
 |> String.replace(~r/end\z/, ws_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/transport/websocket/websocket.ex")
 
+# The local head checks, reached the same way.
+head_source = File.read!("lib/lasso/core/request/head_policy.ex")
+
+head_bridges =
+  if head_source =~ "Head.check(" do
+    """
+      def leaf_check(height, timestamp, now, target, minimum, max_age),
+        do: Head.check(height, timestamp, now, option(target), option(minimum), max_age)
+
+      def leaf_target(last_error, minimum) do
+        attempt = if is_nil(last_error), do: :first, else: :retry
+        attempt |> Head.target(option(minimum)) |> value()
+      end
+
+      def leaf_reason(reason), do: Head.reason_text(reason)
+
+      def leaf_recovery_gap(recovery, height),
+        do: recovery |> recovered() |> Head.recovery_gap(height) |> value()
+
+      def leaf_max_age(block_time_ms) do
+        block_time =
+          if is_integer(block_time_ms) and block_time_ms > 0,
+            do: {:some, block_time_ms},
+            else: :none
+
+        Head.max_age_ms(block_time)
+      end
+    """
+  else
+    """
+      def leaf_check(height, timestamp, now, target, minimum, max_age) do
+        with :ok <- validate_target(height, target),
+             :ok <- validate_minimum(height, minimum),
+             do: validate_age(timestamp * 1_000, now, max_age)
+      end
+
+      def leaf_target(last_error, minimum), do: if(is_nil(last_error), do: nil, else: minimum)
+      def leaf_reason(reason), do: bounded_reason(reason)
+      def leaf_recovery_gap(recovery, height), do: recovery_gap(recovery, height)
+
+      def leaf_max_age(block_time_ms) do
+        block_time =
+          if is_integer(block_time_ms) and block_time_ms > 0, do: block_time_ms, else: 12_000
+
+        max(60_000, 4 * block_time)
+      end
+    """
+  end
+
+head_source
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, head_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/request/head_policy.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 
