@@ -125,7 +125,7 @@ the same clock readings.
 
 Properties of `step` that hold of the base by construction: no client or upstream can see them
 differ, so the trace differential needs no exception for them. Each is a property over
-generated states and events, written with move 9.
+generated states and events, written with move 12.
 
 **Every owned lease is disposed of once.** At a finish, each capacity lease the request owns
 and has neither released nor handed off is released once, with the reason of the path that
@@ -231,6 +231,23 @@ API and delegates to the core, so callers and arities are unchanged.
     sampling table says "fresh sample", the driver answers with an event carrying a new
     clock reading, caller liveness and the live value.
 11. **Delete the old loop** and the context fields only it used.
+
+**As landed.** `LassoCore.Request.step/3` takes the request, an event the shell reports and
+the facts read so far, and returns the request with the next command, or the fact it still
+needs. It covers the selection's open check, the candidate walk (turn, admission, parameters,
+breaker, chain identity, reservation, activation), each attempt's verdict with its fallback,
+claim or retry, a served answer, a missing-block recovery and the return of a held original.
+Live reads (the clock, caller liveness, learned refusals, claim and range facts) are facts the
+rule asks for when it reaches them, not event payloads. `Request.attempt_steps/0` lists the
+writes after a send in the order above. The driver is `walk/2` in `request_pipeline.ex`: it
+performs each command and answers with the next event. A command whose continuation depends
+only on what the shell observed, such as a popped peer or a started claim audit, continues
+without another step. Move 8 had already moved every decision field, so no context field was
+left to the old loop alone; `NullRecovery.State.caller_guard` is now written and never read,
+and stays because removing it changes every recorded recovery context. `finalize_error` still
+asks whether the caller is open before rendering; that check becomes a pause point in move 13.
+The laws of the core concern leases and events after a finish, which the attempt owner still
+holds, so they are written with move 12, where those enter the core.
 
 ### C3: attempt conclusion, pause points and one-item rules
 
