@@ -7,7 +7,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.Core.Support.TransactionOutcome
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{AttemptTerminal, ExecutionEnvelope, Facts, RequestContext, Selection}
-  alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.Response.Success
   alias LassoCore.Confirmation
 
   @doc "Confirms the send outcome and attaches the send's route metadata to errors."
@@ -65,12 +65,12 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
     channels = transaction_lookup_channels(ctx, broadcasts, hash, callbacks)
 
-    evidence =
-      Enum.reduce_while(channels, Confirmation.initial(channels), fn channel, evidence ->
-        Confirmation.combine(
-          evidence,
-          lookup_transaction(channel, hash, ctx, scope, guard, callbacks.execute)
-        )
+    {evidence, ctx} =
+      Enum.reduce_while(channels, {Confirmation.initial(channels), ctx}, fn channel,
+                                                                            {evidence, ctx} ->
+        {answer, ctx} = lookup_transaction(channel, hash, ctx, scope, guard, callbacks.execute)
+        {next, evidence} = Confirmation.combine(evidence, answer)
+        {next, {evidence, ctx}}
       end)
 
     :telemetry.execute([:lasso, :rpc, :transaction_lookup], %{count: 1}, %{
@@ -83,7 +83,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   end
 
   defp confirmed(:found, hash, error, ctx) do
-    Capacity.release(error, :transaction_found)
+    ctx = RequestContext.release_lease(ctx, error, :transaction_found)
 
     response = %Success{
       id: ctx.opts.jsonrpc_id,
@@ -101,7 +101,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   end
 
   defp confirmed(:indeterminate, _hash, error, ctx) do
-    Capacity.release(error, :transaction_indeterminate)
+    ctx = RequestContext.release_lease(ctx, error, :transaction_indeterminate)
 
     {:error,
      indeterminate_dispatch_error(error.provider_id, %{
@@ -181,7 +181,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
            &lookup_fact(&1, &2, ctx, guard)
          ) do
       {:ask, %{remaining_ms: remaining}} -> ask(channel, hash, remaining, ctx, scope, execute)
-      {:unknown, _facts} -> :unknown
+      {:unknown, _facts} -> {:unknown, ctx}
     end
   end
 
@@ -206,16 +206,20 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     case execute.(scope, ctx.chain_id, "eth_getTransactionByHash", [hash], opts) do
       {:ok, %Success{} = response, _lookup_ctx} ->
         evidence = response.raw_bytes |> lookup_answer() |> Confirmation.evidence(hash)
-        Success.release_capacity(response, :transaction_lookup)
-        evidence
+        {evidence, looked_up(ctx, response)}
 
       {:error, lookup_error, _lookup_ctx} ->
-        Capacity.release(lookup_error, :transaction_lookup)
-        Confirmation.evidence(:failed, hash)
+        {Confirmation.evidence(:failed, hash), looked_up(ctx, lookup_error)}
 
       _ ->
-        Confirmation.evidence(:failed, hash)
+        {Confirmation.evidence(:failed, hash), ctx}
     end
+  end
+
+  defp looked_up(ctx, answer) do
+    ctx
+    |> RequestContext.hold_lease(answer)
+    |> RequestContext.release_lease(answer, :transaction_lookup)
   end
 
   defp lookup_answer(raw_bytes) do

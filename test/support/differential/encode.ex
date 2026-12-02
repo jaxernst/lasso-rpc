@@ -431,8 +431,10 @@ defmodule Lasso.Test.Differential.Encode do
   # A request context keeps what its attempts established either in fields of its own beside an
   # envelope holding its budget, or in one decision record holding both. It is encoded as the
   # record, whose budget carries neither the request's identifier nor its start, which the
-  # context states once.
-  defp context_record(ctx), do: ctx |> Map.from_struct() |> decision_record()
+  # context states once. A context's lease ledger is left out: a build may keep none, and every
+  # lease it holds is recorded as its own grant, transfer and release.
+  defp context_record(ctx),
+    do: ctx |> Map.from_struct() |> Map.delete(:leases) |> decision_record()
 
   defp decision_record(%{request: %{budget: budget} = request} = fields),
     do: %{fields | request: %{request | budget: budget_record(budget)}}

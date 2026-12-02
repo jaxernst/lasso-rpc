@@ -260,6 +260,31 @@ near it, and only across runtimes with different Unicode tables.
 **Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that a message of combining
 sequences is cut after 4,096 graphemes, not code points or bytes.
 
+## 8. A lease the request already released is not released again
+
+Status: proposed. The branch keeps the base behaviour.
+
+**Base.** When a claim audit settles as a local terminal, `ClaimAudit.finish_failure` releases
+the held original as `:claim_audit_local_terminal`
+(`lib/lasso/core/support/claim_audit.ex:242-262`). The terminal error that answers instead
+carries no lease, so `finalize_selected_error` (`request_pipeline.ex:2343-2354`) then releases
+the last error as `:translated_or_replaced`, and the last error holds the same original. The
+lease is released twice.
+
+**Branch.** Unchanged until approved. `LassoCore.Leases` already takes a lease out once; the
+proposal emits no command for a lease the request has already released.
+
+**Who can see it.** No client or upstream. The lease table ignores a token it no longer holds
+(`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-799`), so the repeat costs one
+call to an admission worker.
+
+**Why.** One release per lease is the ledger's law, and the repeat is a round trip on the
+request path that changes nothing.
+
+**Pin.** The trace differential records both releases on seeds 380 and 1570, and
+`test/lasso_core/laws_test.exs` asserts that every discard yields its release, a repeated one
+included.
+
 ## Kept with a fresh sample
 
 These places read the clock, the caller's liveness or live configuration after effects. The

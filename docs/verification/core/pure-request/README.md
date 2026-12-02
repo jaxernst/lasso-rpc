@@ -48,7 +48,7 @@ compiled modules:
 
 | Module | Calls |
 |---|---|
-| `LassoCore.Budget` | `:lists.any/2`, `:lists.member/2`, `List.delete/2` |
+| `LassoCore.Budget`, `LassoCore.Leases` | `:lists.any/2`, `:lists.member/2`, `List.delete/2` |
 | `LassoCore.MethodKind` | `:lists.member/2`, `:maps.values/1`, `Map.get/3`, `Base.decode16/2`, `:binary.decode_unsigned/1` |
 | `LassoCore.Classify` | `:lists.any/2`, `:lists.filter/2`, `:lists.flatmap/2`, `:lists.member/2`, `:lists.uniq/1`, `Regex.compile!/2`, `Regex.match?/2`, `String.contains?/2`, `String.downcase/1`, `String.slice/3`, `String.split/2`, `String.starts_with?/2` |
 | `LassoCore.Classify.Transaction` | `:lists.any/2`, `:lists.member/2`, `:lists.search/2`, `Kernel.=~/2`, `Regex.compile!/2`, `Regex.match?/2`, `String.contains?/2`, `String.downcase/1` |
@@ -130,10 +130,11 @@ the same clock readings.
 
 ## Laws of the core
 
-Properties of `step` that hold of the base by construction: no client or upstream can see them
-differ, so the trace differential needs no exception for them. Each is a property over
-generated states and events, written once capacity leases and the finish are core state; until
-then the forms the core holds are checked instead (see move 12 as landed).
+Properties that hold of the base by construction: no client or upstream can see them differ, so
+the trace differential needs no exception for them. `LassoCore.Leases` holds the capacity leases
+a request owns as core state, and `test/lasso_core/laws_test.exs` checks each law over generated
+runs of holds, releases, replacements, a finish and later events, next to the attempt and
+dispatch forms move 12 added.
 
 **Every owned lease is disposed of once.** At a finish, each capacity lease the request owns
 and has neither released nor handed off is released once, with the reason of the path that
@@ -141,7 +142,16 @@ discarded it. A lease counts once even when two slots or commands refer to it, s
 original that is also the last error. A response returned to the caller or handed to the
 ingress keeps its lease, and the lease's new owner and reason survive the handoff; at a finish
 no owned lease is left without a destination or a release. A direct caller that outlives the
-request keeps its monitored owner's cleanup, as today.
+request keeps its monitored owner's cleanup, as today. The pipeline takes every lease that
+reaches the request, and every release on the request path, the claim audit's and transaction
+confirmation's included, through the ledger, and finishes it once the answer is final, after
+confirmation. The differential records each release with its reason, so a lease the base left
+held at a finish would show as a release the base never made. A path that discards a lease the
+request has already released repeats the release, as base does: a claim settled as a local
+terminal releases its original, and the error that answers instead then releases the last
+error, which is that same original (seeds 380 and 1570). The lease table ignores the repeat;
+[ruling 8](../rulings/README.md#8-a-lease-the-request-already-released-is-not-released-again)
+proposes dropping it.
 
 Base has one place where a step could discard a response without releasing it: head policy
 rejecting a success (`request_pipeline.ex:1529-1531`) while a missing-answer original is held.
@@ -154,11 +164,11 @@ satisfy missing-block recovery (`lib/lasso/core/block_publication/admission.ex:1
 that no unary request reaches recovery with a head policy, and the disposal property reaches the
 overlap only through an injected state.
 
-**A finished request ignores later events.** For every finished state and every event, `step`
-returns the same state and emits no send, no write and no finish, with one exception: an event
-carrying a lease the request did not hand off yields one release command for it. An event
-carrying a lease the request handed off yields nothing; the finished state already holds those
-leases, so the step tells them apart without changing. The lease table makes disposal exactly
+**A finished request ignores later events.** `step` is not asked after a finish: the driver
+stops at the finishing command. A finished ledger takes no hold, release, replacement or second
+finish into its state, with one exception in what it emits: a discarded lease the request did
+not hand off yields one release command. A lease the request handed off yields nothing; the
+finished ledger already holds those leases, so it tells them apart without changing. The lease table makes disposal exactly
 once: it releases a token once and ignores any later release of it
 (`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-799`), so a duplicate delivery or a lease
 the request released before its finish costs one ignored command. The property covers
@@ -254,8 +264,8 @@ without another step. Move 8 had already moved every decision field, so no conte
 left to the old loop alone; `NullRecovery.State.caller_guard` is now written and never read,
 and stays because removing it changes every recorded recovery context. `finalize_error` still
 asks whether the caller is open before rendering; that check becomes a pause point in move 13.
-The laws of the core concern leases and events after a finish, which the attempt owner still
-holds, so they wait for those to enter the core.
+The laws of the core concern leases and events after a finish, which entered the core with
+terminal selection (move 20).
 
 ### C3: attempt conclusion, pause points and one-item rules
 
@@ -296,8 +306,8 @@ the driver stops stepping at a finish, so neither is core state yet. `test/lasso
 checks the forms the core holds, on runs drawn from per-run seeds: an attempt's decision ignores
 every event after it commits or closes and every event stamped at or past its deadline, and a
 reserved dispatch is released at most once, with the dispatch count equal to the channels held.
-Proposed: the laws over `step` are written with terminal selection (move 20), where the finish
-and the leases it disposes of enter the core.
+The lease laws came with terminal selection (move 20), where the finish and the leases it
+disposes of entered the core.
 
 Leaf parity reaches the adapter's and both transports' private choices through bridges run
 inside an attempt context, and compares exception messages with their flat maps' entries
@@ -473,6 +483,15 @@ summarized), and which finishes past the deadline become deadline advice. The sh
 the release itself. The no-channel path no longer reads the profile it never used. Leaf parity
 covers the retirement over every reason, holder and error shape, and the no-channel message over
 every reason and wait.
+
+`LassoCore.Leases` is the request's lease ledger. A lease is held from the moment an answer
+carrying it reaches the request, however many slots refer to that answer; a release names the
+reason of the path that discarded it, and only the first release of a lease takes it out of the
+ledger; an error that replaces another releases the old lease unless the new answer carries it; the finish hands off the answer's lease
+and releases whatever is still held. The request context carries the ledger, and the shell
+performs each release it emits against the lease table. The pipeline's own lease comparison at
+the finish and `Capacity.discard` on the retirement path are gone; leaf parity leaves the ledger
+out of compared contexts, since the leaf base has none.
 
 ### C4: gate close
 

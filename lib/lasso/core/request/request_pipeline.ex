@@ -62,7 +62,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RequestOptions
-  alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
   alias LassoCore.{Budget, Ending, ErrorChoice, Request}
 
@@ -807,16 +807,17 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp walk_command(:abandon_original, %{original: original, ctx: ctx}) do
-    Capacity.release(original.original, :caller_abandoned)
-    finalize_caller_abandoned(ctx)
+    ctx
+    |> RequestContext.release_lease(original.original, :caller_abandoned)
+    |> finalize_caller_abandoned()
   end
 
   defp walk_command(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
-    Success.release_capacity(result, :null_recovery_alternate_null)
 
     ctx =
       ctx
+      |> RequestContext.release_lease(result, :null_recovery_alternate_null)
       |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
       |> RequestContext.record_channel_success(channel)
 
@@ -825,7 +826,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp walk_command(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
-    Capacity.release(ctx.null_recovery.original, :null_recovery_replaced)
+    ctx = RequestContext.release_lease(ctx, ctx.null_recovery.original, :null_recovery_replaced)
     :ok = NullRecovery.decision(ctx, :replaced)
     handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
   end
@@ -898,14 +899,18 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp walk_command({:missing_closed, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
     %{decision: {:ok, result}} = attempt
-    Capacity.release(result, :caller_abandoned)
-    finalize_caller_abandoned(ctx)
+
+    ctx
+    |> RequestContext.release_lease(result, :caller_abandoned)
+    |> finalize_caller_abandoned()
   end
 
   defp walk_command({:missing_closed, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
     %{decision: {:ok, result}} = attempt
-    Capacity.release(result, :deadline_exhausted)
-    finalize_bounded_error(ctx, :deadline_exhausted)
+
+    ctx
+    |> RequestContext.release_lease(result, :deadline_exhausted)
+    |> finalize_bounded_error(:deadline_exhausted)
   end
 
   defp walk_command({:fallback_ended, recorded, next}, %{attempt: attempt, ctx: ctx} = walk),
@@ -1129,6 +1134,8 @@ defmodule Lasso.RPC.RequestPipeline do
           caller_guard_options(caller_guard)
         )
       end)
+
+    ctx = RequestContext.hold_lease(ctx, outcome.result)
 
     attempt = %{
       outcome: outcome,
@@ -1562,20 +1569,32 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp follow_attempt(:success_rejected, %{attempt: attempt, ctx: ctx}) do
     %{outcome: %{result: {:ok, result, _io_ms}}, decision: {:error, error}} = attempt
-    Success.release_capacity(result, :head_policy_rejected)
-    finalize_error(error, RequestContext.record_channel_success(ctx, attempt.channel))
+
+    ctx =
+      ctx
+      |> RequestContext.release_lease(result, :head_policy_rejected)
+      |> RequestContext.record_channel_success(attempt.channel)
+
+    finalize_error(error, ctx)
   end
 
   defp follow_attempt({:serve, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
     %{decision: {:ok, result}} = attempt
-    Success.release_capacity(result, :caller_abandoned)
-    finalize_caller_abandoned(RequestContext.record_channel_success(ctx, attempt.channel))
+
+    ctx
+    |> RequestContext.release_lease(result, :caller_abandoned)
+    |> RequestContext.record_channel_success(attempt.channel)
+    |> finalize_caller_abandoned()
   end
 
   defp follow_attempt({:serve, :deadline_exhausted}, %{attempt: attempt, ctx: ctx} = walk) do
     %{decision: {:ok, result}} = attempt
-    Success.release_capacity(result, :deadline_exhausted)
-    ctx = RequestContext.record_channel_success(ctx, attempt.channel)
+
+    ctx =
+      ctx
+      |> RequestContext.release_lease(result, :deadline_exhausted)
+      |> RequestContext.record_channel_success(attempt.channel)
+
     walk({:end_bounded, :deadline_exhausted}, %{walk | ctx: ctx})
   end
 
@@ -1603,10 +1622,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact, result: {:ok, result, _io_ms}}, decision: {:retry, error}} = attempt
-    Success.release_capacity(result, :head_policy_rejected)
 
     {error,
      ctx
+     |> RequestContext.release_lease(result, :head_policy_rejected)
      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
      |> RequestContext.record_channel_attempt(attempt.channel, error)
      |> RequestContext.increment_retries()}
@@ -1921,7 +1940,9 @@ defmodule Lasso.RPC.RequestPipeline do
     {message, data} =
       reason
       |> ErrorChoice.no_candidates()
-      |> no_candidates_message(ctx, fn -> min_recovery_time(ctx.opts && ctx.opts.transport, ctx) end)
+      |> no_candidates_message(ctx, fn ->
+        min_recovery_time(ctx.opts && ctx.opts.transport, ctx)
+      end)
 
     data =
       Map.merge(data, %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count})
@@ -2015,13 +2036,22 @@ defmodule Lasso.RPC.RequestPipeline do
       )
 
     case Facts.ask(rule, &retirement_fact(&1, &2, ctx, error)) do
-      :keep -> ctx
-      :summarize -> %{ctx | last_attempt_error: JError.summary(error)}
-      :discard -> %{ctx | last_attempt_error: Capacity.discard(error, reason)}
+      :keep ->
+        ctx
+
+      :summarize ->
+        %{ctx | last_attempt_error: JError.summary(error)}
+
+      :discard ->
+        %{
+          RequestContext.release_lease(ctx, error, reason)
+          | last_attempt_error: JError.summary(error)
+        }
     end
   end
 
-  defp retirement_fact(:claim_holds, _facts, ctx, error), do: ClaimAudit.holds_original?(ctx, error)
+  defp retirement_fact(:claim_holds, _facts, ctx, error),
+    do: ClaimAudit.holds_original?(ctx, error)
 
   defp retirement_fact(:recovery_holds, _facts, ctx, error),
     do: NullRecovery.holds_original?(ctx, error)
@@ -2092,11 +2122,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     previous = ctx.last_attempt_error
 
-    if Capacity.lease(previous) != Capacity.lease(jerr),
-      do: Capacity.release(previous, :translated_or_replaced)
-
     ctx = %{
-      ctx
+      RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
       | last_attempt_error:
           if(match?(%JError{}, previous), do: JError.summary(previous), else: previous)
     }
@@ -2110,7 +2137,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp finalize_caller_abandoned(%{null_recovery: %NullRecovery.State{} = state} = ctx) do
-    Capacity.release(state.original, :caller_abandoned)
+    ctx = RequestContext.release_lease(ctx, state.original, :caller_abandoned)
     finalize_caller_abandoned(%{ctx | null_recovery: nil})
   end
 
@@ -2327,6 +2354,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
+    ctx = RequestContext.finish_leases(ctx, value)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
     request_terminal = build_request_terminal(status, value, ctx)

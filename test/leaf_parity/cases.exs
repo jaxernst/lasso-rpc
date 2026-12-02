@@ -138,7 +138,8 @@ defmodule LeafParity.Cases do
     do: Process.put(:leaf_events, [{event, measurements, metadata} | Process.get(:leaf_events)])
 
   # The branch keeps the budget and decision fields in the context's decision state; they are
-  # compared where the leaf base keeps them.
+  # compared where the leaf base keeps them. The branch's lease ledger is left out: the leaf base
+  # has none, and the differential records every release it performs.
   defp normalize(%{__struct__: RequestContext, request: request, started_at_us: start} = ctx) do
     {budget, decisions} =
       case request do
@@ -161,7 +162,7 @@ defmodule LeafParity.Cases do
         else: budget
 
     ctx
-    |> Map.drop([:request, :started_at_us])
+    |> Map.drop([:request, :started_at_us, :leases])
     |> Map.merge(decisions)
     |> Map.put(:execution_envelope, envelope)
     |> normalize()

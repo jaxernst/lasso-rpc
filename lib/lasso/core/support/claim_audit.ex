@@ -209,7 +209,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @doc "Releases retained claim bytes after an accepted peer success."
   @spec finish_success(map()) :: map()
   def finish_success(%{claim_audit: %State{original_error: %JError{}} = state} = ctx) do
-    Capacity.release(state.original_error, :claim_audit_succeeded)
+    ctx = RequestContext.release_lease(ctx, state.original_error, :claim_audit_succeeded)
 
     %{
       ctx
@@ -247,7 +247,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
     {ctx, selected, outcome} =
       if Claim.settlement(RequestContext.terminal_reason(ctx), error.category) ==
            :local_terminal do
-        Capacity.release(state.original_error, :claim_audit_local_terminal)
+        ctx = RequestContext.release_lease(ctx, state.original_error, :claim_audit_local_terminal)
         {%{ctx | public_response_attempt: nil}, error, :local_terminal}
       else
         route = state.original_channel

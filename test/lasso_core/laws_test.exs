@@ -5,7 +5,7 @@ defmodule LassoCore.LawsTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Attempt, Budget}
+  alias LassoCore.{Attempt, Budget, Leases}
 
   @runs 500
   @deadline_us 100
@@ -54,6 +54,128 @@ defmodule LassoCore.LawsTest do
       assert budget.dispatch_count == length(budget.dispatched_channels), "seed #{seed}"
       assert Enum.sort(budget.dispatched_channels) == Enum.sort(held), "seed #{seed}"
     end
+  end
+
+  test "every lease the request holds leaves it once, released with its reason or handed off" do
+    for seed <- 1..@runs do
+      {ops, draw} = lease_ops(draws(seed))
+      {answer, _draw} = lease(draw)
+
+      {ledger, commands} =
+        Enum.reduce(ops, {Leases.new(), []}, fn op, {ledger, commands} ->
+          {ledger, emitted} = lease_op(ledger, op)
+          {ledger, commands ++ emitted}
+        end)
+
+      {finished, final} = Leases.finish(ledger, answer, :request_finished)
+      discards = Enum.flat_map(ops, &discard/1)
+      discarded = for {:release, token, _reason} <- discards, do: token
+
+      at_finish =
+        for {:hold, {:some, token}} <- ops,
+            token not in discarded and {:some, token} != answer,
+            uniq: true,
+            do: {:release, token, :request_finished}
+
+      assert commands ++ final == discards ++ at_finish, "seed #{seed}"
+      assert finished.held == [], "seed #{seed}"
+      assert finished.released == Enum.uniq(finished.released), "seed #{seed}"
+
+      assert MapSet.disjoint?(MapSet.new(finished.released), MapSet.new(finished.handed_off)),
+             "seed #{seed}"
+
+      assert Enum.sort(finished.released ++ finished.handed_off) ==
+               Enum.sort(touched(ops, answer)),
+             "seed #{seed}"
+    end
+  end
+
+  test "a finished request changes no more and releases only what it did not hand off" do
+    for seed <- 1..@runs do
+      {ops, draw} = lease_ops(draws(seed))
+      {answer, draw} = lease(draw)
+      {later, _draw} = lease_ops(draw)
+
+      {ledger, _commands} =
+        Enum.reduce(ops, {Leases.new(), []}, fn op, {ledger, _} -> lease_op(ledger, op) end)
+
+      {finished, _final} = Leases.finish(ledger, answer, :request_finished)
+
+      for op <- [{:finish, answer} | later] do
+        {after_op, emitted} = lease_op(finished, op)
+        assert after_op == finished, "seed #{seed}"
+        assert emitted == late(finished, op), "seed #{seed}"
+      end
+    end
+  end
+
+  defp lease_op(ledger, {:hold, lease}), do: {Leases.hold(ledger, lease), []}
+  defp lease_op(ledger, {:release, lease, reason}), do: Leases.release(ledger, lease, reason)
+
+  defp lease_op(ledger, {:replace, lease, answer, reason}),
+    do: Leases.replace(ledger, lease, answer, reason)
+
+  defp lease_op(ledger, {:finish, answer}), do: Leases.finish(ledger, answer, :request_finished)
+
+  # What a finished request emits for a later event: one release for a discarded lease it did
+  # not hand off, nothing otherwise.
+  defp late(%{handed_off: handed_off}, {:release, {:some, token}, reason}),
+    do: if(token in handed_off, do: [], else: [{:release, token, reason}])
+
+  defp late(finished, {:replace, lease, lease, _reason}), do: late(finished, :none)
+
+  defp late(finished, {:replace, lease, _answer, reason}),
+    do: late(finished, {:release, lease, reason})
+
+  defp late(_finished, _op), do: []
+
+  # Every lease the request held, discarded or answered with. A replacement whose answer carries
+  # the replaced lease discards nothing, and the answer a replacement names reaches the request
+  # only through its own hold.
+  defp touched(ops, answer) do
+    tokens =
+      for op <- ops, {:some, token} <- [discarded(op)], do: token
+
+    Enum.uniq(tokens ++ for({:some, token} <- [answer], do: token))
+  end
+
+  defp discarded({:hold, lease}), do: lease
+  defp discarded({:release, lease, _reason}), do: lease
+  defp discarded({:replace, lease, lease, _reason}), do: :none
+  defp discarded({:replace, lease, _answer, _reason}), do: lease
+
+  # Each discard yields its release, a repeated one included.
+  defp discard({:release, {:some, token}, reason}), do: [{:release, token, reason}]
+  defp discard({:replace, lease, lease, _reason}), do: []
+  defp discard({:replace, {:some, token}, _answer, reason}), do: [{:release, token, reason}]
+  defp discard(_op), do: []
+
+  # Up to twenty holds, releases and replacements over six leases, with `:none` among them.
+  defp lease_ops(draw) do
+    {count, draw} = int(draw, 0..20)
+
+    Enum.map_reduce(1..count//1, draw, fn _step, draw ->
+      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace])
+      {lease, draw} = lease(draw)
+      {reason, draw} = pick(draw, [:caller_abandoned, :deadline_exhausted, :retry_started])
+
+      case kind do
+        :hold ->
+          {{:hold, lease}, draw}
+
+        :release ->
+          {{:release, lease, reason}, draw}
+
+        :replace ->
+          {answer, draw} = lease(draw)
+          {{:replace, lease, answer, reason}, draw}
+      end
+    end)
+  end
+
+  defp lease(draw) do
+    {token, draw} = int(draw, 0..6)
+    {if(token == 0, do: :none, else: {:some, token}), draw}
   end
 
   defp dispatch_step(:reserve, {instance, transport} = channel, budget, held, draw) do
