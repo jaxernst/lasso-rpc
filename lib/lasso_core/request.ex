@@ -79,6 +79,15 @@ defmodule LassoCore.Request do
   @type exhausted_fallback ::
           :dispatch_budget_exhausted | :walk_on | :walk_on_recorded | :providers_exhausted
 
+  @typedoc "How the candidate walk treats its next candidate."
+  @type candidate_turn :: :admit_unchecked | :demote | :admit
+
+  @typedoc "What the walk does once its candidates run out."
+  @type no_candidate :: :retry_param_rejected | :exhausted
+
+  @typedoc "What the walk does after a reservation was refused."
+  @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
+
   @doc "A request that has attempted nothing yet."
   @spec new(Budget.t()) :: t()
   def new(budget) do
@@ -393,6 +402,85 @@ defmodule LassoCore.Request do
       asked -> asked
     end
   end
+
+  @doc """
+  How the candidate walk treats its next candidate. A request already past its parameter
+  limits admits it without checking them. Otherwise a candidate whose upstream learned to
+  refuse the method moves behind the rest when no provider is pinned and some of the rest
+  does not refuse it.
+
+  Asks, in this order and only as the decision reaches them, for `:listed_rest?`, whether the
+  rest is a plain list, `:pinned?`, whether the request names its provider, `:refused?`,
+  whether the candidate's upstream refuses the method, and `:rest_refused?`, whether every
+  one of the rest does.
+  """
+  @spec candidate_turn(t(), Facts.t()) :: candidate_turn() | {:read, atom()}
+  def candidate_turn(%{bypass_param_limits: true}, _facts), do: :admit_unchecked
+
+  def candidate_turn(_request, facts) do
+    case Facts.read(facts, :listed_rest?) do
+      {:ok, true} -> unpinned_turn(facts)
+      {:ok, false} -> :admit
+      asked -> asked
+    end
+  end
+
+  defp unpinned_turn(facts) do
+    case Facts.read(facts, :pinned?) do
+      {:ok, false} -> refused_turn(facts)
+      {:ok, true} -> :admit
+      asked -> asked
+    end
+  end
+
+  defp refused_turn(facts) do
+    case Facts.read(facts, :refused?) do
+      {:ok, true} -> demoted_turn(facts)
+      {:ok, false} -> :admit
+      asked -> asked
+    end
+  end
+
+  defp demoted_turn(facts) do
+    case Facts.read(facts, :rest_refused?) do
+      {:ok, false} -> :demote
+      {:ok, true} -> :admit
+      asked -> asked
+    end
+  end
+
+  @doc """
+  What the walk does once its candidates run out: candidates passed over only for their
+  parameter limits, `:some`, are tried past those limits when the phase has attempted nothing.
+  """
+  @spec no_candidate(t(), :some | :none) :: no_candidate()
+  def no_candidate(%{phase_attempt_count: 0}, :some), do: :retry_param_rejected
+  def no_candidate(_request, _param_rejected), do: :exhausted
+
+  @doc "Passes over a candidate, recording why the walk moved on when it says."
+  @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
+  def skip_candidate(request, {:some, reason}),
+    do: %{increment_retries(request) | terminal_reason: reason}
+
+  def skip_candidate(request, :none), do: increment_retries(request)
+
+  @doc "Why the walk passes over a candidate whose circuit breaker refused it."
+  @spec breaker_rejection(
+          :circuit_open
+          | :half_open_busy
+          | :admission_timeout
+          | :admission_unavailable
+        ) :: atom()
+  def breaker_rejection(:circuit_open), do: :circuit_open
+  def breaker_rejection(:half_open_busy), do: :circuit_open
+  def breaker_rejection(:admission_timeout), do: :breaker_admission_timeout
+  def breaker_rejection(:admission_unavailable), do: :breaker_unavailable
+
+  @doc "What the walk does after the budget refused to reserve a send for `reason`."
+  @spec dispatch_rejection(atom()) :: dispatch_rejection()
+  def dispatch_rejection(:duplicate_dispatch), do: :next_candidate
+  def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
+  def dispatch_rejection(reason), do: {:bounded, reason}
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 end

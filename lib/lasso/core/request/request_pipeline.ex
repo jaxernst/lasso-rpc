@@ -602,24 +602,11 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard) do
-    if ctx.request.phase_attempt_count == 0 do
-      retry_param_rejected(param_rejected, ctx, caller_guard)
-    else
-      exhausted(ctx, caller_guard)
+  defp do_attempt_channels([], ctx, param_rejected, caller_guard) do
+    case Request.no_candidate(ctx.request, passed_over(param_rejected)) do
+      :retry_param_rejected -> retry_param_rejected(param_rejected, ctx, caller_guard)
+      :exhausted -> exhausted(ctx, caller_guard)
     end
-  end
-
-  defp do_attempt_channels([], ctx, _param_rejected, caller_guard),
-    do: exhausted(ctx, caller_guard)
-
-  defp do_attempt_channels(
-         [%Channel{} = channel | rest],
-         %{request: %{bypass_param_limits: true}} = ctx,
-         _acc,
-         caller_guard
-       ) do
-    do_attempt_channels([channel], ctx, [], caller_guard, rest)
   end
 
   defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
@@ -627,13 +614,39 @@ defmodule Lasso.RPC.RequestPipeline do
     do_attempt_channels([channel], ctx, param_rejected, caller_guard, rest)
   end
 
-  defp do_attempt_channels(
-         [%Channel{} = channel],
-         %{request: %{bypass_param_limits: true}} = ctx,
-         _acc,
-         caller_guard,
-         rest
-       ) do
+  # A learned-refused channel moves behind the rest as their last resort, and is
+  # tried in its turn once only learned-refused channels remain.
+  defp do_attempt_channels([%Channel{} = channel], ctx, param_rejected, caller_guard, rest) do
+    turn =
+      Facts.ask(&Request.candidate_turn(ctx.request, &1), fn
+        :listed_rest?, _ -> is_list(rest)
+        :pinned?, _ -> not is_nil(ctx.opts.provider_override)
+        :refused?, _ -> learned_method_refused?(ctx, channel)
+        :rest_refused?, _ -> Enum.all?(rest, &learned_method_refused?(ctx, &1))
+      end)
+
+    case turn do
+      :admit_unchecked ->
+        admit_unchecked(channel, rest, ctx, caller_guard)
+
+      :demote ->
+        Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
+          route: {channel.instance_id, channel.transport},
+          kind: :method_refusal,
+          dimension: Lasso.RPC.BoundedIdentifier.encode(ctx.method)
+        })
+
+        attempt_channels(rest ++ [channel], ctx, param_rejected, caller_guard)
+
+      :admit ->
+        admit_channel(channel, rest, ctx, param_rejected, caller_guard)
+    end
+  end
+
+  defp passed_over([]), do: :none
+  defp passed_over([_ | _]), do: :some
+
+  defp admit_unchecked(channel, rest, ctx, caller_guard) do
     case ExecutionEnvelope.admit_candidate(RequestContext.envelope(ctx)) do
       {:ok, envelope} ->
         execute_on_channel(
@@ -645,24 +658,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
       {:error, reason} ->
         finalize_bounded_error(ctx, reason)
-    end
-  end
-
-  defp do_attempt_channels([%Channel{} = channel], ctx, param_rejected, caller_guard, rest) do
-    # A learned-refused channel moves behind the rest as their last resort, and is
-    # tried in its turn once only learned-refused channels remain.
-    if is_list(rest) and is_nil(ctx.opts.provider_override) and
-         learned_method_refused?(ctx, channel) and
-         not Enum.all?(rest, &learned_method_refused?(ctx, &1)) do
-      Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
-        route: {channel.instance_id, channel.transport},
-        kind: :method_refusal,
-        dimension: Lasso.RPC.BoundedIdentifier.encode(ctx.method)
-      })
-
-      attempt_channels(rest ++ [channel], ctx, param_rejected, caller_guard)
-    else
-      admit_channel(channel, rest, ctx, param_rejected, caller_guard)
     end
   end
 
@@ -691,7 +686,7 @@ defmodule Lasso.RPC.RequestPipeline do
               reason: inspect(reason)
             )
 
-            ctx = RequestContext.increment_retries(ctx)
+            ctx = skip_candidate(ctx, :none)
             attempt_channels(rest, ctx, param_rejected ++ [channel], caller_guard)
         end
 
@@ -867,9 +862,11 @@ defmodule Lasso.RPC.RequestPipeline do
       request_id: ctx.request_id
     )
 
-    ctx = RequestContext.increment_retries(ctx)
-    attempt_channels(rest_channels, ctx, [], caller_guard)
+    attempt_channels(rest_channels, skip_candidate(ctx, :none), [], caller_guard)
   end
+
+  defp skip_candidate(ctx, reason),
+    do: RequestContext.update_request(ctx, &Request.skip_candidate(&1, reason))
 
   defp admit_chain_identity(channel, instance_id, rest_channels, ctx, receipt, caller_guard) do
     case check_chain_identity(channel, ctx) do
@@ -891,11 +888,9 @@ defmodule Lasso.RPC.RequestPipeline do
           request_id: ctx.request_id
         )
 
-        ctx = RequestContext.increment_retries(ctx)
-
         attempt_channels(
           rest_channels,
-          RequestContext.put_terminal_reason(ctx, :chain_identity_rejected),
+          skip_candidate(ctx, {:some, :chain_identity_rejected}),
           [],
           caller_guard
         )
@@ -1197,8 +1192,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx =
       ctx
       |> RequestContext.put_envelope(envelope)
-      |> RequestContext.put_terminal_reason(:breaker_receipt_stale)
-      |> RequestContext.increment_retries()
+      |> skip_candidate({:some, :breaker_receipt_stale})
 
     attempt_channels(rest_channels, ctx, [], caller_guard)
   end
@@ -1208,57 +1202,38 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp abandon_unclaimed(%AdmissionReceipt{}), do: :ok
 
-  defp handle_dispatch_rejection(rest_channels, ctx, :duplicate_dispatch, caller_guard),
-    do: attempt_channels(rest_channels, ctx, [], caller_guard)
+  defp handle_dispatch_rejection(rest_channels, ctx, reason, caller_guard) do
+    case Request.dispatch_rejection(reason) do
+      :next_candidate ->
+        attempt_channels(rest_channels, ctx, [], caller_guard)
 
-  defp handle_dispatch_rejection(
-         _rest_channels,
-         ctx,
-         :dispatch_budget_exhausted,
-         _caller_guard
-       ) do
-    ctx = RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)
+      :profile_exhausted ->
+        ctx = RequestContext.put_terminal_reason(ctx, reason)
+        finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
 
-    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+      {:bounded, reason} ->
+        finalize_bounded_error(RequestContext.put_terminal_reason(ctx, reason), reason)
+    end
   end
 
-  defp handle_dispatch_rejection(_rest_channels, ctx, reason, _caller_guard),
-    do: finalize_bounded_error(RequestContext.put_terminal_reason(ctx, reason), reason)
-
-  defp handle_breaker_rejection(channel, rest_channels, ctx, reason, caller_guard)
-       when reason in [:circuit_open, :half_open_busy] do
-    handle_circuit_open(channel, rest_channels, ctx, caller_guard)
+  defp handle_breaker_rejection(channel, rest_channels, ctx, reason, caller_guard) do
+    report_breaker_rejection(channel, ctx, reason)
+    skipped = skip_candidate(ctx, {:some, Request.breaker_rejection(reason)})
+    attempt_channels(rest_channels, skipped, [], caller_guard)
   end
 
-  defp handle_breaker_rejection(
-         channel,
-         rest_channels,
-         ctx,
-         :admission_timeout,
-         caller_guard
-       ) do
+  defp report_breaker_rejection(channel, ctx, reason)
+       when reason in [:circuit_open, :half_open_busy],
+       do: log_circuit_open(channel, ctx)
+
+  defp report_breaker_rejection(channel, ctx, :admission_timeout) do
     Logger.warning("Circuit breaker admission timeout",
       channel: Channel.to_string(channel),
       request_id: ctx.request_id
     )
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      RequestContext.put_terminal_reason(ctx, :breaker_admission_timeout),
-      [],
-      caller_guard
-    )
   end
 
-  defp handle_breaker_rejection(
-         channel,
-         rest_channels,
-         ctx,
-         :admission_unavailable,
-         caller_guard
-       ) do
+  defp report_breaker_rejection(channel, ctx, :admission_unavailable) do
     Logger.warning("Circuit breaker admission unavailable",
       channel: Channel.to_string(channel),
       request_id: ctx.request_id
@@ -1269,15 +1244,6 @@ defmodule Lasso.RPC.RequestPipeline do
       provider_id: channel.provider_id,
       transport: channel.transport
     })
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      RequestContext.put_terminal_reason(ctx, :breaker_unavailable),
-      [],
-      caller_guard
-    )
   end
 
   defp attempt_identity(channel, instance_id, ctx, receipt) do
@@ -2068,25 +2034,6 @@ defmodule Lasso.RPC.RequestPipeline do
       |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
 
     {:ok, result, ctx}
-  end
-
-  @spec handle_circuit_open(
-          Channel.t(),
-          candidates(),
-          RequestContext.t(),
-          ExecutionScope.CallerGuard.t() | nil
-        ) :: result()
-  defp handle_circuit_open(channel, rest_channels, ctx, caller_guard) do
-    log_circuit_open(channel, ctx)
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      RequestContext.put_terminal_reason(ctx, :circuit_open),
-      [],
-      caller_guard
-    )
   end
 
   defp log_circuit_open(channel, %{request_id: request_id}) do
