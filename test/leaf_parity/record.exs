@@ -199,6 +199,112 @@ http_bridges = """
 |> String.replace(~r/end\z/, http_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/transport/http/http.ex")
 
+# The WebSocket transport's private choices about a send and its reply, each run inside an
+# installed attempt context, answering with what it returned and the terminal it reported.
+ws_bridges = """
+  def leaf_settle(validation, raw_bytes, method) do
+    leaf_in_context(1_000_000_000_000_000_000, fn context ->
+      settle_validated_response(%{
+        validation: validation,
+        raw_bytes: raw_bytes,
+        transport_id: 1,
+        client_id: 7,
+        context: context,
+        provider_id: "leaf",
+        classification_context: %{
+          profile: "default",
+          chain_id: 1,
+          provider_capabilities: nil,
+          method: method
+        },
+        response_lease: nil,
+        io_duration_us: 3,
+        validated_at_us: 5
+      })
+    end)
+  end
+
+  def leaf_send_failure(reason),
+    do: leaf_in_context(1_000_000_000_000_000_000, &record_send_failure(&1, reason))
+
+  def leaf_request_deadline(started_at_us, timeout, nil),
+    do: request_deadline_us(started_at_us, timeout)
+
+  def leaf_request_deadline(started_at_us, timeout, attempt_deadline_us),
+    do: leaf_in_context(attempt_deadline_us, fn _ -> request_deadline_us(started_at_us, timeout) end)
+
+  def leaf_await(messages, certainty, :untracked) do
+    token = make_ref()
+    Enum.each(messages, &send(self(), leaf_message(&1, token)))
+    result = leaf_await_reply(token, certainty, nil)
+    leaf_flush(token)
+    {result, :untracked}
+  end
+
+  def leaf_await(messages, certainty, :tracked) do
+    leaf_in_context(1_000_000_000_000_000_000, fn context ->
+      token = make_ref()
+      Enum.each(messages, &send(self(), leaf_message(&1, token)))
+      result = leaf_await_reply(token, certainty, context)
+      leaf_flush(token)
+      result
+    end)
+  end
+
+  defp leaf_await_reply(token, certainty, context) do
+    await_transport_response(%{
+      token: token,
+      generation: 1,
+      transport_id: 1,
+      client_id: 7,
+      provider_id: "leaf",
+      context: context,
+      deadline_us: 10,
+      classification_context: %{},
+      response_lease: nil,
+      started_us: 2,
+      connection: :leaf_connection,
+      certainty: certainty
+    })
+  end
+
+  defp leaf_flush(token) do
+    receive do
+      message when elem(message, 1) == token -> leaf_flush(token)
+    after
+      0 -> :ok
+    end
+  end
+
+  defp leaf_message({:accepted, at}, token), do: {:ws_transport_send_accepted, token, 1, at}
+  defp leaf_message({:confirmed, at}, token), do: {:ws_transport_send_confirmed, token, 1, at}
+  defp leaf_message({:rejected, reason}, token), do: {:ws_transport_send_rejected, token, 1, reason}
+  defp leaf_message(:timeout, token), do: {:ws_transport_timeout, token, 1}
+  defp leaf_message({:disconnected, reason}, token), do: {:ws_transport_disconnected, token, 1, reason}
+  defp leaf_message({:stale, message}, token), do: put_elem(leaf_message(message, token), 2, 0)
+
+  defp leaf_message({:response, validated_at}, token),
+    do: {:ws_transport_response, token, 1, :leaf_connection, {:invalid, :invalid_json}, "x", 3, validated_at}
+
+  defp leaf_in_context(deadline_us, fun) do
+    context = AttemptProtocol.new_context(self(), make_ref(), deadline_us)
+    AttemptProtocol.install_context(context)
+
+    try do
+      result = fun.(context)
+      {result, AttemptProtocol.take_terminal_candidate(context)}
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+"""
+
+"lib/lasso/core/transport/websocket/websocket.ex"
+|> File.read!()
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, ws_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/transport/websocket/websocket.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 

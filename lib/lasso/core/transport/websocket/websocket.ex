@@ -22,6 +22,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection, as: WSConnection
+  alias LassoCore.Attempt.{Reply, Websocket}
 
   # Channel represents a WebSocket connection
   @type channel :: %{
@@ -231,12 +232,13 @@ defmodule Lasso.RPC.Transports.WebSocket do
   end
 
   defp request_deadline_us(io_start_us, timeout) do
-    transport_deadline_us = io_start_us + timeout * 1_000
+    attempt_deadline =
+      case AttemptProtocol.deadline_us() do
+        nil -> :none
+        lifecycle_deadline_us -> {:some, lifecycle_deadline_us}
+      end
 
-    case AttemptProtocol.deadline_us() do
-      nil -> transport_deadline_us
-      lifecycle_deadline_us -> min(lifecycle_deadline_us, transport_deadline_us)
-    end
+    Reply.request_deadline(io_start_us, timeout, attempt_deadline)
   end
 
   defp authorize_transport_request(
@@ -288,7 +290,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
        }) do
     with :ok <- AttemptProtocol.send_started(context),
          send_started_us = System.monotonic_time(:microsecond),
-         true <- send_started_us < deadline_us,
+         :in_time <- Reply.before_cutoff(send_started_us, deadline_us),
          {:ok, {connection, generation, token}} <-
            WSConnection.authorize_transport(
              instance_id,
@@ -313,7 +315,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
         certainty: :indeterminate
       })
     else
-      false ->
+      :expired ->
         record_send_failure(context, :deadline)
         {:error, normalize_start_error(:deadline, provider_id)}
 
@@ -397,64 +399,42 @@ defmodule Lasso.RPC.Transports.WebSocket do
         {:error, normalize_start_error(reason, provider_id)}
 
       {:ws_transport_response, ^token, ^generation, ^connection, validation, raw_bytes,
-       received_at_us, validated_at_us}
-      when validated_at_us < deadline_us ->
-        io_duration_us = max(received_at_us - started_us, 0)
+       received_at_us, validated_at_us} ->
+        case Reply.before_cutoff(validated_at_us, deadline_us) do
+          :in_time ->
+            io_duration_us = max(received_at_us - started_us, 0)
 
-        case UpstreamAdmission.reserve_response(response_lease, byte_size(raw_bytes), 2) do
-          :ok ->
-            settle_validated_response(%{
-              validation: validation,
-              raw_bytes: raw_bytes,
-              transport_id: transport_id,
-              client_id: client_id,
-              context: context,
-              provider_id: provider_id,
-              classification_context: classification_context,
-              response_lease: response_lease,
-              io_duration_us: io_duration_us,
-              validated_at_us: validated_at_us
-            })
+            case UpstreamAdmission.reserve_response(response_lease, byte_size(raw_bytes), 2) do
+              :ok ->
+                settle_validated_response(%{
+                  validation: validation,
+                  raw_bytes: raw_bytes,
+                  transport_id: transport_id,
+                  client_id: client_id,
+                  context: context,
+                  provider_id: provider_id,
+                  classification_context: classification_context,
+                  response_lease: response_lease,
+                  io_duration_us: io_duration_us,
+                  validated_at_us: validated_at_us
+                })
 
-          {:error, reason} ->
-            AttemptProtocol.terminal_at(
-              context,
-              :response,
-              %{
-                response_kind: :error,
-                error_code: -32_005,
-                error_category: :local_capacity_rejection,
-                io_duration_us: io_duration_us
-              },
-              validated_at_us
-            )
+              {:error, reason} ->
+                report_at(context, Reply.limit_report(io_duration_us), validated_at_us)
+                {:error, normalize_ws_error({:response_limit, reason}, provider_id)}
+            end
 
-            {:error, normalize_ws_error({:response_limit, reason}, provider_id)}
+          :expired ->
+            report(context, Reply.late_report())
+            {:error, normalize_ws_error(:timeout, provider_id)}
         end
 
-      {:ws_transport_response, ^token, ^generation, ^connection, _validation, _raw_bytes,
-       _received_at_us, _validated_at_us} ->
-        AttemptProtocol.terminal(context, :transport_failure, %{
-          reason: :timeout,
-          certainty: :dispatched
-        })
-
-        {:error, normalize_ws_error(:timeout, provider_id)}
-
       {:ws_transport_timeout, ^token, ^generation} ->
-        AttemptProtocol.terminal(context, :transport_failure, %{
-          reason: :timeout,
-          certainty: certainty
-        })
-
+        report(context, Websocket.lost_report(:timeout, certainty))
         {:error, normalize_ws_error(:timeout, provider_id)}
 
       {:ws_transport_disconnected, ^token, ^generation, reason} ->
-        AttemptProtocol.terminal(context, :transport_failure, %{
-          reason: :connection_error,
-          certainty: certainty
-        })
-
+        report(context, Websocket.lost_report(:disconnected, certainty))
         {:error, normalize_ws_error(reason, provider_id)}
     end
   end
@@ -484,27 +464,11 @@ defmodule Lasso.RPC.Transports.WebSocket do
       {:ok, response} ->
         case retain_response(response, response_lease, context, byte_size(raw_bytes)) do
           {:ok, retained_response} ->
-            AttemptProtocol.terminal_at(
-              context,
-              :response,
-              %{response_kind: :success, io_duration_us: io_duration_us},
-              validated_at_us
-            )
-
+            report_at(context, Reply.retained_report(:success, io_duration_us), validated_at_us)
             {:ok, retained_response}
 
           {:error, reason} ->
-            AttemptProtocol.terminal_at(
-              context,
-              :response,
-              %{
-                response_kind: :error,
-                error_code: -32_005,
-                error_category: :local_capacity_rejection,
-                io_duration_us: io_duration_us
-              },
-              validated_at_us
-            )
+            report_at(context, Reply.limit_report(io_duration_us), validated_at_us)
 
             {:error, normalize_ws_error({:response_limit, reason}, provider_id)}
         end
@@ -532,43 +496,25 @@ defmodule Lasso.RPC.Transports.WebSocket do
           {:ok, error} ->
             :ok = observe_error(resolution, error.message, error.data)
 
-            AttemptProtocol.terminal_at(
+            report_at(
               context,
-              :response,
-              %{
-                response_kind: :error,
-                error_code: error.code,
-                error_category: resolution.control_category,
-                io_duration_us: io_duration_us
-              },
+              Reply.retained_report(
+                {:error, error.code, resolution.control_category},
+                io_duration_us
+              ),
               validated_at_us
             )
 
             {:error, error}
 
           {:error, reason} ->
-            AttemptProtocol.terminal_at(
-              context,
-              :response,
-              %{
-                response_kind: :error,
-                error_code: -32_005,
-                error_category: :local_capacity_rejection,
-                io_duration_us: io_duration_us
-              },
-              validated_at_us
-            )
+            report_at(context, Reply.limit_report(io_duration_us), validated_at_us)
 
             {:error, normalize_ws_error({:response_limit, reason}, provider_id)}
         end
 
       {:invalid, reason} ->
-        AttemptProtocol.terminal_at(
-          context,
-          :invalid_response,
-          %{reason: reason, io_duration_us: io_duration_us},
-          validated_at_us
-        )
+        report_at(context, Reply.invalid_report(reason, io_duration_us), validated_at_us)
 
         {:error,
          JError.new(-32_700, "Invalid JSON-RPC response",
@@ -592,39 +538,16 @@ defmodule Lasso.RPC.Transports.WebSocket do
     Response.Capacity.retain(response, lease, owner, wire_bytes)
   end
 
-  defp send_error_certainty({:upstream_request_budget_exhausted, _}), do: :not_dispatched
-  defp send_error_certainty(:deadline), do: :not_dispatched
-  defp send_error_certainty(:owner_down), do: :not_dispatched
-  defp send_error_certainty(:cancelled), do: :not_dispatched
-  defp send_error_certainty(:stale_generation), do: :not_dispatched
-  defp send_error_certainty(:stale_connection), do: :not_dispatched
-  defp send_error_certainty(:invalid_latch), do: :not_dispatched
-  defp send_error_certainty(:capacity), do: :not_dispatched
-  defp send_error_certainty(:not_connected), do: :not_dispatched
-  defp send_error_certainty(:duplicate_transport_id), do: :not_dispatched
-  defp send_error_certainty(:invalid_transport_id), do: :not_dispatched
-  defp send_error_certainty(_reason), do: :indeterminate
+  defp record_send_failure(context, reason), do: report(context, Websocket.send_failure(reason))
 
-  defp ws_reason(:deadline), do: :deadline
-  defp ws_reason(:owner_down), do: :cancelled
-  defp ws_reason(:cancelled), do: :cancelled
-  defp ws_reason(:stale_generation), do: :stale_connection
-  defp ws_reason(:stale_connection), do: :stale_connection
-  defp ws_reason(:not_connected), do: :not_connected
-  defp ws_reason(_reason), do: :send_error
+  defp report(context, {:predispatch, reason}),
+    do: AttemptProtocol.predispatch_failure(context, reason)
 
-  defp record_send_failure(context, reason) do
-    case send_error_certainty(reason) do
-      :not_dispatched ->
-        AttemptProtocol.predispatch_failure(context, ws_reason(reason))
+  defp report(context, {:terminal, kind, fields}),
+    do: AttemptProtocol.terminal(context, kind, fields)
 
-      certainty ->
-        AttemptProtocol.terminal(context, :transport_failure, %{
-          reason: ws_reason(reason),
-          certainty: certainty
-        })
-    end
-  end
+  defp report_at(context, {:terminal, kind, fields}, event_us),
+    do: AttemptProtocol.terminal_at(context, kind, fields, event_us)
 
   defp normalize_ws_error({:upstream_request_budget_exhausted, _} = reason, provider_id),
     do: ErrorNormalizer.normalize(reason, provider_id: provider_id, transport: :ws)
@@ -656,12 +579,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
     )
   end
 
-  defp call_timeout_ms(deadline_us) do
-    case remaining_us(deadline_us) do
-      0 -> 0
-      remaining_us -> div(remaining_us + 999, 1_000)
-    end
-  end
+  defp call_timeout_ms(deadline_us), do: Websocket.call_timeout_ms(remaining_us(deadline_us))
 
   defp remaining_us(deadline_us),
     do: max(deadline_us - System.monotonic_time(:microsecond), 0)

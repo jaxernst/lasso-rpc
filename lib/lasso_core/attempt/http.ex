@@ -5,9 +5,10 @@ defmodule LassoCore.Attempt.Http do
   what a send that failed or never started proved about dispatch.
   """
 
+  alias LassoCore.Attempt.Reply
+
   @type certainty :: :not_dispatched | :indeterminate | :dispatched
-  @type report ::
-          {:predispatch, atom()} | {:terminal, :response | :transport_failure, map()}
+  @type report :: Reply.report()
 
   @doc """
   How a status reads before its body is looked at: a spent allowance or a rate limit, a
@@ -72,18 +73,6 @@ defmodule LassoCore.Attempt.Http do
   def retention(:untracked, _status), do: :plain
   def retention(:tracked, status) when status in [401, 403], do: :leased_with_status
   def retention(:tracked, _status), do: :leased
-
-  @doc "What a body over its capacity limit reports: a local capacity refusal."
-  @spec limit_report(non_neg_integer()) :: report()
-  def limit_report(io_duration_us) do
-    {:terminal, :response,
-     %{
-       response_kind: :error,
-       error_code: -32_005,
-       error_category: :local_capacity_rejection,
-       io_duration_us: io_duration_us
-     }}
-  end
 
   @doc """
   The certainty a failed send proves: a confirmation proves it left, a start may have, and
@@ -189,49 +178,11 @@ defmodule LassoCore.Attempt.Http do
   end
 
   @doc """
-  The cutoff a request runs to, in microseconds on the request's clock: its own timeout from
-  its start, or the attempt's cutoff when that comes first.
-  """
-  @spec request_deadline(integer(), non_neg_integer(), {:some, integer()} | :none) :: integer()
-  def request_deadline(started_at_us, timeout_ms, :none), do: started_at_us + timeout_ms * 1_000
-
-  def request_deadline(started_at_us, timeout_ms, {:some, attempt_deadline_us}),
-    do: min(attempt_deadline_us, started_at_us + timeout_ms * 1_000)
-
-  @doc "Whether a validated answer is in time: validation at or past the cutoff is too late."
-  @spec arrival(integer(), integer()) :: :in_time | :expired
-  def arrival(validated_at_us, deadline_us) do
-    case validated_at_us < deadline_us do
-      true -> :in_time
-      false -> :expired
-    end
-  end
-
-  @doc """
   What an answer validated too late releases and reports: its lease for the deadline, and a
   dispatched timeout.
   """
   @spec expired_answer() :: {atom(), report()}
-  def expired_answer,
-    do: {:deadline, {:terminal, :transport_failure, %{reason: :timeout, certainty: :dispatched}}}
-
-  @doc """
-  What a retained answer reports: a success, or an upstream error response in its control
-  category.
-  """
-  @spec retained_report(:success | {:error, integer(), atom()}, non_neg_integer()) :: report()
-  def retained_report(:success, io_duration_us),
-    do: {:terminal, :response, %{response_kind: :success, io_duration_us: io_duration_us}}
-
-  def retained_report({:error, code, category}, io_duration_us) do
-    {:terminal, :response,
-     %{
-       response_kind: :error,
-       error_code: code,
-       error_category: category,
-       io_duration_us: io_duration_us
-     }}
-  end
+  def expired_answer, do: {:deadline, Reply.late_report()}
 
   @doc """
   What an answer whose lease could not be kept releases and reports: a success failed its
@@ -239,15 +190,13 @@ defmodule LassoCore.Attempt.Http do
   """
   @spec refused_answer(:success | :error, non_neg_integer()) :: {atom(), report()}
   def refused_answer(:success, io_duration_us),
-    do: {:handoff_failed, limit_report(io_duration_us)}
+    do: {:handoff_failed, Reply.limit_report(io_duration_us)}
 
   def refused_answer(:error, io_duration_us),
-    do: {:retention_refused, limit_report(io_duration_us)}
+    do: {:retention_refused, Reply.limit_report(io_duration_us)}
 
   @doc "What a body that is not a JSON-RPC response releases and reports."
   @spec invalid_answer(term(), non_neg_integer()) :: {atom(), report()}
-  def invalid_answer(reason, io_duration_us) do
-    {:invalid_response,
-     {:terminal, :invalid_response, %{reason: reason, io_duration_us: io_duration_us}}}
-  end
+  def invalid_answer(reason, io_duration_us),
+    do: {:invalid_response, Reply.invalid_report(reason, io_duration_us)}
 end

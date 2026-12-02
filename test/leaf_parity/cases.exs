@@ -17,10 +17,11 @@ defmodule LeafParity.Cases do
 
   alias Lasso.Core.Request.RequestOwner
   alias Lasso.Core.Request.RequestOwner.AttemptCompletion
-  alias Lasso.Core.Transport.AttemptProtocol
+  alias Lasso.Core.Transport.{AttemptProtocol, UpstreamResponse}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: FinchAdapter
   alias Lasso.RPC.Transports.HTTP, as: HttpTransport
+  alias Lasso.RPC.Transports.WebSocket, as: WsTransport
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.RequestContext
@@ -194,6 +195,7 @@ defmodule LeafParity.Cases do
       protocol_cases() ++
       finch_cases() ++
       http_cases() ++
+      ws_cases() ++
       pipeline_cases()
   end
 
@@ -1360,6 +1362,87 @@ defmodule LeafParity.Cases do
     do: tuple |> Tuple.to_list() |> Enum.map(&mask/1) |> List.to_tuple()
 
   defp mask(value), do: value
+
+  # Every reply a WebSocket send settles, each send refusal, each request deadline, and each
+  # run of messages a send awaits, all inside an attempt context.
+  defp ws_cases do
+    bodies = [
+      ~s({"jsonrpc":"2.0","id":1,"result":"0x1"}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"execution reverted"}}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":3,"message":"execution reverted","data":"0x08c379a0"}}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32005,"message":"rate limited"}}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32601,"message":"the method eth_foo does not exist"}}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"nonce too low"}}),
+      ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"already known"}})
+    ]
+
+    settles =
+      for body <- bodies, method <- ["eth_call", "eth_sendRawTransaction"] do
+        {:ok, validated} = UpstreamResponse.parse_unary(body)
+        {{:ok, validated}, body, method}
+      end ++
+        for reason <- [:invalid_json, :missing_result],
+            method <- ["eth_call"],
+            do: {{:invalid, reason}, "x", method}
+
+    refusals = [
+      {:upstream_request_budget_exhausted, :ws},
+      :deadline,
+      :owner_down,
+      :cancelled,
+      :stale_generation,
+      :stale_connection,
+      :invalid_latch,
+      :capacity,
+      :not_connected,
+      :duplicate_transport_id,
+      :invalid_transport_id,
+      :closed,
+      {:send_failed, :einval}
+    ]
+
+    deadlines =
+      for started <- [-50, 0, 100],
+          timeout <- [0, 1, 30_000],
+          attempt_deadline <- [nil, 50, 5_000_000, 100_000_000],
+          do: {started, timeout, attempt_deadline}
+
+    finals = [
+      :timeout,
+      {:disconnected, :closed},
+      {:rejected, :stale_generation},
+      {:rejected, :closed},
+      {:response, 10},
+      {:response, 11}
+    ]
+
+    # The trace differential's base build holds a tracked attempt to its owner's cutoff, so a
+    # transport timeout runs only untracked.
+    awaits =
+      for lead <- [[], [{:accepted, 4}], [{:confirmed, 6}], [{:stale, {:disconnected, :closed}}]],
+          final <- finals,
+          certainty <- [:indeterminate, :dispatched],
+          tracking <- [:tracked, :untracked],
+          final != :timeout or tracking == :untracked,
+          do: {lead ++ [final], certainty, tracking}
+
+    [
+      {{WsTransport, :leaf_settle, 3}, settles,
+       fn {validation, raw_bytes, method} ->
+         WsTransport.leaf_settle(validation, raw_bytes, method)
+       end},
+      {{WsTransport, :leaf_send_failure, 1}, refusals,
+       &(&1 |> WsTransport.leaf_send_failure() |> mask())},
+      {{WsTransport, :leaf_request_deadline, 3}, deadlines,
+       fn {started, timeout, attempt_deadline} ->
+         WsTransport.leaf_request_deadline(started, timeout, attempt_deadline)
+       end},
+      {{WsTransport, :leaf_await, 3}, awaits,
+       fn {messages, certainty, tracking} ->
+         messages |> WsTransport.leaf_await(certainty, tracking) |> mask()
+       end}
+    ]
+  end
 
   # Every validated answer in time, at its cutoff and past it, for an ordinary read and a raw
   # transaction broadcast; each request deadline; each rejection a send returned.

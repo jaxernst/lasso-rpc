@@ -15,7 +15,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
-  alias LassoCore.Attempt.Http
+  alias LassoCore.Attempt.{Http, Reply}
 
   @response_heap_tuning_key {__MODULE__, :response_heap_tuning_enabled}
   @response_validation_min_heap_size 4_185
@@ -304,14 +304,14 @@ defmodule Lasso.RPC.Transports.HTTP do
 
   defp request_deadline_us(started_at_us, timeout, decision_deadline_us)
        when is_integer(timeout) and timeout >= 0 and is_integer(decision_deadline_us),
-       do: Http.request_deadline(started_at_us, timeout, {:some, decision_deadline_us})
+       do: Reply.request_deadline(started_at_us, timeout, {:some, decision_deadline_us})
 
   defp request_deadline_us(started_at_us, timeout, nil)
        when is_integer(timeout) and timeout >= 0,
-       do: Http.request_deadline(started_at_us, timeout, :none)
+       do: Reply.request_deadline(started_at_us, timeout, :none)
 
   defp settle_raw_response(%{validated_at_us: validated_at_us, deadline_us: deadline_us} = input) do
-    case Http.arrival(validated_at_us, deadline_us) do
+    case Reply.before_cutoff(validated_at_us, deadline_us) do
       :expired -> settle_late_response(input)
       :in_time -> settle_validated_response(input)
     end
@@ -335,7 +335,7 @@ defmodule Lasso.RPC.Transports.HTTP do
       {:ok, response} ->
         report_at(
           input.dispatch_context,
-          Http.retained_report(:success, input.io_duration_us),
+          Reply.retained_report(:success, input.io_duration_us),
           input.validated_at_us
         )
 
@@ -383,7 +383,7 @@ defmodule Lasso.RPC.Transports.HTTP do
 
         report_at(
           input.dispatch_context,
-          Http.retained_report(
+          Reply.retained_report(
             {:error, jerr.code, resolution.control_category},
             input.io_duration_us
           ),

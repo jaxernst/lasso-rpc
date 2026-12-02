@@ -11,7 +11,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
-  alias LassoCore.Attempt.Http
+  alias LassoCore.Attempt.{Http, Reply}
 
   @minimum_timeout_us 1_000
 
@@ -536,7 +536,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          io_duration_us,
          _method_class
        ) do
-    report(context, Http.limit_report(io_duration_us))
+    report(context, Reply.limit_report(io_duration_us))
     {:error, {:response_limit, reason}}
   end
 
