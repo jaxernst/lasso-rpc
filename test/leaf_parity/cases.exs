@@ -1440,7 +1440,18 @@ defmodule LeafParity.Cases do
       {{HeadPolicy, :leaf_max_age, 1}, [nil, 0, -1, 1, 2_000, 12_000, 15_000, 20_000, 1.5, "x"],
        &HeadPolicy.leaf_max_age/1},
       {{Admission, :accept, 2}, published_blocks(),
-       fn {raw, block} -> leaf_accept(raw, block) end}
+       fn {raw, block} -> leaf_accept(raw, block) end},
+      {{HeadPolicy, :selection_request, 1},
+       for(
+         {method, params} <- acquisitions,
+         policy <- [
+           nil,
+           %{mode: "local"},
+           %{mode: "global", grant: %{block: %{"hash" => "0xab"}}}
+         ],
+         policy == nil or HeadPolicy.acquisition?(method, params),
+         do: %{method: method, params: params, head_policy: policy}
+       ), &HeadPolicy.selection_request/1}
     ]
   end
 

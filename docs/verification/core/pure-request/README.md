@@ -425,6 +425,18 @@ evidence, the response bytes and the block decoding. Leaf parity compares the pu
 check with base over fetched blocks at, above and below the published height, with the hash
 in either case, another hash or none, full or hashed transactions and malformed results.
 
+Head policy setup asks for the chain's configured policy only for a protected request, and
+`Head.block_time/1` keeps a configured block time only when it is a positive integer. The
+selection and attempt requests ask for full transactions exactly when the acquisition did.
+Taking a provider's head answer is a chain of typed questions in base's order: global policy
+checks the publication; otherwise a guarded request is refused while its publication changes,
+and with no policy the answer passes; local policy reads the clock, then the decoded header,
+checks it against the target, floor and maximum age, and only then asks the shell to advance
+the floor, whose conditional write stays a service. The shell keeps the floor table, the
+recovery read, the generation, the hash format check and the evidence. Leaf parity adds the
+selection request under no policy, local and global policy for every acquisition shape, and
+the block time through the maximum age.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on

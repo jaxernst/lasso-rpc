@@ -309,7 +309,7 @@ ws_bridges = """
 head_source = File.read!("lib/lasso/core/request/head_policy.ex")
 
 head_bridges =
-  if head_source =~ "Head.check(" do
+  if head_source =~ "alias LassoCore.Head" do
     """
       def leaf_check(height, timestamp, now, target, minimum, max_age),
         do: Head.check(height, timestamp, now, option(target), option(minimum), max_age)
@@ -324,14 +324,7 @@ head_bridges =
       def leaf_recovery_gap(recovery, height),
         do: recovery |> recovered() |> Head.recovery_gap(height) |> value()
 
-      def leaf_max_age(block_time_ms) do
-        block_time =
-          if is_integer(block_time_ms) and block_time_ms > 0,
-            do: {:some, block_time_ms},
-            else: :none
-
-        Head.max_age_ms(block_time)
-      end
+      def leaf_max_age(block_time_ms), do: Head.max_age_ms(Head.block_time(block_time_ms))
     """
   else
     """

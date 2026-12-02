@@ -14,7 +14,7 @@ defmodule Lasso.RPC.HeadPolicy do
   alias Lasso.JSONRPC.{Error, Quantity}
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.HeadEvidence
-  alias Lasso.RPC.{HeadRecovery, PreparedRequest, RequestContext}
+  alias Lasso.RPC.{Facts, HeadRecovery, PreparedRequest, RequestContext}
   alias Lasso.RPC.Response.Success
   alias LassoCore.Head
 
@@ -46,41 +46,43 @@ defmodule Lasso.RPC.HeadPolicy do
 
   @spec initialize(RequestContext.t()) :: RequestContext.t()
   def initialize(ctx) do
-    if ctx.opts.request_origin == :client and acquisition?(ctx.method, ctx.params) do
-      case ConfigStore.get_chain(ctx.opts.profile, ctx.chain_id) do
-        {:ok, %{head_policy: mode} = chain} when mode in ["local", "global"] ->
-          key = {ctx.opts.profile, ctx.chain_id}
-          floor = if mode == "local", do: snapshot_floor(key)
-          recovery = if mode == "local", do: HeadRecovery.read(key)
+    protected = Head.protected(ctx.opts.request_origin, ctx.method, ctx.params)
+    {mode, facts} = Facts.collect(&Head.policy(protected, &1), &configured(&1, &2, ctx))
+    initialized(mode, facts, ctx)
+  end
 
-          block_time =
-            if is_integer(chain.block_time_ms) and chain.block_time_ms > 0,
-              do: {:some, chain.block_time_ms},
-              else: :none
-
-          %{
-            ctx
-            | head_policy: %{
-                key: key,
-                mode: mode,
-                floor: floor,
-                generation: generation(),
-                recovery: recovery,
-                max_head_age_ms: Head.max_age_ms(block_time),
-                target: nil,
-                minimum_height: if(is_map(floor), do: floor.height),
-                reference_height: nil,
-                last_error: nil,
-                evidence: nil
-              }
-          }
-
-        _ ->
-          ctx
-      end
-    else
-      ctx
+  defp configured(:configured, _facts, ctx) do
+    case ConfigStore.get_chain(ctx.opts.profile, ctx.chain_id) do
+      {:ok, %{head_policy: "local"} = chain} -> {:local, chain}
+      {:ok, %{head_policy: "global"} = chain} -> {:global, chain}
+      _ -> :off
     end
+  end
+
+  defp initialized(:off, _facts, ctx), do: ctx
+
+  defp initialized(mode, %{configured: {mode, chain}}, ctx) do
+    key = {ctx.opts.profile, ctx.chain_id}
+    floor = if mode == :local, do: snapshot_floor(key)
+    recovery = if mode == :local, do: HeadRecovery.read(key)
+    block_time = Head.block_time(chain.block_time_ms)
+
+    %{
+      ctx
+      | head_policy: %{
+          key: key,
+          mode: Atom.to_string(mode),
+          floor: floor,
+          generation: generation(),
+          recovery: recovery,
+          max_head_age_ms: Head.max_age_ms(block_time),
+          target: nil,
+          minimum_height: if(is_map(floor), do: floor.height),
+          reference_height: nil,
+          last_error: nil,
+          evidence: nil
+        }
+    }
   end
 
   @spec selection_request(RequestContext.t()) :: {String.t(), list() | map()}
@@ -89,10 +91,7 @@ defmodule Lasso.RPC.HeadPolicy do
   def selection_request(%{head_policy: %{mode: "global"}} = ctx),
     do: Admission.selection_request(ctx)
 
-  def selection_request(ctx) do
-    full = if ctx.method == "eth_getBlockByNumber", do: Enum.at(ctx.params, 1), else: false
-    {"eth_getBlockByNumber", ["latest", full]}
-  end
+  def selection_request(ctx), do: {"eth_getBlockByNumber", ["latest", full?(ctx)]}
 
   @doc "A recovered height affects preference, never local admission."
   @spec selection_options(RequestContext.t()) :: keyword()
@@ -116,12 +115,14 @@ defmodule Lasso.RPC.HeadPolicy do
     reference = reference_height(ctx.opts.profile, ctx.chain_id)
     attempt = if is_nil(policy.last_error), do: :first, else: :retry
     target = attempt |> Head.target(option(policy.minimum_height)) |> value()
-    full = if ctx.method == "eth_getBlockByNumber", do: Enum.at(ctx.params, 1), else: false
 
     request = %{
       ctx.rpc_request
       | "method" => "eth_getBlockByNumber",
-        "params" => [if(is_integer(target), do: Quantity.encode(target), else: "latest"), full]
+        "params" => [
+          if(is_integer(target), do: Quantity.encode(target), else: "latest"),
+          full?(ctx)
+        ]
     }
 
     {:ok, prepared} = PreparedRequest.new(request, ctx.prepared_request.transport_id)
@@ -141,75 +142,95 @@ defmodule Lasso.RPC.HeadPolicy do
           {:ok, Success.t(), RequestContext.t()}
           | {:retry, Error.t(), RequestContext.t()}
           | {:error, Error.t(), RequestContext.t()}
-  def accept(result, %{head_policy: %{mode: "global"}} = ctx, _source),
-    do: Admission.accept(result, ctx)
-
   def accept(result, ctx, source) do
-    if Admission.guarded?(ctx) do
-      {:error, Admission.error(:publication_changing), ctx}
-    else
-      accept_local(result, ctx, source)
-    end
+    {acceptance, facts} =
+      Facts.collect(
+        &Head.accept(mode(ctx.head_policy), bounds(ctx.head_policy), &1),
+        &acceptance_fact(&1, &2, result, ctx, source)
+      )
+
+    accepted(acceptance, facts, result, ctx)
   end
 
-  defp accept_local(result, %{head_policy: nil} = ctx, _source), do: {:ok, result, ctx}
+  defp mode(nil), do: :off
+  defp mode(%{mode: "global"}), do: :global
+  defp mode(_policy), do: :local
 
-  defp accept_local(%Success{} = response, ctx, source) do
-    policy = ctx.head_policy
-    now = System.system_time(:millisecond)
+  defp bounds(nil), do: :none
+  defp bounds(%{mode: "global"}), do: :none
 
+  defp bounds(policy),
+    do: {option(policy.target), option(policy.minimum_height), policy.max_head_age_ms}
+
+  defp acceptance_fact(:guarded, _facts, _result, ctx, _source), do: Admission.guarded?(ctx)
+
+  defp acceptance_fact(:now_ms, _facts, _result, _ctx, _source),
+    do: System.system_time(:millisecond)
+
+  defp acceptance_fact(:header, _facts, %Success{} = response, _ctx, _source) do
     with {:ok, %{"number" => number, "timestamp" => timestamp, "hash" => hash} = header} <-
            Success.decode_result(response),
          {:ok, height} <- Quantity.decode(number),
          {:ok, timestamp} <- Quantity.decode(timestamp),
-         true <- valid_hash?(hash),
-         :ok <-
-           Head.check(
-             height,
-             timestamp,
-             now,
-             option(policy.target),
-             option(policy.minimum_height),
-             policy.max_head_age_ms
-           ),
-         :ok <- advance(policy, height, hash, source) do
-      evidence = %{
-        policy: "local",
-        scope: "profile_chain_instance",
-        instance: Lasso.Cluster.Topology.self_node_id(),
-        generation: generation(),
-        block_number: number,
-        block_hash: hash,
-        block_age_ms: Head.age_ms(now, timestamp),
-        max_head_age_ms: policy.max_head_age_ms,
-        reference_height: policy.reference_height,
-        minimum_height: policy.minimum_height,
-        recovery_height: policy.recovery && policy.recovery.height,
-        recovery_gap_blocks:
-          policy.recovery |> recovered() |> Head.recovery_gap(height) |> value(),
-        upstream_method: "eth_getBlockByNumber"
-      }
-
-      result =
-        if ctx.method == "eth_blockNumber" do
-          %{
-            response
-            | raw_bytes:
-                Jason.encode!(%{
-                  "jsonrpc" => response.jsonrpc,
-                  "id" => response.id,
-                  "result" => header["number"]
-                })
-          }
-        else
-          response
-        end
-
-      {:ok, result, %{ctx | head_policy: %{policy | evidence: evidence, last_error: nil}}}
+         true <- valid_hash?(hash) do
+      {:ok, height, timestamp, header}
     else
-      {:error, reason} -> reject(ctx, reason)
-      _ -> reject(ctx, :invalid_head_response)
+      _ -> :invalid
     end
+  end
+
+  defp acceptance_fact(:advance, %{header: {:ok, height, _, header}}, _result, ctx, source),
+    do: advance(ctx.head_policy, height, header["hash"], source)
+
+  defp accepted(:check_published, _facts, result, ctx), do: Admission.accept(result, ctx)
+
+  defp accepted({:refuse, reason}, _facts, _result, ctx),
+    do: {:error, Admission.error(reason), ctx}
+
+  defp accepted(:pass, _facts, result, ctx), do: {:ok, result, ctx}
+  defp accepted({:reject, reason}, _facts, _result, ctx), do: reject(ctx, reason)
+
+  defp accepted(
+         :accept,
+         %{now_ms: now, header: {:ok, height, timestamp, header}},
+         response,
+         ctx
+       ) do
+    policy = ctx.head_policy
+    number = header["number"]
+
+    evidence = %{
+      policy: "local",
+      scope: "profile_chain_instance",
+      instance: Lasso.Cluster.Topology.self_node_id(),
+      generation: generation(),
+      block_number: number,
+      block_hash: header["hash"],
+      block_age_ms: Head.age_ms(now, timestamp),
+      max_head_age_ms: policy.max_head_age_ms,
+      reference_height: policy.reference_height,
+      minimum_height: policy.minimum_height,
+      recovery_height: policy.recovery && policy.recovery.height,
+      recovery_gap_blocks: policy.recovery |> recovered() |> Head.recovery_gap(height) |> value(),
+      upstream_method: "eth_getBlockByNumber"
+    }
+
+    result =
+      if ctx.method == "eth_blockNumber" do
+        %{
+          response
+          | raw_bytes:
+              Jason.encode!(%{
+                "jsonrpc" => response.jsonrpc,
+                "id" => response.id,
+                "result" => number
+              })
+        }
+      else
+        response
+      end
+
+    {:ok, result, %{ctx | head_policy: %{policy | evidence: evidence, last_error: nil}}}
   end
 
   @spec metadata(RequestContext.t()) :: map() | nil
@@ -239,6 +260,11 @@ defmodule Lasso.RPC.HeadPolicy do
 
   defp valid_hash?(hash) when is_binary(hash), do: Regex.match?(~r/\A0x[0-9a-fA-F]{64}\z/, hash)
   defp valid_hash?(_), do: false
+
+  defp full?(ctx) do
+    {:some, acquisition} = Head.acquisition(ctx.method, ctx.params)
+    Head.full?(acquisition)
+  end
 
   defp recovered(%{height: height}), do: {:some, height}
   defp recovered(nil), do: :none
