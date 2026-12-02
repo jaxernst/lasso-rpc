@@ -45,7 +45,7 @@ defmodule Lasso.RPC.ParamLimitFailOpenTest do
       result = execute(chain, wide_get_logs_params())
 
       refute match?({:error, %{code: -32_000, message: "No channels available"}, _}, result)
-      assert elem(result, 2).attempted_channels != []
+      assert elem(result, 2).request.attempted_channels != []
 
       refute_receive {[:lasso, :capabilities, :safety_override], ^ref, _, _}, 50
     after

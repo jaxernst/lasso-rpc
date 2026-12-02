@@ -10,10 +10,14 @@ defmodule Lasso.RPC.Observability do
   Respects size limits and redaction rules.
   """
   def build_client_metadata(%RequestContext{} = ctx) do
-    {safety, source} =
-      case ctx.execution_envelope do
-        nil -> Lasso.RPC.MethodRegistry.classify(ctx.method, ctx.params)
-        envelope -> {envelope.execution_safety, envelope.classified_by}
+    {{safety, source}, attempts, refusals, retries} =
+      case ctx.request do
+        nil ->
+          {Lasso.RPC.MethodRegistry.classify(ctx.method, ctx.params), [], [], 0}
+
+        %{budget: budget} = request ->
+          {{budget.execution_safety, budget.classified_by}, request.attempted_channels,
+           request.budget_refusals, request.retries}
       end
 
     metadata = %{
@@ -33,13 +37,13 @@ defmodule Lasso.RPC.Observability do
       candidate_providers: format_candidate_providers(ctx.candidate_providers),
       selected_provider: ctx.selected_provider,
       executed_channel: ctx.executed_channel,
-      attempted_channels: ctx.attempted_channels,
-      budget_refusals: ctx.budget_refusals,
+      attempted_channels: attempts,
+      budget_refusals: refusals,
       selection_latency_ms: ctx.selection_latency_ms,
       upstream_latency_ms: ctx.upstream_latency_ms,
       end_to_end_latency_ms: ctx.end_to_end_latency_ms,
       lasso_overhead_ms: ctx.lasso_overhead_ms,
-      retries: ctx.retries,
+      retries: retries,
       circuit_breaker_state: to_string(ctx.circuit_breaker_state || :unknown)
     }
 

@@ -5,11 +5,12 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   Callers replace the envelope with the value returned by admission and dispatch
   accounting functions. The absolute monotonic deadline is never extended. The rules live
   in `LassoCore.Budget`; this module supplies the clock, the method classification and the
-  execution nonce where a caller leaves them out, and carries the dispatched channels as a
-  `MapSet`, which the core sees as a list.
+  execution nonce where a caller leaves them out, keeps times absolute where the core counts
+  them from the request's start, and carries the dispatched channels as a `MapSet`, which
+  the core sees as a list.
   """
 
-  alias Lasso.RPC.MethodRegistry
+  alias Lasso.RPC.{BudgetView, MethodRegistry}
   alias LassoCore.Budget
 
   @type execution_safety :: Budget.execution_safety()
@@ -69,15 +70,18 @@ defmodule Lasso.RPC.ExecutionEnvelope do
 
     deadline =
       case Keyword.get(opts, :deadline_us) do
-        value when is_integer(value) -> {:some, value}
+        value when is_integer(value) -> {:some, value - started_at_us}
         nil -> :none
         _ -> raise ArgumentError, "deadline_us must be an absolute monotonic integer"
       end
 
     nonce = Base.url_encode64(:erlang.term_to_binary(make_ref()), padding: false)
 
-    budget = Budget.new(request_id, timeout_ms, classification, started_at_us, deadline, nonce)
-    struct!(__MODULE__, %{budget | dispatched_channels: MapSet.new(budget.dispatched_channels)})
+    BudgetView.envelope(
+      request_id,
+      started_at_us,
+      Budget.new(timeout_ms, classification, deadline, nonce)
+    )
   end
 
   @spec classify(String.t()) :: execution_safety()
@@ -85,14 +89,18 @@ defmodule Lasso.RPC.ExecutionEnvelope do
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
   def remaining_ms(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)),
-    do: Budget.remaining_ms(budget(envelope), now_us)
+    do: Budget.remaining_ms(budget(envelope), since_start(envelope, now_us))
 
   @doc false
   @spec cap_deadline(t(), integer() | nil) :: t()
   def cap_deadline(%__MODULE__{} = envelope, nil), do: envelope
 
   def cap_deadline(%__MODULE__{} = envelope, deadline_us) when is_integer(deadline_us),
-    do: envelope(envelope, Budget.cap_deadline(budget(envelope), deadline_us))
+    do:
+      envelope(
+        envelope,
+        Budget.cap_deadline(budget(envelope), since_start(envelope, deadline_us))
+      )
 
   @doc """
   Spends the request's one exploratory extra send, shared by the interventions
@@ -113,7 +121,8 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   @spec admit_candidate(t(), integer()) ::
           {:ok, t()} | {:error, :candidate_budget_exhausted | :deadline_exhausted}
   def admit_candidate(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)) do
-    with {:ok, budget} <- Budget.admit_candidate(budget(envelope), now_us),
+    with {:ok, budget} <-
+           Budget.admit_candidate(budget(envelope), since_start(envelope, now_us)),
          do: {:ok, envelope(envelope, budget)}
   end
 
@@ -132,7 +141,7 @@ defmodule Lasso.RPC.ExecutionEnvelope do
              budget(envelope),
              instance_id,
              transport,
-             now_us,
+             since_start(envelope, now_us),
              fallback_available?
            ),
          do: {:ok, envelope(envelope, budget), attempt_timeout_ms}
@@ -143,7 +152,13 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   """
   @spec attempt_deadline_us(t(), integer(), pos_integer()) :: integer()
   def attempt_deadline_us(%__MODULE__{} = envelope, reserved_at_us, attempt_timeout_ms),
-    do: Budget.attempt_deadline_us(budget(envelope), reserved_at_us, attempt_timeout_ms)
+    do:
+      envelope.started_at_us +
+        Budget.attempt_deadline_us(
+          budget(envelope),
+          since_start(envelope, reserved_at_us),
+          attempt_timeout_ms
+        )
 
   @spec release_dispatch(t(), String.t(), :http | :ws) :: t()
   def release_dispatch(%__MODULE__{} = envelope, instance_id, transport),
@@ -154,12 +169,8 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   def exclude_refused_dispatch(%__MODULE__{} = envelope),
     do: envelope(envelope, Budget.exclude_refused_dispatch(budget(envelope)))
 
-  defp budget(envelope) do
-    envelope
-    |> Map.from_struct()
-    |> Map.update!(:dispatched_channels, &MapSet.to_list/1)
-  end
+  defp since_start(envelope, monotonic_us), do: monotonic_us - envelope.started_at_us
 
-  defp envelope(envelope, budget),
-    do: struct!(envelope, %{budget | dispatched_channels: MapSet.new(budget.dispatched_channels)})
+  defp budget(envelope), do: BudgetView.budget(envelope)
+  defp envelope(envelope, budget), do: BudgetView.put_budget(envelope, budget)
 end

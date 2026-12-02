@@ -3,10 +3,11 @@ defmodule LassoCore.Budget do
   Immutable bounds and safety policy for one logical JSON-RPC item.
 
   Callers replace the budget with the value returned by admission and dispatch accounting
-  functions. The absolute monotonic deadline is never extended. Every time is monotonic
-  microseconds read by the caller.
+  functions. The deadline is never extended. Every time is an integer count of microseconds
+  since the request started, read by the caller; callers keep times within 2^53 of zero, a
+  range every target represents exactly.
 
-  Every function takes and returns the plain map `new/6` builds.
+  Every function takes and returns the plain map `new/4` builds.
   """
 
   @minimum_attempt_ms 25
@@ -22,8 +23,6 @@ defmodule LassoCore.Budget do
   @type classified_by :: :registry | :signed_bytes | :default
 
   @type t :: %{
-          request_id: String.t(),
-          started_at_us: integer(),
           deadline_us: integer(),
           original_timeout_ms: non_neg_integer(),
           execution_safety: execution_safety(),
@@ -45,17 +44,15 @@ defmodule LassoCore.Budget do
   def max_candidate_admissions, do: @max_candidate_admissions
 
   @spec new(
-          String.t(),
           non_neg_integer(),
           {execution_safety(), classified_by()},
-          integer(),
           {:some, integer()} | :none,
           binary()
-        ) :: t()
-  def new(request_id, timeout_ms, {safety, classified_by}, started_at_us, deadline, nonce)
-      when is_binary(request_id) and is_integer(timeout_ms) and timeout_ms >= 0 and
-             is_integer(started_at_us) and is_binary(nonce) do
-    timeout_deadline_us = started_at_us + timeout_ms * 1_000
+        ) ::
+          t()
+  def new(timeout_ms, {safety, classified_by}, deadline, nonce)
+      when is_integer(timeout_ms) and timeout_ms >= 0 and is_binary(nonce) do
+    timeout_deadline_us = timeout_ms * 1_000
 
     deadline_us =
       case deadline do
@@ -64,8 +61,6 @@ defmodule LassoCore.Budget do
       end
 
     %{
-      request_id: request_id,
-      started_at_us: started_at_us,
       deadline_us: deadline_us,
       original_timeout_ms: timeout_ms,
       execution_safety: safety,
@@ -81,9 +76,8 @@ defmodule LassoCore.Budget do
   end
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
-  def remaining_ms(%{deadline_us: deadline_us}, now_us) do
-    max(0, div(deadline_us - now_us, 1_000))
-  end
+  def remaining_ms(%{deadline_us: deadline_us}, now_us),
+    do: whole_ms(max(0, deadline_us - now_us))
 
   @spec cap_deadline(t(), integer()) :: t()
   def cap_deadline(%{deadline_us: current} = budget, deadline_us) when is_integer(deadline_us) do
@@ -156,8 +150,8 @@ defmodule LassoCore.Budget do
   end
 
   @doc """
-  The absolute cutoff for an attempt reserved at `reserved_at_us` with `attempt_timeout_ms`.
-  A full remaining-time allocation keeps the exact absolute cutoff. Shorter attempt
+  The cutoff for an attempt reserved at `reserved_at_us` with `attempt_timeout_ms`.
+  A full remaining-time allocation keeps the request's exact deadline. Shorter attempt
   allocations preserve their reserved fallback share.
   """
   @spec attempt_deadline_us(t(), integer(), pos_integer()) :: integer()
@@ -208,14 +202,20 @@ defmodule LassoCore.Budget do
 
   # Leave time for sequential alternatives and the final evidence lookup.
   defp attempt_timeout_ms(%{execution_safety: :raw_transaction_broadcast}, remaining_ms, _),
-    do: max(@minimum_attempt_ms, div(remaining_ms * 60, 100))
+    do: max(@minimum_attempt_ms, share(remaining_ms, 60))
 
   defp attempt_timeout_ms(
          %{execution_safety: :replay_safe, dispatch_count: 1},
          remaining_ms,
          true
        ),
-       do: min(remaining_ms, max(@minimum_attempt_ms, div(remaining_ms * 60, 100)))
+       do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback_available?), do: remaining_ms
+
+  # Whole units of a non-negative amount, rounded down. Every divisor is a positive constant,
+  # and `div` rounds toward zero, which for these amounts is down.
+  defp whole_ms(us) when us >= 0, do: div(us, 1_000)
+
+  defp share(ms, percent) when ms >= 0, do: div(ms * percent, 100)
 end

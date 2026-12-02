@@ -287,20 +287,85 @@ defmodule LeafParity.Inputs do
   end
 
   def context(method, opts \\ []) do
-    struct(
-      RequestContext,
-      Keyword.merge(
-        [
-          request_id: "leaf-request",
-          chain_id: 1,
-          method: method,
-          routing_profile: "leaf",
-          opts: options(),
-          execution_envelope: envelope(method)
-        ],
-        opts
-      )
+    put(
+      %RequestContext{},
+      [
+        request_id: "leaf-request",
+        chain_id: 1,
+        method: method,
+        routing_profile: "leaf",
+        opts: options(),
+        execution_envelope: envelope(method)
+      ] ++ opts
     )
+  end
+
+  @decision_fields [
+    :attempted_instance_transports,
+    :phase_attempt_count,
+    :retries,
+    :repeated_error_categories,
+    :attempted_channels,
+    :possible_broadcasts,
+    :budget_refusals,
+    :budget_retry_at_ms,
+    :non_budget_attempts,
+    :refused_vendor_groups,
+    :terminal_reason,
+    :request_dispatch_certainty,
+    :bypass_param_limits
+  ]
+
+  @doc """
+  Sets request context fields, named as the leaf base names them, wherever this build keeps
+  them: on the context itself in the leaf base, and the budget and decision fields in the
+  context's decision state in the branch. A later field replaces an earlier one, and a field
+  the context lacks is ignored, as `struct/2` does.
+  """
+  def put(ctx, fields) do
+    if branch?() do
+      {envelope, fields} = Keyword.pop_values(fields, :execution_envelope)
+      {decisions, fields} = Keyword.split(fields, @decision_fields)
+      ctx = Enum.reduce(envelope, ctx, &put_envelope(&2, &1))
+
+      ctx = Enum.reduce(decisions, ctx, &put_decision(&2, &1))
+
+      Enum.reduce(fields, ctx, fn {key, value}, ctx ->
+        if Map.has_key?(ctx, key), do: Map.put(ctx, key, value), else: ctx
+      end)
+    else
+      Enum.reduce(fields, ctx, fn {key, value}, ctx ->
+        if Map.has_key?(ctx, key) or not is_struct(ctx), do: Map.put(ctx, key, value), else: ctx
+      end)
+    end
+  end
+
+  @doc "Whether this build keeps the budget and decision fields in a decision state."
+  def branch?, do: Map.has_key?(%RequestContext{}, :request)
+
+  defp put_envelope(ctx, %Lasso.RPC.ExecutionEnvelope{} = envelope) do
+    request(ctx)
+    |> Map.put(:budget, Lasso.RPC.BudgetView.budget(envelope))
+    |> then(&Map.merge(ctx, %{request: &1, started_at_us: envelope.started_at_us}))
+  end
+
+  defp put_envelope(ctx, partial),
+    do: Map.put(ctx, :request, Map.put(request(ctx), :budget, partial))
+
+  # The branch counts the retry time from the millisecond the budget started in.
+  defp put_decision(ctx, {:budget_retry_at_ms, at_ms}) when is_integer(at_ms) do
+    since_start = at_ms - Integer.floor_div(ctx.started_at_us, 1_000)
+    Map.put(ctx, :request, Map.put(request(ctx), :budget_retry_at_ms, since_start))
+  end
+
+  defp put_decision(ctx, {key, value}),
+    do: Map.put(ctx, :request, Map.put(request(ctx), key, value))
+
+  defp request(ctx) do
+    case Map.get(ctx, :request) do
+      %{} = request -> request
+      nil -> LassoCore.Request.new(nil)
+    end
   end
 
   def success(shape), do: struct(Success, id: 1, jsonrpc: "2.0", result_shape: shape)

@@ -127,7 +127,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
           dispatch_certainty: certainty(fact),
           execution_safety: identity.execution_safety,
           ordinal: identity.dispatch_count,
-          request_nonce: bounded(ctx.execution_envelope.execution_nonce),
+          request_nonce: bounded(ctx.request.budget.execution_nonce),
           epoch: Keyword.get(opts, :epoch, 0),
           dispatched_at_ms: Keyword.get(opts, :dispatched_at_ms),
           origin_node: bounded(Keyword.get(opts, :origin_node, Atom.to_string(Node.self()))),

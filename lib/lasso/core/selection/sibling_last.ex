@@ -13,8 +13,14 @@ defmodule Lasso.RPC.Selection.SiblingLast do
     if capability_refusal?(outcome) or
          Keyword.get(evidence, :constraint_kind) in [:archival, :capability_refusal] do
       case ClaimAudit.vendor_group(channel) do
-        nil -> ctx
-        group -> %{ctx | refused_vendor_groups: Enum.uniq([group | ctx.refused_vendor_groups])}
+        nil ->
+          ctx
+
+        group ->
+          Lasso.RPC.RequestContext.update_request(
+            ctx,
+            &%{&1 | refused_vendor_groups: Enum.uniq([group | &1.refused_vendor_groups])}
+          )
       end
     else
       ctx

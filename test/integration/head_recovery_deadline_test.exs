@@ -109,7 +109,7 @@ defmodule Lasso.Integration.HeadRecoveryDeadlineTest do
     for {result, context, elapsed} <- results do
       assert result == "0x63"
       assert context.selected_provider.id == "healthy-behind"
-      assert context.execution_envelope.dispatch_count == 2
+      assert context.request.budget.dispatch_count == 2
       assert context.head_policy.evidence.minimum_height == 99
       assert context.head_policy.evidence.recovery_gap_blocks == 1
       assert elapsed <= 1_100

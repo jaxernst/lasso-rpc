@@ -122,9 +122,14 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert {:ok, response, ctx} = result
       Capacity.release(response, :test_complete)
       assert Enum.map(traffic, & &1.fleet) == [last.name]
-      assert ctx.execution_envelope.dispatch_count == 1
+      assert dispatch_count(ctx) == 1
     end)
   end
+
+  # The budget sits in the context's own field in base and in its decision state in the branch,
+  # and this file runs against both.
+  defp dispatch_count(%{request: %{budget: budget}}), do: budget.dispatch_count
+  defp dispatch_count(ctx), do: ctx.execution_envelope.dispatch_count
 
   defp head_policy_read(fun) do
     put_env(:claim_audit_mode, :on)

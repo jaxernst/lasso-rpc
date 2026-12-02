@@ -57,7 +57,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     learning = learning_rows(chain)
 
     assert {:error, %{code: -32_005}, first} = request(chain)
-    assert first.execution_envelope.dispatch_count == 3
+    assert first.request.budget.dispatch_count == 3
 
     for %{id: id} <- quotas do
       assert_receive {:quota_attempt, ^id}
@@ -69,7 +69,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert {:ok, _} = Response.Success.decode_result(response)
     assert next.executed_channel.provider_id == "healthy"
     assert next.executed_channel.route_generation == snapshot.generation
-    assert next.execution_envelope.dispatch_count == 1
+    assert next.request.budget.dispatch_count == 1
     refute_receive {:quota_attempt, _}, 0
     assert learning_rows(chain) == learning
 
@@ -81,7 +81,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert {:ok, _, published} = request(chain)
     assert published.executed_channel.provider_id == "healthy"
     assert published.executed_channel.route_generation == ahead
-    assert published.execution_envelope.dispatch_count == 1
+    assert published.request.budget.dispatch_count == 1
     refute_receive {:quota_attempt, _}, 0
   end
 
@@ -95,7 +95,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     ChainIdentity.record(ChainIdentity.capture(instance, snapshot), :rejected)
     assert {:error, _, denied} = request(chain, "identity")
-    assert denied.execution_envelope.dispatch_count == 0
+    assert denied.request.budget.dispatch_count == 0
     ChainIdentity.record(ChainIdentity.capture(instance, snapshot), :verified)
 
     assert {:ok, poller} =
@@ -120,7 +120,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     assert {:ok, _, allowed} = request(chain, "identity")
     assert allowed.executed_channel.route_generation == snapshot.generation
-    assert allowed.execution_envelope.dispatch_count == 1
+    assert allowed.request.budget.dispatch_count == 1
   end
 
   test "a paused quota attempt cannot cool down a retired and re-added instance", %{chain: chain} do
@@ -221,7 +221,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == []
     assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
     assert {:ok, _, served} = request(chain)
-    assert served.execution_envelope.dispatch_count == 1
+    assert served.request.budget.dispatch_count == 1
 
     # Also cover retirement between the writer's epoch check and ETS insertion.
     :ets.insert(
@@ -236,7 +236,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     assert %{rate_limited: false} = InstanceState.read_rate_limit(instance, :http)
     assert {:ok, _, still_served} = request(chain)
-    assert still_served.execution_envelope.dispatch_count == 1
+    assert still_served.request.budget.dispatch_count == 1
     assert :ok = InstanceState.record_rate_limit(instance, :http, 1_000, fresh.epoch)
     row = :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http})
 
@@ -315,7 +315,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     on_exit(fn -> :telemetry.detach(terminal_handler) end)
     assert {:error, error, ctx} = request(chain)
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     assert_receive {:terminal_cause, %{exhaustion_cause: :no_candidates}}, 5_000
 
     assert %Lasso.RPC.RequestTerminal.OrdinaryExhaustion{reason: :providers_exhausted} =
@@ -348,7 +348,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     on_exit(fn -> :telemetry.detach(handler) end)
     assert {:error, _, ctx} = request(chain)
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     assert_receive {:capture_failed, evidence}
     assert %{catalog_status: :unavailable, catalog_generation: nil} = evidence.capture_failure
     assert is_integer(evidence.capture_failure.config_generation)

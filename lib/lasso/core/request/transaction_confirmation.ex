@@ -43,7 +43,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   defp confirm_raw_transaction(
          {:error, %JError{category: :provider_error} = error,
           %{
-            execution_envelope: %{execution_safety: :raw_transaction_broadcast, dispatch_count: 0},
+            request: %{budget: %{execution_safety: :raw_transaction_broadcast, dispatch_count: 0}},
             routing_capture: {:ok, _, %{route: %{}}}
           } = ctx},
          _scope,
@@ -54,7 +54,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
   defp confirm_raw_transaction(
          {:error, %JError{category: :invalid_params} = error,
-          %{method: "eth_sendRawTransaction", execution_envelope: %{dispatch_count: 0}} = ctx},
+          %{method: "eth_sendRawTransaction", request: %{budget: %{dispatch_count: 0}}} = ctx},
          _scope,
          _guard,
          _callbacks
@@ -66,7 +66,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
           %{
             method: "eth_sendRawTransaction",
             routing_capture: {:ok, _, %{route: %{}}},
-            execution_envelope: %{dispatch_count: 0}
+            request: %{budget: %{dispatch_count: 0}}
           } = ctx},
          _scope,
          _guard,
@@ -86,8 +86,8 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     hash = TransactionOutcome.hash(ctx.params)
 
     broadcasts =
-      if Enum.any?(ctx.possible_broadcasts, &(&1 != ctx.terminal_attempt_channel)),
-        do: ctx.possible_broadcasts,
+      if Enum.any?(ctx.request.possible_broadcasts, &(&1 != ctx.terminal_attempt_channel)),
+        do: ctx.request.possible_broadcasts,
         else: []
 
     evidence =
@@ -124,7 +124,10 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
         ctx = ctx |> RequestContext.record_success(response) |> Map.put(:error, nil)
 
         {:ok, response,
-         %{ctx | terminal_reason: :transaction_found, public_response_attempt: nil}}
+         %{
+           RequestContext.put_terminal_reason(ctx, :transaction_found)
+           | public_response_attempt: nil
+         }}
 
       evidence == :unknown and broadcasts != [] ->
         Capacity.release(error, :transaction_indeterminate)
@@ -177,7 +180,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
           limit: 1,
           request_origin: :system,
           params: [hash],
-          deadline_us: ctx.execution_envelope.deadline_us
+          deadline_us: RequestContext.deadline_us(ctx)
         )
 
       routes ->
@@ -190,7 +193,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   defp lookup_transaction(nil, _hash, _ctx, _scope, _guard, _execute), do: :unknown
 
   defp lookup_transaction(channel, hash, ctx, scope, guard, execute) do
-    remaining = ExecutionEnvelope.remaining_ms(ctx.execution_envelope)
+    remaining = ExecutionEnvelope.remaining_ms(RequestContext.envelope(ctx))
 
     if remaining > 0 and ExecutionScope.caller_alive?(guard) do
       opts = %{
@@ -237,7 +240,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   defp transaction_error_hint(error, ctx) do
     transaction_provider_unavailable? =
       not is_nil(RequestContext.send_route_metadata(ctx)) and
-        ctx.execution_envelope.dispatch_count == 0 and
+        ctx.request.budget.dispatch_count == 0 and
         error.category == :provider_error
 
     error =

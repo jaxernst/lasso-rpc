@@ -88,7 +88,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
 
     assert {:ok, response, ctx} = request(chain)
     assert result(response) == "0x64"
-    assert ctx.execution_envelope.dispatch_count == 2
+    assert ctx.request.budget.dispatch_count == 2
     assert usable_successes(first_ctx) == 1
     assert usable_successes(ctx) == 1
     assert_receive {:head_request, "head-a", ["latest", false]}
@@ -107,9 +107,9 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
 
     assert {:error, %Error{category: :block_not_available, data: data}, ctx} = request(chain)
     assert data.minimum_height == 100
-    assert ctx.execution_envelope.dispatch_count == 3
+    assert ctx.request.budget.dispatch_count == 3
 
-    assert Enum.map(ctx.attempted_channels, & &1.channel.provider_id) ==
+    assert Enum.map(ctx.request.attempted_channels, & &1.channel.provider_id) ==
              ["head-1", "head-2", "head-3"]
 
     assert Enum.map(Observability.build_client_metadata(ctx).attempted_channels, fn attempt ->
@@ -278,7 +278,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
     send(provider, :release_head)
     assert {:ok, response, ctx} = Task.await(slow)
     assert result(response) == "0x64"
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     assert ctx.head_policy.evidence.block_number == "0x64"
 
     serve("slow-head", header(100))
@@ -314,7 +314,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
     serve("head", header(100))
     assert {:ok, response, ctx} = request(chain)
     assert result(response) == "0x64"
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     assert ctx.head_policy.evidence.recovery_gap_blocks == 900
 
     serve("head", header(99))
@@ -337,7 +337,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
     serve("behind", header(99))
     assert {:ok, response, ctx} = request(chain)
     assert result(response) == "0x63"
-    assert ctx.execution_envelope.dispatch_count == 2
+    assert ctx.request.budget.dispatch_count == 2
     assert ctx.head_policy.evidence.recovery_gap_blocks == 1
     assert_receive {:head_request, "ahead", ["latest", false]}
     assert_receive {:head_request, "behind", ["latest", false]}

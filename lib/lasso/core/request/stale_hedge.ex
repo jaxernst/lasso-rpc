@@ -66,7 +66,7 @@ defmodule Lasso.RPC.StaleHedge do
     key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
     with true <- ctx.opts.request_origin == :client,
-         true <- ctx.execution_envelope.execution_safety == :replay_safe,
+         true <- ctx.request.budget.execution_safety == :replay_safe,
          true <- elem(key, 3) in @hedged_families,
          false <- RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
          true <- claim(key) do
@@ -213,8 +213,8 @@ defmodule Lasso.RPC.StaleHedge do
     result
   end
 
-  defp dispatched?({_status, _response, %RequestContext{execution_envelope: envelope}}),
-    do: envelope.dispatch_count > 0
+  defp dispatched?({_status, _response, %RequestContext{request: %{budget: budget}}}),
+    do: budget.dispatch_count > 0
 
   defp dispatched?(_result), do: false
 end

@@ -39,7 +39,7 @@ defmodule Lasso.BlockPublication.Admission do
       {:error, :publication_changing} ->
         Handoff.await(
           key,
-          ctx.execution_envelope.deadline_us,
+          RequestContext.deadline_us(ctx),
           ExecutionScope.caller_monitor(caller_guard)
         )
 

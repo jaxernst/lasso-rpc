@@ -6,7 +6,7 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.{Facts, RoutingPlan, Selection.CandidateCursor}
+  alias Lasso.RPC.{Facts, RequestContext, RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Recovery
 
@@ -228,7 +228,7 @@ defmodule Lasso.RPC.MissingBlock do
         |> metadata(ctx.executed_channel)
         |> Map.merge(%{result: result, account_id: ctx.account_id})
 
-      envelope = ctx.execution_envelope
+      envelope = RequestContext.envelope(ctx)
 
       :telemetry.execute(
         [:lasso, :rpc, :missing_block, :final],

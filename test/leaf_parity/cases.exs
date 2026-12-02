@@ -17,6 +17,7 @@ defmodule LeafParity.Cases do
 
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, MethodRegistry}
+  alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{MissingBlock, NullRecovery, RequestPipeline}
 
   @modules [
@@ -108,6 +109,36 @@ defmodule LeafParity.Cases do
   @doc false
   def event(event, measurements, metadata, _config),
     do: Process.put(:leaf_events, [{event, measurements, metadata} | Process.get(:leaf_events)])
+
+  # The branch keeps the budget and decision fields in the context's decision state; they are
+  # compared where the leaf base keeps them.
+  defp normalize(%{__struct__: RequestContext, request: request, started_at_us: start} = ctx) do
+    {budget, decisions} =
+      case request do
+        %{budget: budget} = request -> {budget, Map.delete(request, :budget)}
+        nil -> {nil, Map.delete(LassoCore.Request.new(nil), :budget)}
+      end
+
+    decisions =
+      case decisions do
+        %{budget_retry_at_ms: at_ms} when is_integer(at_ms) ->
+          %{decisions | budget_retry_at_ms: at_ms + Integer.floor_div(start, 1_000)}
+
+        decisions ->
+          decisions
+      end
+
+    envelope =
+      if is_map(budget) and is_integer(start),
+        do: Lasso.RPC.BudgetView.envelope(ctx.request_id, start, budget),
+        else: budget
+
+    ctx
+    |> Map.drop([:request, :started_at_us])
+    |> Map.merge(decisions)
+    |> Map.put(:execution_envelope, envelope)
+    |> normalize()
+  end
 
   # An envelope's nonce is drawn per build; references and processes differ per VM.
   defp normalize(%{execution_nonce: _} = map),
@@ -697,17 +728,16 @@ defmodule LeafParity.Cases do
     ]
 
     state = fn error, deadline ->
-      %{
-        context("eth_getBalance")
-        | claim_audit:
-            struct(ClaimAudit.State,
-              original_error: error,
-              original_channel: channel(),
-              original_fact: hd(application),
-              dispatch_limit: 3
-            ),
-          execution_envelope: %{envelope("eth_getBalance") | deadline_us: deadline}
-      }
+      context("eth_getBalance",
+        claim_audit:
+          struct(ClaimAudit.State,
+            original_error: error,
+            original_channel: channel(),
+            original_fact: hd(application),
+            dispatch_limit: 3
+          ),
+        execution_envelope: %{envelope("eth_getBalance") | deadline_us: deadline}
+      )
     end
 
     settle =
@@ -763,7 +793,7 @@ defmodule LeafParity.Cases do
       {{ClaimAudit, :finish_failure, 2}, settle,
        fn {error, deadline, reason, given} ->
          ClaimAudit.finish_failure(
-           %{state.(error, deadline) | terminal_reason: reason},
+           LeafParity.Inputs.put(state.(error, deadline), terminal_reason: reason),
            given || JError.new(-32_000, "x")
          )
        end},
@@ -1139,8 +1169,7 @@ defmodule LeafParity.Cases do
         context("eth_sendRawTransaction", terminal_reason: :dispatch_budget_exhausted)
       ]
 
-    terminal_contexts =
-      terminal_contexts ++ Enum.map(terminal_contexts, &Map.from_struct/1) ++ [%{}, nil]
+    terminal_contexts = terminal_contexts ++ Enum.map(terminal_contexts, &Map.from_struct/1)
 
     [
       {{RequestPipeline, :leaf_exhaustion_error, 1}, choice_contexts,
@@ -1181,7 +1210,9 @@ defmodule LeafParity.Cases do
            extra <- [%{}, %{block_facts: %{resource: :state, block: {:number, 1}}}],
            outcome <- [nil, %{}],
            do:
-             {:partial, Map.put(extra, :execution_envelope, %{execution_safety: safety}), outcome}
+             {:partial,
+              LeafParity.Inputs.put(extra, execution_envelope: %{execution_safety: safety}),
+              outcome}
          ),
        fn
          # Requests and outcomes missing what a decision never reaches.

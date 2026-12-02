@@ -112,13 +112,12 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @spec start(map(), map(), map(), ExecutionScope.CallerGuard.t() | nil) ::
           {:ok, map()} | {:error, :extra_send_spent}
   def start(ctx, outcome, channel, caller_guard) do
-    case ExecutionEnvelope.spend_extra_send(ctx.execution_envelope) do
+    case ExecutionEnvelope.spend_extra_send(RequestContext.envelope(ctx)) do
       {:ok, envelope} ->
         {:ok,
          %{
-           ctx
-           | execution_envelope: envelope,
-             claim_audit: %State{
+           RequestContext.put_envelope(ctx, envelope)
+           | claim_audit: %State{
                original_error: error(outcome),
                original_channel:
                  RequestContext.set_executed_channel(ctx, channel).executed_channel,
@@ -138,12 +137,13 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @doc "Caps fallback dispatches; the envelope alone tracks the shared extra-send allowance."
   @spec preserve_budget(map()) :: map()
   def preserve_budget(
-        %{claim_audit: %State{dispatch_limit: limit}, execution_envelope: envelope} = ctx
+        %{claim_audit: %State{dispatch_limit: limit}, request: %{budget: budget}} = ctx
       ),
-      do: %{
-        ctx
-        | execution_envelope: %{envelope | dispatch_limit: min(envelope.dispatch_limit, limit)}
-      }
+      do:
+        RequestContext.update_request(
+          ctx,
+          &%{&1 | budget: %{budget | dispatch_limit: min(budget.dispatch_limit, limit)}}
+        )
 
   def preserve_budget(ctx), do: ctx
 
@@ -231,9 +231,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @spec finish_failure(map(), JError.t()) :: {map(), JError.t()}
   def finish_failure(%{claim_audit: %State{original_error: %JError{}} = state} = ctx, error) do
     {ctx, error} =
-      if ctx.terminal_reason != :caller_abandoned and error.category != :cancelled and
-           System.monotonic_time(:microsecond) >= ctx.execution_envelope.deadline_us do
-        {%{ctx | terminal_reason: :deadline_exhausted},
+      if RequestContext.terminal_reason(ctx) != :caller_abandoned and
+           error.category != :cancelled and
+           System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) do
+        {RequestContext.put_terminal_reason(ctx, :deadline_exhausted),
          JError.new(-32_000, "Request deadline exhausted",
            category: :timeout,
            retriable?: false,
@@ -244,7 +245,8 @@ defmodule Lasso.Core.Support.ClaimAudit do
       end
 
     {ctx, selected, outcome} =
-      if Claim.settlement(ctx.terminal_reason, error.category) == :local_terminal do
+      if Claim.settlement(RequestContext.terminal_reason(ctx), error.category) ==
+           :local_terminal do
         Capacity.release(state.original_error, :claim_audit_local_terminal)
         {%{ctx | public_response_attempt: nil}, error, :local_terminal}
       else
@@ -293,7 +295,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
     :telemetry.execute(
       [:lasso, :rpc, :claim_audit, :census],
-      %{count: 1, remaining_ms: ExecutionEnvelope.remaining_ms(ctx.execution_envelope)},
+      %{count: 1, remaining_ms: ExecutionEnvelope.remaining_ms(RequestContext.envelope(ctx))},
       %{
         mode: mode,
         profile: channel.profile,

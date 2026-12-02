@@ -76,7 +76,7 @@ defmodule Lasso.TracingIntegrationTest do
                timeout_ms: 1_000
              })
 
-    assert ctx.retries == 1
+    assert ctx.request.retries == 1
     :otel_tracer_provider.force_flush()
 
     records = completed(3)

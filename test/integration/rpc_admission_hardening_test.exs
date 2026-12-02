@@ -27,7 +27,7 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
 
     for strategy <- @strategies, {method, params} <- @reads do
       assert {:ok, _result, ctx} = execute(chain, method, params, strategy)
-      assert ctx.execution_envelope.dispatch_count == 1
+      assert ctx.request.budget.dispatch_count == 1
       assert ctx.executed_channel.provider_id in ["primary", "backup"]
     end
   end
@@ -66,7 +66,7 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
       refute error.retriable?
       refute error.breaker_penalty?
       refute Map.has_key?(error.data, :retry_after_ms)
-      assert ctx.attempted_channels == []
+      assert ctx.request.attempted_channels == []
 
       assert %{
                "jsonrpc" => "2.0",

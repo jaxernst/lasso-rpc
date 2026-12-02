@@ -139,8 +139,8 @@ defmodule Lasso.RPC.RequestPipelineTest do
         })
 
       ctx = extract_context(result)
-      assert is_integer(ctx.retries)
-      assert ctx.retries >= 0
+      assert is_integer(ctx.request.retries)
+      assert ctx.request.retries >= 0
     end
 
     test "retains bounded request metadata and releases execution payloads" do
@@ -235,8 +235,8 @@ defmodule Lasso.RPC.RequestPipelineTest do
                  timeout_ms: 100
                })
 
-      assert ctx.execution_envelope.candidate_admission_count == 0
-      assert ctx.execution_envelope.dispatch_count == 0
+      assert ctx.request.budget.candidate_admission_count == 0
+      assert ctx.request.budget.dispatch_count == 0
       assert ctx.prepared_request == nil
       assert ctx.rpc_request == nil
     end
@@ -255,10 +255,9 @@ defmodule Lasso.RPC.RequestPipelineTest do
         )
 
       ctx = %{
-        ctx
+        RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
         | terminal_attempt_fact: prior,
-          terminal_attempt_projection: ExecutionProjector.project(prior),
-          request_dispatch_certainty: :dispatched
+          terminal_attempt_projection: ExecutionProjector.project(prior)
       }
 
       public_error =
@@ -285,10 +284,9 @@ defmodule Lasso.RPC.RequestPipelineTest do
         )
 
       ctx = %{
-        ctx
+        RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
         | terminal_attempt_fact: prior,
-          terminal_attempt_projection: ExecutionProjector.project(prior),
-          request_dispatch_certainty: :dispatched
+          terminal_attempt_projection: ExecutionProjector.project(prior)
       }
 
       public_error =
@@ -307,7 +305,12 @@ defmodule Lasso.RPC.RequestPipelineTest do
     test "only the response returned to the client is embedded" do
       ctx = terminal_context(2, 2, nil)
       final = AttemptTerminal.Response.new(attempt_identity(ctx, 2, 2), :success, 10)
-      ctx = %{ctx | public_response_attempt: final, request_dispatch_certainty: :dispatched}
+
+      ctx =
+        %{
+          RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
+          | public_response_attempt: final
+        }
 
       assert %RequestTerminal.UpstreamResponse{
                attempt: ^final,
@@ -571,8 +574,8 @@ defmodule Lasso.RPC.RequestPipelineTest do
         })
 
       ctx = extract_context(result)
-      assert is_integer(ctx.retries)
-      assert ctx.retries >= 0
+      assert is_integer(ctx.request.retries)
+      assert ctx.request.retries >= 0
     end
   end
 
@@ -910,13 +913,17 @@ defmodule Lasso.RPC.RequestPipelineTest do
     rpc_request = %{"jsonrpc" => "2.0", "method" => "eth_blockNumber", "params" => [], "id" => 1}
     ctx = RequestContext.set_execution_params(ctx, rpc_request, 100, opts)
 
-    envelope = %{
-      ctx.execution_envelope
-      | candidate_admission_count: candidate_count,
-        dispatch_count: dispatch_count
-    }
-
-    %{ctx | execution_envelope: envelope, terminal_reason: terminal_reason}
+    RequestContext.update_request(ctx, fn request ->
+      %{
+        request
+        | budget: %{
+            request.budget
+            | candidate_admission_count: candidate_count,
+              dispatch_count: dispatch_count
+          },
+          terminal_reason: terminal_reason
+      }
+    end)
   end
 
   defp attempt_identity(ctx, candidate_count, dispatch_count) do
@@ -930,10 +937,10 @@ defmodule Lasso.RPC.RequestPipelineTest do
       route_generation: Lasso.Config.ConfigStore.route_generation(),
       circuit_scope: :broad,
       circuit_epoch: 1,
-      execution_safety: ctx.execution_envelope.execution_safety,
+      execution_safety: ctx.request.budget.execution_safety,
       routing_intent: Atom.to_string(ctx.opts.strategy),
       workload_key: "client",
-      request_budget_ms: ctx.execution_envelope.original_timeout_ms,
+      request_budget_ms: ctx.request.budget.original_timeout_ms,
       candidate_admission_count: candidate_count,
       dispatch_count: dispatch_count
     )

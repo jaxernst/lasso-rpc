@@ -15,6 +15,7 @@ defmodule Lasso.RPC.RequestContext do
   alias Lasso.RPC.{
     AttemptTerminal,
     BoundedIdentifier,
+    BudgetView,
     Channel,
     ExecutionEnvelope,
     PreparedRequest,
@@ -22,6 +23,8 @@ defmodule Lasso.RPC.RequestContext do
     Response,
     Selection
   }
+
+  alias LassoCore.Request
 
   @type channel_identity :: %{
           profile: binary(),
@@ -59,26 +62,14 @@ defmodule Lasso.RPC.RequestContext do
           fallback_depth: non_neg_integer(),
           fallback_reason: atom() | nil,
           visited_profiles: %{optional(String.t()) => true},
-          attempted_instance_transports: %{
-            optional({String.t(), :http | :ws}) => true
-          },
-          phase_attempt_count: non_neg_integer(),
           candidate_providers: [String.t()],
           selected_provider: %{id: String.t(), protocol: :http | :ws} | nil,
           selection_reason: String.t() | nil,
           selection_latency_ms: float() | nil,
-          retries: non_neg_integer(),
           circuit_breaker_state: :open | :half_open | :closed | nil,
-          # Track repeated error categories to detect universal failures
-          repeated_error_categories: %{atom() => non_neg_integer()},
 
           # Channel execution tracking (for observability without polluting return types)
           executed_channel: channel_identity() | nil,
-          attempted_channels: [channel_attempt()],
-          # Signed-transaction sends that got no recognized answer, so they may
-          # have broadcast the transaction.
-          possible_broadcasts: [channel_identity()],
-          refused_vendor_groups: [atom()],
           # Full error retained for a terminal upstream answer.
           last_attempt_error: JError.t() | nil,
           # An upstream's eth_getLogs range or result limit. Other upstreams may
@@ -123,24 +114,21 @@ defmodule Lasso.RPC.RequestContext do
           prepared_request: PreparedRequest.t() | nil,
           head_policy: map() | nil,
           timeout_ms: timeout() | nil,
-          execution_envelope: ExecutionEnvelope.t() | nil,
+          # The monotonic microsecond the request's budget counts from.
+          started_at_us: integer() | nil,
+          # The budget and what the attempts have established; see `LassoCore.Request`.
+          request: LassoCore.Request.t() | nil,
           opts: RequestOptions.t() | nil,
           terminal_attempt_fact: struct() | nil,
           terminal_attempt_channel: channel_identity() | nil,
           terminal_attempt_projection: struct() | nil,
-          public_response_attempt: struct() | nil,
-          request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
-          terminal_reason: atom() | nil,
-
-          # Set when declared parameter limits eliminate every candidate so the
-          # safety retry dispatches instead of failing the request outright.
-          bypass_param_limits: boolean()
+          public_response_attempt: struct() | nil
         }
 
   @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
   @spec send_route_metadata(t()) :: map() | nil
   def send_route_metadata(
-        %{execution_envelope: %{execution_safety: :raw_transaction_broadcast}} = ctx
+        %{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}} = ctx
       ),
       do: Selection.route_metadata(ctx.routing_capture)
 
@@ -169,22 +157,12 @@ defmodule Lasso.RPC.RequestContext do
             fallback_depth: 0,
             fallback_reason: nil,
             visited_profiles: %{},
-            attempted_instance_transports: %{},
-            phase_attempt_count: 0,
             candidate_providers: [],
             selected_provider: nil,
             selection_reason: nil,
             selection_latency_ms: nil,
-            retries: 0,
             circuit_breaker_state: nil,
-            repeated_error_categories: %{},
             executed_channel: nil,
-            attempted_channels: [],
-            possible_broadcasts: [],
-            budget_refusals: [],
-            budget_retry_at_ms: nil,
-            non_budget_attempts: 0,
-            refused_vendor_groups: [],
             last_attempt_error: nil,
             log_range_error: nil,
             claim_audit: nil,
@@ -213,15 +191,13 @@ defmodule Lasso.RPC.RequestContext do
             prepared_request: nil,
             head_policy: nil,
             timeout_ms: nil,
-            execution_envelope: nil,
+            started_at_us: nil,
+            request: nil,
             opts: nil,
             terminal_attempt_fact: nil,
             terminal_attempt_channel: nil,
             terminal_attempt_projection: nil,
-            public_response_attempt: nil,
-            request_dispatch_certainty: :not_dispatched,
-            terminal_reason: nil,
-            bypass_param_limits: false
+            public_response_attempt: nil
 
   @doc """
   Creates a new request context with request_id and start_time.
@@ -283,11 +259,49 @@ defmodule Lasso.RPC.RequestContext do
         fallback_depth: ctx.fallback_depth + 1,
         fallback_reason: reason,
         visited_profiles: Map.put(ctx.visited_profiles, profile, true),
-        phase_attempt_count: 0,
-        bypass_param_limits: false,
-        execution_envelope: ExecutionEnvelope.enter_fallback_phase(ctx.execution_envelope)
+        request: Request.enter_fallback_phase(ctx.request)
     }
   end
+
+  @doc """
+  The request's budget as an envelope of absolute monotonic times, for the shell code that
+  reads or replaces it.
+  """
+  @spec envelope(t()) :: ExecutionEnvelope.t()
+  def envelope(%__MODULE__{request_id: id, started_at_us: started_at_us, request: request}),
+    do: BudgetView.envelope(id, started_at_us, request.budget)
+
+  @doc "Replaces the request's budget with `envelope`'s."
+  @spec put_envelope(t(), ExecutionEnvelope.t()) :: t()
+  def put_envelope(%__MODULE__{request: request} = ctx, %ExecutionEnvelope{} = envelope),
+    do: %{ctx | request: %{request | budget: BudgetView.budget(envelope)}}
+
+  @doc "The request's absolute monotonic deadline in microseconds."
+  @spec deadline_us(t()) :: integer()
+  def deadline_us(%__MODULE__{started_at_us: started_at_us, request: request}),
+    do: started_at_us + request.budget.deadline_us
+
+  @doc """
+  Whole monotonic milliseconds since the millisecond the request's budget started in, the
+  count `LassoCore.Request` keeps its retry time in.
+  """
+  @spec elapsed_ms(t()) :: integer()
+  def elapsed_ms(%__MODULE__{started_at_us: started_at_us}),
+    do: System.monotonic_time(:millisecond) - Integer.floor_div(started_at_us, 1_000)
+
+  @doc "Why the request's latest selection or attempt ended, if it has said."
+  @spec terminal_reason(t()) :: atom() | nil
+  def terminal_reason(%__MODULE__{request: request}), do: request.terminal_reason
+
+  @doc "Records why the request's latest selection or attempt ended."
+  @spec put_terminal_reason(t(), atom() | nil) :: t()
+  def put_terminal_reason(%__MODULE__{request: request} = ctx, reason),
+    do: %{ctx | request: %{request | terminal_reason: reason}}
+
+  @doc "Applies `fun` to the request's decision state."
+  @spec update_request(t(), (Request.t() -> Request.t())) :: t()
+  def update_request(%__MODULE__{request: request} = ctx, fun),
+    do: %{ctx | request: fun.(request)}
 
   @doc "Stores the prepared request while keeping it eligible for explicit release at closure."
   @spec set_prepared_request(t(), PreparedRequest.t()) :: t()
@@ -347,9 +361,9 @@ defmodule Lasso.RPC.RequestContext do
     routing_profile = ctx.routing_profile || opts.profile
 
     envelope =
-      case ctx.execution_envelope do
-        %ExecutionEnvelope{} = envelope ->
-          ExecutionEnvelope.cap_deadline(envelope, deadline_us)
+      case ctx.request do
+        %{budget: _} ->
+          ExecutionEnvelope.cap_deadline(envelope(ctx), deadline_us)
 
         nil ->
           ExecutionEnvelope.new(ctx.request_id, ctx.method, timeout_ms,
@@ -357,6 +371,12 @@ defmodule Lasso.RPC.RequestContext do
             started_at_us: ctx.start_time || System.monotonic_time(:microsecond),
             deadline_us: deadline_us
           )
+      end
+
+    request =
+      case ctx.request do
+        %{} = request -> %{request | budget: BudgetView.budget(envelope)}
+        nil -> Request.new(BudgetView.budget(envelope))
       end
 
     %{
@@ -369,7 +389,8 @@ defmodule Lasso.RPC.RequestContext do
         effective_profile: ctx.effective_profile || routing_profile,
         routing_profile: routing_profile,
         visited_profiles: Map.put(ctx.visited_profiles, routing_profile, true),
-        execution_envelope: envelope
+        started_at_us: envelope.started_at_us,
+        request: request
     }
   end
 
@@ -537,9 +558,8 @@ defmodule Lasso.RPC.RequestContext do
   Increment retry counter.
   """
   @spec increment_retries(t()) :: t()
-  def increment_retries(%__MODULE__{} = ctx) do
-    %{ctx | retries: ctx.retries + 1}
-  end
+  def increment_retries(%__MODULE__{} = ctx),
+    do: update_request(ctx, &Request.increment_retries/1)
 
   @doc """
   Track an error category to detect repeated failures across providers.
@@ -549,18 +569,15 @@ defmodule Lasso.RPC.RequestContext do
   provider-specific issue.
   """
   @spec track_error_category(t(), atom()) :: t()
-  def track_error_category(%__MODULE__{} = ctx, category) when is_atom(category) do
-    count = Map.get(ctx.repeated_error_categories, category, 0) + 1
-    %{ctx | repeated_error_categories: Map.put(ctx.repeated_error_categories, category, count)}
-  end
+  def track_error_category(%__MODULE__{} = ctx, category) when is_atom(category),
+    do: update_request(ctx, &Request.track_error_category(&1, category))
 
   @doc """
   Get the count for a specific error category.
   """
   @spec get_error_category_count(t(), atom()) :: non_neg_integer()
-  def get_error_category_count(%__MODULE__{} = ctx, category) when is_atom(category) do
-    Map.get(ctx.repeated_error_categories, category, 0)
-  end
+  def get_error_category_count(%__MODULE__{} = ctx, category) when is_atom(category),
+    do: Request.error_category_count(ctx.request, category)
 
   @doc """
   Records the channel that successfully executed the request.
@@ -584,7 +601,8 @@ defmodule Lasso.RPC.RequestContext do
   can differ from `selected_provider` when a later choice was never sent.
   """
   @spec last_dispatched_attempt(t()) :: channel_attempt() | nil
-  def last_dispatched_attempt(%__MODULE__{attempted_channels: attempts}), do: List.last(attempts)
+  def last_dispatched_attempt(%__MODULE__{request: request}),
+    do: List.last(request.attempted_channels)
 
   @doc "Keeps the terminal fact and its channel together across later selection phases."
   @spec record_terminal_attempt(t(), Channel.t(), struct()) :: t()
@@ -595,7 +613,7 @@ defmodule Lasso.RPC.RequestContext do
   @doc "Records a send that may have broadcast a signed transaction without saying so."
   @spec record_possible_broadcast(t(), Channel.t()) :: t()
   def record_possible_broadcast(%__MODULE__{} = ctx, %Channel{} = channel),
-    do: %{ctx | possible_broadcasts: ctx.possible_broadcasts ++ [channel_identity(channel)]}
+    do: update_request(ctx, &Request.record_possible_broadcast(&1, channel_identity(channel)))
 
   @doc """
   Names the latest upstream response and its profile as the public answer, leaving the request's own
@@ -607,7 +625,7 @@ defmodule Lasso.RPC.RequestContext do
         %__MODULE__{
           terminal_attempt_fact: %AttemptTerminal.Response{identity: identity} = fact,
           terminal_attempt_channel: %{provider_id: provider_id, transport: transport} = channel,
-          execution_envelope: envelope
+          request: %{budget: envelope}
         } = ctx
       ) do
     if identity.candidate_admission_count <= envelope.candidate_admission_count and
@@ -646,13 +664,11 @@ defmodule Lasso.RPC.RequestContext do
       exhaustion_category: exhaustion_category || exhaustion_category(ctx.method, error, category)
     }
 
-    ctx
-    |> mark_channel_attempted(channel)
-    |> Map.update!(:attempted_channels, &(&1 ++ [attempt]))
-    |> Map.put(
-      :last_attempt_error,
-      JError.from(error, provider_id: channel.provider_id, transport: channel.transport)
-    )
+    %{
+      update_request(ctx, &Request.record_attempt(&1, route(channel), attempt))
+      | last_attempt_error:
+          JError.from(error, provider_id: channel.provider_id, transport: channel.transport)
+    }
   end
 
   @doc """
@@ -668,39 +684,27 @@ defmodule Lasso.RPC.RequestContext do
       code: nil
     }
 
-    ctx
-    |> mark_channel_attempted(channel)
-    |> Map.update!(:attempted_channels, &(&1 ++ [attempt]))
+    update_request(ctx, &Request.record_attempt(&1, route(channel), attempt))
   end
 
   @doc "Records a physical instance and transport in the bounded request history."
   @spec mark_channel_attempted(t(), Channel.t()) :: t()
-  def mark_channel_attempted(%__MODULE__{} = ctx, %Channel{} = channel) do
-    attempted =
-      case channel.instance_id do
-        instance_id when is_binary(instance_id) ->
-          Map.put(ctx.attempted_instance_transports, {instance_id, channel.transport}, true)
-
-        _other ->
-          ctx.attempted_instance_transports
-      end
-
-    %{
-      ctx
-      | attempted_instance_transports: attempted,
-        phase_attempt_count: ctx.phase_attempt_count + 1
-    }
-  end
+  def mark_channel_attempted(%__MODULE__{} = ctx, %Channel{} = channel),
+    do: update_request(ctx, &Request.mark_attempted(&1, route(channel)))
 
   @doc "Reports whether a physical instance and transport were already attempted."
   @spec attempted_instance?(t(), String.t() | nil, :http | :ws) :: boolean()
   def attempted_instance?(%__MODULE__{}, nil, _transport), do: false
 
-  def attempted_instance?(%__MODULE__{} = ctx, instance_id, transport) do
-    Map.has_key?(ctx.attempted_instance_transports, {instance_id, transport})
-  end
+  def attempted_instance?(%__MODULE__{} = ctx, instance_id, transport),
+    do: Request.attempted?(ctx.request, {instance_id, transport})
 
   # Private helpers
+
+  defp route(%Channel{instance_id: id, transport: transport}) when is_binary(id),
+    do: {:some, {id, transport}}
+
+  defp route(%Channel{}), do: :none
 
   defp bounded_request_id(nil), do: generate_request_id()
 

@@ -64,7 +64,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Ending, ErrorChoice}
+  alias LassoCore.{Budget, Ending, ErrorChoice}
 
   require LassoCore.ErrorChoice
 
@@ -205,7 +205,7 @@ defmodule Lasso.RPC.RequestPipeline do
     get_provider_channels(
       route.provider_id,
       route.transport,
-      ctx.execution_envelope.deadline_us,
+      RequestContext.deadline_us(ctx),
       ctx.routing_capture
     )
     |> List.first()
@@ -285,7 +285,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
   defp capture_routing(
-         %{routing_capture: nil, execution_envelope: %{execution_safety: class}} = ctx
+         %{routing_capture: nil, request: %{budget: %{execution_safety: class}}} = ctx
        ) do
     capture =
       ctx.routing_profile
@@ -499,10 +499,10 @@ defmodule Lasso.RPC.RequestPipeline do
             transport: opts.transport || :both,
             limit: @max_channel_candidates,
             attempted_instances:
-              Enum.map(Map.keys(ctx.attempted_instance_transports), &elem(&1, 0)),
+              Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
             params: params,
             request_origin: opts.request_origin,
-            deadline_us: ctx.execution_envelope.deadline_us
+            deadline_us: RequestContext.deadline_us(ctx)
           ]
       )
     end
@@ -513,7 +513,7 @@ defmodule Lasso.RPC.RequestPipeline do
        ) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
       {method, params} = HeadPolicy.selection_request(ctx)
-      deadline_us = ctx.execution_envelope.deadline_us
+      deadline_us = RequestContext.deadline_us(ctx)
 
       primary_channels =
         get_provider_channels(
@@ -538,7 +538,7 @@ defmodule Lasso.RPC.RequestPipeline do
                 request_origin: opts.request_origin,
                 limit: @max_channel_candidates,
                 attempted_instances:
-                  Enum.map(Map.keys(ctx.attempted_instance_transports), &elem(&1, 0)),
+                  Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
                 deadline_us: deadline_us,
                 params: params
               ]
@@ -603,7 +603,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard) do
-    if ctx.phase_attempt_count == 0 do
+    if ctx.request.phase_attempt_count == 0 do
       retry_param_rejected(param_rejected, ctx, caller_guard)
     else
       exhausted(ctx, caller_guard)
@@ -615,7 +615,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp do_attempt_channels(
          [%Channel{} = channel | rest],
-         %{bypass_param_limits: true} = ctx,
+         %{request: %{bypass_param_limits: true}} = ctx,
          _acc,
          caller_guard
        ) do
@@ -629,14 +629,19 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp do_attempt_channels(
          [%Channel{} = channel],
-         %{bypass_param_limits: true} = ctx,
+         %{request: %{bypass_param_limits: true}} = ctx,
          _acc,
          caller_guard,
          rest
        ) do
-    case ExecutionEnvelope.admit_candidate(ctx.execution_envelope) do
+    case ExecutionEnvelope.admit_candidate(RequestContext.envelope(ctx)) do
       {:ok, envelope} ->
-        execute_on_channel(channel, rest, %{ctx | execution_envelope: envelope}, caller_guard)
+        execute_on_channel(
+          channel,
+          rest,
+          RequestContext.put_envelope(ctx, envelope),
+          caller_guard
+        )
 
       {:error, reason} ->
         finalize_bounded_error(ctx, reason)
@@ -670,9 +675,9 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp admit_channel(channel, rest, ctx, param_rejected, caller_guard) do
-    case ExecutionEnvelope.admit_candidate(ctx.execution_envelope) do
+    case ExecutionEnvelope.admit_candidate(RequestContext.envelope(ctx)) do
       {:ok, envelope} ->
-        ctx = %{ctx | execution_envelope: envelope}
+        ctx = RequestContext.put_envelope(ctx, envelope)
         %{"method" => method, "params" => params} = ctx.rpc_request
 
         case AdapterFilter.validate_params(channel, method, params) do
@@ -695,13 +700,13 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp order_siblings(source, %{refused_vendor_groups: []}), do: source
+  defp order_siblings(source, %{request: %{refused_vendor_groups: []}}), do: source
 
-  defp order_siblings(source, %{execution_envelope: envelope})
-       when envelope.dispatch_limit - envelope.dispatch_count < 2,
+  defp order_siblings(source, %{request: %{budget: budget}})
+       when budget.dispatch_limit - budget.dispatch_count < 2,
        do: source
 
-  defp order_siblings(%CandidateCursor{} = cursor, %{refused_vendor_groups: groups}),
+  defp order_siblings(%CandidateCursor{} = cursor, %{request: %{refused_vendor_groups: groups}}),
     do: CandidateCursor.sibling_last(cursor, groups)
 
   defp order_siblings(source, _groups), do: source
@@ -756,7 +761,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
         ctx =
           if terminal == :stale,
-            do: %{ctx | terminal_reason: :routing_configuration_changed},
+            do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed),
             else: ctx
 
         {nil, remaining, ctx}
@@ -798,7 +803,12 @@ defmodule Lasso.RPC.RequestPipeline do
       candidates: length(channels)
     )
 
-    attempt_channels(channels, %{ctx | bypass_param_limits: true}, [], caller_guard)
+    attempt_channels(
+      channels,
+      RequestContext.update_request(ctx, &%{&1 | bypass_param_limits: true}),
+      [],
+      caller_guard
+    )
   end
 
   defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),
@@ -809,7 +819,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {reason, jerr} = exhaustion_error(ctx)
 
-    finalize_profile_exhaustion(%{ctx | terminal_reason: ctx.terminal_reason || reason}, jerr)
+    finalize_profile_exhaustion(
+      RequestContext.put_terminal_reason(ctx, RequestContext.terminal_reason(ctx) || reason),
+      jerr
+    )
   end
 
   defp exhaustion_error(ctx) do
@@ -832,7 +845,7 @@ defmodule Lasso.RPC.RequestPipeline do
        when is_binary(instance_id) do
     breaker_id = {instance_id, channel.transport}
 
-    case CircuitBreaker.admit(breaker_id, ctx.execution_envelope.deadline_us) do
+    case CircuitBreaker.admit(breaker_id, RequestContext.deadline_us(ctx)) do
       {:ok, receipt} ->
         admit_chain_identity(
           channel,
@@ -882,7 +895,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
         attempt_channels(
           rest_channels,
-          %{ctx | terminal_reason: :chain_identity_rejected},
+          RequestContext.put_terminal_reason(ctx, :chain_identity_rejected),
           [],
           caller_guard
         )
@@ -941,7 +954,7 @@ defmodule Lasso.RPC.RequestPipeline do
          reserved_at_us
        ) do
     case ExecutionEnvelope.reserve_dispatch(
-           ctx.execution_envelope,
+           RequestContext.envelope(ctx),
            instance_id,
            channel.transport,
            reserved_at_us,
@@ -955,7 +968,7 @@ defmodule Lasso.RPC.RequestPipeline do
           channel,
           instance_id,
           rest_channels,
-          %{ctx | execution_envelope: envelope},
+          RequestContext.put_envelope(ctx, envelope),
           receipt,
           allocated_deadline_us,
           caller_guard
@@ -1175,12 +1188,16 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp handle_activation_failure(channel, instance_id, rest_channels, ctx, caller_guard) do
     envelope =
-      ExecutionEnvelope.release_dispatch(ctx.execution_envelope, instance_id, channel.transport)
+      ExecutionEnvelope.release_dispatch(
+        RequestContext.envelope(ctx),
+        instance_id,
+        channel.transport
+      )
 
     ctx =
       ctx
-      |> Map.put(:execution_envelope, envelope)
-      |> Map.put(:terminal_reason, :breaker_receipt_stale)
+      |> RequestContext.put_envelope(envelope)
+      |> RequestContext.put_terminal_reason(:breaker_receipt_stale)
       |> RequestContext.increment_retries()
 
     attempt_channels(rest_channels, ctx, [], caller_guard)
@@ -1200,13 +1217,13 @@ defmodule Lasso.RPC.RequestPipeline do
          :dispatch_budget_exhausted,
          _caller_guard
        ) do
-    ctx = %{ctx | terminal_reason: :dispatch_budget_exhausted}
+    ctx = RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)
 
     finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
   end
 
   defp handle_dispatch_rejection(_rest_channels, ctx, reason, _caller_guard),
-    do: finalize_bounded_error(%{ctx | terminal_reason: reason}, reason)
+    do: finalize_bounded_error(RequestContext.put_terminal_reason(ctx, reason), reason)
 
   defp handle_breaker_rejection(channel, rest_channels, ctx, reason, caller_guard)
        when reason in [:circuit_open, :half_open_busy] do
@@ -1229,7 +1246,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     attempt_channels(
       rest_channels,
-      %{ctx | terminal_reason: :breaker_admission_timeout},
+      RequestContext.put_terminal_reason(ctx, :breaker_admission_timeout),
       [],
       caller_guard
     )
@@ -1257,14 +1274,14 @@ defmodule Lasso.RPC.RequestPipeline do
 
     attempt_channels(
       rest_channels,
-      %{ctx | terminal_reason: :breaker_unavailable},
+      RequestContext.put_terminal_reason(ctx, :breaker_unavailable),
       [],
       caller_guard
     )
   end
 
   defp attempt_identity(channel, instance_id, ctx, receipt) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     AttemptIdentity.new_runtime(%{
       request_id: ctx.request_id,
@@ -1291,37 +1308,36 @@ defmodule Lasso.RPC.RequestPipeline do
     if match?(%AttemptTerminal.Response{kind: :success}, outcome.fact),
       do: CredentialHealth.observe_success(instance_id)
 
-    certainty = strongest_certainty(ctx.request_dispatch_certainty, fact_certainty(outcome.fact))
+    certainty =
+      strongest_certainty(ctx.request.request_dispatch_certainty, fact_certainty(outcome.fact))
 
-    envelope =
+    budget = ctx.request.budget
+
+    budget =
       cond do
         authoritative_not_dispatched?(outcome.fact) ->
-          ExecutionEnvelope.release_dispatch(
-            ctx.execution_envelope,
-            instance_id,
-            channel.transport
-          )
+          Budget.release_dispatch(budget, instance_id, channel.transport)
 
         ctx.method == "eth_sendRawTransaction" and
             match?(
               %AttemptTerminal.Response{kind: :application_error, error_code: -32_601},
               outcome.fact
             ) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
+          Budget.exclude_refused_dispatch(budget)
 
-        ctx.execution_envelope.execution_safety == :raw_transaction_broadcast and
-          ctx.execution_envelope.classified_by == :registry and
+        budget.execution_safety == :raw_transaction_broadcast and
+          budget.classified_by == :registry and
             match?(
               %AttemptTerminal.Response{kind: :application_error, error_category: :quota},
               outcome.fact
             ) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
+          Budget.exclude_refused_dispatch(budget)
 
         pruned_state_refusal?(ctx, outcome) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
+          Budget.exclude_refused_dispatch(budget)
 
         true ->
-          ctx.execution_envelope
+          budget
       end
 
     ctx = RequestContext.record_terminal_attempt(ctx, channel, outcome.fact)
@@ -1334,11 +1350,11 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = record_budget_outcome(ctx, channel, outcome)
 
     %{
-      ctx
-      | execution_envelope: envelope,
-        terminal_attempt_projection: outcome.projection,
-        request_dispatch_certainty: certainty,
-        terminal_reason: nil
+      RequestContext.update_request(
+        ctx,
+        &%{&1 | budget: budget, request_dispatch_certainty: certainty, terminal_reason: nil}
+      )
+      | terminal_attempt_projection: outcome.projection
     }
   end
 
@@ -1368,16 +1384,22 @@ defmodule Lasso.RPC.RequestPipeline do
           retry_after_ms: delay
         }
 
-        retry_at = System.monotonic_time(:millisecond) + delay
+        retry_at = RequestContext.elapsed_ms(ctx) + delay
 
-        %{
-          ctx
-          | budget_refusals: ctx.budget_refusals ++ [refusal],
-            budget_retry_at_ms: min(ctx.budget_retry_at_ms || retry_at, retry_at)
-        }
+        RequestContext.update_request(
+          ctx,
+          &%{
+            &1
+            | budget_refusals: &1.budget_refusals ++ [refusal],
+              budget_retry_at_ms: min(&1.budget_retry_at_ms || retry_at, retry_at)
+          }
+        )
 
       _ ->
-        %{ctx | non_budget_attempts: ctx.non_budget_attempts + 1}
+        RequestContext.update_request(
+          ctx,
+          &%{&1 | non_budget_attempts: &1.non_budget_attempts + 1}
+        )
     end
   end
 
@@ -1386,7 +1408,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # admission cap. History reads keep spending the budget.
   defp pruned_state_refusal?(ctx, outcome) do
     Facts.ask(&Ending.pruned_state_refusal?/1, fn
-      :execution_safety, _ -> ctx.execution_envelope.execution_safety
+      :execution_safety, _ -> ctx.request.budget.execution_safety
       :historical_read?, _ -> historical_state_read?(ctx)
       :pruned_state?, _ -> Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
     end)
@@ -1434,7 +1456,7 @@ defmodule Lasso.RPC.RequestPipeline do
          _decision,
          _head
        )
-       when (ctx.execution_envelope.classified_by == :signed_bytes and
+       when (ctx.request.budget.classified_by == :signed_bytes and
                (is_struct(fact, AttemptTerminal.InvalidResponse) or
                   (is_struct(fact, AttemptTerminal.Response) and
                      fact.kind == :application_error and fact.error_category == :ambiguous) or
@@ -1462,7 +1484,7 @@ defmodule Lasso.RPC.RequestPipeline do
            outcome,
          channel,
          _rest,
-         %{execution_envelope: %{classified_by: source}} = ctx,
+         %{request: %{budget: %{classified_by: source}}} = ctx,
          caller_guard,
          _decision,
          _head
@@ -1633,11 +1655,11 @@ defmodule Lasso.RPC.RequestPipeline do
     {reason, _latency_ms} = owner_error(outcome)
 
     cond do
-      ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
+      ctx.request.budget.dispatch_count >= ctx.request.budget.dispatch_limit ->
         :ok = ClaimAudit.decision(ctx, :dispatch_budget_denied)
         handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
 
-      ExecutionEnvelope.remaining_ms(ctx.execution_envelope) < 25 ->
+      ExecutionEnvelope.remaining_ms(RequestContext.envelope(ctx)) < 25 ->
         :ok = ClaimAudit.decision(ctx, :deadline_denied)
         handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
 
@@ -1708,8 +1730,8 @@ defmodule Lasso.RPC.RequestPipeline do
          exhaustion_category
        ) do
     cond do
-      ctx.execution_envelope.execution_safety == :replay_safe and
-          ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
+      ctx.request.budget.execution_safety == :replay_safe and
+          ctx.request.budget.dispatch_count >= ctx.request.budget.dispatch_limit ->
         ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
         handle_dispatch_rejection([], ctx, :dispatch_budget_exhausted, caller_guard)
 
@@ -1724,7 +1746,7 @@ defmodule Lasso.RPC.RequestPipeline do
         handle_owner_terminal(
           outcome,
           channel,
-          %{ctx | terminal_reason: :providers_exhausted},
+          RequestContext.put_terminal_reason(ctx, :providers_exhausted),
           ctx.log_range_error
         )
     end
@@ -1912,12 +1934,11 @@ defmodule Lasso.RPC.RequestPipeline do
          caller_guard,
          {:recover, height, routes}
        ) do
-    case NullRecovery.denial(ctx.execution_envelope) do
+    case NullRecovery.denial(RequestContext.envelope(ctx)) do
       nil ->
         ctx = %{
-          ctx
-          | execution_envelope: NullRecovery.reserve(ctx.execution_envelope),
-            null_recovery: %NullRecovery.State{
+          RequestContext.put_envelope(ctx, NullRecovery.reserve(RequestContext.envelope(ctx)))
+          | null_recovery: %NullRecovery.State{
               height: height,
               original: result,
               original_channel: channel,
@@ -1926,7 +1947,7 @@ defmodule Lasso.RPC.RequestPipeline do
             }
         }
 
-        cursor = cap_recovery_cursor(cursor, ctx.execution_envelope)
+        cursor = cap_recovery_cursor(cursor, RequestContext.envelope(ctx))
         ctx = record_missing_attempt(ctx, channel, fact, result)
 
         case alternate(cursor, ctx, routes) do
@@ -2061,7 +2082,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     attempt_channels(
       rest_channels,
-      %{ctx | terminal_reason: :circuit_open},
+      RequestContext.put_terminal_reason(ctx, :circuit_open),
       [],
       caller_guard
     )
@@ -2083,8 +2104,8 @@ defmodule Lasso.RPC.RequestPipeline do
       chain_id: ctx.chain_id,
       method: ctx.method,
       request_id: ctx.request_id,
-      attempts: length(ctx.attempted_channels),
-      terminal_reason: ctx.terminal_reason
+      attempts: length(ctx.request.attempted_channels),
+      terminal_reason: RequestContext.terminal_reason(ctx)
     )
   end
 
@@ -2129,7 +2150,7 @@ defmodule Lasso.RPC.RequestPipeline do
       end
 
     data =
-      Map.merge(data, %{reason: reason, upstream_attempts: ctx.execution_envelope.dispatch_count})
+      Map.merge(data, %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count})
 
     jerr =
       JError.new(-32_000, message,
@@ -2141,11 +2162,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
     Exhaustion.record(ctx, candidates, reason)
 
-    finalize_profile_exhaustion(%{ctx | terminal_reason: :no_candidates}, jerr)
+    finalize_profile_exhaustion(RequestContext.put_terminal_reason(ctx, :no_candidates), jerr)
   end
 
   defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
-    ctx = %{ctx | terminal_reason: ctx.terminal_reason || :providers_exhausted}
+    ctx =
+      RequestContext.put_terminal_reason(
+        ctx,
+        RequestContext.terminal_reason(ctx) || :providers_exhausted
+      )
 
     terminal_error =
       render_error(choose_error(&ErrorChoice.profile_exhaustion/1, ctx), ctx, terminal_error)
@@ -2163,7 +2188,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp policy_dispatched_error(%{
          routing_capture: capture,
-         execution_envelope: %{execution_safety: safety},
+         request: %{budget: %{execution_safety: safety}},
          last_attempt_error: error
        }) do
     if Ending.policy_dispatched_error?(
@@ -2179,7 +2204,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp retire_last_error(
          %{
            routing_capture: {:ok, _, %{route: %{}}},
-           execution_envelope: %{execution_safety: :raw_transaction_broadcast},
+           request: %{budget: %{execution_safety: :raw_transaction_broadcast}},
            last_attempt_error: %JError{}
          } = ctx,
          :retry_started
@@ -2214,7 +2239,8 @@ defmodule Lasso.RPC.RequestPipeline do
         caller_guard == :unchecked ->
           :ok
 
-        ctx.terminal_reason == :caller_abandoned or jerr.category == :cancelled ->
+        RequestContext.terminal_reason(ctx) == :caller_abandoned or
+            jerr.category == :cancelled ->
           {:error, :caller_abandoned}
 
         true ->
@@ -2227,16 +2253,14 @@ defmodule Lasso.RPC.RequestPipeline do
 
       {:error, :caller_abandoned} ->
         finalize_selected_error(caller_abandoned_error(), %{
-          ctx
-          | terminal_reason: :caller_abandoned,
-            public_response_attempt: nil
+          RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+          | public_response_attempt: nil
         })
 
       {:error, :deadline_exhausted} ->
         finalize_selected_error(advised_error(ctx, {:bounded, :deadline_exhausted}, nil), %{
-          ctx
-          | terminal_reason: :deadline_exhausted,
-            public_response_attempt: nil
+          RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
+          | public_response_attempt: nil
         })
     end
   end
@@ -2245,9 +2269,10 @@ defmodule Lasso.RPC.RequestPipeline do
     {ctx, jerr} = ClaimAudit.finish_failure(ctx, jerr)
 
     jerr =
-      if ctx.terminal_reason == :deadline_exhausted and jerr.category != :cancelled,
-        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
-        else: jerr
+      if RequestContext.terminal_reason(ctx) == :deadline_exhausted and
+           jerr.category != :cancelled,
+         do: advised_error(ctx, {:held, :given, :as_is}, jerr),
+         else: jerr
 
     previous = ctx.last_attempt_error
 
@@ -2274,7 +2299,10 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp finalize_caller_abandoned(ctx) do
-    finalize_error(caller_abandoned_error(), %{ctx | terminal_reason: :caller_abandoned})
+    finalize_error(
+      caller_abandoned_error(),
+      RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+    )
   end
 
   defp caller_abandoned_error do
@@ -2290,7 +2318,7 @@ defmodule Lasso.RPC.RequestPipeline do
       not ExecutionScope.caller_alive?(caller_guard) or RequestOwner.shutdown_requested?() ->
         {:error, :caller_abandoned}
 
-      System.monotonic_time(:microsecond) >= ctx.execution_envelope.deadline_us ->
+      System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) ->
         {:error, :deadline_exhausted}
 
       true ->
@@ -2313,7 +2341,10 @@ defmodule Lasso.RPC.RequestPipeline do
       Exhaustion.log_failure(ctx, [], reason)
     end
 
-    finalize_error(advised_error(ctx, {:bounded, reason}, nil), %{ctx | terminal_reason: reason})
+    finalize_error(
+      advised_error(ctx, {:bounded, reason}, nil),
+      RequestContext.put_terminal_reason(ctx, reason)
+    )
   end
 
   # The caller learns the method is unsupported only when every upstream the request reached
@@ -2327,15 +2358,17 @@ defmodule Lasso.RPC.RequestPipeline do
     do: choose_error(&ErrorChoice.mixed_method_not_found?(&1, error_category(reason)), ctx)
 
   defp error_fact(:budget_only?, ctx),
-    do: match?(%{budget_refusals: [_ | _], non_budget_attempts: 0}, ctx)
+    do: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx)
 
   defp error_fact(:dispatch_spent?, ctx) do
     match?(
       %{
-        execution_envelope: %{
-          execution_safety: :replay_safe,
-          dispatch_count: count,
-          dispatch_limit: limit
+        request: %{
+          budget: %{
+            execution_safety: :replay_safe,
+            dispatch_count: count,
+            dispatch_limit: limit
+          }
         }
       }
       when count >= limit,
@@ -2344,11 +2377,11 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp error_fact(:profile_dispatch_spent?, ctx) do
-    ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit and
-      ctx.execution_envelope.execution_safety == :replay_safe
+    ctx.request.budget.dispatch_count >= ctx.request.budget.dispatch_limit and
+      ctx.request.budget.execution_safety == :replay_safe
   end
 
-  defp error_fact(:dispatch_count, ctx), do: ctx.execution_envelope.dispatch_count
+  defp error_fact(:dispatch_count, ctx), do: ctx.request.budget.dispatch_count
   defp error_fact(:head_policy_error, ctx), do: held_category(head_policy_error(ctx))
 
   defp error_fact(:last_attempt_error, %RequestContext{last_attempt_error: error}),
@@ -2356,7 +2389,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp error_fact(:last_attempt_error, _ctx), do: :none
 
-  defp error_fact(:last_attempt, %RequestContext{attempted_channels: [_ | _] = attempts}) do
+  defp error_fact(:last_attempt, %RequestContext{
+         request: %{attempted_channels: [_ | _] = attempts}
+       }) do
     %{channel: _channel, category: category, code: code} = List.last(attempts)
     {:some, {present(code), present(category)}}
   end
@@ -2372,7 +2407,9 @@ defmodule Lasso.RPC.RequestPipeline do
   defp error_fact(:terminal_response?, ctx),
     do: match?(%RequestContext{terminal_attempt_fact: %AttemptTerminal.Response{}}, ctx)
 
-  defp error_fact({:attempt_category, index}, %RequestContext{attempted_channels: attempts}) do
+  defp error_fact({:attempt_category, index}, %RequestContext{
+         request: %{attempted_channels: attempts}
+       }) do
     case Enum.drop(attempts, index) do
       [attempt | _rest] -> {:some, attempt.category}
       [] -> :none
@@ -2422,13 +2459,13 @@ defmodule Lasso.RPC.RequestPipeline do
       breaker_penalty?: false,
       data: %{
         reason: :upstream_request_budget_exhausted,
-        retry_after_ms: max(1, ctx.budget_retry_at_ms - System.monotonic_time(:millisecond))
+        retry_after_ms: max(1, ctx.request.budget_retry_at_ms - RequestContext.elapsed_ms(ctx))
       }
     )
   end
 
   defp render_error({:last_attempt_summary, code, category}, ctx, _given) do
-    %{channel: channel} = List.last(ctx.attempted_channels)
+    %{channel: channel} = List.last(ctx.request.attempted_channels)
 
     JError.new(option_value(code, -32_000), "Request dispatch budget exhausted",
       provider_id: channel.provider_id,
@@ -2443,7 +2480,7 @@ defmodule Lasso.RPC.RequestPipeline do
       category: :provider_error,
       retriable?: true,
       breaker_penalty?: false,
-      data: %{reason: reason, upstream_attempts: ctx.execution_envelope.dispatch_count}
+      data: %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count}
     )
   end
 
@@ -2490,7 +2527,7 @@ defmodule Lasso.RPC.RequestPipeline do
         request_terminal,
         ctx.method,
         request_projection_route(ctx),
-        ctx.retries,
+        ctx.request.retries,
         ctx.opts.request_origin,
         ctx.account_id,
         %{
@@ -2518,7 +2555,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 
-  defp request_projection_route(%RequestContext{attempted_channels: attempted_channels}) do
+  defp request_projection_route(%RequestContext{
+         request: %{attempted_channels: attempted_channels}
+       }) do
     case List.last(attempted_channels) do
       %{channel: %{} = route} -> route
       _other -> nil
@@ -2540,7 +2579,7 @@ defmodule Lasso.RPC.RequestPipeline do
           ctx
         ),
         cancelled_reason(ctx),
-        match?(%RequestContext{terminal_reason: :caller_abandoned}, ctx),
+        match?(%RequestContext{request: %{terminal_reason: :caller_abandoned}}, ctx),
         match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),
         terminal_value(value, ctx),
         match?(%{head_policy: %{mode: "global"}}, ctx)
@@ -2553,14 +2592,17 @@ defmodule Lasso.RPC.RequestPipeline do
       :caller_abandonment ->
         RequestTerminal.CallerAbandonment.new(
           request_terminal_attrs(ctx),
-          ctx.request_dispatch_certainty
+          ctx.request.request_dispatch_certainty
         )
 
       :upstream_response ->
         build_upstream_request_terminal(ctx, ctx.public_response_attempt)
 
       :deadline ->
-        RequestTerminal.Deadline.new(request_terminal_attrs(ctx), ctx.request_dispatch_certainty)
+        RequestTerminal.Deadline.new(
+          request_terminal_attrs(ctx),
+          ctx.request.request_dispatch_certainty
+        )
 
       {:local_failure, reason} ->
         RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), reason)
@@ -2596,11 +2638,11 @@ defmodule Lasso.RPC.RequestPipeline do
   defp terminal_value(_value, _ctx), do: :none
 
   defp build_upstream_request_terminal(ctx, attempt) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     RequestTerminal.UpstreamResponse.new_runtime(
       attempt,
-      request_elapsed_us(envelope),
+      request_elapsed_us(ctx),
       envelope.candidate_admission_count,
       envelope.dispatch_count,
       nil
@@ -2608,7 +2650,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp request_terminal_attrs(ctx) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     [
       request_id: ctx.request_id,
@@ -2619,22 +2661,22 @@ defmodule Lasso.RPC.RequestPipeline do
       classified_by: envelope.classified_by,
       routing_intent: Atom.to_string(ctx.opts.strategy),
       workload_key: request_workload_key(ctx),
-      elapsed_us: request_elapsed_us(envelope),
+      elapsed_us: request_elapsed_us(ctx),
       candidate_admission_count: envelope.candidate_admission_count,
       dispatch_count: envelope.dispatch_count,
       observed_at: nil
     ]
   end
 
-  defp request_elapsed_us(envelope) do
-    max(System.monotonic_time(:microsecond) - envelope.started_at_us, 0)
+  defp request_elapsed_us(ctx) do
+    max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
   end
 
-  defp final_exhaustion_reason(%RequestContext{terminal_reason: reason})
+  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
        when reason in [:candidate_budget_exhausted, :dispatch_budget_exhausted],
        do: reason
 
-  defp final_exhaustion_reason(%RequestContext{terminal_reason: reason})
+  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
        when reason in [:admission_unavailable | @admission_causes],
        do: :admission_unavailable
 
@@ -2643,7 +2685,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # The precise reason no upstream attempt completed, for telemetry and routing decisions; the
   # request terminal keeps its coarse class.
   defp exhaustion_cause(%RequestTerminal.OrdinaryExhaustion{}, %RequestContext{} = ctx),
-    do: ctx.terminal_reason || :providers_exhausted
+    do: RequestContext.terminal_reason(ctx) || :providers_exhausted
 
   defp exhaustion_cause(_request_terminal, _ctx), do: nil
 
@@ -2732,8 +2774,8 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  defp prepare_request(%RequestContext{execution_envelope: envelope}, rpc_request) do
-    PreparedRequest.new(rpc_request, "lasso-" <> envelope.execution_nonce)
+  defp prepare_request(%RequestContext{request: %{budget: budget}}, rpc_request) do
+    PreparedRequest.new(rpc_request, "lasso-" <> budget.execution_nonce)
   end
 
   defp finalize_prepare_error(reason, ctx) do
@@ -2744,7 +2786,7 @@ defmodule Lasso.RPC.RequestPipeline do
         data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
       )
 
-    finalize_error(error, %{ctx | terminal_reason: :invalid_request})
+    finalize_error(error, RequestContext.put_terminal_reason(ctx, :invalid_request))
   end
 
   @spec get_provider_channels(String.t(), atom() | nil, integer(), term()) :: [Channel.t()]
