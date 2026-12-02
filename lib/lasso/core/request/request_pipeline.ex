@@ -1037,8 +1037,8 @@ defmodule Lasso.RPC.RequestPipeline do
          attempt_deadline_us,
          caller_guard
        ) do
-    remaining_us = attempt_deadline_us - System.monotonic_time(:microsecond)
-    timeout_ms = max(-Integer.floor_div(-remaining_us, 1_000), 1)
+    timeout_ms =
+      Budget.wait_ms(attempt_deadline_us - ctx.started_at_us, RequestContext.since_start_us(ctx))
 
     knowledge_dispatch =
       case channel.learning_subject do
@@ -1069,85 +1069,146 @@ defmodule Lasso.RPC.RequestPipeline do
         )
       end)
 
-    ctx =
-      if policy_dispatched_error(ctx) && not authoritative_not_dispatched?(outcome.fact),
-        do: retire_last_error(ctx, :retry_dispatched),
-        else: ctx
-
-    {decision, ctx} = qualify_response(outcome, ctx, channel)
-
-    qualification =
-      if elem(decision, 0) in [:error, :retry], do: :policy_rejected, else: :accepted
-
-    projection = ExecutionProjector.qualify(outcome.projection, qualification)
-
-    _control_result = CircuitBreaker.report_canonical(receipt, outcome.fact, projection)
-    :ok = request_probe(outcome.fact, projection, channel)
-
-    _projection_result =
-      AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
-        Lasso.ExecutionProjectionDispatcher,
-        channel.instance_id
-      )
-
-    knowledge_options = transaction_evidence_options(channel, ctx, outcome)
-
-    knowledge_options =
-      case knowledge_dispatch do
-        {epoch, dispatched_at_ms} ->
-          [epoch: epoch, dispatched_at_ms: dispatched_at_ms] ++ knowledge_options
-
-        nil ->
-          knowledge_options
-      end
-
-    ctx = SiblingLast.mark(ctx, outcome, channel, knowledge_options)
-
-    _knowledge_result =
-      ProviderKnowledge.record_attempt(
-        channel,
-        ctx,
-        outcome.fact,
-        qualification,
-        knowledge_options
-      )
-
-    ctx =
-      ShadowAgreement.observe(
-        ctx,
-        channel,
-        outcome,
-        qualification,
-        knowledge_options
-      )
-
-    ctx = %{
-      ctx
-      | attempt_observation:
-          LearningDecision.observe(
-            ctx.attempt_observation,
-            outcome.fact,
-            qualification
-          )
+    attempt = %{
+      outcome: outcome,
+      ending: ExecutionEnding.from_fact(outcome.fact),
+      channel: channel,
+      receipt: receipt,
+      identity: identity,
+      knowledge_dispatch: knowledge_dispatch
     }
 
-    ctx = commit_attempt_context(ctx, channel, identity.upstream_instance_id, outcome)
-    ctx = %{ctx | terminal_attempt_projection: projection}
-    :ok = ClaimAudit.census(outcome, ctx, channel)
+    {ctx, %{decision: decision}} =
+      Enum.reduce(Request.attempt_steps(), {ctx, attempt}, &attempt_step/2)
 
     handle_owner_outcome(outcome, channel, rest_channels, ctx, caller_guard, decision)
+  end
+
+  defp attempt_step(:retire_dispatched_error, {ctx, attempt}) do
+    if Request.retires_dispatched_error?(policy_dispatched_error(ctx) != nil, attempt.ending),
+      do: {retire_last_error(ctx, :retry_dispatched), attempt},
+      else: {ctx, attempt}
+  end
+
+  defp attempt_step(:qualify, {ctx, %{outcome: outcome} = attempt}) do
+    {decision, ctx} = qualify_response(outcome, ctx, attempt.channel)
+    qualification = Request.qualification(elem(decision, 0))
+    projection = ExecutionProjector.qualify(outcome.projection, qualification)
+
+    {ctx,
+     Map.merge(attempt, %{
+       decision: decision,
+       qualification: qualification,
+       projection: projection
+     })}
+  end
+
+  defp attempt_step(:breaker_report, {ctx, attempt}) do
+    _control_result =
+      CircuitBreaker.report_canonical(attempt.receipt, attempt.outcome.fact, attempt.projection)
+
+    {ctx, attempt}
   end
 
   # A shared circuit ignores request timeouts, because one says only that a provider was slower
   # than this attempt's share of one request's budget. A timed-out attempt asks for a probe
   # instead, whose own fixed budget decides whether the provider answers.
-  defp request_probe(fact, %{breaker_effect: :failure}, channel)
-       when is_struct(fact, AttemptTerminal.Deadline) or
-              (is_struct(fact, AttemptTerminal.TransportFailure) and fact.reason == :timeout),
-       do: ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
+  defp attempt_step(:probe_request, {ctx, %{channel: channel} = attempt}) do
+    probe? =
+      Facts.ask(&Request.probe?(attempt.ending, attempt.projection.breaker_effect, &1), fn
+        :timed_out?, _ ->
+          match?(%AttemptTerminal.TransportFailure{reason: :timeout}, attempt.outcome.fact)
+      end)
 
-  defp request_probe(_fact, _projection, _channel), do: :ok
+    if probe?, do: :ok = ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
+    {ctx, attempt}
+  end
+
+  defp attempt_step(:attempt_projection, {ctx, %{channel: channel} = attempt}) do
+    _projection_result =
+      AttemptProjection.process(
+        AttemptProjection.new(
+          attempt.outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          attempt.qualification
+        ),
+        Lasso.ExecutionProjectionDispatcher,
+        channel.instance_id
+      )
+
+    {ctx, attempt}
+  end
+
+  defp attempt_step(:evidence_options, {ctx, attempt}) do
+    options = transaction_evidence_options(attempt.channel, ctx, attempt.outcome)
+
+    options =
+      case attempt.knowledge_dispatch do
+        {epoch, dispatched_at_ms} -> [epoch: epoch, dispatched_at_ms: dispatched_at_ms] ++ options
+        nil -> options
+      end
+
+    {ctx, Map.put(attempt, :knowledge_options, options)}
+  end
+
+  defp attempt_step(:sibling_mark, {ctx, attempt}) do
+    {SiblingLast.mark(ctx, attempt.outcome, attempt.channel, attempt.knowledge_options), attempt}
+  end
+
+  defp attempt_step(:knowledge_record, {ctx, attempt}) do
+    _knowledge_result =
+      ProviderKnowledge.record_attempt(
+        attempt.channel,
+        ctx,
+        attempt.outcome.fact,
+        attempt.qualification,
+        attempt.knowledge_options
+      )
+
+    {ctx, attempt}
+  end
+
+  defp attempt_step(:shadow_observation, {ctx, attempt}) do
+    ctx =
+      ShadowAgreement.observe(
+        ctx,
+        attempt.channel,
+        attempt.outcome,
+        attempt.qualification,
+        attempt.knowledge_options
+      )
+
+    {ctx, attempt}
+  end
+
+  defp attempt_step(:learning_observation, {ctx, attempt}) do
+    observation =
+      LearningDecision.observe(
+        ctx.attempt_observation,
+        attempt.outcome.fact,
+        attempt.qualification
+      )
+
+    {%{ctx | attempt_observation: observation}, attempt}
+  end
+
+  defp attempt_step(:attempt_commit, {ctx, attempt}) do
+    ctx =
+      commit_attempt_context(
+        ctx,
+        attempt.channel,
+        attempt.identity.upstream_instance_id,
+        attempt.outcome
+      )
+
+    {%{ctx | terminal_attempt_projection: attempt.projection}, attempt}
+  end
+
+  defp attempt_step(:census, {ctx, attempt}) do
+    :ok = ClaimAudit.census(attempt.outcome, ctx, attempt.channel)
+    {ctx, attempt}
+  end
 
   defp transaction_evidence_options(_channel, %{method: "eth_sendRawTransaction"}, _outcome),
     do: []

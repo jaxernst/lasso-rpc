@@ -150,6 +150,15 @@ defmodule LassoCore.Budget do
   end
 
   @doc """
+  Whole milliseconds an attempt waits for its upstream from `now_us` until its deadline
+  `deadline_us`, both counted from the request's start: the time left rounded up, and at
+  least 1.
+  """
+  @spec wait_ms(integer(), integer()) :: pos_integer()
+  def wait_ms(deadline_us, now_us) when deadline_us - now_us <= 1_000, do: 1
+  def wait_ms(deadline_us, now_us), do: whole_ms_up(deadline_us - now_us)
+
+  @doc """
   The cutoff for an attempt reserved at `reserved_at_us` with `attempt_timeout_ms`.
   A full remaining-time allocation keeps the request's exact deadline. Shorter attempt
   allocations preserve their reserved fallback share.
@@ -218,4 +227,7 @@ defmodule LassoCore.Budget do
   defp whole_ms(us) when us >= 0, do: div(us, 1_000)
 
   defp share(ms, percent) when ms >= 0, do: div(ms * percent, 100)
+
+  # Whole milliseconds of a positive amount, rounded up.
+  defp whole_ms_up(us) when us > 0, do: div(us + 999, 1_000)
 end

@@ -88,6 +88,21 @@ defmodule LassoCore.Request do
   @typedoc "What the walk does after a reservation was refused."
   @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
 
+  @typedoc "A step the shell performs once an attempt has ended, before the request's verdict."
+  @type attempt_step ::
+          :retire_dispatched_error
+          | :qualify
+          | :breaker_report
+          | :probe_request
+          | :attempt_projection
+          | :evidence_options
+          | :sibling_mark
+          | :knowledge_record
+          | :shadow_observation
+          | :learning_observation
+          | :attempt_commit
+          | :census
+
   @doc "A request that has attempted nothing yet."
   @spec new(Budget.t()) :: t()
   def new(budget) do
@@ -481,6 +496,66 @@ defmodule LassoCore.Request do
   def dispatch_rejection(:duplicate_dispatch), do: :next_candidate
   def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   def dispatch_rejection(reason), do: {:bounded, reason}
+
+  @doc """
+  The steps the shell performs once an attempt has ended, in order: retire an error a send's
+  routing policy kept, qualify the answer, report it to the breaker, request a probe, project
+  the attempt, read the evidence options the knowledge writers share, then mark siblings,
+  record knowledge, shadow and learning observations, commit the attempt to the request and
+  take the census. The request's verdict on the attempt comes after the last.
+  """
+  @spec attempt_steps() :: [attempt_step()]
+  def attempt_steps,
+    do: [
+      :retire_dispatched_error,
+      :qualify,
+      :breaker_report,
+      :probe_request,
+      :attempt_projection,
+      :evidence_options,
+      :sibling_mark,
+      :knowledge_record,
+      :shadow_observation,
+      :learning_observation,
+      :attempt_commit,
+      :census
+    ]
+
+  @doc """
+  Whether an attempt retires the error a send's routing policy kept from an earlier dispatch:
+  it does when the request holds one and the attempt may have reached its upstream.
+  """
+  @spec retires_dispatched_error?(boolean(), Ending.t()) :: boolean()
+  def retires_dispatched_error?(true, ending),
+    do: not Ending.authoritative_not_dispatched?(ending)
+
+  def retires_dispatched_error?(false, _ending), do: false
+
+  @doc """
+  How an attempt's answer counts as evidence, from the head policy's disposition of it: an
+  answer the policy rejected or retried counts as policy-rejected.
+  """
+  @spec qualification(:ok | :error | :retry | :continue) :: :accepted | :policy_rejected
+  def qualification(:error), do: :policy_rejected
+  def qualification(:retry), do: :policy_rejected
+  def qualification(_disposition), do: :accepted
+
+  @doc """
+  Whether an attempt asks for a probe of its upstream: a timed-out attempt whose projection
+  counts as a breaker failure does, because a shared circuit ignores request timeouts. Asks
+  for `:timed_out?` when a transport failure leaves it to decide.
+  """
+  @spec probe?(Ending.t(), atom(), Facts.t()) :: boolean() | {:read, :timed_out?}
+  def probe?(Ending.deadline(), :failure, _facts), do: true
+
+  def probe?(Ending.transport_failure(), :failure, facts) do
+    case Facts.read(facts, :timed_out?) do
+      {:ok, timed_out?} -> timed_out?
+      asked -> asked
+    end
+  end
+
+  def probe?(_ending, _breaker_effect, _facts), do: false
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 end
