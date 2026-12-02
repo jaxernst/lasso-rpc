@@ -303,6 +303,25 @@ moved code alike. Each step was compared with both baselines over every harness 
 difference seen once in load-balanced deferral and in seed 925 matched the base in three runs
 of each alone.
 
+**Move 13 as landed.** The pause points answer the core in typed values that can only veto,
+tighten or halt. Admission's deadline goes through `Budget.cap_deadline`, a minimum, so no
+answer widens it; breaker admission and the reservation answer admitted or a typed refusal;
+qualification answers `:head_decision` (`:ok`, `:error`, `:retry` or `:continue`); exhaustion
+ends in `ErrorChoice.exhaustion`. The cancel command is `{:close, :caller_abandoned}`, with its
+forms for a held recovery and a held original (`{:missing_closed, _}`, `:abandon_original`).
+No send leaves after close or past the cutoff: a reservation is refused under the 25 ms floor,
+and the attempt owner refuses a start for a caller that is gone or a shutdown already asked for
+(`Attempt.abandonment/2`) and a send stamped at or past the attempt's cutoff
+(`Report.send_start/3`). `finalize_error`'s caller check is `Request.error_openness/4`, which
+reads openness fresh where base does, and openness answers form a closed set wherever the core
+reads them.
+
+An ending carries the attempt's I/O duration, elapsed time and censoring boundary, but not the
+upstream's completion stamp. Every decision after an attempt reads a fresh sample (see the
+[sampling table](#sampling-table)), so a carried stamp would have no reader. Answering those
+decisions from the stamp instead would change when a request counts as past its deadline, so
+that waits for a ruling.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on

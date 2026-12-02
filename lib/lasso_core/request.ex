@@ -285,7 +285,8 @@ defmodule LassoCore.Request do
   defp open_serve(facts) do
     case Facts.read(facts, :request_open) do
       {:ok, :ok} -> {:serve, :open}
-      {:ok, closed} -> {:serve, closed}
+      {:ok, :caller_abandoned} -> {:serve, :caller_abandoned}
+      {:ok, :deadline_exhausted} -> {:serve, :deadline_exhausted}
       asked -> asked
     end
   end
