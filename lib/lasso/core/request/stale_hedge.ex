@@ -35,6 +35,7 @@ defmodule Lasso.RPC.StaleHedge do
 
   alias Lasso.RPC.{
     AttemptProjection,
+    Facts,
     RequestContext,
     RequestOptions,
     RequestPipeline
@@ -46,9 +47,9 @@ defmodule Lasso.RPC.StaleHedge do
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.CandidateCursor
+  alias LassoCore.Hedge
 
   @table :lasso_stale_hedges
-  @hedged_families [:basic, :state, :logs, :transaction]
 
   @spec create_table!() :: atom()
   def create_table!, do: :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
@@ -65,12 +66,17 @@ defmodule Lasso.RPC.StaleHedge do
       ) do
     key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
-    with true <- ctx.opts.request_origin == :client,
-         true <- ctx.request.budget.execution_safety == :replay_safe,
-         true <- elem(key, 3) in @hedged_families,
-         false <- RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
-         true <- claim(key) do
-      start(cursor, candidate.config, key, ctx)
+    rule =
+      &Hedge.claim(
+        ctx.opts.request_origin,
+        ctx.request.budget.execution_safety,
+        elem(key, 3),
+        &1
+      )
+
+    case Facts.ask(rule, &claim_fact(&1, &2, ctx, candidate, transport, key)) do
+      :start -> start(cursor, candidate.config, key, ctx)
+      :skip -> :ok
     end
 
     :ok
@@ -109,6 +115,11 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> %{}
   end
 
+  defp claim_fact(:attempted, _facts, ctx, candidate, transport, _key),
+    do: RequestContext.attempted_instance?(ctx, candidate.instance_id, transport)
+
+  defp claim_fact(:claim, _facts, _ctx, _candidate, _transport, key), do: claim(key)
+
   defp start(cursor, config, key, ctx) do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
@@ -119,47 +130,87 @@ defmodule Lasso.RPC.StaleHedge do
       # Preparation gets its own cap. A lookup that runs out sends nothing, so it records no
       # evidence; one that finishes leaves the send its full timeout.
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
+      hedge = %{cursor: %{cursor | deadline_us: prepare_by_us}, config: config}
+      request = {chain_id, method, params}
 
-      with false <- small_budget?(config),
-           {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
-           true <- eligible?(target, method, params),
-           true <- dispatched?(send_hedge(target, {chain_id, method, params}, timeout_ms)) do
-        :ets.update_counter(@table, key, {3, 1})
-        :ets.update_element(@table, key, {4, true})
-      else
-        _refused -> reopen(key)
+      case Facts.ask(
+             &Hedge.run(logs(method), &1),
+             &hedge_fact(&1, &2, hedge, request, timeout_ms)
+           ) do
+        :record ->
+          :ets.update_counter(@table, key, {3, 1})
+          :ets.update_element(@table, key, {4, true})
+
+        :reopen ->
+          reopen(key)
       end
     end)
   end
+
+  defp logs("eth_getLogs"), do: :logs
+  defp logs(_method), do: :other
+
+  defp hedge_fact(:small_budget, _facts, %{config: config}, _request, _timeout_ms),
+    do: small_budget?(config)
+
+  defp hedge_fact(:target, _facts, %{cursor: cursor}, _request, _timeout_ms) do
+    case CandidateCursor.hedge_channel(cursor) do
+      {:ok, target} ->
+        {:found, target}
+
+      _refused ->
+        :none
+    end
+  end
+
+  defp hedge_fact(:supported, facts, _hedge, {_chain_id, method, _params}, _timeout_ms),
+    do: AdapterFilter.method_supported?(target(facts), method)
+
+  defp hedge_fact(:logs_limit, facts, _hedge, _request, _timeout_ms) do
+    case AdapterFilter.logs_span_limit(target(facts)) do
+      limit when is_integer(limit) -> {:some, limit}
+      _unbounded -> :none
+    end
+  end
+
+  defp hedge_fact(:logs_from, facts, _hedge, {_chain_id, _method, params}, _timeout_ms),
+    do: logs_bound(target(facts), params, "fromBlock")
+
+  defp hedge_fact(:logs_to, facts, _hedge, {_chain_id, _method, params}, _timeout_ms),
+    do: logs_bound(target(facts), params, "toBlock")
+
+  defp hedge_fact(:params_valid, facts, _hedge, {_chain_id, method, params}, _timeout_ms),
+    do: AdapterFilter.validate_params(target(facts), method, params) == :ok
+
+  defp hedge_fact(:dispatched, facts, _hedge, request, timeout_ms),
+    do: dispatched?(send_hedge(target(facts), request, timeout_ms))
+
+  defp target(%{target: {:found, target}}), do: target
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
   defp small_budget?(config), do: Map.get(config, :request_budget) != nil
 
-  defp eligible?(target, method, params) do
-    AdapterFilter.method_supported?(target, method) and
-      (method != "eth_getLogs" or logs_span_within_limit?(target, params)) and
-      AdapterFilter.validate_params(target, method, params) == :ok
-  end
-
   # A logs hedge needs a known span and both ends of the range as block numbers within it, so
   # its cost is bounded. `latest` counts only against a qualified head; other tags never do.
-  defp logs_span_within_limit?(target, params) do
+  defp logs_bound(target, params, field) do
     head = %{profile: target.profile, chain_id: target.chain_id}
 
-    with limit when is_integer(limit) <- AdapterFilter.logs_span_limit(target),
-         [%{} = filter] <- List.wrap(params),
-         {:ok, from} <- logs_bound(Map.get(filter, "fromBlock", "latest"), head),
-         {:ok, to} <- logs_bound(Map.get(filter, "toBlock", "latest"), head) do
-      to >= from and to - from <= limit
-    else
-      _unbounded -> false
+    case List.wrap(params) do
+      [%{} = filter] -> block_bound(Map.get(filter, field, "latest"), head)
+      _unbounded -> :error
     end
   end
 
-  defp logs_bound("latest", head), do: AdapterHelpers.parse_block_number("latest", head)
-  defp logs_bound("0x" <> _ = bound, head), do: AdapterHelpers.parse_block_number(bound, head)
-  defp logs_bound(_bound, _head), do: :error
+  defp block_bound("latest", head), do: bound(AdapterHelpers.parse_block_number("latest", head))
+
+  defp block_bound("0x" <> _ = bound, head),
+    do: bound(AdapterHelpers.parse_block_number(bound, head))
+
+  defp block_bound(_bound, _head), do: :error
+
+  defp bound({:ok, height}), do: {:ok, height}
+  defp bound(_unknown), do: :error
 
   defp window_open?(key, now_ms) do
     case :ets.lookup(@table, key) do

@@ -59,9 +59,10 @@ compiled modules:
 | `LassoCore.Breaker` | `Map.get/3`, `Map.fetch!/2` |
 | `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `Map.has_key?/2`, `Map.put/3`, `:math.log/1`, `:math.pow/2` |
 | `LassoCore.Eligibility` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `Map.fetch!/2` |
+| `LassoCore.Confirmation` | `Map.fetch!/2` |
 | `LassoCore.Analysis` | `Map.get/2,3`, `Map.has_key?/2`, `:lists.member/2` |
 | `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
-| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head` | record accessors or nothing |
+| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head`, `LassoCore.Hedge` | record accessors or nothing |
 
 The string, regular expression and binary functions are there because classification reads
 upstream error text and `MethodKind` decodes signed transaction bytes. A probe that calls
@@ -448,6 +449,17 @@ capacity release, telemetry and the error text. Leaf parity drives the confirmat
 scripted lookups over each method, error category, dispatch count, captured route, broadcast
 set and answered route, and compares the result, the routes asked in order and the lookup
 telemetry.
+
+`LassoCore.Hedge` holds the stale hedge as two machines. On the client path a finished read
+claims the window only as a client read, replay safe, in a hedged family, that did not try the
+route, and only then takes the claim. Detached, the hedge refuses a route with a declared
+request budget, then asks for its route, the route's support for the method, for `eth_getLogs`
+a known span holding the range, and valid parameters, and keeps the window only when its send
+reached an upstream. The shell keeps the claim row, the route materialization, the capability
+and parameter checks, the block bounds, the send and capacity release. Its checks read provider
+knowledge and the head registry, so it has no leaf case: the harness covers the claim, a
+refused hedge handing its window back and a sent hedge keeping it, and no harness test drives a
+logs hedge, so the span rule rests on review.
 
 ### C4: gate close
 
