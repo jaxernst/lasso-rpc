@@ -359,6 +359,44 @@ head_source
 |> String.replace(~r/end\z/, head_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/request/head_policy.ex")
 
+# The knowledge effects' batch precedence, reached the same way.
+effects_source = File.read!("lib/lasso/core/provider_knowledge/effects.ex")
+
+effects_bridges =
+  if effects_source =~ "Rank.precedence(" do
+    """
+      def leaf_precedence(entries) do
+        entries
+        |> Enum.map(fn {descriptor, class, learned?} -> {descriptor, class, is_map(learned?)} end)
+        |> Rank.precedence()
+      end
+    """
+  else
+    """
+      def leaf_precedence(entries) do
+        applied =
+          entries
+          |> Enum.sort_by(fn {_descriptor, class, learned?} ->
+            {class == 2 or is_map(learned?), class, is_map(learned?)}
+          end)
+          |> Enum.map(&elem(&1, 0))
+
+        deferred =
+          for {descriptor, class, learned?} <- entries,
+              class == 2 or is_map(learned?),
+              do: descriptor
+
+        head_only = entries |> Enum.sort_by(&elem(&1, 1)) |> Enum.map(&elem(&1, 0))
+        {applied, deferred, head_only}
+      end
+    """
+  end
+
+effects_source
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, effects_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/provider_knowledge/effects.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 

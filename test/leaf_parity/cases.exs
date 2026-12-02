@@ -24,6 +24,8 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.Transports.WebSocket, as: WsTransport
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
+  alias Lasso.RPC.ProviderKnowledge.Effects
+  alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{HeadPolicy, MissingBlock, NullRecovery, RequestPipeline}
 
@@ -197,6 +199,7 @@ defmodule LeafParity.Cases do
       http_cases() ++
       ws_cases() ++
       head_cases() ++
+      rank_cases() ++
       pipeline_cases()
   end
 
@@ -1428,6 +1431,41 @@ defmodule LeafParity.Cases do
        &HeadPolicy.leaf_max_age/1}
     ]
   end
+
+  # Every batch of up to four routes, each a head class with or without a learned deferral, and
+  # every run of up to four channels from known and unknown vendors in two bands, against no
+  # sibling group, one and two.
+  defp rank_cases do
+    effects = [{:a, 0, nil}, {:b, 1, nil}, {:c, 2, nil}, {:d, 0, %{}}, {:e, 1, %{}}, {:f, 2, %{}}]
+
+    channels =
+      for url <- [
+            "https://eth.alchemy.com/v2/k",
+            "https://eth.drpc.org",
+            "https://mainnet.infura.io/v3/k",
+            "https://node.example.org",
+            nil
+          ],
+          band <- [0, 1],
+          do: %{template_provider_config: %{url: url}, transport: :http, band: band}
+
+    runs = fn pool -> Enum.flat_map(0..4, &sequences(pool, &1)) end
+
+    [
+      {{Effects, :leaf_precedence, 1}, runs.(effects), &Effects.leaf_precedence/1},
+      {{SiblingLast, :order, 4},
+       for(
+         run <- runs.(channels),
+         groups <- [[], [:alchemy], [:alchemy, :drpc]],
+         do: {run, groups}
+       ), fn {run, groups} -> SiblingLast.order(run, groups, & &1, & &1.band) end}
+    ]
+  end
+
+  defp sequences(_pool, 0), do: [[]]
+
+  defp sequences(pool, length),
+    do: for(item <- pool, rest <- sequences(pool, length - 1), do: [item | rest])
 
   defp ws_cases do
     bodies = [
