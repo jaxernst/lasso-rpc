@@ -9,7 +9,7 @@ defmodule LassoCore.Recovery do
   """
 
   require Record
-  alias LassoCore.Facts
+  alias LassoCore.{Budget, Facts}
 
   @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
   @return_margin_ms 25
@@ -179,4 +179,41 @@ defmodule LassoCore.Recovery do
 
   defp in_band({peer, observed}, height, band),
     do: if(observed - height <= band, do: [peer], else: [])
+
+  @doc """
+  Why a request may not spend its extra send on an alternate, or `:admitted`: the extra send
+  is spent, the dispatch limit is reached, or less than the alternate's minimum and the return
+  margin is left. Asks for `:now_us`, the time since the request's start, only once the first
+  two allow the send.
+  """
+  @spec denial(Budget.t(), Facts.t()) ::
+          :extra_send_spent
+          | :dispatch_budget_denied
+          | :deadline_denied
+          | :admitted
+          | {:read, :now_us}
+  def denial(%{extra_send: :spent}, _facts), do: :extra_send_spent
+
+  def denial(%{dispatch_count: count, dispatch_limit: limit}, _facts) when count >= limit,
+    do: :dispatch_budget_denied
+
+  def denial(budget, facts) do
+    case Facts.read(facts, :now_us) do
+      {:ok, now} ->
+        case Budget.remaining_ms(budget, now) < @minimum_alternate_ms + @return_margin_ms do
+          true -> :deadline_denied
+          false -> :admitted
+        end
+
+      asked ->
+        asked
+    end
+  end
+
+  @doc "Spends the extra send and keeps the return margin inside the request's deadline."
+  @spec reserve(Budget.t()) :: Budget.t()
+  def reserve(budget) do
+    {:ok, %{deadline_us: deadline_us} = budget} = Budget.spend_extra_send(budget)
+    Budget.cap_deadline(budget, deadline_us - @return_margin_ms * 1_000)
+  end
 end

@@ -472,6 +472,13 @@ defmodule LassoCore.Request do
   def no_candidate(%{phase_attempt_count: 0}, :some), do: :retry_param_rejected
   def no_candidate(_request, _param_rejected), do: :exhausted
 
+  @doc "Records `reason` as why the request ended, unless an earlier reason stands."
+  @spec end_with(t(), atom()) :: t()
+  def end_with(%{terminal_reason: nil} = request, reason),
+    do: %{request | terminal_reason: reason}
+
+  def end_with(request, _reason), do: request
+
   @doc "Passes over a candidate, recording why the walk moved on when it says."
   @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
   def skip_candidate(request, {:some, reason}),

@@ -6,7 +6,7 @@ defmodule Lasso.RPC.NullRecovery do
   """
 
   alias Lasso.JSONRPC.Error
-  alias Lasso.RPC.{Channel, ExecutionEnvelope, MissingBlock}
+  alias Lasso.RPC.{BudgetView, Channel, ExecutionEnvelope, Facts, MissingBlock}
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Recovery
@@ -54,32 +54,18 @@ defmodule Lasso.RPC.NullRecovery do
   @doc "Why an alternate cannot be sent within the request's existing limits, if so."
   @spec denial(ExecutionEnvelope.t()) :: atom() | nil
   def denial(%ExecutionEnvelope{} = envelope) do
-    cond do
-      envelope.extra_send == :spent ->
-        :extra_send_spent
-
-      envelope.dispatch_count >= envelope.dispatch_limit ->
-        :dispatch_budget_denied
-
-      ExecutionEnvelope.remaining_ms(envelope) <
-          Recovery.minimum_alternate_ms() + Recovery.return_margin_ms() ->
-        :deadline_denied
-
-      true ->
-        nil
+    case Facts.ask(&Recovery.denial(BudgetView.budget(envelope), &1), fn :now_us, _ ->
+           System.monotonic_time(:microsecond) - envelope.started_at_us
+         end) do
+      :admitted -> nil
+      reason -> reason
     end
   end
 
   @doc "Spends the extra send and keeps a return margin inside the request deadline."
   @spec reserve(ExecutionEnvelope.t()) :: ExecutionEnvelope.t()
-  def reserve(%ExecutionEnvelope{} = envelope) do
-    {:ok, envelope} = ExecutionEnvelope.spend_extra_send(envelope)
-
-    ExecutionEnvelope.cap_deadline(
-      envelope,
-      envelope.deadline_us - Recovery.return_margin_ms() * 1_000
-    )
-  end
+  def reserve(%ExecutionEnvelope{} = envelope),
+    do: BudgetView.put_budget(envelope, Recovery.reserve(BudgetView.budget(envelope)))
 
   @doc "Reports a recovery decision over the original missing answer."
   @spec decision(map(), atom()) :: :ok

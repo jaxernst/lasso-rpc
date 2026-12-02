@@ -64,7 +64,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Budget, Ending, ErrorChoice, Request}
+  alias LassoCore.{Budget, Ending, ErrorChoice, Recovery, Request}
 
   require LassoCore.ErrorChoice
 
@@ -814,10 +814,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {reason, jerr} = exhaustion_error(ctx)
 
-    finalize_profile_exhaustion(
-      RequestContext.put_terminal_reason(ctx, RequestContext.terminal_reason(ctx) || reason),
-      jerr
-    )
+    finalize_profile_exhaustion(end_with(ctx, reason), jerr)
   end
 
   defp exhaustion_error(ctx) do
@@ -1962,10 +1959,15 @@ defmodule Lasso.RPC.RequestPipeline do
          caller_guard,
          {:recover, height, routes}
        ) do
-    case NullRecovery.denial(RequestContext.envelope(ctx)) do
-      nil ->
+    denial =
+      Facts.ask(&Recovery.denial(ctx.request.budget, &1), fn :now_us, _ ->
+        RequestContext.since_start_us(ctx)
+      end)
+
+    case denial do
+      :admitted ->
         ctx = %{
-          RequestContext.put_envelope(ctx, NullRecovery.reserve(RequestContext.envelope(ctx)))
+          RequestContext.update_request(ctx, &%{&1 | budget: Recovery.reserve(&1.budget)})
           | null_recovery: %NullRecovery.State{
               height: height,
               original: result,
@@ -2174,12 +2176,11 @@ defmodule Lasso.RPC.RequestPipeline do
     finalize_profile_exhaustion(RequestContext.put_terminal_reason(ctx, :no_candidates), jerr)
   end
 
+  defp end_with(ctx, reason),
+    do: RequestContext.update_request(ctx, &Request.end_with(&1, reason))
+
   defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
-    ctx =
-      RequestContext.put_terminal_reason(
-        ctx,
-        RequestContext.terminal_reason(ctx) || :providers_exhausted
-      )
+    ctx = end_with(ctx, :providers_exhausted)
 
     terminal_error =
       render_error(choose_error(&ErrorChoice.profile_exhaustion/1, ctx), ctx, terminal_error)
