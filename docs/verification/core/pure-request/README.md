@@ -437,6 +437,18 @@ recovery read, the generation, the hash format check and the evidence. Leaf pari
 selection request under no policy, local and global policy for every acquisition shape, and
 the block time through the maximum age.
 
+**Move 19, side sends.** `LassoCore.Confirmation` holds transaction confirmation's rules: the
+path a finished send takes (a hint for a send no upstream received, a lookup for any other
+failed `eth_sendRawTransaction`, else nothing), the earlier sends that may have broadcast it,
+the routes to ask (the one that answered last, then each possible broadcast, one per profile
+and provider), whether a lookup may ask (a route, then time left, then a live caller), what an
+answer says, the fold that stops at a found transaction, the verdict, and whether a hinted
+error means no transaction provider was available. The shell keeps the lookups themselves,
+capacity release, telemetry and the error text. Leaf parity drives the confirmation with
+scripted lookups over each method, error category, dispatch count, captured route, broadcast
+set and answered route, and compares the result, the routes asked in order and the lookup
+telemetry.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on

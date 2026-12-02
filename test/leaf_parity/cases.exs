@@ -16,7 +16,7 @@ defmodule LeafParity.Cases do
   }
 
   alias Lasso.BlockPublication.Admission
-  alias Lasso.Core.Request.RequestOwner
+  alias Lasso.Core.Request.{RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Request.RequestOwner.AttemptCompletion
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamResponse}
   alias Lasso.JSONRPC.Error, as: JError
@@ -61,7 +61,8 @@ defmodule LeafParity.Cases do
     [:lasso, :rpc, :claim_audit, :decision],
     [:lasso, :rpc, :claim_audit, :census],
     [:lasso, :error_classification, :classified],
-    [:lasso, :routing, :selection_exhausted]
+    [:lasso, :routing, :selection_exhausted],
+    [:lasso, :rpc, :transaction_lookup]
   ]
 
   def record do
@@ -208,6 +209,7 @@ defmodule LeafParity.Cases do
       head_cases() ++
       rank_cases() ++
       analysis_cases() ++
+      confirmation_cases() ++
       strategy_cases() ++
       eligibility_cases() ++
       pipeline_cases()
@@ -1911,6 +1913,173 @@ defmodule LeafParity.Cases do
          do: {method, fact}
        ), fn {method, fact} -> RequestAnalysis.selector_class(method, fact) end}
     ]
+  end
+
+  # Every path a finished send takes: each method, error category and dispatch count, with no
+  # captured route, an only route and a preferred one, possible broadcasts that match the last
+  # send or differ from it, the route that answered or none, and lookups that find the
+  # transaction, find none, answer otherwise, fail or have no route. Records which routes each
+  # confirmation asked and in what order.
+  defp confirmation_cases do
+    route = fn provider, instance ->
+      %{
+        profile: "leaf",
+        provider_id: provider,
+        instance_id: instance,
+        transport: :http,
+        route_generation: 1
+      }
+    end
+
+    a = route.("a", "a1")
+    b = route.("b", "b1")
+    gone = route.("gone", "g1")
+
+    captures = [
+      nil,
+      {:ok, 1,
+       struct(RoutingPlan,
+         route: %{key: "send", mode: :only, providers: ["a", "b"]},
+         providers: [%{id: "a"}]
+       )},
+      {:ok, 1,
+       struct(RoutingPlan,
+         route: %{key: "send", mode: :prefer, providers: ["a"]},
+         providers: [%{id: "a"}, %{id: "b"}]
+       )}
+    ]
+
+    errors = [
+      JError.new(-32_000, "nonce too low", category: :provider_error),
+      JError.new(-32_000, "busy", category: :provider_error, data: %{retry_after_ms: 1_500}),
+      JError.new(-32_602, "invalid", category: :invalid_params),
+      JError.new(-32_005, "limited", category: :rate_limit, retriable?: true)
+    ]
+
+    broadcasts = [
+      {[], nil},
+      {[a], a},
+      {[a, b], a},
+      {[a, route.("a", "a2"), gone], b}
+    ]
+
+    answers = [
+      %{},
+      %{"a" => :found, "b" => :found},
+      %{"a" => :null, "b" => :found},
+      %{"a" => :null, "b" => :null},
+      %{"a" => :other, "b" => :null},
+      %{"a" => :failed, "b" => :upper}
+    ]
+
+    inputs =
+      for method <- ["eth_sendRawTransaction", "eth_sendRawTransactionSync", "eth_call"],
+          result <- Enum.map(errors, &{:error, &1}) ++ [:ok],
+          count <- [0, 1],
+          capture <- captures,
+          {possible, terminal} <- broadcasts,
+          answered <- [nil, {:response, b}, {:none, b}],
+          script <- answers,
+          not (answered in [nil, {:none, b}] and possible == []),
+          do: {method, result, count, capture, possible, terminal, answered, script}
+
+    [
+      {{TransactionConfirmation, :confirm, 6}, inputs, &leaf_confirm/1}
+    ]
+  end
+
+  defp leaf_confirm({method, result, count, capture, possible, terminal, answered, script}) do
+    hash = Lasso.Core.Support.TransactionOutcome.hash(["0x01"])
+
+    fact =
+      case answered do
+        {:response, _route} ->
+          struct(Lasso.RPC.AttemptTerminal.Response,
+            kind: :application_error,
+            identity: identity()
+          )
+
+        _ ->
+          nil
+      end
+
+    ctx =
+      context(method,
+        params: ["0x01"],
+        start_time: 0,
+        execution_envelope: %{envelope(method) | dispatch_count: count},
+        routing_capture: capture,
+        possible_broadcasts: possible,
+        terminal_attempt_channel: terminal,
+        terminal_attempt_fact: fact
+      )
+
+    execute = fn _scope, _chain, "eth_getTransactionByHash", [^hash], opts ->
+      provider = opts.captured_channel.provider_id
+
+      Process.put(:leaf_lookups, [
+        {provider, opts.timeout_ms > 0} | Process.get(:leaf_lookups, [])
+      ])
+
+      case Map.get(script, provider, :null) do
+        :found -> leaf_lookup_reply(%{"hash" => hash})
+        :upper -> leaf_lookup_reply(%{"hash" => String.upcase(hash)})
+        :null -> leaf_lookup_reply(nil)
+        :other -> leaf_lookup_reply(%{"hash" => 5})
+        :failed -> {:error, JError.new(-32_000, "down", category: :network_error), nil}
+      end
+    end
+
+    answered_route = fn _ctx ->
+      case answered do
+        {_kind, route} -> route
+        nil -> nil
+      end
+    end
+
+    route_channel = fn _ctx, route ->
+      if route.provider_id == "gone", do: nil, else: Map.put(route, :chain_id, 1)
+    end
+
+    Process.put(:leaf_lookups, [])
+
+    outcome =
+      case result do
+        {:error, error} ->
+          TransactionConfirmation.confirm(
+            {:error, error, ctx},
+            nil,
+            nil,
+            execute,
+            answered_route,
+            route_channel
+          )
+
+        :ok ->
+          TransactionConfirmation.confirm(
+            {:ok, :value, ctx},
+            nil,
+            nil,
+            execute,
+            answered_route,
+            route_channel
+          )
+      end
+
+    {untimed(outcome), Enum.reverse(Process.get(:leaf_lookups))}
+  end
+
+  # A confirmed send records its latency since the request started, which differs per run.
+  defp untimed({kind, value, ctx}),
+    do: {kind, value, Map.drop(ctx, [:end_to_end_latency_ms, :lasso_overhead_ms])}
+
+  defp leaf_lookup_reply(result) do
+    {:ok,
+     %Lasso.RPC.Response.Success{
+       id: 1,
+       jsonrpc: "2.0",
+       raw_bytes: Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "result" => result})
+     }, nil}
   end
 
   defp ws_cases do
