@@ -479,6 +479,32 @@ defmodule LassoCore.Request do
 
   def end_with(request, _reason), do: request
 
+  @doc """
+  Whether an error the request is about to return still has its caller. Without a caller
+  guard it renders as chosen. With one, a request that ended for its caller or an error that
+  is a cancellation closes for the caller, and otherwise the request's openness decides.
+
+  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`).
+  """
+  @spec error_openness(:unchecked | :checked, atom() | nil, atom() | nil, Facts.t()) ::
+          :render | {:close, :caller_abandoned | :deadline_exhausted} | {:read, atom()}
+  def error_openness(:unchecked, _terminal_reason, _category, _facts), do: :render
+
+  def error_openness(:checked, :caller_abandoned, _category, _facts),
+    do: {:close, :caller_abandoned}
+
+  def error_openness(:checked, _terminal_reason, :cancelled, _facts),
+    do: {:close, :caller_abandoned}
+
+  def error_openness(:checked, _terminal_reason, _category, facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :ok} -> :render
+      {:ok, :caller_abandoned} -> {:close, :caller_abandoned}
+      {:ok, :deadline_exhausted} -> {:close, :deadline_exhausted}
+      asked -> asked
+    end
+  end
+
   @doc "Passes over a candidate, recording why the walk moved on when it says."
   @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
   def skip_candidate(request, {:some, reason}),

@@ -549,12 +549,8 @@ defmodule Lasso.RPC.RequestPipeline do
     walk_command(command, %{walk | ctx: %{ctx | request: request}})
   end
 
-  defp walk_fact(:request_open, _facts, %{ctx: ctx, guard: caller_guard}) do
-    case request_open(ctx, caller_guard) do
-      :ok -> :ok
-      {:error, closed} -> closed
-    end
-  end
+  defp walk_fact(:request_open, _facts, %{ctx: ctx, guard: caller_guard}),
+    do: request_openness(ctx, caller_guard)
 
   defp walk_fact(:listed_rest?, _facts, %{rest: rest}), do: is_list(rest)
   defp walk_fact(:pinned?, _facts, %{ctx: ctx}), do: not is_nil(ctx.opts.provider_override)
@@ -2026,30 +2022,30 @@ defmodule Lasso.RPC.RequestPipeline do
           caller_guard
       end
 
+    guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
+
     openness =
-      cond do
-        caller_guard == :unchecked ->
-          :ok
-
-        RequestContext.terminal_reason(ctx) == :caller_abandoned or
-            jerr.category == :cancelled ->
-          {:error, :caller_abandoned}
-
-        true ->
-          request_open(ctx, caller_guard)
-      end
+      Facts.ask(
+        &Request.error_openness(
+          guard_state,
+          RequestContext.terminal_reason(ctx),
+          jerr.category,
+          &1
+        ),
+        fn :request_open, _facts -> request_openness(ctx, caller_guard) end
+      )
 
     case openness do
-      :ok ->
+      :render ->
         finalize_selected_error(jerr, ctx)
 
-      {:error, :caller_abandoned} ->
+      {:close, :caller_abandoned} ->
         finalize_selected_error(caller_abandoned_error(), %{
           RequestContext.put_terminal_reason(ctx, :caller_abandoned)
           | public_response_attempt: nil
         })
 
-      {:error, :deadline_exhausted} ->
+      {:close, :deadline_exhausted} ->
         finalize_selected_error(advised_error(ctx, {:bounded, :deadline_exhausted}, nil), %{
           RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
           | public_response_attempt: nil
@@ -2103,6 +2099,13 @@ defmodule Lasso.RPC.RequestPipeline do
       retriable?: false,
       breaker_penalty?: false
     )
+  end
+
+  defp request_openness(ctx, caller_guard) do
+    case request_open(ctx, caller_guard) do
+      :ok -> :ok
+      {:error, closed} -> closed
+    end
   end
 
   defp request_open(ctx, caller_guard) do
