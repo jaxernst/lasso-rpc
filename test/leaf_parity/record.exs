@@ -109,6 +109,45 @@ owner_source
 |> String.replace(~r/end\z/, owner_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/request/request_owner.ex")
 
+# The Finch adapter's private choices, each run inside an installed attempt context when the
+# input is tracked, answering with what it returned and the terminal it reported.
+finch_bridges = """
+  def leaf_request_outcome(input, tracked, io_duration_us, method_class) do
+    context =
+      if tracked,
+        do: AttemptProtocol.new_context(self(), make_ref(), 1_000_000_000_000_000_000)
+
+    if context, do: AttemptProtocol.install_context(context)
+
+    try do
+      result = handle_request_outcome(input, context, :lease, io_duration_us, method_class)
+      reported = if context, do: AttemptProtocol.take_terminal_candidate(context), else: :untracked
+      {result, reported}
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+
+  def leaf_handle_response(status, body, headers), do: handle_response(status, body, headers)
+
+  def leaf_send_start_error(reason) do
+    context = AttemptProtocol.new_context(self(), make_ref(), 1_000_000_000_000_000_000)
+    AttemptProtocol.install_context(context)
+
+    try do
+      {send_start_error(reason, context), AttemptProtocol.take_terminal_candidate(context)}
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+"""
+
+"lib/lasso/core/transport/http/adapters/finch.ex"
+|> File.read!()
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, finch_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/transport/http/adapters/finch.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 

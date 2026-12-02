@@ -19,6 +19,7 @@ defmodule LeafParity.Cases do
   alias Lasso.Core.Request.RequestOwner.AttemptCompletion
   alias Lasso.Core.Transport.AttemptProtocol
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.Transport.HTTP.Client.Finch, as: FinchAdapter
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.RequestContext
@@ -110,7 +111,15 @@ defmodule LeafParity.Cases do
   defp exception(%Protocol.UndefinedError{protocol: protocol, value: value}),
     do: {:raise, Protocol.UndefinedError, protocol, normalize(value)}
 
-  defp exception(error), do: {:raise, error.__struct__, Exception.message(error)}
+  defp exception(error), do: {:raise, error.__struct__, sorted_maps(Exception.message(error))}
+
+  # An inspected map prints its atom keys in atom-table order, which follows what each build
+  # happened to load first, so a message's flat maps compare with their entries sorted.
+  defp sorted_maps(message) do
+    Regex.replace(~r/%\{([^{}]*)\}/, message, fn _map, entries ->
+      "%{" <> (entries |> String.split(", ") |> Enum.sort() |> Enum.join(", ")) <> "}"
+    end)
+  end
 
   @doc false
   def event(event, measurements, metadata, _config),
@@ -182,6 +191,7 @@ defmodule LeafParity.Cases do
       reducer_cases() ++
       owner_cases() ++
       protocol_cases() ++
+      finch_cases() ++
       pipeline_cases()
   end
 
@@ -1348,6 +1358,55 @@ defmodule LeafParity.Cases do
     do: tuple |> Tuple.to_list() |> Enum.map(&mask/1) |> List.to_tuple()
 
   defp mask(value), do: value
+
+  # Every outcome a send returns, raises or throws, at each dispatch state and tracker health,
+  # tracked or not, for an ordinary read and a raw transaction broadcast.
+  defp finch_cases do
+    error_body = ~s({"jsonrpc":"2.0","id":1,"error":{"code":-32000,"message":"slow down"}})
+    success_body = ~s({"jsonrpc":"2.0","id":1,"result":"0x1"})
+
+    responses =
+      for status <- [200, 204, 299, 302, 401, 402, 403, 404, 406, 408, 429, 500, 503],
+          body <- [error_body, success_body, "not json", ""],
+          headers <- [[], [{"retry-after", "3"}]],
+          do: {:returned, {:ok, %Finch.Response{status: status, body: body, headers: headers}}}
+
+    failures =
+      [
+        {:returned, {:error, {:response_limit, :response_too_large}}},
+        {:returned, {:error, %Finch.Error{reason: :pool_timeout}}},
+        {:returned, {:error, %Finch.HTTPError{reason: :invalid}}},
+        {:returned, {:error, :unexpected}},
+        {:raised, %RuntimeError{message: "boom"}},
+        {:raised, %Finch.TransportError{reason: :closed}},
+        {:caught, :exit, :shutdown},
+        {:caught, :throw, %Finch.HTTPError{reason: :invalid}}
+      ] ++
+        for reason <- [:timeout, :econnrefused, :econnreset, :closed, :nxdomain, :ehostunreach],
+            do: {:returned, {:error, %Finch.TransportError{reason: reason}}}
+
+    outcomes =
+      for outcome <- responses ++ failures,
+          state <- [:not_started, :started, :confirmed],
+          healthy <- [true, false],
+          tracked <- [true, false],
+          class <- [:replay_safe, :raw_transaction_broadcast],
+          do: {{outcome, state, healthy}, tracked, class}
+
+    [
+      {{FinchAdapter, :leaf_request_outcome, 4}, outcomes,
+       fn {input, tracked, class} ->
+         input |> FinchAdapter.leaf_request_outcome(tracked, 7, class) |> mask()
+       end},
+      {{FinchAdapter, :leaf_handle_response, 3}, Enum.map(responses, &elem(elem(&1, 1), 1)),
+       fn %Finch.Response{status: status, body: body, headers: headers} ->
+         FinchAdapter.leaf_handle_response(status, body, headers)
+       end},
+      {{FinchAdapter, :leaf_send_start_error, 1},
+       [{:upstream_request_budget_exhausted, :http}, :deadline_expired, :owner_down],
+       &(&1 |> FinchAdapter.leaf_send_start_error() |> mask())}
+    ]
+  end
 
   defp reduce(steps),
     do: Enum.reduce(steps, ExecutionReducer.new(identity(), 0, 100), &reducer_step/2)

@@ -11,6 +11,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
+  alias LassoCore.Attempt.Http
 
   @minimum_timeout_us 1_000
 
@@ -158,8 +159,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          request_timeout: remaining_ms
        ]}
     else
-      AttemptProtocol.predispatch_failure(context, :deadline)
-      {:error, {:local_capacity_rejection, :deadline}}
+      send_start_error(:deadline_expired, context)
     end
   end
 
@@ -262,19 +262,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     if monotonic_now.() < deadline_us, do: :ok, else: {:error, :deadline_expired}
   end
 
-  defp send_start_error({:upstream_request_budget_exhausted, _} = reason, context) do
-    AttemptProtocol.predispatch_failure(context, :local)
-    {:error, reason}
-  end
-
-  defp send_start_error(:deadline_expired, context) do
-    AttemptProtocol.predispatch_failure(context, :deadline)
-    {:error, {:local_capacity_rejection, :deadline}}
-  end
-
-  defp send_start_error(:owner_down, context) do
-    AttemptProtocol.predispatch_failure(context, :local)
-    {:error, {:local_capacity_rejection, :dispatch_cancelled}}
+  defp send_start_error(reason, context) do
+    {failure, error} = Http.start_refusal(reason)
+    AttemptProtocol.predispatch_failure(context, failure)
+    {:error, error}
   end
 
   defp finch_request(request, finch_name, request_options, opts, lease, context, tracker_token) do
@@ -524,18 +515,16 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
        ) do
     case handle_response(status, body, headers) do
       {:error, reason} = error ->
-        # Send-class response facts are committed by HTTP after normalization.
-        # A received non-2xx response is not an indeterminate transport failure.
-        unless method_class == :raw_transaction_broadcast,
-          do: emit_http_error(context, reason, io_duration_us)
+        if Http.reports_failure?(method_class),
+          do: report(context, Http.failed_report(failed_answer(reason), io_duration_us))
 
         error
 
       {:ok, {:raw, raw_body}} ->
-        cond do
-          is_nil(context) -> {:ok, {:raw, raw_body}}
-          status in [401, 403] -> {:ok, {:raw, raw_body, lease, status}}
-          true -> {:ok, {:raw, raw_body, lease}}
+        case Http.retention(tracking(context), status) do
+          :plain -> {:ok, {:raw, raw_body}}
+          :leased_with_status -> {:ok, {:raw, raw_body, lease, status}}
+          :leased -> {:ok, {:raw, raw_body, lease}}
         end
     end
   end
@@ -547,13 +536,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          io_duration_us,
          _method_class
        ) do
-    AttemptProtocol.terminal(context, :response, %{
-      response_kind: :error,
-      error_code: -32_005,
-      error_category: :local_capacity_rejection,
-      io_duration_us: io_duration_us
-    })
-
+    report(context, Http.limit_report(io_duration_us))
     {:error, {:response_limit, reason}}
   end
 
@@ -565,12 +548,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          _io_duration_us,
          _method_class
        ) do
-    failure =
-      if reason in [:timeout, :econnrefused, :econnreset, :closed, :nxdomain],
-        do: :connect_failure,
-        else: :local
-
-    AttemptProtocol.predispatch_failure(context, failure)
+    AttemptProtocol.predispatch_failure(context, Http.connect_reason(reason))
     normalize_finch_error(error)
   end
 
@@ -581,8 +559,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          _io_duration_us,
          _method_class
        ) do
-    certainty = dispatch_certainty(dispatch_state, tracker_healthy?)
-    emit_failure(context, reason, certainty)
+    certainty = Http.certainty(dispatch_state, tracker_healthy?)
+    report(context, Http.failure_report(certainty, wire_error(reason)))
     normalize_finch_error(reason)
   end
 
@@ -593,14 +571,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          _io_duration_us,
          _method_class
        ) do
-    certainty = dispatch_certainty(dispatch_state, tracker_healthy?)
-    emit_failure(context, error, certainty)
-
-    if certainty == :not_dispatched do
-      {:error, {:local_capacity_rejection, :pool_checkout_timeout}}
-    else
-      {:error, {:network_error, "Request failed"}}
-    end
+    certainty = Http.certainty(dispatch_state, tracker_healthy?)
+    report(context, Http.failure_report(certainty, wire_error(error)))
+    {:error, Http.crash_error(:raised, certainty)}
   end
 
   defp handle_request_outcome(
@@ -610,31 +583,32 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
          _io_duration_us,
          _method_class
        ) do
-    certainty = dispatch_certainty(dispatch_state, tracker_healthy?)
-    emit_failure(context, reason, certainty)
+    certainty = Http.certainty(dispatch_state, tracker_healthy?)
+    report(context, Http.failure_report(certainty, wire_error(reason)))
+    {:error, Http.crash_error(:caught, certainty)}
+  end
 
-    if certainty == :not_dispatched do
-      {:error, {:local_capacity_rejection, :pool_unavailable}}
-    else
-      {:error, {:network_error, "Request failed"}}
+  defp tracking(nil), do: :untracked
+  defp tracking(_context), do: :tracked
+
+  defp report(context, {:predispatch, reason}),
+    do: AttemptProtocol.predispatch_failure(context, reason)
+
+  defp report(context, {:terminal, kind, fields}),
+    do: AttemptProtocol.terminal(context, kind, fields)
+
+  defp failed_answer({:rate_limit, _payload} = reason) do
+    case RateLimitState.extract_retry_after(ErrorNormalizer.normalize(reason).data) do
+      nil -> {:rate_limit, :none}
+      retry_after_ms -> {:rate_limit, {:some, retry_after_ms}}
     end
   end
 
-  defp dispatch_certainty(:confirmed, _tracker_healthy?), do: :dispatched
-  defp dispatch_certainty(:started, _tracker_healthy?), do: :indeterminate
-  defp dispatch_certainty(:not_started, true), do: :not_dispatched
-  defp dispatch_certainty(:not_started, false), do: :indeterminate
+  defp failed_answer({class, %{status: status}}), do: {class, status}
 
-  defp emit_failure(context, _reason, :not_dispatched) do
-    AttemptProtocol.predispatch_failure(context, :pool_unavailable)
-  end
-
-  defp emit_failure(context, reason, certainty) do
-    AttemptProtocol.terminal(context, :transport_failure, %{
-      reason: transport_reason(reason),
-      certainty: certainty
-    })
-  end
+  defp wire_error(%Finch.TransportError{reason: reason}), do: {:transport_error, reason}
+  defp wire_error(%Finch.HTTPError{}), do: :http_error
+  defp wire_error(_error), do: :other
 
   defp normalize_finch_error(%Finch.TransportError{reason: :timeout}), do: {:error, :timeout}
 
@@ -648,12 +622,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     do: {:error, {:network_error, "HTTP protocol error"}}
 
   defp normalize_finch_error(reason), do: {:error, reason}
-
-  defp transport_reason(%Finch.TransportError{reason: :timeout}), do: :timeout
-  defp transport_reason(%Finch.TransportError{reason: :nxdomain}), do: :dns
-  defp transport_reason(%Finch.TransportError{reason: :closed}), do: :closed
-  defp transport_reason(%Finch.HTTPError{}), do: :protocol
-  defp transport_reason(_reason), do: :connection
 
   defp transport_message(:closed), do: "Connection closed"
   defp transport_message(:econnrefused), do: "Connection refused"
@@ -670,8 +638,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  # A spent plan allowance (HTTP 402) is a capacity answer like 429, not an upstream fault.
-  defp handle_response(status, body, headers) when status in [402, 429] do
+  defp handle_response(status, body, headers) do
+    case Http.status(status) do
+      :rate_limited -> {:error, {:rate_limit, rate_limit_payload(status, body, headers)}}
+      :success -> {:ok, {:raw, body}}
+      :check_body -> failed_response(status, body)
+    end
+  end
+
+  defp rate_limit_payload(status, body, headers) do
     error =
       case UpstreamResponse.parse_unary(body) do
         {:ok, %UpstreamResponse.Validated{kind: :error} = error} -> error
@@ -691,73 +666,21 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           }
       end
 
-    payload =
-      case ErrorNormalizer.retry_after_ms(headers, error) do
-        nil -> payload
-        delay -> Map.put(payload, :retry_after_ms, delay)
-      end
-
-    {:error, {:rate_limit, payload}}
+    case ErrorNormalizer.retry_after_ms(headers, error) do
+      nil -> payload
+      delay -> Map.put(payload, :retry_after_ms, delay)
+    end
   end
 
-  defp handle_response(status, body, _headers) when status in 200..299, do: {:ok, {:raw, body}}
-
-  defp handle_response(status, body, _headers) do
+  defp failed_response(status, body) do
     case UpstreamResponse.parse_unary(body) do
       {:ok, %UpstreamResponse.Validated{kind: :error}} ->
         {:ok, {:raw, body}}
 
       _not_json_rpc_error ->
-        classify_http_error(status, body)
+        {:error, {Http.failed_status(status), %{status: status, body: body}}}
     end
   end
-
-  defp classify_http_error(408, body),
-    do: {:error, {:server_error, %{status: 408, body: body}}}
-
-  defp classify_http_error(status, body) when status >= 500,
-    do: {:error, {:server_error, %{status: status, body: body}}}
-
-  defp classify_http_error(status, body),
-    do: {:error, {:client_error, %{status: status, body: body}}}
-
-  defp emit_http_error(context, reason, io_duration_us) do
-    case reason do
-      {:rate_limit, _payload} ->
-        error = ErrorNormalizer.normalize(reason)
-
-        attrs = %{
-          response_kind: :error,
-          error_code: -32_005,
-          error_category: :rate_limit,
-          retry_after_ms: RateLimitState.extract_retry_after(error.data),
-          io_duration_us: io_duration_us
-        }
-
-        AttemptProtocol.terminal(
-          context,
-          :response,
-          Map.reject(attrs, fn {_key, value} -> is_nil(value) end)
-        )
-
-      {:client_error, %{status: 406}} ->
-        AttemptProtocol.terminal(context, :response, %{
-          response_kind: :error,
-          error_code: -32_006,
-          error_category: :capability_violation,
-          io_duration_us: io_duration_us
-        })
-
-      _other ->
-        AttemptProtocol.terminal(context, :transport_failure, %{
-          reason: http_status_reason(reason),
-          certainty: :dispatched
-        })
-    end
-  end
-
-  defp http_status_reason({:server_error, _body}), do: :server_error
-  defp http_status_reason({:client_error, _body}), do: :client_error
 
   defp bounded_headers(provider) do
     provider
