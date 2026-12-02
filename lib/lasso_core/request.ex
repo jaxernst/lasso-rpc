@@ -514,6 +514,8 @@ defmodule LassoCore.Request do
           | {:identity, :ok | :rejected}
           | {:reserved, :ok | {:error, atom()}}
           | {:activated, :ok | {:stale, route()}}
+          | {:attempt_ended, Ending.t()}
+          | {:fallback_none, Ending.t()}
 
   @typedoc """
   What the shell does next on the candidate walk. `:pass_over` and `:walk_on` both move to the
@@ -536,6 +538,11 @@ defmodule LassoCore.Request do
           | :send
           | :exhaust_dispatch
           | {:bounded, atom()}
+          | {:follow, attempt_verdict() | {:range_terminal, term()}}
+          | :claim_peer
+          | {:claim_denied, :dispatch_budget_denied | :deadline_denied}
+          | {:fallback, :plain | {:range_limit, term()} | {:capability_refusal, term()}}
+          | {:fallback_ended, :recorded | :unrecorded, :exhaust_dispatch | :walk_on | :terminal}
 
   @type breaker_refusal ::
           :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
@@ -543,13 +550,13 @@ defmodule LassoCore.Request do
   @doc """
   One turn of the candidate walk: the request after `event` and what the shell does next.
 
-  Facts: `:request_open` (`:open`, `:caller_abandoned` or `:deadline_exhausted`), the candidate
+  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`), the candidate
   turn's facts, and `:now_us` when a candidate is admitted against the budget.
   """
   @spec step(t(), walk_event(), Facts.t()) :: {t(), walk_command()} | {:read, atom()}
   def step(request, :next, facts) do
     case Facts.read(facts, :request_open) do
-      {:ok, :open} -> {request, :pop}
+      {:ok, :ok} -> {request, :pop}
       {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
       {:ok, :deadline_exhausted} -> {request, {:close, :deadline_exhausted}}
       asked -> asked
@@ -606,6 +613,55 @@ defmodule LassoCore.Request do
     budget = Budget.release_dispatch(budget, instance_id, transport)
     {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}), :walk_on}
   end
+
+  def step(request, {:attempt_ended, ending}, facts) do
+    case after_attempt(request, ending, facts) do
+      {:read, _key} = asked -> asked
+      verdict -> follow(request, verdict, facts)
+    end
+  end
+
+  def step(request, {:fallback_none, ending}, facts) do
+    case exhausted_fallback(request, ending, facts) do
+      :dispatch_budget_exhausted ->
+        {%{request | terminal_reason: :dispatch_budget_exhausted},
+         {:fallback_ended, :recorded, :exhaust_dispatch}}
+
+      :walk_on ->
+        {request, {:fallback_ended, :unrecorded, :walk_on}}
+
+      :walk_on_recorded ->
+        {request, {:fallback_ended, :recorded, :walk_on}}
+
+      :providers_exhausted ->
+        {%{request | terminal_reason: :providers_exhausted},
+         {:fallback_ended, :unrecorded, :terminal}}
+
+      asked ->
+        asked
+    end
+  end
+
+  defp follow(request, :claim, facts) do
+    case claim_admission(request, facts) do
+      :admitted -> {request, :claim_peer}
+      :dispatch_budget_denied -> {request, {:claim_denied, :dispatch_budget_denied}}
+      :deadline_denied -> {request, {:claim_denied, :deadline_denied}}
+      asked -> asked
+    end
+  end
+
+  defp follow(request, :range_terminal, %{range_translation: {:ok, range_error}}),
+    do: {request, {:follow, {:range_terminal, range_error}}}
+
+  defp follow(request, :range_fallback, %{range_translation: {:ok, range_error}}),
+    do: {request, {:fallback, {:range_limit, range_error}}}
+
+  defp follow(request, :capability_fallback, %{range_translation: {:capability_refusal, error}}),
+    do: {request, {:fallback, {:capability_refusal, error}}}
+
+  defp follow(request, :fallback, _facts), do: {request, {:fallback, :plain}}
+  defp follow(request, verdict, _facts), do: {request, {:follow, verdict}}
 
   defp admit(%{budget: budget} = request, next, facts) do
     case Facts.read(facts, :now_us) do
