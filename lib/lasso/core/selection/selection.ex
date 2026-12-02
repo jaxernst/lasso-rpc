@@ -35,6 +35,7 @@ defmodule Lasso.RPC.Selection do
   alias Lasso.RPC.Selection.HeadSuitability
   alias Lasso.RPC.Strategies.LoadBalanced
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
+  alias LassoCore.Rank
   # Selection should be transport-policy agnostic. Transport constraints
   # should be provided by the caller via opts.
 
@@ -456,11 +457,9 @@ defmodule Lasso.RPC.Selection do
       seen = if load_balanced?, do: MapSet.union(seen, attempted), else: seen
 
       tier
-      |> Enum.group_by(&HeadSuitability.class(head, {&1.instance_id, &1.transport}))
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.flat_map_reduce(seen, fn {_class, group}, seen ->
-        order_class_group(group, load_balanced?, method, seen)
-      end)
+      |> Enum.map(&{&1, HeadSuitability.class(head, {&1.instance_id, &1.transport})})
+      |> Rank.class_groups()
+      |> Enum.flat_map_reduce(seen, &order_class_group(&1, load_balanced?, method, &2))
     end)
   end
 
@@ -503,7 +502,7 @@ defmodule Lasso.RPC.Selection do
 
     if Enum.any?(candidates, & &1.learned_feedback_degraded?) and
          strategy in [:fastest, :balanced_fast] do
-      {Enum.sort_by(channels, &{&1.provider_id, &1.transport}), nil}
+      {channels |> Enum.map(&{&1, &1.provider_id, &1.transport}) |> Rank.by_name(), nil}
     else
       ranked =
         strategy_mod.rank_channels(
@@ -601,7 +600,7 @@ defmodule Lasso.RPC.Selection do
   defp tier_channels(channels, circuit_state_map, rate_limit_map, order_tier) do
     {tiers, _seen} =
       channels
-      |> Enum.flat_map(fn channel ->
+      |> Enum.map(fn channel ->
         circuit_state =
           Map.get(circuit_state_map, {channel.provider_id, channel.transport}, :closed)
 
@@ -610,19 +609,10 @@ defmodule Lasso.RPC.Selection do
           |> Map.get(channel.provider_id, %{http: false, ws: false})
           |> Map.get(channel.transport, false)
 
-        case {circuit_state, rate_limited} do
-          {:closed, false} -> [{1, channel}]
-          {:half_open, false} -> [{2, channel}]
-          {:closed, true} -> [{3, channel}]
-          {:half_open, true} -> [{4, channel}]
-          _unavailable -> []
-        end
+        {channel, circuit_state, rate_limited}
       end)
-      |> Enum.sort_by(&elem(&1, 0))
-      |> Enum.chunk_by(&elem(&1, 0))
-      |> Enum.map_reduce(MapSet.new(), fn tier, seen ->
-        order_tier.(Enum.map(tier, &elem(&1, 1)), seen)
-      end)
+      |> Rank.tiers()
+      |> Enum.map_reduce(MapSet.new(), order_tier)
 
     List.flatten(tiers)
   end

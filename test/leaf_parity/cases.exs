@@ -28,6 +28,7 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.RequestAnalysis
   alias Lasso.RPC.RoutingEvidence.Summary
+  alias Lasso.RPC.{RoutingPlan, Selection}
   alias Lasso.RPC.Strategies.{BalancedFast, LoadBalanced, Priority}
   alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{HeadPolicy, MissingBlock, NullRecovery, RequestPipeline}
@@ -1488,6 +1489,7 @@ defmodule LeafParity.Cases do
 
     runs = Enum.flat_map(0..4, &sequences(pool, &1))
     keys = [{"a", :http}, {"a", :ws}, {"b", :http}, {"c", :http}]
+    provider_routes = [{"a", :http}, {"a", :ws}, {"b", :http}, {"c", :http}, {"d", :http}]
 
     evidence = [
       nil,
@@ -1594,6 +1596,39 @@ defmodule LeafParity.Cases do
       {{LoadBalanced, :distinct_instances_first, 2},
        for(run <- runs, seen <- seen_sets, do: {run, seen}),
        fn {run, seen} -> LoadBalanced.distinct_instances_first(run, seen) end},
+      {{Selection, :tier_channels, 3}, for(run <- runs, i <- 0..11, do: {run, i}),
+       fn {run, i} ->
+         states = [:closed, :half_open, :open, nil]
+         limits = [false, true, nil]
+
+         circuits =
+           for {{provider, transport}, j} <- Enum.with_index(provider_routes),
+               rem(i + j, 5) != 4,
+               into: %{},
+               do: {{provider, transport}, Enum.at(states, rem(i * (j + 1) + j, 4))}
+
+         limited =
+           for {provider, j} <- Enum.with_index(["a", "b", "c"]),
+               rem(i + j, 4) != 3,
+               into: %{},
+               do:
+                 {provider,
+                  %{
+                    http: Enum.at(limits, rem(i + j, 3)),
+                    ws: Enum.at(limits, rem(i * 2 + j, 3))
+                  }}
+
+         Selection.tier_channels(run, circuits, limited)
+       end},
+      {{RoutingPlan, :route_first, 3},
+       for(
+         run <- runs,
+         route <- [nil, %{providers: []}, %{providers: ["c", "a"]}, %{providers: ["b", "d", "b"]}],
+         do: {run, route}
+       ),
+       fn {run, route} ->
+         RoutingPlan.route_first(struct(RoutingPlan, route: route), run, & &1.provider_id)
+       end},
       {{LoadBalanced, :order_fallbacks, 3},
        for(
          run <- runs,

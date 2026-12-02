@@ -134,6 +134,68 @@ defmodule LassoCore.Rank do
   defp transport_rank(_transport), do: 1
 
   @doc """
+  Orders routes by provider name, byte by byte, then HTTP before WebSocket.
+  """
+  @spec by_name([{term(), binary(), transport()}]) :: [term()]
+  def by_name(entries), do: :lists.map(&unkey/1, sort(:lists.map(&name_key/1, entries)))
+
+  defp name_key({item, name, transport}), do: {[name, transport_rank(transport)], item}
+
+  @doc """
+  Places the routes a route list names first, in its order, then the rest in theirs. Entries
+  carry the named route's position in the list.
+  """
+  @spec listed_first([{term(), {:listed, non_neg_integer()} | :unlisted}]) :: [term()]
+  def listed_first(entries) do
+    listed = :lists.flatmap(&listed_key/1, entries)
+    :lists.map(&unkey/1, sort(listed)) ++ :lists.flatmap(&unlisted/1, entries)
+  end
+
+  defp listed_key({item, {:listed, position}}), do: [{[position], item}]
+  defp listed_key(_entry), do: []
+
+  defp unlisted({item, :unlisted}), do: [item]
+  defp unlisted(_entry), do: []
+
+  @doc """
+  Splits routes into availability tiers: a closed circuit without a rate limit, then a half
+  open circuit without one, closed and rate limited, and half open and rate limited. Routes in
+  any other state are left out, empty tiers are dropped and each tier keeps its routes' order.
+  """
+  @spec tiers([{term(), atom(), term()}]) :: [[term()]]
+  def tiers(entries) do
+    :lists.flatmap(
+      fn tier -> nonempty(:lists.flatmap(fn entry -> in_tier(entry, tier) end, entries)) end,
+      [1, 2, 3, 4]
+    )
+  end
+
+  defp in_tier({item, circuit, limited}, tier) do
+    if tier_of(circuit, limited) == tier, do: [item], else: []
+  end
+
+  defp tier_of(:closed, false), do: 1
+  defp tier_of(:half_open, false), do: 2
+  defp tier_of(:closed, true), do: 3
+  defp tier_of(:half_open, true), do: 4
+  defp tier_of(_circuit, _limited), do: 0
+
+  @doc "Groups routes by head class, 0 to 2, each group keeping its routes' order."
+  @spec class_groups([{term(), head_class()}]) :: [[term()]]
+  def class_groups(entries) do
+    :lists.flatmap(
+      fn class -> nonempty(:lists.flatmap(fn entry -> of_class(entry, class) end, entries)) end,
+      [0, 1, 2]
+    )
+  end
+
+  defp of_class({item, class}, class), do: [item]
+  defp of_class(_entry, _class), do: []
+
+  defp nonempty([]), do: []
+  defp nonempty(items), do: [items]
+
+  @doc """
   Orders routes by latency: reliable routes before unreliable ones, and within each, the
   measured routes by a weighted random permutation before the stale ones in random order. A
   measured route weighs its best peer's mean latency over its own, raised to `beta`.
@@ -331,7 +393,8 @@ defmodule LassoCore.Rank do
       else: [first | merge(lefts, right)]
   end
 
-  # Keys are lists of numbers compared by value, element by element.
+  # Keys are lists compared element by element, numbers by value and names byte by byte; each
+  # position holds one kind.
   defp precedes?([left | lefts], [right | rights]) do
     cond do
       left < right -> true

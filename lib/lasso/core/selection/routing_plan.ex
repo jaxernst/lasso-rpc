@@ -106,8 +106,15 @@ defmodule Lasso.RPC.RoutingPlan do
 
   def route_first(%__MODULE__{route: %{providers: ids}}, items, id) do
     positions = ids |> Enum.with_index() |> Map.new()
-    {listed, rest} = Enum.split_with(items, &Map.has_key?(positions, id.(&1)))
-    Enum.sort_by(listed, &Map.fetch!(positions, id.(&1))) ++ rest
+
+    items
+    |> Enum.map(fn item ->
+      case Map.fetch(positions, id.(item)) do
+        {:ok, position} -> {item, {:listed, position}}
+        :error -> {item, :unlisted}
+      end
+    end)
+    |> LassoCore.Rank.listed_first()
   end
 
   @doc "The route's metadata for responses and errors: its key, mode and listed providers."

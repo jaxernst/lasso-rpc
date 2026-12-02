@@ -386,6 +386,13 @@ instance, an alternate transport and an unidentified route, under twelve evidenc
 rate assignments and two seeds, with the weighted permutation also run on constant draws at 0,
 0.5 and 1, and compares the next draw after each call, so a changed draw count shows.
 
+Selection's own orders come from `Rank` as well: the availability tiers by circuit state and
+rate limit, the head-class groups inside each tier, a route's named providers first in its
+order, and the order by provider name and transport when learned feedback is degraded. Sort
+keys may hold provider names, compared byte by byte, beside numbers. Leaf parity runs the
+tiering under twelve circuit and rate-limit tables with missing entries and unknown states,
+and the route order under routes that are absent, empty, partial or name a provider twice.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on
