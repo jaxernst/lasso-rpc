@@ -1,0 +1,796 @@
+defmodule LassoCore.SecondShellTest do
+  @moduledoc """
+  A second shell for the request core. It drives `LassoCore.Request.step/3` over a scripted
+  fleet: it performs each command against the script, answers each question from it, and
+  reports what it found, without deciding anything the core decides. Every upstream answer
+  carries a capacity lease, which the shell holds and disposes of through `LassoCore.Leases`
+  as each command directs.
+
+  Named scenarios walk the paths the pipeline takes: a stale and a failed source before a
+  served answer, a claim audit that holds the original while a peer answers, a missing block
+  recovered from an alternate or returned when the alternate fails, and a deadline that closes
+  the walk. Around the walk it drives the phases the pipeline runs before and after it: head
+  admission's publication, the rank order of the fleet, transaction confirmation's lookups with
+  their leases, and a hedge's claim and run. Generated fleets check that every walk finishes once, within a bounded number of
+  steps, with every lease released once or handed off with the answer.
+  """
+  use ExUnit.Case, async: true
+
+  require LassoCore.Ending
+  require LassoCore.Recovery
+
+  alias LassoCore.{
+    Budget,
+    Claim,
+    Confirmation,
+    Ending,
+    Head,
+    Hedge,
+    Leases,
+    Rank,
+    Recovery,
+    Request
+  }
+
+  @timeout_ms 1_000
+  @step_us 1_000
+  @height 100
+  @max_steps 400
+
+  # Commands the generated walks must reach between them, so the checks are not vacuous.
+  @reached [
+    :pop,
+    :demote,
+    :pass_over,
+    :walk_on,
+    :retry_passed_over,
+    :send,
+    :follow,
+    :claim_peer,
+    :fallback,
+    :fallback_ended,
+    :assess_missing,
+    :serve_success,
+    :recover,
+    :alternate_replaced,
+    :alternate_null,
+    :alternate_failed,
+    :serve_original,
+    :abandon_original,
+    :close,
+    :bounded,
+    :exhaust
+  ]
+
+  describe "named paths" do
+    test "a stale route and a failing route give way to a served answer" do
+      run =
+        walk(%{
+          "a" => upstream(activation: :stale),
+          "b" => upstream(answer: {:error, :server_error}),
+          "c" => upstream(answer: :success)
+        })
+
+      assert run.answer == {:ok, "c"}
+      assert disposed(run) == %{{"b", 1} => :retry_started}
+      assert run.handed_off == [{"c", 1}]
+    end
+
+    test "a source whose every route fails ends exhausted with the last error" do
+      run =
+        walk(%{
+          "a" => upstream(answer: {:error, :server_error}),
+          "b" => upstream(answer: {:error, :server_error}, fallback?: false)
+        })
+
+      assert run.answer == {:error, "b"}
+      assert disposed(run) == %{{"a", 1} => :retry_started}
+    end
+
+    test "a claim audit holds the original while a peer answers" do
+      run =
+        walk(
+          %{
+            "a" => upstream(answer: {:error, :invalid_params}, claim: :eligible_claim),
+            "b" => upstream(answer: :success)
+          },
+          claim_mode: :on
+        )
+
+      assert run.answer == {:ok, "b"}
+      assert disposed(run) == %{{"a", 1} => :claim_audit_succeeded}
+    end
+
+    test "a failed peer leaves the claim audit's original as the answer" do
+      run =
+        walk(
+          %{
+            "a" => upstream(answer: {:error, :invalid_params}, claim: :eligible_claim),
+            "b" => upstream(answer: {:error, :server_error})
+          },
+          claim_mode: :on
+        )
+
+      assert run.answer == {:error, "a"}
+      assert disposed(run) == %{{"b", 1} => :translated_or_replaced}
+      assert run.handed_off == [{"a", 1}]
+    end
+
+    test "a missing block is replaced by an alternate that has it" do
+      run =
+        walk(%{
+          "a" => upstream(answer: :null, head: @height - 5),
+          "b" => upstream(answer: :success, head: @height)
+        })
+
+      assert run.answer == {:ok, "b"}
+      assert disposed(run) == %{{"a", 1} => :null_recovery_replaced}
+    end
+
+    test "a missing block whose alternate fails returns the original" do
+      run =
+        walk(%{
+          "a" => upstream(answer: :null, head: @height - 5),
+          "b" => upstream(answer: {:error, :server_error}, head: @height)
+        })
+
+      assert run.answer == {:ok, "a"}
+      assert run.handed_off == [{"a", 1}]
+    end
+
+    test "a request past its deadline closes without a send" do
+      run = walk(%{"a" => upstream(answer: :success)}, start_us: @timeout_ms * 1_000)
+
+      assert run.answer == {:bounded, :deadline_exhausted}
+      assert run.sends == []
+    end
+  end
+
+  describe "phases around the walk" do
+    test "a granted publication serves the latest header without a send" do
+      acquisition = Head.protected(:client, "eth_getBlockByNumber", ["latest", false])
+
+      assert ask(&Head.admit(acquisition, &1), fn :grant, _ -> {:granted, :grant} end) ==
+               {:serve_published, :header}
+
+      assert ask(&Head.admit(Head.protected(:system, "eth_blockNumber", []), &1), &unasked/2) ==
+               :continue
+    end
+
+    test "unranked candidates are walked in the order the core ranks them" do
+      fleet = %{
+        "a" => upstream(priority: 3, answer: {:error, :server_error}),
+        "b" => upstream(priority: 1, answer: {:error, :server_error}),
+        "c" => upstream(priority: 2, answer: :success)
+      }
+
+      run = walk(fleet)
+
+      assert run.sends == ["b", "c"]
+      assert run.answer == {:ok, "c"}
+    end
+
+    test "a failed raw send that may have broadcast is confirmed by lookup" do
+      hash = "0x" <> String.duplicate("ab", 32)
+      first = %{profile: "p", provider_id: "a"}
+      last = %{profile: "p", provider_id: "b"}
+      answers = %{first => :null, last => {:hash, hash}}
+
+      assert Confirmation.path({:error, :server_error}, :send_raw, :other, :some, :uncaptured) ==
+               :confirm
+
+      broadcasts = Confirmation.broadcasts([first, last], last)
+      {:routes, routes} = Confirmation.lookup_routes([last], broadcasts)
+
+      ledger = Leases.hold(Leases.new(), {:some, :send})
+
+      {evidence, ledger} =
+        Enum.reduce_while(routes, {Confirmation.initial(routes), ledger}, fn route,
+                                                                             {evidence, ledger} ->
+          :ask = ask(&Confirmation.lookup(:some, &1), &lookup_fact/2)
+          answer = Map.fetch!(answers, route)
+          ledger = Leases.hold(ledger, {:some, route})
+          {ledger, _released} = Leases.release(ledger, {:some, route}, :transaction_lookup)
+          {next, evidence} = Confirmation.combine(evidence, Confirmation.evidence(answer, hash))
+          {next, {evidence, ledger}}
+        end)
+
+      assert Confirmation.verdict(evidence, broadcasts) == :found
+
+      {ledger, [{:release, :send, :transaction_found}]} =
+        Leases.release(ledger, {:some, :send}, :transaction_found)
+
+      assert {%{held: []}, []} = Leases.finish(ledger, :none, :request_finished)
+    end
+
+    test "a served read claims the stale hedge, and the hedge keeps its window once sent" do
+      claim = %{attempted: false, claim: true}
+
+      assert ask(&Hedge.claim(:client, :replay_safe, :state, &1), scripted(claim)) ==
+               :start
+
+      hedge = %{
+        small_budget: false,
+        target: {:found, {"c", :http}},
+        supported: true,
+        params_valid: true,
+        dispatched: true
+      }
+
+      assert ask(&Hedge.run(:other, &1), scripted(hedge)) == :record
+
+      assert ask(&Hedge.run(:other, &1), scripted(%{hedge | dispatched: false})) ==
+               :reopen
+    end
+  end
+
+  test "every generated walk finishes once and leaves no lease held" do
+    runs =
+      for seed <- 1..20_000 do
+        {fleet, options} = fleet(seed)
+        {seed, walk(fleet, options)}
+      end
+
+    for {seed, run} <- runs do
+      assert run.steps < @max_steps, "seed #{seed}"
+      assert run.ledger.finished, "seed #{seed}"
+      assert run.ledger.held == [], "seed #{seed}"
+
+      released = for {:release, token, _reason} <- run.commands, do: token
+      assert released == Enum.uniq(released), "seed #{seed}"
+      assert Enum.sort(released ++ run.handed_off) == Enum.sort(run.leases), "seed #{seed}"
+
+      %{dispatch_count: count, dispatched_channels: channels} = run.request.budget
+      assert count == length(channels), "seed #{seed}"
+    end
+
+    performed =
+      for {_seed, run} <- runs, command <- run.performed, into: MapSet.new(), do: name(command)
+
+    assert MapSet.subset?(MapSet.new(@reached), performed),
+           inspect(MapSet.difference(MapSet.new(@reached), performed))
+  end
+
+  defp name(command) when is_tuple(command), do: elem(command, 0)
+  defp name(command), do: command
+
+  # The scripted fleet: each upstream's breaker, identity, parameter check, activation and
+  # answer, its learned refusal, claim assessment and fallback eligibility, and its head.
+  defp upstream(fields) do
+    Map.merge(
+      %{
+        breaker: :admitted,
+        identity: :ok,
+        params: :ok,
+        activation: :ok,
+        answer: :success,
+        refused?: false,
+        claim: :ineligible,
+        fallback?: true,
+        head: @height,
+        head_decision: :ok,
+        cost_us: @step_us,
+        priority: 1
+      },
+      Map.new(fields)
+    )
+  end
+
+  defp fleet(seed) do
+    draw = :rand.seed_s(:exsss, {seed, seed * 3, seed * 5})
+    {count, draw} = int(draw, 1..4)
+
+    {upstreams, draw} =
+      Enum.map_reduce(1..count, draw, fn index, draw ->
+        {fields, draw} = upstream_draw(draw)
+        {{<<?a + index - 1>>, upstream(fields)}, draw}
+      end)
+
+    {claim_mode, draw} = pick(draw, [:on, :off])
+
+    {caller, draw} =
+      pick(draw, [:alive, :alive, :alive, {:gone_at, 0}, {:gone_at, 1}, {:gone_at, 2}])
+
+    {timeout_ms, _draw} = pick(draw, [@timeout_ms, 30, 5])
+
+    {Map.new(upstreams), claim_mode: claim_mode, caller: caller, timeout_ms: timeout_ms}
+  end
+
+  defp upstream_draw(draw) do
+    {breaker, draw} = pick(draw, [:admitted, :admitted, :admitted, {:rejected, :circuit_open}])
+    {identity, draw} = pick(draw, [:ok, :ok, :ok, :rejected])
+    {params, draw} = pick(draw, [:ok, :ok, :ok, :rejected])
+    {activation, draw} = pick(draw, [:ok, :ok, :ok, :stale])
+
+    {answer, draw} =
+      pick(draw, [
+        :success,
+        :success,
+        :null,
+        :null,
+        :timeout,
+        {:error, :server_error},
+        {:error, :invalid_params},
+        {:error, :rate_limit}
+      ])
+
+    {refused?, draw} = pick(draw, [false, false, false, true])
+    {claim, draw} = pick(draw, [:ineligible, :eligible_claim])
+    {fallback?, draw} = pick(draw, [true, true, false])
+    {head, draw} = pick(draw, [@height, @height, @height - 5, nil])
+    {head_decision, draw} = pick(draw, [:ok, :ok, :ok, :error, :retry])
+    {cost_us, draw} = pick(draw, [@step_us, 10_000, 40_000])
+
+    {[
+       breaker: breaker,
+       identity: identity,
+       params: params,
+       activation: activation,
+       answer: answer,
+       refused?: refused?,
+       claim: claim,
+       fallback?: fallback?,
+       head: head,
+       head_decision: head_decision,
+       cost_us: cost_us
+     ], draw}
+  end
+
+  # The walk. The shell keeps the fleet's order as the selection, the clock, the caller and
+  # what the request holds: the attempt's answer, the last error, the claim audit's original
+  # and the recovery's original.
+  defp walk(fleet, options \\ []) do
+    timeout_ms = Keyword.get(options, :timeout_ms, @timeout_ms)
+    budget = Budget.new(timeout_ms, {:replay_safe, :registry}, :none, "nonce")
+
+    shell = %{
+      fleet: fleet,
+      request: Request.new(budget),
+      ledger: Leases.new(),
+      now_us: Keyword.get(options, :start_us, 0),
+      caller: Keyword.get(options, :caller, :alive),
+      claim_mode: Keyword.get(options, :claim_mode, :off),
+      source:
+        Rank.by_priority(for {id, %{priority: priority}} <- fleet, do: {id, priority, :http}),
+      channel: nil,
+      rest: [],
+      passed_over: [],
+      attempt: nil,
+      last_error: nil,
+      claim: nil,
+      recovery: nil,
+      original: nil,
+      sends: [],
+      leases: [],
+      commands: [],
+      steps: 0,
+      performed: [],
+      answer: nil,
+      handed_off: []
+    }
+
+    event(shell, {:selected, if(shell.source == [], do: :none, else: :some)})
+  end
+
+  defp event(%{steps: steps} = shell, _event) when steps >= @max_steps,
+    do: finish(shell, {:error, :steps})
+
+  defp event(shell, event) do
+    shell = %{shell | steps: shell.steps + 1, now_us: shell.now_us + 1}
+    {request, command} = ask(&Request.step(shell.request, event, &1), &fact(&1, &2, shell))
+    perform(%{shell | request: request, performed: [command | shell.performed]}, command)
+  end
+
+  defp perform(shell, :start_upstream), do: event(shell, :next)
+
+  defp perform(shell, :pop) do
+    case shell.source do
+      [channel | rest] ->
+        event(%{shell | channel: channel, rest: rest, source: rest}, :popped)
+
+      [] ->
+        event(shell, {:popped_none, if(shell.passed_over == [], do: :none, else: :some)})
+    end
+  end
+
+  defp perform(shell, :retry_passed_over),
+    do: event(%{shell | source: shell.passed_over, passed_over: []}, :next)
+
+  defp perform(shell, :demote), do: event(%{shell | source: shell.rest ++ [shell.channel]}, :next)
+
+  defp perform(shell, :validate_params), do: event(shell, {:params, current(shell).params})
+
+  defp perform(shell, :pass_over),
+    do:
+      event(
+        %{shell | source: shell.rest, passed_over: shell.passed_over ++ [shell.channel]},
+        :next
+      )
+
+  defp perform(shell, :walk_on), do: event(%{shell | source: shell.rest, passed_over: []}, :next)
+  defp perform(shell, :admit_breaker), do: event(shell, {:breaker, current(shell).breaker})
+  defp perform(shell, :check_identity), do: event(shell, {:identity, current(shell).identity})
+
+  defp perform(shell, :reserve) do
+    %{request: %{budget: budget} = request} = shell
+
+    case Budget.reserve_dispatch(budget, shell.channel, :http, shell.now_us, shell.rest != []) do
+      {:ok, budget, _timeout_ms} ->
+        event(%{shell | request: %{request | budget: budget}}, {:reserved, :ok})
+
+      {:error, reason} ->
+        event(shell, {:reserved, {:error, reason}})
+    end
+  end
+
+  defp perform(shell, :activate) do
+    case current(shell).activation do
+      :ok -> event(shell, {:activated, :ok})
+      :stale -> event(shell, {:activated, {:stale, {shell.channel, :http}}})
+    end
+  end
+
+  defp perform(shell, :send) do
+    shell = retire(shell, :retry_started)
+    %{answer: answer, cost_us: cost_us} = current(shell)
+    token = {shell.channel, 1}
+    attempt = %{channel: shell.channel, answer: answer, token: token}
+
+    shell = %{
+      shell
+      | attempt: attempt,
+        now_us: shell.now_us + cost_us,
+        sends: shell.sends ++ [shell.channel],
+        leases: shell.leases ++ [token],
+        ledger: Leases.hold(shell.ledger, {:some, token}),
+        request: Request.mark_attempted(shell.request, {:some, {shell.channel, :http}})
+    }
+
+    event(shell, {:attempt_ended, ending(answer)})
+  end
+
+  defp perform(shell, {:follow, verdict}), do: follow(shell, verdict)
+
+  defp perform(shell, :claim_peer) do
+    case shell.rest do
+      [peer | remaining] ->
+        shell = failed(shell)
+        claim = %{original: shell.attempt, status: :peer}
+        event(%{shell | claim: claim, source: [peer | remaining], passed_over: []}, :next)
+
+      [] ->
+        terminal(shell)
+    end
+  end
+
+  defp perform(shell, {:claim_denied, _denied}), do: terminal(shell)
+
+  defp perform(shell, {:fallback, _kind}) do
+    case shell.rest do
+      [_next | _] -> event(%{failed(shell) | source: shell.rest, passed_over: []}, :next)
+      [] -> event(shell, {:fallback_none, ending(shell.attempt.answer)})
+    end
+  end
+
+  defp perform(shell, {:fallback_ended, recorded, next}) do
+    shell = if recorded == :recorded, do: failed(shell), else: shell
+
+    case next do
+      :exhaust_dispatch -> finish(shell, {:bounded, :dispatch_budget_exhausted})
+      :walk_on -> event(%{shell | source: [], passed_over: []}, :next)
+      :terminal -> terminal(shell)
+    end
+  end
+
+  defp perform(shell, {:alternate_failed, _explained}),
+    do: return_original(failed(shell))
+
+  defp perform(shell, {:return_original, _decision}), do: return_original(shell)
+
+  defp perform(shell, :serve_original), do: finish(shell, answer_of(shell.original))
+
+  defp perform(shell, :abandon_original),
+    do:
+      shell |> release(shell.original, :caller_abandoned) |> finish({:closed, :caller_abandoned})
+
+  defp perform(shell, :alternate_null) do
+    shell
+    |> release(shell.attempt, :null_recovery_alternate_null)
+    |> return_original()
+  end
+
+  defp perform(shell, :alternate_replaced) do
+    shell
+    |> release(shell.recovery, :null_recovery_replaced)
+    |> Map.put(:recovery, nil)
+    |> serve()
+  end
+
+  defp perform(shell, :assess_missing) do
+    assessment = ask(&Recovery.assess/1, &recovery_fact(&1, &2, shell))
+    event(shell, {:missing, assessment})
+  end
+
+  defp perform(shell, :serve_success), do: serve(shell)
+
+  defp perform(shell, {:recover, _height, routes}) do
+    alternates = for {instance, :http} <- routes, instance in shell.rest, do: instance
+
+    case alternates do
+      [alternate | _] ->
+        event(%{shell | recovery: shell.attempt, source: [alternate], passed_over: []}, :next)
+
+      [] ->
+        return_original(%{shell | recovery: shell.attempt})
+    end
+  end
+
+  defp perform(shell, {:decline_missing, _reason}), do: event(shell, :missing_declined)
+  defp perform(shell, :finish_missing), do: serve(shell)
+
+  defp perform(shell, {:missing_closed, reason}),
+    do: shell |> release(shell.attempt, reason) |> finish({:closed, reason})
+
+  defp perform(shell, :no_channels), do: finish(shell, {:bounded, :no_channels})
+  defp perform(shell, {:selection_bounded, _}), do: finish(shell, {:bounded, :deadline_exhausted})
+  defp perform(shell, {:close, reason}), do: finish(shell, {:closed, reason})
+  defp perform(shell, :exhaust), do: finish(shell, {:bounded, :exhausted})
+
+  defp perform(shell, :exhaust_dispatch),
+    do: finish(shell, {:bounded, :dispatch_budget_exhausted})
+
+  defp perform(shell, {:bounded, reason}), do: finish(shell, {:bounded, reason})
+
+  defp follow(shell, verdict)
+       when verdict in [:terminal, :method_unavailable, :peer_inconclusive, :indeterminate_send],
+       do: terminal(shell)
+
+  defp follow(shell, {:range_terminal, _error}), do: terminal(shell)
+
+  defp follow(shell, :success_rejected),
+    do: shell |> release(shell.attempt, :head_policy_rejected) |> finish({:bounded, :head_policy})
+
+  defp follow(shell, {:serve, :caller_abandoned}),
+    do: shell |> release(shell.attempt, :caller_abandoned) |> finish({:closed, :caller_abandoned})
+
+  defp follow(shell, {:serve, :deadline_exhausted}) do
+    shell
+    |> release(shell.attempt, :deadline_exhausted)
+    |> event({:end_bounded, :deadline_exhausted})
+  end
+
+  defp follow(shell, :peer_policy_rejected),
+    do: shell |> release(shell.attempt, :head_policy_rejected) |> terminal_held()
+
+  defp follow(shell, :policy_retry) do
+    shell = release(shell, shell.attempt, :head_policy_rejected)
+    event(%{shell | source: shell.rest, passed_over: []}, :next)
+  end
+
+  # A failed attempt becomes the request's last error, which keeps its lease until the next
+  # send retires it or the finish replaces it.
+  defp failed(%{attempt: %{answer: answer} = attempt} = shell) when answer in [:success, :null],
+    do: %{shell | request: Request.increment_retries(shell.request), attempt: attempt}
+
+  defp failed(shell),
+    do: %{shell | last_error: shell.attempt, request: Request.increment_retries(shell.request)}
+
+  defp terminal(shell), do: shell |> failed() |> terminal_held()
+
+  # An error finish: a claim audit still holding its original settles first, then the last
+  # error the answer replaces leaves with its lease.
+  defp terminal_held(%{claim: %{original: original}} = shell) do
+    case Claim.settlement(shell.request.terminal_reason, category(shell.last_error)) do
+      :local_terminal ->
+        shell
+        |> release(original, :claim_audit_local_terminal)
+        |> Map.put(:claim, nil)
+        |> finish_error(shell.last_error)
+
+      _inconclusive ->
+        finish_error(%{shell | claim: nil}, original)
+    end
+  end
+
+  defp terminal_held(shell), do: finish_error(shell, shell.last_error)
+
+  defp finish_error(shell, answer) do
+    {ledger, commands} =
+      Leases.replace(
+        shell.ledger,
+        lease(shell.last_error),
+        lease(answer),
+        :translated_or_replaced
+      )
+
+    finish(%{shell | ledger: ledger, commands: shell.commands ++ commands}, {:error, answer})
+  end
+
+  defp serve(%{claim: %{original: original}} = shell),
+    do: shell |> release(original, :claim_audit_succeeded) |> Map.put(:claim, nil) |> serve()
+
+  defp serve(shell), do: finish(shell, answer_of(shell.attempt))
+
+  defp return_original(%{recovery: original} = shell) do
+    shell = retire(%{shell | original: original}, :null_recovery_discarded)
+    event(%{shell | recovery: nil}, :original_held)
+  end
+
+  defp retire(%{last_error: nil} = shell, _reason), do: shell
+
+  defp retire(%{last_error: error} = shell, reason) do
+    rule = &Request.retirement(:uncaptured, :other, :typed, reason, &1)
+
+    case ask(rule, &retirement_fact(&1, &2, shell)) do
+      :keep -> shell
+      :summarize -> %{shell | last_error: %{error | token: nil}}
+      :discard -> %{release(shell, error, reason) | last_error: %{error | token: nil}}
+    end
+  end
+
+  defp retirement_fact(:claim_holds, _facts, %{claim: %{original: original}, last_error: error}),
+    do: original == error
+
+  defp retirement_fact(:claim_holds, _facts, _shell), do: false
+
+  defp retirement_fact(:recovery_holds, _facts, %{recovery: original, last_error: error}),
+    do: original == error
+
+  defp release(shell, nil, _reason), do: shell
+
+  defp release(shell, answer, reason) do
+    {ledger, commands} = Leases.release(shell.ledger, lease(answer), reason)
+    %{shell | ledger: ledger, commands: shell.commands ++ commands}
+  end
+
+  defp finish(%{ledger: %{finished: true}}, _answer), do: flunk("finished twice")
+
+  defp finish(shell, answer) do
+    handed = handed(answer)
+    {ledger, commands} = Leases.finish(shell.ledger, handed, :request_finished)
+
+    %{
+      shell
+      | ledger: ledger,
+        commands: shell.commands ++ commands,
+        answer: shown(answer),
+        handed_off: for({:some, token} <- [handed], do: token)
+    }
+  end
+
+  defp handed({kind, %{token: token}}) when kind in [:ok, :error] and token != nil,
+    do: {:some, token}
+
+  defp handed(_answer), do: :none
+
+  defp shown({kind, %{channel: channel}}), do: {kind, channel}
+  defp shown(answer), do: answer
+
+  defp answer_of(%{answer: answer} = attempt) when answer in [:success, :null], do: {:ok, attempt}
+  defp answer_of(attempt), do: {:error, attempt}
+
+  defp lease(%{token: token}) when token != nil, do: {:some, token}
+  defp lease(_answer), do: :none
+
+  defp category(%{answer: {:error, category}}), do: category
+  defp category(_answer), do: :network_error
+
+  defp ending(:success), do: response(:success, :none)
+  defp ending(:null), do: response(:success, :none)
+
+  defp ending({:error, category}), do: response(:application_error, {:some, category})
+
+  defp ending(:timeout),
+    do:
+      Ending.transport_failure(
+        dispatch_certainty: :indeterminate,
+        execution_safety: :replay_safe,
+        io_duration_us: :none
+      )
+
+  defp response(kind, category) do
+    Ending.response(
+      kind: kind,
+      error_code: if(kind == :success, do: :none, else: {:some, -32_000}),
+      error_category: category,
+      execution_safety: :replay_safe,
+      io_duration_us: 1
+    )
+  end
+
+  defp current(%{fleet: fleet, channel: channel}), do: Map.fetch!(fleet, channel)
+
+  defp lookup_fact(:remaining_ms, _facts), do: 500
+  defp lookup_fact(:caller_alive, _facts), do: true
+
+  defp unasked(key, _facts), do: flunk("asked for #{key}")
+  defp scripted(answers), do: fn key, _facts -> Map.fetch!(answers, key) end
+
+  # A rule asks for one fact at a time until it decides.
+  defp ask(rule, read, facts \\ %{}) do
+    case rule.(facts) do
+      {:read, key} -> ask(rule, read, Map.put(facts, key, read.(key, facts)))
+      verdict -> verdict
+    end
+  end
+
+  # What the shell reads when the core asks: the clock and caller, the script, and what the
+  # request holds.
+  defp fact(:request_open, _facts, shell) do
+    cond do
+      not caller_alive?(shell) -> :caller_abandoned
+      shell.now_us >= shell.request.budget.deadline_us -> :deadline_exhausted
+      true -> :ok
+    end
+  end
+
+  defp fact(:listed_rest?, _facts, _shell), do: true
+  defp fact(:pinned?, _facts, _shell), do: false
+  defp fact(:refused?, _facts, shell), do: current(shell).refused?
+
+  defp fact(:rest_refused?, _facts, shell),
+    do: Enum.all?(shell.rest, &Map.fetch!(shell.fleet, &1).refused?)
+
+  defp fact(:now_us, _facts, shell), do: shell.now_us
+  defp fact(:caller_open?, _facts, shell), do: caller_alive?(shell)
+  defp fact(:sync_send?, _facts, _shell), do: false
+  defp fact(:timed_out?, _facts, shell), do: shell.attempt.answer == :timeout
+
+  defp fact(:head_decision, _facts, %{attempt: %{answer: answer}} = shell)
+       when answer in [:success, :null],
+       do: upstream_of(shell, shell.attempt).head_decision
+
+  defp fact(:head_decision, _facts, _shell), do: :continue
+  defp fact(:answer_held?, _facts, shell), do: shell.recovery != nil or shell.claim != nil
+  defp fact(:recovering?, _facts, shell), do: shell.recovery != nil
+  defp fact(:claim_peer?, _facts, shell), do: shell.claim != nil
+  defp fact(:claim_mode, _facts, shell), do: shell.claim_mode
+  defp fact(:claim_assessment, _facts, shell), do: upstream_of(shell, shell.attempt).claim
+  defp fact(:range_translation, _facts, _shell), do: :not_range_limit
+  defp fact(:upstream_limit?, _facts, _shell), do: false
+  defp fact(:fallback_eligible?, _facts, shell), do: upstream_of(shell, shell.attempt).fallback?
+  defp fact(:mixed_method_not_found?, _facts, _shell), do: false
+  defp fact(:null_result?, _facts, shell), do: shell.attempt.answer == :null
+
+  defp recovery_fact(:origin, _facts, _shell), do: :client
+  defp recovery_fact(:head_policy?, _facts, _shell), do: false
+  defp recovery_fact(:recovering?, _facts, shell), do: shell.recovery != nil
+  defp recovery_fact(:height, _facts, _shell), do: {:some, @height}
+  defp recovery_fact(:method, _facts, _shell), do: "eth_getBlockByNumber"
+  defp recovery_fact(:head?, _facts, _shell), do: true
+  defp recovery_fact(:route, _facts, shell), do: {shell.attempt.channel, :http}
+  defp recovery_fact(:checked?, _facts, shell), do: shell.attempt.answer == :null
+
+  defp recovery_fact(:kind, _facts, %{attempt: %{answer: answer}})
+       when answer in [:success, :null],
+       do: :success
+
+  defp recovery_fact(:kind, _facts, _shell), do: :other
+
+  defp recovery_fact(:head, _facts, shell) do
+    observations =
+      for {instance, %{head: head}} <- Enum.sort(shell.fleet), head != nil do
+        Recovery.observation(route: {instance, :http}, fresh?: true, height: {:some, head})
+      end
+
+    Recovery.head(observations: observations, band: 2)
+  end
+
+  defp upstream_of(shell, %{channel: channel}), do: Map.fetch!(shell.fleet, channel)
+
+  defp caller_alive?(%{caller: :alive}), do: true
+  defp caller_alive?(%{caller: {:gone_at, sends}, sends: done}), do: length(done) < sends
+
+  defp disposed(run),
+    do: Map.new(for {:release, token, reason} <- run.commands, do: {token, reason})
+
+  defp int(draw, first..last//1) do
+    {value, draw} = :rand.uniform_s(last - first + 1, draw)
+    {first + value - 1, draw}
+  end
+
+  defp pick(draw, options) do
+    {index, draw} = :rand.uniform_s(length(options), draw)
+    {Enum.at(options, index - 1), draw}
+  end
+end
