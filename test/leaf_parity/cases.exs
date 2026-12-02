@@ -37,7 +37,8 @@ defmodule LeafParity.Cases do
     ErrorResolution,
     TransactionOutcome,
     ExecutionFact,
-    ExecutionReducer
+    ExecutionReducer,
+    AttemptProtocol
   ]
 
   @events [
@@ -180,6 +181,7 @@ defmodule LeafParity.Cases do
       fact_cases() ++
       reducer_cases() ++
       owner_cases() ++
+      protocol_cases() ++
       pipeline_cases()
   end
 
@@ -1179,6 +1181,173 @@ defmodule LeafParity.Cases do
        &RequestOwner.leaf_exit_reason/1}
     ]
   end
+
+  # Each input is a run of protocol calls in one attempt context, whose owner is alive or gone
+  # and whose cutoff is open or passed. A run answers each call, then the terminal candidate,
+  # the closed gate and the dispatch state; stamps the clock gave are masked.
+  defp protocol_cases do
+    calls = [
+      {:send_started_at, 5},
+      {:send_started},
+      {:send_confirmed},
+      {:observe_at, :send_started, 6, %{}},
+      {:observe_at, :send_confirmed, 8, %{}},
+      {:observe_at, :transport_failure, 7, %{certainty: :indeterminate, reason: :x}},
+      {:observe_at, :response, 7, %{response_kind: :success}},
+      {:observe, :send_confirmed, %{}},
+      {:predispatch_failure, :encode_error},
+      {:predispatch_failure, :stale_connection},
+      {:predispatch_failure, :registration_exit},
+      {:terminal_at, :response, %{response_kind: :success, io_duration_us: 3}, 9},
+      {:terminal_at, :response,
+       %{
+         response_kind: :error,
+         error_code: -32_000,
+         error_category: :rate_limit,
+         io_duration_us: 3
+       }, 9},
+      {:terminal_at, :response, %{response_kind: :error, io_duration_us: 3}, 9},
+      {:terminal_at, :transport_failure, %{reason: :network_error, certainty: :indeterminate}, 9},
+      {:terminal_at, :transport_failure,
+       %{reason: :closed, certainty: :not_dispatched, elapsed_us: 4}, 9},
+      {:terminal_at, :transport_failure, %{reason: :local_capacity, certainty: :not_dispatched},
+       9},
+      {:terminal_at, :transport_failure, %{reason: :rate_limited, certainty: :dispatched}, 9},
+      {:terminal_at, :invalid_response, %{reason: :invalid_json, io_duration_us: 1, extra: 1}, 9},
+      {:terminal_at, :predispatch_failure, %{reason: :local, elapsed_us: 0}, 9},
+      {:terminal, :response, %{response_kind: :success, io_duration_us: 1}},
+      {:close},
+      {:dispatch_state},
+      {:authorized?},
+      {:authorized?, :without_context},
+      {:context},
+      {:deadline_us},
+      {:take_terminal_candidate}
+    ]
+
+    runs =
+      for owner <- [:alive, :gone],
+          cutoff <- [:open, :passed],
+          first <- calls,
+          second <- calls,
+          not (clocked_terminal?(first) and clocked_terminal?(second)),
+          do: {owner, cutoff, [first, second]}
+
+    named = fn name ->
+      Enum.filter(runs, fn {_, _, steps} -> Enum.any?(steps, &(elem(&1, 0) == name)) end)
+    end
+
+    keyed =
+      for {name, arity} <- [
+            send_started_at: 2,
+            send_started: 1,
+            send_confirmed: 1,
+            observe_at: 4,
+            observe: 3,
+            predispatch_failure: 2,
+            terminal_at: 4,
+            terminal: 3,
+            close: 1,
+            dispatch_state: 1,
+            authorized?: 2,
+            context: 0,
+            deadline_us: 0,
+            take_terminal_candidate: 1
+          ],
+          do: {{AttemptProtocol, name, arity}, named.(name), &protocol_run/1}
+
+    keyed ++
+      [
+        {{AttemptProtocol, :new_context, 3},
+         [{self(), make_ref(), 5}, {self(), make_ref(), 5.0}, {:owner, make_ref(), 5}],
+         fn {owner, ref, deadline} -> AttemptProtocol.new_context(owner, ref, deadline) end},
+        {{AttemptProtocol, :install_context, 1}, Enum.take(runs, 50), &protocol_run/1},
+        {{AttemptProtocol, :clear_context, 0}, Enum.take(runs, 50), &protocol_run/1}
+      ]
+  end
+
+  defp protocol_run({owner, cutoff, steps}) do
+    deadline =
+      case cutoff do
+        :open -> 1_000_000_000_000_000_000
+        :passed -> -1_000_000_000_000_000_000
+      end
+
+    context = AttemptProtocol.new_context(owner_pid(owner), make_ref(), deadline)
+    :ok = AttemptProtocol.install_context(context)
+
+    try do
+      answers = Enum.map(steps, &protocol_call(&1, context))
+      candidate = AttemptProtocol.take_terminal_candidate(context)
+      closed = AttemptProtocol.close(context)
+      mask({answers, candidate, closed, AttemptProtocol.dispatch_state(context)})
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+
+  # Whether two terminals stamped by the clock pair as one or conflict depends on whether they
+  # fell in the same microsecond, so a run holds at most one.
+  defp clocked_terminal?(call), do: elem(call, 0) in [:predispatch_failure, :terminal]
+
+  defp owner_pid(:alive), do: self()
+
+  defp owner_pid(:gone) do
+    {pid, ref} = spawn_monitor(fn -> :ok end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, _reason} -> pid
+    end
+  end
+
+  defp protocol_call({:send_started_at, at}, c), do: AttemptProtocol.send_started_at(c, at)
+  defp protocol_call({:send_started}, c), do: AttemptProtocol.send_started(c)
+  defp protocol_call({:send_confirmed}, c), do: AttemptProtocol.send_confirmed(c)
+
+  defp protocol_call({:observe_at, kind, at, fields}, c),
+    do: AttemptProtocol.observe_at(c, kind, at, fields)
+
+  defp protocol_call({:observe, kind, fields}, c), do: AttemptProtocol.observe(c, kind, fields)
+
+  defp protocol_call({:predispatch_failure, reason}, c),
+    do: AttemptProtocol.predispatch_failure(c, reason)
+
+  defp protocol_call({:terminal_at, kind, fields, at}, c),
+    do: AttemptProtocol.terminal_at(c, kind, fields, at)
+
+  defp protocol_call({:terminal, kind, fields}, c), do: AttemptProtocol.terminal(c, kind, fields)
+  defp protocol_call({:close}, c), do: AttemptProtocol.close(c)
+  defp protocol_call({:dispatch_state}, c), do: AttemptProtocol.dispatch_state(c)
+
+  defp protocol_call({:authorized?}, c),
+    do: AttemptProtocol.authorized?(c, AttemptProtocol.deadline_us())
+
+  defp protocol_call({:authorized?, :without_context}, _c),
+    do: AttemptProtocol.authorized?(nil, AttemptProtocol.deadline_us())
+
+  defp protocol_call({:context}, c), do: AttemptProtocol.context() == c
+  defp protocol_call({:deadline_us}, _c), do: AttemptProtocol.deadline_us()
+
+  defp protocol_call({:take_terminal_candidate}, c),
+    do: AttemptProtocol.take_terminal_candidate(c)
+
+  # Stamps the clock gave differ per run; the scripted ones are small.
+  defp mask(%{event_us: at} = map) when abs(at) > 1_000_000, do: mask(%{map | event_us: :clock})
+
+  defp mask(%{started_at_us: at} = map) when is_integer(at) and abs(at) > 1_000_000,
+    do: mask(%{map | started_at_us: :clock})
+
+  defp mask(%{confirmed_at_us: at} = map) when is_integer(at) and abs(at) > 1_000_000,
+    do: mask(%{map | confirmed_at_us: :clock})
+
+  defp mask(%_{} = struct), do: struct
+  defp mask(map) when is_map(map), do: Map.new(map, fn {key, value} -> {key, mask(value)} end)
+  defp mask(list) when is_list(list), do: Enum.map(list, &mask/1)
+
+  defp mask(tuple) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> Enum.map(&mask/1) |> List.to_tuple()
+
+  defp mask(value), do: value
 
   defp reduce(steps),
     do: Enum.reduce(steps, ExecutionReducer.new(identity(), 0, 100), &reducer_step/2)
