@@ -289,6 +289,11 @@ defmodule Lasso.RPC.RequestContext do
   def elapsed_ms(%__MODULE__{started_at_us: started_at_us}),
     do: System.monotonic_time(:millisecond) - Integer.floor_div(started_at_us, 1_000)
 
+  @doc "A fresh clock reading, in microseconds since the request's start."
+  @spec since_start_us(t()) :: integer()
+  def since_start_us(%__MODULE__{started_at_us: started_at_us}),
+    do: System.monotonic_time(:microsecond) - started_at_us
+
   @doc "Why the request's latest selection or attempt ended, if it has said."
   @spec terminal_reason(t()) :: atom() | nil
   def terminal_reason(%__MODULE__{request: request}), do: request.terminal_reason

@@ -13,4 +13,14 @@ defmodule Lasso.RPC.Facts do
       verdict -> verdict
     end
   end
+
+  @doc "As `ask/3`, also returning the facts read."
+  @spec collect((LassoCore.Facts.t() -> term()), (atom(), LassoCore.Facts.t() -> term()), map()) ::
+          {term(), LassoCore.Facts.t()}
+  def collect(rule, read, facts \\ %{}) do
+    case rule.(facts) do
+      {:read, key} -> collect(rule, read, Map.put(facts, key, read.(key, facts)))
+      verdict -> {verdict, facts}
+    end
+  end
 end

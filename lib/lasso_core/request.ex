@@ -9,7 +9,9 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.Budget
+  alias LassoCore.{Budget, Facts}
+  require LassoCore.Ending
+  alias LassoCore.Ending
 
   @type route :: {String.t(), :http | :ws}
 
@@ -52,6 +54,30 @@ defmodule LassoCore.Request do
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
           bypass_param_limits: boolean()
         }
+
+  @typedoc "What the request does once an attempt has ended."
+  @type attempt_verdict ::
+          :indeterminate_send
+          | :method_unavailable
+          | :success_rejected
+          | {:serve, :open | :caller_abandoned | :deadline_exhausted}
+          | :peer_policy_rejected
+          | :policy_retry
+          | :alternate_failed
+          | :peer_inconclusive
+          | :capability_fallback
+          | :claim
+          | :range_fallback
+          | :range_terminal
+          | :fallback
+          | :terminal
+
+  @typedoc "Whether a claim audit may spend a send on a peer."
+  @type claim_admission :: :dispatch_budget_denied | :deadline_denied | :admitted
+
+  @typedoc "How a request whose fallback found no next candidate ends."
+  @type exhausted_fallback ::
+          :dispatch_budget_exhausted | :walk_on | :walk_on_recorded | :providers_exhausted
 
   @doc "A request that has attempted nothing yet."
   @spec new(Budget.t()) :: t()
@@ -134,6 +160,239 @@ defmodule LassoCore.Request do
   @spec record_possible_broadcast(t(), route_identity()) :: t()
   def record_possible_broadcast(%{possible_broadcasts: sends} = request, identity),
     do: %{request | possible_broadcasts: sends ++ [identity]}
+
+  @doc """
+  What the request does once an attempt has ended with `ending`.
+
+  Asks for its facts as `LassoCore.Facts` describes, in this order and only as the decision
+  reaches them:
+
+    * `:sync_send?`, whether the method is `eth_sendRawTransactionSync`, and `:timed_out?`,
+      whether a transport failure was a timeout;
+    * `:head_decision`, the head policy's disposition of a success: `:ok`, `:error` or
+      `:retry`, or `:continue` when the attempt did not succeed;
+    * for an accepted success, `:answer_held?`, whether an answer waits on a head policy, a
+      recovery or a claim peer, then `:request_open`: `:ok`, `:caller_abandoned` or
+      `:deadline_exhausted`;
+    * `:recovering?` and `:claim_peer?`;
+    * for an ordinary failure, `:claim_mode`, `:claim_assessment` when the mode is `:on`,
+      `:range_translation` (`{:capability_refusal, error}`, `{:ok, range_error}` or
+      `:not_range_limit`, the errors held whole),
+      `:upstream_limit?` for a range error and `:fallback_eligible?` otherwise.
+  """
+  @spec after_attempt(t(), Ending.t(), Facts.t()) :: attempt_verdict() | {:read, atom()}
+  def after_attempt(%{budget: budget}, ending, facts) do
+    case indeterminate_send?(budget, ending, facts) do
+      true -> :indeterminate_send
+      false -> after_determinate(budget, ending, facts)
+      asked -> asked
+    end
+  end
+
+  defp indeterminate_send?(%{classified_by: :signed_bytes}, ending, facts) do
+    case ambiguous_send?(ending) do
+      true -> true
+      false -> sync_timeout?(ending, facts)
+    end
+  end
+
+  defp indeterminate_send?(_budget, ending, facts), do: sync_timeout?(ending, facts)
+
+  defp ambiguous_send?(Ending.invalid_response()), do: true
+
+  defp ambiguous_send?(
+         Ending.response(kind: :application_error, error_category: {:some, :ambiguous})
+       ),
+       do: true
+
+  defp ambiguous_send?(Ending.deadline(dispatch_certainty: certainty)),
+    do: certainty != :not_dispatched
+
+  defp ambiguous_send?(Ending.transport_failure(dispatch_certainty: certainty)),
+    do: certainty != :not_dispatched
+
+  defp ambiguous_send?(_ending), do: false
+
+  defp sync_timeout?(ending, facts) do
+    case Facts.read(facts, :sync_send?) do
+      {:ok, true} -> sync_timeout_ending?(ending, facts)
+      {:ok, false} -> false
+      asked -> asked
+    end
+  end
+
+  defp sync_timeout_ending?(Ending.deadline(dispatch_certainty: certainty), _facts),
+    do: certainty != :not_dispatched
+
+  defp sync_timeout_ending?(Ending.transport_failure(dispatch_certainty: certainty), facts) do
+    case Facts.read(facts, :timed_out?) do
+      {:ok, timed_out?} -> timed_out? and certainty != :not_dispatched
+      asked -> asked
+    end
+  end
+
+  defp sync_timeout_ending?(_ending, _facts), do: false
+
+  defp after_determinate(
+         %{classified_by: :default},
+         Ending.response(kind: :application_error, error_code: {:some, -32_601}),
+         _facts
+       ),
+       do: :method_unavailable
+
+  defp after_determinate(_budget, _ending, facts) do
+    case Facts.read(facts, :head_decision) do
+      {:ok, :error} -> :success_rejected
+      {:ok, :ok} -> serve(facts)
+      {:ok, :retry} -> retried_success(facts)
+      {:ok, :continue} -> after_failure(facts)
+      asked -> asked
+    end
+  end
+
+  defp serve(facts) do
+    case Facts.read(facts, :answer_held?) do
+      {:ok, true} -> open_serve(facts)
+      {:ok, false} -> {:serve, :open}
+      asked -> asked
+    end
+  end
+
+  defp open_serve(facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :ok} -> {:serve, :open}
+      {:ok, closed} -> {:serve, closed}
+      asked -> asked
+    end
+  end
+
+  defp retried_success(facts) do
+    case Facts.read(facts, :claim_peer?) do
+      {:ok, true} -> :peer_policy_rejected
+      {:ok, false} -> :policy_retry
+      asked -> asked
+    end
+  end
+
+  defp after_failure(facts) do
+    case Facts.read(facts, :recovering?) do
+      {:ok, true} -> :alternate_failed
+      {:ok, false} -> peer_failure(facts)
+      asked -> asked
+    end
+  end
+
+  defp peer_failure(facts) do
+    case Facts.read(facts, :claim_peer?) do
+      {:ok, true} -> :peer_inconclusive
+      {:ok, false} -> ordinary_failure(facts)
+      asked -> asked
+    end
+  end
+
+  defp ordinary_failure(facts) do
+    case claim_eligible(facts) do
+      {:ok, eligible?} -> translated_failure(facts, eligible?)
+      asked -> asked
+    end
+  end
+
+  defp claim_eligible(facts) do
+    case Facts.read(facts, :claim_mode) do
+      {:ok, :on} -> eligible_assessment(facts)
+      {:ok, _mode} -> {:ok, false}
+      asked -> asked
+    end
+  end
+
+  defp eligible_assessment(facts) do
+    case Facts.read(facts, :claim_assessment) do
+      {:ok, assessment} -> {:ok, assessment == :eligible_claim}
+      asked -> asked
+    end
+  end
+
+  defp translated_failure(facts, eligible?) do
+    case Facts.read(facts, :range_translation) do
+      {:ok, {:capability_refusal, _error}} -> :capability_fallback
+      {:ok, translation} -> translated(translation, eligible?, facts)
+      asked -> asked
+    end
+  end
+
+  defp translated(_translation, true, _facts), do: :claim
+  defp translated({:ok, _range_error}, false, facts), do: range_failure(facts)
+  defp translated(:not_range_limit, false, facts), do: fallback_failure(facts)
+
+  defp range_failure(facts) do
+    case Facts.read(facts, :upstream_limit?) do
+      {:ok, true} -> :range_fallback
+      {:ok, false} -> :range_terminal
+      asked -> asked
+    end
+  end
+
+  defp fallback_failure(facts) do
+    case Facts.read(facts, :fallback_eligible?) do
+      {:ok, true} -> :fallback
+      {:ok, false} -> :terminal
+      asked -> asked
+    end
+  end
+
+  @doc """
+  Whether a claim audit may spend a send on a peer: not at the dispatch limit, and not with
+  less than 25 ms left. Asks for `:now_us`, the time since the request's start, only once the
+  dispatch limit allows the send.
+  """
+  @spec claim_admission(t(), Facts.t()) :: claim_admission() | {:read, :now_us}
+  def claim_admission(%{budget: %{dispatch_count: count, dispatch_limit: limit}}, _facts)
+      when count >= limit,
+      do: :dispatch_budget_denied
+
+  def claim_admission(%{budget: budget}, facts) do
+    case Facts.read(facts, :now_us) do
+      {:ok, now} ->
+        case Budget.remaining_ms(budget, now) < 25 do
+          true -> :deadline_denied
+          false -> :admitted
+        end
+
+      asked ->
+        asked
+    end
+  end
+
+  @doc """
+  How a request whose fallback found no next candidate ends after `ending`. Asks for
+  `:mixed_method_not_found?`, whether the request's failures mix a missing method with
+  other errors, only when the earlier rules leave it to decide.
+  """
+  @spec exhausted_fallback(t(), Ending.t(), Facts.t()) ::
+          exhausted_fallback() | {:read, :mixed_method_not_found?}
+  def exhausted_fallback(
+        %{
+          budget: %{
+            execution_safety: :replay_safe,
+            dispatch_count: count,
+            dispatch_limit: limit
+          }
+        },
+        _ending,
+        _facts
+      )
+      when count >= limit,
+      do: :dispatch_budget_exhausted
+
+  def exhausted_fallback(_request, Ending.predispatch_failure(), _facts), do: :walk_on
+
+  def exhausted_fallback(_request, _ending, facts) do
+    case Facts.read(facts, :mixed_method_not_found?) do
+      {:ok, true} -> :walk_on_recorded
+      {:ok, false} -> :providers_exhausted
+      asked -> asked
+    end
+  end
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 end
