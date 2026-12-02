@@ -20,47 +20,146 @@ Line numbers below refer to the merge base. Paths without a directory are under
 
 ## Guard rails
 
-**Purity check.** `tools/core_purity.ex` is a compiler tracer wired in `mix.exs`. Any module
-under `LassoCore.` that calls outside a short allowlist of pure modules, references a module
-outside the core's namespace, defines a struct, or compiles to a receive or a dynamic apply
-fails the build. `test/lasso_core/purity_test.exs` plants each kind of violation.
+**Purity check.** `tools/core_purity.ex` is a compiler tracer wired in `mix.exs` and listed
+as an external resource of every core module, so editing it recompiles the core. A module
+under `LassoCore.` may call only the functions and arities on its allowlist: value functions
+such as `Map.get/3` and `:lists.map/2`, the language's operators and guards, and the
+compiler's own attribute, record and typespec helpers. Nothing on the list dispatches through
+a protocol, so `Enum`, `in` over a range, string interpolation and `to_string` are out. A
+function that takes a callback (`:lists.any/2`, `:lists.filter/2`, `:lists.flatmap/2`,
+`:lists.map/2`, `:lists.search/2`) must be handed a `fn` literal, a capture of a local
+function or a capture of an allowed function, never a value that arrives at runtime. A core
+module may not reference a module outside the core, define a struct, protocol or nested
+module, declare a load or compile hook, or compile to a `try`, a `receive`, a call on a
+function value or a call on a module only known at runtime; the last three are found by
+walking each expanded definition, so a macro cannot hide them.
 
-**Trace differential.** `scripts/differential` compiles another revision's `lib/` and loads
-its modules into the test VM before the application starts, then records what each client
-request does: its answer, every physical arrival at each fake upstream, every observation
-write in order and every release of held response capacity.
+The tracer sees only what the compiler traces, so a Mix compiler (`:core_purity`, after the
+Elixir compiler) reads every compiled module and checks it again: placement both ways, so a
+core module compiled from outside `lib/lasso_core/` fails the build and so does a module
+compiled from that folder outside the core namespace, and every remote call in the core's
+bytecode against the allowlist plus the calls the compiler itself emits for operators and
+guards. `test/lasso_core/purity_test.exs` plants sixty-two violations, each of which must fail
+to compile, and compiles modules with the tracer off to show the compiled check still catches
+an effect, a misplaced core module and a misplaced non-core module.
+
+What each core module calls outside the core, besides operators and guards, read from the
+compiled modules:
+
+| Module | Calls |
+|---|---|
+| `LassoCore.Budget` | `:lists.any/2`, `:lists.member/2`, `List.delete/2` |
+| `LassoCore.MethodKind` | `:lists.member/2`, `:maps.values/1`, `Map.get/3`, `Base.decode16/2`, `:binary.decode_unsigned/1` |
+| `LassoCore.Classify` | `:lists.any/2`, `:lists.filter/2`, `:lists.flatmap/2`, `:lists.member/2`, `:lists.uniq/1`, `Regex.compile!/2`, `Regex.match?/2`, `String.contains?/2`, `String.downcase/1`, `String.slice/3`, `String.split/2`, `String.starts_with?/2` |
+| `LassoCore.Classify.Transaction` | `:lists.any/2`, `:lists.member/2`, `:lists.search/2`, `Kernel.=~/2`, `Regex.compile!/2`, `Regex.match?/2`, `String.contains?/2`, `String.downcase/1` |
+| `LassoCore.Classify.RetryAfter` | `Map.get/2`, `Regex.compile!/2`, `Regex.run/2,3`, `String.downcase/1`, `String.pad_trailing/3`, `String.slice/3`, `String.trim_leading/2` |
+| `LassoCore.Recovery` | `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `:lists.search/2`, record accessors |
+| `LassoCore.ErrorChoice` | `:lists.member/2` |
+| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection` | record accessors or nothing |
+
+The string, regular expression and binary functions are there because classification reads
+upstream error text and `MethodKind` decodes signed transaction bytes. A probe that calls
+them therefore compiles; the allowlist admits each by name and arity, and a call to any other
+function in those modules fails.
+
+**Trace differential.** `scripts/differential` builds each revision as its own application
+under `_build/differential/`, with this checkout's test support and harness, and runs the
+same harness against each build under one external driver:
 
 ```bash
 scripts/differential build base <revision>
-scripts/differential run base base.bin harness/test --exclude publication_db
-scripts/differential run branch branch.bin harness/test --exclude publication_db
-scripts/differential compare base.bin branch.bin
+scripts/differential build branch worktree
+scripts/differential run base base.bin harness/test --include differential
+scripts/differential run branch branch.bin harness/test --include differential
+scripts/differential compare --coverage base.bin branch.bin
 ```
 
-Some harness tests are not deterministic in base: they poll until a condition holds and so
-send a varying number of requests, race a send against its cutoff on purpose, or depend on
-load-balanced random choice. Recording base several times and passing every base recording
-first (`scripts/differential compare base1.bin base2.bin base3.bin branch.bin`) lists those
-tests as unstable in base and compares the rest.
+The recorder (`test/support/differential/recorder.ex`) watches the build with Erlang call
+tracing and changes none of its code. For each client request it keeps:
+
+- what the caller actually received, from the test's own HTTP or WebSocket client, or that
+  the caller abandoned it;
+- what the pipeline returned;
+- every physical arrival at a fake upstream with its parameters and what the upstream was
+  scripted to do;
+- every observation writer's arguments, every telemetry event under `[:lasso | _]`, and every
+  capacity lease's grant, transfer and release, named by the order the request acquired it;
+- one stream per process taking part in the request, each in the runtime's strictly
+  monotonic order, the arrivals as their own stream, and for each lease release the number
+  of the request's arrivals before it.
+
+Arrivals no client request sent, such as probes and head polls, are kept per test. Values
+are compared with `===`. Readings of a clock are dropped by field name; runtime counters and
+opaque tokens are named by first appearance within the request; identifiers a fixture
+creates are named by the fixture. Any value the encoder does not know fails the recording.
+Sessions within a test are matched by request identity: how the client sent it, its route,
+method, parameters and options. Every trace point must fire in each recording, every test
+must have the same result in both, and with `--coverage` each recording must reach the
+scenario minimums in `test/support/differential/compare.ex`: recovery decisions,
+head-policy requests, claim-peer settlements, once-only sends classified by signed bytes,
+caller abandonment, WebSocket disconnects, and each slowed writer actually delaying a
+request. Each run prints those counts.
+
+Base must agree with itself before a comparison means anything. The harness draws its
+unique values, fake upstream ports and request ids from per-test counters, so two runs of the
+same build see the same names. Where base truly races, a patch in
+`test/support/differential/orders/` forces one order in every build compared. There are two.
+`request_draws.patch` seeds each request's random draws from the request itself, so a random
+rank falls the same way in both builds; it goes once draws cross into the core as data.
+`silent_upstream.patch` makes an attempt's HTTP and WebSocket transports wait for the attempt
+owner's cutoff, so an upstream silent until the cutoff always ends as a deadline;
+[ruling 5](../rulings/README.md#5-silence-through-an-attempts-allotted-window-is-one-ending)
+makes that the base behaviour, and the patch is deleted once it is merged here.
 
 `harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
-differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-200`): two to five upstreams
-with a random mix of answers, errors, statuses, malformed bodies, slow answers and
-disconnects, across plain reads, log reads, unknown methods, raw and synchronous raw
-transactions, bundles and once-only methods, over HTTP and WebSocket, with claim audit on
-or off and optionally one observation writer slowed past the deadline.
+differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public
+HTTP and WebSocket endpoints: two to five upstreams with a random mix of answers, errors,
+statuses, malformed bodies, slow answers and disconnects, across plain reads, calls, log
+reads, unknown methods, raw and synchronous raw transactions, bundles and once-only methods,
+with head policy and claim audit on or off, a caller that may abandon its request, and
+optionally one observation writer slowed. `differential_budget_grid_test.exs` evaluates the
+budget's clock rules on a fixed grid of readings, because a real run cannot give two builds
+the same clock readings.
 
-`test/differential/mutants/` holds three planted behaviour changes: a reversed route order,
-a deadline check moved ahead of the breaker report, and one extra send. Build one with
-`scripts/differential build mutant worktree test/differential/mutants/<name>.patch`; the
-comparison against base must report differences.
+## Laws of the core
 
-One base race is projected away, and the projection says so in
-`test/support/differential/trace.ex`: an upstream that stays silent until its attempt
-deadline ends either as a transport timeout or as a deadline, depending on which timer is
-handled first. [Ruling 5](../rulings/README.md#5-silence-through-an-attempts-allotted-window-is-one-ending)
-removes the race in the shell; once that change is on `main` and merged here, the projection
-is deleted.
+Properties of `step` that hold of the base by construction: no client or upstream can see them
+differ, so the trace differential needs no exception for them. Each is a property over
+generated states and events, written with move 9.
+
+**Every owned lease is disposed of once.** At a finish, each capacity lease the request owns
+and has neither released nor handed off is released once, with the reason of the path that
+discarded it. A lease counts once even when two slots or commands refer to it, such as a held
+original that is also the last error. A response returned to the caller or handed to the
+ingress keeps its lease, and the lease's new owner and reason survive the handoff; at a finish
+no owned lease is left without a destination or a release. A direct caller that outlives the
+request keeps its monitored owner's cleanup, as today.
+
+Base has one place where a step could discard a response without releasing it: head policy
+rejecting a success (`request_pipeline.ex:1529-1531`) while a missing-answer original is held.
+No unary request reaches it. Recovery starts only without a head policy
+(`null_recovery.ex:34-39`); `HeadPolicy.initialize` runs once, before the loop, and installs no
+policy on the unmanaged branch (`head_policy.ex:114`); the publication guard in
+`HeadPolicy.accept` applies only to protected acquisitions, whose methods and selectors cannot
+satisfy missing-block recovery (`lib/lasso/core/block_publication/admission.ex:135-140`,
+`missing_block.ex:59-67`). That invariant stays and is enforced on its own: a harness test pins
+that no unary request reaches recovery with a head policy, and the disposal property reaches the
+overlap only through an injected state.
+
+**A finished request ignores later events.** For every finished state and every event, `step`
+returns the same state and emits no send, no write and no finish, with one exception: an event
+carrying a lease the request did not hand off yields one release command for it. An event
+carrying a lease the request handed off yields nothing; the finished state already holds those
+leases, so the step tells them apart without changing. The lease table makes disposal exactly
+once: it releases a token once and ignores any later release of it
+(`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-799`), so a duplicate delivery or a lease
+the request released before its finish costs one ignored command. The property covers
+duplicate, foreign and already released receipts.
+
+In base no caller feeds a finished request: the attempt owner closes its authorization, stops
+its task, drains matched retired results and releases or monitors their capacity before it
+returns (`request_owner.ex:367-379, 488-500, 577-617, 644-661`), and a retired message never
+completes a new attempt.
 
 ## Extraction plan
 
@@ -164,32 +263,59 @@ move it.
 
 | Decision group | Where | Notes |
 |---|---|---|
-| Ingress parsing, authentication, protocol framing, batches and batch item admission | outside | the core starts from one normalized unary request |
-| Preparation: method validity and overrides, request analysis (numeric, range, hash, moving and omitted selectors), the effective budget from the method timeout and the requested options, the prepared form and its encoding fallback, route capture and narrowing | core | configuration values arrive in the normalized request; the core resolves precedence |
-| Publication and head acquisition: eligibility and mode, local or global rewrite, exact grant match, protected and unmanaged precedence, the fallback target rewrite, when to wait for a handoff and when it expires | core | the grant, the floor's conditional write and its row, generations and clocks are a service; the core chooses wait, serve locally, stop or send |
+| Ingress parsing, authentication, protocol framing, batches and batch item admission | outside | the core starts from one normalized unary request: method, params, the client's JSON-RPC id, batch membership and authenticated profile and account as facts; the requested timeout, strategy, transport and override as hints |
+| Preparation: method validity and overrides, request analysis (numeric, range, hash, moving and omitted selectors), the effective budget from the method timeout and the requested hints, the prepared form and its encoding fallback, route capture and narrowing | core | configuration values arrive in the normalized request; the core resolves precedence and chooses the effective timeout (move 16) |
+| Publication and head acquisition: eligibility and mode, local or global rewrite, exact grant match, protected and unmanaged precedence, the fallback target rewrite, when to wait for a handoff and when it expires, the transformed output | core | the service returns facts and never a choice: the current read-side generation and epoch, the grant and its freshness, publication status, the wake reason, the floor's conditional-write outcome and row, and clocks, each reread where base rereads; the core chooses wait, serve locally, stop or send |
 | Selection source: openness, pinned, captured or regular source, source failure against exhaustion, override fallback order and transport, request facts per phase | core | |
-| Eligibility, filters and archive and head preference, from snapshots | core | catalogue, registry head and transport registry answer as snapshots at each read point |
-| Learned effects | service | the read model is a store with expiry and a synchronous applied-effect write; it answers which effects apply to a route at each read, and the core decides deferral and exclusion from the answer |
-| Ranking: strategy order, weighted rank, deferral, shortlist, sibling-last | core | summaries and random draws cross as data |
-| Candidate walk: materialization outcome, stale against done, learned method exclusion, exhaustion reason, transport, circuit and rate tiers, refusal precedence | core | |
+| Eligibility, filters and archive, transport and head preference, from snapshots | core | candidates arrive unranked and unfiltered, each with its catalogue version, transport and physical identity, capability, archival and head inputs; catalogue, registry head and transport registry answer as snapshots at each read point |
+| Learned effects | service | the store and its expiry are a service asked keyed questions (see below); the core decides exclusion, deferral, ties and the explanation |
+| Ranking: strategy order including eager against ranked strategies, weighted rank, deferral, shortlist, sibling-last, pinned and captured fallback | core | summaries and random draws cross as data, the same draws in the same order per strategy |
+| Candidate walk: materialization outcome, stale against done, learned method exclusion, exhaustion reason and attribution, transport, circuit and rate tiers, refusal precedence, retry or skip, duplicates and the identity exception | core | the service reports materialization as missing, stale, unavailable or open with its versions and reason, the breaker snapshot and lease, activation facts, the identity validation result and transport and rate availability; it never returns "next candidate" |
 | Breaker leases, chain identity, channel lookup and open | service | the breaker's transition function is core (move 14); the lease table is a service |
-| Reply judgement: HTTP status precedence, local capacity against upstream error, partial retention, WebSocket timely match, the pre-write refusal and proof mapping, cancellation against a queued completion, the strongest dispatch proof | core | the transport parses bytes, restores ids and correlates frames, then reports typed wire facts |
-| Observations: which are emitted, for which route and qualification; credential health trigger, provider feedback eligibility, shadow comparison, census, missing-block capture and classification, control signal against probe | core | storage, health arithmetic (generations, moving averages) and delivery stay with their stores |
-| Side sends: transaction confirmation (hash, route order and deduplication, captured fallback, budget and liveness per lookup, found, absent or unknown, the answer) and the stale hedge (trigger, route, deduplication key and window, budget, request) | core | confirmation is another phase of the request; the hedge is its own machine started detached, because its answer never reaches the caller; the hedge's atomic claim is a service |
-| The final ending, the winning response, its route, reason, retries and attribution | core | |
+| Reply judgement: HTTP status precedence, local capacity against upstream error, partial retention, WebSocket timely match, the pre-write refusal and proof mapping, cancellation against a queued completion, the strongest dispatch proof, the usable result, the penalty and which owned response to keep | core | the transport reports typed wire facts (see below) |
+| Observations: which are emitted, for which route and qualification; credential health trigger, provider feedback eligibility, shadow comparison, census, missing-block capture and classification, control signal against probe, generation rejection against accepted control | core | the policy now inside `AttemptProjection`, `ClaimAudit`, `MissingBlock` and the knowledge writers moves with move 9; storage, health arithmetic and delivery stay with their stores, and each write answers whether it committed or was stale or refused |
+| Transaction confirmation: hash, route order and deduplication, captured fallback, budget and liveness per lookup, stop and refusal policy, the answer | core | another phase of the request; the shell hashes the exact encoded transaction and answers each lookup with the channel resolved or not, the saved selection, the route's time and caller liveness, and found, absent, malformed, error or timeout |
+| Stale hedge: trigger, claim, route draw, deduplication key and window, budget, request, send counting and window reopening | core, two machines | see below |
+| The final ending, final status and category, the winning response and its lease, its route, reason, evidence scope, canonical origin, retries and attribution, rewritten upstream ids and raw byte eligibility | core | the lease handoff to the ingress is a command |
 | Wording and serialization, HTTP status and frames, detail sampling and metric presentation | outside | |
 | Subscriptions and WebSocket gap filling | outside | |
 
 Where this differs from a plain reading of the moves:
 
-- **Learned effects are a service, not core.** Moving the read model would move a store with
-  expiry and a write the base performs inside a read. The core still owns every decision made
-  from the answers, and the [sampling table](#sampling-table) keeps one answer per base read.
-- **The transport keeps bytes.** Status precedence and the proof mapping move, but parsing,
-  id restoration and frame correlation stay in the transport, so a second shell supplies
-  validated wire facts rather than reimplementing byte handling.
-- **The stale hedge is its own machine.** Its send and its answer belong to no caller, so
-  making it a phase of the parent would hold the parent open for a result it never uses.
+- **Learned effects are a service asked keyed questions.** Each question is keyed by scoped
+  route, consent and identity, method, resource, requested range or partition, profile and
+  epoch. Each answer carries the mode resolution inputs, whether a method refusal is present,
+  span and depth bounds or their absence, quota state, the observation's freshness and as-of
+  time, unavailable, stale or disabled, and its provenance. A shared read-side function may
+  reduce stored data to these inputs if both shells use the same one and it neither ranks nor
+  chooses. The applied-effect write (`lib/lasso/core/provider_knowledge/effects.ex:98-150`)
+  becomes a command the core emits after it has chosen the applied order and before it builds
+  the decision and makes the later quota reads; the core waits for its acknowledgement,
+  because base reads again after it. A service that answered "which effects apply" would
+  carry `Effects.order_with_decision` with it, and a second shell would have to copy it.
+- **The transport keeps bytes, not judgement.** Parsing, id restoration and frame correlation
+  stay in the transport, under one validation contract both shells share. It reports the HTTP
+  status, selected bounded headers and hints, the decoded outcome, whether the JSON-RPC id
+  matched, the parsed success or error or the exact invalidity, the reading, validation and
+  retention times, a local refusal reason and the raw or retained lease token where there is
+  one. For WebSocket it adds the connection and write acknowledgement, the matched frame with
+  its receipt time, timeout or negative proof and late-frame status. It reports the old and
+  the closing gate facts, a cancellation against a queued completion and the worker's
+  completion stamp. It keeps the checks that stop a send after close or the reuse of
+  unconsumed bytes. It does not choose status precedence, timing proof, capacity against
+  upstream origin, a winner or a terminal classification.
+- **The stale hedge is two machines.** The parent decides whether to ask for a hedge and makes
+  the atomic claim at base's synchronous point, on the client path before the task starts
+  (`stale_hedge.ex:62-73`), then starts the hedge detached and does not wait for it. It passes
+  the captured route and request facts, its prior physical attempts, the method family, the
+  route draw, the window and key, the expiry clock and the claim result. The hedge machine
+  asks for fresh route materialization, the request-budget declaration, adapter and parameter
+  limits, the current head for log bounds, its prepare time and a fresh send deadline
+  (`stale_hedge.ex:113-131, 175-205`), sends with system origin, and sees physical proof and
+  capacity ownership so it can count a send or reopen the window and dispose of its result.
+  Its send and answer belong to no caller, so a phase of the parent would hold the parent
+  open for a result it never uses; a claim inside the detached task would change concurrency
+  and the winner.
 
 **Proposed moves.** C2 and C3 stay as written; move 12 grows to the reply judgement above.
 A new checkpoint, C3b, sits between C3 and C4, because each of these needs `step` and each is
@@ -234,18 +360,19 @@ or randomness while deciding what one request does. The rules for every row:
 | `request_pipeline.ex:386`, `423` | 386 after publication continuation, before selection; 423 after the first candidate is popped and materialized and `mark_selection_end` | openness | two separate fresh samples; the second comes with the materialized candidate |
 | `request_pipeline.ex:562` | every loop entry, after any fallback pop, failure recording and telemetry (`request_pipeline.ex:1724-1733`) or recovery and claim setup, including a recursion with no candidate | openness | fresh sample when the loop resumes |
 | `admit_candidate`, `request_pipeline.ex:632`, `668` | 632 on the bypass lane after openness and candidate tracking; 668 on the normal lane after materialization, the learned-refusal decisions and any exclusion and re-entry | clock | its own fresh sample at each; never the loop-open reading |
-| Learned refusals, `request_pipeline.ex:642-659` | a list checks the current candidate first and the rest only when needed; it reads again after a recursive deferral and at reservation | live method refusals | fresh answer per read; no list-wide verdict |
-| Cursor materialization, `lib/lasso/core/selection/candidate_cursor.ex:455-473`, `540` | after channel acquisition, then the catalogue check | live refusals, catalogue | two separate answers inside the cursor service |
-| Admission to reservation, `request_pipeline.ex:877`, `903-944`, `972`, `985`, `1016-1026` | breaker admission, then chain identity, then on success only the reservation clock, then the lazy fallback predicate | lease, identity, clock, fallback availability | one event after both admissions, clock first, predicate evaluated after it |
+| Learned refusals, `request_pipeline.ex:642-659` | a list checks the current candidate first and the rest only when needed; it reads again after a recursive deferral, after an actual channel is materialized and at reservation | live method refusals | fresh answer per read; no list-wide verdict |
+| Cursor materialization, `lib/lasso/core/selection/candidate_cursor.ex:455-473`, `540` | the cursor's validity check when it is first used; then, per candidate, channel acquisition, the live refusals and the catalogue generation and version check | validity, channel, live refusals, catalogue | separate answers in that order; the first validity check and the later generation check are distinct reads |
+| Admission to reservation, `request_pipeline.ex:877`, `903-944`, `972`, `985`, `1016-1026` | breaker admission, then chain identity, then on success only the reservation clock, then the lazy fallback predicate | lease, identity, clock, fallback availability | one event after both admissions, clock first; the predicate is the cursor's structural backlog, or for a materialized list without an override the per-channel refusals evaluated lazily, after the clock; the exported functions' default time stays supported |
 | Exact cutoff, `request_pipeline.ex:996` | after reservation | the reservation's own reading | the base reuses it; neither refreshed nor replaced by the owner's later reading |
-| `run_owned_attempt`, `request_pipeline.ex:1078-1079` | after activation, before the epoch lookup, the wall clock, retirement, the peer mark, tracing and the owner start | clock, turned into the ceil-ms transport allowance | the shell computes it first when it performs the attempt command; the absolute attempt cutoff travels separately |
-| `run_owned_attempt`, `request_pipeline.ex:1081-1091` | only for a channel with a learning subject, before the last error is retired | adapter and epoch, then wall clock in ms | fresh answer in that order, before the retire command |
+| `run_owned_attempt`, `request_pipeline.ex:1078-1079` | after activation, before the epoch lookup, the wall clock, retirement, the peer mark, tracing and the owner start | clock, turned into the ceil-ms transport allowance | a fresh sample after activation; the absolute attempt cutoff travels separately |
+| `run_owned_attempt`, `request_pipeline.ex:1081-1091` | only for a channel with a learning subject, after the allowance and before the last error is retired | adapter and epoch, then wall clock in ms | fresh answer in that order; then retirement and the peer mark, each its own ordered command, then the send |
 | `record_budget_outcome`, `request_pipeline.ex:1418` | only for an upstream budget refusal, inside the commit, after the breaker, probe, projection, knowledge, shadow and learning writes, before the census | monotonic ms | fresh sample |
-| `ordinary_exhaustion_error`, `request_pipeline.ex:823` | only on the all-budget-refusal branch, when that error is built | monotonic ms | fresh sample on that branch; both ms readings stay raw monotonic ms so their rounding matches |
-| `ordinary_owner_error`, `request_pipeline.ex:1621-1634` | after commit, census and missing-block writes | sibling order, then claim mode (profile override, then the global setting only if needed), then the claim assessment, then log-span translation, which can read live consensus (`lib/lasso/core/providers/adapter_helpers.ex:89`, `lib/lasso/core/support/log_range_limit.ex:101-114`) | fresh answers in that order |
-| `request_pipeline.ex:1586` | after a recovery alternate fails | claim mode | its own fresh answer |
-| `ClaimAudit.census`, `lib/lasso/core/support/claim_audit.ex:85-99` | at the census, earlier than and apart from the read above; a peer does not read it | claim mode | its own fresh answer |
+| `ordinary_exhaustion_error`, `request_pipeline.ex:823` | only on the all-budget-refusal branch, when that error is built, including when saved range advice later replaces it | monotonic ms | fresh sample on that branch, never combined with the reading above; both stay raw monotonic ms so their rounding matches |
+| `ordinary_owner_error`, `request_pipeline.ex:1621-1634` | after commit, census and missing-block writes | sibling order, then claim mode (profile override, then the global setting only if needed), then the claim assessment only when the mode is `:on`, then log-span translation, which can read live consensus (`lib/lasso/core/providers/adapter_helpers.ex:89`, `lib/lasso/core/support/log_range_limit.ex:101-114`) | fresh answers in that order; mode and consensus are independent reads, and a peer bypasses the mode read |
+| `request_pipeline.ex:1586` | after a recovery alternate fails | claim mode, override then global only if needed | its own fresh answer |
+| `ClaimAudit.census`, `lib/lasso/core/support/claim_audit.ex:85-99` | at the census, earlier than and apart from the read above; a peer does not read it | claim mode, override then global only if needed | its own fresh answer |
 | Census entries, `lib/lasso/core/support/claim_audit.ex:310` | at each enabled census entry | clock | fresh sample per entry |
+| Learned effects, `lib/lasso/core/provider_knowledge/effects.ex:134-137` | inside the effects read during selection, only when a learned hint applies, after the entries are classified and ordered and before the decisions are captured | nothing; it writes the applied-effect observation (`AppliedEffects.record/4`) | an effect inside a read: the service performs it at that position while answering, and the core sees only the answer |
 | `begin_claim_audit`, `request_pipeline.ex:1685` | only after the dispatch-cap predicate, eligibility and range translation | clock against the 25 ms floor | fresh sample |
 | `ClaimAudit.finish_failure`, `lib/lasso/core/support/claim_audit.ex:245` | only when an original is held and the caller and error are not already cancelled, after the finalizer's own openness check at 2320 | clock against the deadline | a second fresh sample; the request can cross the cutoff between the two |
 | `NullRecovery.denial`, `null_recovery.ex:95` | after the extra-send and dispatch-cap predicates, the capture, the missing observation, eligibility and alternate evidence | clock against 50 ms | fresh sample |
@@ -255,10 +382,10 @@ or randomness while deciding what one request does. The rules for every row:
 | `request_pipeline.ex:2041`, `2051` | after the recovery decline telemetry; a second guarded check through 2051 when a held error is propagated | openness | two fresh samples |
 | `return_original_null`, `request_pipeline.ex:2082` | after the recovery decision telemetry and the retirement of the last error | caller, then shutdown; no clock | fresh sample without the clock |
 | `request_pipeline.ex:2318-2320` | pending or peer claim errors, and the explicitly checked errors outside them: default-classified method-not-found (1505-1516), claim denial and budget cases (1681-1708) and the recovery error (2051); cancelled and abandoned branches skip it | openness | fresh sample on those arms only |
-| Envelope construction, `request_context.ex:345-359` | a supplied envelope is reused under a cap; otherwise the context's integer start (possibly the ingress time) or a fresh reading | clock | as base: a carried envelope is never rebuilt |
+| Envelope construction, `request_context.ex:345-359` | a supplied envelope is reused under a cap; otherwise the context's integer start (possibly the ingress time) or a fresh reading | clock | as base: a carried envelope is never rebuilt, and the exported constructor keeps its fallback for an absent or invalid start and its deadline validation |
 | `RequestContext.start_time`, `request_context.ex:240`, `272`, `357` | at context creation | clock or the ingress time | a decision input: it sets the deadline |
-| `RequestOwner.execute`, `request_owner.ex:47-93`, `180` | start, caller and shutdown preflight, the exact time after arming the cutoff, the terminal stamp, the worker's completion stamp, the abnormal-exit and cancellation clocks, the closing gate snapshot | seven distinct readings | shell until C3; then the judgement takes them as ordered data |
-| Other latency marks in `request_context.ex`, elapsed time at `request_pipeline.ex:2657` | throughout | clock | measurement only; stays in the shell |
+| `RequestOwner.execute`, `request_owner.ex:47-93`, `180` | start; the preflight, which may itself read the caller and the shutdown flag; the exact time after arming the cutoff; then per arm: normal completion (terminal and completion stamps), abnormal exit, cancellation and the marker arms, each with its own liveness and clock readings; the closing gate snapshot | a different set of readings per arm | shell until C3; then the judgement takes each arm's readings as ordered data, keeping the exact post-arm read |
+| Other latency marks in `request_context.ex`, elapsed time at `request_pipeline.ex:2657` | throughout | clock | shell measurements; their values reach public observations (latency, elapsed, transfer times), so they stay at their points |
 
 ### Reads the core must see that the table above leaves to callees
 
@@ -268,15 +395,15 @@ taken earlier and carried.
 
 | Area | Reads | What depends on them | How it crosses |
 |---|---|---|---|
-| Ingress, setup and publication | timeout configuration and the request start (`lib/lasso/config/method_policy.ex:48-55`, `request_options_builder.ex:45-70`); request id generation (`request_context.ex:237-240, 713`); publication retirement, bootstrap, scope, grant and time (`lib/lasso/core/block_publication/gate.ex:98-122`); waits and rereads around a handoff (`lib/lasso/core/block_publication/handoff.ex:13-69`); boot, wall age and a fresh guarded status at qualification (`lib/lasso/core/block_publication/admission.ex:51-62, 135-140`) | serve, wait, halt or route; boot and age also set metadata | normalized request carries configuration and ids; publication is a shell service answering grant, wait or refuse with its readings |
-| Head policy | mode, block time, local floor, epoch and generation, recovery state and the live head reference (`head_policy.ex:50-74, 119-139, 318-326, 371-382`, `head_recovery.ex:26-33`); a guarded recheck, wall time before decode, generation before the floor write, the resulting row and generation again (`head_policy.ex:151-178, 275-312`) | validation, retry or rejection, success evidence | head and floor are shell services; the outcome of the conditional floor write and each generation reading cross as separate facts in base order |
-| Catalogue and head during selection | captured catalogue and later version checks (`request_pipeline.ex:282-293`, `lib/lasso/core/selection/selection.ex:205, 658-671, 744-768`, `lib/lasso/core/selection/candidate_cursor.ex:101, 125-203, 270-279, 540-546, 781-789`); registry head with cache, generation and time (`lib/lasso/core/block_sync/registry.ex:245-278`); another wall reading in the filters (`lib/lasso/core/selection/selection_filters.ex:108-140`) | eligible routes, archive and head preference, stale termination, evidence | snapshots answered per read point; the core filters |
-| Ranking and deferral | effect modes, time, connection liveness, scope and live failure and latency summaries (`lib/lasso/core/selection/candidate_cursor.ex:367-370, 732-789`, `lib/lasso/core/selection/strategies/load_balanced.ex:49-86, 96-116`, `lib/lasso/core/selection/strategy_context.ex:47-64`, `attempt_projection.ex:328-363`); beta and random draws for the weighted rank and the hedge's stale route (`lib/lasso/core/selection/strategies/balanced_fast.ex:35, 66-75, 115-123`) | route order | summaries and draws as data, see entropy below; the core ranks |
-| Learned effects | override and global mode, learned method, span, depth and quota hints, current epoch and availability, a synchronous applied-effect observation (`lib/lasso/core/provider_knowledge/effects.ex:20-54, 84-96, 138, 154, 373, 431-538`); permission, epoch, tables and expiry (`lib/lasso/core/provider_knowledge.ex:98-107, 319, 419-421`, `lib/lasso/core/provider_knowledge/read_model.ex:70-75`, `lib/lasso/core/provider_knowledge/persistence.ex:13`) | route and explanation; repeat reads may differ within selection, on a deferred return and in fallback availability | answered per read, never cached across reads |
-| Materialization, admission and breaker | cached channel, cleanup generation, socket connection, circuit, rate and cooldown time (`lib/lasso/core/selection/candidate_cursor.ex:561-647, 692-699`, `lib/lasso/providers/candidate_listing.ex:335-449`, `lib/lasso/providers/instance_state.ex:182-296`, `lib/lasso/core/support/circuit_breaker/snapshot.ex:41-47`, `lib/lasso/core/transport/registry.ex:207-271`); admission time, leases and identity (`request_pipeline.ex:877, 943, 1049`, `lib/lasso/providers/chain_identity.ex:71-78`, `lib/lasso/core/support/circuit_breaker.ex:189-245, 677-707`); breaker generation before the report (1893-1900) and in its application (1171, 1459); transition time (1632, 1701) and backoff jitter (1785); exhaustion advice from a fresh clock and circuit rows (`lib/lasso/providers/candidate_listing.ex:210-237`, from `request_pipeline.ex:2179-2184, 2812-2821`) | admission, recovery advice, state, telemetry | leases and identity are shell services; generations, times and jitter cross in their answers |
-| Transport and owner | shutdown dictionary, trap-exit state, caller and task liveness, ordered timestamps (`request_owner.ex:44-151, 170, 250, 275, 592, 624-626`); context, deadline, owner liveness, clock and gate timestamps (`lib/lasso/core/transport/attempt_protocol.ex:78-477`); the configured adapter (`lib/lasso/core/transport/http/client.ex:171-172`); tracker readiness, proof and time around pool, lease, budget and send (`lib/lasso/core/transport/http/adapters/finch.ex:135-273, 402`, `lib/lasso/core/transport/http/dispatch_tracker.ex:27-245`); liveness, ids, write and deadline checks and correlation (`lib/lasso/core/transport/websocket/websocket.ex:86-670`, `lib/lasso/core/transport/websocket/connection.ex:589-2519`, `lib/lasso/core/transport/websocket/handler.ex:23-116`) | proof, eligibility, error, releases | the physical send checks stay in the transport; the attempt judge gets the ordered observations and the gate result |
-| Between outcome writers | live capabilities, sharing and instance references inside classification (`lib/lasso/core/support/error_classifier.ex:121-125, 207-227`); clock and route generation before control (`attempt_projection.ex:81-89, 114-135`); catalogue and cached and transport heads after projection, before the sibling and evidence choice (`lib/lasso/core/provider_knowledge/constraint.ex:44-57, 158-183`); an epoch fallback (`lib/lasso/core/provider_knowledge.ex:59-73`); wall time for observation and dispatch freshness (`lib/lasso/core/provider_knowledge/evidence.ex:133-138, 246-261`); dispatch and accepted-result observation clocks (`lib/lasso/core/block_sync/client_observation.ex:27-40, 62-110`) | recorded attribution and later branches | each is an answer to the writer command that needs it, in writer order |
-| After the last route and side requests | live lookup channels, remaining budget and caller per lookup (`transaction_confirmation.ex:162-208`); a live candidate, deduplication and expiry tables and fresh clocks for the stale hedge (`stale_hedge.ex:62-83, 118-132, 165-204`); final elapsed time, aggregation and detail buckets and publication quota (`missing_block.ex:205-210`, `request_projection.ex:115, 190-197, 833-865`) | the lookup and the hedge cause sends; the rest is observation choice and measurement | lookups and the hedge as core phases with fresh answers; detail sampling stays in the shell |
+| Ingress, setup and publication | logger and plug values at ingress, at their original points; timeout configuration and the request start (`lib/lasso/config/method_policy.ex:48-55`, `request_options_builder.ex:45-70`); request id generation (`request_context.ex:237-240, 713`); publication retirement, bootstrap, scope, grant and time, each a separate observation (`lib/lasso/core/block_publication/gate.ex:98-122`); waits, rereads and handoff signals (`lib/lasso/core/block_publication/handoff.ex:13-69`); boot, wall age and a fresh guarded status at qualification (`lib/lasso/core/block_publication/admission.ex:51-62, 135-140`) | serve, wait, halt or route; boot and age also set metadata | normalized request carries configuration and ids; publication is a shell service that returns its readings as facts, and the core chooses serve, wait, stop or send |
+| Head policy | mode, block time, local floor, epoch and generation, recovery state and the live head reference (`head_policy.ex:50-74, 318-326, 371-382`, `head_recovery.ex:26-33`); the head preparation read before activation (`head_policy.ex:119-139`); a guarded recheck before the result is qualified and reporting starts, the wall time before decode, generation before the floor write, the resulting row and generation again (`head_policy.ex:151-178, 275-312`) | validation, retry or rejection, success evidence | head and floor are shell services; the conditional floor write's outcome and each generation reading cross as separate facts in base order |
+| Catalogue and head during selection | captured catalogue and later version checks (`request_pipeline.ex:282-293`, `lib/lasso/core/selection/selection.ex:205, 658-671, 744-768`, `lib/lasso/core/selection/candidate_cursor.ex:101, 125-203, 270-279, 540-546, 781-789`); the configuration generation read for unavailable diagnostics; registry head with cache, generation and time (`lib/lasso/core/block_sync/registry.ex:245-278`); another wall reading in the filters (`lib/lasso/core/selection/selection_filters.ex:108-140`); the fallback wall reading inside `HeadSuitability.capture/6` at each call outside `MissingBlock` that uses its default | eligible routes, archive and head preference, stale termination, evidence | snapshots answered per read point, each `capture/6` default its own sample; the core filters |
+| Ranking and deferral | effect modes, time, connection liveness, scope and live failure and latency summaries (`lib/lasso/core/selection/candidate_cursor.ex:367-370, 732-789`, `lib/lasso/core/selection/strategies/load_balanced.ex:49-86, 96-116`, `lib/lasso/core/selection/strategy_context.ex:47-64`, `attempt_projection.ex:328-363`); beta and random draws for the weighted rank, including its use by load balanced, and the hedge's stale route (`lib/lasso/core/selection/strategies/balanced_fast.ex:35, 66-75, 115-123`) | route order | summaries and draws as data, see entropy below; the core ranks, with base's draw count per strategy, tie order and weighted permutation |
+| Learned effects | override and global mode, learned method, span, depth and quota hints, current epoch and availability, a synchronous applied-effect observation (`lib/lasso/core/provider_knowledge/effects.ex:20-54, 84-96, 98-150, 154, 373, 431-538`); permission, epoch, tables and expiry (`lib/lasso/core/provider_knowledge.ex:98-107, 319, 419-421`, `lib/lasso/core/provider_knowledge/read_model.ex:70-75`, `lib/lasso/core/provider_knowledge/persistence.ex:13`) | route and explanation; repeat reads may differ within selection, on a deferred return and in fallback availability | answered per keyed question, never cached across reads; the applied-effect write is an acknowledged command after the core chooses the applied order and before the decision and the later quota reads |
+| Materialization, admission and breaker | cached channel, cleanup generation, socket connection, circuit, rate and cooldown time, and the current projection state where it governs eligibility (`lib/lasso/core/selection/candidate_cursor.ex:561-647, 692-699`, `lib/lasso/providers/candidate_listing.ex:335-449`, `lib/lasso/providers/instance_state.ex:182-296`, `lib/lasso/core/support/circuit_breaker/snapshot.ex:41-47`, `lib/lasso/core/transport/registry.ex:207-271`); catalogue and configuration generations, table presence, owner liveness and cache reads for exhaustion diagnostics (`lib/lasso/core/selection/exhaustion.ex:54-105, 136, 219-257`); admission time, leases and identity (`request_pipeline.ex:877, 943, 1049`, `lib/lasso/providers/chain_identity.ex:71-78`, `lib/lasso/core/support/circuit_breaker.ex:189-245, 677-707`); breaker generation before the report (1893-1900) and in its application (1171, 1459); transition time (1632, 1701) and backoff jitter (1785); exhaustion advice from a fresh clock and circuit rows (`lib/lasso/providers/candidate_listing.ex:210-237`, from `request_pipeline.ex:2179-2184, 2812-2821`) | admission, recovery advice, state, telemetry | leases and identity are shell services; generations, times and jitter cross in their answers |
+| Transport and owner | shutdown dictionary, trap-exit state, caller and task liveness, ordered timestamps (`request_owner.ex:44-151, 170, 250, 275, 592, 624-626`); context, deadline, owner liveness, clock and gate timestamps (`lib/lasso/core/transport/attempt_protocol.ex:78-477`); the configured adapter (`lib/lasso/core/transport/http/client.ex:171-172`); tracker readiness, proof and time around pool, lease, budget and send (`lib/lasso/core/transport/http/adapters/finch.ex:135-273, 402`, `lib/lasso/core/transport/http/dispatch_tracker.ex:27-245`); liveness, ids, write and deadline checks and correlation (`lib/lasso/core/transport/websocket/websocket.ex:86-670`, `lib/lasso/core/transport/websocket/connection.ex:589-2519`, `lib/lasso/core/transport/websocket/handler.ex:23-116`) | proof, eligibility, error, releases | the physical send checks stay in the transport; the attempt judge gets the ordered observations and the gate result, with each interval explicit: HTTP I/O start, receive, validation and commit times; WebSocket authorization, matching frame receipt, lease and retention and the posted completion; the closing gate recheck against a queued result. Each event says which of these has happened and which comes after the next effect |
+| Between outcome writers | live capabilities, sharing and instance references inside classification (`lib/lasso/core/support/error_classifier.ex:121-125, 207-227`); clock and route generation before control (`attempt_projection.ex:81-89, 114-135`); catalogue and cached and transport heads after projection, before the sibling and evidence choice (`lib/lasso/core/provider_knowledge/constraint.ex:44-57, 158-183`); an epoch fallback (`lib/lasso/core/provider_knowledge.ex:59-73`); wall time for observation and dispatch freshness (`lib/lasso/core/provider_knowledge/evidence.ex:133-138, 246-261`); dispatch and accepted-result observation clocks (`lib/lasso/core/block_sync/client_observation.ex:27-40, 62-110`) | recorded attribution and later branches | each is an answer to the writer command that needs it, in writer order, including the assisted live consensus read and its second sample where base takes one; the telemetry and transport effects before the outcome are never folded into a snapshot taken after it |
+| After the last route and side requests | live lookup channels, remaining budget and caller per lookup (`transaction_confirmation.ex:162-208`); for the stale hedge, a live candidate, deduplication and expiry tables and the claim clock on the parent's path (`stale_hedge.ex:62-83`), then in the hedge its method policy lookup (`stale_hedge.ex:113`), its own prepare and fresh dispatch deadline samples, the guarded log limit and head reads, and the attempt, deduplication and reopen reads (`stale_hedge.ex:118-132, 165-204`); final elapsed time, aggregation and detail buckets and publication quota (`missing_block.ex:205-210`, `request_projection.ex:115, 190-197, 833-865`) | the lookup and the hedge cause sends; the rest is observation choice and measurement | lookups as a core phase with fresh answers; the hedge as its own machine, its claim and launch at the parent's original point; detail sampling, aggregation buckets and publication quota stay local observations |
 
 ### Entropy
 
@@ -356,10 +483,35 @@ representation or paired fixtures on both targets.
   constructors and rescue paths become explicit results or stay shell behaviour. JSON and
   the term format stay at the shell boundary.
 
-## Differential coverage before C2
+## Differential evidence before C2
 
-**Tests unstable in base.** The five-base recording lists 26 tests (24 in the first base set), and repeated runs of one test add a 27th.
-Each has a plan, so C2 is compared on all of them:
+Each comparison names the commit or worktree each recording was built from and how many trace
+points and scenario minimums each run reached, so a run that recorded nothing, or two
+recordings of one build, cannot pass for agreement.
+
+**What a run reaches.** Each run on an idle machine passes 2170 tests (45 of them send no
+client request) and records 6862 client sessions, among them 503 with the caller gone, 939
+with a missing-answer recovery, 260 once-only sends classified by signed bytes, 17 claim-peer
+settlements, 18 head-policy requests, 9 WebSocket disconnects, 330 background arrivals, and
+19, 76 and 4 requests delayed by a slowed capacity, census and decision writer.
+
+**Base agrees with itself.** Two idle base runs differ in 2 sessions: a head reference among
+peers at one height, and where one small-budget request's second attempt worker records its
+capacity acquire. Both are in the table below.
+
+**Base against the C1 head and against move 8.** Every test passes in every build. The C1
+head, run with three upstream ports held by another process, differs from base in 9 sessions:
+7 head references among peers at one height, one background `eth_chainId` arrival that base
+also records in some runs, and one send cutoff race lease release. The move 8 worktree, on
+free ports, differs from either base run in 9: 7 head references among peers at one height,
+the small-budget acquire above (against one base run), and one send cutoff race lease release.
+
+**Leaf parity.** `scripts/leaf-parity` calls every exported function of the C1 shell modules
+on the merge base and on the branch with the same 68810 inputs across 113 functions. None
+differ, none was removed, and every export is covered.
+
+**Tests base varies on.** Under load, or across many base runs, these tests record
+differently from run to run. Each has a plan, so C2 is compared on all of them:
 
 | Tests | Why base varies | Plan |
 |---|---|---|
@@ -368,18 +520,31 @@ Each has a plan, so C2 is compared on all of them:
 | Send cutoff race (3) | they sweep offsets around a cutoff on purpose | compare the test's own asserted outcomes, the far offsets, and the at-most-once property for every offset |
 | Send policy (4), missing-block recovery (1), request budget (1) | deadline timing and the silent-upstream race | rerun three base recordings after the silent-upstream change is merged; any test still unstable is a named race with its own plan |
 | Probe rate limit (2) | the probe scheduler's tick | outside the request path; compare only the client requests in them |
+| Small-budget idle (1) | a second attempt worker's capacity acquire is recorded in its own stream in some runs | compare the leases each request holds and releases, not which stream records the acquire |
+| Head reference among peers at one height: missing-block recovery (2), depth declarations (1), retry decision (1), head freshness (1) | the latest observation is the reference, read in whole milliseconds, so peers polled within a millisecond of each other swap from run to run | the reference's height and transport must agree; the peer chosen at that height is checked against base's own runs |
 
 **The silent-upstream projection.** It goes once the change for ruling 5 is on `main` and
 merged here. Its tests must then be stable base against base without it.
 
-**Generator additions.**
+**Planted changes.** Each is a one-line change to base's behaviour, built and run through the
+full harness and compared with base. A change is killed when the comparison or a harness test
+fails on it. All 16 are killed.
 
-- **Caller abandonment.** The client closes its HTTP connection or WebSocket at a scripted
-  point: before any answer, while an answer is held for a claim peer or a recovery
-  alternate, and during a raw transaction's confirmation lookup. The trace records every send
-  after the close, every release and the terminal reason.
-- **WebSocket disconnects.** Today the generator scripts none, because a reconnect decides
-  which upstreams a later confirmation lookup can reach. Reads, log reads and unknown methods
-  get scripted upstream closes before and after the answer; sends get them once the
-  scenario waits for the reconnect before the lookup, so the reachable set is the same in
-  base and branch.
+| Change | Killed by |
+|---|---|
+| A route refused for its params before dispatch is offered again | request sampling: `eth_getLogs` goes to the first span route |
+| Request openness is read before the writes after a claim peer's answer | the claim-peer withheld pin: `0x42` answers instead of the deadline error |
+| The claim mode is read before the census | the census-mode pin: `0x42` answers instead of `-32602` |
+| A capacity local terminal keeps the peer's response attempt | the claim capacity scenario: `public_response_attempt` differs |
+| Budget retry advice is one millisecond longer | the retry advice test |
+| The replay-safe dispatch cap is 2, not 3 | 4 test failures, and `dispatch_limit` differs in every session |
+| The first share of the budget is 59%, not 60% | the budget grid at 132 ms (26 against 25 ms) and the attempt cutoff pin |
+| The attempt floor is 26 ms, not 25 | the budget grid at 75 ms |
+| Invalid params answer `-32612` | three request sampling tests and seeds 16 and 39 |
+| The final error ignores its precedence | the send-policy relay test: `-32000` instead of `-32005` |
+| A breaker success effect becomes no effect | 122 tests |
+| Learning skips capability errors | the learned-refusal tests |
+| A claim success keeps the original lease | the missing `:claim_audit_succeeded` release, seed 8 and request sampling |
+| Signed bytes have a dispatch limit of 0 | 12 test failures |
+| Budget exhaustion reads differently | the request budget fractional-rate answer text |
+| A deadline ending is neutral evidence, not censored | the hanging upstream test: `evidence_qualification` |

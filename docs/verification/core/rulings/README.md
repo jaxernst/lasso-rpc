@@ -15,205 +15,250 @@ Line numbers refer to the merge base. Paths without a directory are under
 
 Status: proposed.
 
-**Base.** `do_handle_owner_outcome` (`request_pipeline.ex:1518-1553`) handles an upstream
-success after the breaker report, the probe request, the attempt projection, the knowledge,
-shadow and learning observations, the census and the missing-block capture. In the
-`{:ok, result}` arm of the head-policy decision, at `request_pipeline.ex:1538`, it checks the
-request again when the request has a head policy, a missing-answer recovery in progress, or
-a claim peer running (`require_open?`). That check reads the caller's liveness, then the
-owner's shutdown flag, then the clock. Caller death wins: the answer is released and the
-request ends abandoned. A clock at or past the deadline releases the answer and calls
-`finalize_bounded_error(ctx, :deadline_exhausted)` (`request_pipeline.ex:1546-1552`), which
-ends in one of two ways:
+**Scope.** One read in one place. `do_handle_owner_outcome` (`request_pipeline.ex:1518-1553`)
+reaches the `{:ok, result}` arm of the head-policy decision after head qualification
+(`HeadPolicy.accept`, writer 4 in the [outcome writer order](../pure-request/README.md#outcome-writer-order))
+and after every writer through the census at 1175 and the missing-block capture. When the
+request has a head policy (local or global), a missing-answer recovery in progress or a claim
+peer running (`require_open?`, 1534-1536), the arm calls `request_open`: the caller's liveness,
+then the owner's shutdown flag, then the clock. The branch drops the clock from this call and
+keeps the other two reads in the same order. Every other check keeps its rule: an ordinary
+success still has no check, the local publication grant at 215, the null, empty and decline
+checks in `serve_success`, the claim settlement's own clock read in `ClaimAudit.finish_failure`
+and every other `request_open` site.
 
-- with a missing-answer recovery in progress, `request_pipeline.ex:2407-2408` returns the
-  held original through `return_original_null(ctx, :alternate_failed, ...)`
-  (`request_pipeline.ex:2078-2097`): the client gets the original null or missing-block
-  error, not a deadline error;
+**Base.** A clock at or past the deadline releases the answer as `:deadline_exhausted`, credits
+the route with a success in the attempt history without its latency, and calls
+`finalize_bounded_error(ctx, :deadline_exhausted)` (`request_pipeline.ex:1546-1552`):
+
+- with a recovery in progress, `request_pipeline.ex:2407-2408` returns the held original
+  through `return_original_null(ctx, :alternate_failed, ...)` (2078-2097), which retires the
+  last error and re-credits the original route;
 - otherwise the request answers `-32000` with reason `deadline_exhausted`; for a claim peer,
   `ClaimAudit.finish_failure` (`lib/lasso/core/support/claim_audit.ex:241-288`) sees the
-  deadline, settles the audit as a local terminal and releases the held original.
+  deadline, releases the held original as `:claim_audit_local_terminal` and settles the audit
+  as `:local_terminal`.
 
-An ordinary success, with no head policy, recovery or peer, is served without the check.
-
-**Branch.** The arm at 1538 reads only the caller's liveness and the shutdown flag. An
-answer the attempt completed before its cutoff is served whatever the clock reads after the
-writes. Everything after the arm is unchanged: response qualification, the null and empty
-checks, a later recovery decline and the claim settlement keep their own rules, and a
-protected local publication grant (`request_pipeline.ex:215`) is a separate check this entry
-does not touch.
-
-**Who can see it.** A client whose request has a head policy (local or global), a recovery
-alternate or a claim peer, when the writes after the answer cross the deadline: a stalled
-scheduler, a slow telemetry handler or a slow store.
+**Branch.** The accepted answer goes to `serve_success` exactly as an answer that arrived with
+time left: the recovery clauses at 1937-1958, then `handle_success`.
 
 | Path | Base | Branch |
 |---|---|---|
-| Head policy, local or global acceptance | release, `-32000 deadline_exhausted` | the accepted answer |
-| Claim peer success | release peer answer and held original, `-32000 deadline_exhausted`, audit `:local_terminal` | peer answer served, held original released as `claim_audit_succeeded`, audit `:served` |
-| Recovery alternate, non-null | release alternate, return held original, decision `:alternate_failed` | alternate served, held original released as `:null_recovery_replaced`, decision `:replaced` |
-| Recovery alternate, null | release alternate, return held original, decision `:alternate_failed` | alternate released as `:null_recovery_alternate_null`, held original returned, decision `:alternate_null` |
-| Caller dead or owner shutting down | abandoned | abandoned |
+| Head policy, local or global, accepted | answer released `:deadline_exhausted`; `-32000 deadline_exhausted` | answer served |
+| Claim peer success | peer answer released `:deadline_exhausted`, held original released `:claim_audit_local_terminal`, audit `:local_terminal`; `-32000 deadline_exhausted` | peer answer served, held original released `:claim_audit_succeeded`, audit `:served` |
+| Recovery alternate, not null | alternate released `:deadline_exhausted`, decision `:alternate_failed`; held original returned | held original released `:null_recovery_replaced`, decision `:replaced`; alternate served |
+| Recovery alternate, null | alternate released `:deadline_exhausted`, decision `:alternate_failed`; held original returned | alternate released `:null_recovery_alternate_null`, decision `:alternate_null`; held original returned |
+| Caller gone or owner shutting down | answer released `:caller_abandoned`; abandoned | the same |
 
-The send ledger is the same on every path: the answer already arrived. The census,
-provenance and the final request terminal follow the answer actually served.
+**What changes on the first four rows.**
+
+- The client's answer, except on the null-alternate row, where both return the held original.
+- The request terminal (`RequestTerminal`, the `[:lasso, :rpc, :request, :terminal]` and
+  `:stop` events): an upstream success instead of a local deadline failure, and the route it
+  credits (executed channel, selected provider, effective profile, public response attempt).
+- The release reason of the answer and of any held original, as in the table.
+- The attempt history: the branch adds the served or null alternate's upstream latency, which
+  base leaves out.
+- The request projection and traffic record built from the terminal.
+- The recovery decision event (`[:lasso, :rpc, :null_recovery, :decision]`) and the claim
+  audit's settled outcome in the returned context.
+
+**What does not change.** Physical sends: the answer has arrived and no path above sends
+again. Every write before the arm, which has already run when the check is made: the breaker
+report, the probe request, the attempt projection, the knowledge, shadow and learning
+observations, the census at 1175 and the missing-block capture. Circuit and health state follow
+those writes, so they do not change either.
 
 **Why.** The deadline bounds the caller's wait for an upstream. Time Lasso spends on its own
-bookkeeping after the answer arrived is not the upstream's, and ordinary successes are
-already served this way.
+writes after the answer arrived is not the upstream's, and ordinary successes are already
+served this way.
 
-**Pin.** `harness/test/request_sampling_test.exs`, "a claim peer's answer is withheld when the
-writes after it cross the deadline", asserts the base answer today. Before approval it gains
-one paired scenario for each row above, each slowing one observation writer past the
-deadline, and asserts the base column; on approval the assertions flip to the branch column.
+**Pins.** Each slows the census writer for the accepted answer past a 600 ms deadline and
+asserts the base column. The trace differential runs them, so physical sends, the terminal,
+provenance and every release are compared as well.
+
+| Path | Test |
+|---|---|
+| Head policy | `harness/test/request_sampling_test.exs`, "a head-policy answer is withheld when the writes after it cross the deadline" |
+| Claim peer | `harness/test/request_sampling_test.exs`, "a claim peer's answer is withheld when the writes after it cross the deadline" |
+| Recovery alternate, not null | `harness/test/missing_block_recovery_test.exs`, "an alternate's block is withheld when the writes after it cross the deadline" |
+| Recovery alternate, null | `harness/test/missing_block_recovery_test.exs`, "an alternate's null is withheld when the writes after it cross the deadline" |
+| Caller gone | `harness/test/request_sampling_test.exs`, "a caller gone while the writes after a head-policy answer run abandons the request" |
+
+On approval the first four flip to the branch column; the fifth stays.
 
 ## 2. Whether a raw transaction may have been broadcast follows the typed ending
 
 Status: proposed.
 
-**Base.** `possible_broadcast?` (`request_pipeline.ex:1390-1404`) decides whether an
-`eth_sendRawTransaction` attempt keeps its route for the confirmation lookup. It rules out a
-proven unsent attempt, a success and a `-32601` response, then runs the attempt's error
-through the rejection rules (`TransactionOutcome.reason/1`,
-`lib/lasso/core/support/transaction_outcome.ex:289-297`): only an error that matches no rule
-(`:other`) keeps the route. Errors that never came from the upstream go through the same
-rules:
+**Base.** `possible_broadcast?` (`request_pipeline.ex:1394-1404`) decides whether an
+`eth_sendRawTransaction` attempt is added to `possible_broadcasts`. It returns false for an
+attempt proven not sent, a success and a `-32601` response; otherwise, when the owner outcome
+carries a `JError`, it returns true only when the rejection rules
+(`TransactionOutcome.reason/1`, `lib/lasso/core/support/transaction_outcome.ex:130-138`) match
+no rule (`:other`), and an outcome with no `JError` returns true.
 
-- a transport failure reported as sent by a configured adapter whose normalized message reads
-  like a listed rejection;
-- a response the upstream did send that Lasso refused to retain because it exceeded the local
-  safety envelope (`lib/lasso/core/transport/http/http.ex:337-353`): its `-32005` code maps to
-  the `:capacity` rule, so the route is dropped although the upstream received the bytes and
-  answered.
+The rules read the error the pipeline holds, which is not always the upstream's own. The stock
+HTTP adapter has two response limits, and both commit the same attempt fact, a response with
+code `-32005` and category `:local_capacity_rejection`:
 
-Stock transports do not produce the first case: the stock HTTP adapter commits status
-rejections for signed sends as upstream responses, its timeout and network messages are
-fixed, and an owner deadline carries an atom, not a message.
+| Limit | Where | Error the pipeline holds | `reason/1` | Keeps the route | `retriable?` |
+|---|---|---|---|---|---|
+| Stream limit: a body or declared length over the per-response limit | `finch.ex:543-557`, then `normalize_transport` (`http.ex:244-245`) | `-32004 Upstream transport failed` (`transaction_outcome.ex:73-117`), category `:ambiguous` | `:other` | true | true |
+| Handoff limit: a validated answer refused retention | `http.ex:334-356`, `400-422` | `-32005 Upstream response exceeded the local safety envelope`, category `:local_capacity_rejection` (`error_normalizer.ex:168-182`) | `:capacity` | false | false |
 
-**Branch.** The rejection rules read only an upstream response's own error. An ending that is
-not an upstream response keeps its route unless it proves the bytes were not sent. A
-response ending whose error Lasso produced locally is in scope: the upstream answered, so the
-bytes arrived, and Lasso's own message cannot prove the transaction was refused. An upstream
-response that matches a stop rule keeps today's result.
+**Branch.** The rejection rules read only an upstream response's own error. An attempt fact
+says where an error came from: a response fact with category `:local_capacity_rejection` is
+Lasso's refusal of an answer the upstream sent, and any other response fact carries the
+upstream's error. A response ending whose error Lasso produced keeps its route, because the
+upstream answered and the bytes arrived. A success and a real `-32601` from the upstream keep
+returning false, and an authentic upstream error keeps every rejection rule, including
+`:capacity`.
 
-**Who can see it.** A raw-transaction client whose attempt ended with one of the two errors
-above, when a later send is rejected. Base leaves that route out of the lookup and can answer
-with the later rejection; the branch also looks the transaction up there, which is one more
-read to that upstream with its own health evidence, and can answer with its confirmation or
-an indeterminate result. The original send's health writes run before this decision and do
-not change.
+**Who can see it.** No client or upstream, through the stock transports. The two disagree only
+on the handoff limit, and that error is not retriable, so the attempt is always the request's
+last. `transaction_confirmation.ex:88-91` uses `possible_broadcasts` only when it holds a route
+other than the terminal attempt's, so the list is empty in both, and the lookup set
+(`transaction_confirmation.ex:162-189`) is the answered route in both, because the terminal
+fact is a response. The lookups, their order and count, the released error and the answer are
+the same.
 
-**Why.** A local message cannot prove the upstream did not broadcast. Typed endings say what
-was sent; wording does not.
+A configured adapter can see it: one that reports a dispatched transport failure whose message
+matches a stop rule, followed by another attempt that is rejected. Base leaves the first route
+out of the lookup; the branch looks there too, which can turn the later rejection into the
+confirmed hash or an indeterminate answer, and adds that route's lookup read.
 
-**Pin.** A table over `LassoCore.Ending.possible_broadcast?/2`, and a routed scenario: an
-oversized answer to the first send, a stop-list rejection from the second, and a lookup that
-finds the transaction on the first route. A paired negative keeps an authentic stop-list
-refusal from the upstream dropping its route.
+**Why.** A message Lasso wrote cannot prove the upstream refused the transaction. Typed endings
+say what was sent; wording does not.
 
-## 3. Responses that will never be handed off are released exactly once
+**Pins.** `test/lasso_core/possible_broadcast_test.exs` builds both limits' real errors and
+their shared fact and asserts code, `reason/1`, kept route and `retriable?`:
+`{-32004, :other, true, true}` and `{-32005, :capacity, false, false}`.
 
-Status: proposed.
-
-**Base.** When head policy rejects a success (`request_pipeline.ex:1529-1531`), the pipeline
-releases that success and finishes with the policy's error. A held missing-answer original
-(`ctx.null_recovery.original`) would not be released on that path. The state cannot occur on
-the unary path:
-
-- recovery starts only when the request has no head policy (`null_recovery.ex:34-39`);
-- `HeadPolicy.initialize` runs once, before the loop, and the unmanaged branch installs no
-  policy (`lib/lasso/core/request/head_policy.ex:114`);
-- the publication guard error in `HeadPolicy.accept` applies only to protected acquisitions,
-  whose methods and selectors cannot satisfy missing-block recovery
-  (`lib/lasso/core/block_publication/admission.ex:135-140`, `missing_block.ex:59-67`).
-
-**Branch.** At the finish, the step function releases every response the request holds that
-will never be handed off, exactly once, with the reason of the path that discarded it. A
-response that is returned, held as the original answer or handed to the ingress keeps its
-lease and its owner. Lease cleanup for a direct caller that outlives the request still
-follows its monitored owner, as today.
-
-**Who can see it.** No one today. The rule keeps the release correct if the gate above ever
-changes.
-
-**Why.** One release rule at the finish replaces a gate elsewhere that keeps two states
-apart.
-
-**Pin.** A step-function test that holds an original and then halts on head policy, and
-expects one release for it; a property that every finish releases each response it discards
-once and never one it hands off; and a harness test that pins the invariant above, that no
-unary request reaches recovery with a head policy (extraction move 9).
-
-## 4. A finished request ignores every later event
-
-Status: proposed.
-
-**Base.** No caller feeds a finished request. The attempt owner closes its authorization,
-stops its task, drains matched retired results and releases or monitors their capacity before
-it returns (`request_owner.ex:367-379, 488-500, 577-617, 644-661`), and an unrelated or
-already retired message is never taken as the completion of a new attempt.
-
-**Branch.** A law over the step function: for every finished state and every event,
-`step` returns the same state and emits no send, no write and no finish. When the event
-carries response capacity, it emits exactly one release for it, and nothing else.
-
-**Who can see it.** No one through the RPC endpoint. A caller of the core that delivers queued
-events after the finish.
-
-**Why.** A finished machine must be safe to feed. A consumer that drains a queue should not
-have to know which events can still arrive.
-
-**Pin.** The law, as a property over generated finished states and events (extraction move
-9). It holds of the base by construction, so it needs no comparator exception.
+Numbers 3 and 4 are [laws of the core](../pure-request/README.md#laws-of-the-core): properties no
+client or upstream can see differ from base.
 
 ## 5. Silence through an attempt's allotted window is one ending
 
-Status: proposed. The fix is a shell change made against `main`, so the base itself loses the
-race and the differential needs no projection or exception for it.
+Status: proposed. The fix is two shell commits made against `main`, so the base itself loses
+the race and the differential needs no projection or exception for it.
+
+**Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
+request gives when its last allowed send ends that way. Probes, config validation and
+discovery (`lib/lasso/providers/probe_coordinator.ex`, `lib/lasso/config/config_validator.ex`,
+`lib/lasso/discovery/`) call the adapter with no attempt owner; for them the same wait ends up
+to about a millisecond later and still returns `{:error, :timeout}`.
 
 **Base.** An upstream that stays silent until the attempt's cutoff ends the attempt one of two
 ways, depending on which timer is handled first.
 
-- The stock HTTP adapter's outer wait (`Task.yield` at
-  `lib/lasso/core/transport/http/adapters/finch.ex:402`) uses the time left floored to whole
-  milliseconds, measured before admission, the final gate, the provider budget and task
-  creation (`finch.ex:145-162, 198-223, 376-418`). When it expires it kills the request task,
-  so the connection is never reused with an unfinished reply, and reports a transport timeout
-  stamped up to about a millisecond before the cutoff.
+- The adapter's outer wait (`Task.yield` at `lib/lasso/core/transport/http/adapters/finch.ex:402`)
+  uses the time left floored to whole milliseconds, measured before admission, the final gate,
+  the provider budget and task creation (`finch.ex:145-162, 198-223, 376-418`). When it
+  expires it kills the request task, so the connection is never reused with an unfinished
+  reply, and reports a transport timeout stamped up to about a millisecond before the cutoff.
 - The attempt owner's cutoff timer is rounded up (`request_owner.ex:563-570`). When it is
   handled first, the owner stops the transport and the attempt ends as a deadline; a
   transport completion stamped at or after the cutoff is also a deadline
   (`request_owner.ex:178-182`).
 
-The two endings agree on the public answer (`-32007` on a lone route, the spare's answer
-otherwise), on fallback and on the probe request (`request_pipeline.ex:1183-1188` asks for one
-after either). They differ in evidence: a transport timeout is a reliability failure
-(`:transport_failure`, attempt outcome `:service_failure`), a deadline is censored
-(`:deadline`, outcome `:timeout`). The WebSocket transport takes the owner's cutoff as its own
-deadline (`lib/lasso/core/transport/websocket/websocket.ex:233-239`) and has no early timer,
-so the race is HTTP only.
+Both endings are timeout failures for live health and the breaker
+(`lib/lasso/core/support/circuit_breaker.ex:1312-1315` maps each to `:timeout`), and both ask
+for a probe (`request_pipeline.ex:1183-1188`). They differ in the learned label (a transport
+failure against a censored deadline), in the latency input (a measured failure against a
+censored one) and in diagnostics, and a client can see them differ:
 
-**Fix.** The stock HTTP adapter waits for its request task until the absolute attempt
-deadline, rounded up to the next millisecond, so its own expiry is never stamped before the
-cutoff and the owner judges it the deadline whichever timer it handles first. Killing the task
-before the connection can be reused is unchanged.
+| Request | Transport timeout first | Deadline first |
+|---|---|---|
+| `eth_sendRawTransaction` on a lone route | `-32004 Upstream timeout` | `-32007 Request timeout` |
+| `eth_sendRawTransactionSync` on a lone route | `-32000` indeterminate, with `upstream_message` | `-32000` indeterminate, no `data` |
 
-An independent shorter timeout, a refused connection, an authorization timeout, a closed
-socket, an explicit refusal before the write and a timely response rejected by retention keep
-their own endings and proof.
+On `main` at 39f09538a, six samples of each raw send split three and three. A replay-safe read
+whose third and last allowed send is the silent one answers with that attempt's error; when
+the deadline comes first, as in six of six samples, it is
+`-32000 Unknown error: :deadline_expired`, category `:unknown_error`.
 
-**Who can see it.** Provider health and routing evidence, which stop recording a reliability
-failure for these silences. Clients see no change.
+The WebSocket transport takes the owner's cutoff as its own deadline
+(`lib/lasso/core/transport/websocket/websocket.ex:233-239`) and has no early timer, so the race
+is HTTP only.
+
+**Fix.**
+
+1. The adapter waits for its request task until the absolute attempt deadline, rounded up to
+   the next millisecond, so its own expiry is never stamped before the cutoff and the owner
+   judges it the deadline whichever timer it handles first. Killing the task before the
+   connection can be reused is unchanged. An independent shorter timeout, a refused
+   connection, an authorization timeout, a closed socket, an explicit refusal before the
+   write and a timely response rejected by retention keep their own endings.
+2. At the dispatch limit the last attempt's error is the answer. The owner reports a
+   dispatched attempt's cutoff as the atom `:deadline_expired`, which rendered as
+   `-32000 Unknown error`. That answer becomes the one a lone route's cutoff gives
+   (`owner_terminal_error`, `request_pipeline.ex:1811`): `-32007 Request timeout`, category
+   `:timeout`, not retriable, with the breaker penalty kept. An attempt proven never
+   dispatched keeps its own error.
+
+**Who can see it.** Clients of the raw sends in the table, which get the deadline column in
+every sample, and of the read at the dispatch limit, which gets `-32007 Request timeout`.
+Provider evidence for these silences is always the censored deadline.
 
 **Why.** One silence should have one meaning, and an upstream should not be judged to have
-failed before its allotted window ended.
+failed before its allotted window ended. An answer should name the timeout it is.
 
-**Pin.** `harness/test/silent_upstream_test.exs`: the stock adapter called directly against a
-silent upstream never returns before its deadline (the adapter-first order); and for HTTP with
-and without write acknowledgement and for WebSocket with and without it, on a spare and a lone
-route, the silent attempt's terminal event is the deadline, with the public answer, the send
-count, the failovers and the dispatch count asserted. The base-against-base run then shows no
-race, and `test/support/differential/trace.ex` drops its projection of it.
+**Pins.** `harness/test/silent_upstream_test.exs`, in the two commits:
+
+- the adapter called directly against a silent upstream never returns before its deadline
+  (the adapter-first order);
+- for HTTP with and without write acknowledgement and for WebSocket with and without it, on a
+  spare and a lone route, the silent attempt's terminal event is the deadline, with the
+  public answer, the send count, the failovers and the dispatch count asserted;
+- both raw sends give the same answer in every sample, the deadline column above;
+- with the second commit, two refusing routes and a silent third answer
+  `-32007 Request timeout`, category `:timeout`, not retriable, a breaker penalty, three
+  dispatches and a censored ending in every sample.
+
+The silent-upstream order in `test/support/differential/orders/` stays until both commits are
+on `main` and merged here, and the cap pin passes on the base; the base-against-base run must
+then show no race without it.
+
+## 6. A contraction with a curly apostrophe does not negate a quota phrase
+
+Status: proposed. The branch keeps the base behaviour.
+
+**Base.** `quota_exhausted?/1` reads a clause as negated when it matches
+`\b\w+n['’]t\b` (`lib/lasso/core/support/error_classification.ex:515`). The pattern has no
+Unicode flag, so `’` is three separate bytes in the character class, and a contraction
+written with it never matches. "limit isn't exceeded" is not quota exhaustion; "limit isn’t
+exceeded" is.
+
+**Branch.** Unchanged until approved. The proposal reads both apostrophes as negating.
+
+**Who can see it.** An upstream whose error message uses a curly contraction near quota
+wording: base treats its upstream as out of quota, with the cooldown and routing that follow.
+
+**Why.** The pattern was written to accept both apostrophes.
+
+**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts the base reading of both
+spellings.
+
+## 7. The classified part of a message is counted in graphemes
+
+Status: proposed. The branch keeps the base behaviour.
+
+**Base.** The classifier reads the first 4,096 graphemes of an upstream message
+(`error_classification.ex:57, 793`). Where grapheme boundaries fall depends on the Unicode
+tables of the runtime, so a phrase near the cut of a long non-ASCII message can be read on one
+runtime and not another.
+
+**Branch.** Unchanged until approved. The proposal counts the cap in bytes, cut back to a
+whole code point.
+
+**Who can see it.** An upstream whose error is longer than the cap with a classifying phrase
+near it, and only across runtimes with different Unicode tables.
+
+**Why.** The core's answer should not depend on the runtime's Unicode version.
+
+**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that a message of combining
+sequences is cut after 4,096 graphemes, not code points or bytes.
 
 ## Kept with a fresh sample
 
