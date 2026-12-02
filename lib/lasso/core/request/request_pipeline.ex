@@ -577,7 +577,8 @@ defmodule Lasso.RPC.RequestPipeline do
       receipt: nil,
       identity: nil,
       attempt_deadline_us: nil,
-      attempt: nil
+      attempt: nil,
+      original: nil
     }
   end
 
@@ -607,15 +608,16 @@ defmodule Lasso.RPC.RequestPipeline do
     do: Enum.all?(rest, &learned_method_refused?(ctx, &1))
 
   defp walk_fact(:now_us, _facts, %{ctx: ctx}), do: RequestContext.since_start_us(ctx)
+
+  defp walk_fact(:caller_open?, _facts, %{guard: caller_guard}),
+    do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
+
   defp walk_fact(key, _facts, %{attempt: attempt, ctx: ctx}), do: attempt_fact(key, attempt, ctx)
 
   defp walk_command(:pop, walk), do: pop(walk)
 
   defp walk_command({:close, :caller_abandoned}, %{ctx: ctx}),
     do: finalize_caller_abandoned(ctx)
-
-  defp walk_command({:close, :deadline_exhausted}, %{ctx: ctx}),
-    do: finalize_bounded_error(ctx, :deadline_exhausted)
 
   defp walk_command(:retry_passed_over, %{ctx: ctx, passed_over: passed_over} = walk) do
     Logger.warning("All channels rejected by parameter limits, attempting anyway",
@@ -628,8 +630,7 @@ defmodule Lasso.RPC.RequestPipeline do
     walk(:next, %{walk | source: passed_over, passed_over: []})
   end
 
-  defp walk_command(:exhaust, %{ctx: ctx, guard: caller_guard}),
-    do: exhausted(ctx, caller_guard)
+  defp walk_command(:exhaust, %{ctx: ctx}), do: exhausted(ctx)
 
   # A learned-refused channel moves behind the rest as their last resort, and is
   # tried in its turn once only learned-refused channels remain.
@@ -801,14 +802,47 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp walk_command({:fallback, kind}, walk), do: fall_back(kind, walk)
 
+  # Recovery keeps its original-null terminal. An explained failure says why the alternate's
+  # request-fault claim cannot spend a second exploratory send.
+  defp walk_command({:alternate_failed, explained}, %{attempt: attempt, ctx: ctx} = walk) do
+    %{outcome: outcome, channel: channel} = attempt
+    {reason, _latency_ms} = owner_error(outcome)
+    explain_alternate_failure(explained, ctx)
+    ctx = record_owner_failure(ctx, channel, outcome.fact, reason)
+    return_original(:alternate_failed, %{walk | ctx: ctx})
+  end
+
+  defp walk_command({:return_original, decision}, walk), do: return_original(decision, walk)
+
+  defp walk_command(:serve_original, %{original: original, ctx: ctx}) do
+    ctx =
+      ctx
+      |> RequestContext.set_executed_channel(original.original_channel)
+      |> Map.put(:effective_profile, original.original_channel.profile)
+      |> RequestContext.mark_upstream_end()
+      |> Map.put(:public_response_attempt, original.original_fact)
+
+    case original.original do
+      %Success{} = response -> {:ok, response, RequestContext.record_success(ctx, response)}
+      %JError{} = error -> finalize_error(error, ctx)
+    end
+  end
+
+  defp walk_command(:abandon_original, %{original: original, ctx: ctx}) do
+    Capacity.release(original.original, :caller_abandoned)
+    finalize_caller_abandoned(ctx)
+  end
+
   defp walk_command(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
     Success.release_capacity(result, :null_recovery_alternate_null)
 
-    ctx
-    |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-    |> RequestContext.record_channel_success(channel)
-    |> return_original_null(:alternate_null, walk.guard)
+    ctx =
+      ctx
+      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
+      |> RequestContext.record_channel_success(channel)
+
+    return_original(:alternate_null, %{walk | ctx: ctx})
   end
 
   defp walk_command(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
@@ -857,7 +891,7 @@ defmodule Lasso.RPC.RequestPipeline do
         })
 
       {nil, _rest, ctx} ->
-        return_original_null(ctx, :alternate_unavailable, walk.guard)
+        return_original(:alternate_unavailable, %{walk | ctx: ctx})
     end
   end
 
@@ -1032,10 +1066,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),
-    do: return_original_null(ctx, :alternate_unavailable, caller_guard)
-
-  defp exhausted(ctx, _caller_guard) do
+  defp exhausted(ctx) do
     log_exhaustion(ctx)
 
     {reason, jerr} = exhaustion_error(ctx)
@@ -1555,14 +1586,11 @@ defmodule Lasso.RPC.RequestPipeline do
     finalize_caller_abandoned(RequestContext.record_channel_success(ctx, attempt.channel))
   end
 
-  defp follow_attempt({:serve, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
+  defp follow_attempt({:serve, :deadline_exhausted}, %{attempt: attempt, ctx: ctx} = walk) do
     %{decision: {:ok, result}} = attempt
     Success.release_capacity(result, :deadline_exhausted)
-
-    finalize_bounded_error(
-      RequestContext.record_channel_success(ctx, attempt.channel),
-      :deadline_exhausted
-    )
+    ctx = RequestContext.record_channel_success(ctx, attempt.channel)
+    walk({:end_bounded, :deadline_exhausted}, %{walk | ctx: ctx})
   end
 
   defp follow_attempt(:peer_policy_rejected, walk) do
@@ -1574,22 +1602,6 @@ defmodule Lasso.RPC.RequestPipeline do
   defp follow_attempt(:policy_retry, walk) do
     {_error, ctx} = policy_rejected(walk)
     walk(:next, %{walk | ctx: ctx, source: walk.rest, passed_over: []})
-  end
-
-  defp follow_attempt(:alternate_failed, %{attempt: attempt, ctx: ctx, guard: caller_guard}) do
-    %{outcome: outcome, channel: channel} = attempt
-    {reason, _latency_ms} = owner_error(outcome)
-
-    # Recovery keeps its original-null terminal. Explain why the alternate's
-    # request-fault claim cannot spend a second exploratory send.
-    if ClaimAudit.mode(channel.profile) == :on and
-         ClaimAudit.assess(outcome, ctx) == :eligible_claim do
-      :ok = ClaimAudit.decision(ctx, :extra_send_spent)
-    end
-
-    ctx
-    |> record_owner_failure(channel, outcome.fact, reason)
-    |> return_original_null(:alternate_failed, caller_guard)
   end
 
   defp follow_attempt(:peer_inconclusive, %{attempt: attempt, ctx: ctx}) do
@@ -1853,27 +1865,16 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp return_original_null(%{null_recovery: state} = ctx, decision, caller_guard) do
+  defp return_original(decision, %{ctx: %{null_recovery: original} = ctx} = walk) do
     :ok = NullRecovery.decision(ctx, decision)
     ctx = ctx |> retire_last_error(:null_recovery_discarded) |> Map.put(:null_recovery, nil)
-
-    if ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?() do
-      ctx =
-        ctx
-        |> RequestContext.set_executed_channel(state.original_channel)
-        |> Map.put(:effective_profile, state.original_channel.profile)
-        |> RequestContext.mark_upstream_end()
-        |> Map.put(:public_response_attempt, state.original_fact)
-
-      case state.original do
-        %Success{} = original -> {:ok, original, RequestContext.record_success(ctx, original)}
-        %JError{} = original -> finalize_error(original, ctx)
-      end
-    else
-      Capacity.release(state.original, :caller_abandoned)
-      finalize_caller_abandoned(ctx)
-    end
+    walk(:original_held, %{walk | ctx: ctx, original: original})
   end
+
+  defp explain_alternate_failure(:explained, ctx),
+    do: :ok = ClaimAudit.decision(ctx, :extra_send_spent)
+
+  defp explain_alternate_failure(:unexplained, _ctx), do: :ok
 
   defp handle_success(result, io_ms, channel, ctx) do
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
@@ -2134,11 +2135,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp caller_guard_options(%ExecutionScope.CallerGuard{} = caller_guard),
     do: [caller_guard: caller_guard]
-
-  # The alternate's deadline sits inside the request's, so the original null is
-  # still returned on time.
-  defp finalize_bounded_error(%{null_recovery: %NullRecovery.State{} = state} = ctx, _reason),
-    do: return_original_null(ctx, :alternate_failed, state.caller_guard)
 
   defp finalize_bounded_error(ctx, reason) do
     if is_nil(ctx.selected_provider) and is_nil(ctx.selection_start) do

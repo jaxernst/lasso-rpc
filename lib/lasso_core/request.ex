@@ -517,6 +517,8 @@ defmodule LassoCore.Request do
           | {:attempt_ended, Ending.t()}
           | {:fallback_none, Ending.t()}
           | {:missing, :ordinary | {:declined, atom()} | {:recover, integer(), term()}}
+          | {:end_bounded, atom()}
+          | :original_held
           | :missing_declined
 
   @typedoc """
@@ -526,7 +528,7 @@ defmodule LassoCore.Request do
   """
   @type walk_command ::
           :pop
-          | {:close, :caller_abandoned | :deadline_exhausted}
+          | {:close, :caller_abandoned}
           | :retry_passed_over
           | :exhaust
           | :demote
@@ -553,6 +555,10 @@ defmodule LassoCore.Request do
           | {:decline_missing, atom()}
           | :finish_missing
           | {:missing_closed, :caller_abandoned | :deadline_exhausted}
+          | {:return_original, :alternate_failed | :alternate_unavailable}
+          | {:alternate_failed, :explained | :unexplained}
+          | :serve_original
+          | :abandon_original
 
   @type breaker_refusal ::
           :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
@@ -568,15 +574,15 @@ defmodule LassoCore.Request do
     case Facts.read(facts, :request_open) do
       {:ok, :ok} -> {request, :pop}
       {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
-      {:ok, :deadline_exhausted} -> {request, {:close, :deadline_exhausted}}
+      {:ok, :deadline_exhausted} -> bounded(request, :deadline_exhausted, facts)
       asked -> asked
     end
   end
 
-  def step(request, {:popped_none, passed_over}, _facts) do
+  def step(request, {:popped_none, passed_over}, facts) do
     case no_candidate(request, passed_over) do
       :retry_param_rejected -> {%{request | bypass_param_limits: true}, :retry_passed_over}
-      :exhausted -> {request, :exhaust}
+      :exhausted -> exhausted(request, facts)
     end
   end
 
@@ -609,11 +615,11 @@ defmodule LassoCore.Request do
 
   def step(request, {:reserved, :ok}, _facts), do: {request, :activate}
 
-  def step(request, {:reserved, {:error, reason}}, _facts) do
+  def step(request, {:reserved, {:error, reason}}, facts) do
     case dispatch_rejection(reason) do
       :next_candidate -> {request, :walk_on}
       :profile_exhausted -> {%{request | terminal_reason: reason}, :exhaust_dispatch}
-      {:bounded, reason} -> {%{request | terminal_reason: reason}, {:bounded, reason}}
+      {:bounded, reason} -> bounded(%{request | terminal_reason: reason}, reason, facts)
     end
   end
 
@@ -667,6 +673,16 @@ defmodule LassoCore.Request do
     end
   end
 
+  def step(request, {:end_bounded, reason}, facts), do: bounded(request, reason, facts)
+
+  def step(request, :original_held, facts) do
+    case Facts.read(facts, :caller_open?) do
+      {:ok, true} -> {request, :serve_original}
+      {:ok, false} -> {request, :abandon_original}
+      asked -> asked
+    end
+  end
+
   def step(request, :missing_declined, facts) do
     case Facts.read(facts, :request_open) do
       {:ok, :ok} -> {request, :finish_missing}
@@ -680,6 +696,14 @@ defmodule LassoCore.Request do
     case Facts.read(facts, :recovering?) do
       {:ok, true} -> alternate_served(request, facts)
       {:ok, false} -> {request, :assess_missing}
+      asked -> asked
+    end
+  end
+
+  defp follow(request, :alternate_failed, facts) do
+    case claim_eligible(facts) do
+      {:ok, true} -> {request, {:alternate_failed, :explained}}
+      {:ok, false} -> {request, {:alternate_failed, :unexplained}}
       asked -> asked
     end
   end
@@ -715,13 +739,31 @@ defmodule LassoCore.Request do
 
   defp admit(%{budget: budget} = request, next, facts) do
     case Facts.read(facts, :now_us) do
-      {:ok, now_us} -> admitted(request, Budget.admit_candidate(budget, now_us), next)
+      {:ok, now_us} -> admitted(request, Budget.admit_candidate(budget, now_us), next, facts)
       asked -> asked
     end
   end
 
-  defp admitted(request, {:ok, budget}, next), do: {%{request | budget: budget}, next}
-  defp admitted(request, {:error, reason}, _next), do: {request, {:bounded, reason}}
+  defp admitted(request, {:ok, budget}, next, _facts), do: {%{request | budget: budget}, next}
+  defp admitted(request, {:error, reason}, _next, facts), do: bounded(request, reason, facts)
+
+  # A request holding a missing answer returns it rather than ending on its own failure: the
+  # alternate's deadline sits inside the request's, so the original is still on time.
+  defp bounded(request, reason, facts) do
+    case Facts.read(facts, :recovering?) do
+      {:ok, true} -> {request, {:return_original, :alternate_failed}}
+      {:ok, false} -> {request, {:bounded, reason}}
+      asked -> asked
+    end
+  end
+
+  defp exhausted(request, facts) do
+    case Facts.read(facts, :recovering?) do
+      {:ok, true} -> {request, {:return_original, :alternate_unavailable}}
+      {:ok, false} -> {request, :exhaust}
+      asked -> asked
+    end
+  end
 
   @doc """
   The steps the shell performs once an attempt has ended, in order: retire an error a send's
