@@ -57,7 +57,7 @@ compiled modules:
 | `LassoCore.ErrorChoice`, `LassoCore.Attempt.Http`, `LassoCore.Attempt.Websocket` | `:lists.member/2` |
 | `LassoCore.Request` | `Map.get/3` |
 | `LassoCore.Breaker` | `Map.get/3`, `Map.fetch!/2` |
-| `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2` |
+| `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `Map.has_key?/2`, `Map.put/3`, `:math.log/1`, `:math.pow/2` |
 | `LassoCore.Analysis` | `Map.get/2,3`, `Map.has_key?/2`, `:lists.member/2` |
 | `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
 | `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head` | record accessors or nothing |
@@ -368,6 +368,23 @@ the capture, the encoding with its fallback encoder (bytes stay in the shell) an
 and renders each refusal. The effective timeout needs no move: the shell supplies the method
 timeout, and `Budget.new/4` and `Budget.cap_deadline/2` already take the earlier of it and the
 caller's deadline.
+
+**Move 17, strategy orders.** `LassoCore.Rank` now holds every strategy's order on a stable
+merge sort whose keys are lists of numbers compared by value: priority order (lower first,
+HTTP before WebSocket), the latency order (reliable before unreliable; in each, measured routes
+by an exponential race over relative weights, then stale routes shuffled), the load-balanced
+order (instances, then their routes, weighed by failure rate against twice the lower median),
+the hedge pool and distinct-instances-first. The random orders take a list of uniform draws
+and consume it in base's order, so the shell draws exactly as many as base did: one per route
+for the latency order and one per instance plus one per route for the load-balanced order. The
+shell keeps the evidence reads (summaries, failure rates, connection state), the grouping of
+routes by instance, whose order base takes from its map of groups, and the hedge's draw among
+the pool. `:math.log/1` and `:math.pow/2` join the allowlist.
+
+Leaf parity runs each strategy over every run of up to four routes from a pool with a repeated
+instance, an alternate transport and an unidentified route, under twelve evidence and failure
+rate assignments and two seeds, with the weighted permutation also run on constant draws at 0,
+0.5 and 1, and compares the next draw after each call, so a changed draw count shows.
 
 ### C4: gate close
 

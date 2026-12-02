@@ -99,6 +99,8 @@ defmodule LassoCore.Purity do
               {Map, :put, 3},
               {Map, :values, 1},
               {Integer, :to_string, 1},
+              {:math, :log, 1},
+              {:math, :pow, 2},
               {String, :contains?, 2},
               {String, :downcase, 1},
               {String, :pad_trailing, 3},

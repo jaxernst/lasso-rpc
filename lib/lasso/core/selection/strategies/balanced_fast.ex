@@ -22,6 +22,7 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   @behaviour Lasso.RPC.Strategy
 
   alias Lasso.RPC.{RoutingEvidence, StrategyContext}
+  alias LassoCore.Rank
 
   @default_beta 3.0
 
@@ -56,44 +57,42 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
       )
     end
 
-    {unreliable, reliable} =
-      Enum.split_with(channels, &match?(%{state: :unreliable}, summary(summaries, &1)))
-
-    ordered(reliable, summaries, beta) ++ ordered(unreliable, summaries, beta)
+    channels
+    |> Enum.map(&evidence(summaries, &1))
+    |> Rank.by_latency(beta, uniforms(length(channels)))
   end
 
   @impl true
-  def hedge_target([first | rest], %{routing_summaries: summaries}) when is_map(summaries) do
-    if measured?(summary(summaries, first)) do
-      case Enum.filter(rest, &(summary(summaries, &1) |> stale_reliable?())) do
-        [] -> nil
-        stale -> Enum.random(stale)
-      end
+  def hedge_target([_first | _rest] = ranked, %{routing_summaries: summaries})
+      when is_map(summaries) do
+    case ranked |> Enum.map(&evidence(summaries, &1)) |> Rank.hedge_pool() do
+      [] -> nil
+      stale -> Enum.random(stale)
     end
   end
 
   def hedge_target(_ranked, _ctx), do: nil
 
-  defp ordered(channels, summaries, beta) do
-    {measured, stale} = Enum.split_with(channels, &measured?(summary(summaries, &1)))
-    latencies = Enum.map(measured, &summary(summaries, &1).mean_latency_ms)
-
-    measured
-    |> Enum.zip(relative_weights(latencies, beta))
-    |> weighted_permutation()
-    |> Enum.concat(Enum.shuffle(stale))
+  defp evidence(summaries, channel) do
+    summary = RoutingEvidence.summary_for_channel(summaries, channel)
+    {channel, reliability(summary), latency(summary)}
   end
+
+  defp reliability(%{state: :unreliable}), do: :unreliable
+  defp reliability(_summary), do: :reliable
 
   # Stale evidence no longer measures the route. As in qualification, a zero mean is not a usable
   # latency measurement.
-  defp measured?(%{state: :stale}), do: false
-  defp measured?(%{mean_latency_ms: mean}) when is_number(mean), do: mean > 0
-  defp measured?(_summary), do: false
+  defp latency(%{state: :stale}), do: :stale
 
-  defp stale_reliable?(%{state: :unreliable}), do: false
-  defp stale_reliable?(summary), do: not measured?(summary)
+  defp latency(%{mean_latency_ms: mean}) when is_number(mean) and mean > 0,
+    do: {:measured, mean}
+
+  defp latency(_summary), do: :stale
 
   defp summary(summaries, channel), do: RoutingEvidence.summary_for_channel(summaries, channel)
+
+  defp uniforms(count), do: for(_draw <- 1..count//1, do: :rand.uniform())
 
   @doc "Converts latency samples into bounded relative selection weights."
   @spec relative_weights([number()], number()) :: [float()]
@@ -102,23 +101,17 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   def relative_weights([], _beta), do: []
 
   def relative_weights(latencies, beta)
-      when is_list(latencies) and is_number(beta) and beta > 0 do
-    best = Enum.min(latencies)
-
-    Enum.map(latencies, fn latency ->
-      :math.pow(best / latency, beta)
-    end)
-  end
+      when is_list(latencies) and is_number(beta) and beta > 0,
+      do: Rank.relative_weights(latencies, beta)
 
   @doc "Returns a weighted permutation using the supplied uniform sampler."
   @spec weighted_permutation([{term(), number()}], (-> float())) :: [term()]
   def weighted_permutation(weighted_items, uniform_fn \\ &:rand.uniform/0) do
-    weighted_items
-    |> Enum.map(fn {item, weight} when is_number(weight) and weight > 0 ->
-      uniform = uniform_fn.() |> max(:math.pow(2.0, -53)) |> min(1.0)
-      {item, -:math.log(uniform) / weight}
-    end)
-    |> Enum.sort_by(&elem(&1, 1))
-    |> Enum.map(&elem(&1, 0))
+    uniforms =
+      Enum.map(weighted_items, fn {_item, weight} when is_number(weight) and weight > 0 ->
+        uniform_fn.()
+      end)
+
+    Rank.weighted_permutation(weighted_items, uniforms)
   end
 end

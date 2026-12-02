@@ -27,6 +27,8 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Selection.SiblingLast
   alias Lasso.RPC.RequestAnalysis
+  alias Lasso.RPC.RoutingEvidence.Summary
+  alias Lasso.RPC.Strategies.{BalancedFast, LoadBalanced, Priority}
   alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{HeadPolicy, MissingBlock, NullRecovery, RequestPipeline}
 
@@ -203,6 +205,7 @@ defmodule LeafParity.Cases do
       head_cases() ++
       rank_cases() ++
       analysis_cases() ++
+      strategy_cases() ++
       pipeline_cases()
   end
 
@@ -1469,6 +1472,150 @@ defmodule LeafParity.Cases do
 
   defp sequences(pool, length),
     do: for(item <- pool, rest <- sequences(pool, length - 1), do: [item | rest])
+
+  # The strategy orders over every run of up to four routes from a pool with a repeated instance,
+  # an alternate transport and an unidentified route, under evidence that mixes measured, stale,
+  # unreliable and missing summaries, priorities with ties and gaps, and failure rates around
+  # the floor; random orders run from fixed seeds and from constant draws at both ends.
+  defp strategy_cases do
+    pool = [
+      %{provider_id: "a", instance_id: "a", transport: :http, profile: "p", chain_id: 1},
+      %{provider_id: "a", instance_id: "a", transport: :ws, profile: "p", chain_id: 1},
+      %{provider_id: "b", instance_id: "b", transport: :http, profile: "p", chain_id: 1},
+      %{provider_id: "c", instance_id: "c", transport: :http, profile: "p", chain_id: 1},
+      %{provider_id: "d", instance_id: nil, transport: :http, profile: "p", chain_id: 1}
+    ]
+
+    runs = Enum.flat_map(0..4, &sequences(pool, &1))
+    keys = [{"a", :http}, {"a", :ws}, {"b", :http}, {"c", :http}]
+
+    evidence = [
+      nil,
+      {:qualified, 10},
+      {:qualified, 40.0},
+      {:qualified, 10.0},
+      {:stale, 5},
+      {:unreliable, 20},
+      {:unreliable, nil},
+      {:qualified, 0}
+    ]
+
+    summaries =
+      for i <- 0..11 do
+        for {key, j} <- Enum.with_index(keys),
+            entry = Enum.at(evidence, rem(i * (j + 3) + j * j, length(evidence))),
+            entry != nil,
+            into: %{},
+            do: {key, summary(key, entry)}
+      end
+
+    priorities = [nil, %{}, %{"a" => 1, "b" => 1, "c" => 0}, %{"b" => 2, "d" => 2}]
+
+    rates = [nil, 0, 0.0, 0.01, 0.03125, 0.05, 0.0625, 0.2, 0.5, 1.0]
+
+    rate_maps =
+      for i <- 0..11,
+          do:
+            Map.new(Enum.with_index(keys), fn {key, j} ->
+              {key, Enum.at(rates, rem(i * (j + 2) + j, 10))}
+            end)
+
+    seeded = fn seed, call ->
+      :rand.seed(:exsss, {7, 11, seed})
+      call.()
+    end
+
+    uniform_fns = [:seeded, 0.0, 0.5, 1.0]
+
+    draw = fn
+      :seeded -> &:rand.uniform/0
+      constant -> fn -> constant end
+    end
+
+    weighted =
+      Enum.flat_map(0..4, &sequences([{:x, 1}, {:y, 1.0}, {:z, 0.5}, {:w, 2}, {:v, 1.0e-3}], &1))
+
+    seen_sets = [nil, MapSet.new(), MapSet.new(["a"]), MapSet.new([{"p", 1, "d"}, "c"])]
+
+    [
+      {{Priority, :rank_channels, 5}, for(run <- runs, p <- priorities, do: {run, p}),
+       fn {run, p} ->
+         Priority.rank_channels(run, "eth_call", %{provider_priorities: p}, "p", 1)
+       end},
+      {{BalancedFast, :rank, 6},
+       for(
+         run <- runs,
+         map <- summaries,
+         beta <- [3.0, 8.0],
+         seed <- [1, 2],
+         do: {run, map, beta, seed}
+       ),
+       fn {run, map, beta, seed} ->
+         ctx = %{routing_summaries: map, workload_key: :default}
+
+         seeded.(seed, fn ->
+           {BalancedFast.rank(run, ctx, "p", 1, :fastest, beta), :rand.uniform()}
+         end)
+       end},
+      {{BalancedFast, :hedge_target, 2},
+       for(run <- runs, map <- [nil | summaries], seed <- [1, 2], do: {run, map, seed}),
+       fn {run, map, seed} ->
+         seeded.(seed, fn ->
+           {BalancedFast.hedge_target(run, %{routing_summaries: map}), :rand.uniform()}
+         end)
+       end},
+      {{BalancedFast, :relative_weights, 2},
+       for(
+         latencies <- [[], [10], [10, 20.0, 40], [5.0, 5, 1.0e-3], [300, 7, 7.0]],
+         beta <- [1, 2.0, 3.0, 8.0],
+         do: {latencies, beta}
+       ), fn {latencies, beta} -> BalancedFast.relative_weights(latencies, beta) end},
+      {{BalancedFast, :weighted_permutation, 2},
+       for(items <- weighted, fun <- uniform_fns, seed <- [1, 2], do: {items, fun, seed}),
+       fn {items, fun, seed} ->
+         seeded.(seed, fn ->
+           {BalancedFast.weighted_permutation(items, draw.(fun)), :rand.uniform()}
+         end)
+       end},
+      {{LoadBalanced, :order, 3},
+       for(run <- runs, rates <- rate_maps, seed <- [1, 2], do: {run, rates, seed}),
+       fn {run, rates, seed} ->
+         seeded.(seed, fn ->
+           ordered =
+             LoadBalanced.order(
+               run,
+               &(&1.instance_id || {&1.profile, &1.chain_id, &1.provider_id}),
+               &Map.get(rates, {&1.instance_id, &1.transport})
+             )
+
+           {ordered, :rand.uniform()}
+         end)
+       end},
+      {{LoadBalanced, :distinct_instances_first, 2},
+       for(run <- runs, seen <- seen_sets, do: {run, seen}),
+       fn {run, seen} -> LoadBalanced.distinct_instances_first(run, seen) end},
+      {{LoadBalanced, :order_fallbacks, 3},
+       for(
+         run <- runs,
+         method <- ["eth_getBalance", "eth_sendRawTransaction"],
+         seen <- seen_sets,
+         do: {run, method, seen}
+       ), fn {run, method, seen} -> LoadBalanced.order_fallbacks(run, method, seen) end}
+    ]
+  end
+
+  defp summary({instance, transport}, {state, mean}) do
+    %Summary{
+      upstream_instance_id: instance,
+      chain_id: 1,
+      transport: transport,
+      workload_key: :default,
+      state: state,
+      support_source: :client,
+      generation: 1,
+      mean_latency_ms: mean
+    }
+  end
 
   # Every analysis entry point over methods with a block parameter at each position, block-hash
   # methods and methods with none; each selector at its boundaries, EIP-1898 objects, log filters

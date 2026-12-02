@@ -31,12 +31,9 @@ defmodule Lasso.RPC.Strategies.LoadBalanced do
   alias Lasso.RPC.{AttemptProjection, Channel, ExecutionEnvelope}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Strategies.BalancedFast
+  alias LassoCore.Rank
 
   @behaviour Lasso.RPC.Strategy
-
-  @failure_rate_floor 1 / 32
-  @min_weight 1 / 8
 
   @impl true
   def prepare_context(_profile, chain_id, _method, timeout) do
@@ -96,49 +93,16 @@ defmodule Lasso.RPC.Strategies.LoadBalanced do
   def order(routes, instance_key, failure_rate) do
     groups =
       routes
-      |> Enum.map(&{&1, failure_rate.(&1)})
+      |> Enum.map(&{&1, rate(failure_rate.(&1))})
       |> Enum.group_by(fn {route, _rate} -> instance_key.(route) end)
       |> Map.values()
 
-    reference = groups |> Enum.map(&best_rate/1) |> reference()
-
-    groups
-    |> Enum.map(fn group ->
-      weighted = Enum.map(group, fn {route, rate} -> {route, rate, weight(rate, reference)} end)
-      {weighted, instance_weight(weighted)}
-    end)
-    |> BalancedFast.weighted_permutation()
-    |> Enum.flat_map(fn group ->
-      group
-      |> Enum.map(fn {route, _rate, weight} -> {route, weight} end)
-      |> BalancedFast.weighted_permutation()
-    end)
+    draws = for _draw <- 1..(length(groups) + length(routes))//1, do: :rand.uniform()
+    Rank.by_instance(groups, draws)
   end
 
-  defp best_rate(group) do
-    group |> Enum.map(&elem(&1, 1)) |> Enum.reject(&is_nil/1) |> Enum.min(fn -> nil end)
-  end
-
-  # Twice the lower median of the measured instances' rates, never under the floor; nil when no
-  # instance has current evidence.
-  defp reference(instance_rates) do
-    case instance_rates |> Enum.reject(&is_nil/1) |> Enum.sort() do
-      [] -> nil
-      known -> max(2 * Enum.at(known, div(length(known) - 1, 2)), @failure_rate_floor)
-    end
-  end
-
-  defp weight(rate, reference) when is_number(rate) and is_number(reference) and rate > reference,
-    do: max(:math.pow(reference / rate, 2), @min_weight)
-
-  defp weight(_rate, _reference), do: 1.0
-
-  defp instance_weight(group) do
-    case for({_route, rate, weight} <- group, is_number(rate), do: weight) do
-      [] -> 1.0
-      weights -> Enum.sum(weights) / length(weights)
-    end
-  end
+  defp rate(rate) when is_number(rate), do: {:some, rate}
+  defp rate(nil), do: :none
 
   defp instance_key(channel),
     do: channel.instance_id || {channel.profile, channel.chain_id, channel.provider_id}
@@ -156,17 +120,11 @@ defmodule Lasso.RPC.Strategies.LoadBalanced do
   def distinct_instances_first(channels, seen \\ nil) do
     seen = seen || MapSet.new()
 
-    {first, alternates, _seen} =
-      Enum.reduce(channels, {[], [], seen}, fn channel, {first, alternates, seen} ->
-        key = instance_key(channel)
-
-        if MapSet.member?(seen, key) do
-          {first, [channel | alternates], seen}
-        else
-          {[channel | first], alternates, MapSet.put(seen, key)}
-        end
-      end)
-
-    Enum.reverse(first) ++ Enum.reverse(alternates)
+    channels
+    |> Enum.map(fn channel ->
+      key = instance_key(channel)
+      {channel, key, if(MapSet.member?(seen, key), do: :seen, else: :unseen)}
+    end)
+    |> Rank.distinct_first()
   end
 end
