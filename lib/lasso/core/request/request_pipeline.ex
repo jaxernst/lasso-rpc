@@ -64,7 +64,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Budget, Ending, ErrorChoice, Recovery, Request}
+  alias LassoCore.{Budget, Ending, ErrorChoice, Request}
 
   require LassoCore.ErrorChoice
 
@@ -801,6 +801,101 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp walk_command({:fallback, kind}, walk), do: fall_back(kind, walk)
 
+  defp walk_command(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    Success.release_capacity(result, :null_recovery_alternate_null)
+
+    ctx
+    |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
+    |> RequestContext.record_channel_success(channel)
+    |> return_original_null(:alternate_null, walk.guard)
+  end
+
+  defp walk_command(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    Capacity.release(ctx.null_recovery.original, :null_recovery_replaced)
+    :ok = NullRecovery.decision(ctx, :replaced)
+    handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
+  end
+
+  defp walk_command(:assess_missing, %{attempt: attempt, ctx: ctx} = walk) do
+    %{decision: {:ok, result}, channel: channel, head: head} = attempt
+    walk({:missing, NullRecovery.assess(ctx, channel, result, head)}, walk)
+  end
+
+  defp walk_command(:serve_success, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    handle_success(result, fact_latency_ms(fact), channel, ctx)
+  end
+
+  defp walk_command({:recover, height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+
+    ctx = %{
+      ctx
+      | null_recovery: %NullRecovery.State{
+          height: height,
+          original: result,
+          original_channel: channel,
+          original_fact: ctx.terminal_attempt_fact,
+          caller_guard: walk.guard
+        }
+    }
+
+    cursor = cap_recovery_cursor(walk.rest, RequestContext.envelope(ctx))
+    ctx = record_missing_attempt(ctx, channel, fact, result)
+
+    case alternate(cursor, ctx, routes) do
+      {%Channel{} = alternate, _rest, ctx} ->
+        :ok = NullRecovery.decision(ctx, :proposed)
+
+        walk(:next, %{
+          walk
+          | ctx: RequestContext.increment_retries(ctx),
+            source: {alternate, []},
+            passed_over: []
+        })
+
+      {nil, _rest, ctx} ->
+        return_original_null(ctx, :alternate_unavailable, walk.guard)
+    end
+  end
+
+  defp walk_command({:decline_missing, reason}, %{ctx: ctx} = walk) do
+    :ok = NullRecovery.decision(ctx, reason)
+    walk(:missing_declined, walk)
+  end
+
+  defp walk_command(:finish_missing, %{attempt: attempt, ctx: ctx, guard: caller_guard}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+
+    case result do
+      %JError{} = error ->
+        ctx =
+          ctx
+          |> record_owner_failure(channel, fact, error)
+          |> record_public_response_attempt(fact)
+          |> RequestContext.set_executed_channel(channel)
+
+        finalize_error(error, ctx, caller_guard)
+
+      %Success{} ->
+        handle_success(result, fact_latency_ms(fact), channel, ctx)
+    end
+  end
+
+  defp walk_command({:missing_closed, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
+    %{decision: {:ok, result}} = attempt
+    Capacity.release(result, :caller_abandoned)
+    finalize_caller_abandoned(ctx)
+  end
+
+  defp walk_command({:missing_closed, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
+    %{decision: {:ok, result}} = attempt
+    Capacity.release(result, :deadline_exhausted)
+    finalize_bounded_error(ctx, :deadline_exhausted)
+  end
+
   defp walk_command({:fallback_ended, recorded, next}, %{attempt: attempt, ctx: ctx} = walk),
     do: fallback_ended(next, %{walk | ctx: fallback_recorded(recorded, ctx, attempt)})
 
@@ -1414,6 +1509,9 @@ defmodule Lasso.RPC.RequestPipeline do
     LogRangeLimit.upstream_limit?(reason)
   end
 
+  defp attempt_fact(:null_result?, %{decision: {:ok, result}}, _ctx),
+    do: Success.null_result?(result)
+
   defp attempt_fact(:fallback_eligible?, %{outcome: outcome}, _ctx),
     do: outcome.projection.fallback_eligible not in [nil, false]
 
@@ -1449,11 +1547,6 @@ defmodule Lasso.RPC.RequestPipeline do
     %{outcome: %{result: {:ok, result, _io_ms}}, decision: {:error, error}} = attempt
     Success.release_capacity(result, :head_policy_rejected)
     finalize_error(error, RequestContext.record_channel_success(ctx, attempt.channel))
-  end
-
-  defp follow_attempt({:serve, :open}, %{attempt: attempt, ctx: ctx} = walk) do
-    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel, head: head} = attempt
-    serve_success(result, fact, channel, walk.rest, ctx, walk.guard, head)
   end
 
   defp follow_attempt({:serve, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
@@ -1732,103 +1825,12 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @spec handle_success(any(), number(), Channel.t(), RequestContext.t()) :: result()
-  defp serve_success(
-         result,
-         fact,
-         channel,
-         _rest_channels,
-         %{null_recovery: %NullRecovery.State{} = state} = ctx,
-         caller_guard,
-         _head
-       ) do
-    if Success.null_result?(result) do
-      Success.release_capacity(result, :null_recovery_alternate_null)
-
-      ctx
-      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-      |> RequestContext.record_channel_success(channel)
-      |> return_original_null(:alternate_null, caller_guard)
-    else
-      Capacity.release(state.original, :null_recovery_replaced)
-      :ok = NullRecovery.decision(ctx, :replaced)
-      handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
-    end
-  end
-
-  defp serve_success(result, fact, channel, rest_channels, ctx, caller_guard, head) do
-    case NullRecovery.assess(ctx, channel, result, head) do
-      :ordinary ->
-        handle_success(result, fact_latency_ms(fact), channel, ctx)
-
-      {:declined, reason} ->
-        decline_missing(result, fact, channel, ctx, caller_guard, reason)
-
-      {:recover, _, _} = assessment ->
-        recover_missing(result, fact, channel, rest_channels, ctx, caller_guard, assessment)
-    end
-  end
-
-  defp recover_missing(
-         result,
-         fact,
-         channel,
-         cursor,
-         ctx,
-         caller_guard,
-         {:recover, height, routes}
-       ) do
-    denial =
-      Facts.ask(&Recovery.denial(ctx.request.budget, &1), fn :now_us, _ ->
-        RequestContext.since_start_us(ctx)
-      end)
-
-    case denial do
-      :admitted ->
-        ctx = %{
-          RequestContext.update_request(ctx, &%{&1 | budget: Recovery.reserve(&1.budget)})
-          | null_recovery: %NullRecovery.State{
-              height: height,
-              original: result,
-              original_channel: channel,
-              original_fact: ctx.terminal_attempt_fact,
-              caller_guard: caller_guard
-            }
-        }
-
-        cursor = cap_recovery_cursor(cursor, RequestContext.envelope(ctx))
-        ctx = record_missing_attempt(ctx, channel, fact, result)
-
-        case alternate(cursor, ctx, routes) do
-          {%Channel{} = alternate, _rest, ctx} ->
-            :ok = NullRecovery.decision(ctx, :proposed)
-
-            attempt_channels(
-              {alternate, []},
-              RequestContext.increment_retries(ctx),
-              [],
-              caller_guard
-            )
-
-          {nil, _rest, ctx} ->
-            return_original_null(ctx, :alternate_unavailable, caller_guard)
-        end
-
-      reason ->
-        decline_missing(result, fact, channel, ctx, caller_guard, reason)
-    end
-  end
-
   defp cap_recovery_cursor(%CandidateCursor{} = cursor, envelope) do
     envelope = ExecutionEnvelope.cap_deadline(envelope, cursor.deadline_us)
     %{cursor | deadline_us: envelope.deadline_us}
   end
 
   defp cap_recovery_cursor(cursor, _envelope), do: cursor
-
-  defp decline_missing(result, fact, channel, ctx, caller_guard, reason) do
-    :ok = NullRecovery.decision(ctx, reason)
-    finish_missing_response(result, fact, channel, ctx, caller_guard)
-  end
 
   defp record_missing_attempt(ctx, channel, fact, %JError{} = error),
     do: record_owner_failure(ctx, channel, fact, error)
@@ -1838,32 +1840,6 @@ defmodule Lasso.RPC.RequestPipeline do
       ctx
       |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
       |> RequestContext.record_channel_success(channel)
-
-  defp finish_missing_response(result, fact, channel, ctx, caller_guard) do
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case result do
-          %JError{} = error ->
-            ctx =
-              ctx
-              |> record_owner_failure(channel, fact, error)
-              |> record_public_response_attempt(fact)
-              |> RequestContext.set_executed_channel(channel)
-
-            finalize_error(error, ctx, caller_guard)
-
-          %Success{} ->
-            handle_success(result, fact_latency_ms(fact), channel, ctx)
-        end
-
-      {:error, reason} ->
-        Capacity.release(result, reason)
-
-        if reason == :caller_abandoned,
-          do: finalize_caller_abandoned(ctx),
-          else: finalize_bounded_error(ctx, reason)
-    end
-  end
 
   defp alternate(cursor, ctx, routes) do
     case pop_candidate(cursor, ctx) do

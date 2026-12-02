@@ -9,7 +9,7 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.{Budget, Facts}
+  alias LassoCore.{Budget, Facts, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -516,6 +516,8 @@ defmodule LassoCore.Request do
           | {:activated, :ok | {:stale, route()}}
           | {:attempt_ended, Ending.t()}
           | {:fallback_none, Ending.t()}
+          | {:missing, :ordinary | {:declined, atom()} | {:recover, integer(), term()}}
+          | :missing_declined
 
   @typedoc """
   What the shell does next on the candidate walk. `:pass_over` and `:walk_on` both move to the
@@ -543,6 +545,14 @@ defmodule LassoCore.Request do
           | {:claim_denied, :dispatch_budget_denied | :deadline_denied}
           | {:fallback, :plain | {:range_limit, term()} | {:capability_refusal, term()}}
           | {:fallback_ended, :recorded | :unrecorded, :exhaust_dispatch | :walk_on | :terminal}
+          | :alternate_null
+          | :alternate_replaced
+          | :assess_missing
+          | :serve_success
+          | {:recover, integer(), term()}
+          | {:decline_missing, atom()}
+          | :finish_missing
+          | {:missing_closed, :caller_abandoned | :deadline_exhausted}
 
   @type breaker_refusal ::
           :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
@@ -642,6 +652,38 @@ defmodule LassoCore.Request do
     end
   end
 
+  def step(request, {:missing, :ordinary}, _facts), do: {request, :serve_success}
+
+  def step(request, {:missing, {:declined, reason}}, _facts),
+    do: {request, {:decline_missing, reason}}
+
+  def step(%{budget: budget} = request, {:missing, {:recover, height, routes}}, facts) do
+    case Recovery.denial(budget, facts) do
+      :admitted -> {%{request | budget: Recovery.reserve(budget)}, {:recover, height, routes}}
+      :extra_send_spent -> {request, {:decline_missing, :extra_send_spent}}
+      :dispatch_budget_denied -> {request, {:decline_missing, :dispatch_budget_denied}}
+      :deadline_denied -> {request, {:decline_missing, :deadline_denied}}
+      asked -> asked
+    end
+  end
+
+  def step(request, :missing_declined, facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :ok} -> {request, :finish_missing}
+      {:ok, :caller_abandoned} -> {request, {:missing_closed, :caller_abandoned}}
+      {:ok, :deadline_exhausted} -> {request, {:missing_closed, :deadline_exhausted}}
+      asked -> asked
+    end
+  end
+
+  defp follow(request, {:serve, :open}, facts) do
+    case Facts.read(facts, :recovering?) do
+      {:ok, true} -> alternate_served(request, facts)
+      {:ok, false} -> {request, :assess_missing}
+      asked -> asked
+    end
+  end
+
   defp follow(request, :claim, facts) do
     case claim_admission(request, facts) do
       :admitted -> {request, :claim_peer}
@@ -662,6 +704,14 @@ defmodule LassoCore.Request do
 
   defp follow(request, :fallback, _facts), do: {request, {:fallback, :plain}}
   defp follow(request, verdict, _facts), do: {request, {:follow, verdict}}
+
+  defp alternate_served(request, facts) do
+    case Facts.read(facts, :null_result?) do
+      {:ok, true} -> {request, :alternate_null}
+      {:ok, false} -> {request, :alternate_replaced}
+      asked -> asked
+    end
+  end
 
   defp admit(%{budget: budget} = request, next, facts) do
     case Facts.read(facts, :now_us) do
