@@ -391,4 +391,79 @@ defmodule LeafParity.Inputs do
       %{{"leaf-route", :http} => %{height: "10"}, {"peer", :ws} => %{fresh?: true, height: 10.0}}
     ]
   end
+
+  @doc """
+  One attempt's observations against a deadline of 100 µs: each kind, ties in one stamp,
+  late and reused stamps and identifiers, and the malformed ones the reducer refuses.
+  """
+  def observations do
+    response = %{kind: :response, event_us: 50, response_kind: :success, io_duration_us: 7}
+
+    valid_observations() ++
+      [
+        %{id: 19, kind: :bogus, event_us: 1},
+        %{id: 20, kind: :response, event_us: 1.5},
+        response |> Map.delete(:io_duration_us) |> Map.put(:id, 21),
+        response |> Map.put(:error_code, 1_099_511_627_776) |> Map.put(:id, 22),
+        %{id: 1.0, kind: :send_started, event_us: 10},
+        %{id: String.duplicate("i", 300), kind: :send_started, event_us: 10},
+        response |> Map.put(:error_category, String.duplicate("c", 300)) |> Map.put(:id, 26),
+        %{id: 27, kind: :transport_failure, event_us: 40, reason: :timeout},
+        %{response | io_duration_us: -1} |> Map.put(:id, 28)
+      ]
+  end
+
+  def valid_observations do
+    response = %{kind: :response, event_us: 50, response_kind: :success, io_duration_us: 7}
+
+    [
+      %{id: 1, kind: :send_started, event_us: 10},
+      %{id: 2, kind: :send_confirmed, event_us: 20},
+      %{id: 3, kind: :not_dispatched, event_us: 5},
+      %{id: 4, kind: :not_dispatched, event_us: 30},
+      Map.put(response, :id, 5),
+      Map.merge(response, %{
+        id: 6,
+        response_kind: :application_error,
+        io_duration_us: 3,
+        error_code: -32_000,
+        error_category: :provider_error,
+        retry_after_ms: 10
+      }),
+      Map.merge(response, %{id: "r", io_duration_us: 1}),
+      %{id: 8, kind: :invalid_response, event_us: 60, reason: :invalid_json, io_duration_us: 2},
+      %{id: 9, kind: :predispatch_failure, event_us: 15, reason: :connect_failure, elapsed_us: 4},
+      %{
+        id: 10,
+        kind: :transport_failure,
+        event_us: 40,
+        reason: :timeout,
+        certainty: :indeterminate,
+        io_duration_us: 9
+      },
+      %{id: 11, kind: :transport_failure, event_us: 40, reason: :closed, certainty: :dispatched},
+      %{
+        id: 12,
+        kind: :cancelled,
+        event_us: 45,
+        reason: :caller_abandoned,
+        certainty: :not_dispatched,
+        censoring_boundary_us: 1
+      },
+      %{
+        id: 13,
+        kind: :cancelled,
+        event_us: 45,
+        reason: :superseded,
+        certainty: :dispatched,
+        censoring_boundary_us: 3
+      },
+      %{id: 14, kind: :task_exit, event_us: 35},
+      %{id: 17, kind: :predispatch_failure, event_us: 25, reason: :local, elapsed_us: 1},
+      Map.merge(response, %{id: 15, event_us: 100}),
+      Map.merge(response, %{id: 16, event_us: 99}),
+      %{id: 5, kind: :send_confirmed, event_us: 20},
+      %{id: 18, kind: :send_started, event_us: 12, certainty: :dispatched}
+    ]
+  end
 end

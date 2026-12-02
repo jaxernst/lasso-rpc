@@ -16,7 +16,8 @@ defmodule LeafParity.Cases do
   }
 
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, MethodRegistry}
+  alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
+  alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{MissingBlock, NullRecovery, RequestPipeline}
 
@@ -32,7 +33,8 @@ defmodule LeafParity.Cases do
     ErrorNormalizer,
     ErrorResolution,
     TransactionOutcome,
-    ExecutionFact
+    ExecutionFact,
+    ExecutionReducer
   ]
 
   @events [
@@ -173,6 +175,7 @@ defmodule LeafParity.Cases do
       claim_cases() ++
       classification_cases() ++
       fact_cases() ++
+      reducer_cases() ++
       pipeline_cases()
   end
 
@@ -1060,6 +1063,65 @@ defmodule LeafParity.Cases do
       {{ExecutionFact, :positive!, 2}, [0, 5, -1, nil], &ExecutionFact.positive!(&1, :field)}
     ]
   end
+
+  # Each input is a run of steps from a fresh attempt: an observation, a batch, a commit or a
+  # deadline close.
+  defp reducer_cases do
+    all = observations()
+    valid = valid_observations()
+    pairs = for a <- all, b <- all, do: [a, b]
+    triples = for a <- valid, b <- valid, c <- valid, do: [a, b, c]
+    late = for id <- 100..117, do: %{id: id, kind: :send_started, event_us: 100}
+    reused = for id <- 1..18, do: %{id: rem(id, 2), kind: :send_started, event_us: id}
+
+    runs =
+      [[], late, reused, [:commit], [:close, hd(valid)], [{:close, :dispatched}, hd(all)]] ++
+        Enum.map(pairs, &[{:batch, &1}]) ++
+        Enum.map(pairs, &[:close | &1]) ++
+        Enum.map(Enum.take_every(triples, 3), &(&1 ++ [:commit, hd(valid)])) ++
+        pairs ++ triples
+
+    certainties = certainties() ++ [:bad]
+    closings = for run <- pairs, certainty <- certainties, do: {run, certainty}
+
+    [
+      {{ExecutionReducer, :new, 3},
+       [
+         {identity(), 0, 100},
+         {identity(), 100, 0},
+         {%{}, 0, 1},
+         {identity(), 0.0, 1},
+         {identity(), 5, 5}
+       ],
+       fn {identity, start, deadline} ->
+         ExecutionReducer.new(identity, start, deadline)
+       end},
+      {{ExecutionReducer, :observe, 2}, runs, &reduce/1},
+      {{ExecutionReducer, :observe_many, 2}, Enum.map(triples ++ pairs, &[{:batch, &1}]),
+       &reduce/1},
+      {{ExecutionReducer, :terminal_fact, 1}, runs,
+       &(&1 |> reduce() |> ExecutionReducer.terminal_fact())},
+      {{ExecutionReducer, :close_deadline, 1}, pairs ++ [late],
+       &(&1 |> reduce() |> ExecutionReducer.close_deadline())},
+      {{ExecutionReducer, :close_deadline, 2}, closings,
+       fn {run, certainty} -> run |> reduce() |> ExecutionReducer.close_deadline(certainty) end},
+      {{ExecutionReducer, :commit, 1}, pairs, &(&1 |> reduce() |> ExecutionReducer.commit())},
+      {{ExecutionReducer, :eligible?, 2}, [-1, 0, 99, 100, 101, 1.5],
+       &ExecutionReducer.eligible?(reduce([]), &1)}
+    ]
+  end
+
+  defp reduce(steps),
+    do: Enum.reduce(steps, ExecutionReducer.new(identity(), 0, 100), &reducer_step/2)
+
+  defp reducer_step(:commit, state), do: ExecutionReducer.commit(state)
+  defp reducer_step(:close, state), do: ExecutionReducer.close_deadline(state)
+
+  defp reducer_step({:close, certainty}, state),
+    do: ExecutionReducer.close_deadline(state, certainty)
+
+  defp reducer_step({:batch, batch}, state), do: ExecutionReducer.observe_many(state, batch)
+  defp reducer_step(observation, state), do: ExecutionReducer.observe(state, observation)
 
   defp pipeline_cases do
     channel = channel()
