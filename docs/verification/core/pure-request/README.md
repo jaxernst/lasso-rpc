@@ -461,6 +461,19 @@ knowledge and the head registry, so it has no leaf case: the harness covers the 
 refused hedge handing its window back and a sent hedge keeping it, and no harness test drives a
 logs hedge, so the span rule rests on review.
 
+**Move 20, terminal selection.** `LassoCore.ErrorChoice` says what a walk that found no channel
+reports: missing archival support, a missing transport, or exhaustion, which asks for the
+earliest circuit recovery only when no provider was eligible, and whether that wait is unknown,
+invalid or a positive number of milliseconds with its whole seconds rounded down.
+`LassoCore.Request` holds which caller guard an unchecked finish answers to (a pending claim
+audit or a peer check lends its own), when the last error is kept, summarized or discarded with
+its lease (an untyped error stays, a raw transaction broadcast through a captured route stays
+whole when a retry starts, and an original the claim audit or null recovery holds is
+summarized), and which finishes past the deadline become deadline advice. The shell keeps the error text, the recovery-time lookup and
+the release itself. The no-channel path no longer reads the profile it never used. Leaf parity
+covers the retirement over every reason, holder and error shape, and the no-channel message over
+every reason and wait.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on

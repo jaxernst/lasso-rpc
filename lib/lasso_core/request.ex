@@ -481,6 +481,48 @@ defmodule LassoCore.Request do
   def end_with(request, _reason), do: request
 
   @doc """
+  Which caller guard an unchecked finish answers to: a claim audit still pending or checking a
+  peer lends its own guard; otherwise the finish keeps the one it was given.
+  """
+  @spec finish_guard(:unchecked | :given, :pending | :peer | :none | atom()) :: :audit | :given
+  def finish_guard(:unchecked, :pending), do: :audit
+  def finish_guard(:unchecked, :peer), do: :audit
+  def finish_guard(_guard, _audit), do: :given
+
+  @doc """
+  What becomes of the last attempt's error when the request moves on. A raw transaction
+  broadcast through a captured route keeps it whole when a retry starts. Otherwise an error the
+  claim audit (`:claim_holds`) or null recovery (`:recovery_holds`) holds as the original is
+  summarized, and any other is discarded with its lease. An untyped error stays as it is.
+  """
+  @spec retirement(
+          :captured | :uncaptured,
+          :broadcast | :other,
+          :typed | :untyped,
+          atom(),
+          Facts.t()
+        ) :: :keep | :summarize | :discard | {:read, atom()}
+  def retirement(_route, _safety, :untyped, _reason, _facts), do: :keep
+  def retirement(:captured, :broadcast, :typed, :retry_started, _facts), do: :keep
+
+  def retirement(_route, _safety, :typed, _reason, facts) do
+    case Facts.read(facts, :claim_holds) do
+      {:ok, true} -> :summarize
+      {:ok, false} -> recovery_holds(facts)
+      asked -> asked
+    end
+  end
+
+  @doc """
+  Whether a finish past the deadline rewrites its error as deadline advice: every error but a
+  cancellation does.
+  """
+  @spec deadline_advice?(atom() | nil, atom() | nil) :: boolean()
+  def deadline_advice?(:deadline_exhausted, :cancelled), do: false
+  def deadline_advice?(:deadline_exhausted, _category), do: true
+  def deadline_advice?(_terminal_reason, _category), do: false
+
+  @doc """
   Whether an error the request is about to return still has its caller. Without a caller
   guard it renders as chosen. With one, a request that ended for its caller or an error that
   is a cancellation closes for the caller, and otherwise the request's openness decides.
@@ -612,6 +654,14 @@ defmodule LassoCore.Request do
   def source(_origin, _captured, :none, _failover), do: :selection
   def source(_origin, _captured, :some, true), do: {:pinned, :with_failover}
   def source(_origin, _captured, :some, false), do: {:pinned, :alone}
+
+  defp recovery_holds(facts) do
+    case Facts.read(facts, :recovery_holds) do
+      {:ok, true} -> :summarize
+      {:ok, false} -> :discard
+      asked -> asked
+    end
+  end
 
   defp if_open(next, facts) do
     case Facts.read(facts, :request_open) do

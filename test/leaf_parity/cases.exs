@@ -2082,6 +2082,47 @@ defmodule LeafParity.Cases do
      }, nil}
   end
 
+  # The last attempt's error as each retirement finds it: a typed error, an untyped one or none,
+  # through a captured route or none, as a broadcast or a replay-safe read, held as the
+  # original by the claim audit, by null recovery, by neither, or by an audit holding another.
+  defp retirements do
+    for capture <- [nil, {:ok, 1, %{route: %{}}}],
+        safety <- [:replay_safe, :raw_transaction_broadcast],
+        last <- [:typed, :untyped, :none],
+        holder <- [:none, :claim, :recovery, :other_claim],
+        reason <- [:retry_started, :retry_dispatched, :null_recovery_discarded],
+        do: {{capture, safety, last, holder}, reason}
+  end
+
+  defp retiring({capture, safety, last, holder}) do
+    error = JError.new(-32_000, "last", category: :provider_error)
+    other = JError.new(-32_000, "other", category: :provider_error)
+
+    last_error =
+      case last do
+        :typed -> error
+        :untyped -> :timeout
+        :none -> nil
+      end
+
+    held =
+      case holder do
+        :none -> []
+        :claim -> [claim_audit: struct(ClaimAudit.State, original_error: error)]
+        :other_claim -> [claim_audit: struct(ClaimAudit.State, original_error: other)]
+        :recovery -> [null_recovery: struct(NullRecovery.State, original: error)]
+      end
+
+    context(
+      "eth_sendRawTransaction",
+      [
+        execution_envelope: %{envelope("eth_sendRawTransaction") | execution_safety: safety},
+        routing_capture: capture,
+        last_attempt_error: last_error
+      ] ++ held
+    )
+  end
+
   defp ws_cases do
     bodies = [
       ~s({"jsonrpc":"2.0","id":1,"result":"0x1"}),
@@ -2423,6 +2464,24 @@ defmodule LeafParity.Cases do
          error <- Enum.take(errors(), 5),
          do: {i, error}
        ), fn {i, error} -> RequestPipeline.leaf_mixed_method_not_found?(build.(i), error) end},
+      {{RequestPipeline, :leaf_retire_last_error, 2}, retirements(),
+       fn {i, reason} -> RequestPipeline.leaf_retire_last_error(retiring(i), reason) end},
+      {{RequestPipeline, :leaf_no_channels_message, 3},
+       for(
+         reason <- [
+           :no_eligible_providers,
+           :archive_required,
+           :transport_unavailable,
+           :no_providers_configured,
+           :providers_excluded,
+           :circuit_open
+         ],
+         wait <- [nil, 0, -5, 999, 1_000, 1_999, 2.5, "x"],
+         do: {reason, wait}
+       ),
+       fn {reason, wait} ->
+         RequestPipeline.leaf_no_channels_message(context("eth_getBalance"), reason, wait)
+       end},
       {{RequestPipeline, :leaf_bounded_error, 1},
        [
          :deadline_exhausted,

@@ -219,6 +219,29 @@ defmodule LassoCore.ErrorChoice do
       ]
 
   @doc """
+  What a request that found no candidate says about its routes: archival support missing, the
+  requested transport missing, or the generic exhaustion, which alone waits for a circuit to
+  recover when no provider was eligible.
+  """
+  @spec no_candidates(atom()) :: :archive_required | :transport_unavailable | {:exhausted, boolean()}
+  def no_candidates(:archive_required), do: :archive_required
+  def no_candidates(:transport_unavailable), do: :transport_unavailable
+  def no_candidates(:no_eligible_providers), do: {:exhausted, true}
+  def no_candidates(_reason), do: {:exhausted, false}
+
+  @doc """
+  What the generic exhaustion says about the earliest recovery: none known, a positive wait in
+  milliseconds with its whole seconds rounded down, or a wait that is not a positive integer.
+  """
+  @spec recovery_wait(term()) :: :unknown | {:retry_after, pos_integer(), non_neg_integer()} | :invalid
+  def recovery_wait(nil), do: :unknown
+
+  def recovery_wait(wait_ms) when is_integer(wait_ms) and wait_ms > 0,
+    do: {:retry_after, wait_ms, div(wait_ms, 1_000)}
+
+  def recovery_wait(_wait_ms), do: :invalid
+
+  @doc """
   The request ending the final answer records. `value` is the answer's error category and
   whether it is a global block-publication refusal, or `:none` when the answer is not an
   error value.

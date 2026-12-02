@@ -24,6 +24,34 @@ mixed =
     do: "mixed_method_not_found?(ctx, reason)",
     else: "ErrorChoice.mixed_method_not_found?(error_facts(ctx), error_category(reason))"
 
+no_channels_message =
+  if source =~ "defp no_candidates_message(" do
+    "reason |> ErrorChoice.no_candidates() |> no_candidates_message(ctx, fn -> wait end)"
+  else
+    """
+    (
+      {message, data} =
+        build_exhaustion_error_message(
+          ctx.method,
+          if(reason == :no_eligible_providers, do: wait),
+          ctx.chain_id
+        )
+
+      case reason do
+        :archive_required ->
+          "No eligible upstream for \#{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it."
+
+        :transport_unavailable ->
+          "No eligible upstream for \#{ctx.method}: no remaining provider supports the requested transport."
+
+        _ ->
+          message
+      end
+      |> then(&{&1, data})
+    )
+    """
+  end
+
 attempt_deadline =
   case Regex.run(
          ~r/allocated_deadline_us =\n\s+(if attempt_timeout_ms == .*?else: reserved_at_us \+ attempt_timeout_ms \* 1_000)\n/s,
@@ -44,6 +72,8 @@ bridges = """
   def leaf_authoritative_not_dispatched?(fact), do: authoritative_not_dispatched?(fact)
   def leaf_policy_dispatched_error(ctx), do: policy_dispatched_error(ctx)
   def leaf_bounded_error(reason), do: bounded_error(reason)
+  def leaf_retire_last_error(ctx, reason), do: retire_last_error(ctx, reason)
+  def leaf_no_channels_message(ctx, reason, wait), do: #{no_channels_message}
   def leaf_mixed_method_not_found?(ctx, reason), do: #{mixed}
   def leaf_attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms),
     do: (#{attempt_deadline})

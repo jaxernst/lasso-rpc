@@ -21,7 +21,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   require Logger
 
-  alias Lasso.Config.{ChainConfig, MethodConstraints, ProfileValidator}
+  alias Lasso.Config.{ChainConfig, MethodConstraints}
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
@@ -1918,28 +1918,10 @@ defmodule Lasso.RPC.RequestPipeline do
         ) ::
           result()
   defp handle_no_channels(ctx, reason, candidates) do
-    profile =
-      ctx.routing_profile ||
-        if(ctx.opts, do: ctx.opts.profile, else: ProfileValidator.default_profile())
-
-    retry_after_ms =
-      if reason == :no_eligible_providers,
-        do:
-          calculate_min_recovery_time(profile, ctx.chain_id, ctx.opts && ctx.opts.transport, ctx)
-
-    {message, data} = build_exhaustion_error_message(ctx.method, retry_after_ms, ctx.chain_id)
-
-    message =
-      case reason do
-        :archive_required ->
-          "No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it."
-
-        :transport_unavailable ->
-          "No eligible upstream for #{ctx.method}: no remaining provider supports the requested transport."
-
-        _ ->
-          message
-      end
+    {message, data} =
+      reason
+      |> ErrorChoice.no_candidates()
+      |> no_candidates_message(ctx, fn -> min_recovery_time(ctx.opts && ctx.opts.transport, ctx) end)
 
     data =
       Map.merge(data, %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count})
@@ -1956,6 +1938,36 @@ defmodule Lasso.RPC.RequestPipeline do
 
     finalize_profile_exhaustion(RequestContext.put_terminal_reason(ctx, :no_candidates), jerr)
   end
+
+  defp no_candidates_message(:archive_required, ctx, _wait),
+    do:
+      {"No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it.",
+       %{}}
+
+  defp no_candidates_message(:transport_unavailable, ctx, _wait),
+    do:
+      {"No eligible upstream for #{ctx.method}: no remaining provider supports the requested transport.",
+       %{}}
+
+  defp no_candidates_message({:exhausted, wait?}, ctx, wait) do
+    wait_ms = if wait?, do: wait.()
+    exhaustion_message(ErrorChoice.recovery_wait(wait_ms), wait_ms, ctx)
+  end
+
+  defp exhaustion_message({:retry_after, wait_ms, seconds}, _wait_ms, ctx) do
+    message =
+      "No available channels for method: #{ctx.method}. All circuits open, retry after #{seconds}s"
+
+    {message, %{retry_after_ms: wait_ms}}
+  end
+
+  defp exhaustion_message(:invalid, wait_ms, ctx) do
+    Logger.warning("Invalid recovery time: #{inspect(wait_ms)}", chain_id: ctx.chain_id)
+    exhaustion_message(:unknown, wait_ms, ctx)
+  end
+
+  defp exhaustion_message(:unknown, _wait_ms, ctx),
+    do: {"No available channels for method: #{ctx.method}. All circuit breakers are open.", %{}}
 
   defp end_with(ctx, reason),
     do: RequestContext.update_request(ctx, &Request.end_with(&1, reason))
@@ -1992,37 +2004,45 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp policy_dispatched_error(_ctx), do: nil
 
-  defp retire_last_error(
-         %{
-           routing_capture: {:ok, _, %{route: %{}}},
-           request: %{budget: %{execution_safety: :raw_transaction_broadcast}},
-           last_attempt_error: %JError{}
-         } = ctx,
-         :retry_started
-       ),
-       do: ctx
+  defp retire_last_error(%{last_attempt_error: error} = ctx, reason) do
+    rule =
+      &Request.retirement(
+        captured_route(ctx),
+        broadcast_safety(ctx),
+        typed(error),
+        reason,
+        &1
+      )
 
-  defp retire_last_error(%{last_attempt_error: %JError{} = error} = ctx, reason) do
-    retired =
-      if ClaimAudit.holds_original?(ctx, error) or NullRecovery.holds_original?(ctx, error),
-        do: JError.summary(error),
-        else: Capacity.discard(error, reason)
-
-    %{ctx | last_attempt_error: retired}
+    case Facts.ask(rule, &retirement_fact(&1, &2, ctx, error)) do
+      :keep -> ctx
+      :summarize -> %{ctx | last_attempt_error: JError.summary(error)}
+      :discard -> %{ctx | last_attempt_error: Capacity.discard(error, reason)}
+    end
   end
 
-  defp retire_last_error(ctx, _reason), do: ctx
+  defp retirement_fact(:claim_holds, _facts, ctx, error), do: ClaimAudit.holds_original?(ctx, error)
+
+  defp retirement_fact(:recovery_holds, _facts, ctx, error),
+    do: NullRecovery.holds_original?(ctx, error)
+
+  defp captured_route(%{routing_capture: {:ok, _, %{route: %{}}}}), do: :captured
+  defp captured_route(_ctx), do: :uncaptured
+
+  defp broadcast_safety(%{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}}),
+    do: :broadcast
+
+  defp broadcast_safety(_ctx), do: :other
+
+  defp typed(%JError{}), do: :typed
+  defp typed(_error), do: :untyped
 
   @spec finalize_error(JError.t(), RequestContext.t()) :: result()
   defp finalize_error(jerr, ctx, caller_guard \\ :unchecked) do
     caller_guard =
-      case {caller_guard, ctx.claim_audit} do
-        {:unchecked, %ClaimAudit.State{status: status, caller_guard: guard}}
-        when status in [:pending, :peer] ->
-          guard
-
-        _ ->
-          caller_guard
+      case Request.finish_guard(given_guard(caller_guard), audit_status(ctx.claim_audit)) do
+        :audit -> ctx.claim_audit.caller_guard
+        :given -> caller_guard
       end
 
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
@@ -2056,14 +2076,19 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  defp given_guard(:unchecked), do: :unchecked
+  defp given_guard(_guard), do: :given
+
+  defp audit_status(%ClaimAudit.State{status: status}), do: status
+  defp audit_status(_audit), do: :none
+
   defp finalize_selected_error(jerr, ctx) do
     {ctx, jerr} = ClaimAudit.finish_failure(ctx, jerr)
 
     jerr =
-      if RequestContext.terminal_reason(ctx) == :deadline_exhausted and
-           jerr.category != :cancelled,
-         do: advised_error(ctx, {:held, :given, :as_is}, jerr),
-         else: jerr
+      if Request.deadline_advice?(RequestContext.terminal_reason(ctx), jerr.category),
+        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
+        else: jerr
 
     previous = ctx.last_attempt_error
 
@@ -2595,29 +2620,8 @@ defmodule Lasso.RPC.RequestPipeline do
     :exit, reason -> {:error, reason}
   end
 
-  @spec build_exhaustion_error_message(method(), non_neg_integer() | nil, chain_id()) ::
-          {String.t(), map()}
-  defp build_exhaustion_error_message(method, nil, _chain_id) do
-    {"No available channels for method: #{method}. All circuit breakers are open.", %{}}
-  end
-
-  defp build_exhaustion_error_message(method, ms, _chain_id) when is_integer(ms) and ms > 0 do
-    seconds = div(ms, 1000)
-
-    message =
-      "No available channels for method: #{method}. All circuits open, retry after #{seconds}s"
-
-    {message, %{retry_after_ms: ms}}
-  end
-
-  defp build_exhaustion_error_message(method, retry_after_ms, chain_id) do
-    Logger.warning("Invalid recovery time: #{inspect(retry_after_ms)}", chain_id: chain_id)
-    {"No available channels for method: #{method}. All circuit breakers are open.", %{}}
-  end
-
-  @spec calculate_min_recovery_time(String.t(), chain_id(), atom() | nil, RequestContext.t()) ::
-          non_neg_integer() | nil
-  defp calculate_min_recovery_time(_profile, _chain_id, transport_filter, ctx) do
+  @spec min_recovery_time(atom() | nil, RequestContext.t()) :: non_neg_integer() | nil
+  defp min_recovery_time(transport_filter, ctx) do
     transport = transport_filter || :both
 
     {:ok, min_time} =
