@@ -515,7 +515,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
        ) do
     case handle_response(status, body, headers) do
       {:error, reason} = error ->
-        if Http.reports_failure?(method_class),
+        if Http.answer_owner(method_class) == :transport,
           do: report(context, Http.failed_report(failed_answer(reason), io_duration_us))
 
         error

@@ -28,14 +28,6 @@ defmodule LassoCore.Attempt.Http do
   def failed_status(_status), do: :client_error
 
   @doc """
-  Whether an unsuccessful answer reports to the attempt here: a raw transaction broadcast
-  commits its own answer after normalization.
-  """
-  @spec reports_failure?(atom()) :: boolean()
-  def reports_failure?(:raw_transaction_broadcast), do: false
-  def reports_failure?(_method_class), do: true
-
-  @doc """
   What an unsuccessful answer reports to the attempt: a rate limit is an upstream error
   response with its retry hint, a 406 a capability refusal, and any other a dispatched
   transport failure.
@@ -152,4 +144,110 @@ defmodule LassoCore.Attempt.Http do
     do: {:deadline, {:local_capacity_rejection, :deadline}}
 
   def start_refusal(:owner_down), do: {:local, {:local_capacity_rejection, :dispatch_cancelled}}
+
+  @retry_after_cap_ms 600_000
+
+  @doc """
+  Who commits a rejected answer's terminal: a raw transaction broadcast commits its own
+  answer once normalized; every other class reports it where the answer arrives.
+  """
+  @spec answer_owner(atom()) :: :normalized | :transport
+  def answer_owner(:raw_transaction_broadcast), do: :normalized
+  def answer_owner(_method_class), do: :transport
+
+  @doc "Whether a send's error is an upstream answer: a rate limit or a server or client error."
+  @spec upstream_answer?(term()) :: boolean()
+  def upstream_answer?(kind), do: :lists.member(kind, [:rate_limit, :server_error, :client_error])
+
+  @doc """
+  The terminal a normalized rejection commits: an upstream error response in its category,
+  with its retry hint capped at ten minutes.
+  """
+  @spec normalized_report(
+          integer(),
+          atom(),
+          non_neg_integer(),
+          {:some, non_neg_integer()} | :none
+        ) ::
+          report()
+  def normalized_report(code, category, io_duration_us, retry_after) do
+    fields = %{
+      response_kind: :error,
+      error_code: code,
+      error_category: category,
+      io_duration_us: io_duration_us
+    }
+
+    case retry_after do
+      {:some, delay_ms} ->
+        {:terminal, :response,
+         Map.put(fields, :retry_after_ms, min(delay_ms, @retry_after_cap_ms))}
+
+      :none ->
+        {:terminal, :response, fields}
+    end
+  end
+
+  @doc """
+  The cutoff a request runs to, in microseconds on the request's clock: its own timeout from
+  its start, or the attempt's cutoff when that comes first.
+  """
+  @spec request_deadline(integer(), non_neg_integer(), {:some, integer()} | :none) :: integer()
+  def request_deadline(started_at_us, timeout_ms, :none), do: started_at_us + timeout_ms * 1_000
+
+  def request_deadline(started_at_us, timeout_ms, {:some, attempt_deadline_us}),
+    do: min(attempt_deadline_us, started_at_us + timeout_ms * 1_000)
+
+  @doc "Whether a validated answer is in time: validation at or past the cutoff is too late."
+  @spec arrival(integer(), integer()) :: :in_time | :expired
+  def arrival(validated_at_us, deadline_us) do
+    case validated_at_us < deadline_us do
+      true -> :in_time
+      false -> :expired
+    end
+  end
+
+  @doc """
+  What an answer validated too late releases and reports: its lease for the deadline, and a
+  dispatched timeout.
+  """
+  @spec expired_answer() :: {atom(), report()}
+  def expired_answer,
+    do: {:deadline, {:terminal, :transport_failure, %{reason: :timeout, certainty: :dispatched}}}
+
+  @doc """
+  What a retained answer reports: a success, or an upstream error response in its control
+  category.
+  """
+  @spec retained_report(:success | {:error, integer(), atom()}, non_neg_integer()) :: report()
+  def retained_report(:success, io_duration_us),
+    do: {:terminal, :response, %{response_kind: :success, io_duration_us: io_duration_us}}
+
+  def retained_report({:error, code, category}, io_duration_us) do
+    {:terminal, :response,
+     %{
+       response_kind: :error,
+       error_code: code,
+       error_category: category,
+       io_duration_us: io_duration_us
+     }}
+  end
+
+  @doc """
+  What an answer whose lease could not be kept releases and reports: a success failed its
+  handoff, an error response was refused retention, and either is a local capacity refusal.
+  """
+  @spec refused_answer(:success | :error, non_neg_integer()) :: {atom(), report()}
+  def refused_answer(:success, io_duration_us),
+    do: {:handoff_failed, limit_report(io_duration_us)}
+
+  def refused_answer(:error, io_duration_us),
+    do: {:retention_refused, limit_report(io_duration_us)}
+
+  @doc "What a body that is not a JSON-RPC response releases and reports."
+  @spec invalid_answer(term(), non_neg_integer()) :: {atom(), report()}
+  def invalid_answer(reason, io_duration_us) do
+    {:invalid_response,
+     {:terminal, :invalid_response, %{reason: reason, io_duration_us: io_duration_us}}}
+  end
 end

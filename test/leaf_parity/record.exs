@@ -148,6 +148,57 @@ finch_bridges = """
 |> String.replace(~r/end\z/, finch_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/transport/http/adapters/finch.ex")
 
+# The HTTP transport's private choices about a received or rejected answer, each run inside an
+# installed attempt context, answering with what it returned and the terminal it reported.
+http_bridges = """
+  def leaf_settle(input) do
+    context = AttemptProtocol.new_context(self(), make_ref(), 1_000_000_000_000_000_000)
+    AttemptProtocol.install_context(context)
+
+    try do
+      result = settle_raw_response(Map.put(input, :dispatch_context, context))
+      {result, AttemptProtocol.take_terminal_candidate(context)}
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+
+  def leaf_request_deadline(started_at_us, timeout, attempt_deadline_us),
+    do: request_deadline_us(started_at_us, timeout, attempt_deadline_us)
+
+  def leaf_commit_rejection(reason, error, method) do
+    context = AttemptProtocol.new_context(self(), make_ref(), 1_000_000_000_000_000_000)
+    AttemptProtocol.install_context(context)
+
+    error =
+      case error do
+        :normalized ->
+          normalize_transport(reason, %{method: method},
+            provider_id: "leaf",
+            context: :transport,
+            transport: :http
+          )
+
+        error ->
+          error
+      end
+
+    try do
+      started = System.monotonic_time(:microsecond) + 1_000_000_000_000
+      _ignored = commit_rejection_response(reason, error, %{method: method}, context, started)
+      AttemptProtocol.take_terminal_candidate(context)
+    after
+      AttemptProtocol.clear_context()
+    end
+  end
+"""
+
+"lib/lasso/core/transport/http/http.ex"
+|> File.read!()
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, http_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/transport/http/http.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 

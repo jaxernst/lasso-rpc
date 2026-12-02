@@ -20,6 +20,7 @@ defmodule LeafParity.Cases do
   alias Lasso.Core.Transport.AttemptProtocol
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: FinchAdapter
+  alias Lasso.RPC.Transports.HTTP, as: HttpTransport
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.RequestContext
@@ -192,6 +193,7 @@ defmodule LeafParity.Cases do
       owner_cases() ++
       protocol_cases() ++
       finch_cases() ++
+      http_cases() ++
       pipeline_cases()
   end
 
@@ -1358,6 +1360,75 @@ defmodule LeafParity.Cases do
     do: tuple |> Tuple.to_list() |> Enum.map(&mask/1) |> List.to_tuple()
 
   defp mask(value), do: value
+
+  # Every validated answer in time, at its cutoff and past it, for an ordinary read and a raw
+  # transaction broadcast; each request deadline; each rejection a send returned.
+  defp http_cases do
+    validations = [
+      {:ok, %{"jsonrpc" => "2.0", "id" => 1, "result" => "0x1"}},
+      {:error, JError.new(-32_000, "execution reverted")},
+      {:error, JError.new(3, "execution reverted", data: "0x08c379a0")},
+      {:error, JError.new(-32_005, "rate limited", data: %{retry_after_ms: 5})},
+      {:error, JError.new(-32_601, "the method eth_foo does not exist")},
+      {:error, JError.new(-32_000, "nonce too low")},
+      {:error, JError.new(-32_000, "already known")},
+      {:invalid, :invalid_json},
+      {:invalid, :missing_result}
+    ]
+
+    settles =
+      for validation <- validations,
+          method <- ["eth_call", "eth_sendRawTransaction"],
+          status <- [nil, 200, 429, 500],
+          {validated_at_us, deadline_us} <- [{5, 10}, {10, 10}, {11, 10}],
+          do: %{
+            validation: validation,
+            http_status: status,
+            raw_bytes: "{}",
+            response_lease: nil,
+            method: method,
+            provider_id: "leaf",
+            profile: "default",
+            chain_id: 1,
+            provider_capabilities: nil,
+            deadline_us: deadline_us,
+            io_duration_us: 3,
+            validated_at_us: validated_at_us
+          }
+
+    deadlines =
+      for started <- [-50, 0, 100],
+          timeout <- [0, 1, 30_000, -1, 1.5],
+          attempt_deadline <- [nil, 50, 5_000_000, 100_000_000, :never],
+          do: {started, timeout, attempt_deadline}
+
+    rejections =
+      for reason <- [
+            {:rate_limit, %{status: 429, retry_after_ms: 2_000}},
+            {:rate_limit, %{status: 429, retry_after_ms: 900_000}},
+            {:rate_limit, %{status: 402}},
+            {:server_error, %{status: 500, body: ""}},
+            {:client_error, %{status: 400, body: "bad"}},
+            {:network_error, "Connection closed"},
+            {:response_limit, :response_too_large},
+            :timeout
+          ],
+          error <- [:normalized, %{code: -32_000, category: :server_error}],
+          method <- ["eth_sendRawTransaction", "eth_call"],
+          do: {reason, error, method}
+
+    [
+      {{HttpTransport, :leaf_settle, 1}, settles, &HttpTransport.leaf_settle/1},
+      {{HttpTransport, :leaf_request_deadline, 3}, deadlines,
+       fn {started, timeout, attempt_deadline} ->
+         HttpTransport.leaf_request_deadline(started, timeout, attempt_deadline)
+       end},
+      {{HttpTransport, :leaf_commit_rejection, 3}, rejections,
+       fn {reason, error, method} ->
+         reason |> HttpTransport.leaf_commit_rejection(error, method) |> mask()
+       end}
+    ]
+  end
 
   # Every outcome a send returns, raises or throws, at each dispatch state and tracker health,
   # tracked or not, for an ordinary read and a raw transaction broadcast.
