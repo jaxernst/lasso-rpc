@@ -125,7 +125,8 @@ the same clock readings.
 
 Properties of `step` that hold of the base by construction: no client or upstream can see them
 differ, so the trace differential needs no exception for them. Each is a property over
-generated states and events, written with move 12.
+generated states and events, written once capacity leases and the finish are core state; until
+then the forms the core holds are checked instead (see move 12 as landed).
 
 **Every owned lease is disposed of once.** At a finish, each capacity lease the request owns
 and has neither released nor handed off is released once, with the reason of the path that
@@ -247,7 +248,7 @@ left to the old loop alone; `NullRecovery.State.caller_guard` is now written and
 and stays because removing it changes every recorded recovery context. `finalize_error` still
 asks whether the caller is open before rendering; that check becomes a pause point in move 13.
 The laws of the core concern leases and events after a finish, which the attempt owner still
-holds, so they are written with move 12, where those enter the core.
+holds, so they wait for those to enter the core.
 
 ### C3: attempt conclusion, pause points and one-item rules
 
@@ -263,6 +264,42 @@ holds, so they are written with move 12, where those enter the core.
     `head_policy.ex`, and candidate ordering (`CandidateCursor`, `Effects.order_with_decision`,
     `SiblingLast`) become `LassoCore.Breaker`, `LassoCore.Head` and `LassoCore.Rank`. Storage
     and concurrency keep their owners.
+
+**Move 12 as landed.** `LassoCore.Attempt` is the attempt reducer: it stages observations
+with their ordering bytes, keeps the earliest of each kind and folds them in stamp order to a
+dispatch certainty and a terminal. `ExecutionReducer` keeps its struct, input validation and
+raises, and calls it. The owner's judgement sits beside it: why an attempt ends before its
+transport starts, what a completion settles, how a cause the transport did not report ends it,
+the certainty a deadline close records and the observations a commit folds. `request_owner.ex`
+keeps the mailbox, timers and the rescue around a commit. `LassoCore.Attempt.Report` holds what
+a transport's report means: the terminal it names in the attempt's vocabulary, which of two
+terminals stands and whether a send may start; the gate atomics stay in `attempt_protocol.ex`.
+
+The reply judgement is in three modules. `LassoCore.Attempt.Reply` serves both transports: the
+request's cutoff, whether a stamp is in time, and what a kept, refused, late or unreadable
+reply reports. `LassoCore.Attempt.Http` serves the Finch adapter and the HTTP transport: how a
+status reads, which bodies keep their lease, what a failed or refused send proves about
+dispatch, which rejections a raw transaction broadcast commits once normalized, and the
+ten-minute cap on its retry hint. `LassoCore.Attempt.Websocket` holds what a failed send
+proves, what a lost reply reports and the call timeout, rounded up to whole milliseconds. The
+transports keep the clock, leases, classification and error construction.
+
+The laws above are stated over `step`, but the attempt owner still holds capacity leases and
+the driver stops stepping at a finish, so neither is core state yet. `test/lasso_core/laws_test.exs`
+checks the forms the core holds, on runs drawn from per-run seeds: an attempt's decision ignores
+every event after it commits or closes and every event stamped at or past its deadline, and a
+reserved dispatch is released at most once, with the dispatch count equal to the channels held.
+Proposed: the laws over `step` are written with terminal selection (move 20), where the finish
+and the leases it disposes of enter the core.
+
+Leaf parity reaches the adapter's and both transports' private choices through bridges run
+inside an attempt context, and compares exception messages with their flat maps' entries
+sorted, since inspected atom keys print in each build's atom-table order. The silent-upstream
+order patch anchors on the WebSocket timeout clause alone, so it applies to the base and the
+moved code alike. Each step was compared with both baselines over every harness test and seeds
+1 to 2000; every difference fell in a class where the base varies between its own runs, and a
+difference seen once in load-balanced deferral and in seed 925 matched the base in three runs
+of each alone.
 
 ### C4: gate close
 
