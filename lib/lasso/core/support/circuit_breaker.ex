@@ -53,6 +53,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptTerminal, ExecutionProjector}
+  alias LassoCore.Breaker
 
   defstruct [
     :instance_id,
@@ -739,7 +740,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_call({:report_external_sync, outcome}, _from, state) do
-    new_state = classify_and_update_state_for_report(outcome, state)
+    new_state = apply_result(outcome, state)
     {:reply, new_state.state, new_state}
   end
 
@@ -785,7 +786,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_cast({:report_external, outcome}, state) do
-    new_state = classify_and_update_state_for_report(outcome, state)
+    new_state = apply_result(outcome, state)
     {:noreply, new_state}
   end
 
@@ -1155,7 +1156,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           true ->
             result
             |> normalize_transport_result()
-            |> classify_and_update_state_for_report(state_without_attempt)
+            |> apply_result(state_without_attempt)
             |> release_half_open_attempt(attempt)
         end
 
@@ -1464,7 +1465,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   defp apply_control_signal(:neutral, state, _generation, _epoch), do: state
 
   defp apply_control_signal(:success, state, _generation, _epoch) do
-    classify_and_update_state_for_report({:ok, :control_success}, state)
+    apply_result({:ok, :control_success}, state)
   end
 
   defp apply_control_signal({:failure, category, breaker_penalty?}, state, _generation, _epoch) do
@@ -1475,23 +1476,21 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         breaker_penalty?: breaker_penalty?
       )
 
-    classify_and_update_state_for_report({:error, error}, state)
+    apply_result({:error, error}, state)
   end
 
-  defp classify_and_handle_result(result, state) do
+  defp apply_result(result, state) do
     case result do
-      {:ok, value} ->
-        handle_success(value, state)
+      {:ok, _value} ->
+        handle_success(state)
 
       {:error, %JError{retriable?: true} = reason} ->
-        if shared_breaker_penalty?(reason, state) do
-          handle_failure(reason, state)
-        else
-          handle_non_breaker_error({:error, reason}, state)
-        end
+        if counts_against_breaker?(reason, state),
+          do: handle_failure(reason, state),
+          else: state
 
-      {:error, %JError{retriable?: false} = reason} ->
-        handle_non_breaker_error({:error, reason}, state)
+      {:error, %JError{retriable?: false}} ->
+        state
 
       {:error, reason} ->
         jerr =
@@ -1500,11 +1499,9 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             transport: state.transport
           )
 
-        if jerr.retriable? and shared_breaker_penalty?(jerr, state) do
-          handle_failure(jerr, state)
-        else
-          handle_non_breaker_error({:error, jerr}, state)
-        end
+        if jerr.retriable? and counts_against_breaker?(jerr, state),
+          do: handle_failure(jerr, state),
+          else: state
 
       other ->
         Logger.error("Circuit breaker received unexpected result shape after normalization",
@@ -1523,71 +1520,61 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  defp classify_and_update_state_for_report(result, state) do
-    case classify_and_handle_result(result, state) do
-      {:reply, _reply, new_state} -> new_state
+  defp counts_against_breaker?(%JError{category: category, breaker_penalty?: marked}, state) do
+    mode = if state.shared_mode == true, do: :shared, else: :dedicated
+    Breaker.counts?(mode, category, marked not in [nil, false])
+  end
+
+  defp handle_success(state) do
+    threshold = Breaker.success_threshold(state.opened_by_category, state.success_threshold)
+
+    case Breaker.success(state.state, state.success_count, threshold) do
+      :clear_failures ->
+        %{state | failure_count: 0}
+
+      {:count, successes} ->
+        %{state | success_count: successes}
+
+      :close when state.state == :half_open ->
+        reset_to_closed(state, :half_open)
+
+      :close ->
+        announce_recovery_attempt(state)
+        reset_to_closed(%{state | recovery_timer_ref: nil}, :open)
+
+      :probe ->
+        announce_recovery_attempt(state)
+
+        new_state = %{
+          state
+          | state: :half_open,
+            success_count: 1,
+            failure_count: 0,
+            inflight_count: 0,
+            recovery_timer_ref: nil,
+            transition_generation: state.transition_generation + 1
+        }
+
+        publish_circuit_event(new_state, :open, :half_open, :recovery_attempt)
+        write_ets_state(new_state)
+        new_state
     end
   end
 
-  defp handle_non_breaker_error(error_result, state) do
-    if state.state == :open do
-      {:reply, {:error, :circuit_open}, state}
-    else
-      {:reply, error_result, state}
-    end
+  defp announce_recovery_attempt(state) do
+    cancel_recovery_timer(state.recovery_timer_ref)
+
+    :telemetry.execute([:lasso, :circuit_breaker, :half_open], %{count: 1}, %{
+      instance_id: state.instance_id,
+      transport: state.transport,
+      from_state: :open,
+      to_state: :half_open,
+      reason: :recovery_attempt,
+      consecutive_open_count: state.consecutive_open_count
+    })
   end
 
-  defp handle_success(result, state) do
-    effective_threshold = effective_success_threshold(state)
-
-    case state.state do
-      :closed ->
-        new_state = %{state | failure_count: 0}
-        {:reply, {:ok, result}, new_state}
-
-      :open ->
-        cancel_recovery_timer(state.recovery_timer_ref)
-
-        :telemetry.execute([:lasso, :circuit_breaker, :half_open], %{count: 1}, %{
-          instance_id: state.instance_id,
-          transport: state.transport,
-          from_state: :open,
-          to_state: :half_open,
-          reason: :recovery_attempt,
-          consecutive_open_count: state.consecutive_open_count
-        })
-
-        if 1 >= effective_threshold do
-          reset_to_closed(%{state | recovery_timer_ref: nil}, :open, result)
-        else
-          new_state = %{
-            state
-            | state: :half_open,
-              success_count: 1,
-              failure_count: 0,
-              inflight_count: 0,
-              recovery_timer_ref: nil,
-              transition_generation: state.transition_generation + 1
-          }
-
-          publish_circuit_event(new_state, :open, :half_open, :recovery_attempt)
-          write_ets_state(new_state)
-          {:reply, {:ok, result}, new_state}
-        end
-
-      :half_open ->
-        new_success_count = state.success_count + 1
-
-        if new_success_count >= effective_threshold do
-          reset_to_closed(state, :half_open, result)
-        else
-          new_state = %{state | success_count: new_success_count}
-          {:reply, {:ok, result}, new_state}
-        end
-    end
-  end
-
-  defp reset_to_closed(state, from_state, result) do
+  defp reset_to_closed(state, from_state) do
     acknowledge_control_degradation(state)
 
     new_state = %{
@@ -1618,84 +1605,79 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     })
 
     publish_circuit_event(new_state, from_state, :closed, :recovered)
-    {:reply, {:ok, result}, new_state}
+    new_state
   end
 
-  defp effective_success_threshold(%{opened_by_category: category})
-       when category in [:rate_limit, :connect_failure],
-       do: 1
-
-  defp effective_success_threshold(state), do: state.success_threshold
-
-  defp handle_failure(error, state) do
-    new_failure_count = state.failure_count + 1
+  defp handle_failure(%JError{category: error_category} = error, state) do
     current_time = System.monotonic_time(:millisecond)
+    retry_hint = retry_hint(error)
 
-    error_category = if is_struct(error, JError), do: error.category, else: :unknown_error
-    threshold = Map.get(state.category_thresholds, error_category, state.failure_threshold)
+    threshold =
+      Breaker.failure_threshold(
+        state.category_thresholds,
+        error_category,
+        state.failure_threshold
+      )
 
-    adjusted_recovery_timeout =
-      cond do
-        error_category == :rate_limit and is_struct(error, JError) ->
-          extract_retry_after(error) || state.base_recovery_timeout
+    open_delay =
+      Breaker.open_delay(
+        error_category,
+        retry_hint,
+        state.category_recovery_timeouts,
+        state.base_recovery_timeout
+      )
 
-        Map.has_key?(state.category_recovery_timeouts, error_category) ->
-          state.category_recovery_timeouts[error_category]
+    case Breaker.failure(state.state, state.failure_count, threshold) do
+      {:open, new_failure_count} ->
+        delay_with_jitter = add_jitter(open_delay)
+        new_gen = state.recovery_timer_gen + 1
+        timer_ref = schedule_recovery_timer(delay_with_jitter, new_gen)
 
-        true ->
-          state.base_recovery_timeout
-      end
-
-    case state.state do
-      :closed ->
-        if new_failure_count >= threshold do
-          delay = adjusted_recovery_timeout
-          delay_with_jitter = add_jitter(delay)
-          new_gen = state.recovery_timer_gen + 1
-          timer_ref = schedule_recovery_timer(delay_with_jitter, new_gen)
-
-          new_state = %{
-            state
-            | state: :open,
-              failure_count: new_failure_count,
-              last_failure_time: current_time,
-              inflight_count: 0,
-              opened_by_category: error_category,
-              recovery_timer_ref: timer_ref,
-              recovery_timer_gen: new_gen,
-              transition_generation: state.transition_generation + 1,
-              recovery_deadline_ms: current_time + delay_with_jitter,
-              effective_recovery_delay: delay,
-              last_open_error: extract_error_info(error)
-          }
-
-          write_ets_state(new_state)
-          emit_failure_event(state, error_category)
-
-          :telemetry.execute([:lasso, :circuit_breaker, :open], %{count: 1}, %{
-            instance_id: state.instance_id,
-            transport: state.transport,
-            from_state: :closed,
-            to_state: :open,
-            reason: :failure_threshold_exceeded,
-            error_category: error_category,
+        new_state = %{
+          state
+          | state: :open,
             failure_count: new_failure_count,
-            recovery_timeout_ms: adjusted_recovery_timeout
-          })
+            last_failure_time: current_time,
+            inflight_count: 0,
+            opened_by_category: error_category,
+            recovery_timer_ref: timer_ref,
+            recovery_timer_gen: new_gen,
+            transition_generation: state.transition_generation + 1,
+            recovery_deadline_ms: current_time + delay_with_jitter,
+            effective_recovery_delay: open_delay,
+            last_open_error: extract_error_info(error)
+        }
 
-          publish_circuit_event(new_state, :closed, :open, :failure_threshold_exceeded, error)
-          {:reply, {:error, :circuit_opening}, new_state}
-        else
-          new_state = %{state | failure_count: new_failure_count, last_failure_time: current_time}
-          emit_failure_event(state, error_category)
-          {:reply, {:error, error}, new_state}
-        end
+        write_ets_state(new_state)
+        emit_failure_event(state, error_category)
 
-      :half_open ->
+        :telemetry.execute([:lasso, :circuit_breaker, :open], %{count: 1}, %{
+          instance_id: state.instance_id,
+          transport: state.transport,
+          from_state: :closed,
+          to_state: :open,
+          reason: :failure_threshold_exceeded,
+          error_category: error_category,
+          failure_count: new_failure_count,
+          recovery_timeout_ms: open_delay
+        })
+
+        publish_circuit_event(new_state, :closed, :open, :failure_threshold_exceeded, error)
+        new_state
+
+      {:reopen, new_failure_count} ->
         new_consecutive_open_count = state.consecutive_open_count + 1
 
-        new_state_for_backoff = %{state | consecutive_open_count: new_consecutive_open_count}
-        delay = compute_reopen_delay(new_state_for_backoff, error, error_category)
+        delay =
+          Breaker.reopen_delay(
+            error_category,
+            retry_hint,
+            new_consecutive_open_count,
+            state.category_recovery_timeouts,
+            state.base_recovery_timeout,
+            state.max_recovery_timeout
+          )
+
         delay_with_jitter = add_jitter(delay)
         new_gen = state.recovery_timer_gen + 1
         now = System.monotonic_time(:millisecond)
@@ -1734,17 +1716,11 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         })
 
         publish_circuit_event(new_state, :half_open, :open, :reopen_due_to_failure, error)
-        {:reply, {:error, :circuit_reopening}, new_state}
+        new_state
 
-      :open ->
-        new_state = %{
-          state
-          | failure_count: new_failure_count,
-            last_failure_time: current_time
-        }
-
+      {:count, new_failure_count} ->
         emit_failure_event(state, error_category)
-        {:reply, {:error, :circuit_open}, new_state}
+        %{state | failure_count: new_failure_count, last_failure_time: current_time}
     end
   end
 
@@ -1761,30 +1737,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     )
   end
 
-  defp compute_reopen_delay(state, _error, :connect_failure) do
-    base = Map.fetch!(state.category_recovery_timeouts, :connect_failure)
-    min(base * Integer.pow(2, min(state.consecutive_open_count, 2)), 4_000)
-  end
-
-  defp compute_reopen_delay(state, error, error_category) do
-    explicit_retry_after =
-      if error_category == :rate_limit and is_struct(error, JError) do
-        extract_retry_after(error)
-      end
-
-    if explicit_retry_after do
-      min(explicit_retry_after, state.max_recovery_timeout)
-    else
-      base = state.base_recovery_timeout
-      multiplier = trunc(:math.pow(2, min(state.consecutive_open_count, 4)))
-      min(base * multiplier, state.max_recovery_timeout)
-    end
-  end
-
-  defp add_jitter(delay_ms) do
-    jitter_ms = :rand.uniform(max(1, div(delay_ms, 20)))
-    delay_ms + jitter_ms
-  end
+  defp add_jitter(delay_ms), do: delay_ms + :rand.uniform(Breaker.jitter_bound(delay_ms))
 
   defp schedule_recovery_timer(delay_ms, gen) do
     Process.send_after(self(), {:attempt_proactive_recovery, gen}, delay_ms)
@@ -1982,6 +1935,13 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   defp extract_retry_after(_), do: nil
 
+  defp retry_hint(error) do
+    case extract_retry_after(error) do
+      hint when hint in [nil, false] -> :none
+      retry_after_ms -> {:some, retry_after_ms}
+    end
+  end
+
   defp extract_error_info(%JError{code: code, category: category, message: msg}) do
     %{
       code: code,
@@ -1991,19 +1951,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   defp extract_error_info(_), do: nil
-
-  # Shared circuit breakers should only trip on clearly provider-wide failures.
-  # This avoids cross-profile coupling from workload-specific timeout patterns.
-  defp shared_breaker_penalty?(%JError{category: :server_error}, %{shared_mode: true}), do: true
-  defp shared_breaker_penalty?(%JError{category: :network_error}, %{shared_mode: true}), do: true
-  defp shared_breaker_penalty?(%JError{category: :timeout}, %{shared_mode: true}), do: false
-  defp shared_breaker_penalty?(%JError{category: :auth_error}, %{shared_mode: true}), do: false
-
-  defp shared_breaker_penalty?(%JError{breaker_penalty?: penalty}, %{shared_mode: true}),
-    do: penalty
-
-  defp shared_breaker_penalty?(%JError{breaker_penalty?: penalty}, _state), do: penalty
-  defp shared_breaker_penalty?(_, _state), do: false
 
   @doc """
   Returns the registry name for a provider transport circuit breaker.
