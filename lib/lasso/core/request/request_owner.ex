@@ -4,6 +4,7 @@ defmodule Lasso.Core.Request.RequestOwner do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission}
   alias Lasso.RPC.{AttemptIdentity, ExecutionProjector, ExecutionReducer, Response}
+  alias LassoCore.Attempt
 
   defmodule AttemptCompletion do
     @moduledoc false
@@ -72,43 +73,42 @@ defmodule Lasso.Core.Request.RequestOwner do
     caller_state = caller_state(caller_guard)
     reducer = ExecutionReducer.new(identity, started_us, deadline_us)
 
-    abandoned =
-      cond do
-        caller_state.status == :down -> :caller_abandoned
-        shutdown_requested?() -> :owner_shutdown
-        true -> nil
-      end
+    case Attempt.abandonment(caller_state.status, shutdown_requested?()) do
+      {:abandon, reason} ->
+        context
+        |> preflight_cancellation(reducer, started_us, reason)
+        |> build_outcome()
 
-    if abandoned do
-      context
-      |> preflight_cancellation(reducer, started_us, abandoned)
-      |> build_outcome()
+      :proceed ->
+        run(context, reducer, caller_state, attempt_ref, deadline_us, fun, previous_trap_exit)
+    end
+  end
+
+  defp run(context, reducer, caller_state, attempt_ref, deadline_us, fun, previous_trap_exit) do
+    cutoff_token = make_ref()
+    cutoff_timer = start_cutoff_timer(attempt_ref, cutoff_token, deadline_us)
+
+    if now_us() >= deadline_us do
+      cancel_cutoff(cutoff_timer, attempt_ref, cutoff_token)
+      AttemptProtocol.close(context)
+      deadline_outcome(reducer)
     else
-      cutoff_token = make_ref()
-      cutoff_timer = start_cutoff_timer(attempt_ref, cutoff_token, deadline_us)
+      task = start_transport_task(context, fun)
 
-      if now_us() >= deadline_us do
-        cancel_cutoff(cutoff_timer, attempt_ref, cutoff_token)
-        AttemptProtocol.close(context)
-        deadline_outcome(reducer)
-      else
-        task = start_transport_task(context, fun)
-
-        %{
-          attempt_ref: attempt_ref,
-          caller_monitor: caller_state.monitor,
-          caller_pid: caller_state.pid,
-          context: context,
-          cutoff_timer: cutoff_timer,
-          cutoff_token: cutoff_token,
-          gate_snapshot: nil,
-          previous_trap_exit: previous_trap_exit,
-          reducer: reducer,
-          task: task
-        }
-        |> await_terminal()
-        |> finish()
-      end
+      %{
+        attempt_ref: attempt_ref,
+        caller_monitor: caller_state.monitor,
+        caller_pid: caller_state.pid,
+        context: context,
+        cutoff_timer: cutoff_timer,
+        cutoff_token: cutoff_token,
+        gate_snapshot: nil,
+        previous_trap_exit: previous_trap_exit,
+        reducer: reducer,
+        task: task
+      }
+      |> await_terminal()
+      |> finish()
     end
   end
 
@@ -176,88 +176,43 @@ defmodule Lasso.Core.Request.RequestOwner do
   end
 
   defp handle_completion(state, %AttemptCompletion{completed_at_us: completed_at_us} = completion) do
-    case completion.terminal_candidate do
-      {:ok, %{event_us: event_us} = terminal} when event_us >= state.reducer.deadline_us ->
+    case Attempt.completion(
+           state.reducer.deadline_us,
+           completion.terminal_candidate,
+           completed_at_us,
+           Attempt.result_kind(completion.result)
+         ) do
+      {:deadline, terminal} ->
         release_completion(completion, :deadline)
         close_deadline(state, terminal)
 
-      _candidate ->
-        if ExecutionReducer.eligible?(state.reducer, completed_at_us) do
-          case validate_completion(completion) do
-            {:ok, terminal} ->
-              safely_commit_terminal(state, completion.result, completed_at_us, terminal)
+      {:commit, terminal} ->
+        commit_terminal(state, completion.result, completed_at_us, terminal)
 
-            {:error, reason} ->
-              release_completion(completion, :invalid_completion)
-              protocol_failure(state, reason, completed_at_us)
-          end
-        else
-          release_completion(completion, :deadline)
-          close_deadline(state)
-        end
+      {:fail, reason} ->
+        release_completion(completion, :invalid_completion)
+        protocol_failure(state, reason, completed_at_us)
     end
   end
-
-  defp validate_completion(%AttemptCompletion{
-         result: result,
-         terminal_candidate: {:ok, terminal},
-         completed_at_us: completed_at_us
-       }) do
-    cond do
-      terminal.event_us > completed_at_us -> {:error, :terminal_after_completion}
-      not result_matches_terminal?(result, terminal) -> {:error, :terminal_result_mismatch}
-      true -> {:ok, terminal}
-    end
-  end
-
-  defp validate_completion(%AttemptCompletion{terminal_candidate: :missing}),
-    do: {:error, :missing_terminal}
-
-  defp validate_completion(%AttemptCompletion{terminal_candidate: {:conflict, _terminal}}),
-    do: {:error, :conflicting_terminal}
 
   defp commit_terminal(state, result, completed_at_us, terminal) do
-    if ExecutionReducer.eligible?(state.reducer, terminal.event_us) do
-      state
-      |> commit(result, completed_at_us, [terminal])
-    else
-      close_deadline(state)
-    end
-  end
-
-  defp safely_commit_terminal(state, result, completed_at_us, terminal) do
-    commit_terminal(state, result, completed_at_us, terminal)
+    commit(state, result, completed_at_us, [terminal])
   rescue
     ArgumentError ->
       release_result(result, :invalid_terminal)
       protocol_failure(state, :invalid_terminal, completed_at_us)
   end
 
-  defp protocol_failure(state, reason, event_us) do
-    if ExecutionReducer.eligible?(state.reducer, event_us) do
-      commit(
-        state,
-        {:error, {:attempt_protocol, bounded_protocol_reason(reason)}},
-        event_us,
-        [%{id: -3, kind: :task_exit, event_us: event_us}]
-      )
-    else
-      close_deadline(state)
-    end
-  end
+  defp protocol_failure(state, reason, event_us),
+    do: end_attempt(state, event_us, {:protocol, reason})
 
-  defp handle_task_down(state, reason) do
-    event_us = System.monotonic_time(:microsecond)
+  defp handle_task_down(state, reason),
+    do: end_attempt(state, System.monotonic_time(:microsecond), {:exit, reason})
 
-    if ExecutionReducer.eligible?(state.reducer, event_us) do
-      commit(
-        state,
-        {:error, {:transport_task_exit, normalize_exit_reason(reason)}},
-        event_us,
-        [%{id: -4, kind: :task_exit, event_us: event_us}]
-      )
-    else
-      close_deadline(state)
+  defp end_attempt(state, event_us, cause) do
+    case Attempt.ending(state.reducer.deadline_us, event_us, cause) do
+      {:commit, result, observations} -> commit(state, result, event_us, observations)
+      :deadline -> close_deadline(state)
     end
   end
 
@@ -272,32 +227,11 @@ defmodule Lasso.Core.Request.RequestOwner do
         state
 
       :error ->
-        event_us = System.monotonic_time(:microsecond)
-
-        if ExecutionReducer.eligible?(state.reducer, event_us) do
-          censoring_boundary_us =
-            if state.gate_snapshot.certainty == :not_dispatched,
-              do: 0,
-              else: max(event_us - state.reducer.started_us, 1)
-
-          commit(
-            state,
-            {:error, :caller_abandoned},
-            event_us,
-            [
-              %{
-                id: -5,
-                kind: :cancelled,
-                event_us: event_us,
-                reason: reason,
-                certainty: state.gate_snapshot.certainty,
-                censoring_boundary_us: censoring_boundary_us
-              }
-            ]
-          )
-        else
-          close_deadline(state)
-        end
+        end_attempt(
+          state,
+          System.monotonic_time(:microsecond),
+          {:cancel, reason, state.gate_snapshot.certainty, state.reducer.started_us}
+        )
     end
   end
 
@@ -364,9 +298,9 @@ defmodule Lasso.Core.Request.RequestOwner do
     end
   end
 
-  defp close_deadline(state, terminal_candidate \\ nil) do
+  defp close_deadline(state, late_terminal \\ :none) do
     state = close_authorization(state)
-    certainty = deadline_certainty(state.gate_snapshot.certainty, terminal_candidate)
+    certainty = Attempt.deadline_certainty(state.gate_snapshot.certainty, late_terminal)
     reducer = ExecutionReducer.close_deadline(state.reducer, certainty)
 
     fact = ExecutionReducer.terminal_fact(reducer)
@@ -383,7 +317,7 @@ defmodule Lasso.Core.Request.RequestOwner do
   defp commit(state, result, completed_at_us, terminal_events) do
     state = close_authorization(state)
 
-    observations = terminal_observations(terminal_events, state.gate_snapshot)
+    observations = Attempt.terminal_observations(terminal_events, state.gate_snapshot)
 
     reducer =
       state.reducer
@@ -408,68 +342,12 @@ defmodule Lasso.Core.Request.RequestOwner do
 
   defp ensure_terminal(reducer, _event_us), do: reducer
 
-  defp deadline_certainty(snapshot_certainty, terminal_candidate) do
-    case terminal_dispatch_certainty(terminal_candidate) do
-      :dispatched -> :dispatched
-      :indeterminate when snapshot_certainty == :not_dispatched -> :indeterminate
-      _certainty -> snapshot_certainty
-    end
-  end
-
-  defp terminal_dispatch_certainty(%{kind: kind})
-       when kind in [:response, :invalid_response],
-       do: :dispatched
-
-  defp terminal_dispatch_certainty(%{kind: :transport_failure, certainty: certainty})
-       when certainty in [:indeterminate, :dispatched],
-       do: certainty
-
-  defp terminal_dispatch_certainty(_terminal), do: nil
-
-  defp terminal_observations([%{kind: kind} = terminal], _gate_snapshot)
-       when kind in [:response, :invalid_response],
-       do: [terminal]
-
-  defp terminal_observations(
-         [%{kind: :predispatch_failure} = terminal],
-         %{certainty: :not_dispatched}
-       ),
-       do: [terminal]
-
-  defp terminal_observations(
-         [%{kind: :predispatch_failure, event_us: event_us}],
-         %{certainty: certainty}
-       )
-       when certainty in [:indeterminate, :dispatched] do
-    [
-      %{
-        id: -13,
-        kind: :transport_failure,
-        event_us: event_us,
-        reason: :unknown,
-        certainty: certainty
-      }
-    ]
-  end
-
-  defp terminal_observations(terminal_events, gate_snapshot),
-    do: AttemptProtocol.gate_observations(terminal_events, gate_snapshot)
-
   defp preflight_cancellation(context, reducer, event_us, reason) do
     snapshot = AttemptProtocol.close(context)
 
     reducer =
       reducer
-      |> ExecutionReducer.observe_many([
-        %{
-          id: -7,
-          kind: :cancelled,
-          event_us: event_us,
-          reason: reason,
-          certainty: snapshot.certainty,
-          censoring_boundary_us: 0
-        }
-      ])
+      |> ExecutionReducer.observe_many([Attempt.abandoned(event_us, reason, snapshot.certainty)])
       |> ExecutionReducer.commit()
 
     %{
@@ -521,44 +399,6 @@ defmodule Lasso.Core.Request.RequestOwner do
       reducer: reducer
     })
   end
-
-  defp result_matches_terminal?(result, %{kind: :response, response_kind: :success}),
-    do: result_kind(result) == :success
-
-  defp result_matches_terminal?(result, %{kind: :response, response_kind: :application_error}),
-    do: result_kind(result) == :error
-
-  defp result_matches_terminal?(result, %{kind: kind})
-       when kind in [:predispatch_failure, :invalid_response, :transport_failure],
-       do: result_kind(result) == :error
-
-  defp result_matches_terminal?(_result, _terminal), do: false
-
-  defp result_kind({:ok, _value}), do: :success
-  defp result_kind({:ok, _value, _elapsed}), do: :success
-  defp result_kind({:error, _reason}), do: :error
-  defp result_kind({:error, _reason, _elapsed}), do: :error
-  defp result_kind(_result), do: :unknown
-
-  defp bounded_protocol_reason(reason)
-       when reason in [
-              :conflicting_terminal,
-              :missing_completion,
-              :missing_terminal,
-              :invalid_terminal,
-              :terminal_after_completion,
-              :terminal_result_mismatch
-            ],
-       do: reason
-
-  defp bounded_protocol_reason(_reason), do: :invalid_completion
-
-  defp normalize_exit_reason(reason)
-       when reason in [:killed, :normal, :noproc, :shutdown],
-       do: reason
-
-  defp normalize_exit_reason({:shutdown, _detail}), do: :shutdown
-  defp normalize_exit_reason(_reason), do: :transport_crashed
 
   defp start_cutoff_timer(attempt_ref, cutoff_token, deadline_us) do
     deadline_ms = -Integer.floor_div(-deadline_us, 1_000)

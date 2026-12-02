@@ -15,6 +15,9 @@ defmodule LeafParity.Cases do
     TransactionOutcome
   }
 
+  alias Lasso.Core.Request.RequestOwner
+  alias Lasso.Core.Request.RequestOwner.AttemptCompletion
+  alias Lasso.Core.Transport.AttemptProtocol
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{ExecutionEnvelope, ExecutionFact, ExecutionProjector, ExecutionReducer}
   alias Lasso.RPC.MethodRegistry
@@ -176,6 +179,7 @@ defmodule LeafParity.Cases do
       classification_cases() ++
       fact_cases() ++
       reducer_cases() ++
+      owner_cases() ++
       pipeline_cases()
   end
 
@@ -1108,6 +1112,71 @@ defmodule LeafParity.Cases do
       {{ExecutionReducer, :commit, 1}, pairs, &(&1 |> reduce() |> ExecutionReducer.commit())},
       {{ExecutionReducer, :eligible?, 2}, [-1, 0, 99, 100, 101, 1.5],
        &ExecutionReducer.eligible?(reduce([]), &1)}
+    ]
+  end
+
+  # The owner's choices at a completion and a close: every candidate shape against results of
+  # each shape and terminals before and after the completion, and every gate a close reports.
+  defp owner_cases do
+    terminals = valid_observations()
+    candidates = [:missing | for(t <- terminals, tag <- [:ok, :conflict], do: {tag, t})]
+    results = [{:ok, 1}, {:ok, 1, 2}, {:error, :x}, {:error, :x, 2}, :other]
+
+    completions =
+      for candidate <- candidates,
+          result <- results,
+          completed_at_us <- [10, 50],
+          do:
+            struct(AttemptCompletion,
+              result: result,
+              terminal_candidate: candidate,
+              completed_at_us: completed_at_us
+            )
+
+    gates = [
+      %{certainty: :not_dispatched, started_at_us: nil, confirmed_at_us: nil},
+      %{certainty: :indeterminate, started_at_us: 3, confirmed_at_us: nil},
+      %{certainty: :dispatched, started_at_us: 3, confirmed_at_us: 4},
+      %{certainty: :dispatched, started_at_us: nil, confirmed_at_us: 4},
+      %{certainty: :indeterminate, started_at_us: :unset, confirmed_at_us: nil}
+    ]
+
+    started = %{id: 1, kind: :send_started, event_us: 10}
+    confirmed = %{id: 2, kind: :send_confirmed, event_us: 20}
+
+    events =
+      [[], [started], [confirmed], [started, confirmed]] ++
+        for terminal <- terminals,
+            prefix <- [[], [started], [confirmed]],
+            do: prefix ++ [terminal]
+
+    gated = for event_list <- events, gate <- gates, do: {event_list, gate}
+    late = [nil | terminals]
+
+    [
+      {{RequestOwner, :leaf_validate_completion, 1}, completions,
+       &RequestOwner.leaf_validate_completion/1},
+      {{RequestOwner, :leaf_deadline_certainty, 2},
+       for(gate <- certainties(), terminal <- late, do: {gate, terminal}),
+       fn {gate, terminal} -> RequestOwner.leaf_deadline_certainty(gate, terminal) end},
+      {{RequestOwner, :leaf_terminal_observations, 2}, gated,
+       fn {event_list, gate} -> RequestOwner.leaf_terminal_observations(event_list, gate) end},
+      {{AttemptProtocol, :gate_observations, 2}, gated,
+       fn {event_list, gate} -> AttemptProtocol.gate_observations(event_list, gate) end},
+      {{RequestOwner, :leaf_protocol_reason, 1},
+       [
+         :conflicting_terminal,
+         :missing_completion,
+         :missing_terminal,
+         :invalid_terminal,
+         :terminal_after_completion,
+         :terminal_result_mismatch,
+         :other,
+         nil
+       ], &RequestOwner.leaf_protocol_reason/1},
+      {{RequestOwner, :leaf_exit_reason, 1},
+       [:killed, :normal, :noproc, :shutdown, {:shutdown, :x}, {:shutdown, 1, 2}, :other, nil],
+       &RequestOwner.leaf_exit_reason/1}
     ]
   end
 

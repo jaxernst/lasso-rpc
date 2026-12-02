@@ -2,6 +2,7 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   @moduledoc false
 
   alias Lasso.Core.Support.ErrorResolution
+  alias LassoCore.Attempt
 
   @dispatch_context_key :lasso_attempt_dispatch_context
   @deadline_key :lasso_attempt_deadline_us
@@ -103,23 +104,8 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
 
   @doc "Projects the gate snapshot into canonical dispatch observations."
   @spec gate_observations([map()], map()) :: [map()]
-  def gate_observations(observations, snapshot) do
-    observations =
-      if snapshot.certainty in [:indeterminate, :dispatched] and
-           is_integer(snapshot.started_at_us) and
-           not Enum.any?(observations, &(&1.kind == :send_started)) do
-        [%{id: -1, kind: :send_started, event_us: snapshot.started_at_us} | observations]
-      else
-        observations
-      end
-
-    if snapshot.certainty == :dispatched and is_integer(snapshot.confirmed_at_us) and
-         not Enum.any?(observations, &(&1.kind == :send_confirmed)) do
-      [%{id: -2, kind: :send_confirmed, event_us: snapshot.confirmed_at_us} | observations]
-    else
-      observations
-    end
-  end
+  def gate_observations(observations, snapshot),
+    do: Attempt.gate_observations(observations, snapshot)
 
   @spec context() :: context() | nil
   def context, do: Process.get(@dispatch_context_key)

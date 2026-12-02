@@ -421,4 +421,238 @@ defmodule LassoCore.Attempt do
     do: proof_us < started_us or proof_us > boundary_us
 
   defp unproven_send?(_observations, _started_us, _boundary_us), do: true
+
+  @type gate :: %{
+          certainty: certainty(),
+          started_at_us: integer() | nil,
+          confirmed_at_us: integer() | nil
+        }
+  @type ending :: {:commit, term(), [observation()]} | :deadline
+  @type completion ::
+          {:commit, observation()}
+          | {:fail, atom()}
+          | {:deadline, {:some, observation()} | :none}
+
+  @doc """
+  Why an attempt ends before its transport starts: a caller already gone, then a shutdown
+  already asked for.
+  """
+  @spec abandonment(:alive | :down, boolean()) :: {:abandon, atom()} | :proceed
+  def abandonment(:down, _shutdown_requested), do: {:abandon, :caller_abandoned}
+  def abandonment(:alive, true), do: {:abandon, :owner_shutdown}
+  def abandonment(:alive, false), do: :proceed
+
+  @doc """
+  The cancellation an abandoned attempt records at its start, with the closed gate's
+  certainty and no censoring.
+  """
+  @spec abandoned(integer(), atom(), certainty()) :: observation()
+  def abandoned(started_us, reason, certainty) do
+    %{
+      id: -7,
+      kind: :cancelled,
+      event_us: started_us,
+      reason: reason,
+      certainty: certainty,
+      censoring_boundary_us: 0
+    }
+  end
+
+  @doc """
+  What a transport task's completion settles. A terminal stamped at or after the deadline
+  closes the attempt at its deadline with that terminal's evidence of the send, and a
+  completion at or after the deadline closes it without. Before the deadline, the
+  completion's terminal commits when it was stamped no later than the completion and agrees
+  with the result's shape; a missing, conflicting, later or disagreeing terminal fails the
+  attempt's protocol.
+  """
+  @spec completion(integer(), term(), integer(), :success | :error | :unknown) :: completion()
+  def completion(deadline_us, {:ok, %{event_us: event_us} = terminal}, _completed_at_us, _result)
+      when event_us >= deadline_us,
+      do: {:deadline, {:some, terminal}}
+
+  def completion(deadline_us, _candidate, completed_at_us, _result)
+      when completed_at_us >= deadline_us,
+      do: {:deadline, :none}
+
+  def completion(_deadline_us, candidate, completed_at_us, result),
+    do: validate(candidate, completed_at_us, result)
+
+  defp validate({:ok, %{event_us: event_us}}, completed_at_us, _result)
+       when event_us > completed_at_us,
+       do: {:fail, :terminal_after_completion}
+
+  defp validate({:ok, terminal}, _completed_at_us, result) do
+    case agrees?(result, terminal) do
+      true -> {:commit, terminal}
+      false -> {:fail, :terminal_result_mismatch}
+    end
+  end
+
+  defp validate(:missing, _completed_at_us, _result), do: {:fail, :missing_terminal}
+
+  defp validate({:conflict, _terminal}, _completed_at_us, _result),
+    do: {:fail, :conflicting_terminal}
+
+  @doc "The shape of a transport result: a success, an error or neither."
+  @spec result_kind(term()) :: :success | :error | :unknown
+  def result_kind({:ok, _value}), do: :success
+  def result_kind({:ok, _value, _elapsed}), do: :success
+  def result_kind({:error, _reason}), do: :error
+  def result_kind({:error, _reason, _elapsed}), do: :error
+  def result_kind(_result), do: :unknown
+
+  defp agrees?(result, %{kind: :response, response_kind: :success}), do: result == :success
+
+  defp agrees?(result, %{kind: :response, response_kind: :application_error}),
+    do: result == :error
+
+  defp agrees?(result, %{kind: kind})
+       when kind in [:predispatch_failure, :invalid_response, :transport_failure],
+       do: result == :error
+
+  defp agrees?(_result, _terminal), do: false
+
+  @doc """
+  How an attempt ends at `event_us` for a cause the transport did not report: before the
+  deadline it commits the cause's result and observation, otherwise it closes at the deadline.
+  A protocol failure and a task exit commit a task exit; a cancellation commits the closed
+  gate's certainty, censored from the attempt's start unless nothing was sent.
+  """
+  @spec ending(integer(), integer(), tuple()) :: ending()
+  def ending(deadline_us, event_us, _cause) when event_us >= deadline_us, do: :deadline
+
+  def ending(_deadline_us, event_us, {:protocol, reason}),
+    do:
+      {:commit, {:error, {:attempt_protocol, protocol_reason(reason)}},
+       [%{id: -3, kind: :task_exit, event_us: event_us}]}
+
+  def ending(_deadline_us, event_us, {:exit, reason}),
+    do:
+      {:commit, {:error, {:transport_task_exit, exit_reason(reason)}},
+       [%{id: -4, kind: :task_exit, event_us: event_us}]}
+
+  def ending(_deadline_us, event_us, {:cancel, reason, certainty, started_us}) do
+    {:commit, {:error, :caller_abandoned},
+     [
+       %{
+         id: -5,
+         kind: :cancelled,
+         event_us: event_us,
+         reason: reason,
+         certainty: certainty,
+         censoring_boundary_us: censoring(certainty, event_us, started_us)
+       }
+     ]}
+  end
+
+  defp censoring(:not_dispatched, _event_us, _started_us), do: 0
+  defp censoring(_certainty, event_us, started_us), do: max(event_us - started_us, 1)
+
+  defp protocol_reason(reason)
+       when reason in [
+              :conflicting_terminal,
+              :missing_completion,
+              :missing_terminal,
+              :invalid_terminal,
+              :terminal_after_completion,
+              :terminal_result_mismatch
+            ],
+       do: reason
+
+  defp protocol_reason(_reason), do: :invalid_completion
+
+  defp exit_reason(reason) when reason in [:killed, :normal, :noproc, :shutdown], do: reason
+  defp exit_reason({:shutdown, _detail}), do: :shutdown
+  defp exit_reason(_reason), do: :transport_crashed
+
+  @doc """
+  The certainty a deadline close records: the closed gate's, raised to dispatched by a late
+  response or a late failure that proved the send, and to indeterminate by a late failure
+  that could not tell when the gate saw no send.
+  """
+  @spec deadline_certainty(certainty(), {:some, observation()} | :none) :: certainty()
+  def deadline_certainty(gate, late_terminal) do
+    case terminal_certainty(late_terminal) do
+      {:some, :dispatched} -> :dispatched
+      {:some, :indeterminate} -> raise_unsent(gate)
+      _certainty -> gate
+    end
+  end
+
+  defp raise_unsent(:not_dispatched), do: :indeterminate
+  defp raise_unsent(gate), do: gate
+
+  defp terminal_certainty({:some, %{kind: kind}}) when kind in [:response, :invalid_response],
+    do: {:some, :dispatched}
+
+  defp terminal_certainty({:some, %{kind: :transport_failure, certainty: certainty}})
+       when certainty in [:indeterminate, :dispatched],
+       do: {:some, certainty}
+
+  defp terminal_certainty(_terminal), do: :none
+
+  @doc """
+  The observations a commit folds: the transport's terminal with what the closed gate saw of
+  the send. A response stands alone. A failure before dispatch stands when the gate saw no
+  send and otherwise becomes a transport failure of unknown reason at the gate's certainty.
+  """
+  @spec terminal_observations([observation()], gate()) :: [observation()]
+  def terminal_observations([%{kind: kind} = terminal], _gate)
+      when kind in [:response, :invalid_response],
+      do: [terminal]
+
+  def terminal_observations([%{kind: :predispatch_failure} = terminal], %{
+        certainty: :not_dispatched
+      }),
+      do: [terminal]
+
+  def terminal_observations([%{kind: :predispatch_failure, event_us: event_us}], %{
+        certainty: certainty
+      })
+      when certainty in [:indeterminate, :dispatched] do
+    [
+      %{
+        id: -13,
+        kind: :transport_failure,
+        event_us: event_us,
+        reason: :unknown,
+        certainty: certainty
+      }
+    ]
+  end
+
+  def terminal_observations(observations, gate), do: gate_observations(observations, gate)
+
+  @doc """
+  Adds what the closed gate saw of the send to an attempt's observations: its start when the
+  send may have left, and its confirmation when it did, each when the gate stamped it and the
+  attempt has not already observed it.
+  """
+  @spec gate_observations([observation()], gate()) :: [observation()]
+  def gate_observations(observations, gate),
+    do: observations |> gate_started(gate) |> gate_confirmed(gate)
+
+  defp gate_started(observations, %{certainty: certainty, started_at_us: started_us})
+       when certainty in [:indeterminate, :dispatched] and is_integer(started_us) do
+    case observed?(observations, :send_started) do
+      true -> observations
+      false -> [%{id: -1, kind: :send_started, event_us: started_us} | observations]
+    end
+  end
+
+  defp gate_started(observations, _gate), do: observations
+
+  defp gate_confirmed(observations, %{certainty: :dispatched, confirmed_at_us: confirmed_us})
+       when is_integer(confirmed_us) do
+    case observed?(observations, :send_confirmed) do
+      true -> observations
+      false -> [%{id: -2, kind: :send_confirmed, event_us: confirmed_us} | observations]
+    end
+  end
+
+  defp gate_confirmed(observations, _gate), do: observations
+
+  defp observed?(observations, kind),
+    do: :lists.any(fn %{kind: observed} -> observed == kind end, observations)
 end

@@ -57,6 +57,58 @@ source
 |> String.replace(~r/end\z/, bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/request/request_pipeline.ex")
 
+# The owner's private choices, reached the same way. Where the core decides them, the bridge
+# asks the core with a deadline past every input stamp and maps its answer to base's shape.
+owner_source = File.read!("lib/lasso/core/request/request_owner.ex")
+
+owner_bridges =
+  if owner_source =~ "Attempt.completion(" do
+    """
+      def leaf_validate_completion(%AttemptCompletion{} = completion) do
+        case Attempt.completion(
+               1_000_000_000_000_000_000,
+               completion.terminal_candidate,
+               completion.completed_at_us,
+               Attempt.result_kind(completion.result)
+             ) do
+          {:commit, terminal} -> {:ok, terminal}
+          {:fail, reason} -> {:error, reason}
+        end
+      end
+
+      def leaf_deadline_certainty(gate, nil), do: Attempt.deadline_certainty(gate, :none)
+      def leaf_deadline_certainty(gate, late), do: Attempt.deadline_certainty(gate, {:some, late})
+      def leaf_terminal_observations(events, gate), do: Attempt.terminal_observations(events, gate)
+
+      def leaf_protocol_reason(reason) do
+        {:commit, {:error, {:attempt_protocol, bounded}}, _} =
+          Attempt.ending(1, 0, {:protocol, reason})
+
+        bounded
+      end
+
+      def leaf_exit_reason(reason) do
+        {:commit, {:error, {:transport_task_exit, bounded}}, _} =
+          Attempt.ending(1, 0, {:exit, reason})
+
+        bounded
+      end
+    """
+  else
+    """
+      def leaf_validate_completion(completion), do: validate_completion(completion)
+      def leaf_deadline_certainty(gate, late), do: deadline_certainty(gate, late)
+      def leaf_terminal_observations(events, gate), do: terminal_observations(events, gate)
+      def leaf_protocol_reason(reason), do: bounded_protocol_reason(reason)
+      def leaf_exit_reason(reason), do: normalize_exit_reason(reason)
+    """
+  end
+
+owner_source
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, owner_bridges <> "end\n")
+|> Code.compile_string("lib/lasso/core/request/request_owner.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 
