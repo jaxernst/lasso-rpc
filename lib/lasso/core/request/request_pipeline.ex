@@ -177,20 +177,16 @@ defmodule Lasso.RPC.RequestPipeline do
         ExecutionScope.deadline_us(execution_scope)
       )
 
-    result =
-      if MethodConstraints.disallowed?(method) do
-        finalize_error(product_policy_error(), ctx)
-      else
-        execute_open_request(
-          HeadPolicy.initialize(ctx),
-          rpc_request,
-          chain_id,
-          opts,
-          caller_guard
-        )
-      end
+    preparation = %{
+      ctx: ctx,
+      guard: caller_guard,
+      rpc_request: rpc_request,
+      chain_id: chain_id,
+      opts: opts
+    }
 
-    result
+    {:method, method_allowance(method)}
+    |> prepare(preparation)
     |> TransactionConfirmation.confirm(
       execution_scope,
       caller_guard,
@@ -244,43 +240,59 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp execute_open_request(ctx, rpc_request, chain_id, opts, caller_guard) do
-    ctx = capture_routing(ctx)
+  # The core orders the request's preparation; the shell performs each command and answers
+  # with what it found.
+  defp prepare(event, preparation) do
+    command = Facts.ask(&Request.prepare(event, &1), &preparation_fact(&1, &2, preparation))
+    preparation_command(command, preparation)
+  end
 
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case prepare_request(ctx, rpc_request) do
-          {:ok, prepared_request} ->
-            ctx = RequestContext.set_prepared_request(ctx, prepared_request)
+  defp preparation_fact(:request_open, _facts, %{ctx: ctx, guard: caller_guard}),
+    do: request_openness(ctx, caller_guard)
 
-            case request_open(ctx, caller_guard) do
-              :ok ->
-                case validate_provider_override(chain_id, opts, ctx) do
-                  :ok ->
-                    execute_admitted_request(ctx, opts, caller_guard)
+  defp preparation_fact(:pin_scope, _facts, %{ctx: ctx, opts: opts}),
+    do: pin_scope(ctx.routing_capture, opts.provider_override)
 
-                  {:error, jerr} ->
-                    finalize_error(jerr, ctx)
-                end
+  defp preparation_command(:initialize_head, %{ctx: ctx} = preparation),
+    do: prepare(:head_initialized, %{preparation | ctx: HeadPolicy.initialize(ctx)})
 
-              {:error, :caller_abandoned} ->
-                finalize_caller_abandoned(ctx)
+  defp preparation_command(:capture_route, %{ctx: ctx} = preparation),
+    do: prepare(:route_captured, %{preparation | ctx: capture_routing(ctx)})
 
-              {:error, :deadline_exhausted} ->
-                finalize_bounded_error(ctx, :deadline_exhausted)
-            end
+  defp preparation_command(:prepare_payload, %{ctx: ctx, rpc_request: rpc_request} = preparation) do
+    case prepare_request(ctx, rpc_request) do
+      {:ok, prepared_request} ->
+        ctx = RequestContext.set_prepared_request(ctx, prepared_request)
+        prepare({:payload, :ok}, %{preparation | ctx: ctx})
 
-          {:error, reason} ->
-            finalize_prepare_error(reason, ctx)
-        end
-
-      {:error, :caller_abandoned} ->
-        finalize_caller_abandoned(ctx)
-
-      {:error, :deadline_exhausted} ->
-        finalize_bounded_error(ctx, :deadline_exhausted)
+      {:error, reason} ->
+        prepare({:payload, :invalid}, Map.put(preparation, :invalid_payload, reason))
     end
   end
+
+  defp preparation_command(:check_override, %{ctx: ctx, opts: opts} = preparation),
+    do: prepare({:override, provider_override(opts, ctx)}, preparation)
+
+  defp preparation_command(:admit, %{ctx: ctx, opts: opts, guard: caller_guard}),
+    do: execute_admitted_request(ctx, opts, caller_guard)
+
+  defp preparation_command(:refuse_method, %{ctx: ctx}),
+    do: finalize_error(product_policy_error(), ctx)
+
+  defp preparation_command(:refuse_payload, %{ctx: ctx, invalid_payload: reason}),
+    do: finalize_prepare_error(reason, ctx)
+
+  defp preparation_command({:refuse_pin, refusal}, %{ctx: ctx} = preparation),
+    do: finalize_error(pin_error(refusal, preparation), ctx)
+
+  defp preparation_command({:close, :caller_abandoned}, %{ctx: ctx}),
+    do: finalize_caller_abandoned(ctx)
+
+  defp preparation_command({:bounded, reason}, %{ctx: ctx}),
+    do: finalize_bounded_error(ctx, reason)
+
+  defp method_allowance(method),
+    do: if(MethodConstraints.disallowed?(method), do: :disallowed, else: :allowed)
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
@@ -297,40 +309,38 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp capture_routing(ctx), do: ctx
 
-  defp pin_error_message(ctx, provider_id, chain_id, profile) do
-    case pin_error_data(ctx, provider_id, chain_id, profile) do
-      %{reason: "pin_outside_route", route: %{key: key}} ->
-        "Provider '#{provider_id}' is outside the #{key} route on chain #{chain_id}"
+  defp pin_scope({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
+    do: {:only_route, if(provider_id in route.providers, do: :member, else: :outside)}
 
-      %{reason: "provider_reserved"} ->
-        "Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}"
+  defp pin_scope({:ok, _snapshot, %{routing: routing}}, provider_id),
+    do:
+      {:shared_route,
+       if(ChainConfig.Routing.reserved?(routing, provider_id), do: :reserved, else: :open)}
 
-      _ ->
-        "Provider '#{provider_id}' not found"
-    end
-  end
+  defp pin_scope(_capture, _provider_id), do: :uncaptured
 
-  defp pin_error_data(ctx, provider_id, chain_id, profile) do
-    data = %{provider_id: provider_id, chain_id: chain_id, profile: profile}
+  defp pin_error(refusal, %{ctx: ctx, chain_id: chain_id, opts: opts}) do
+    provider_id = opts.provider_override
+    data = %{provider_id: provider_id, chain_id: chain_id, profile: opts.profile}
 
-    case ctx.routing_capture do
-      {:ok, _snapshot, %{route: %{mode: :only} = route} = plan} ->
-        if provider_id in route.providers,
-          do: data,
-          else:
-            Map.merge(data, %{
-              reason: "pin_outside_route",
-              route: RoutingPlan.route_metadata(plan)
-            })
+    {message, data} =
+      case refusal do
+        :outside_route ->
+          {:ok, _snapshot, plan} = ctx.routing_capture
+          route = RoutingPlan.route_metadata(plan)
 
-      {:ok, _snapshot, %{routing: routing}} ->
-        if ChainConfig.Routing.reserved?(routing, provider_id),
-          do: Map.put(data, :reason, "provider_reserved"),
-          else: data
+          {"Provider '#{provider_id}' is outside the #{route.key} route on chain #{chain_id}",
+           Map.merge(data, %{reason: "pin_outside_route", route: route})}
 
-      _ ->
-        data
-    end
+        :reserved ->
+          {"Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}",
+           Map.put(data, :reason, "provider_reserved")}
+
+        :not_found ->
+          {"Provider '#{provider_id}' not found", data}
+      end
+
+    JError.new(-32_602, message, category: :invalid_params, retriable?: false, data: data)
   end
 
   defp routing_selection_options(ctx), do: [captured_selection: ctx.routing_capture]
@@ -343,41 +353,19 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  @spec validate_provider_override(chain_id(), RequestOptions.t(), RequestContext.t()) ::
-          :ok | {:error, JError.t()}
-  defp validate_provider_override(
-         _chain_id,
-         %RequestOptions{
-           captured_channel: channel,
-           request_origin: :system
-         },
+  defp provider_override(
+         %RequestOptions{captured_channel: channel, request_origin: :system},
          _ctx
        )
        when not is_nil(channel),
        do: :ok
 
-  defp validate_provider_override(_chain_id, %RequestOptions{provider_override: nil}, _ctx),
-    do: :ok
+  defp provider_override(%RequestOptions{provider_override: nil}, _ctx), do: :ok
 
-  defp validate_provider_override(
-         chain_id,
-         %RequestOptions{
-           provider_override: provider_id,
-           profile: profile
-         },
-         ctx
-       ) do
+  defp provider_override(%RequestOptions{provider_override: provider_id}, ctx) do
     case Selection.provider(ctx.routing_capture, provider_id) do
-      {:ok, _snapshot, _provider, _instance} ->
-        :ok
-
-      {:error, _} ->
-        {:error,
-         JError.new(-32_602, pin_error_message(ctx, provider_id, chain_id, profile),
-           category: :invalid_params,
-           retriable?: false,
-           data: pin_error_data(ctx, provider_id, chain_id, profile)
-         )}
+      {:ok, _snapshot, _provider, _instance} -> :ok
+      {:error, _} -> :missing
     end
   end
 

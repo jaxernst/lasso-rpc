@@ -531,6 +531,81 @@ defmodule LassoCore.Request do
   def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   def dispatch_rejection(reason), do: {:bounded, reason}
 
+  @typedoc "What the shell tells the request's preparation it found or did."
+  @type preparation_event ::
+          {:method, :allowed | :disallowed}
+          | :head_initialized
+          | :route_captured
+          | {:payload, :ok | :invalid}
+          | {:override, :ok | :missing}
+
+  @typedoc """
+  What the shell does next to prepare the request. `:admit` hands the prepared request to
+  local publication and then the walk.
+  """
+  @type preparation_command ::
+          :initialize_head
+          | :capture_route
+          | :prepare_payload
+          | :check_override
+          | :admit
+          | :refuse_method
+          | :refuse_payload
+          | {:refuse_pin, pin_refusal()}
+          | {:close, :caller_abandoned}
+          | {:bounded, :deadline_exhausted}
+
+  @typedoc """
+  Where a pinned provider the captured route cannot reach stands: in a route that names its
+  providers, a member of it or outside it; in a shared route, reserved for the routes that name
+  it or open; or with no route captured.
+  """
+  @type pin_scope ::
+          {:only_route, :member | :outside} | {:shared_route, :reserved | :open} | :uncaptured
+
+  @type pin_refusal :: :outside_route | :reserved | :not_found
+
+  @doc """
+  One turn of the request's preparation, from the method check through head setup, route
+  capture, the encoded payload and a pinned provider, with the request's openness checked after
+  capture and again after the payload.
+
+  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`) and, for a
+  pinned provider the route cannot reach, `:pin_scope`.
+  """
+  @spec prepare(preparation_event(), Facts.t()) :: preparation_command() | {:read, atom()}
+  def prepare({:method, :allowed}, _facts), do: :initialize_head
+  def prepare({:method, :disallowed}, _facts), do: :refuse_method
+  def prepare(:head_initialized, _facts), do: :capture_route
+  def prepare(:route_captured, facts), do: if_open(:prepare_payload, facts)
+  def prepare({:payload, :ok}, facts), do: if_open(:check_override, facts)
+  def prepare({:payload, :invalid}, _facts), do: :refuse_payload
+  def prepare({:override, :ok}, _facts), do: :admit
+
+  def prepare({:override, :missing}, facts) do
+    case Facts.read(facts, :pin_scope) do
+      {:ok, scope} -> {:refuse_pin, pin_refusal(scope)}
+      asked -> asked
+    end
+  end
+
+  @doc "Why a pinned provider the captured route cannot reach is refused."
+  @spec pin_refusal(pin_scope()) :: pin_refusal()
+  def pin_refusal({:only_route, :outside}), do: :outside_route
+  def pin_refusal({:only_route, :member}), do: :not_found
+  def pin_refusal({:shared_route, :reserved}), do: :reserved
+  def pin_refusal({:shared_route, :open}), do: :not_found
+  def pin_refusal(:uncaptured), do: :not_found
+
+  defp if_open(next, facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :ok} -> next
+      {:ok, :caller_abandoned} -> {:close, :caller_abandoned}
+      {:ok, :deadline_exhausted} -> {:bounded, :deadline_exhausted}
+      asked -> asked
+    end
+  end
+
   @typedoc "What the shell tells the request's walk it found or did."
   @type walk_event ::
           {:selected, :some | :none}

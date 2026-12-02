@@ -358,6 +358,17 @@ Leaf parity runs every analysis entry point over forty-six selector values at ea
 positions for nineteen methods, every pair of log-filter bounds, the trace range method and
 four option sets, and the selector class of every block fact those produce.
 
+**Move 16, preparation order.** `Request.prepare/2` orders a request's preparation: a
+disallowed method is refused before anything else, then the head policy is set up, the route
+captured, openness checked, the payload encoded, openness checked again and a pinned provider
+looked up in the captured route. A pin the route cannot reach is refused with
+`Request.pin_refusal/1`'s reason: outside a route that names its providers, reserved for the
+routes that name it, or not found. The shell keeps the method table, the head policy's setup,
+the capture, the encoding with its fallback encoder (bytes stay in the shell) and the lookup,
+and renders each refusal. The effective timeout needs no move: the shell supplies the method
+timeout, and `Budget.new/4` and `Budget.cap_deadline/2` already take the earlier of it and the
+caller's deadline.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on
