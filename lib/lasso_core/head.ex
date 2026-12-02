@@ -1,11 +1,14 @@
 defmodule LassoCore.Head do
   @moduledoc """
-  Local head judgement: which requests acquire a recent block, how old a head may be, which
-  height a retry pins, and whether a provider's header is eligible against the request's
-  target and floor. Heights are block numbers. Block timestamps are Unix seconds and the
+  Head judgement: which requests acquire a recent block, how a fleet publication admits them,
+  whether a fetched block is the published one, how old a head may be, which height a retry
+  pins, and whether a provider's header is eligible against the request's target and floor.
+  Heights are block numbers. Block timestamps are Unix seconds and the
   clock they are judged against is Unix milliseconds, the domain block timestamps use, not a
   request-relative time. Floor storage and its atomic advance stay with the shell.
   """
+
+  alias LassoCore.Facts
 
   @future_tolerance_ms 15_000
   @default_block_time_ms 12_000
@@ -14,12 +17,71 @@ defmodule LassoCore.Head do
   @type reason ::
           :target_mismatch | :head_regression | :head_in_future | :head_too_old
 
-  @doc "Whether a request acquires the latest block: a block number, or the latest block by number."
+  @typedoc "What an acquiring request asks for: the block number, or the latest block in full or as a header."
+  @type acquisition :: :block_number | {:latest_block, :full | :header}
+
+  @typedoc "A fleet publication's grant as the shell read it, carrying the grant it read."
+  @type grant(grant) :: {:granted, grant} | {:refused, term()} | :unmanaged
+
+  @typedoc """
+  How publication admits a request: continue to ordinary routing, fetch the published block,
+  serve the published number or header locally, close for the caller, or refuse with a reason.
+  """
+  @type admission ::
+          :continue
+          | :fetch_published
+          | {:serve_published, :number | :header}
+          | {:close, :caller_abandoned | :deadline_exhausted}
+          | {:refuse, term()}
+
+  @doc "What a request acquires: a block number, or the latest block by number."
+  @spec acquisition(term(), term()) :: {:some, acquisition()} | :none
+  def acquisition("eth_blockNumber", []), do: {:some, :block_number}
+  def acquisition("eth_getBlockByNumber", ["latest", true]), do: {:some, {:latest_block, :full}}
+
+  def acquisition("eth_getBlockByNumber", ["latest", false]),
+    do: {:some, {:latest_block, :header}}
+
+  def acquisition(_method, _params), do: :none
+
+  @doc "Whether a request acquires the latest block."
   @spec acquisition?(term(), term()) :: boolean()
-  def acquisition?("eth_blockNumber", []), do: true
-  def acquisition?("eth_getBlockByNumber", ["latest", true]), do: true
-  def acquisition?("eth_getBlockByNumber", ["latest", false]), do: true
-  def acquisition?(_method, _params), do: false
+  def acquisition?(method, params), do: acquires?(acquisition(method, params))
+
+  @doc "What a request acquires under head policy: only client requests acquire."
+  @spec protected(:client | :system, term(), term()) :: {:some, acquisition()} | :none
+  def protected(:client, method, params), do: acquisition(method, params)
+  def protected(_origin, _method, _params), do: :none
+
+  @doc """
+  How a fleet publication admits a protected request. It reads the publication's `:grant`
+  first; only an unmanaged publication reads `:policy_mode` (`:global` or `:other`), and a
+  request already under global policy is refused until the publication returns. A granted
+  request serves the published number or header locally and fetches a full block.
+  """
+  @spec admit({:some, acquisition()} | :none, Facts.t()) :: admission() | {:read, atom()}
+  def admit(:none, _facts), do: :continue
+
+  def admit({:some, acquisition}, facts) do
+    case Facts.read(facts, :grant) do
+      {:ok, {:granted, _grant}} -> published(acquisition)
+      {:ok, {:refused, :caller_abandoned}} -> {:close, :caller_abandoned}
+      {:ok, {:refused, :deadline_exhausted}} -> {:close, :deadline_exhausted}
+      {:ok, {:refused, reason}} -> {:refuse, reason}
+      {:ok, :unmanaged} -> unmanaged(facts)
+      asked -> asked
+    end
+  end
+
+  @doc """
+  Whether a fetched block is the published one: the same height, a hash that matches once
+  lowercased (`:none` when the block's hash is not a string) and every transaction an object.
+  """
+  @spec published?(integer(), {:some, String.t()} | :none, term(), term(), term()) :: boolean()
+  def published?(height, hash, transactions, published_height, published_hash) do
+    same_height?(height, published_height) and same_hash?(hash, published_hash) and
+      objects?(transactions)
+  end
 
   @doc """
   The oldest head the chain accepts: four block times, at least a minute. A chain without a
@@ -82,6 +144,31 @@ defmodule LassoCore.Head do
   def reason_text(:block_hash_changed), do: "block_hash_changed"
   def reason_text(:floor_unavailable), do: "floor_unavailable"
   def reason_text(_reason), do: "invalid_head_response"
+
+  defp acquires?({:some, _acquisition}), do: true
+  defp acquires?(:none), do: false
+
+  defp published(:block_number), do: {:serve_published, :number}
+  defp published({:latest_block, :header}), do: {:serve_published, :header}
+  defp published({:latest_block, :full}), do: :fetch_published
+
+  defp unmanaged(facts) do
+    case Facts.read(facts, :policy_mode) do
+      {:ok, :global} -> {:refuse, :publication_pending}
+      {:ok, :other} -> :continue
+      asked -> asked
+    end
+  end
+
+  # Heights compare by value, so an integer matches an equal float.
+  defp same_height?(height, published_height), do: height == published_height
+
+  defp same_hash?({:some, hash}, hash), do: true
+  defp same_hash?(_hash, _published_hash), do: false
+
+  defp objects?([]), do: true
+  defp objects?([transaction | rest]) when is_map(transaction), do: objects?(rest)
+  defp objects?(_transactions), do: false
 
   defp at_target?(_height, :none), do: true
   defp at_target?(height, {:some, height}), do: true

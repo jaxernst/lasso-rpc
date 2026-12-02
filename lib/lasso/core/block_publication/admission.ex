@@ -3,36 +3,66 @@ defmodule Lasso.BlockPublication.Admission do
   alias Lasso.BlockPublication.{Gate, Handoff}
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.JSONRPC.{Error, Quantity}
-  alias Lasso.RPC.{HeadPolicy, PreparedRequest, RequestContext}
+  alias Lasso.RPC.{Facts, PreparedRequest, RequestContext}
   alias Lasso.RPC.Response.Success
+  alias LassoCore.Head
 
   @spec choose(RequestContext.t(), ExecutionScope.CallerGuard.t() | nil) ::
           {:continue, RequestContext.t()}
           | {:ok, Success.t(), RequestContext.t()}
           | {:error, Error.t() | :caller_abandoned | :deadline_exhausted, RequestContext.t()}
   def choose(ctx, caller_guard \\ nil) do
-    if protected_method?(ctx) do
-      key = {ctx.opts.profile, ctx.chain_id}
+    key = {ctx.opts.profile, ctx.chain_id}
+    protected = protected(ctx)
 
-      case read_grant(key, ctx, caller_guard) do
-        {:ok, grant} ->
-          choose_grant(ctx, key, grant)
+    {admission, facts} =
+      Facts.collect(&Head.admit(protected, &1), &admission_fact(&1, &2, key, ctx, caller_guard))
 
-        {:error, reason} when reason in [:caller_abandoned, :deadline_exhausted] ->
-          {:error, reason, ctx}
+    admitted(admission, facts, key, ctx)
+  end
 
-        {:error, reason} ->
-          {:error, error(reason), ctx}
-
-        :unmanaged ->
-          if match?(%{mode: "global"}, ctx.head_policy),
-            do: {:error, error(:publication_pending), ctx},
-            else: {:continue, ctx}
-      end
-    else
-      {:continue, ctx}
+  defp admission_fact(:grant, _facts, key, ctx, caller_guard) do
+    case read_grant(key, ctx, caller_guard) do
+      {:ok, grant} -> {:granted, grant}
+      {:error, reason} -> {:refused, reason}
+      :unmanaged -> :unmanaged
     end
   end
+
+  defp admission_fact(:policy_mode, _facts, _key, %{head_policy: %{mode: "global"}}, _guard),
+    do: :global
+
+  defp admission_fact(:policy_mode, _facts, _key, _ctx, _guard), do: :other
+
+  defp admitted(:continue, _facts, _key, ctx), do: {:continue, ctx}
+  defp admitted({:close, reason}, _facts, _key, ctx), do: {:error, reason, ctx}
+  defp admitted({:refuse, reason}, _facts, _key, ctx), do: {:error, error(reason), ctx}
+
+  defp admitted(:fetch_published, %{grant: {:granted, grant}}, key, ctx),
+    do: {:continue, granted(ctx, key, grant)}
+
+  defp admitted({:serve_published, shape}, %{grant: {:granted, grant}}, key, ctx) do
+    ctx = granted(ctx, key, grant)
+    id = ctx.rpc_request["id"]
+
+    response = %Success{
+      id: id,
+      jsonrpc: "2.0",
+      raw_bytes:
+        IO.iodata_to_binary([
+          ~s({"jsonrpc":"2.0","id":),
+          Jason.encode!(id),
+          ",\"result\":",
+          published_json(shape, grant),
+          "}"
+        ])
+    }
+
+    {:ok, response, ctx}
+  end
+
+  defp published_json(:number, grant), do: grant.number_json
+  defp published_json(:header, grant), do: grant.header_json
 
   defp read_grant(key, ctx, caller_guard) do
     case Gate.read(key) do
@@ -48,7 +78,7 @@ defmodule Lasso.BlockPublication.Admission do
     end
   end
 
-  defp choose_grant(ctx, key, grant) do
+  defp granted(ctx, key, grant) do
     evidence = %{
       policy: "global",
       scope: "profile_chain_fleet",
@@ -65,7 +95,7 @@ defmodule Lasso.BlockPublication.Admission do
       canonicality: "provider_observed"
     }
 
-    ctx = %{
+    %{
       ctx
       | head_policy: %{
           key: key,
@@ -75,28 +105,6 @@ defmodule Lasso.BlockPublication.Admission do
           last_error: nil
         }
     }
-
-    if ctx.method == "eth_getBlockByNumber" and Enum.at(ctx.params, 1) == true do
-      {:continue, ctx}
-    else
-      json = if ctx.method == "eth_blockNumber", do: grant.number_json, else: grant.header_json
-      id = ctx.rpc_request["id"]
-
-      response = %Success{
-        id: id,
-        jsonrpc: "2.0",
-        raw_bytes:
-          IO.iodata_to_binary([
-            ~s({"jsonrpc":"2.0","id":),
-            Jason.encode!(id),
-            ",\"result\":",
-            json,
-            "}"
-          ])
-      }
-
-      {:ok, response, ctx}
-    end
   end
 
   @spec selection_request(RequestContext.t()) :: {String.t(), list()}
@@ -119,10 +127,7 @@ defmodule Lasso.BlockPublication.Admission do
     with {:ok, %{"number" => number, "hash" => hash, "transactions" => txs}} <-
            Success.decode_result(response),
          {:ok, height} <- Quantity.decode(number),
-         true <-
-           height == block["height"] and is_binary(hash) and
-             String.downcase(hash) == block["hash"],
-         true <- is_list(txs) and Enum.all?(txs, &is_map/1) do
+         true <- Head.published?(height, lowered(hash), txs, block["height"], block["hash"]) do
       {:ok, response, ctx}
     else
       _ ->
@@ -133,11 +138,13 @@ defmodule Lasso.BlockPublication.Admission do
 
   @spec guarded?(RequestContext.t()) :: boolean()
   def guarded?(ctx) do
-    protected_method?(ctx) and Gate.read({ctx.opts.profile, ctx.chain_id}) != :unmanaged
+    protected(ctx) != :none and Gate.read({ctx.opts.profile, ctx.chain_id}) != :unmanaged
   end
 
-  defp protected_method?(ctx),
-    do: ctx.opts.request_origin == :client and HeadPolicy.acquisition?(ctx.method, ctx.params)
+  defp protected(ctx), do: Head.protected(ctx.opts.request_origin, ctx.method, ctx.params)
+
+  defp lowered(hash) when is_binary(hash), do: {:some, String.downcase(hash)}
+  defp lowered(_hash), do: :none
 
   @spec error(atom()) :: Error.t()
   def error(reason) do

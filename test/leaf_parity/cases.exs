@@ -15,6 +15,7 @@ defmodule LeafParity.Cases do
     TransactionOutcome
   }
 
+  alias Lasso.BlockPublication.Admission
   alias Lasso.Core.Request.RequestOwner
   alias Lasso.Core.Request.RequestOwner.AttemptCompletion
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamResponse}
@@ -1437,8 +1438,47 @@ defmodule LeafParity.Cases do
        for(r <- [nil, %{height: 99}, %{height: 100}, %{height: 105}], do: {r, 100}),
        fn {r, h} -> HeadPolicy.leaf_recovery_gap(r, h) end},
       {{HeadPolicy, :leaf_max_age, 1}, [nil, 0, -1, 1, 2_000, 12_000, 15_000, 20_000, 1.5, "x"],
-       &HeadPolicy.leaf_max_age/1}
+       &HeadPolicy.leaf_max_age/1},
+      {{Admission, :accept, 2}, published_blocks(),
+       fn {raw, block} -> leaf_accept(raw, block) end}
     ]
+  end
+
+  # Fetched blocks at, above and below the published height, with the published hash in either
+  # case, another hash and none, full and hashed transactions, and malformed results, against
+  # published blocks with an integer, float or missing height and a missing hash.
+  defp published_blocks do
+    hash = "0x" <> String.duplicate("ab", 32)
+    txs = [[], [%{"hash" => "0x1"}], [%{}, %{}], ["0x1"], [%{}, "0x1"], nil, %{}]
+
+    results =
+      for(
+        number <- ["0x64", "0x65", "0x63", "0x064", 100, nil],
+        h <- [hash, String.upcase(hash), "0x" <> String.duplicate("cd", 32), nil, 5],
+        t <- txs,
+        do: %{"number" => number, "hash" => h, "transactions" => t}
+      ) ++
+        [%{"number" => "0x64", "hash" => hash}, nil, [], "0x64"]
+
+    raws =
+      Enum.map(results, &Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "result" => &1})) ++
+        [~s({"jsonrpc":"2.0","id":1}), "{", ""]
+
+    blocks = [
+      %{"height" => 100, "hash" => hash},
+      %{"height" => 100.0, "hash" => hash},
+      %{"height" => 100},
+      %{"hash" => hash}
+    ]
+
+    for raw <- raws, block <- blocks, do: {raw, block}
+  end
+
+  defp leaf_accept(raw, block) do
+    Admission.accept(
+      %Lasso.RPC.Response.Success{id: 1, jsonrpc: "2.0", raw_bytes: raw},
+      %{head_policy: %{grant: %{block: block}, last_error: nil}}
+    )
   end
 
   # Every batch of up to four routes, each a head class with or without a learned deferral, and

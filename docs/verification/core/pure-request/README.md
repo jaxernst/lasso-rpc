@@ -406,6 +406,25 @@ parity compares the gating, the fallback and the re-gate decision with base's in
 candidates with every transport set and gate state, every protocol and switch, each
 requirement and exclusion, in each listing mode.
 
+`LassoCore.Request.source/4` chooses where a request's channels come from: the channel a
+system request captured, a ranked selection, or a pinned provider alone or followed by a
+selection that excludes it. The pipeline builds the reads behind each source. Base made the
+choice in private function heads that return closures, so it has no leaf case; the suite and
+the differential cover it.
+
+**Move 18, head acquisition.** `LassoCore.Head` says what an acquiring request asks for (the
+block number, or the latest block in full or as a header) and that only client requests are
+protected. Publication admission asks two typed questions in base's order: the publication's
+grant, and only when the publication is unmanaged, whether the request already runs under
+global policy. A grant serves the published number or header locally and fetches a full
+block; a refusal for an abandoned caller or an exhausted deadline closes the request, and any
+other refusal or a pending publication refuses it. Whether a fetched block is the published
+one (the same height compared by value, the hash once lowercased, every transaction an
+object) is a core predicate. The shell keeps the grant read and the handoff wait, the
+evidence, the response bytes and the block decoding. Leaf parity compares the published-block
+check with base over fetched blocks at, above and below the published height, with the hash
+in either case, another hash or none, full or hashed transactions and malformed results.
+
 ### C4: gate close
 
 15. A test-only second shell drives `step` over scripted upstreams with no branch on

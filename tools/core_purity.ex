@@ -151,6 +151,7 @@ defmodule LassoCore.Purity do
     {:erlang, :max, 2},
     {:erlang, :min, 2},
     {:erlang, :is_binary, 1},
+    {:erlang, :is_tuple, 1},
     {:erlang, :byte_size, 1},
     {:erlang, :binary_part, 3},
     {:erlang, :binary_to_integer, 1},
