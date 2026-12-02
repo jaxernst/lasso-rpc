@@ -56,8 +56,10 @@ compiled modules:
 | `LassoCore.Recovery` | `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `:lists.search/2`, record accessors |
 | `LassoCore.ErrorChoice`, `LassoCore.Attempt.Http`, `LassoCore.Attempt.Websocket` | `:lists.member/2` |
 | `LassoCore.Request` | `Map.get/3` |
+| `LassoCore.Breaker` | `Map.get/3`, `Map.fetch!/2` |
+| `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2` |
 | `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
-| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply` | record accessors or nothing |
+| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head` | record accessors or nothing |
 
 The string, regular expression and binary functions are there because classification reads
 upstream error text and `MethodKind` decodes signed transaction bytes. A probe that calls
@@ -321,6 +323,25 @@ upstream's completion stamp. Every decision after an attempt reads a fresh sampl
 [sampling table](#sampling-table)), so a carried stamp would have no reader. Answering those
 decisions from the stamp instead would change when a request counts as past its deadline, so
 that waits for a ruling.
+
+**Move 14 as landed.** `LassoCore.Breaker` holds the breaker's transition rules: which
+retriable failures count against it (a breaker shared across profiles counts only
+provider-wide ones), what a success or a counted failure does in each phase, the open and
+reopen delays and the jitter bound. The breaker process keeps its clock, timers, the jitter
+draw over the core's bound, leases, the control ring and the snapshot, and admission's order
+(deadline, open and not yet eligible, busy probe, clean closed, probation) stays with the lease
+it takes. `LassoCore.Head` holds the local head judgement: which requests acquire a block, the
+age limit, the retry target, the preferred recovered height and the ordered header checks. It
+judges against wall-clock milliseconds, the domain block timestamps use; the floor table, its
+atomic advance and the hash format check stay in the shell. `LassoCore.Rank` holds a batch's
+precedence by head class and learned deferral as a named list of buckets, and sibling-last
+promotion over the vendor group and band the shell reads for each item. The strategy orders
+(priority and load-balanced) stay in `CandidateCursor` until selection moves, because they need
+a stable sort by key the core does not have yet.
+
+Leaf parity covers the head checks at every boundary, every precedence batch and every
+sibling-last run of up to four items. The breaker has no leaf case: its transitions run inside
+the process with its timers and tables, so the breaker tests and the differential cover them.
 
 ### C4: gate close
 
