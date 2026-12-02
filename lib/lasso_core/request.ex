@@ -504,6 +504,119 @@ defmodule LassoCore.Request do
   def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   def dispatch_rejection(reason), do: {:bounded, reason}
 
+  @typedoc "What the shell tells the candidate walk it found or did."
+  @type walk_event ::
+          :next
+          | :popped
+          | {:popped_none, :some | :none}
+          | {:params, :ok | :rejected}
+          | {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
+          | {:identity, :ok | :rejected}
+          | {:reserved, :ok | {:error, atom()}}
+          | {:activated, :ok | {:stale, route()}}
+
+  @typedoc """
+  What the shell does next on the candidate walk. `:pass_over` and `:walk_on` both move to the
+  rest of the candidates; the first keeps the current one among those passed over for their
+  parameters, the second forgets every candidate passed over so far.
+  """
+  @type walk_command ::
+          :pop
+          | {:close, :caller_abandoned | :deadline_exhausted}
+          | :retry_passed_over
+          | :exhaust
+          | :demote
+          | :validate_params
+          | :pass_over
+          | :walk_on
+          | :admit_breaker
+          | :check_identity
+          | :reserve
+          | :activate
+          | :send
+          | :exhaust_dispatch
+          | {:bounded, atom()}
+
+  @type breaker_refusal ::
+          :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
+
+  @doc """
+  One turn of the candidate walk: the request after `event` and what the shell does next.
+
+  Facts: `:request_open` (`:open`, `:caller_abandoned` or `:deadline_exhausted`), the candidate
+  turn's facts, and `:now_us` when a candidate is admitted against the budget.
+  """
+  @spec step(t(), walk_event(), Facts.t()) :: {t(), walk_command()} | {:read, atom()}
+  def step(request, :next, facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :open} -> {request, :pop}
+      {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
+      {:ok, :deadline_exhausted} -> {request, {:close, :deadline_exhausted}}
+      asked -> asked
+    end
+  end
+
+  def step(request, {:popped_none, passed_over}, _facts) do
+    case no_candidate(request, passed_over) do
+      :retry_param_rejected -> {%{request | bypass_param_limits: true}, :retry_passed_over}
+      :exhausted -> {request, :exhaust}
+    end
+  end
+
+  def step(request, :popped, facts) do
+    case candidate_turn(request, facts) do
+      :admit_unchecked -> admit(request, :admit_breaker, facts)
+      :admit -> admit(request, :validate_params, facts)
+      :demote -> {request, :demote}
+      asked -> asked
+    end
+  end
+
+  def step(request, {:params, :ok}, _facts), do: {request, :admit_breaker}
+
+  def step(request, {:params, :rejected}, _facts),
+    do: {skip_candidate(request, :none), :pass_over}
+
+  def step(request, {:breaker, :admitted}, _facts), do: {request, :check_identity}
+
+  def step(request, {:breaker, :unidentified}, _facts),
+    do: {skip_candidate(request, :none), :walk_on}
+
+  def step(request, {:breaker, {:rejected, reason}}, _facts),
+    do: {skip_candidate(request, {:some, breaker_rejection(reason)}), :walk_on}
+
+  def step(request, {:identity, :ok}, _facts), do: {request, :reserve}
+
+  def step(request, {:identity, :rejected}, _facts),
+    do: {skip_candidate(request, {:some, :chain_identity_rejected}), :walk_on}
+
+  def step(request, {:reserved, :ok}, _facts), do: {request, :activate}
+
+  def step(request, {:reserved, {:error, reason}}, _facts) do
+    case dispatch_rejection(reason) do
+      :next_candidate -> {request, :walk_on}
+      :profile_exhausted -> {%{request | terminal_reason: reason}, :exhaust_dispatch}
+      {:bounded, reason} -> {%{request | terminal_reason: reason}, {:bounded, reason}}
+    end
+  end
+
+  def step(request, {:activated, :ok}, _facts), do: {request, :send}
+
+  def step(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}, _facts) do
+    budget = Budget.release_dispatch(budget, instance_id, transport)
+    {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}), :walk_on}
+  end
+
+  defp admit(%{budget: budget} = request, next, facts) do
+    case Facts.read(facts, :now_us) do
+      {:ok, now_us} -> admitted(request, Budget.admit_candidate(budget, now_us), next)
+      asked -> asked
+    end
+  end
+
+  defp admitted(request, {:ok, budget}, next), do: {%{request | budget: budget}, next}
+  defp admitted(request, {:error, reason}, _next), do: {request, {:bounded, reason}}
+
   @doc """
   The steps the shell performs once an attempt has ended, in order: retire an error a send's
   routing policy kept, qualify the answer, report it to the breaker, request a probe, project
