@@ -421,47 +421,10 @@ defmodule Lasso.RPC.RequestPipeline do
         selected: selected
       )
 
-    execute_selected(selected, remaining, ctx, caller_guard, source)
-  end
-
-  defp execute_selected(selected, remaining, ctx, caller_guard, candidates) do
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case selected do
-          nil ->
-            handle_no_channels(
-              ctx,
-              selection_exhaustion_reason(candidates),
-              if(match?(%CandidateCursor{}, remaining), do: remaining, else: candidates)
-            )
-
-          %Channel{} = channel ->
-            ctx = RequestContext.mark_upstream_start(ctx)
-            result = attempt_channels({channel, remaining}, ctx, [], caller_guard)
-            StaleHedge.maybe_start(remaining, result)
-            result
-        end
-
-      {:error, :caller_abandoned} ->
-        finalize_caller_abandoned(ctx)
-
-      {:error, :deadline_exhausted} ->
-        result = finalize_bounded_error(ctx, :deadline_exhausted)
-
-        case result do
-          {:error, _, %{selected_provider: nil}} when is_nil(selected) ->
-            Exhaustion.log_failure(
-              ctx,
-              if(match?(%CandidateCursor{}, remaining), do: remaining, else: candidates),
-              :deadline_exhausted
-            )
-
-          _ ->
-            :ok
-        end
-
-        result
-    end
+    walk(
+      {:selected, picked(selected)},
+      new_walk({selected, remaining}, ctx, caller_guard, source)
+    )
   end
 
   @spec get_channels_from_source(channel_source(), RequestContext.t()) :: selection_source()
@@ -557,20 +520,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp captured_block_options(_ctx), do: []
 
-  @spec attempt_channels(
-          candidates() | {Channel.t(), candidates()},
-          RequestContext.t(),
-          [Channel.t()],
-          ExecutionScope.CallerGuard.t() | nil
-        ) :: result()
-  defp attempt_channels(source, ctx, passed_over, caller_guard),
-    do: walk(:next, new_walk(source, ctx, passed_over, caller_guard))
+  defp picked(nil), do: :none
+  defp picked(%Channel{}), do: :some
 
-  defp new_walk(source, ctx, passed_over, caller_guard) do
+  defp new_walk(source, ctx, caller_guard, selection) do
     %{
       source: source,
+      selection: selection,
       ctx: ctx,
-      passed_over: passed_over,
+      passed_over: [],
       guard: caller_guard,
       channel: nil,
       rest: nil,
@@ -582,7 +540,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  # The core decides each turn of the candidate walk; the shell performs the command and
+  # The core decides each turn of the request's walk; the shell performs the command and
   # answers with what it found.
   defp walk(event, %{ctx: ctx} = walk) do
     {request, command} =
@@ -613,6 +571,27 @@ defmodule Lasso.RPC.RequestPipeline do
     do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
 
   defp walk_fact(key, _facts, %{attempt: attempt, ctx: ctx}), do: attempt_fact(key, attempt, ctx)
+
+  defp walk_command(:start_upstream, %{source: {_channel, remaining}, ctx: ctx} = walk) do
+    result = walk(:next, %{walk | ctx: RequestContext.mark_upstream_start(ctx)})
+    StaleHedge.maybe_start(remaining, result)
+    result
+  end
+
+  defp walk_command(:no_channels, %{selection: candidates, source: {nil, remaining}} = walk) do
+    handle_no_channels(
+      walk.ctx,
+      selection_exhaustion_reason(candidates),
+      exhausted_selection(remaining, candidates)
+    )
+  end
+
+  defp walk_command({:selection_bounded, picked}, %{selection: candidates} = walk) do
+    %{source: {_selected, remaining}, ctx: ctx} = walk
+    result = finalize_bounded_error(ctx, :deadline_exhausted)
+    log_selection_deadline(picked, result, ctx, exhausted_selection(remaining, candidates))
+    result
+  end
 
   defp walk_command(:pop, walk), do: pop(walk)
 
@@ -937,6 +916,14 @@ defmodule Lasso.RPC.RequestPipeline do
     do: finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
 
   defp walk_command({:bounded, reason}, %{ctx: ctx}), do: finalize_bounded_error(ctx, reason)
+
+  defp exhausted_selection(%CandidateCursor{} = cursor, _candidates), do: cursor
+  defp exhausted_selection(_remaining, candidates), do: candidates
+
+  defp log_selection_deadline(:none, {:error, _, %{selected_provider: nil}}, ctx, source),
+    do: Exhaustion.log_failure(ctx, source, :deadline_exhausted)
+
+  defp log_selection_deadline(_picked, _result, _ctx, _source), do: :ok
 
   defp pop(%{source: {%Channel{} = channel, rest}, ctx: ctx} = walk),
     do: popped(channel, rest, track_materialized_candidate(ctx, channel), walk)

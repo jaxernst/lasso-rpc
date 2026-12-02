@@ -504,9 +504,10 @@ defmodule LassoCore.Request do
   def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   def dispatch_rejection(reason), do: {:bounded, reason}
 
-  @typedoc "What the shell tells the candidate walk it found or did."
+  @typedoc "What the shell tells the request's walk it found or did."
   @type walk_event ::
-          :next
+          {:selected, :some | :none}
+          | :next
           | :popped
           | {:popped_none, :some | :none}
           | {:params, :ok | :rejected}
@@ -522,12 +523,15 @@ defmodule LassoCore.Request do
           | :missing_declined
 
   @typedoc """
-  What the shell does next on the candidate walk. `:pass_over` and `:walk_on` both move to the
+  What the shell does next on the request's walk. `:pass_over` and `:walk_on` both move to the
   rest of the candidates; the first keeps the current one among those passed over for their
   parameters, the second forgets every candidate passed over so far.
   """
   @type walk_command ::
-          :pop
+          :start_upstream
+          | :no_channels
+          | {:selection_bounded, :some | :none}
+          | :pop
           | {:close, :caller_abandoned}
           | :retry_passed_over
           | :exhaust
@@ -564,12 +568,26 @@ defmodule LassoCore.Request do
           :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
 
   @doc """
-  One turn of the candidate walk: the request after `event` and what the shell does next.
+  One turn of the request's walk, from the selection's first candidate through each attempt's
+  verdict, its fallback or claim, and a served or recovered answer: the request after `event`
+  and what the shell does next.
 
   Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`), the candidate
-  turn's facts, and `:now_us` when a candidate is admitted against the budget.
+  turn's facts, `:now_us` when a candidate, claim or recovery is admitted against the budget,
+  `:recovering?` when the request may end while it holds a missing answer, `:caller_open?`
+  before that answer is returned, `:null_result?` for an alternate's served answer, and the
+  facts of `after_attempt/3`, `exhausted_fallback/3` and `Recovery.denial/2`.
   """
   @spec step(t(), walk_event(), Facts.t()) :: {t(), walk_command()} | {:read, atom()}
+  def step(request, {:selected, picked}, facts) do
+    case Facts.read(facts, :request_open) do
+      {:ok, :ok} -> selected(request, picked)
+      {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
+      {:ok, :deadline_exhausted} -> {request, {:selection_bounded, picked}}
+      asked -> asked
+    end
+  end
+
   def step(request, :next, facts) do
     case Facts.read(facts, :request_open) do
       {:ok, :ok} -> {request, :pop}
@@ -736,6 +754,9 @@ defmodule LassoCore.Request do
       asked -> asked
     end
   end
+
+  defp selected(request, :some), do: {request, :start_upstream}
+  defp selected(request, :none), do: {request, :no_channels}
 
   defp admit(%{budget: budget} = request, next, facts) do
     case Facts.read(facts, :now_us) do
