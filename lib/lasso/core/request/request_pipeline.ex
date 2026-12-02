@@ -421,11 +421,20 @@ defmodule Lasso.RPC.RequestPipeline do
   defp retain_learning_decision(existing, decision),
     do: LearningDecision.retain(existing, decision)
 
-  # Builds a function that returns channels to try, unifying override vs normal selection
-  # Params are extracted from RequestContext - no need to pass separately (prevents closure footgun)
+  # Builds a function that returns channels to try. Params are read from the RequestContext the
+  # function receives rather than captured here.
   @spec build_channel_source(RequestOptions.t()) :: channel_source()
-  defp build_channel_source(%RequestOptions{captured_channel: channel, request_origin: :system})
-       when not is_nil(channel) do
+  defp build_channel_source(%RequestOptions{} = opts) do
+    opts.request_origin
+    |> Request.source(
+      presence(opts.captured_channel),
+      presence(opts.provider_override),
+      opts.failover_on_override not in [nil, false]
+    )
+    |> channel_source(opts)
+  end
+
+  defp channel_source(:captured, %RequestOptions{captured_channel: channel}) do
     fn _ctx ->
       case channel do
         %Channel{} -> [channel]
@@ -434,7 +443,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp build_channel_source(%RequestOptions{provider_override: nil, profile: profile} = opts) do
+  defp channel_source(:selection, %RequestOptions{profile: profile} = opts) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
       {method, params} = HeadPolicy.selection_request(ctx)
 
@@ -459,7 +468,8 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp build_channel_source(
+  defp channel_source(
+         {:pinned, failover},
          %RequestOptions{provider_override: provider_id, profile: profile} = opts
        ) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
@@ -474,30 +484,32 @@ defmodule Lasso.RPC.RequestPipeline do
           ctx.routing_capture
         )
 
-      if opts.failover_on_override do
-        failover_channels =
-          Selection.select_channels(
-            profile,
-            chain_id,
-            method,
-            routing_selection_options(ctx) ++
-              captured_block_options(ctx) ++
-              [
-                strategy: opts.strategy,
-                transport: :both,
-                exclude: [provider_id],
-                request_origin: opts.request_origin,
-                limit: @max_channel_candidates,
-                attempted_instances:
-                  Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
-                deadline_us: deadline_us,
-                params: params
-              ]
-          )
+      case failover do
+        :with_failover ->
+          failover_channels =
+            Selection.select_channels(
+              profile,
+              chain_id,
+              method,
+              routing_selection_options(ctx) ++
+                captured_block_options(ctx) ++
+                [
+                  strategy: opts.strategy,
+                  transport: :both,
+                  exclude: [provider_id],
+                  request_origin: opts.request_origin,
+                  limit: @max_channel_candidates,
+                  attempted_instances:
+                    Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
+                  deadline_us: deadline_us,
+                  params: params
+                ]
+            )
 
-        primary_channels ++ failover_channels
-      else
-        primary_channels
+          primary_channels ++ failover_channels
+
+        :alone ->
+          primary_channels
       end
     end
   end
@@ -507,6 +519,9 @@ defmodule Lasso.RPC.RequestPipeline do
     do: [block_facts: facts]
 
   defp captured_block_options(_ctx), do: []
+
+  defp presence(nil), do: :none
+  defp presence(_value), do: :some
 
   defp picked(nil), do: :none
   defp picked(%Channel{}), do: :some

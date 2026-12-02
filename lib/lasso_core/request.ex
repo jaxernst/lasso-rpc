@@ -597,6 +597,22 @@ defmodule LassoCore.Request do
   def pin_refusal({:shared_route, :open}), do: :not_found
   def pin_refusal(:uncaptured), do: :not_found
 
+  @typedoc """
+  Where a request's channels come from: the channel a system request captured, a ranked
+  selection, or a pinned provider, alone or followed by a selection that excludes it.
+  """
+  @type source :: :captured | :selection | {:pinned, :with_failover | :alone}
+
+  @doc """
+  Chooses a request's channel source from its origin, whether it captured a channel, whether it
+  pins a provider and whether a pin fails over. A captured channel serves only system requests.
+  """
+  @spec source(:client | :system, :some | :none, :some | :none, boolean()) :: source()
+  def source(:system, :some, _pinned, _failover), do: :captured
+  def source(_origin, _captured, :none, _failover), do: :selection
+  def source(_origin, _captured, :some, true), do: {:pinned, :with_failover}
+  def source(_origin, _captured, :some, false), do: {:pinned, :alone}
+
   defp if_open(next, facts) do
     case Facts.read(facts, :request_open) do
       {:ok, :ok} -> next
