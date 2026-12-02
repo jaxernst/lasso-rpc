@@ -54,8 +54,10 @@ compiled modules:
 | `LassoCore.Classify.Transaction` | `:lists.any/2`, `:lists.member/2`, `:lists.search/2`, `Kernel.=~/2`, `Regex.compile!/2`, `Regex.match?/2`, `String.contains?/2`, `String.downcase/1` |
 | `LassoCore.Classify.RetryAfter` | `Map.get/2`, `Regex.compile!/2`, `Regex.run/2,3`, `String.downcase/1`, `String.pad_trailing/3`, `String.slice/3`, `String.trim_leading/2` |
 | `LassoCore.Recovery` | `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2`, `:lists.search/2`, record accessors |
-| `LassoCore.ErrorChoice` | `:lists.member/2` |
-| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection` | record accessors or nothing |
+| `LassoCore.ErrorChoice`, `LassoCore.Attempt.Http`, `LassoCore.Attempt.Websocket` | `:lists.member/2` |
+| `LassoCore.Request` | `Map.get/3` |
+| `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
+| `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply` | record accessors or nothing |
 
 The string, regular expression and binary functions are there because classification reads
 upstream error text and `MethodKind` decodes signed transaction bytes. A probe that calls
