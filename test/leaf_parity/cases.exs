@@ -26,6 +26,7 @@ defmodule LeafParity.Cases do
   alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Selection.SiblingLast
+  alias Lasso.RPC.RequestAnalysis
   alias Lasso.RPC.RequestContext
   alias Lasso.RPC.{HeadPolicy, MissingBlock, NullRecovery, RequestPipeline}
 
@@ -43,7 +44,8 @@ defmodule LeafParity.Cases do
     TransactionOutcome,
     ExecutionFact,
     ExecutionReducer,
-    AttemptProtocol
+    AttemptProtocol,
+    RequestAnalysis
   ]
 
   @events [
@@ -200,6 +202,7 @@ defmodule LeafParity.Cases do
       ws_cases() ++
       head_cases() ++
       rank_cases() ++
+      analysis_cases() ++
       pipeline_cases()
   end
 
@@ -1466,6 +1469,150 @@ defmodule LeafParity.Cases do
 
   defp sequences(pool, length),
     do: for(item <- pool, rest <- sequences(pool, length - 1), do: [item | rest])
+
+  # Every analysis entry point over methods with a block parameter at each position, block-hash
+  # methods and methods with none; each selector at its boundaries, EIP-1898 objects, log filters
+  # and the trace range method; with no head, a head and a head with each threshold.
+  defp analysis_cases do
+    hash = "0x" <> String.duplicate("ab", 32)
+
+    values = [
+      "earliest",
+      "latest",
+      "pending",
+      "safe",
+      "finalized",
+      "Latest",
+      "0x0",
+      "0x00",
+      "0x1",
+      "0xA",
+      "0xa",
+      "0x3e8",
+      "0x10",
+      "0x-1",
+      "0x+1",
+      "0x",
+      "0x1\n",
+      "0xg",
+      "0X1",
+      "0x7fffffffffffffff",
+      "0x8000000000000000",
+      "0xffffffffffffffff",
+      "0x1" <> String.duplicate("0", 16),
+      hash,
+      "0x" <> String.duplicate("AB", 32),
+      "0x" <> String.duplicate("a", 63) <> "\n",
+      hash <> "\n",
+      "0x" <> String.duplicate("g", 64),
+      1,
+      -1,
+      0,
+      nil,
+      true,
+      %{},
+      %{"blockNumber" => "0x1"},
+      %{"blockNumber" => "0x01"},
+      %{"blockNumber" => "0x1\n"},
+      %{"blockNumber" => 1},
+      %{"blockNumber" => "0x1", "requireCanonical" => true},
+      %{"blockHash" => hash},
+      %{"blockHash" => hash <> "\n"},
+      %{"blockHash" => hash, "requireCanonical" => true},
+      %{"blockHash" => hash, "requireCanonical" => false},
+      %{"blockHash" => hash, "requireCanonical" => "x"},
+      %{"blockHash" => "0x1"},
+      %{"blockNumber" => "0x1", "blockHash" => hash}
+    ]
+
+    methods = ~w(eth_getBlockByNumber eth_getBlockReceipts eth_call eth_getBalance eth_getProof
+                 eth_getStorageAt eth_feeHistory eth_getCode eth_getBlockByHash
+                 debug_traceBlockByHash debug_traceCall trace_call trace_callMany
+                 debug_storageRangeAt debug_traceBlockByNumber trace_block eth_blockNumber
+                 eth_getTransactionByHash) ++ [nil]
+
+    positional =
+      for value <- values,
+          params <- [[value], ["0xabc", value], ["0xabc", "0xdef", value]],
+          do: params
+
+    plain =
+      for method <- methods,
+          params <- positional ++ [[], %{"a" => 1}, "0x1"],
+          do: {method, params}
+
+    bounds = [:absent, "earliest", "latest", "0x1", "0x10", "0x-1", "0x01", nil, false, hash, 5]
+
+    filters =
+      for(
+        from <- bounds,
+        to <- bounds,
+        do:
+          [{"fromBlock", from}, {"toBlock", to}]
+          |> Enum.reject(&(elem(&1, 1) == :absent))
+          |> Map.new()
+      ) ++
+        [
+          %{"blockHash" => hash},
+          %{"blockHash" => hash <> "\n"},
+          %{"blockHash" => 5},
+          %{"blockHash" => hash, "fromBlock" => "0x1"},
+          %{"blockHash" => hash, "toBlock" => nil},
+          %{"address" => ["0x1", "0x2", "0x3"]},
+          %{"address" => "0x1"},
+          %{"address" => 5, "fromBlock" => "0x1", "toBlock" => "0x10"}
+        ]
+
+    logs =
+      for method <- ["eth_getLogs", "trace_filter"],
+          params <- Enum.map(filters, &[&1]) ++ [[], [%{}, 1], ["x"], %{}],
+          do: {method, params}
+
+    traces =
+      for params <- [
+            [1],
+            [0],
+            [-1],
+            [9_223_372_036_854_775_808],
+            [1, 2],
+            [1, "x"],
+            [],
+            ["0x1"],
+            %{}
+          ],
+          do: {"debug_getModifiedAccountsByNumber", params}
+
+    requests = plain ++ logs ++ traces
+
+    options = [
+      [],
+      [consensus_height: 1_000],
+      [consensus_height: 1_000, archival_threshold: 10],
+      [consensus_height: 1_000, archival_threshold: nil]
+    ]
+
+    facts =
+      Enum.map(requests, fn {method, params} -> RequestAnalysis.block_facts(method, params) end)
+
+    [
+      {{RequestAnalysis, :resources, 0}, [nil], fn nil -> RequestAnalysis.resources() end},
+      {{RequestAnalysis, :block_facts, 2}, requests,
+       fn {method, params} -> RequestAnalysis.block_facts(method, params) end},
+      {{RequestAnalysis, :historical_height, 2}, requests,
+       fn {method, params} -> RequestAnalysis.historical_height(method, params) end},
+      {{RequestAnalysis, :analyze, 2}, requests,
+       fn {method, params} -> RequestAnalysis.analyze(method, params) end},
+      {{RequestAnalysis, :analyze, 3},
+       for({method, params} <- requests, opts <- options, do: {method, params, opts}),
+       fn {method, params, opts} -> RequestAnalysis.analyze(method, params, opts) end},
+      {{RequestAnalysis, :selector_class, 2},
+       for(
+         method <- ["eth_blockNumber", "eth_call"],
+         fact <- Enum.uniq([nil | facts]),
+         do: {method, fact}
+       ), fn {method, fact} -> RequestAnalysis.selector_class(method, fact) end}
+    ]
+  end
 
   defp ws_cases do
     bodies = [

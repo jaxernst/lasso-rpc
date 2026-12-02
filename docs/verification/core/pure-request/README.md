@@ -58,6 +58,7 @@ compiled modules:
 | `LassoCore.Request` | `Map.get/3` |
 | `LassoCore.Breaker` | `Map.get/3`, `Map.fetch!/2` |
 | `LassoCore.Rank` | `:lists.filter/2`, `:lists.flatmap/2`, `:lists.map/2`, `:lists.member/2` |
+| `LassoCore.Analysis` | `Map.get/2,3`, `Map.has_key?/2`, `:lists.member/2` |
 | `LassoCore.Attempt` | `:lists.any/2`, `:lists.search/2`, `:maps.values/1` |
 | `LassoCore.Claim`, `LassoCore.Ending`, `LassoCore.Facts`, `LassoCore.Projection`, `LassoCore.Attempt.Report`, `LassoCore.Attempt.Reply`, `LassoCore.Head` | record accessors or nothing |
 
@@ -342,6 +343,20 @@ a stable sort by key the core does not have yet.
 Leaf parity covers the head checks at every boundary, every precedence batch and every
 sibling-last run of up to four items. The breaker has no leaf case: its transitions run inside
 the process with its timers and tables, so the breaker tests and the differential cover them.
+
+**Move 16, request analysis.** `LassoCore.Analysis` holds what a request states about blocks:
+each method's block parameter position, its block facts and selector class, whether the read
+needs an archival provider, its explicit historical height, its log range and its address
+count. It reads hexadecimal quantities with its own exact parser, which accepts the same
+inputs as base (a sign, any digit case, no bound) and nothing more, and it
+takes the known head as `{:some, height}` or `:none` and the archival threshold as an integer.
+`Lasso.RPC.RequestAnalysis` stays as the facade that reads both from its options with base's
+default. The block selector module and the validator's public selector helpers are deleted; the
+configuration schema and the provider adapters read positions and selectors from the core.
+
+Leaf parity runs every analysis entry point over forty-six selector values at each of three
+positions for nineteen methods, every pair of log-filter bounds, the trace range method and
+four option sets, and the selector class of every block fact those produce.
 
 ### C4: gate close
 
