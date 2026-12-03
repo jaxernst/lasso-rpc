@@ -22,7 +22,7 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
 
   import Plug.Conn
 
-  alias Lasso.RPC.RequestContext
+  alias Lasso.RPC.{RequestContext, Response}
 
   def init(opts), do: opts
 
@@ -83,20 +83,26 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
   end
 
   @doc """
-  Adds `lasso_meta` to an encoded JSON-RPC response object without decoding it, so
-  an upstream's result keeps its bytes and is never expanded on the heap. Bytes that
-  already mention `lasso_meta`, such as an upstream that is itself a Lasso endpoint,
-  are decoded so the member is replaced rather than repeated.
+  Encodes a successful response with `lasso_meta` around the upstream's result bytes, so
+  the result is never decoded and any other member the upstream added is left out.
   """
-  def enrich_response_bytes(bytes, nil), do: bytes
+  def enrich_success(%Response.Success{raw_bytes: bytes}, nil), do: bytes
 
-  def enrich_response_bytes(bytes, %RequestContext{} = request_context) do
-    case :binary.match(bytes, ~s("lasso_meta")) do
-      :nomatch ->
-        append_metadata(bytes, request_context)
+  def enrich_success(%Response.Success{} = response, %RequestContext{} = request_context) do
+    case Response.Success.result_bytes(response) do
+      {:ok, result} ->
+        IO.iodata_to_binary([
+          ~s({"jsonrpc":"2.0","id":),
+          Jason.encode_to_iodata!(response.id),
+          ~s(,"result":),
+          result,
+          ~s(,"lasso_meta":),
+          Jason.encode_to_iodata!(build_metadata(request_context)),
+          "}"
+        ])
 
-      _found ->
-        bytes
+      :error ->
+        response.raw_bytes
         |> Jason.decode!()
         |> enrich_response_body(request_context)
         |> Jason.encode!()
@@ -104,20 +110,6 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
   end
 
   # Private helpers
-
-  defp append_metadata(bytes, request_context) do
-    object = String.trim_trailing(bytes)
-    body = binary_part(object, 0, byte_size(object) - 1)
-    separator = if String.trim_trailing(body) == "{", do: "", else: ","
-
-    IO.iodata_to_binary([
-      body,
-      separator,
-      ~s("lasso_meta":),
-      Jason.encode_to_iodata!(build_metadata(request_context)),
-      "}"
-    ])
-  end
 
   defp parse_include_meta_option(conn) do
     # Check query parameter first

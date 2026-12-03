@@ -653,6 +653,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     _error -> :error
   end
 
+  @doc "Returns the exclusive end offset of the JSON value that starts at `offset`."
+  @spec value_end(binary(), non_neg_integer()) :: {:ok, non_neg_integer()} | :error
+  def value_end(raw_bytes, offset), do: skip_value(raw_bytes, offset)
+
   defp skip_value(raw_bytes, index) do
     case byte_at(raw_bytes, index) do
       ?" ->

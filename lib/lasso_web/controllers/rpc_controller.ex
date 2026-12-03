@@ -217,7 +217,7 @@ defmodule LassoWeb.RPCController do
   defp send_single_success(conn, _request, %Response.Success{raw_bytes: bytes} = response, ctx) do
     bytes =
       case conn.assigns[:include_meta] do
-        :body -> ObservabilityPlug.enrich_response_bytes(bytes, ctx)
+        :body -> ObservabilityPlug.enrich_success(response, ctx)
         _mode -> bytes
       end
 
@@ -329,11 +329,6 @@ defmodule LassoWeb.RPCController do
   end
 
   defp response_to_map(map, _req_id) when is_map(map), do: map
-
-  defp response_bytes(%Response.Success{raw_bytes: bytes}, _req_id), do: bytes
-
-  defp response_bytes(response, req_id),
-    do: response |> response_to_map(req_id) |> Jason.encode!()
 
   defp prepare_batch_item(request, index, chain, conn, started_at_us) do
     case validate_json_rpc_request(request) do
@@ -507,11 +502,7 @@ defmodule LassoWeb.RPCController do
 
   defp write_batch(conn, responses, :body) do
     entries =
-      Enum.map(responses, fn entry ->
-        entry.response
-        |> response_bytes(entry.request_id)
-        |> ObservabilityPlug.enrich_response_bytes(entry.context)
-      end)
+      Enum.map(responses, &body_entry(&1.response, &1.request_id, &1.context))
 
     conn
     |> put_resp_content_type("application/json")
@@ -537,6 +528,16 @@ defmodule LassoWeb.RPCController do
     else
       json(conn, Enum.zip_with(items, request_ids, &response_to_map/2))
     end
+  end
+
+  defp body_entry(%Response.Success{} = response, _request_id, context),
+    do: ObservabilityPlug.enrich_success(response, context)
+
+  defp body_entry(response, request_id, context) do
+    response
+    |> response_to_map(request_id)
+    |> ObservabilityPlug.enrich_response_body(context)
+    |> Jason.encode!()
   end
 
   defp release_response_capacity(response, reason),
