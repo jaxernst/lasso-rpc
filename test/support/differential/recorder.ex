@@ -454,6 +454,8 @@ defmodule Lasso.Test.Differential.Recorder do
   end
 
   def handle_info({:client, pid, id, ingress, method, params, target, stamp}, s) do
+    s = %{s | names: Encode.client_id(s.names, id)}
+
     client = %{
       label: s.label,
       pid: pid,
@@ -472,18 +474,17 @@ defmodule Lasso.Test.Differential.Recorder do
   # Tests reuse JSON-RPC ids, and a call whose caller left never gets a reply, so a reply pairs
   # only with an unanswered call of the running test.
   def handle_info({:received, id, output, _stamp}, s) do
-    clients =
-      Map.update(s.clients, id, [], fn calls ->
-        case Enum.split_while(calls, &(&1.output != :none or &1.label != s.label)) do
-          {done, [call | rest]} ->
-            done ++ [%{call | output: Encode.payload(output, s.names)} | rest]
+    calls = Map.get(s.clients, id, [])
 
-          {done, []} ->
-            done
-        end
-      end)
+    case Enum.split_while(calls, &(&1.output != :none or &1.label != s.label)) do
+      {done, [call | rest]} ->
+        names = subscribed(s.names, call.method, output)
+        call = %{call | output: Encode.payload(output, names)}
+        {:noreply, %{s | names: names, clients: Map.put(s.clients, id, done ++ [call | rest])}}
 
-    {:noreply, %{s | clients: clients}}
+      {_done, []} ->
+        {:noreply, s}
+    end
   end
 
   def handle_info({:value, term}, s),
@@ -599,6 +600,10 @@ defmodule Lasso.Test.Differential.Recorder do
     do: hit(s, {module, function, length(args)})
 
   defp hit(s, mfa), do: %{s | hits: Map.update(s.hits, mfa, 1, &(&1 + 1))}
+
+  # A subscription id Lasso gives a client is named before anything carries it.
+  defp subscribed(names, "eth_subscribe", %{"result" => id}), do: Encode.subscription(names, id)
+  defp subscribed(names, _method, _output), do: names
 
   defp head_mode(%{head_policy: %{mode: "global"}}), do: :global
   defp head_mode(%{head_policy: %{}}), do: :local

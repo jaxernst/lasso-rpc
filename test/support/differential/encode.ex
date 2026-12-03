@@ -13,10 +13,12 @@ defmodule Lasso.Test.Differential.Encode do
     * Payloads, which carry what a caller or an upstream sent or received: request parameters,
       results, response bytes (decoded when they are JSON), error data, arrivals at the fake
       upstreams and what a client received. A payload is compared as it is, except at the
-      positions Lasso writes into an error's data: its request identifier is named like a
-      counter, and the retry advice Lasso computes from its own clock for the errors in
+      positions Lasso writes: the id of a JSON-RPC message and the request identifier in an
+      error's data are named like counters, the metadata Lasso adds for a client is read as
+      its own, and the retry advice Lasso computes from its own clock for the errors in
       `@clock_advice` is named `:clock_reading` above its floor of 1 ms, with the whole seconds
-      its message states. A payload field under an internal key keeps every key.
+      its message states. A struct inside a payload is Lasso's own record and is read as one;
+      a payload field under an internal key keeps every key.
 
   In both scopes, identifiers a fixture creates are named by the fixture: a fake upstream by
   its name without the unique suffix the test gave it, its URLs and instances by that name, a
@@ -26,7 +28,8 @@ defmodule Lasso.Test.Differential.Encode do
 
   Processes are named by their relation to the request: the requesting process, and each
   worker by its parent and the order the parent spawned it. A capacity lease is named by the
-  order the session acquired it, with its admission server and shard. Processes outside
+  order the session acquired it, with its admission server and whether its shard is the one
+  that admitted it. Processes outside
   the request, such as a shared server, are all `:unrelated_process`. A port, or any other
   value with no encoding, fails the recording.
 
@@ -36,6 +39,7 @@ defmodule Lasso.Test.Differential.Encode do
   """
 
   # A request's timeout is among them: a lookup made for a send gets the time the send has left.
+  # A head comparison's spread is too: it compares heights credited for their age.
   @clock_fields ~w(started_at_us deadline_us dispatched_at_ms dispatched_at_us
                    reserved_at_us latency_ms duration duration_ms duration_us
                    monotonic_time system_time received_at_ms completed_at_ms
@@ -47,7 +51,7 @@ defmodule Lasso.Test.Differential.Encode do
                    remaining_ms block_age_ms timeout_ms original_timeout_ms expires_at_ms
                    rate_limit_expiry_ms rate_limit_observed_at_us age_ms lag_age_ms
                    failure_window_ms censoring_boundary_ms computed_at_ms
-                   latest_observed_at_ms reference_observed_at_ms)a
+                   latest_observed_at_ms reference_observed_at_ms spread)a
   @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
 
   @decision_fields ~w(attempted_instance_transports phase_attempt_count retries
@@ -62,6 +66,7 @@ defmodule Lasso.Test.Differential.Encode do
                       circuit_epoch: :epoch,
                       request_id: :request_id,
                       id: :id,
+                      client_id: :wire_id,
                       generation: :generation,
                       route_generation: :generation,
                       operation: :operation
@@ -104,11 +109,32 @@ defmodule Lasso.Test.Differential.Encode do
     }
   end
 
-  @doc "Starts a test's own naming scope: profile ordinals, suffix collisions and fixture clock readings are per test."
+  @doc "Starts a test's own naming scope: profile ordinals, suffix collisions, fixture clock readings, client ids and subscriptions are per test."
   def label(names) do
-    ids = Map.reject(names.ids, fn {_value, name} -> name == :fixture_clock end)
+    ids =
+      Map.reject(names.ids, fn {_value, name} ->
+        name in [:fixture_clock, :client_id] or match?({:subscription, _}, name)
+      end)
+
     %{names | ids: ids, canonical: %{}, profiles: 0, clocks: []}
   end
+
+  @doc """
+  Names the JSON-RPC id a test's client chose. The harness numbers repeats of one request, and
+  concurrent repeats may take their numbers in either order, so every client id is one name.
+  """
+  def client_id(names, id) when is_binary(id),
+    do: %{names | ids: Map.put(names.ids, id, :client_id)}
+
+  def client_id(names, _id), do: names
+
+  @doc "Names a subscription Lasso gave a client by the order the test received it."
+  def subscription(names, id) when is_binary(id) do
+    count = Enum.count(names.ids, fn {_value, name} -> match?({:subscription, _}, name) end)
+    %{names | ids: Map.put_new(names.ids, id, {:subscription, count + 1})}
+  end
+
+  def subscription(names, _id), do: names
 
   def upstream(names, raw, urls) do
     {canonical, names} = canonical(names, String.replace(raw, ~r/-\d{3,}$/, ""), raw)
@@ -370,17 +396,27 @@ defmodule Lasso.Test.Differential.Encode do
     {{tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms}, session}
   end
 
-  # A lease is named by the order the session acquired it, with the admission server and the
-  # shard that hold it.
+  # A lease is named by the order the session acquired it, with its admission server and its
+  # shard. A lease starts its search at a random shard, so the shard is named against the one
+  # that admitted it: the same, or another by its index.
   defp encode(
          %Lasso.Core.Transport.UpstreamAdmission.Lease{} = lease,
          session,
          names
        ) do
-    {[token, admission, shard], session} =
-      encode([lease.token, lease.admission, lease.worker_index], session, names)
+    {[token, admission], session} = encode([lease.token, lease.admission], session, names)
 
-    {{token, admission, shard}, session}
+    case Map.fetch(session.ordinals, {:lease_shard, lease.token}) do
+      {:ok, shard} when shard == lease.worker_index ->
+        {{token, admission, :admitting_shard}, session}
+
+      {:ok, _shard} ->
+        {{token, admission, {:other_shard, lease.worker_index}}, session}
+
+      :error ->
+        ordinals = Map.put(session.ordinals, {:lease_shard, lease.token}, lease.worker_index)
+        {{token, admission, :admitting_shard}, %{session | ordinals: ordinals}}
+    end
   end
 
   # A fixture's origin, as in a prepared request: its port is named by the upstream, as its URL
@@ -427,30 +463,40 @@ defmodule Lasso.Test.Differential.Encode do
     {{:struct, Lasso.RPC.RequestContext, fields}, session}
   end
 
+  # A struct is Lasso's own record wherever it sits; its payload fields switch back.
   defp encode(%{__struct__: module} = value, session, names) when is_atom(module) do
-    {fields, session} = encode(Map.from_struct(value), session, names)
+    {fields, session} = encode(Map.from_struct(value), session, %{names | scope: :internal})
     {{:struct, module, fields}, session}
   end
 
   defp encode(value, session, %{scope: :payload} = names) when is_map(value) do
+    envelope? = is_map_key(value, "jsonrpc")
+
     value
     |> error_data()
     |> Enum.sort()
     |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
       {encoded_key, session} = encode(key, session, names)
-      {item, session} = payload_field(key, item, session, names)
+      {item, session} = payload_field(key, item, envelope?, session, names)
       {Map.put(map, encoded_key, item), session}
     end)
   end
 
   defp encode(value, session, names) when is_map(value) do
+    envelope? = is_map_key(value, "jsonrpc")
+
     value
     |> error_data()
     |> Enum.reject(fn {key, _} -> key in @clock_names end)
     |> Enum.sort()
     |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
       {encoded_key, session} = encode(key, session, names)
-      {item, session} = field(key, item, session, names)
+
+      {item, session} =
+        if envelope? and key == "id",
+          do: wire_id(item, session, names),
+          else: field(key, item, session, names)
+
       {Map.put(map, encoded_key, item), session}
     end)
   end
@@ -555,20 +601,37 @@ defmodule Lasso.Test.Differential.Encode do
     {{status, value, :io_latency_ms}, session}
   end
 
-  defp field(:raw_bytes, bytes, session, names) when is_binary(bytes),
-    do: payload_bytes(bytes, session, names)
+  defp field(key, bytes, session, names)
+       when key in [:raw_bytes, :raw_response] and is_binary(bytes),
+       do: payload_bytes(bytes, session, names)
 
   defp field(key, value, session, names) when key in @payload_fields,
     do: encode(value, session, %{names | scope: :payload})
 
   defp field(_key, value, session, names), do: encode(value, session, names)
 
-  # Lasso names the request it answered in an error's data.
-  defp payload_field(key, value, session, names)
+  # Lasso names the request it answered in an error's data, and the id of each JSON-RPC message
+  # it sends upstream; a client's own id is named by the client.
+  defp payload_field(key, value, _envelope?, session, names)
        when key in [:request_id, "request_id"] and is_binary(value),
        do: ordinal(:request_id, value, session, names)
 
-  defp payload_field(_key, value, session, names), do: encode(value, session, names)
+  # The metadata Lasso adds to a response for a client is its own record, with its clocks.
+  defp payload_field("lasso_meta", value, _envelope?, session, names),
+    do: encode(value, session, %{names | scope: :internal})
+
+  defp payload_field("id", value, true, session, names), do: wire_id(value, session, names)
+
+  defp payload_field(key, bytes, _envelope?, session, names)
+       when key in [:raw_bytes, :raw_response] and is_binary(bytes),
+       do: payload_bytes(bytes, session, names)
+
+  defp payload_field(_key, value, _envelope?, session, names), do: encode(value, session, names)
+
+  defp wire_id(id, session, names) when is_binary(id) or is_integer(id),
+    do: ordinal(:wire_id, id, session, names)
+
+  defp wire_id(id, session, names), do: encode(id, session, names)
 
   # Response bytes are compared as the JSON they carry, when they carry JSON.
   defp payload_bytes(bytes, session, names) do
