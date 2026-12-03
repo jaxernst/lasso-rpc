@@ -246,18 +246,22 @@ Status: approved.
 tables of the runtime, so a phrase near the cut of a long non-ASCII message can be read on one
 runtime and not another.
 
-**Branch.** The classifier reads the first 4,096 bytes, cut back to a whole code point
-(`LassoCore.Classify.bounded_message/1`). Only a UTF-8 sequence the cut left unfinished is
-dropped: a lead byte at the end with fewer continuation bytes than it declares. Any other
-byte at the cut, valid UTF-8 or not, is kept as it is, so invalid bytes are read as base reads
-them, as bytes. A message of 4,096 bytes or fewer is read whole, as before. The log range
+**Branch.** The classifier reads the first 4,096 bytes and trims what its bit patterns mark as
+an unfinished sequence at the end (`LassoCore.Classify.bounded_message/1`): a byte of the form
+`110xxxxx`, `1110xxxx` or `11110xxx` among the last four, followed only by continuation bytes
+(`10xxxxxx`), fewer than its pattern declares. The rule reads the bit patterns alone. It trims a
+byte that cannot begin valid UTF-8, such as `0xC0`, and it does not look past the cut, so a lead
+byte is trimmed even when the byte after the cut is ASCII and no sequence straddled the cut. Any other byte at the cut, valid
+UTF-8 or not, is kept as it is, so invalid bytes are read as base reads them, as bytes. A message of 4,096 bytes or fewer is read whole, as before. The log range
 detector's own 4,096-grapheme cut (`lib/lasso/core/support/log_range_limit.ex:164`) is shell
 code and is unchanged.
 
 **Who can see it.** An upstream whose error is longer than 4,096 bytes and shorter than 4,096
-graphemes with a classifying phrase past the byte cut. Every message longer than 4,096 bytes
-that is not plain ASCII also changes the `message_fingerprint` the classification telemetry
-reports, because the fingerprint is taken over the bounded message. On one runtime, the same message changes
+graphemes with a classifying phrase past the byte cut. The `message_fingerprint` the
+classification telemetry reports is taken over the bounded message, so it changes wherever the
+byte cut and base's grapheme cut keep different text: a message longer than 4,096 bytes whose
+first 4,096 graphemes run past its first 4,096 bytes, less any trimmed tail. A message whose
+first 4,096 bytes are ASCII keeps the same text under both cuts. On one runtime, the same message changes
 classification: a quota phrase after 1,400 copies of `é` written as `e` and a combining mark
 (4,200 bytes, 1,400 graphemes) is quota exhaustion on base and is not read on the branch.
 
@@ -284,8 +288,9 @@ the last error as `:translated_or_replaced`, and when the last error is that sam
 lease is released twice.
 
 **Branch.** In that case only, the last error's replacement emits no release for a lease the
-request has already released (`LassoCore.Leases.replace_unreleased/4`, called from
-`finalize_selected_error` when the claim audit settled as `:local_terminal`). Every other
+claim audit first released as `:claim_audit_local_terminal` (`LassoCore.Leases.replace_settled/4`,
+called from `finalize_selected_error` when the claim audit settled as `:local_terminal`). A
+lease the request released for any other reason is released again, as base does. Every other
 discard keeps base's commands, a repeated release included: a release, a replacement on any
 other path, and a lease reaching a finished request.
 
@@ -299,11 +304,13 @@ request path that changes nothing.
 **Pins.** The scenario "a claim audit whose decision writer is slowed past the deadline"
 (`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
 the deadline, so the audit settles as a local terminal before any peer is tried and the last
-error is still the original. The trace differential drops base's repeat (`@repeated_release` in
+error is still the original. In that scenario only, the trace differential drops one
+replacement release of each lease base released as a local terminal (`@repeated_release` in
 `test/support/differential/compare.ex`) and requires base to have shown it there, so the branch
-must release the original exactly once and keep every other release. `test/lasso_core/laws_test.exs` asserts that every discard yields its release,
-a repeated one included, except a replacement through `replace_unreleased/4` of a lease
-already released.
+must release the original exactly once and keep every other release; every other session is
+compared with base's releases as they are. `test/lasso_core/laws_test.exs` asserts that every
+discard yields its release, a repeated one included, except a replacement through
+`replace_settled/4` of a lease first released as a local terminal.
 
 ## Kept with a fresh sample
 
