@@ -906,6 +906,23 @@ in the shell on a read, with minor collections unchanged; reclaimed words still 
 Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
 words rose 1.3% against phase 1.
 
+## Mutants of the machine
+
+`scripts/mutation/mutate.exs lib/lasso_core/request.ex` compiles `lib/lasso_core` in memory,
+edits one node of the machine's source at a time (literals, comparisons, clause deletions and
+swaps, map-update fields, command lists and their order, clock arguments) and runs the pure core
+tests against each mutant, without starting Lasso. Those tests are the exact step vectors
+(`request_step_test.exs`, every expected value sourced from base by file and line), the
+boundary vectors (`step_vectors_test.exs`), exact tests of the functions the shell still calls
+outside `step/2` (`request_surface_test.exs`), the laws and the second shell.
+
+The phase gate runs it with `--expect scripts/mutation/request.tsv`: every mutant must be killed
+unless that list names it as surviving with its reason, and the two controls it names, a refused
+method marked as recovering and admission one microsecond early, must be killed. The four listed
+survivors are equivalent: two swapped `error_openness` clauses that return the same value
+without reading facts, and three edits to the certainty ranks that keep their strict order.
+At `request.ex` today 844 of 848 compiling mutants are killed.
+
 ## Observation producers
 
 An observation is one of two things. A reading: a clock, whether a process is alive, a row or

@@ -168,4 +168,21 @@ defmodule LassoCore.StepVectorsTest do
     assert catch_error(Request.step(request, {:original_held, true})) ==
              {:unanswered, :initialize_head, {:original_held, true}}
   end
+
+  test "a clock read is answered only by a clock read for its purpose" do
+    waiting = %{request() | awaiting: {:read_clock, :claim}}
+
+    for observation <- [{:clock, :recovery, 5}, {:params, :ok}, {:admission_clock, 5}] do
+      assert catch_error(Request.step(waiting, observation)) ==
+               {:unanswered, {:read_clock, :claim}, observation}
+    end
+  end
+
+  test "a request has ended once its last command waits on nothing" do
+    refute Request.ended?(request())
+    refute Request.ended?(%{request() | awaiting: {:read_clock, :recovery}})
+    refute Request.ended?(%{request() | awaiting: {:fallback, :exhaust}})
+    assert Request.ended?(%{request() | awaiting: :refuse_method})
+    assert Request.ended?(%{request() | awaiting: {:bounded, :deadline_exhausted}})
+  end
 end

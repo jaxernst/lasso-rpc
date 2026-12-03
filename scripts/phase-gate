@@ -17,6 +17,9 @@
 #   core          the core and scorer tests, including the shell's single loop
 #   reach         every constructor of the machine's observation and command types reached
 #   leaf          every leaf result equal to base's, under the same leaf cases
+#   mutation      every mutant of the machine killed by the core tests, or listed as surviving
+#                 with its reason in scripts/mutation/request.tsv, which also names the controls
+#                 that must be killed
 #
 # SEEDS picks the seeded scenarios (default 1-200); LASSO_DIFF_BLOCK the port block (default
 # 57000). A check refuses to start under 7 GiB free and exits 3.
@@ -101,6 +104,9 @@ check() {
     MIX_ENV=test nice -n 10 mix run --no-start test/leaf_parity/compare.exs "$dir/leaf.etf" "$out/leaf.etf" > "$out/leaf.txt" 2>&1
   record leaf $?
   rm -rf _build/differential/$name "$out/leaf.etf"
+  ERL_FLAGS='+S 2:2' HEX_OFFLINE=1 nice -n 10 elixir scripts/mutation/mutate.exs lib/lasso_core/request.ex \
+    --expect scripts/mutation/request.tsv > "$out/mutation.tsv" 2> "$out/mutation.err"
+  record mutation $?
 
   local failed=0
   echo "phase gate: head $rev against base $(cut -c1-9 < "$dir/REV"), $shard, manifest $(cut -c1-12 < "$dir/MANIFEST")"
@@ -111,6 +117,7 @@ check() {
   echo "  differential: $(tail -1 "$out/differential.txt"); gate: $(tail -1 "$out/gate.txt")"
   echo "  replay: $(grep -h 'steps replayed' "$out/replay.txt" | tail -1); reach: $(tail -1 "$out/reach.txt")"
   echo "  leaf: $(tail -1 "$out/leaf.txt" 2>/dev/null); core: $(grep -h 'tests, ' "$out/core.txt" | tail -1)"
+  echo "  mutation: $(grep -h '^summary' "$out/mutation.tsv"); $(tail -1 "$out/mutation.tsv")"
   echo "  evidence in _build/phase-gate/$rev"
   [ $failed = 0 ] && echo "phase gate PASSED" || echo "phase gate FAILED"
   [ $failed = 0 ] && [ -f "$out/head.bin" ] && rm -f "$out/head.bin"
