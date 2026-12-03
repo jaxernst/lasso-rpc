@@ -152,9 +152,13 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   @spec terminal_at(context() | nil, atom(), map(), integer()) :: :ok
   def terminal_at(context, kind, fields, event_us)
       when kind in @terminal_kinds and is_map(fields) and is_integer(event_us) do
-    {kind, fields} = Report.terminal(kind, fields)
+    {kind, fields} = Report.terminal(kind, reported(kind, fields))
     observe_at(context, kind, event_us, fields)
   end
+
+  # A transport failure names its reason; one without raises, as the reporter always has.
+  defp reported(:transport_failure, fields), do: Map.update!(fields, :reason, & &1)
+  defp reported(_kind, fields), do: fields
 
   @spec observe(context() | nil, atom(), map()) :: :ok | {:error, send_start_error()}
   def observe(context, kind, fields),

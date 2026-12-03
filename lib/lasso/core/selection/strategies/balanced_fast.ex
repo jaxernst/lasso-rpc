@@ -107,11 +107,13 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   @doc "Returns a weighted permutation using the supplied uniform sampler."
   @spec weighted_permutation([{term(), number()}], (-> float())) :: [term()]
   def weighted_permutation(weighted_items, uniform_fn \\ &:rand.uniform/0) do
-    uniforms =
-      Enum.map(weighted_items, fn {_item, weight} when is_number(weight) and weight > 0 ->
-        uniform_fn.()
+    {items, uniforms} =
+      weighted_items
+      |> Enum.map(fn {_item, weight} = weighted when is_number(weight) and weight > 0 ->
+        {weighted, uniform_fn.()}
       end)
+      |> Enum.unzip()
 
-    Rank.weighted_permutation(weighted_items, uniforms)
+    Rank.weighted_permutation(items, uniforms)
   end
 end
