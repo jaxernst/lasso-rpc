@@ -8,10 +8,9 @@ defmodule Lasso.Test.Differential.Replay do
 
     * returns anything else, or raises, when run again on the same state and observation;
     * is given a state other than the one the request's previous step returned, which means
-      the shell edited the machine's state. A session may run further requests of its own, such
-      as a sent transaction's lookups; each starts at a `{:method, _}` observation. An attempt
-      and what follows it still run outside the machine, so the step after a `:send` command
-      starts from the state they leave;
+      the shell edited the machine's state, including across a send. A session may run further
+      requests of its own, such as a sent transaction's lookups; each starts at a method
+      observation;
     * is given an observation, or returns a command, outside the machine's declared
       `observation` and `command` types;
     * is given or returns a state holding a process, port, reference, function or struct.
@@ -51,7 +50,7 @@ defmodule Lasso.Test.Differential.Replay do
     )
 
     drive(logs)
-    if problems != [] or steps == [], do: System.halt(1)
+    if problems !== [] or steps === [], do: System.halt(1)
   end
 
   # Every step of each request, in order, as the state and observation it was given and what it
@@ -69,13 +68,13 @@ defmodule Lasso.Test.Differential.Replay do
   defp drive(logs) do
     findings = Enum.flat_map(logs, fn {_id, {_label, events}} -> drive_session(events) end)
     requests = logs |> Map.values() |> Enum.map(fn {_, events} -> requests(events) end)
-    driven = Enum.count(logs, fn {_id, {_label, events}} -> drive_session(events) == [] end)
+    driven = Enum.count(logs, fn {_id, {_label, events}} -> drive_session(events) === [] end)
 
     for {finding, count} <- findings |> Enum.frequencies() |> Enum.sort_by(&(-elem(&1, 1))),
         do: IO.puts("DRIVE #{count} #{inspect(finding, limit: 8)}")
 
     IO.puts(
-      "drive: #{length(logs)} sessions, #{Enum.sum(requests)} requests, #{driven} sessions " <>
+      "drive: #{map_size(logs)} sessions, #{Enum.sum(requests)} requests, #{driven} sessions " <>
         "driven whole, #{Enum.count(findings, &match?({:break, _, _}, &1))} chain breaks, " <>
         "#{Enum.count(findings, &match?({:unaccounted, _, _}, &1))} effects unaccounted"
     )
@@ -98,7 +97,7 @@ defmodule Lasso.Test.Differential.Replay do
   defp drive_event({:step, request, state, observation, next, commands}, states, last) do
     findings =
       case {observation, Map.fetch(states, request), last} do
-        {{:method, _}, _previous, _last} ->
+        {_observation, _previous, _last} when elem(observation, 0) === :method ->
           []
 
         {_observation, :error, _last} ->
@@ -143,7 +142,7 @@ defmodule Lasso.Test.Differential.Replay do
   defp accounts?(commands, prefix) do
     Enum.any?(commands, fn command ->
       is_tuple(command) and tuple_size(command) >= length(prefix) and
-        Enum.take(Tuple.to_list(command), length(prefix)) == prefix
+        Enum.take(Tuple.to_list(command), length(prefix)) === prefix
     end)
   end
 
@@ -156,15 +155,12 @@ defmodule Lasso.Test.Differential.Replay do
       steps
       |> Enum.with_index(1)
       |> Enum.flat_map_reduce(:none, fn {{state, observation, next, commands}, n}, previous ->
-        previous = if match?({:method, _}, observation), do: :none, else: previous
-        {step(n, state, observation, next, commands, previous, types), continued(next, commands)}
+        previous = if kind(observation) === :method, do: :none, else: previous
+        {step(n, state, observation, next, commands, previous, types), {:some, next}}
       end)
 
     problems
   end
-
-  defp continued(_next, [:send]), do: :none
-  defp continued(next, _commands), do: {:some, next}
 
   defp step(n, state, observation, next, commands, previous, types) do
     replayed =
@@ -175,7 +171,7 @@ defmodule Lasso.Test.Differential.Replay do
       end
 
     [
-      replayed != {next, commands} && {:replayed, n, observation, replayed, {next, commands}},
+      replayed !== {next, commands} && {:replayed, n, observation, replayed, {next, commands}},
       previous not in [:none, {:some, state}] && {:edited, n, observation},
       not conforms?(observation, {:user_type, 0, :observation, []}, types) &&
         {:observation, n, observation},
@@ -239,7 +235,7 @@ defmodule Lasso.Test.Differential.Replay do
     do: is_list(term) and Enum.all?(term, &conforms?(&1, element, types))
 
   defp conforms?(term, {:type, _, :list, []}, _types), do: is_list(term)
-  defp conforms?(term, {:type, _, nil, []}, _types), do: term == []
+  defp conforms?(term, {:type, _, nil, []}, _types), do: term === []
   defp conforms?(term, {:type, _, :map, :any}, _types), do: is_map(term) and not is_struct(term)
   defp conforms?(term, {:type, _, :atom, []}, _types), do: is_atom(term)
   defp conforms?(term, {:type, _, :boolean, []}, _types), do: is_boolean(term)
