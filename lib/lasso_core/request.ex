@@ -859,7 +859,7 @@ defmodule LassoCore.Request do
         terminal_reason: nil
     }
 
-    {request, [:commit_attempt | credential(ending, [:census, :check_missing])]}
+    {request, credential(ending, [:commit_attempt, :census, :check_missing])}
   end
 
   defp spend(:release, budget, instance_id, transport),
