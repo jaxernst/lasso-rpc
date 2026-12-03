@@ -2084,7 +2084,7 @@ defmodule Lasso.RPC.RequestPipeline do
          previous,
          jerr
        ),
-       do: RequestContext.replace_unreleased_lease(ctx, previous, jerr, :translated_or_replaced)
+       do: RequestContext.replace_settled_lease(ctx, previous, jerr, :translated_or_replaced)
 
   defp replace_last_error(ctx, previous, jerr),
     do: RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)

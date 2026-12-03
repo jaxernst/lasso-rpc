@@ -8,7 +8,8 @@ defmodule LassoCore.Leases do
   that first discarded it, or handed off to the caller with the request's answer. The commands
   are base's: every discard of a lease the request did not hand off yields a release, so a path
   that discards a lease already released repeats its release, which the lease table ignores,
-  except a replacement made through `replace_unreleased/4`.
+  except a replacement made through `replace_settled/4` of a lease a claim audit settled as a
+  local terminal.
   The finish hands off the answer's lease and releases nothing; the request's paths dispose of
   every other lease before it. A finished request changes no more.
   """
@@ -20,13 +21,14 @@ defmodule LassoCore.Leases do
   @type t :: %{
           held: [token()],
           released: [token()],
+          settled: [token()],
           handed_off: [token()],
           finished: boolean()
         }
 
   @doc "A request that holds no lease."
   @spec new() :: t()
-  def new, do: %{held: [], released: [], handed_off: [], finished: false}
+  def new, do: %{held: [], released: [], settled: [], handed_off: [], finished: false}
 
   @doc """
   Holds a lease that reached the request. A lease it already knows, and any lease once it has
@@ -57,8 +59,15 @@ defmodule LassoCore.Leases do
   def release(%{held: held, released: released} = ledger, {:some, token}, reason) do
     ledger =
       case :lists.member(token, released) do
-        true -> ledger
-        false -> %{ledger | held: List.delete(held, token), released: [token | released]}
+        true ->
+          ledger
+
+        false ->
+          settle(
+            %{ledger | held: List.delete(held, token), released: [token | released]},
+            token,
+            reason
+          )
       end
 
     {ledger, [{:release, token, reason}]}
@@ -72,19 +81,23 @@ defmodule LassoCore.Leases do
   def replace(ledger, lease, _answer, reason), do: release(ledger, lease, reason)
 
   @doc """
-  Discards a lease another answer replaced as `replace/4` does, unless the request already
-  released it, which then leaves the request with nothing to do.
+  Discards a lease another answer replaced as `replace/4` does, unless a claim audit first
+  released it as a local terminal, which then leaves the request with nothing to do.
   """
-  @spec replace_unreleased(t(), lease(), lease(), atom()) :: {t(), [command()]}
-  def replace_unreleased(%{released: released} = ledger, {:some, token} = lease, answer, reason) do
-    case :lists.member(token, released) do
+  @spec replace_settled(t(), lease(), lease(), atom()) :: {t(), [command()]}
+  def replace_settled(%{settled: settled} = ledger, {:some, token} = lease, answer, reason) do
+    case :lists.member(token, settled) do
       true -> {ledger, []}
       false -> replace(ledger, lease, answer, reason)
     end
   end
 
-  def replace_unreleased(ledger, lease, answer, reason),
-    do: replace(ledger, lease, answer, reason)
+  def replace_settled(ledger, lease, answer, reason), do: replace(ledger, lease, answer, reason)
+
+  defp settle(%{settled: settled} = ledger, token, :claim_audit_local_terminal),
+    do: %{ledger | settled: [token | settled]}
+
+  defp settle(ledger, _token, _reason), do: ledger
 
   @doc """
   Finishes the request: the answer's lease leaves with the answer. A lease still held stays

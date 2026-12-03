@@ -197,7 +197,9 @@ defmodule Lasso.Test.Differential.Compare do
     |> Enum.sort()
     |> Enum.flat_map(fn identity ->
       [a, b] = Enum.map([left, right], &(&1 |> group(identity) |> Enum.map(fn s -> erase(s) end)))
-      {a, repeats} = if self?, do: {a, 0}, else: once_released(a)
+
+      {a, repeats} =
+        if self? or label not in @repeated_release, do: {a, 0}, else: once_released(a)
 
       cond do
         background_poll?(identity) and nested?(Enum.uniq(a), Enum.uniq(b)) ->
@@ -257,21 +259,35 @@ defmodule Lasso.Test.Differential.Compare do
   end
 
   # Base releases the original a claim audit settled as a local terminal held, then again as
-  # the last error it was replaced by; the repeat is dropped from base.
+  # the last error it was replaced by. For each lease released as a local terminal, one
+  # replacement release of that lease is dropped from base, and only in the named scenario.
+  # Releases are sorted, which puts a lease's local-terminal release before its replacement.
   defp once_released(sessions) do
     Enum.map_reduce(sessions, 0, fn session, repeats ->
       releases = session.ledger.releases
-      local = for {{_m, :release, [lease, :claim_audit_local_terminal]}, _} <- releases, do: lease
-      kept = Enum.reject(releases, &repeat?(&1, local))
+      {kept, _settled} = Enum.flat_map_reduce(releases, [], &repeat/2)
 
       {put_in(session.ledger.releases, kept), repeats + length(releases) - length(kept)}
     end)
   end
 
-  defp repeat?({{_module, :release, [lease, :translated_or_replaced]}, _arrivals}, local),
-    do: lease in local
+  defp repeat(
+         {{_module, :release, [lease, :claim_audit_local_terminal]}, _arrivals} = release,
+         settled
+       ),
+       do: {[release], [lease | settled]}
 
-  defp repeat?(_release, _local), do: false
+  defp repeat(
+         {{_module, :release, [lease, :translated_or_replaced]}, _arrivals} = release,
+         settled
+       ) do
+    case lease in settled do
+      true -> {[], List.delete(settled, lease)}
+      false -> {[release], settled}
+    end
+  end
+
+  defp repeat(release, settled), do: {[release], settled}
 
   defp repeat_shown(label, identity, 0, false) when label in @repeated_release do
     if match?({_, _, "eth_getBalance", _}, identity),
