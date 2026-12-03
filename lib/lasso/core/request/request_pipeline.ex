@@ -542,12 +542,16 @@ defmodule Lasso.RPC.RequestPipeline do
               ]
           )
 
-        primary_channels ++ failover_channels
+        declared_serving(primary_channels, method) ++ failover_channels
       else
         primary_channels
       end
     end
   end
+
+  # A pin with failover goes on to its peers when its own declaration refuses the method.
+  defp declared_serving(channels, method),
+    do: Enum.reject(channels, &(AdapterFilter.method_refusal(&1, method) == :declared))
 
   # Continuity may select for a different block; its phase captures its own facts.
   defp captured_block_options(%RequestContext{head_policy: nil, block_facts: facts}),

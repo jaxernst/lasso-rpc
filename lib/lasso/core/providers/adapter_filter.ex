@@ -16,6 +16,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   alias Lasso.RPC.Channel
   alias Lasso.RPC.ProviderKnowledge
   alias Lasso.RPC.Providers.AdapterHelpers
+  alias Lasso.RPC.Providers.Capabilities
 
   @doc """
   Filters channels to only those whose providers support the method.
@@ -142,7 +143,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     scope = ProviderKnowledge.capability_scope(channel, caps, method)
 
     method
-    |> validate_by_source(params, scope, ctx)
+    |> validate_by_source(params, scope, ctx, caps)
     |> handle_validation_result(provider_id, method)
   rescue
     e in [RuntimeError, ArgumentError, FunctionClauseError, MatchError, KeyError] ->
@@ -178,9 +179,9 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
 
   defp lookup_capabilities(%Channel{}), do: nil
 
-  defp validate_by_source(method, params, scope, ctx) do
-    with {:declared, :ok} <-
-           {:declared, validate_knowledge_limits(method, params, %{scope | probe: %{}}, ctx)},
+  # Declarations are judged alone so a probe's method scope cannot widen them.
+  defp validate_by_source(method, params, scope, ctx, caps) do
+    with {:declared, :ok} <- {:declared, Capabilities.validate_params(method, params, caps, ctx)},
          {:observed, :ok} <- {:observed, validate_knowledge_limits(method, params, scope, ctx)} do
       :ok
     else

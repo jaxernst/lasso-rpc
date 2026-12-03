@@ -40,7 +40,9 @@ passed over for an open circuit breaker or an empty `request_budget` keeps the
 request on its ordinary, retryable error, since it could serve the request later.
 A direct provider pin is checked against the pinned provider's declarations
 alone, so a pin to a provider that declares the method unsupported or whose
-declared limits refuse the request is answered locally too. A wrong declaration
+declared limits refuse the request is answered locally too. A pin that allows
+failover goes on to the other providers instead of sending its own provider a
+request that provider's declarations refuse. A wrong declaration
 refuses requests the provider could serve; correct the declaration.
 Probe-observed and learned limits differ: they defer a route and keep it as a
 last resort (see [learned provider limits](#learned-provider-limits)).

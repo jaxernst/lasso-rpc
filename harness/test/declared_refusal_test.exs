@@ -5,6 +5,8 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.HeadEvidence
   alias Lasso.RPC.Providers.CapabilityObservation
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
@@ -120,6 +122,52 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     end)
   end
 
+  test "a probe's method scope does not widen a declared max_block_age" do
+    names = ~w(declared-a declared-b)
+    declared = %{"capabilities" => %{"limits" => %{"max_block_age" => 100}}}
+
+    world(names, Map.new(names, &{&1, declared}), fn tenant, fleets ->
+      observe_qualified_head(tenant, fleets, 1_000)
+      probed = %{limits: %{max_block_age: 100, block_age_methods: ["eth_getBalance"]}}
+      Enum.each(fleets.ordered, &observe!(tenant, &1, probed))
+
+      assert {%{"result" => "0x10"}, [_]} =
+               call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
+    end)
+  end
+
+  test "a failover pin whose declaration refuses the method goes on to a peer that serves it" do
+    providers = %{"pin" => %{"capabilities" => %{"unsupported_methods" => ["eth_getCode"]}}}
+    params = [@address, "latest"]
+
+    world(~w(pin peer), providers, fn tenant, %{"pin" => pin, "peer" => peer} = fleets ->
+      Fleet.script(pin, "eth_getCode", [], {:answer, "0x11"})
+      Fleet.script(peer, "eth_getCode", [], {:answer, "0x22"})
+
+      options = %RequestOptions{
+        profile: tenant.profile,
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: 2_000,
+        provider_override: pin.name,
+        failover_on_override: true
+      }
+
+      {result, sends} =
+        Settle.closed(
+          fn ->
+            RequestPipeline.execute_via_channels(@chain_id, "eth_getCode", params, options)
+          end,
+          fleets.ordered,
+          %{method: "eth_getCode", params: params}
+        )
+
+      assert {:ok, %Success{} = response, _ctx} = result
+      Capacity.release(response, :test_complete)
+      assert Enum.map(sends, & &1.fleet) == [peer.name]
+    end)
+  end
+
   test "a probe-observed method refusal with no declaration still serves as a last resort" do
     observed_last_resort(
       %{unsupported_methods: ["eth_getCode"]},
@@ -138,21 +186,27 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
   defp observed_last_resort(observed, method, params, answer) do
     world(~w(probed), %{}, fn tenant, %{"probed" => probed} = fleets ->
-      {:ok, provider} = ConfigStore.get_provider(tenant.profile, @chain_id, probed.name)
-      capabilities = CapabilityObservation.capture(observed)
-
-      assert :ok =
-               ConfigStore.update_provider_runtime(
-                 tenant.profile,
-                 @chain_id,
-                 probed.name,
-                 provider,
-                 %{provider | capabilities: capabilities}
-               )
-
+      observe!(tenant, probed, observed)
       Fleet.script(probed, method, [], {:answer, answer})
       assert {%{"result" => ^answer}, ["probed"]} = call(tenant, fleets, method, params)
     end)
+  end
+
+  # Publishes a probe observation beside the provider's declarations.
+  defp observe!(tenant, fleet, observed) do
+    {:ok, provider} = ConfigStore.get_provider(tenant.profile, @chain_id, fleet.name)
+
+    capabilities =
+      Map.merge(provider.capabilities || %{}, CapabilityObservation.capture(observed))
+
+    assert :ok =
+             ConfigStore.update_provider_runtime(
+               tenant.profile,
+               @chain_id,
+               fleet.name,
+               provider,
+               %{provider | capabilities: capabilities}
+             )
   end
 
   # The age check reads the profile's corroborated head and lets a read through while there is
