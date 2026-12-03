@@ -132,8 +132,9 @@ client or upstream can see differ from base.
 
 ## 5. Silence through an attempt's allotted window is one ending
 
-Status: approved, on `main` as 549f3e034 and merged here, so the base itself loses the race
-and the differential needs no projection or exception for it.
+Status: approved, on `main` as 549f3e034 and merged here, so the base itself answers the
+deadline whichever timer is handled first. Which of them stops the request task still decides
+whether that task releases its lease, so the differential keeps its silent-upstream order.
 
 **Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
 request gives when its last allowed send ends that way. Probes, config validation and

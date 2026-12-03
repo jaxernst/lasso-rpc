@@ -1,0 +1,17 @@
+--- a/lib/lasso/core/transport/http/adapters/finch.ex
++++ b/lib/lasso/core/transport/http/adapters/finch.ex
+@@ -426,3 +426,6 @@
+ 
+-    case Task.yield(task, wait_ms) do
++    # Forced order for the trace differential: an attempt's transport never gives up on its
++    # own, so the attempt owner's cutoff always stops a silent upstream's request task, and
++    # whether that task released its lease does not depend on which timer fired first.
++    case Task.yield(task, if(context, do: :infinity, else: wait_ms)) do
+       {:ok, {{:returned, result}, state}} ->
+--- a/lib/lasso/core/transport/websocket/websocket.ex
++++ b/lib/lasso/core/transport/websocket/websocket.ex
+@@ -432 +432,3 @@
+-      {:ws_transport_timeout, ^token, ^generation} ->
++      # Forced order for the trace differential: an attempt's transport never gives up on its
++      # own; the attempt owner's cutoff always ends a silent upstream.
++      {:ws_transport_timeout, ^token, ^generation} when is_nil(context) ->

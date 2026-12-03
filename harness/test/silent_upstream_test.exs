@@ -80,7 +80,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   # an adapter expiry no earlier than the cutoff is a deadline whichever of the two the
   # owner handles first.
   test "the default HTTP adapter's own expiry on a silent upstream is never earlier than its deadline" do
-    fleet = Fleet.start!(self(), "silent-adapter-#{System.unique_integer([:positive])}")
+    fleet = Fleet.start!(self(), "silent-adapter-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       hang(fleet)
@@ -198,7 +198,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   end
 
   defp cap_sample(surface, third, sample) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleets = for n <- 1..3, do: Fleet.start!(self(), "cap-#{n}-#{sample}-#{unique}")
     [first, second, last] = fleets
 
@@ -268,7 +268,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   defp ending(ctx), do: {ctx.terminal_reason, ctx.execution_envelope.dispatch_count}
 
   defp raw_sample(method, sample) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleet = Fleet.start!(self(), "silent-raw-#{sample}-#{unique}")
 
     within({:http, HttpClient.Finch}, [fleet], fn tenant ->
@@ -301,7 +301,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   # Each sample starts fresh upstreams, so no earlier timeout reorders the routes.
   defp journey(path, routes) do
     for sample <- 1..@samples do
-      unique = System.unique_integer([:positive])
+      unique = Lasso.Test.Harness.Unique.integer()
       count = if routes == :spare, do: 2, else: 1
       fleets = for n <- 1..count, do: Fleet.start!(self(), "silent-#{n}-#{unique}")
       within(path, fleets, &sample(&1, path, routes, fleets, {path, routes, sample}))
