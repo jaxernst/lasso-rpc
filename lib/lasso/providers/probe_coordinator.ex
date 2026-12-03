@@ -10,6 +10,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   With a 200ms tick interval and N unique instances for a chain:
   - Each instance follows the shortest enabled chain-identity interval across references
   - An interval of zero skips periodic chain-identity probes
+  - An instance no profile references, as while a profile is published or retired,
+    is not probed
   - Exponential backoff per-instance on failure (2s base, 30s max, ±20% jitter)
   - Rate-limited providers back off to 30s
   - Auth-failed providers (401/402) back off to 120s
@@ -34,7 +36,6 @@ defmodule Lasso.Providers.ProbeCoordinator do
   use GenServer
   require Logger
 
-  alias Lasso.Config.MonitoringDefaults
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Discovery.ErrorClassifier
@@ -289,9 +290,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
   defp do_tick(state), do: state |> due_tick() |> scheduled_tick()
 
   # The oldest eligible instance is probed; the others keep their place until they are eligible.
+  # An instance no profile references leaves the queue.
   defp due_tick(state) do
     now = System.monotonic_time(:millisecond)
-    due = Enum.filter(state.due, &Map.has_key?(state.instances, &1))
+    due = Enum.filter(state.due, &(Map.has_key?(state.instances, &1) and referenced?(&1, state)))
 
     case Enum.find(due, &due?(Map.fetch!(state.instances, &1), now)) do
       nil ->
@@ -348,15 +350,28 @@ defmodule Lasso.Providers.ProbeCoordinator do
   defp should_probe?(nil, _now, _state), do: {false, nil}
   defp should_probe?(%{probe_ref: ref}, _now, _state) when is_reference(ref), do: {false, nil}
 
+  # A cached interval can outlive the references it was computed from.
   defp should_probe?(inst, now, state) do
-    effective_ms = effective_probe_interval_ms(state, inst.instance_id)
+    case {effective_probe_interval_ms(state, inst.instance_id), inst.last_probe_monotonic} do
+      {nil, _last} ->
+        {false, nil}
 
-    case {effective_ms, inst.last_probe_monotonic} do
-      {0, _last} -> {false, 0}
-      {_, nil} -> {true, effective_ms}
-      {interval, last} -> {now - last >= max(inst.current_backoff_ms, interval), interval}
+      {0, _last} ->
+        {false, 0}
+
+      {interval, last} ->
+        {interval_elapsed?(inst, now, interval, last) and referenced?(inst.instance_id, state),
+         interval}
     end
   end
+
+  defp interval_elapsed?(_inst, _now, _interval, nil), do: true
+
+  defp interval_elapsed?(inst, now, interval, last),
+    do: now - last >= max(inst.current_backoff_ms, interval)
+
+  defp referenced?(instance_id, state),
+    do: ObservationPolicy.references(instance_id, state.chain_id) != []
 
   defp effective_probe_interval_ms(state, instance_id) do
     inst = Map.get(state.instances, instance_id)
@@ -378,19 +393,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
     policies = ObservationPolicy.references(instance_id, state.chain_id) |> Enum.map(&elem(&1, 2))
 
     case policies do
-      [] ->
-        block_time_ms = instance_block_time_ms(instance_id)
-        MonitoringDefaults.default_probe_interval_ms(block_time_ms)
-
-      _ ->
-        ObservationPolicy.coalesce(policies, false).chain_identity_interval_ms
-    end
-  end
-
-  defp instance_block_time_ms(instance_id) do
-    case Catalog.get_instance(instance_id) do
-      {:ok, %{block_time_ms: bt}} when is_integer(bt) and bt > 0 -> bt
-      _ -> nil
+      [] -> nil
+      _ -> ObservationPolicy.coalesce(policies, false).chain_identity_interval_ms
     end
   end
 
