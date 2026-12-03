@@ -212,6 +212,19 @@ Response body includes a `lasso_meta` field:
 }
 ```
 
+### Batches
+
+Each batch entry carries the metadata of its own request, including the
+`route` it took. Body mode adds `lasso_meta` to every routed entry. Header mode
+puts a JSON array in `X-Lasso-Meta` with one item per response entry, in
+response order, and `null` for an entry answered without routing;
+`X-Lasso-Request-ID` lists the routed entries' request IDs, separated by
+commas. The array falls under the same size limit as a single response's
+metadata, which a batch of three or more entries usually exceeds; Lasso then
+omits `X-Lasso-Meta` and keeps the request IDs. Use body mode for route
+evidence on larger batches. See
+[Observability](OBSERVABILITY.md#response-metadata).
+
 Timing is measured through the end of routing, before the response is encoded.
 `upstream_latency_ms` is the time spent waiting on providers,
 `end_to_end_latency_ms` is the time from receiving the request until routing

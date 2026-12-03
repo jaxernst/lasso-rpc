@@ -56,6 +56,11 @@ curl -X POST 'http://localhost:4000/rpc/fastest/ethereum?include_meta=body' \
 
 Body mode adds `lasso_meta` to the JSON-RPC response. Header mode adds
 `X-Lasso-Request-ID` and base64url-encoded JSON in `X-Lasso-Meta`.
+In a batch, each entry carries its own metadata. Body mode adds `lasso_meta`
+to every entry Lasso routed. Header mode encodes a JSON array with one item per
+response entry, in response order, holding `null` for an entry answered
+without routing, such as an invalid one. `X-Lasso-Request-ID` then lists the
+routed entries' request IDs, separated by commas.
 The metadata contains available request, chain, strategy, selected-provider,
 retry, and timing fields. It contains provider identifiers rather than upstream
 URLs or authentication headers. Do not put secrets in provider identifiers.
@@ -65,8 +70,11 @@ config :lasso, :observability, max_meta_header_bytes: 4096
 ```
 
 This limit applies to the encoded metadata header. If the payload exceeds it,
-Lasso omits `X-Lasso-Meta` and retains the request ID header. Body metadata is
-not limited by this setting. WebSocket metadata uses the separate notification
+Lasso omits `X-Lasso-Meta` and retains the request ID header. A batch's array
+counts as one payload, and one entry with two candidate providers encodes to
+about 1.7 KB, so the default limit usually holds two entries and drops the
+header from a batch of three or more. Use body mode to see route evidence for
+larger batches. Body metadata is not limited by this setting. WebSocket metadata uses the separate notification
 contract described in [API Reference](API_REFERENCE.md).
 
 ## Telemetry
@@ -197,7 +205,6 @@ when no routing context was created. `service_profile_id` identifies the service
 the effective route. Core currently uses the same file-profile identity for
 both fields; treat them as opaque values.
 
-HTTP batch headers expose only one item's routing context. Oversized metadata
-can be omitted. If complete per-request diagnostics are required, use individual
-HTTP requests and record missing metadata explicitly; this is a diagnostics
-choice, not a requirement for consistent reads.
+HTTP batch metadata follows the response array, one item per entry. Header mode
+omits `X-Lasso-Meta` when the batch's metadata is over the header limit; body
+mode carries every entry's metadata at any batch size.

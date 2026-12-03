@@ -32,7 +32,7 @@ defmodule Lasso.RPC.Response.Success do
   @enforce_keys [:id, :jsonrpc, :raw_bytes]
   defstruct [:id, :jsonrpc, :raw_bytes, :result_offset, :capacity_lease, :result_shape]
 
-  alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
 
   @type id :: number() | String.t() | nil
 
@@ -58,6 +58,16 @@ defmodule Lasso.RPC.Response.Success do
       result_offset: Map.get(envelope, :result_offset)
     }
   end
+
+  @doc "Slices the encoded result out of the envelope without decoding it."
+  @spec result_bytes(t()) :: {:ok, binary()} | :error
+  def result_bytes(%__MODULE__{raw_bytes: bytes, result_offset: offset})
+      when is_integer(offset) do
+    with {:ok, value_end} <- UpstreamResponse.value_end(bytes, offset),
+         do: {:ok, binary_part(bytes, offset, value_end - offset)}
+  end
+
+  def result_bytes(_response), do: :error
 
   @doc "Checks a bounded result prefix for non-empty historical data without decoding the body."
   @spec verifiable_nonempty?(t()) :: boolean()

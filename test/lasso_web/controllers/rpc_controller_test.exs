@@ -30,7 +30,7 @@ defmodule LassoWeb.RPCControllerWireContractTest do
     setup_providers([%{id: "local-chain-metadata", behavior: :healthy}])
     request = %{"jsonrpc" => "2.0", "id" => 1, "method" => "eth_chainId", "params" => []}
 
-    for payload <- [request, [request]] do
+    for {payload, entry} <- [{request, & &1}, {[request], &hd/1}] do
       conn =
         build_conn()
         |> Plug.Conn.put_req_header("content-type", "application/json")
@@ -39,7 +39,7 @@ defmodule LassoWeb.RPCControllerWireContractTest do
         |> post("/rpc/#{chain}", Jason.encode!(payload))
 
       [encoded] = Plug.Conn.get_resp_header(conn, "x-lasso-meta")
-      metadata = encoded |> Base.url_decode64!(padding: false) |> Jason.decode!()
+      metadata = encoded |> Base.url_decode64!(padding: false) |> Jason.decode!() |> entry.()
       assert metadata["chain_id"] == chain
       assert metadata["service_profile_id"] == "public"
       assert metadata["profile_id"] == "public"
