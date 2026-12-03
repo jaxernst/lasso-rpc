@@ -487,8 +487,8 @@ every reason and wait.
 `LassoCore.Leases` is the request's lease ledger. A lease is held from the moment an answer
 carrying it reaches the request, however many slots refer to that answer; a release names the
 reason of the path that discarded it, and only the first release of a lease takes it out of the
-ledger; an error that replaces another releases the old lease unless the new answer carries it; the finish hands off the answer's lease
-and releases whatever is still held. The request context carries the ledger, and the shell
+ledger; an error that replaces another releases the old lease unless the new answer carries it;
+the finish hands off the answer's lease and releases whatever is still held. The request context carries the ledger, and the shell
 performs each release it emits against the lease table. The pipeline's own lease comparison at
 the finish and `Capacity.discard` on the retirement path are gone; leaf parity leaves the ledger
 out of compared contexts, since the leaf base has none.
@@ -499,6 +499,55 @@ out of compared contexts, since the leaf base has none.
     anything the core decides. Clean build from an empty `_build` with the tracer on. Zero
     unexplained differences over every harness test and at least 20,000 seeds. A list of
     constructs that do not translate directly to Gleam or JavaScript.
+
+**C4 as landed.** `test/lasso_core/second_shell_test.exs` is a second shell written only
+against the core's public functions. It interprets `LassoCore.Request.step` over a scripted
+fleet: it performs each command against the script, answers each question from it, holds and
+disposes of each upstream answer's lease through `LassoCore.Leases`, and decides nothing the
+core decides. It walks the pipeline's named paths, the phases around the walk (head
+admission's publication, the rank order of the fleet, transaction confirmation's lookups and a
+hedge's claim and run) and 20,000 generated fleets. Every generated walk finishes once within a
+bounded number of steps, with no lease held, none released twice, every lease released or
+handed off, and the dispatch count equal to the channels sent. Between them the walks reach
+the twenty-one commands the test lists, from a pop to each way a walk ends, so the checks
+are not vacuous.
+
+A test build from an empty build folder, every dependency included, compiles with the purity
+tracer and the compiled-module check on and no warnings in the application; the core tests
+pass in it.
+
+The trace differential covers every harness test and seeds 1 to 20,000 with no real
+difference. Seeds 1 to 2,000 ran with every harness test against two base recordings; seeds
+2,001 to 20,000 ran in batches of 1,000, base against the branch. Three seeds differed once each
+(1035, 2743 and 16395): on a transaction submission, a claim audit's census landed before the
+next record in one run and after it in the other, in both directions. Each matched in three runs
+on base and three on the branch.
+
+**Constructs that do not translate directly.** The core is plain functions over plain data,
+but these need a decision, not a transcription, in Gleam or on JavaScript:
+
+- Floats. `Ending.latency_ms` divides microseconds by 1,000 into a float, and `LassoCore.Rank`
+  uses `:math.pow` and `:math.log` for latency weights and weighted draws
+  (`lib/lasso_core/rank.ex:256, 311, 321, 362`). Bit-identical results across runtimes are not
+  guaranteed, so a port compares ranks, not weights, or moves the weights to integers.
+- Integers wider than 53 bits. Block quantities are 64-bit (`analysis.ex`), and the raw
+  transaction reader decodes hex and big-endian lengths (`method_kind.ex:253, 344`); JavaScript
+  needs `BigInt` for both.
+- Integer division. `div` and `rem` truncate toward zero (`budget.ex`, `breaker.ex`,
+  `error_choice.ex`, `rank.ex`, `confirmation.ex`, `attempt/websocket.ex`); Gleam's `/` on
+  `Int` truncates too, JavaScript's `Math.floor` does not for negatives.
+- Byte strings. `byte_size`, `binary_part` and binary patterns count bytes; JavaScript strings
+  count UTF-16 units, so the analysis and classification readers take bytes.
+- Regular expressions. `classify.ex`, `classify/retry_after.ex` and `classify/transaction.ex`
+  use PCRE patterns, including `\b`, `\A`, `\z` and case-insensitive matching. They stay as
+  primitives the host provides.
+- Unicode. `String.downcase` and grapheme counting (`bounded_message`, ruling 7) depend on the
+  runtime's Unicode tables.
+- Records and atoms. `LassoCore.Ending` and `LassoCore.Recovery` use `Record` tuples, and
+  results are tagged with atoms; both become custom types.
+- Equality. Leases, confirmation evidence and request state compare maps, tuples and opaque
+  tokens structurally with `==`; JavaScript needs a deep equality, and maps with tuple keys
+  need a keyed encoding.
 
 ## Boundary of the core
 
