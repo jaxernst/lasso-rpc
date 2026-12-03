@@ -1697,11 +1697,25 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp fallback_recorded(:unrecorded, ctx, _attempt), do: ctx
 
-  defp fallback_ended(:exhaust_dispatch, walk), do: walk_command(:exhaust_dispatch, walk)
+  defp fallback_ended(:exhaust_dispatch, %{attempt: attempt, ctx: ctx} = walk),
+    do:
+      walk_command(:exhaust_dispatch, %{
+        walk
+        | ctx: last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
+      })
+
   defp fallback_ended(:walk_on, walk), do: walk(:next, %{walk | source: [], passed_over: []})
 
   defp fallback_ended(:terminal, %{attempt: attempt, ctx: ctx}),
     do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, ctx.log_range_error)
+
+  # The owner reports an attempt's cutoff as an atom. At the dispatch limit the last attempt's
+  # error becomes the answer, so it is the timeout error a lone route answers with. An attempt
+  # proven never dispatched returns its send to the budget, so it never ends at the limit.
+  defp last_deadline_as_timeout(ctx, %{fact: %AttemptTerminal.Deadline{}} = outcome, channel),
+    do: %{ctx | last_attempt_error: owner_terminal_error(outcome, channel)}
+
+  defp last_deadline_as_timeout(ctx, _outcome, _channel), do: ctx
 
   defp handle_owner_terminal(
          outcome,

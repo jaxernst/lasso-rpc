@@ -32,7 +32,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
       try do
         case UpstreamAdmission.admit_budget(Keyword.get(opts, :request_budget), :http) do
           :ok ->
-            request |> stream_request(finch_name, request_options, lease, nil, nil) |> consumer.()
+            request
+            |> stream_request(finch_name, request_options, deadline_us, lease, nil, nil)
+            |> consumer.()
 
           {:error, reason} ->
             {:error, reason}
@@ -216,6 +218,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
                  request,
                  finch_name,
                  request_options,
+                 deadline_us,
                  opts,
                  lease,
                  context,
@@ -268,10 +271,27 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     {:error, error}
   end
 
-  defp finch_request(request, finch_name, request_options, opts, lease, context, tracker_token) do
+  defp finch_request(
+         request,
+         finch_name,
+         request_options,
+         deadline_us,
+         opts,
+         lease,
+         context,
+         tracker_token
+       ) do
     case Keyword.get(opts, :request_fun) do
       nil ->
-        stream_request(request, finch_name, request_options, lease, context, tracker_token)
+        stream_request(
+          request,
+          finch_name,
+          request_options,
+          deadline_us,
+          lease,
+          context,
+          tracker_token
+        )
 
       request_fun when is_function(request_fun, 3) ->
         case request_fun.(request, finch_name, request_options) do
@@ -287,7 +307,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  defp stream_request(request, finch_name, request_options, lease, context, tracker_token) do
+  defp stream_request(
+         request,
+         finch_name,
+         request_options,
+         deadline_us,
+         lease,
+         context,
+         tracker_token
+       ) do
     response_limit = UpstreamAdmission.response_limit(lease.admission)
 
     initial = %{
@@ -328,6 +356,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
            initial,
            stream_fun,
            request_options,
+           deadline_us,
            context,
            tracker_token
          ) do
@@ -355,12 +384,15 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   # Mint 1.11 reports a receive timeout. Its unfinished response can then be
   # mistaken for the next request's response. Kill the checkout owner at our
   # deadline, before Finch's own receive timeout, so the checkout is discarded.
+  # The wait ends at or after the absolute deadline, so an attempt silent until
+  # its cutoff is stamped as ending there, which the attempt owner judges a deadline.
   defp stream_with_deadline(
          request,
          finch_name,
          initial,
          stream_fun,
          request_options,
+         deadline_us,
          context,
          tracker_token
        ) do
@@ -390,7 +422,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
         end)
       )
 
-    case Task.yield(task, timeout_ms) do
+    wait_ms = max(-Integer.floor_div(System.monotonic_time(:microsecond) - deadline_us, 1_000), 0)
+
+    case Task.yield(task, wait_ms) do
       {:ok, {{:returned, result}, state}} ->
         DispatchTracker.merge_attempt(context, state)
         result
