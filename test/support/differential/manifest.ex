@@ -14,7 +14,7 @@ defmodule Lasso.Test.Differential.Manifest do
   @doc "Writes the manifest of the tests the arguments select to `file`."
   def main([file | args]) do
     expected = expected(args)
-    File.write!(file, :erlang.term_to_binary(expected))
+    File.write!(file, :erlang.term_to_binary(expected, [:deterministic]))
 
     IO.puts(
       "manifest: #{map_size(expected)} tests, #{inspect(Enum.frequencies(Map.values(expected)))}"
