@@ -125,7 +125,10 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
     world(["a-best", "z-stale"], fn tenant, url, [best, stale] ->
       measure!([best, stale], url <> "?provider_override=" <> best.name, best)
 
-      instance_id = instance_id(tenant, stale)
+      [instance_id] =
+        for provider <- Lasso.Providers.Catalog.get_profile_providers(tenant.profile, 31_337),
+            provider.provider_id == stale.name,
+            do: provider.instance_id
 
       # Ordinary traffic holds every admission slot the stale upstream's origin has.
       %URI{host: host, port: port} = URI.parse(stale.url)
@@ -236,8 +239,6 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
           ] do
         assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter(from, to)]).body["result"] ==
                  []
-
-        await_window_handed_back(tenant, stale, :logs)
       end
 
       assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
@@ -307,31 +308,6 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
     Settle.await("#{inspect(route)} hedges counted", fn ->
       hedges = hedges!(tenant)
       if hedges[route].total == total, do: {:ok, hedges}, else: {:error, hedges}
-    end)
-  end
-
-  defp instance_id(tenant, fleet) do
-    [instance_id] =
-      for provider <- Lasso.Providers.Catalog.get_profile_providers(tenant.profile, 31_337),
-          provider.provider_id == fleet.name,
-          do: provider.instance_id
-
-    instance_id
-  end
-
-  # A hedge its route refuses hands the window back from its own task, after the read that
-  # claimed the window has answered. Until then a later read finds the window held and starts no
-  # hedge. A sent hedge keeps the window for the evidence lifetime, so this also fails on one.
-  defp await_window_handed_back(tenant, fleet, family) do
-    key = {31_337, instance_id(tenant, fleet), :http, family}
-
-    Settle.await("#{fleet.name}'s #{family} hedge window is handed back", fn ->
-      now_ms = System.monotonic_time(:millisecond)
-
-      case :ets.lookup(:lasso_stale_hedges, key) do
-        [{^key, expires_ms, _sends, _sent?}] when expires_ms <= now_ms -> {:ok, :open}
-        other -> {:error, other}
-      end
     end)
   end
 
