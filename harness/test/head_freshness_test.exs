@@ -9,41 +9,46 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   @address "0x" <> String.duplicate("11", 20)
   @hash "0x" <> String.duplicate("ab", 32)
 
+  # The two current upstreams answer 100 ms apart, so a latency-ranked read weighs the faster
+  # far above the slower and its seeded draws fall the same way in every run.
   test "a lagging primary keeps historical reads and loses every read that needs the head" do
-    world(fn tenant, [primary | current] = fleets ->
-      lead(tenant, fleets)
-      tx = %{"to" => @address, "data" => "0x12345678"}
+    world(
+      fn tenant, [primary | current] = fleets ->
+        lead(tenant, fleets)
+        tx = %{"to" => @address, "data" => "0x12345678"}
 
-      for strategy <- ["priority", "load-balanced", "fastest", "balanced-fast"],
-          {method, params} <- [
-            {"eth_getBalance", [@address, "latest"]},
-            {"eth_getBalance", [@address]},
-            {"eth_call", [tx]},
-            {"eth_estimateGas", [tx]},
-            {"eth_getTransactionCount", [@address]},
-            {"eth_blockNumber", []},
-            {"eth_getTransactionReceipt", [@hash]},
-            {"eth_getLogs", [%{"fromBlock" => hex(9_990), "toBlock" => "latest"}]},
-            {"eth_getLogs", [%{"fromBlock" => hex(9_990)}]},
-            {"eth_getLogs", [%{"fromBlock" => hex(9_990), "toBlock" => hex(@current)}]}
-          ] do
-        assert [sent] = sends(tenant, fleets, method, params, strategy)
-        assert sent in Enum.map(current, & &1.name), "#{strategy} #{method} #{inspect(params)}"
-        hedged!(strategy)
-      end
+        for strategy <- ["priority", "load-balanced", "fastest", "balanced-fast"],
+            {method, params} <- [
+              {"eth_getBalance", [@address, "latest"]},
+              {"eth_getBalance", [@address]},
+              {"eth_call", [tx]},
+              {"eth_estimateGas", [tx]},
+              {"eth_getTransactionCount", [@address]},
+              {"eth_blockNumber", []},
+              {"eth_getTransactionReceipt", [@hash]},
+              {"eth_getLogs", [%{"fromBlock" => hex(9_990), "toBlock" => "latest"}]},
+              {"eth_getLogs", [%{"fromBlock" => hex(9_990)}]},
+              {"eth_getLogs", [%{"fromBlock" => hex(9_990), "toBlock" => hex(@current)}]}
+            ] do
+          assert [sent] = sends(tenant, fleets, method, params, strategy)
+          assert sent in Enum.map(current, & &1.name), "#{strategy} #{method} #{inspect(params)}"
+          hedged!(strategy)
+        end
 
-      for {method, params} <- [
-            {"eth_getBalance", [@address, hex(9_000)]},
-            {"eth_call", [tx, hex(9_000)]},
-            {"eth_call", [tx, "finalized"]},
-            {"eth_getBlockByHash", [@hash, false]},
-            {"eth_getLogs", [%{"fromBlock" => hex(8_990), "toBlock" => hex(9_000)}]},
-            {"eth_sendRawTransaction", ["0x02f86c0180843b9aca00825208"]}
-          ] do
-        assert sends(tenant, fleets, method, params) == [primary.name],
-               "#{method} #{inspect(params)}"
-      end
-    end)
+        for {method, params} <- [
+              {"eth_getBalance", [@address, hex(9_000)]},
+              {"eth_call", [tx, hex(9_000)]},
+              {"eth_call", [tx, "finalized"]},
+              {"eth_getBlockByHash", [@hash, false]},
+              {"eth_getLogs", [%{"fromBlock" => hex(8_990), "toBlock" => hex(9_000)}]},
+              {"eth_sendRawTransaction", ["0x02f86c0180843b9aca00825208"]}
+            ] do
+          assert sends(tenant, fleets, method, params) == [primary.name],
+                 "#{method} #{inspect(params)}"
+        end
+      end,
+      delays: [0, 20, 120]
+    )
   end
 
   test "a deferred lagging route still serves when the current routes fail" do
@@ -385,7 +390,7 @@ defmodule Lasso.Harness.HeadFreshnessTest do
 
     fleets =
       if Keyword.get(opts, :paced, true),
-        do: paced!("freshness", heights),
+        do: paced!("freshness", heights, Keyword.get(opts, :delays)),
         else: fleets!("freshness", heights)
 
     Keyword.get(opts, :before_open, fn _fleets -> :ok end).(fleets)
@@ -411,11 +416,12 @@ defmodule Lasso.Harness.HeadFreshnessTest do
     end
   end
 
-  # Each upstream answers 20 ms after the one before it, so the newest of two equal heads and
-  # the faster of two current upstreams are the same in every run.
-  defp paced!(prefix, heights) do
+  # Each upstream answers 20 ms after the one before it unless given its own delays, so the
+  # newest of two equal heads and the faster of two current upstreams are the same in every run.
+  defp paced!(prefix, heights, delays \\ nil) do
     fleets = fleets!(prefix, heights)
-    for {fleet, i} <- Enum.with_index(fleets), do: Fleet.pace(fleet, i * 20)
+    delays = delays || Enum.map(Enum.with_index(fleets), fn {_fleet, i} -> i * 20 end)
+    for {fleet, delay} <- Enum.zip(fleets, delays), do: Fleet.pace(fleet, delay)
     fleets
   end
 
