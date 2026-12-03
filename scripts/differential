@@ -17,6 +17,9 @@
 #                                                 list every difference between two recordings of
 #                                                 the manifest's tests from the named builds; see
 #                                                 Lasso.Test.Differential.Compare
+#   scripts/differential replay TRACE            replay every request machine step TRACE holds
+#                                                 through this checkout's machine; see
+#                                                 Lasso.Test.Differential.Replay
 #   scripts/differential gate [--outcomes FILE] SUMMARY...
 #                                                 decide a run from its shards' compare summaries:
 #                                                 every shard equal, every trace point and outcome
@@ -140,6 +143,10 @@ compare() {
   MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$@"
 }
 
+replay() {
+  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Replay.main(System.argv())' -- "$@"
+}
+
 gate() {
   MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Gate.main(System.argv())' -- "$@"
 }
@@ -152,6 +159,7 @@ case "$command" in
   manifest) manifest "$@" ;;
   run) run "$@" ;;
   compare) compare "$@" ;;
+  replay) replay "$@" ;;
   gate) gate "$@" ;;
-  *) sed -n '2,25p' "$0"; exit 2 ;;
+  *) sed -n '2,28p' "$0"; exit 2 ;;
 esac

@@ -575,19 +575,28 @@ defmodule LassoCore.Request do
   def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   def dispatch_rejection(reason), do: {:bounded, reason}
 
-  @typedoc "What the shell tells the request's preparation it found or did."
-  @type preparation_event ::
-          {:method, :allowed | :disallowed}
-          | :head_initialized
-          | :route_captured
-          | {:payload, :ok | :invalid}
-          | {:override, :ok | :missing}
+  @typedoc "Whether the request may go on, or who closed it."
+  @type openness :: :ok | :caller_abandoned | :deadline_exhausted
 
   @typedoc """
-  What the shell does next to prepare the request. `:admit` hands the prepared request to
-  local publication and then the walk.
+  What the shell observed performing the machine's last command. Performing a command that
+  captures the route or prepares a valid payload also reads whether the request is still open;
+  finding no reachable pinned provider also reads where that provider stands.
   """
-  @type preparation_command ::
+  @type observation ::
+          {:method, :allowed | :disallowed}
+          | :head_initialized
+          | {:route_captured, openness()}
+          | {:payload, :ok, openness()}
+          | {:payload, :invalid}
+          | {:override, :ok}
+          | {:override, :missing, pin_scope()}
+
+  @typedoc """
+  What the shell does next. `:admit` hands the prepared request to local publication and then
+  the walk.
+  """
+  @type command ::
           :initialize_head
           | :capture_route
           | :prepare_payload
@@ -610,28 +619,27 @@ defmodule LassoCore.Request do
   @type pin_refusal :: :outside_route | :reserved | :not_found
 
   @doc """
-  One turn of the request's preparation, from the method check through head setup, route
+  The request machine: the request after `observation` and the commands the shell performs
+  next, in order. It covers preparation, from the method check through head setup, route
   capture, the encoded payload and a pinned provider, with the request's openness checked after
   capture and again after the payload.
-
-  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`) and, for a
-  pinned provider the route cannot reach, `:pin_scope`.
   """
-  @spec prepare(preparation_event(), Facts.t()) :: preparation_command() | {:read, atom()}
-  def prepare({:method, :allowed}, _facts), do: :initialize_head
-  def prepare({:method, :disallowed}, _facts), do: :refuse_method
-  def prepare(:head_initialized, _facts), do: :capture_route
-  def prepare(:route_captured, facts), do: if_open(:prepare_payload, facts)
-  def prepare({:payload, :ok}, facts), do: if_open(:check_override, facts)
-  def prepare({:payload, :invalid}, _facts), do: :refuse_payload
-  def prepare({:override, :ok}, _facts), do: :admit
+  @spec step(t(), observation()) :: {t(), [command()]}
+  def step(request, {:method, :allowed}), do: {request, [:initialize_head]}
+  def step(request, {:method, :disallowed}), do: {request, [:refuse_method]}
+  def step(request, :head_initialized), do: {request, [:capture_route]}
+  def step(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
+  def step(request, {:route_captured, closed}), do: {request, closed(closed)}
+  def step(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
+  def step(request, {:payload, :ok, closed}), do: {request, closed(closed)}
+  def step(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
+  def step(request, {:override, :ok}), do: {request, [:admit]}
 
-  def prepare({:override, :missing}, facts) do
-    case Facts.read(facts, :pin_scope) do
-      {:ok, scope} -> {:refuse_pin, pin_refusal(scope)}
-      asked -> asked
-    end
-  end
+  def step(request, {:override, :missing, scope}),
+    do: {request, [{:refuse_pin, pin_refusal(scope)}]}
+
+  defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
+  defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]
 
   @doc "Why a pinned provider the captured route cannot reach is refused."
   @spec pin_refusal(pin_scope()) :: pin_refusal()
@@ -661,15 +669,6 @@ defmodule LassoCore.Request do
     case Facts.read(facts, :recovery_holds) do
       {:ok, true} -> :summarize
       {:ok, false} -> :discard
-      asked -> asked
-    end
-  end
-
-  defp if_open(next, facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> next
-      {:ok, :caller_abandoned} -> {:close, :caller_abandoned}
-      {:ok, :deadline_exhausted} -> {:bounded, :deadline_exhausted}
       asked -> asked
     end
   end

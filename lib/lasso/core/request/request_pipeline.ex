@@ -186,7 +186,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
 
     {:method, method_allowance(method)}
-    |> prepare(preparation)
+    |> prepare(ctx.request, preparation)
     |> TransactionConfirmation.confirm(
       execution_scope,
       caller_guard,
@@ -240,56 +240,69 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # The core orders the request's preparation; the shell performs each command and answers
-  # with what it found.
-  defp prepare(event, preparation) do
-    command = Facts.ask(&Request.prepare(event, &1), &preparation_fact(&1, &2, preparation))
-    preparation_command(command, preparation)
+  # The request machine decides each step of preparation; the shell performs its command and
+  # answers with what it observed. The machine's state joins the context once preparation ends.
+  defp prepare(observation, request, preparation) do
+    {request, [command]} = Request.step(request, observation)
+    perform(command, request, preparation)
   end
 
-  defp preparation_fact(:request_open, _facts, %{ctx: ctx, guard: caller_guard}),
-    do: request_openness(ctx, caller_guard)
+  defp perform(:initialize_head, request, %{ctx: ctx} = preparation),
+    do: prepare(:head_initialized, request, %{preparation | ctx: HeadPolicy.initialize(ctx)})
 
-  defp preparation_fact(:pin_scope, _facts, %{ctx: ctx, opts: opts}),
-    do: pin_scope(ctx.routing_capture, opts.provider_override)
+  defp perform(:capture_route, request, %{ctx: ctx, guard: caller_guard} = preparation) do
+    ctx = capture_routing(ctx)
 
-  defp preparation_command(:initialize_head, %{ctx: ctx} = preparation),
-    do: prepare(:head_initialized, %{preparation | ctx: HeadPolicy.initialize(ctx)})
+    prepare({:route_captured, request_openness(ctx, caller_guard)}, request, %{
+      preparation
+      | ctx: ctx
+    })
+  end
 
-  defp preparation_command(:capture_route, %{ctx: ctx} = preparation),
-    do: prepare(:route_captured, %{preparation | ctx: capture_routing(ctx)})
-
-  defp preparation_command(:prepare_payload, %{ctx: ctx, rpc_request: rpc_request} = preparation) do
-    case prepare_request(ctx, rpc_request) do
+  defp perform(:prepare_payload, request, %{ctx: ctx, guard: caller_guard} = preparation) do
+    case prepare_request(request, preparation.rpc_request) do
       {:ok, prepared_request} ->
         ctx = RequestContext.set_prepared_request(ctx, prepared_request)
-        prepare({:payload, :ok}, %{preparation | ctx: ctx})
+
+        prepare(
+          {:payload, :ok, request_openness(ctx, caller_guard)},
+          request,
+          %{preparation | ctx: ctx}
+        )
 
       {:error, reason} ->
-        prepare({:payload, :invalid}, Map.put(preparation, :invalid_payload, reason))
+        prepare({:payload, :invalid}, request, Map.put(preparation, :invalid_payload, reason))
     end
   end
 
-  defp preparation_command(:check_override, %{ctx: ctx, opts: opts} = preparation),
-    do: prepare({:override, provider_override(opts, ctx)}, preparation)
+  defp perform(:check_override, request, %{ctx: ctx, opts: opts} = preparation) do
+    case provider_override(opts, ctx) do
+      :ok ->
+        prepare({:override, :ok}, request, preparation)
 
-  defp preparation_command(:admit, %{ctx: ctx, opts: opts, guard: caller_guard}),
-    do: execute_admitted_request(ctx, opts, caller_guard)
+      :missing ->
+        scope = pin_scope(ctx.routing_capture, opts.provider_override)
+        prepare({:override, :missing, scope}, request, preparation)
+    end
+  end
 
-  defp preparation_command(:refuse_method, %{ctx: ctx}),
-    do: finalize_error(product_policy_error(), ctx)
+  defp perform(:admit, request, %{ctx: ctx, opts: opts, guard: caller_guard}),
+    do: execute_admitted_request(%{ctx | request: request}, opts, caller_guard)
 
-  defp preparation_command(:refuse_payload, %{ctx: ctx, invalid_payload: reason}),
-    do: finalize_prepare_error(reason, ctx)
+  defp perform(:refuse_method, request, %{ctx: ctx}),
+    do: finalize_error(product_policy_error(), %{ctx | request: request})
 
-  defp preparation_command({:refuse_pin, refusal}, %{ctx: ctx} = preparation),
-    do: finalize_error(pin_error(refusal, preparation), ctx)
+  defp perform(:refuse_payload, request, %{ctx: ctx, invalid_payload: reason}),
+    do: finalize_prepare_error(reason, %{ctx | request: request})
 
-  defp preparation_command({:close, :caller_abandoned}, %{ctx: ctx}),
-    do: finalize_caller_abandoned(ctx)
+  defp perform({:refuse_pin, refusal}, request, %{ctx: ctx} = preparation),
+    do: finalize_error(pin_error(refusal, preparation), %{ctx | request: request})
 
-  defp preparation_command({:bounded, reason}, %{ctx: ctx}),
-    do: finalize_bounded_error(ctx, reason)
+  defp perform({:close, :caller_abandoned}, request, %{ctx: ctx}),
+    do: finalize_caller_abandoned(%{ctx | request: request})
+
+  defp perform({:bounded, reason}, request, %{ctx: ctx}),
+    do: finalize_bounded_error(%{ctx | request: request}, reason)
 
   defp method_allowance(method),
     do: if(MethodConstraints.disallowed?(method), do: :disallowed, else: :allowed)
@@ -2644,7 +2657,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  defp prepare_request(%RequestContext{request: %{budget: budget}}, rpc_request) do
+  defp prepare_request(%{budget: budget}, rpc_request) do
     PreparedRequest.new(rpc_request, "lasso-" <> budget.execution_nonce)
   end
 

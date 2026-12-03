@@ -15,6 +15,9 @@ defmodule Lasso.Test.Differential.Recorder do
   and each client call is claimed by the session it started; calls no session claims are kept
   per test.
 
+  Where the build has a request machine, each session's calls of `LassoCore.Request.step/2`
+  are kept apart from its ledger, raw and in order, for `Lasso.Test.Differential.Replay`.
+
   Values are encoded when the event is handled, so a fake upstream's name, a profile and an
   instance are resolved while the fixture that owns them is alive.
   """
@@ -74,6 +77,10 @@ defmodule Lasso.Test.Differential.Recorder do
   # Each upstream instance is named by the fixture whose URL it was derived from, so a port
   # another process holds, which changes the URL and the derived identifier, changes no name.
   @instance {Lasso.Providers.InstanceId, :derive, 3}
+
+  # The request machine's entry point. A build without it records no steps; the replay checks
+  # the steps of a build that has it.
+  @machine {LassoCore.Request, :step, 2}
 
   # Logs a request that ran out of time between entry and its first candidate, which only a
   # publication handoff wait reaches; it is compared whenever it runs.
@@ -215,6 +222,8 @@ defmodule Lasso.Test.Differential.Recorder do
     for mfa <- @steps, do: :erlang.trace_pattern(mfa, true, [:local])
     for mfa <- @returns, do: :erlang.trace_pattern(mfa, [{:_, [], [{:return_trace}]}], [:global])
 
+    if machine?(), do: :erlang.trace_pattern(@machine, [{:_, [], [{:return_trace}]}], [:global])
+
     :erlang.trace_pattern(@telemetry, [{[[:lasso | :_], :_, :_], [], []}], [:global])
 
     :erlang.trace(:all, true, [
@@ -246,7 +255,9 @@ defmodule Lasso.Test.Differential.Recorder do
        derivations: %{},
        verdicts: %{},
        verdict_calls: %{},
-       verdict_waiters: []
+       verdict_waiters: [],
+       steps: %{},
+       machine: %{}
      }}
   end
 
@@ -285,7 +296,11 @@ defmodule Lasso.Test.Differential.Recorder do
       background:
         Map.new(state.background, fn {label, arrivals} -> {label, Enum.sort(arrivals)} end),
       hits: state.hits,
-      notes: state.notes
+      notes: state.notes,
+      machine:
+        Map.new(state.machine, fn {id, steps} ->
+          {id, {state.sessions[id].label, Enum.reverse(steps)}}
+        end)
     }
 
     {:reply, recording, state}
@@ -413,6 +428,26 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | derivations: derivations, names: Encode.instance(s.names, instance, config)}}
   end
 
+  def handle_info(
+        {:trace_ts, pid, :call, {LassoCore.Request, :step, [state, observation]}, _ts},
+        s
+      ),
+      do: {:noreply, %{s | steps: Map.put(s.steps, pid, {state, observation})}}
+
+  def handle_info({:trace_ts, pid, :return_from, @machine, {next, commands}, _ts}, s) do
+    {{state, observation}, steps} = Map.pop!(s.steps, pid)
+    s = %{s | steps: steps}
+
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} ->
+        step = {state, observation, next, commands}
+        {:noreply, %{s | machine: Map.update(s.machine, id, [step], &[step | &1])}}
+
+      :error ->
+        {:noreply, s}
+    end
+  end
+
   def handle_info({:trace_ts, pid, :return_from, mfa, result, ts}, s) when mfa in @returns do
     case Map.fetch(s.owners, pid) do
       {:ok, id} ->
@@ -505,6 +540,9 @@ defmodule Lasso.Test.Differential.Recorder do
        )}
 
   def handle_info(_message, s), do: {:noreply, s}
+
+  defp machine?,
+    do: Code.ensure_loaded?(LassoCore.Request) and function_exported?(LassoCore.Request, :step, 2)
 
   defp start_label(s, label),
     do: %{

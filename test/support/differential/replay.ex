@@ -1,0 +1,140 @@
+defmodule Lasso.Test.Differential.Replay do
+  @moduledoc """
+  Replays every request machine step a recording holds through this build's machine.
+
+  The recorder keeps each session's calls of `LassoCore.Request.step/2` in order, with the
+  state and observation it was given and the state and commands it returned. A replay fails
+  on any step that:
+
+    * returns anything else when run again on the same state and observation;
+    * is given a state other than the one the session's previous step returned, which means
+      the shell edited the machine's state;
+    * is given an observation, or returns a command, outside the machine's declared
+      `observation` and `command` types;
+    * is given or returns a state holding a process, port, reference, function or struct.
+
+  A type is checked against the compiled typespec, which may use only atoms, integers,
+  binaries, tuples, lists, maps, unions and named types built from them; any other form fails
+  the replay rather than passing unchecked.
+  """
+
+  @machine LassoCore.Request
+
+  def main([trace]) do
+    recording = trace |> File.read!() |> :erlang.binary_to_term()
+    sessions = Map.get(recording, :machine, %{})
+    types = types(@machine)
+    steps = sessions |> Map.values() |> Enum.map(fn {_label, steps} -> length(steps) end)
+
+    problems =
+      for {id, {label, steps}} <- Enum.sort(sessions),
+          problem <- session(steps, types),
+          do: {label, id, problem}
+
+    for {label, id, problem} <- problems,
+        do: IO.puts("STEP #{label} session #{id}: #{inspect(problem, limit: 12)}")
+
+    IO.puts(
+      "#{length(steps)} sessions, #{Enum.sum(steps)} steps replayed, #{length(problems)} problems"
+    )
+
+    if problems != [] or steps == [], do: System.halt(1)
+  end
+
+  defp session(steps, types) do
+    {problems, _previous} =
+      steps
+      |> Enum.with_index(1)
+      |> Enum.flat_map_reduce(:none, fn {{state, observation, next, commands}, n}, previous ->
+        {step(n, state, observation, next, commands, previous, types), {:some, next}}
+      end)
+
+    problems
+  end
+
+  defp step(n, state, observation, next, commands, previous, types) do
+    replayed = apply(@machine, :step, [state, observation])
+
+    [
+      replayed != {next, commands} && {:replayed, n, observation, replayed, {next, commands}},
+      previous not in [:none, {:some, state}] && {:edited, n, observation},
+      not conforms?(observation, {:user_type, 0, :observation, []}, types) &&
+        {:observation, n, observation},
+      impure(state) && {:impure_state, n, impure(state)},
+      impure(next) && {:impure_state, n, impure(next)}
+    ] ++
+      for command <- commands,
+          not conforms?(command, {:user_type, 0, :command, []}, types),
+          do: {:command, n, command}
+  end
+
+  defp impure(term) when is_pid(term) or is_port(term) or is_reference(term), do: term
+  defp impure(term) when is_function(term), do: term
+  defp impure(%{__struct__: module}), do: {:struct, module}
+  defp impure(term) when is_map(term), do: term |> Map.to_list() |> impure()
+  defp impure([head | tail]), do: impure(head) || impure(tail)
+  defp impure(term) when is_tuple(term), do: term |> Tuple.to_list() |> impure()
+  defp impure(_term), do: false
+
+  defp types(module) do
+    {:ok, types} = Code.Typespec.fetch_types(module)
+
+    Map.new(types, fn {_kind, {name, type, args}} -> {{module, name, length(args)}, type} end)
+    |> Map.put(:module, module)
+  end
+
+  defp conforms?(term, {:user_type, _, name, args}, types),
+    do: conforms?(term, Map.fetch!(types, {types.module, name, length(args)}), types)
+
+  defp conforms?(term, {:remote_type, _, [{:atom, _, module}, {:atom, _, name}, args]}, _types) do
+    remote = types(module)
+    conforms?(term, Map.fetch!(remote, {module, name, length(args)}), remote)
+  end
+
+  defp conforms?(term, {:ann_type, _, [_name, type]}, types), do: conforms?(term, type, types)
+
+  defp conforms?(term, {:type, _, :union, alternatives}, types),
+    do: Enum.any?(alternatives, &conforms?(term, &1, types))
+
+  defp conforms?(term, {:atom, _, atom}, _types), do: term === atom
+  defp conforms?(term, {:integer, _, value}, _types), do: term === value
+
+  defp conforms?(term, {:op, _, :-, {:integer, _, value}}, _types), do: term === -value
+
+  defp conforms?(term, {:type, _, :tuple, :any}, _types), do: is_tuple(term)
+
+  defp conforms?(term, {:type, _, :tuple, elements}, types) when is_tuple(term) do
+    tuple_size(term) == length(elements) and
+      term
+      |> Tuple.to_list()
+      |> Enum.zip(elements)
+      |> Enum.all?(fn {t, e} -> conforms?(t, e, types) end)
+  end
+
+  defp conforms?(_term, {:type, _, :tuple, _elements}, _types), do: false
+
+  defp conforms?(term, {:type, _, :list, [element]}, types),
+    do: is_list(term) and Enum.all?(term, &conforms?(&1, element, types))
+
+  defp conforms?(term, {:type, _, :list, []}, _types), do: is_list(term)
+  defp conforms?(term, {:type, _, nil, []}, _types), do: term == []
+  defp conforms?(term, {:type, _, :map, :any}, _types), do: is_map(term) and not is_struct(term)
+  defp conforms?(term, {:type, _, :atom, []}, _types), do: is_atom(term)
+  defp conforms?(term, {:type, _, :boolean, []}, _types), do: is_boolean(term)
+  defp conforms?(term, {:type, _, :integer, []}, _types), do: is_integer(term)
+
+  defp conforms?(term, {:type, _, :non_neg_integer, []}, _types),
+    do: is_integer(term) and term >= 0
+
+  defp conforms?(term, {:type, _, :pos_integer, []}, _types), do: is_integer(term) and term > 0
+  defp conforms?(term, {:type, _, :binary, [_, _]}, _types), do: is_binary(term)
+
+  defp conforms?(term, {:type, _, :range, [low, high]}, types),
+    do: is_integer(term) and term >= value(low, types) and term <= value(high, types)
+
+  defp conforms?(_term, type, _types),
+    do: raise(ArgumentError, "the machine's types may not use #{inspect(type)}")
+
+  defp value({:integer, _, value}, _types), do: value
+  defp value({:op, _, :-, {:integer, _, value}}, _types), do: -value
+end

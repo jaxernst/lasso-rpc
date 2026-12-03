@@ -1,14 +1,18 @@
 # Pure request core
 
 The request path is being split into a pure core that decides and a thin OTP shell that
-performs. The core is one machine per request phase:
+performs. The core is one machine with one entry point:
 
 ```elixir
-step(state, event, now) :: {state, [command]}
+LassoCore.Request.step(state, observation) :: {state, [command]}
 ```
 
-Events say what happened, commands say what should happen, and the shell performs the
-commands and feeds the results back as events. Code moves; it is not rewritten. A decision
+Observations say what the shell saw, commands say what it does next, and the shell performs
+the commands in order and feeds what it saw back as the next observation. The machine covers
+four phases in turn: preparation; walk and selection; an attempt and its effects; finish.
+Observations and commands are tagged tuples of plain data with declared types, the state is
+plain data with a lease as a scalar token, and the shell never edits the state between steps.
+[The replay](#the-machine-replay) checks each of those on every recorded step. Code moves; it is not rewritten. A decision
 that is an expression in `request_pipeline.ex` today becomes the same expression in a pure
 function with its inputs passed in.
 
@@ -405,10 +409,13 @@ Leaf parity runs every analysis entry point over forty-six selector values at ea
 positions for nineteen methods, every pair of log-filter bounds, the trace range method and
 four option sets, and the selector class of every block fact those produce.
 
-**Move 16, preparation order.** `Request.prepare/2` orders a request's preparation: a
+**Move 16, preparation order.** The request machine's first phase orders a request's
+preparation: a
 disallowed method is refused before anything else, then the head policy is set up, the route
 captured, openness checked, the payload encoded, openness checked again and a pinned provider
-looked up in the captured route. A pin the route cannot reach is refused with
+looked up in the captured route. The shell reads openness as part of performing a capture or a
+valid encoding, and a missing pin's standing in the route as part of the lookup, so each
+reading arrives in the observation that needs it. A pin the route cannot reach is refused with
 `Request.pin_refusal/1`'s reason: outside a route that names its providers, reserved for the
 routes that name it, or not found. The shell keeps the method table, the head policy's setup,
 the capture, the encoding with its fallback encoder (bytes stay in the shell) and the lookup,
@@ -845,6 +852,28 @@ representation or paired fixtures on both targets.
   decoding and structural limits; the walk recurses as deep as the params. Guarded
   constructors and rescue paths become explicit results or stay shell behaviour. JSON and
   the term format stay at the shell boundary.
+
+## The machine replay
+
+The recorder keeps each session's calls of `LassoCore.Request.step/2` in order, raw, apart from
+the ledger the differential compares. `scripts/differential replay TRACE` runs every recorded
+step again through this checkout's machine and fails on a step that returns anything else, on a
+state other than the one the previous step returned, on an observation or command outside the
+declared `observation` and `command` types (checked against the compiled typespecs, which may
+use only atoms, integers, binaries, tuples, lists, maps, unions and named types of those), and
+on a state holding a process, port, reference, function or struct.
+
+Each phase reports three progress numbers: branches left in the request driver
+(`Lasso.RPC.RequestPipeline`: clauses of each `case`, `receive` and `if`, and each function
+clause after a function's first), distinct core functions the shell calls directly, both read
+from the compiled modules by `scripts/core_progress.exs`, and minor collections and heap words
+reclaimed per request for a read and a failover, from the CPU bar's count mode, which must not
+rise against the previous phase.
+
+| Phase | Driver branches | Direct core calls | Read: minor GCs, words | Failover: minor GCs, words |
+|---|---|---|---|---|
+| Before the machine | PENDING | PENDING | PENDING | PENDING |
+| 1. Preparation | PENDING | PENDING | PENDING | PENDING |
 
 ## Differential evidence before C2
 
