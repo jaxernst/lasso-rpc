@@ -553,6 +553,34 @@ but these need a decision, not a transcription, in Gleam or on JavaScript:
   tokens structurally with `==`; JavaScript needs a deep equality, and maps with tuple keys
   need a keyed encoding.
 
+## Narrowed contracts
+
+A wrapper keeps base's behaviour for every input a caller in this repository, a configured
+adapter or callback behaving as documented, or a downstream build can send. For inputs nothing
+can send, such as a map missing required keys, a callback that raises or changes its answer on
+a second call, or an option of the wrong type, the branch does not preserve base's exception or
+evaluation order. Each such input is listed here with both behaviours, and leaf parity's
+generators stay inside the valid domain.
+
+| Input nothing sends | Base | Branch |
+|---|---|---|
+| `HeadPolicy.selection_request` under a local policy for a method outside the head acquisitions, such as `eth_getBalance` with `[]` | rewrites it to `{"eth_getBlockByNumber", ["latest", false]}` | fails the acquisition match; local initialization admits only acquisition methods |
+| `Admission.choose` for a system request | continues without reading profile, chain, method or params | reads them first, then continues |
+| `HeadPolicy.accept` with a guarded publication refusal | refuses before reading the local policy bounds | reads the bounds, then refuses the same way |
+| `RequestAnalysis.analyze` with an option term of the wrong type, such as `:invalid` | answers from the method and selector when they decide without the options | reads the options first and raises |
+| A logs filter given as an `Access` struct rather than a map | read through `Access` | read with `Map.get`; JSON decoding yields plain maps |
+| `ExecutionReducer` built by hand with invalid or nil observations | answers `eligible?/2` from its deadline | enumerates the observations and raises |
+| `RequestOwner` preflight after the caller is already down | reads no shutdown flag | reads the shutdown flag, a process dictionary lookup, then abandons the same way |
+| `RoutingPlan` listed-provider callback that raises on its second call | calls it for membership and again for the item's sort key, and raises | calls it once per item and returns the item |
+| `SiblingLast.order` channel or band callbacks that change between calls | calls them again in the band, sibling, independent and refill searches | calls each once per item |
+| `BalancedFast` weights whose arithmetic fails, such as `1.0e-320` | draws and weighs one key at a time, raising after the first draw | draws every uniform, then raises the same error |
+| `LoadBalanced` rate callback returning a non-number for a lone route | groups it as unmeasured | raises at `rate/1`; routing rates are nil or numeric |
+| A breaker report whose retriable marker is a truthy non-boolean | keeps the term | reads it as `true`; `JSONRPC.Error` builds booleans |
+| `Attempt.Report.gate_observations([], %{certainty: :dispatched})` without its timestamp | raises on the missing key | returns `[]`; snapshot constructors always set it |
+| `RequestContext` carried into the pipeline in base's shape, or `increment_retries/1` and `last_dispatched_attempt/1` before initialization | flat fields and an absolute envelope; retry 1 and nil | one decision record, a nested budget and `started_at_us`; the request is nil until initialization |
+| The context the pipeline returns | has no lease ledger | carries `leases` with the lease structs it released and handed off |
+| `BlockSelector` (`position/1`, `hash_position/1`, `extract/2`) and `MethodParamsValidator` (`eip1898_methods/0`, `eip1898_selector/1`, `quantity?/1`, `hash32?/1`) | exported | removed; their rules live in `LassoCore.Analysis`, and no reader outside the request path called them |
+
 ## Boundary of the core
 
 Every decision group on the request path, and where it sits by the end of Gate 1. "Core"
