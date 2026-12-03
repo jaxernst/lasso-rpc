@@ -54,7 +54,7 @@ defmodule LassoCore.Classify do
 
   @type constraint_claim :: :unknown | :block_span | :result_volume
 
-  @max_classification_message_graphemes 4_096
+  @max_classification_message_bytes 4_096
 
   # ===========================================================================
   # JSON-RPC 2.0 Standard Error Codes
@@ -685,12 +685,36 @@ defmodule LassoCore.Classify do
 
   @revert_selectors ["0x08c379a0", "0x4e487b71"]
 
-  @doc "Truncates a message to the length the classifier reads."
+  @doc """
+  Truncates a message to the part the classifier reads: its first 4,096 bytes, cut back to a
+  whole code point. Only a UTF-8 sequence the cut left unfinished is dropped; any other byte at
+  the cut, valid or not, is kept as it is.
+  """
   @spec bounded_message(term()) :: term()
-  def bounded_message(message) when is_binary(message),
-    do: String.slice(message, 0, @max_classification_message_graphemes)
+  def bounded_message(message)
+      when is_binary(message) and byte_size(message) > @max_classification_message_bytes do
+    head = binary_part(message, 0, @max_classification_message_bytes)
+    binary_part(head, 0, byte_size(head) - unfinished_tail(head))
+  end
 
   def bounded_message(message), do: message
+
+  # How many bytes at the end of `head` begin a code point that needs more than they hold.
+  defp unfinished_tail(head), do: unfinished_tail(head, byte_size(head), 1)
+
+  defp unfinished_tail(_head, _size, 4), do: 0
+
+  defp unfinished_tail(head, size, held) do
+    case binary_part(head, size - held, 1) do
+      <<0b10::2, _::6>> -> unfinished_tail(head, size, held + 1)
+      byte -> if sequence_length(byte) > held, do: held, else: 0
+    end
+  end
+
+  defp sequence_length(<<0b110::3, _::5>>), do: 2
+  defp sequence_length(<<0b1110::4, _::4>>), do: 3
+  defp sequence_length(<<0b11110::5, _::3>>), do: 4
+  defp sequence_length(_byte), do: 1
 
   @doc """
   The static classification of an error before any provider rule: its category, the path

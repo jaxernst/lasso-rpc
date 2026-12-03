@@ -244,25 +244,35 @@ the branch does not.
 that the same clause without the contraction is still quota exhaustion. No harness test sends
 such a message, so the trace differential needs no exception.
 
-## 7. The classified part of a message is counted in graphemes
+## 7. The classified part of a message is its first 4,096 bytes
 
-Status: proposed. The branch keeps the base behaviour.
+Status: approved.
 
 **Base.** The classifier reads the first 4,096 graphemes of an upstream message
 (`error_classification.ex:57, 793`). Where grapheme boundaries fall depends on the Unicode
 tables of the runtime, so a phrase near the cut of a long non-ASCII message can be read on one
 runtime and not another.
 
-**Branch.** Unchanged until approved. The proposal counts the cap in bytes, cut back to a
-whole code point.
+**Branch.** The classifier reads the first 4,096 bytes, cut back to a whole code point
+(`LassoCore.Classify.bounded_message/1`). Only a UTF-8 sequence the cut left unfinished is
+dropped: a lead byte at the end with fewer continuation bytes than it declares. Any other
+byte at the cut, valid UTF-8 or not, is kept as it is, so invalid bytes are read as base reads
+them, as bytes. A message of 4,096 bytes or fewer is read whole, as before. The log range
+detector's own 4,096-grapheme cut (`lib/lasso/core/support/log_range_limit.ex:164`) is shell
+code and is unchanged.
 
-**Who can see it.** An upstream whose error is longer than the cap with a classifying phrase
-near it, and only across runtimes with different Unicode tables.
+**Who can see it.** An upstream whose error is longer than 4,096 bytes and shorter than 4,096
+graphemes with a classifying phrase past the byte cut. On one runtime, the same message changes
+classification: a quota phrase after 1,400 copies of `é` written as `e` and a combining mark
+(4,200 bytes, 1,400 graphemes) is quota exhaustion on base and is not read on the branch.
 
 **Why.** The core's answer should not depend on the runtime's Unicode version.
 
-**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that a message of combining
-sequences is cut after 4,096 graphemes, not code points or bytes.
+**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that the quota phrase after 1,400
+combining sequences is not read and one after 1,300 is, that the cut falls back to a whole code
+point, and that stray continuation bytes at the cut are kept while an unfinished sequence is
+dropped. No harness test sends a message this long, so the trace differential needs no
+exception.
 
 ## 8. A lease the request already released is not released again
 
