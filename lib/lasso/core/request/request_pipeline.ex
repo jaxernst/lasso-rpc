@@ -2121,7 +2121,7 @@ defmodule Lasso.RPC.RequestPipeline do
     previous = ctx.last_attempt_error
 
     ctx = %{
-      RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
+      replace_last_error(ctx, previous, jerr)
       | last_attempt_error:
           if(match?(%JError{}, previous), do: JError.summary(previous), else: previous)
     }
@@ -2133,6 +2133,18 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, jerr, ctx}
   end
+
+  # A claim audit settled as a local terminal has released the original it held, which can be
+  # the last error too; that lease is released once.
+  defp replace_last_error(
+         %{claim_audit: %ClaimAudit.State{outcome: :local_terminal}} = ctx,
+         previous,
+         jerr
+       ),
+       do: RequestContext.replace_unreleased_lease(ctx, previous, jerr, :translated_or_replaced)
+
+  defp replace_last_error(ctx, previous, jerr),
+    do: RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
 
   defp finalize_caller_abandoned(%{null_recovery: %NullRecovery.State{} = state} = ctx) do
     ctx = RequestContext.release_lease(ctx, state.original, :caller_abandoned)

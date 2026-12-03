@@ -7,7 +7,8 @@ defmodule LassoCore.Leases do
   What is exact is each lease's one effective disposal: released with the reason of the path
   that first discarded it, or handed off to the caller with the request's answer. The commands
   are base's: every discard of a lease the request did not hand off yields a release, so a path
-  that discards a lease already released repeats its release, which the lease table ignores.
+  that discards a lease already released repeats its release, which the lease table ignores,
+  except a replacement made through `replace_unreleased/4`.
   The finish hands off the answer's lease and releases nothing; the request's paths dispose of
   every other lease before it. A finished request changes no more.
   """
@@ -69,6 +70,21 @@ defmodule LassoCore.Leases do
   @spec replace(t(), lease(), lease(), atom()) :: {t(), [command()]}
   def replace(ledger, lease, lease, _reason), do: {ledger, []}
   def replace(ledger, lease, _answer, reason), do: release(ledger, lease, reason)
+
+  @doc """
+  Discards a lease another answer replaced as `replace/4` does, unless the request already
+  released it, which then leaves the request with nothing to do.
+  """
+  @spec replace_unreleased(t(), lease(), lease(), atom()) :: {t(), [command()]}
+  def replace_unreleased(%{released: released} = ledger, {:some, token} = lease, answer, reason) do
+    case :lists.member(token, released) do
+      true -> {ledger, []}
+      false -> replace(ledger, lease, answer, reason)
+    end
+  end
+
+  def replace_unreleased(ledger, lease, answer, reason),
+    do: replace(ledger, lease, answer, reason)
 
   @doc """
   Finishes the request: the answer's lease leaves with the answer. A lease still held stays

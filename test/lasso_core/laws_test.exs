@@ -68,7 +68,7 @@ defmodule LassoCore.LawsTest do
         end)
 
       finished = Leases.finish(ledger, answer)
-      discards = Enum.flat_map(ops, &discard/1)
+      {discards, _released} = Enum.flat_map_reduce(ops, [], &discard/2)
       discarded = for {:release, token, _reason} <- discards, do: token
 
       kept =
@@ -116,6 +116,9 @@ defmodule LassoCore.LawsTest do
   defp lease_op(ledger, {:replace, lease, answer, reason}),
     do: Leases.replace(ledger, lease, answer, reason)
 
+  defp lease_op(ledger, {:replace_unreleased, lease, answer, reason}),
+    do: Leases.replace_unreleased(ledger, lease, answer, reason)
+
   defp lease_op(ledger, {:finish, answer}), do: {Leases.finish(ledger, answer), []}
 
   # Each released lease's effective disposal: the reason of the first release naming it.
@@ -140,6 +143,12 @@ defmodule LassoCore.LawsTest do
   defp late(finished, {:replace, lease, _answer, reason}),
     do: late(finished, {:release, lease, reason})
 
+  defp late(finished, {:replace_unreleased, {:some, token} = lease, answer, reason}) do
+    if token in finished.released,
+      do: [],
+      else: late(finished, {:replace, lease, answer, reason})
+  end
+
   defp late(_finished, _op), do: []
 
   # Every lease the request held, discarded or answered with. A replacement whose answer carries
@@ -154,21 +163,40 @@ defmodule LassoCore.LawsTest do
 
   defp discarded({:hold, lease}), do: lease
   defp discarded({:release, lease, _reason}), do: lease
-  defp discarded({:replace, lease, lease, _reason}), do: :none
-  defp discarded({:replace, lease, _answer, _reason}), do: lease
 
-  # Each discard yields its release, a repeated one included.
-  defp discard({:release, {:some, token}, reason}), do: [{:release, token, reason}]
-  defp discard({:replace, lease, lease, _reason}), do: []
-  defp discard({:replace, {:some, token}, _answer, reason}), do: [{:release, token, reason}]
-  defp discard(_op), do: []
+  defp discarded({kind, lease, lease, _reason}) when kind in [:replace, :replace_unreleased],
+    do: :none
+
+  defp discarded({kind, lease, _answer, _reason}) when kind in [:replace, :replace_unreleased],
+    do: lease
+
+  # Each discard yields its release, a repeated one included, except a replacement that leaves
+  # a lease the request already released.
+  defp discard({:replace_unreleased, {:some, token} = lease, answer, reason}, released) do
+    if token in released,
+      do: {[], released},
+      else: discard({:replace, lease, answer, reason}, released)
+  end
+
+  defp discard({:replace_unreleased, lease, answer, reason}, released),
+    do: discard({:replace, lease, answer, reason}, released)
+
+  defp discard({:release, {:some, token}, reason}, released),
+    do: {[{:release, token, reason}], [token | released]}
+
+  defp discard({:replace, lease, lease, _reason}, released), do: {[], released}
+
+  defp discard({:replace, {:some, token}, _answer, reason}, released),
+    do: {[{:release, token, reason}], [token | released]}
+
+  defp discard(_op, released), do: {[], released}
 
   # Up to twenty holds, releases and replacements over six leases, with `:none` among them.
   defp lease_ops(draw) do
     {count, draw} = int(draw, 0..20)
 
     Enum.map_reduce(1..count//1, draw, fn _step, draw ->
-      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace])
+      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace, :replace_unreleased])
       {lease, draw} = lease(draw)
       {reason, draw} = pick(draw, [:caller_abandoned, :deadline_exhausted, :retry_started])
 
@@ -179,9 +207,9 @@ defmodule LassoCore.LawsTest do
         :release ->
           {{:release, lease, reason}, draw}
 
-        :replace ->
+        replace ->
           {answer, draw} = lease(draw)
-          {{:replace, lease, answer, reason}, draw}
+          {{replace, lease, answer, reason}, draw}
       end
     end)
   end

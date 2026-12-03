@@ -44,6 +44,15 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
       slow_writer: {[:lasso, :rpc, :claim_audit, :decision], 50},
       actions: [[{:error, -32_602, "invalid params"}], [{:answer, "0x10"}]]
     },
+    # The audit settles as a local terminal before any peer is tried, so the original it
+    # releases is still the last error.
+    "a claim audit whose decision writer is slowed past the deadline" => %{
+      kind: :read,
+      claim_audit: :on,
+      timeout_ms: 1_000,
+      slow_writer: {[:lasso, :rpc, :claim_audit, :decision], 1_200},
+      actions: [[{:error, -32_602, "invalid params"}], [{:answer, "0x10"}]]
+    },
     "a deadline shorter than one attempt sends nothing" => %{
       kind: :read,
       timeout_ms: 20,

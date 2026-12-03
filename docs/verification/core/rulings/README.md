@@ -5,7 +5,7 @@ below has been approved. Each entry says what the base does, what the branch doe
 see the difference, why, and the test that pins it. Until an entry is approved, the branch
 keeps the base behaviour at that place and the pin asserts the base behaviour. An approved
 entry that harness traffic reaches becomes one named expectation in the trace differential's
-comparator (`@ruled` in `test/support/differential/compare.ex`), no
+comparator (`@ruled` and `@repeated_release` in `test/support/differential/compare.ex`), no
 wider than the entry: the difference it names must appear, and no other may; an entry that no
 harness path can reach needs none.
 
@@ -266,19 +266,22 @@ point, and that stray continuation bytes at the cut are kept while an unfinished
 dropped. No harness test sends a message this long, so the trace differential needs no
 exception.
 
-## 8. A lease the request already released is not released again
+## 8. A locally settled claim's original is released once
 
-Status: proposed. The branch keeps the base behaviour.
+Status: approved.
 
 **Base.** When a claim audit settles as a local terminal, `ClaimAudit.finish_failure` releases
 the held original as `:claim_audit_local_terminal`
 (`lib/lasso/core/support/claim_audit.ex:242-262`). The terminal error that answers instead
 carries no lease, so `finalize_selected_error` (`request_pipeline.ex:2343-2354`) then releases
-the last error as `:translated_or_replaced`, and the last error holds the same original. The
+the last error as `:translated_or_replaced`, and when the last error is that same original the
 lease is released twice.
 
-**Branch.** Unchanged until approved. `LassoCore.Leases` already takes a lease out once; the
-proposal emits no command for a lease the request has already released.
+**Branch.** In that case only, the last error's replacement emits no release for a lease the
+request has already released (`LassoCore.Leases.replace_unreleased/4`, called from
+`finalize_selected_error` when the claim audit settled as `:local_terminal`). Every other
+discard keeps base's commands, a repeated release included: a release, a replacement on any
+other path, and a lease reaching a finished request.
 
 **Who can see it.** No client or upstream. The lease table ignores a token it no longer holds
 (`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-799`), so the repeat costs one
@@ -287,9 +290,14 @@ call to an admission worker.
 **Why.** One release per lease is the ledger's law, and the repeat is a round trip on the
 request path that changes nothing.
 
-**Pin.** The trace differential records both releases on seeds 380 and 1570, and
-`test/lasso_core/laws_test.exs` asserts that every discard yields its release, a repeated one
-included.
+**Pins.** The scenario "a claim audit whose decision writer is slowed past the deadline"
+(`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
+the deadline, so the audit settles as a local terminal before any peer is tried and the last
+error is still the original. The trace differential drops base's repeat (`@repeated_release` in
+`test/support/differential/compare.ex`) and requires base to have shown it there, so the branch
+must release the original exactly once and keep every other release. `test/lasso_core/laws_test.exs` asserts that every discard yields its release,
+a repeated one included, except a replacement through `replace_unreleased/4` of a lease
+already released.
 
 ## Kept with a fresh sample
 

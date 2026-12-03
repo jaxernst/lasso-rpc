@@ -179,11 +179,11 @@ reaches the request, and every release on the request path, the claim audit's an
 confirmation's included, through the ledger, and finishes it once the answer is final, after
 confirmation. The differential records each release with its reason, so a lease the base left
 held at a finish would show as a release the base never made. A path that discards a lease the
-request has already released repeats the release, as base does: a claim settled as a local
-terminal releases its original, and the error that answers instead then releases the last
-error, which is that same original (seeds 380 and 1570). The lease table ignores the repeat;
-[ruling 8](../rulings/README.md#8-a-lease-the-request-already-released-is-not-released-again)
-proposes dropping it.
+request has already released repeats the release, as base does, with one exception
+([ruling 8](../rulings/README.md#8-a-locally-settled-claims-original-is-released-once)): a
+claim settled as a local terminal releases its original, and the error that answers instead
+then replaces the last error, which can be that same original, without
+releasing it again.
 
 Base has one place where a step could discard a response without releasing it: head policy
 rejecting a success (`request_pipeline.ex:1529-1531`) while a missing-answer original is held.
@@ -523,7 +523,8 @@ ledger; an error that replaces another releases the old lease unless the new ans
 the finish hands off the answer's lease and releases nothing, as base does: a lease still held
 then stays with the request until the lease table reclaims it from the request's process. What
 is exact is each lease's one effective disposal, its first release with that path's reason or
-its handoff with the answer; the commands repeat a release where base repeats it (ruling 8).
+its handoff with the answer; the commands repeat a release where base repeats it, except the
+locally settled claim's original (ruling 8).
 The request context carries the ledger, and the shell
 performs each release it emits against the lease table. The pipeline's own lease comparison at
 the finish and `Capacity.discard` on the retirement path are gone; leaf parity leaves the ledger
@@ -577,8 +578,8 @@ but these need a decision, not a transcription, in Gleam or on JavaScript:
 - Regular expressions. `classify.ex`, `classify/retry_after.ex` and `classify/transaction.ex`
   use PCRE patterns, including `\b`, `\A`, `\z` and case-insensitive matching. They stay as
   primitives the host provides.
-- Unicode. `String.downcase` and grapheme counting (`bounded_message`, ruling 7) depend on the
-  runtime's Unicode tables.
+- Unicode. `String.downcase` depends on the runtime's Unicode tables. `bounded_message` counts
+  bytes (ruling 7).
 - Records and atoms. `LassoCore.Ending` and `LassoCore.Recovery` use `Record` tuples, and
   results are tagged with atoms; both become custom types.
 - Equality. Leases, confirmation evidence and request state compare maps, tuples and opaque

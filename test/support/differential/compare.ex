@@ -26,9 +26,11 @@ defmodule Lasso.Test.Differential.Compare do
   polls of one run must all be among the other's. Any other difference fails.
 
   An approved ruling changes behaviour against base on purpose, and the comparison expects
-  exactly that change (`@ruled`). A ruling pin that harness traffic reaches fails on base,
-  and its named request differs from base in exactly the fields and ledger streams it lists,
-  every one of them. `--self` compares base with itself and expects none of them.
+  exactly that change (`@ruled`, `@repeated_release`). A ruling pin that harness traffic
+  reaches fails on base, and its named request differs from base in exactly the fields and
+  ledger streams it lists, every one of them. A ruling that removes a repeated release drops
+  that repeat from base, and its pin must show base repeating it. `--self` compares base with itself and expects none of
+  them.
 
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
   builds, the trace points each side reached and which tests reached each outcome.
@@ -50,6 +52,11 @@ defmodule Lasso.Test.Differential.Compare do
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's null is judged though the writes after it cross the deadline" =>
       {1, "eth_getBlockByNumber", ["0x2712", false], [:releases, :requester]}
   }
+
+  # The tests in which base releases a locally settled claim's original twice.
+  @repeated_release [
+    "Lasso.Test.Harness.DifferentialScenariosTest test a claim audit whose decision writer is slowed past the deadline"
+  ]
 
   def main(args) do
     {opts, files} =
@@ -183,6 +190,7 @@ defmodule Lasso.Test.Differential.Compare do
     |> Enum.sort()
     |> Enum.flat_map(fn identity ->
       [a, b] = Enum.map([left, right], &(&1 |> group(identity) |> Enum.map(fn s -> erase(s) end)))
+      {a, repeats} = if self?, do: {a, 0}, else: once_released(a)
 
       cond do
         background_poll?(identity) and nested?(Enum.uniq(a), Enum.uniq(b)) ->
@@ -193,7 +201,7 @@ defmodule Lasso.Test.Differential.Compare do
 
         true ->
           requests(label, identity, a, b)
-      end
+      end ++ repeat_shown(label, identity, repeats, self?)
     end)
   end
 
@@ -233,6 +241,31 @@ defmodule Lasso.Test.Differential.Compare do
 
     fields ++ streams
   end
+
+  # Base releases the original a claim audit settled as a local terminal held, then again as
+  # the last error it was replaced by; the repeat is dropped from base.
+  defp once_released(sessions) do
+    Enum.map_reduce(sessions, 0, fn session, repeats ->
+      releases = session.ledger.releases
+      local = for {{_m, :release, [lease, :claim_audit_local_terminal]}, _} <- releases, do: lease
+      kept = Enum.reject(releases, &repeat?(&1, local))
+
+      {put_in(session.ledger.releases, kept), repeats + length(releases) - length(kept)}
+    end)
+  end
+
+  defp repeat?({{_module, :release, [lease, :translated_or_replaced]}, _arrivals}, local),
+    do: lease in local
+
+  defp repeat?(_release, _local), do: false
+
+  defp repeat_shown(label, identity, 0, false) when label in @repeated_release do
+    if match?({_, _, "eth_getBalance", _}, identity),
+      do: ["RULING 8 #{label}\n  base released no locally settled original twice"],
+      else: []
+  end
+
+  defp repeat_shown(_label, _identity, _repeats, _self?), do: []
 
   defp erase(session),
     do: %{session | ledger: session.ledger |> peerless(false) |> releases_apart()}
