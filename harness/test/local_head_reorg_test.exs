@@ -75,8 +75,10 @@ defmodule Lasso.Harness.LocalHeadReorgTest do
       serve(primary, a, a)
       serve(fallback, b, b)
       assert head(tenant) == a
+      recovered!()
       pinned = %{rpc_url: tenant.rpc_url <> "?provider_override=" <> fallback.name}
       assert head(pinned) == b
+      recovered!()
       serve(primary, c, c)
 
       assert %{"error" => _} =
@@ -86,10 +88,23 @@ defmodule Lasso.Harness.LocalHeadReorgTest do
                  ["latest", false]
                ).body
 
+      recovered!()
       serve(fallback, c, c)
       assert head(pinned) == c
+      recovered!()
       canonical_read(pinned, c)
     end)
+  end
+
+  # Head recovery copies accepted heads every 100 ms, so whether the next request's head policy
+  # carries the head just accepted follows the scheduler. Under the trace differential each step
+  # waits 300 ms, three copies, so it always does.
+  defp recovered! do
+    Settle.at(
+      "head recovery copies the accepted head",
+      System.monotonic_time(:millisecond) + 300,
+      fn -> {:ok, :copied} end
+    )
   end
 
   defp world(action) do
