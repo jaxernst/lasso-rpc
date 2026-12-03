@@ -277,7 +277,7 @@ defmodule Lasso.Test.Differential.Recorder do
        leases: %{},
        names: Encode.names(),
        clients: %{},
-       pending: [],
+       pending: %{},
        hits: Map.new(trace_points(), &{&1, 0}),
        values: %{},
        background: %{},
@@ -378,18 +378,10 @@ defmodule Lasso.Test.Differential.Recorder do
   end
 
   # Trace messages from two processes reach the recorder in either order, so a child that has
-  # already started its own session keeps it when its parent's spawn arrives.
-  def handle_info({:trace_ts, parent, :spawn, child, _mfa, _ts}, s) do
-    case Map.fetch(s.owners, parent) do
-      {:ok, id} ->
-        {:noreply,
-         %{s | owners: Map.put_new(s.owners, child, id)}
-         |> update(id, &Encode.worker(&1, parent, child))}
-
-      :error ->
-        {:noreply, s}
-    end
-  end
+  # already started its own session keeps it when its parent's spawn arrives, and what a child
+  # did before that spawn arrived waits for it.
+  def handle_info({:trace_ts, parent, :spawn, child, _mfa, _ts}, s),
+    do: {:noreply, owned(s, parent, &spawned(&1, &2, parent, child))}
 
   def handle_info({:trace_ts, pid, :exit, _reason, _ts}, s),
     do: {:noreply, %{s | owners: Map.delete(s.owners, pid), stacks: Map.delete(s.stacks, pid)}}
@@ -400,10 +392,7 @@ defmodule Lasso.Test.Differential.Recorder do
       ) do
     s = hit(s, mfa)
 
-    case Map.fetch(s.owners, pid) do
-      {:ok, id} -> {:noreply, %{s | wires: Map.put(s.wires, wire, id)}}
-      :error -> {:noreply, s}
-    end
+    {:noreply, owned(s, pid, &%{&1 | wires: Map.put(&1.wires, wire, &2)})}
   end
 
   def handle_info(
@@ -412,28 +401,31 @@ defmodule Lasso.Test.Differential.Recorder do
       ) do
     send = {:send, {channel.instance_id, channel.transport}}
     s = %{hit(s, mfa) | names: Encode.channel(s.names, channel)}
-    {:noreply, log(s, Map.fetch(s.owners, pid), send, ts)}
+    {:noreply, owned(s, pid, &log(&1, {:ok, &2}, send, ts))}
   end
 
   def handle_info({:trace_ts, pid, :return_from, @acquire, {:ok, lease}, ts}, s) do
-    case Map.fetch(s.owners, pid) do
-      {:ok, id} ->
-        s = %{s | leases: Map.put(s.leases, lease.token, id)}
-        {:noreply, update(s, id, &Encode.lease(&1, pid, lease, ts))}
-
-      :error ->
-        {:noreply, s}
-    end
+    {:noreply,
+     owned(s, pid, fn s, id ->
+       update(
+         %{s | leases: Map.put(s.leases, lease.token, id)},
+         id,
+         &Encode.lease(&1, pid, lease, ts)
+       )
+     end)}
   end
 
   def handle_info({:trace_ts, pid, :return_from, @acquire, rejection, ts}, s) do
-    case Map.fetch(s.owners, pid) do
-      {:ok, id} ->
-        {:noreply, update(s, id, &Encode.event(&1, pid, {:acquire, rejection}, ts, s.names))}
+    names = s.names
 
-      :error ->
-        {:noreply, s}
-    end
+    {:noreply,
+     owned(
+       s,
+       pid,
+       &update(&1, &2, fn session ->
+         Encode.event(session, pid, {:acquire, rejection}, ts, names)
+       end)
+     )}
   end
 
   def handle_info(
@@ -486,26 +478,30 @@ defmodule Lasso.Test.Differential.Recorder do
       do: {:noreply, log(s, Map.fetch(s.owners, pid), {:performed, request(s, pid), command}, ts)}
 
   def handle_info({:trace_ts, pid, :return_from, mfa, result, ts}, s) when mfa in @returns do
-    case Map.fetch(s.owners, pid) do
-      {:ok, id} ->
-        {:noreply, update(s, id, &Encode.event(&1, pid, returned(mfa, result), ts, s.names))}
+    names = s.names
+    event = returned(mfa, result)
 
-      :error ->
-        {:noreply, s}
-    end
+    {:noreply,
+     owned(
+       s,
+       pid,
+       &update(&1, &2, fn session -> Encode.event(session, pid, event, ts, names) end)
+     )}
   end
 
   def handle_info({:trace_ts, pid, :call, {_module, _function, _args} = call, ts}, s) do
     {_module, _function, args} = mfa = view(call)
     s = s |> hit(call) |> note_channels(args)
 
-    case session_of(s, pid, mfa, args) do
-      {:ok, id} ->
-        s = update(s, id, &Encode.event(&1, pid, mfa, ts, s.names))
-        {:noreply, lease_end(s, id, call, ts)}
+    names = s.names
 
-      :error ->
-        {:noreply, s}
+    called = fn s, id ->
+      s |> update(id, &Encode.event(&1, pid, mfa, ts, names)) |> lease_end(id, call, ts)
+    end
+
+    case session_of(s, pid, mfa, args) do
+      {:ok, id} -> {:noreply, called.(s, id)}
+      :error -> {:noreply, owned(s, pid, called)}
     end
   end
 
@@ -606,6 +602,7 @@ defmodule Lasso.Test.Differential.Recorder do
     do: %{
       s
       | label: label,
+        pending: %{},
         labels: Map.put_new(s.labels, label, :running),
         names: Encode.label(s.names)
     }
@@ -628,7 +625,33 @@ defmodule Lasso.Test.Differential.Recorder do
     }
   end
 
-  defp own(s, pid, id), do: %{s | owners: Map.put(s.owners, pid, id)}
+  # A process's own trace messages arrive in order, so what it did before opening a session is
+  # not part of it.
+  defp own(s, pid, id),
+    do: %{s | owners: Map.put(s.owners, pid, id), pending: Map.delete(s.pending, pid)}
+
+  # Applies `record` to the session `pid` belongs to, or keeps it until a spawn says which.
+  defp owned(s, pid, record) do
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} -> record.(s, id)
+      :error -> %{s | pending: Map.update(s.pending, pid, [record], &[record | &1])}
+    end
+  end
+
+  defp spawned(s, id, parent, child) when is_map_key(s.owners, child),
+    do: update(s, id, &Encode.worker(&1, parent, child))
+
+  defp spawned(s, id, parent, child) do
+    {waiting, pending} = Map.pop(s.pending, child, [])
+
+    waiting
+    |> Enum.reverse()
+    |> Enum.reduce(
+      %{s | owners: Map.put(s.owners, child, id), pending: pending}
+      |> update(id, &Encode.worker(&1, parent, child)),
+      & &1.(&2, id)
+    )
+  end
 
   # A lease belongs to the session that acquired it, whichever process releases it.
   defp session_of(s, _pid, {Lasso.Core.Transport.UpstreamAdmission, _, _}, [lease | _])
