@@ -32,6 +32,38 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
       do: @finch.request_prepared(config, prepared, Keyword.delete(opts, :attempt_dispatch))
   end
 
+  defmodule HeldEntry do
+    @moduledoc false
+    # The default adapter entered for the held upstream only after its attempt's cutoff, so
+    # its own send gate finds the attempt closed and the send never leaves.
+    @finch Lasso.RPC.Transport.HTTP.Client.Finch
+
+    def hold(url), do: :persistent_term.put(__MODULE__, url)
+    def clear, do: :persistent_term.erase(__MODULE__)
+
+    def deferred_dispatch?, do: true
+    defdelegate prepare_provider(config), to: @finch
+
+    def request(config, method, params, opts) do
+      wait(config, opts)
+      @finch.request(config, method, params, opts)
+    end
+
+    def request_prepared(config, prepared, opts) do
+      wait(config, opts)
+      @finch.request_prepared(config, prepared, opts)
+    end
+
+    defp wait(config, opts) do
+      with url when is_binary(url) <- :persistent_term.get(__MODULE__, nil),
+           true <- String.starts_with?(config[:url] || "", url),
+           %{deadline_us: deadline_us} <- Keyword.get(opts, :attempt_dispatch) do
+        wait_ms = div(deadline_us - System.monotonic_time(:microsecond), 1_000) + 20
+        Process.sleep(max(wait_ms, 0))
+      end
+    end
+  end
+
   setup do
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     client = Application.get_env(:lasso, :http_client)
@@ -123,6 +155,111 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
                {sample, {:timeout, :timeout}, 1, :providers_exhausted, 1}
     end
   end
+
+  # Two refusals and a silent route spend a replay-safe request's three sends, so the silent
+  # attempt's error is the answer: the lone route's timeout, not retriable, with its breaker
+  # penalty kept and a censored deadline recorded for the silent route.
+  test "a silent third send at the dispatch limit answers with the owner's timeout" do
+    for sample <- 1..@samples do
+      {body, attempt, request, sends} = cap_sample(:client, :silent, sample)
+
+      assert {sample, body["error"]} ==
+               {sample, %{"code" => -32_007, "message" => "Request timeout"}}
+
+      assert {sample, attempt, request.dispatch_count, request.failovers, sends} ==
+               {sample, {:timeout, :timeout}, 3, 2, [1, 1, 1]}
+
+      {answer, attempt, _request, sends} = cap_sample(:pipeline, :silent, sample)
+
+      assert {sample, answer, attempt, sends} ==
+               {sample,
+                {{-32_007, "Request timeout", nil, :timeout, false, true, :last_route},
+                 :dispatch_budget_exhausted, 3}, {:timeout, :timeout}, [1, 1, 1]}
+    end
+  end
+
+  # A third send held until past its cutoff before it leaves is proven never dispatched, which
+  # returns its send to the budget. The request then ends with every route tried, not at the
+  # dispatch limit, and answers with that ending's retriable timeout.
+  test "a third send that never left at the dispatch limit keeps its own timeout" do
+    for sample <- 1..@samples do
+      {body, _attempt, request, sends} = cap_sample(:client, :held, sample)
+
+      assert {sample, body["error"], request.dispatch_count, sends} ==
+               {sample, %{"code" => -32_007, "message" => "Request timeout"}, 2, [1, 1, 0]}
+
+      {answer, _attempt, _request, sends} = cap_sample(:pipeline, :held, sample)
+
+      assert {sample, answer, sends} ==
+               {sample,
+                {{-32_007, "Request timeout", nil, :timeout, true, true, :last_route},
+                 :providers_exhausted, 2}, [1, 1, 0]}
+    end
+  end
+
+  defp cap_sample(surface, third, sample) do
+    unique = System.unique_integer([:positive])
+    fleets = for n <- 1..3, do: Fleet.start!(self(), "cap-#{n}-#{sample}-#{unique}")
+    [first, second, last] = fleets
+
+    within({:http, HttpClient.Finch}, fleets, fn tenant ->
+      for fleet <- [first, second],
+          do: Fleet.script(fleet, @method, [], {:status, 503, [], "Service unavailable"})
+
+      hang(last)
+      last_instance = instance(tenant, last)
+      cursors = Enum.map(fleets, &length(Fleet.drain(&1)))
+      attempts = Settle.listen([:lasso, :rpc, :attempt, :terminal])
+      requests = Settle.listen([:lasso, :rpc, :request, :terminal])
+
+      if third == :held do
+        HeldEntry.hold(last.url)
+        Application.put_env(:lasso, :http_client, HeldEntry)
+      end
+
+      result =
+        try do
+          cap_call(surface, tenant)
+        after
+          HeldEntry.clear()
+          Application.put_env(:lasso, :http_client, HttpClient.Finch)
+        end
+
+      {_, _, attempt} = Settle.event(attempts, &(&1.upstream_instance_id == last_instance))
+      {_, _, request} = Settle.event(requests, &(&1.profile == tenant.profile))
+      Settle.unlisten(attempts)
+      Settle.unlisten(requests)
+
+      {answer(result, last), {attempt.outcome, attempt.error_category}, request,
+       sends(fleets, cursors)}
+    end)
+  end
+
+  defp cap_call(:client, tenant),
+    do: Rpc.call(tenant, @method, @params, receive_timeout: 5_000).body
+
+  defp cap_call(:pipeline, tenant) do
+    Lasso.RPC.RequestPipeline.execute_via_channels(
+      31_337,
+      @method,
+      @params,
+      %Lasso.RPC.RequestOptions{
+        profile: tenant.profile,
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: @budget_ms
+      }
+    )
+  end
+
+  defp answer({:error, error, ctx}, last) do
+    route = if error.provider_id == last.name, do: :last_route, else: error.provider_id
+
+    {{error.code, error.message, error.data, error.category, error.retriable?,
+      error.breaker_penalty?, route}, ctx.terminal_reason, ctx.execution_envelope.dispatch_count}
+  end
+
+  defp answer(body, _last), do: body
 
   defp raw_sample(method, sample) do
     unique = System.unique_integer([:positive])

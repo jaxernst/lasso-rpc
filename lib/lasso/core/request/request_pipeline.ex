@@ -1755,7 +1755,11 @@ defmodule Lasso.RPC.RequestPipeline do
     cond do
       ctx.execution_envelope.execution_safety == :replay_safe and
           ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
-        ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
+        ctx =
+          ctx
+          |> record_owner_failure(channel, outcome.fact, reason, exhaustion_category)
+          |> last_deadline_as_timeout(outcome, channel)
+
         handle_dispatch_rejection([], ctx, :dispatch_budget_exhausted, caller_guard)
 
       match?(%AttemptTerminal.PredispatchFailure{}, outcome.fact) ->
@@ -1774,6 +1778,14 @@ defmodule Lasso.RPC.RequestPipeline do
         )
     end
   end
+
+  # The owner reports an attempt's cutoff as an atom. At the dispatch limit the last attempt's
+  # error becomes the answer, so it is the timeout error a lone route answers with. An attempt
+  # proven never dispatched returns its send to the budget, so it never ends at the limit.
+  defp last_deadline_as_timeout(ctx, %{fact: %AttemptTerminal.Deadline{}} = outcome, channel),
+    do: %{ctx | last_attempt_error: owner_terminal_error(outcome, channel)}
+
+  defp last_deadline_as_timeout(ctx, _outcome, _channel), do: ctx
 
   defp handle_owner_terminal(
          outcome,
