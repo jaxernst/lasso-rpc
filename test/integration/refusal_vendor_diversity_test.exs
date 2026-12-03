@@ -219,13 +219,14 @@ defmodule Lasso.RefusalVendorDiversityTest do
         }
 
         ctx = RequestContext.new(chain, "eth_getBalance", @params, opts)
-        envelope = Lasso.RPC.ExecutionEnvelope.new(ctx.request_id, "eth_getBalance", 2_000)
+        started_at_us = System.monotonic_time(:microsecond)
 
-        ctx =
-          RequestContext.put_envelope(
-            %{ctx | started_at_us: envelope.started_at_us, request: LassoCore.Request.new(nil)},
-            %{envelope | dispatch_limit: budget}
-          )
+        limited =
+          "eth_getBalance"
+          |> Lasso.RPC.ExecutionEnvelope.budget(@params, 2_000, started_at_us, nil)
+          |> Map.put(:dispatch_limit, budget)
+
+        ctx = %{ctx | started_at_us: started_at_us, request: LassoCore.Request.new(limited)}
 
         assert {:ok, _, completed} =
                  RequestPipeline.execute_via_channels(

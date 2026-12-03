@@ -14,7 +14,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, ExecutionEnvelope, Facts, RequestContext}
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, Facts, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.Claim
@@ -288,7 +288,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
     :telemetry.execute(
       [:lasso, :rpc, :claim_audit, :census],
-      %{count: 1, remaining_ms: ExecutionEnvelope.remaining_ms(RequestContext.envelope(ctx))},
+      %{count: 1, remaining_ms: RequestContext.remaining_ms(ctx)},
       %{
         mode: mode,
         profile: channel.profile,

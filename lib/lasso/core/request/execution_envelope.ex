@@ -66,22 +66,33 @@ defmodule Lasso.RPC.ExecutionEnvelope do
         _ -> System.monotonic_time(:microsecond)
       end
 
-    classification = MethodRegistry.classify(method, Keyword.get(opts, :params, []))
+    budget =
+      budget(
+        method,
+        Keyword.get(opts, :params, []),
+        timeout_ms,
+        started_at_us,
+        Keyword.get(opts, :deadline_us)
+      )
 
+    BudgetView.envelope(request_id, started_at_us, budget)
+  end
+
+  @doc """
+  The budget of a request for `method` started at `started_at_us`, counted from that start,
+  with a fresh execution nonce and capped at the absolute `deadline_us` when one is given.
+  """
+  @spec budget(String.t(), term(), non_neg_integer(), integer(), integer() | nil) :: Budget.t()
+  def budget(method, params, timeout_ms, started_at_us, deadline_us) do
     deadline =
-      case Keyword.get(opts, :deadline_us) do
+      case deadline_us do
         value when is_integer(value) -> {:some, value - started_at_us}
         nil -> :none
         _ -> raise ArgumentError, "deadline_us must be an absolute monotonic integer"
       end
 
     nonce = Base.url_encode64(:erlang.term_to_binary(make_ref()), padding: false)
-
-    BudgetView.envelope(
-      request_id,
-      started_at_us,
-      Budget.new(timeout_ms, classification, deadline, nonce)
-    )
+    Budget.new(timeout_ms, MethodRegistry.classify(method, params), deadline, nonce)
   end
 
   @spec classify(String.t()) :: execution_safety()

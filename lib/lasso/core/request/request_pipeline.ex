@@ -36,7 +36,6 @@ defmodule Lasso.RPC.RequestPipeline do
     BoundedIdentifier,
     Channel,
     ExecutionEnding,
-    ExecutionEnvelope,
     ExecutionProjector,
     Facts,
     HeadPolicy,
@@ -1046,7 +1045,7 @@ defmodule Lasso.RPC.RequestPipeline do
         }
     }
 
-    cursor = cap_recovery_cursor(walk.rest, RequestContext.envelope(ctx))
+    cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
     case alternate(cursor, ctx, routes) do
@@ -1831,12 +1830,14 @@ defmodule Lasso.RPC.RequestPipeline do
   defp fact_certainty(%{dispatch_certainty: certainty}), do: certainty
 
   @spec handle_success(any(), number(), Channel.t(), RequestContext.t()) :: result()
-  defp cap_recovery_cursor(%CandidateCursor{} = cursor, envelope) do
-    envelope = ExecutionEnvelope.cap_deadline(envelope, cursor.deadline_us)
-    %{cursor | deadline_us: envelope.deadline_us}
-  end
+  defp cap_recovery_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
+       when is_integer(cap),
+       do: %{cursor | deadline_us: min(cap, deadline_us)}
 
-  defp cap_recovery_cursor(cursor, _envelope), do: cursor
+  defp cap_recovery_cursor(%CandidateCursor{} = cursor, deadline_us),
+    do: %{cursor | deadline_us: deadline_us}
+
+  defp cap_recovery_cursor(cursor, _deadline_us), do: cursor
 
   defp alternate(cursor, ctx, routes) do
     case pop_candidate(cursor, ctx) do

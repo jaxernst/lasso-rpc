@@ -6,7 +6,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.TransactionOutcome
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnvelope, Facts, RequestContext, Selection}
+  alias Lasso.RPC.{AttemptTerminal, Facts, RequestContext, Selection}
   alias Lasso.RPC.Response.Success
   alias LassoCore.Confirmation
 
@@ -186,7 +186,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   end
 
   defp lookup_fact(:remaining_ms, _facts, ctx, _guard),
-    do: ExecutionEnvelope.remaining_ms(RequestContext.envelope(ctx))
+    do: RequestContext.remaining_ms(ctx)
 
   defp lookup_fact(:caller_alive, _facts, _ctx, guard), do: ExecutionScope.caller_alive?(guard)
 

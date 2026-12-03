@@ -15,7 +15,6 @@ defmodule Lasso.RPC.RequestContext do
   alias Lasso.RPC.{
     AttemptTerminal,
     BoundedIdentifier,
-    BudgetView,
     Channel,
     ExecutionEnvelope,
     PreparedRequest,
@@ -25,7 +24,7 @@ defmodule Lasso.RPC.RequestContext do
   }
 
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias LassoCore.{Leases, Request}
+  alias LassoCore.{Budget, Leases, Request}
 
   @type channel_identity :: %{
           profile: binary(),
@@ -310,18 +309,10 @@ defmodule Lasso.RPC.RequestContext do
     }
   end
 
-  @doc """
-  The request's budget as an envelope of absolute monotonic times, for the shell code that
-  reads or replaces it.
-  """
-  @spec envelope(t()) :: ExecutionEnvelope.t()
-  def envelope(%__MODULE__{request_id: id, started_at_us: started_at_us, request: request}),
-    do: BudgetView.envelope(id, started_at_us, request.budget)
-
-  @doc "Replaces the request's budget with `envelope`'s."
-  @spec put_envelope(t(), ExecutionEnvelope.t()) :: t()
-  def put_envelope(%__MODULE__{request: request} = ctx, %ExecutionEnvelope{} = envelope),
-    do: %{ctx | request: %{request | budget: BudgetView.budget(envelope)}}
+  @doc "Whole milliseconds left before the request's deadline."
+  @spec remaining_ms(t()) :: non_neg_integer()
+  def remaining_ms(%__MODULE__{started_at_us: started_at_us, request: request}),
+    do: Budget.remaining_ms(request.budget, System.monotonic_time(:microsecond) - started_at_us)
 
   @doc "The request's absolute monotonic deadline in microseconds."
   @spec deadline_us(t()) :: integer()
@@ -412,23 +403,25 @@ defmodule Lasso.RPC.RequestContext do
     requested_profile = opts.requested_profile || opts.profile
     routing_profile = ctx.routing_profile || opts.profile
 
-    envelope =
+    {started_at_us, request} =
       case ctx.request do
-        %{budget: _} ->
-          ExecutionEnvelope.cap_deadline(envelope(ctx), deadline_us)
+        %{budget: budget} = request ->
+          {ctx.started_at_us,
+           %{request | budget: cap_budget(budget, ctx.started_at_us, deadline_us)}}
 
         nil ->
-          ExecutionEnvelope.new(ctx.request_id, ctx.method, timeout_ms,
-            params: ctx.params,
-            started_at_us: ctx.start_time || System.monotonic_time(:microsecond),
-            deadline_us: deadline_us
-          )
-      end
+          started_at_us = ctx.start_time || System.monotonic_time(:microsecond)
 
-    request =
-      case ctx.request do
-        %{} = request -> %{request | budget: BudgetView.budget(envelope)}
-        nil -> Request.new(BudgetView.budget(envelope))
+          {started_at_us,
+           Request.new(
+             ExecutionEnvelope.budget(
+               ctx.method,
+               ctx.params,
+               timeout_ms,
+               started_at_us,
+               deadline_us
+             )
+           )}
       end
 
     %{
@@ -441,10 +434,15 @@ defmodule Lasso.RPC.RequestContext do
         effective_profile: ctx.effective_profile || routing_profile,
         routing_profile: routing_profile,
         visited_profiles: Map.put(ctx.visited_profiles, routing_profile, true),
-        started_at_us: envelope.started_at_us,
+        started_at_us: started_at_us,
         request: request
     }
   end
+
+  defp cap_budget(budget, _started_at_us, nil), do: budget
+
+  defp cap_budget(budget, started_at_us, deadline_us),
+    do: Budget.cap_deadline(budget, deadline_us - started_at_us)
 
   @doc """
   Records the start of provider selection phase.
