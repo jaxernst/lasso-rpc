@@ -15,8 +15,12 @@ defmodule Lasso.Test.Differential.Recorder do
   and each client call is claimed by the session it started; calls no session claims are kept
   per test.
 
-  Where the build has a request machine, each session's calls of `LassoCore.Request.step/2`
-  are kept apart from its ledger, raw and in order, for `Lasso.Test.Differential.Replay`.
+  Where the build has a request machine, each session also keeps a raw log apart from its
+  ledger, for `Lasso.Test.Differential.Replay`, in trace order: each call of
+  `LassoCore.Request.step/2` with the request it belongs to (its process and how many requests
+  that process had open), the state and observation it was given and what it returned; each
+  upstream send with its route; each capacity lease's release or transfer with its token; and
+  each request's answer.
 
   Values are encoded when the event is handled, so a fake upstream's name, a profile and an
   instance are resolved while the fixture that owns them is alive.
@@ -298,8 +302,8 @@ defmodule Lasso.Test.Differential.Recorder do
       hits: state.hits,
       notes: state.notes,
       machine:
-        Map.new(state.machine, fn {id, steps} ->
-          {id, {state.sessions[id].label, Enum.reverse(steps)}}
+        Map.new(state.machine, fn {id, events} ->
+          {id, {state.sessions[id].label, events |> Enum.sort() |> Enum.map(&elem(&1, 1))}}
         end)
     }
 
@@ -327,15 +331,20 @@ defmodule Lasso.Test.Differential.Recorder do
     end
   end
 
-  def handle_info({:trace_ts, pid, kind, {Lasso.RPC.RequestPipeline, :execute_owned, 5}, v, _}, s)
+  def handle_info(
+        {:trace_ts, pid, kind, {Lasso.RPC.RequestPipeline, :execute_owned, 5}, v, ts},
+        s
+      )
       when kind in [:return_from, :exception_from] do
+    answer = {:answer, request(s, pid), answer_status(kind, v)}
+
     case Map.get(s.stacks, pid, []) do
       [id] ->
-        s = update(s, id, &Encode.answer(&1, kind, v, s.names))
+        s = s |> update(id, &Encode.answer(&1, kind, v, s.names)) |> log({:ok, id}, answer, ts)
         {:noreply, %{s | stacks: Map.delete(s.stacks, pid)}}
 
-      [_ | stack] ->
-        {:noreply, %{s | stacks: Map.put(s.stacks, pid, stack)}}
+      [id | stack] ->
+        {:noreply, %{log(s, {:ok, id}, answer, ts) | stacks: Map.put(s.stacks, pid, stack)}}
 
       [] ->
         {:noreply, s}
@@ -372,10 +381,13 @@ defmodule Lasso.Test.Differential.Recorder do
   end
 
   def handle_info(
-        {:trace_ts, _pid, :call, {Lasso.RPC.Channel, :request, [channel | _]} = mfa, _},
+        {:trace_ts, pid, :call, {Lasso.RPC.Channel, :request, [channel | _]} = mfa, ts},
         s
-      ),
-      do: {:noreply, %{hit(s, mfa) | names: Encode.channel(s.names, channel)}}
+      ) do
+    send = {:send, {channel.instance_id, channel.transport}}
+    s = %{hit(s, mfa) | names: Encode.channel(s.names, channel)}
+    {:noreply, log(s, Map.fetch(s.owners, pid), send, ts)}
+  end
 
   def handle_info({:trace_ts, pid, :return_from, @acquire, {:ok, lease}, ts}, s) do
     case Map.fetch(s.owners, pid) do
@@ -429,23 +441,15 @@ defmodule Lasso.Test.Differential.Recorder do
   end
 
   def handle_info(
-        {:trace_ts, pid, :call, {LassoCore.Request, :step, [state, observation]}, _ts},
+        {:trace_ts, pid, :call, {LassoCore.Request, :step, [state, observation]}, ts},
         s
       ),
-      do: {:noreply, %{s | steps: Map.put(s.steps, pid, {state, observation})}}
+      do: {:noreply, %{s | steps: Map.put(s.steps, pid, {state, observation, ts})}}
 
   def handle_info({:trace_ts, pid, :return_from, @machine, {next, commands}, _ts}, s) do
-    {{state, observation}, steps} = Map.pop!(s.steps, pid)
-    s = %{s | steps: steps}
-
-    case Map.fetch(s.owners, pid) do
-      {:ok, id} ->
-        step = {state, observation, next, commands}
-        {:noreply, %{s | machine: Map.update(s.machine, id, [step], &[step | &1])}}
-
-      :error ->
-        {:noreply, s}
-    end
+    {{state, observation, ts}, steps} = Map.pop!(s.steps, pid)
+    step = {:step, request(s, pid), state, observation, next, commands}
+    {:noreply, log(%{s | steps: steps}, Map.fetch(s.owners, pid), step, ts)}
   end
 
   def handle_info({:trace_ts, pid, :return_from, mfa, result, ts}, s) when mfa in @returns do
@@ -463,8 +467,12 @@ defmodule Lasso.Test.Differential.Recorder do
     s = s |> hit(call) |> note_channels(args)
 
     case session_of(s, pid, mfa, args) do
-      {:ok, id} -> {:noreply, update(s, id, &Encode.event(&1, pid, mfa, ts, s.names))}
-      :error -> {:noreply, s}
+      {:ok, id} ->
+        s = update(s, id, &Encode.event(&1, pid, mfa, ts, s.names))
+        {:noreply, lease_end(s, id, call, ts)}
+
+      :error ->
+        {:noreply, s}
     end
   end
 
@@ -540,6 +548,23 @@ defmodule Lasso.Test.Differential.Recorder do
        )}
 
   def handle_info(_message, s), do: {:noreply, s}
+
+  # A request is its process and how many requests that process had open when it ran.
+  defp request(s, pid), do: {pid, length(Map.get(s.stacks, pid, []))}
+
+  defp answer_status(:return_from, result) when is_tuple(result), do: elem(result, 0)
+  defp answer_status(_kind, _value), do: :raised
+
+  defp log(s, {:ok, id}, event, ts),
+    do: %{s | machine: Map.update(s.machine, id, [{ts, event}], &[{ts, event} | &1])}
+
+  defp log(s, :error, _event, _ts), do: s
+
+  defp lease_end(s, id, {Lasso.Core.Transport.UpstreamAdmission, f, [lease | _]}, ts)
+       when f in [:release, :transfer],
+       do: log(s, {:ok, id}, {:lease_end, lease.token}, ts)
+
+  defp lease_end(s, _id, _call, _ts), do: s
 
   defp machine?,
     do: Code.ensure_loaded?(LassoCore.Request) and function_exported?(LassoCore.Request, :step, 2)

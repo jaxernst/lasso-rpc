@@ -19,13 +19,22 @@ defmodule Lasso.Test.Differential.Replay do
   A type is checked against the compiled typespec, which may use only atoms, integers,
   binaries, tuples, lists, maps, unions and named types built from them; any other form fails
   the replay rather than passing unchecked.
+
+  It then drives each request as a shell that decides nothing would: from the request's first
+  observation, each step's commands are followed by the observation recorded after them, and
+  the request's sends, lease endings and answer must each come from a command of the step
+  before it, `{:send, route, ...}`, `{:end_lease, token, ...}` or `{:answer, status, ...}`.
+  It reports, without failing, every place the chain breaks because the shell changed the state
+  between steps, and every effect no command accounts for; those are where the shell still
+  decides.
   """
 
   @machine LassoCore.Request
 
   def main([trace]) do
     recording = trace |> File.read!() |> :erlang.binary_to_term()
-    sessions = Map.get(recording, :machine, %{})
+    logs = Map.get(recording, :machine, %{})
+    sessions = Map.new(logs, fn {id, {label, events}} -> {id, {label, steps(events)}} end)
     types = types(@machine)
     steps = sessions |> Map.values() |> Enum.map(fn {_label, steps} -> length(steps) end)
 
@@ -41,8 +50,106 @@ defmodule Lasso.Test.Differential.Replay do
       "#{length(steps)} sessions, #{Enum.sum(steps)} steps replayed, #{length(problems)} problems"
     )
 
+    drive(logs)
     if problems != [] or steps == [], do: System.halt(1)
   end
+
+  # Every step of each request, in order, as the state and observation it was given and what it
+  # returned.
+  defp steps(events) do
+    events
+    |> Enum.filter(&match?({:step, _, _, _, _, _}, &1))
+    |> Enum.group_by(&elem(&1, 1), fn {:step, _request, state, observation, next, commands} ->
+      {state, observation, next, commands}
+    end)
+    |> Map.values()
+    |> Enum.concat()
+  end
+
+  defp drive(logs) do
+    findings = Enum.flat_map(logs, fn {_id, {_label, events}} -> drive_session(events) end)
+    requests = logs |> Map.values() |> Enum.map(fn {_, events} -> requests(events) end)
+    driven = Enum.count(logs, fn {_id, {_label, events}} -> drive_session(events) == [] end)
+
+    for {finding, count} <- findings |> Enum.frequencies() |> Enum.sort_by(&(-elem(&1, 1))),
+        do: IO.puts("DRIVE #{count} #{inspect(finding, limit: 8)}")
+
+    IO.puts(
+      "drive: #{length(logs)} sessions, #{Enum.sum(requests)} requests, #{driven} sessions " <>
+        "driven whole, #{Enum.count(findings, &match?({:break, _, _}, &1))} chain breaks, " <>
+        "#{Enum.count(findings, &match?({:unaccounted, _, _}, &1))} effects unaccounted"
+    )
+  end
+
+  defp requests(events),
+    do: events |> Enum.filter(&match?({:answer, _, _}, &1)) |> length()
+
+  # Follows the session's log in order, keeping each request's last state and the commands of
+  # the session's last step.
+  defp drive_session(events) do
+    {findings, _acc} =
+      Enum.flat_map_reduce(events, {%{}, :none}, fn event, {states, last} ->
+        drive_event(event, states, last)
+      end)
+
+    findings
+  end
+
+  defp drive_event({:step, request, state, observation, next, commands}, states, last) do
+    findings =
+      case {observation, Map.fetch(states, request), last} do
+        {{:method, _}, _previous, _last} ->
+          []
+
+        {_observation, :error, _last} ->
+          [{:break, :no_start, kind(observation)}]
+
+        {_observation, {:ok, ^state}, _last} ->
+          []
+
+        {_observation, {:ok, _edited}, {_, before}} ->
+          [{:break, kinds(before), kind(observation)}]
+      end
+
+    {findings, {Map.put(states, request, next), {request, commands}}}
+  end
+
+  defp drive_event({:answer, request, status}, states, {request, commands} = last) do
+    findings = if accounts?(commands, [:answer, status]), do: [], else: unaccounted(:answer, last)
+    {findings, {Map.delete(states, request), last}}
+  end
+
+  defp drive_event({:answer, request, _status}, states, last),
+    do: {unaccounted(:answer, last), {Map.delete(states, request), last}}
+
+  defp drive_event({effect, value}, states, {_request, commands} = last) do
+    findings =
+      if accounts?(commands, [effect_command(effect), value]),
+        do: [],
+        else: unaccounted(effect, last)
+
+    {findings, {states, last}}
+  end
+
+  defp drive_event({effect, _value}, states, :none),
+    do: {[{:unaccounted, effect, :before_machine}], {states, :none}}
+
+  defp effect_command(:send), do: :send
+  defp effect_command(:lease_end), do: :end_lease
+
+  defp unaccounted(effect, {_request, commands}), do: [{:unaccounted, effect, kinds(commands)}]
+  defp unaccounted(effect, :none), do: [{:unaccounted, effect, :before_machine}]
+
+  defp accounts?(commands, prefix) do
+    Enum.any?(commands, fn command ->
+      is_tuple(command) and tuple_size(command) >= length(prefix) and
+        Enum.take(Tuple.to_list(command), length(prefix)) == prefix
+    end)
+  end
+
+  defp kinds(commands), do: Enum.map(commands, &kind/1)
+  defp kind(term) when is_tuple(term), do: elem(term, 0)
+  defp kind(term), do: term
 
   defp session(steps, types) do
     {problems, _previous} =
