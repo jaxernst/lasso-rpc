@@ -61,11 +61,49 @@ attempt_deadline =
     nil -> "ExecutionEnvelope.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)"
   end
 
+# Where the core decides whether a send may have broadcast and whether a pruned-state answer
+# refused, the bridge asks the core's rule and answers each fact it reads as the shell does.
+refusal_rules =
+  if source =~ "defp possible_broadcast?(" do
+    """
+      def leaf_possible_broadcast?(ctx, outcome), do: possible_broadcast?(ctx, outcome)
+      def leaf_pruned_state_refusal?(ctx, outcome), do: pruned_state_refusal?(ctx, outcome)
+    """
+  else
+    """
+      def leaf_possible_broadcast?(%{method: "eth_sendRawTransaction"}, outcome) do
+        ending = ExecutionEnding.from_fact(outcome.fact)
+
+        leaf_ask(&LassoCore.Ending.possible_broadcast?(ending, &1), %{
+          rejection: fn -> rejection(outcome) end
+        })
+      end
+
+      def leaf_possible_broadcast?(_ctx, _outcome), do: false
+
+      def leaf_pruned_state_refusal?(ctx, outcome),
+        do:
+          leaf_ask(&LassoCore.Ending.pruned_state_refusal?/1, %{
+            execution_safety: fn -> ctx.request.budget.execution_safety end,
+            historical_read?: fn -> historical_state_read?(ctx) end,
+            pruned_state?: fn -> Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome) end
+          })
+
+      defp leaf_ask(rule, readers), do: leaf_ask(rule, readers, %{})
+
+      defp leaf_ask(rule, readers, facts) do
+        case rule.(facts) do
+          {:read, key} -> leaf_ask(rule, readers, Map.put(facts, key, Map.fetch!(readers, key).()))
+          answer -> answer
+        end
+      end
+    """
+  end
+
 bridges = """
   def leaf_exhaustion_error(ctx), do: exhaustion_error(ctx)
   def leaf_dispatch_exhaustion_error(ctx), do: dispatch_exhaustion_error(ctx)
-  def leaf_possible_broadcast?(ctx, outcome), do: possible_broadcast?(ctx, outcome)
-  def leaf_pruned_state_refusal?(ctx, outcome), do: pruned_state_refusal?(ctx, outcome)
+#{refusal_rules}
   def leaf_owner_error(outcome), do: owner_error(outcome)
   def leaf_owner_terminal_error(outcome, channel), do: owner_terminal_error(outcome, channel)
   def leaf_fact_latency_ms(fact), do: fact_latency_ms(fact)

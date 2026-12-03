@@ -938,7 +938,7 @@ unless that list names it as surviving with its reason, and the two controls it 
 method marked as recovering and admission one microsecond early, must be killed. The four listed
 survivors are equivalent: two swapped `error_openness` clauses that return the same value
 without reading facts, and three edits to the certainty ranks that keep their strict order.
-At `request.ex` today 844 of 848 compiling mutants are killed.
+At `request.ex` today 843 of 847 compiling mutants are killed.
 
 ## Observation producers
 

@@ -647,11 +647,10 @@ defmodule LassoCore.Request do
   defp advance(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
     do: broadcast(request, refusal)
 
-  defp advance(%{attempt: %{refusal: refusal}} = request, {:rejection, rejection}) do
-    case rejection do
-      {:some, :other} -> commit(possible_broadcast(request), refusal)
-      {:some, _recognized} -> commit(request, refusal)
-      :none -> commit(possible_broadcast(request), refusal)
+  defp advance(%{attempt: %{ending: ending, refusal: refusal}} = request, {:rejection, rejection}) do
+    case Ending.possible_broadcast?(ending, %{rejection: rejection}) do
+      true -> commit(possible_broadcast(request), refusal)
+      false -> commit(request, refusal)
     end
   end
 
@@ -788,16 +787,19 @@ defmodule LassoCore.Request do
   # What the attempt does to the dispatch budget: a send proven never dispatched returns its
   # reservation; a refusal that executed nothing is not counted against the limit. A replay-safe
   # historical read answered with pruned state is asked about last.
-  defp budget_effect(
-         %{attempt: %{ending: ending}, budget: %{execution_safety: safety}} = request,
-         historical
-       ) do
+  defp budget_effect(%{attempt: %{ending: ending}} = request, historical) do
     cond do
       Ending.authoritative_not_dispatched?(ending) -> :release
       refused_method?(request) -> :exclude
       quota_refusal?(request) -> :exclude
-      safety == :replay_safe and historical -> :pruned
-      true -> :keep
+      true -> pruned(request, historical)
+    end
+  end
+
+  defp pruned(%{budget: %{execution_safety: safety}}, historical) do
+    case Ending.pruned_state_refusal?(%{execution_safety: safety, historical_read?: historical}) do
+      {:read, :pruned_state?} -> :pruned
+      false -> :keep
     end
   end
 
@@ -824,11 +826,12 @@ defmodule LassoCore.Request do
   # A raw transaction send with no recognized answer may have broadcast it; whether it did is
   # left to the rejection its error matched.
   defp broadcast(%{transaction: :raw, attempt: %{ending: ending} = attempt} = request, refusal) do
-    cond do
-      Ending.authoritative_not_dispatched?(ending) -> commit(request, refusal)
-      match?(Ending.response(kind: :success), ending) -> commit(request, refusal)
-      match?(Ending.response(error_code: {:some, -32_601}), ending) -> commit(request, refusal)
-      true -> {%{request | attempt: %{attempt | refusal: refusal}}, [:read_rejection]}
+    case Ending.possible_broadcast?(ending, %{}) do
+      false ->
+        commit(request, refusal)
+
+      {:read, :rejection} ->
+        {%{request | attempt: %{attempt | refusal: refusal}}, [:read_rejection]}
     end
   end
 
@@ -859,7 +862,7 @@ defmodule LassoCore.Request do
         terminal_reason: nil
     }
 
-    {request, credential(ending, [:commit_attempt, :census, :check_missing])}
+    {request, [:commit_attempt | credential(ending, [:census, :check_missing])]}
   end
 
   defp spend(:release, budget, instance_id, transport),

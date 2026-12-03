@@ -516,13 +516,14 @@ defmodule LassoCore.RequestStepTest do
     )
   end
 
-  # request_pipeline.ex:1336-1340 observes credential health on a success before 1373 records
-  # the terminal attempt; census and the missing-block check follow at 1175 and 1461-1467.
-  test "a committed success observes credential health before the attempt is recorded" do
+  # 549f3e034:request_pipeline.ex:1173 enters the commit, which observes credential health on a
+  # success at 1336-1338; census and the missing-block check follow at 1175 and 1461-1467. The
+  # attempt the commit records is the request's own state, which no other process sees.
+  test "a committed success enters the commit, then observes credential health" do
     transition(
       state(:read_commit_facts, %{attempt: attempt(@success)}),
       {:commit_facts, false, :answered},
-      [:observe_credential_success, :commit_attempt, :census, :check_missing],
+      [:commit_attempt, :observe_credential_success, :census, :check_missing],
       %{request_dispatch_certainty: :dispatched}
     )
   end
