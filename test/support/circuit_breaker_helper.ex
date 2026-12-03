@@ -112,22 +112,23 @@ defmodule Lasso.Test.CircuitBreakerHelper do
 
   @spec reset_to_closed(CircuitBreaker.breaker_id()) :: :ok
   def reset_to_closed(breaker_id) do
-    try do
-      CircuitBreaker.close(resolve_breaker_id(breaker_id, 1_000))
-      :ok
-    catch
-      :exit, _ -> :ok
-    end
+    transition(breaker_id, &CircuitBreaker.close/1)
   end
 
   @spec force_open(CircuitBreaker.breaker_id()) :: :ok
   def force_open(breaker_id) do
-    try do
-      CircuitBreaker.open(resolve_breaker_id(breaker_id, 1_000))
-      :ok
-    catch
-      :exit, _ -> :ok
-    end
+    transition(breaker_id, &CircuitBreaker.open/1)
+  end
+
+  # Opening and closing are casts; the state read behind one returns once the breaker has
+  # applied it, so the caller's next request sees the new state.
+  defp transition(breaker_id, cast) do
+    resolved = resolve_breaker_id(breaker_id, 1_000)
+    cast.(resolved)
+    CircuitBreaker.get_state(resolved)
+    :ok
+  catch
+    :exit, _ -> :ok
   end
 
   @spec assert_circuit_breaker_state(CircuitBreaker.breaker_id(), atom(), keyword()) :: :ok
