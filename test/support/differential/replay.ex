@@ -6,9 +6,10 @@ defmodule Lasso.Test.Differential.Replay do
   state and observation it was given and the state and commands it returned. A replay fails
   on any step that:
 
-    * returns anything else when run again on the same state and observation;
-    * is given a state other than the one the session's previous step returned, which means
-      the shell edited the machine's state;
+    * returns anything else, or raises, when run again on the same state and observation;
+    * is given a state other than the one the request's previous step returned, which means
+      the shell edited the machine's state. A session may run further requests of its own, such
+      as a sent transaction's lookups; each starts at a `{:method, _}` observation;
     * is given an observation, or returns a command, outside the machine's declared
       `observation` and `command` types;
     * is given or returns a state holding a process, port, reference, function or struct.
@@ -46,6 +47,7 @@ defmodule Lasso.Test.Differential.Replay do
       steps
       |> Enum.with_index(1)
       |> Enum.flat_map_reduce(:none, fn {{state, observation, next, commands}, n}, previous ->
+        previous = if match?({:method, _}, observation), do: :none, else: previous
         {step(n, state, observation, next, commands, previous, types), {:some, next}}
       end)
 
@@ -53,7 +55,12 @@ defmodule Lasso.Test.Differential.Replay do
   end
 
   defp step(n, state, observation, next, commands, previous, types) do
-    replayed = apply(@machine, :step, [state, observation])
+    replayed =
+      try do
+        apply(@machine, :step, [state, observation])
+      rescue
+        error -> {:raised, error}
+      end
 
     [
       replayed != {next, commands} && {:replayed, n, observation, replayed, {next, commands}},
@@ -62,10 +69,13 @@ defmodule Lasso.Test.Differential.Replay do
         {:observation, n, observation},
       impure(state) && {:impure_state, n, impure(state)},
       impure(next) && {:impure_state, n, impure(next)}
-    ] ++
+    ]
+    |> Enum.filter(& &1)
+    |> Kernel.++(
       for command <- commands,
           not conforms?(command, {:user_type, 0, :command, []}, types),
           do: {:command, n, command}
+    )
   end
 
   defp impure(term) when is_pid(term) or is_port(term) or is_reference(term), do: term
