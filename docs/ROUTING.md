@@ -40,6 +40,9 @@ wrong declaration refuses requests the provider could serve; correct the
 declaration. Probe-observed and learned limits differ: they defer a route and
 keep it as a last resort (see [learned provider limits](#learned-provider-limits)).
 
+A direct provider pin skips selection, so a pinned provider is sent a method it
+declares unsupported. Its declared limits still apply.
+
 ## Head freshness
 
 A request that needs the chain's moving head prefers routes measured at it.

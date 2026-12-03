@@ -493,7 +493,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       end)
 
     # Other bands finish materialising into queues before the same rule is applied.
-    band = {1, :ordinary, true}
+    band = {1, :ordinary, nil}
 
     ordered =
       entries
