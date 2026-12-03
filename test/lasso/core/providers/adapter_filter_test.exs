@@ -19,7 +19,7 @@ defmodule Lasso.RPC.Providers.AdapterFilterTest do
 
     params = [%{"fromBlock" => "0x1", "toBlock" => "0x4"}]
 
-    assert {:error, {:max_block_range, 2}} =
+    assert {:error, {:declared, {:max_block_range, 2}}} =
              AdapterFilter.validate_params(channel, "eth_getLogs", params)
   end
 

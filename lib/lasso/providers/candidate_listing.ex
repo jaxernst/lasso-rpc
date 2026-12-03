@@ -174,7 +174,16 @@ defmodule Lasso.Providers.CandidateListing do
   defp filter_by_method(candidates, _plan, method) when not is_binary(method),
     do: candidates
 
+  # A route only a probe observation refuses is kept when no route supports the method, so head
+  # fallback otherwise compares capable routes. A declared refusal is never kept.
   defp filter_by_method(candidates, plan, method) do
+    case routes_where(candidates, plan, method, &is_nil/1) do
+      [] -> routes_where(candidates, plan, method, &(&1 != :declared))
+      capable -> capable
+    end
+  end
+
+  defp routes_where(candidates, plan, method, keep?) do
     Enum.flat_map(candidates, fn candidate ->
       transports =
         Enum.filter(candidate.transports, fn transport ->
@@ -188,7 +197,7 @@ defmodule Lasso.Providers.CandidateListing do
             provider_capabilities: Map.get(candidate.config, :capabilities)
           }
 
-          AdapterFilter.method_supported?(channel, method)
+          keep?.(AdapterFilter.method_refusal(channel, method))
         end)
 
       if transports == [], do: [], else: [%{candidate | transports: transports}]

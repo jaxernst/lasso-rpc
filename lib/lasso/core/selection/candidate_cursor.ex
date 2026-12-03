@@ -55,7 +55,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 excluded_fallback: nil,
                 diversity_seen: nil,
                 diversity_ordered_tiers: MapSet.new(),
-                supported_deferred: @empty_queues
+                supported?: false,
+                supported_deferred: @empty_queues,
+                unsupported_deferred: @empty_queues
               ]
 
   @type descriptor ::
@@ -212,7 +214,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
 
   def pending?(%__MODULE__{} = cursor) do
-    cursor.descriptors != [] or deferred_pending?(cursor.supported_deferred)
+    cursor.descriptors != [] or
+      deferred_pending?(cursor.supported_deferred) or
+      deferred_pending?(cursor.unsupported_deferred)
   end
 
   @doc "Explains static exclusions from the captured selection plan without probing providers."
@@ -291,6 +295,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         descriptors:
           Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
         supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
+        unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
         excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
     }
   end
@@ -299,7 +304,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     cursor = %{cursor | descriptors: rest}
 
     case materialize(cursor, descriptor) do
-      {:ok, channel, tier, true} ->
+      {:ok, channel, tier, nil} ->
+        cursor = %{cursor | supported?: true, unsupported_deferred: @empty_queues}
+
         case {tier, bucket(cursor, descriptor)} do
           {1, :ordinary} = key ->
             if defer_alternate?(cursor, channel),
@@ -310,8 +317,14 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
             cursor |> defer(:supported_deferred, key, channel) |> scan()
         end
 
-      {:ok, _channel, _tier, false} ->
+      # A declared refusal is final; a probe's is a last resort while nothing supports the method.
+      {:ok, _channel, _tier, refusal} when refusal == :declared or cursor.supported? ->
         scan(cursor)
+
+      {:ok, channel, tier, :observed} ->
+        cursor
+        |> defer(:unsupported_deferred, {tier, bucket(cursor, descriptor)}, channel)
+        |> scan()
 
       {:skip, reason} ->
         case scan(cursor) do
@@ -340,8 +353,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  defp scan(%__MODULE__{} = cursor),
+  defp scan(%__MODULE__{supported?: true} = cursor),
     do: pop_deferred(cursor, :supported_deferred, @queue_keys)
+
+  defp scan(%__MODULE__{} = cursor),
+    do: pop_deferred(cursor, :unsupported_deferred, @queue_keys)
 
   defp diversity_seen(:load_balanced, method, opts) do
     if is_nil(Keyword.get(opts, :preferred_head_height)) and
@@ -496,7 +512,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   defp cached_band(cursor, descriptor) do
     case materialize(%{cursor | channel_lookup: :cached}, descriptor) do
-      {:ok, _channel, tier, supported?} -> {tier, bucket(cursor, descriptor), supported?}
+      {:ok, _channel, tier, refusal} -> {tier, bucket(cursor, descriptor), refusal}
       {:skip, _reason} -> nil
     end
   end
@@ -542,7 +558,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec hedge_channel(t()) :: {:ok, Channel.t()} | :unavailable
   def hedge_channel(%__MODULE__{hedge: {:ranked, _candidate, _transport} = descriptor} = cursor) do
     case materialize(cursor, descriptor) do
-      {:ok, channel, 1, _supported?} -> {:ok, channel}
+      {:ok, channel, 1, _refusal} -> {:ok, channel}
       _other -> :unavailable
     end
   end
@@ -567,7 +583,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                  Map.fetch!(circuit_state, transport),
                  Map.fetch!(rate_limited, transport)
                ) do
-          {:ok, channel, tier, AdapterFilter.method_supported?(channel, cursor.method)}
+          {:ok, channel, tier, AdapterFilter.method_refusal(channel, cursor.method)}
         else
           {:error, error} ->
             {:skip, channel_failure(error)}
@@ -615,7 +631,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
          tier when tier in 1..4 <-
            candidate_tier(candidate.instance_id, transport, circuit_state, rate_limited?),
          {:ok, channel} <- channel(cursor, candidate, transport) do
-      {:ok, channel, tier, AdapterFilter.method_supported?(channel, cursor.method)}
+      {:ok, channel, tier, AdapterFilter.method_refusal(channel, cursor.method)}
     else
       false -> {:skip, gate_failure(cursor.filters, circuit_state, rate_limited?)}
       {:error, error} -> {:skip, channel_failure(error)}

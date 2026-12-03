@@ -58,7 +58,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   alias Lasso.RPC.ProviderKnowledge.ShadowAgreement
 
-  alias Lasso.RPC.Providers.AdapterFilter
+  alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -555,7 +555,7 @@ defmodule Lasso.RPC.RequestPipeline do
   @spec attempt_channels(
           candidates() | {Channel.t(), candidates()},
           RequestContext.t(),
-          [term()],
+          [Channel.t()],
           ExecutionScope.CallerGuard.t() | nil
         ) :: result()
   defp attempt_channels(channels, ctx, param_rejected, caller_guard) do
@@ -597,13 +597,17 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # Every candidate the request admitted was refused by its declared limits.
-  defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard)
-       when length(param_rejected) == ctx.execution_envelope.candidate_admission_count,
-       do: refuse_declared_limits(ctx, param_rejected, caller_guard)
+  defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [_ | _] = observed, caller_guard),
+    do: retry_observed_limits(observed, ctx, caller_guard)
 
-  defp do_attempt_channels([], ctx, _param_rejected, caller_guard),
-    do: exhausted(ctx, caller_guard)
+  defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [], caller_guard) do
+    case declared_refusal(ctx) do
+      nil -> exhausted(ctx, caller_guard)
+      error -> finalize_error(error, %{ctx | terminal_reason: :no_candidates})
+    end
+  end
+
+  defp do_attempt_channels([], ctx, _observed, caller_guard), do: exhausted(ctx, caller_guard)
 
   defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
        when is_list(rest) do
@@ -642,7 +646,7 @@ defmodule Lasso.RPC.RequestPipeline do
         ctx = %{ctx | execution_envelope: envelope}
         %{"method" => method, "params" => params} = ctx.rpc_request
 
-        case AdapterFilter.validate_params(channel, method, params) do
+        case validate_params(channel, method, params, ctx) do
           :ok ->
             execute_on_channel(channel, rest, ctx, caller_guard)
 
@@ -654,7 +658,13 @@ defmodule Lasso.RPC.RequestPipeline do
             )
 
             ctx = RequestContext.increment_retries(ctx)
-            attempt_channels(rest, ctx, [reason | param_rejected], caller_guard)
+
+            attempt_channels(
+              rest,
+              ctx,
+              defer_rejected(reason, channel, param_rejected),
+              caller_guard
+            )
         end
 
       {:error, reason} ->
@@ -757,22 +767,60 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # No upstream is sent the request. The error names the widest declared limit, the most
-  # any candidate serves.
-  defp refuse_declared_limits(ctx, rejections, caller_guard) do
-    limits = for {_kind, _value} = limit <- rejections, do: limit
+  defp validate_params(_channel, _method, _params, %{bypass_observed_limits: true}), do: :ok
 
-    case Enum.max_by(limits, &elem(&1, 1), fn -> nil end) do
-      nil ->
-        exhausted(ctx, caller_guard)
+  defp validate_params(channel, method, params, _ctx),
+    do: AdapterFilter.validate_params(channel, method, params)
 
-      limit ->
-        finalize_error(declared_limit_error(limit, ctx.method), %{
-          ctx
-          | terminal_reason: :no_candidates
-        })
+  # A declared refusal is final. Any other rejection keeps the channel as a last resort.
+  defp defer_rejected({:declared, _reason}, _channel, deferred), do: deferred
+  defp defer_rejected(_reason, channel, deferred), do: deferred ++ [channel]
+
+  defp retry_observed_limits(channels, ctx, caller_guard) do
+    Logger.warning("Only probe-observed parameter limits refused the remaining channels",
+      chain_id: ctx.chain_id,
+      method: ctx.method,
+      request_id: ctx.request_id,
+      candidates: length(channels)
+    )
+
+    attempt_channels(channels, %{ctx | bypass_observed_limits: true}, [], caller_guard)
+  end
+
+  # Decided from the request's routing plan rather than the channels tried, so a provider passed
+  # over for its breaker or budget keeps the request retryable. The error names the widest
+  # declared limit, the most any provider serves.
+  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx) do
+    rejections =
+      for provider <- declared_refusal_providers(ctx),
+          do:
+            Capabilities.validate_params(
+              method,
+              params,
+              provider.capabilities,
+              provider_ctx(ctx, provider)
+            )
+
+    if rejections != [] and Enum.all?(rejections, &match?({:error, {_kind, _limit}}, &1)) do
+      rejections
+      |> Enum.map(fn {:error, limit} -> limit end)
+      |> Enum.max_by(&elem(&1, 1))
+      |> declared_limit_error(method)
     end
   end
+
+  defp declared_refusal(_ctx), do: nil
+
+  defp declared_refusal_providers(
+         %{opts: %{provider_override: id, failover_on_override: false}} = ctx
+       )
+       when is_binary(id),
+       do: ctx.routing_capture |> Selection.providers() |> Enum.filter(&(&1.id == id))
+
+  defp declared_refusal_providers(ctx), do: Selection.providers(ctx.routing_capture)
+
+  defp provider_ctx(ctx, provider),
+    do: %{provider_id: provider.id, profile: ctx.opts.profile, chain_id: ctx.chain_id}
 
   defp declared_limit_error({:max_block_range, cap}, _method),
     do: LogRangeLimit.declared_refusal(cap)

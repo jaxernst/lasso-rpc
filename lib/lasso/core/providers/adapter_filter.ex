@@ -50,7 +50,9 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   This is called during request execution to validate params for the selected channel.
   If validation fails, the execution path should failover to the next channel.
 
-  Returns `:ok` if params are valid, `{:error, reason}` otherwise.
+  Returns `:ok` if params are valid. Otherwise returns `{:error, {:declared, reason}}` when an
+  operator-declared limit refuses them, checked first, or `{:error, {:observed, reason}}` when
+  only a probe observation does.
   """
   @spec validate_params(Channel.t(), String.t(), term()) :: :ok | {:error, term()}
   def validate_params(%Channel{} = channel, method, params) do
@@ -59,8 +61,17 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
 
   @doc false
   @spec method_supported?(Channel.t(), String.t()) :: boolean()
-  def method_supported?(%Channel{} = channel, method) when is_binary(method) do
-    not MethodConstraints.disallowed?(method) and provider_supports_method?(channel, method)
+  def method_supported?(%Channel{} = channel, method), do: method_refusal(channel, method) == nil
+
+  @doc """
+  Who refuses a method on a channel: `:declared` for an operator declaration or product policy,
+  `:observed` for a probe observation alone, or `nil` when the method is supported.
+  """
+  @spec method_refusal(Channel.t(), String.t()) :: :declared | :observed | nil
+  def method_refusal(%Channel{} = channel, method) when is_binary(method) do
+    if MethodConstraints.disallowed?(method),
+      do: :declared,
+      else: provider_method_refusal(channel, method)
   end
 
   @doc "The declared or learned `eth_getLogs` block span a channel serves, when one is known."
@@ -85,17 +96,28 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     end
   end
 
+  # Channels only a probe observation refuses serve when no channel supports the method.
   defp filter_by_provider_capabilities(channels, method) do
-    {capable, filtered} = Enum.split_with(channels, &method_supported?(&1, method))
-    {:ok, capable, filtered}
+    grouped = Enum.group_by(channels, &method_refusal(&1, method))
+    declared = Map.get(grouped, :declared, [])
+
+    case {Map.get(grouped, nil, []), Map.get(grouped, :observed, [])} do
+      {[], observed} -> {:ok, observed, declared}
+      {capable, observed} -> {:ok, capable, observed ++ declared}
+    end
   end
 
-  defp provider_supports_method?(%Channel{provider_id: id} = channel, method) do
+  defp provider_method_refusal(%Channel{provider_id: id} = channel, method) do
     caps = lookup_capabilities(channel)
 
     try do
       scope = ProviderKnowledge.capability_scope(channel, caps, method)
-      not ProviderKnowledge.method_refused?(scope, method)
+
+      case ProviderKnowledge.method_refusal(scope, method) do
+        {:ok, %{value: true, source: :declared}} -> :declared
+        {:ok, %{value: true}} -> :observed
+        _ -> nil
+      end
     rescue
       error ->
         Logger.error("Capabilities crash in supports_method?: #{id}, #{Exception.message(error)}")
@@ -106,7 +128,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
           exception: Exception.format(:error, error, __STACKTRACE__)
         })
 
-        true
+        nil
     end
   end
 
@@ -119,7 +141,8 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     caps = lookup_capabilities(channel)
     scope = ProviderKnowledge.capability_scope(channel, caps, method)
 
-    validate_knowledge_limits(method, params, scope, ctx)
+    method
+    |> validate_by_source(params, scope, ctx)
     |> handle_validation_result(provider_id, method)
   rescue
     e in [RuntimeError, ArgumentError, FunctionClauseError, MatchError, KeyError] ->
@@ -154,6 +177,16 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   end
 
   defp lookup_capabilities(%Channel{}), do: nil
+
+  defp validate_by_source(method, params, scope, ctx) do
+    with {:declared, :ok} <-
+           {:declared, validate_knowledge_limits(method, params, %{scope | probe: %{}}, ctx)},
+         {:observed, :ok} <- {:observed, validate_knowledge_limits(method, params, scope, ctx)} do
+      :ok
+    else
+      {source, {:error, reason}} -> {:error, {source, reason}}
+    end
+  end
 
   defp validate_knowledge_limits(method, params, scope, ctx) do
     with :ok <- validate_span_limit(method, params, scope, ctx) do
