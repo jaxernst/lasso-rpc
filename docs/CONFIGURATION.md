@@ -417,9 +417,13 @@ capabilities:
 
 When `capabilities` is omitted, defaults to permissive (only `local_only` methods blocked, no limits).
 
-Unsupported methods and categories keep a provider out of a request while
-another provider supports the method. When none does, Lasso tries the
-unsupported providers as a last resort instead of refusing the request. `max_block_age` reads the request's block number parameter, so
+Unsupported methods and categories and declared limits keep a provider out of
+every request they rule out. When they rule out every candidate, Lasso refuses
+the request itself without sending it upstream or spending a `request_budget`
+token, and the error names the declared fact; see
+[declared capabilities](ROUTING.md#declared-capabilities). A wrong declaration
+refuses requests the provider could serve, so correct the declaration rather
+than relying on a fallback. `max_block_age` reads the request's block number parameter, so
 it has no effect on `eth_getLogs`; use `max_block_range` for log queries. Startup and reload now reject `block_age_methods` entries without a readable block number parameter, including previously accepted `eth_getLogs` entries.
 
 ## Provider Credentials

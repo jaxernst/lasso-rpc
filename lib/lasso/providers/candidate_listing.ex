@@ -175,29 +175,24 @@ defmodule Lasso.Providers.CandidateListing do
     do: candidates
 
   defp filter_by_method(candidates, plan, method) do
-    capable =
-      Enum.flat_map(candidates, fn candidate ->
-        transports =
-          Enum.filter(candidate.transports, fn transport ->
-            channel = %Channel{
-              profile: plan.profile,
-              chain_id: plan.chain_id,
-              provider_id: candidate.id,
-              instance_id: candidate.instance_id,
-              route_generation: plan.generation,
-              transport: transport,
-              provider_capabilities: Map.get(candidate.config, :capabilities)
-            }
+    Enum.flat_map(candidates, fn candidate ->
+      transports =
+        Enum.filter(candidate.transports, fn transport ->
+          channel = %Channel{
+            profile: plan.profile,
+            chain_id: plan.chain_id,
+            provider_id: candidate.id,
+            instance_id: candidate.instance_id,
+            route_generation: plan.generation,
+            transport: transport,
+            provider_capabilities: Map.get(candidate.config, :capabilities)
+          }
 
-            AdapterFilter.method_supported?(channel, method)
-          end)
+          AdapterFilter.method_supported?(channel, method)
+        end)
 
-        if transports == [], do: [], else: [%{candidate | transports: transports}]
-      end)
-
-    # Preserve the existing capability fail-open only when no eligible route
-    # supports the method. Head fallback must otherwise compare capable routes.
-    if capable == [], do: candidates, else: capable
+      if transports == [], do: [], else: [%{candidate | transports: transports}]
+    end)
   end
 
   @doc "Returns the soonest open-circuit recovery among the supplied routing view."

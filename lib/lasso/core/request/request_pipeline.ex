@@ -555,7 +555,7 @@ defmodule Lasso.RPC.RequestPipeline do
   @spec attempt_channels(
           candidates() | {Channel.t(), candidates()},
           RequestContext.t(),
-          [Channel.t()],
+          [term()],
           ExecutionScope.CallerGuard.t() | nil
         ) :: result()
   defp attempt_channels(channels, ctx, param_rejected, caller_guard) do
@@ -597,45 +597,17 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard) do
-    if ctx.phase_attempt_count == 0 do
-      retry_param_rejected(param_rejected, ctx, caller_guard)
-    else
-      exhausted(ctx, caller_guard)
-    end
-  end
+  # Every candidate the request admitted was refused by its declared limits.
+  defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard)
+       when length(param_rejected) == ctx.execution_envelope.candidate_admission_count,
+       do: refuse_declared_limits(ctx, param_rejected, caller_guard)
 
   defp do_attempt_channels([], ctx, _param_rejected, caller_guard),
     do: exhausted(ctx, caller_guard)
 
-  defp do_attempt_channels(
-         [%Channel{} = channel | rest],
-         %{bypass_param_limits: true} = ctx,
-         _acc,
-         caller_guard
-       ) do
-    do_attempt_channels([channel], ctx, [], caller_guard, rest)
-  end
-
   defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
        when is_list(rest) do
     do_attempt_channels([channel], ctx, param_rejected, caller_guard, rest)
-  end
-
-  defp do_attempt_channels(
-         [%Channel{} = channel],
-         %{bypass_param_limits: true} = ctx,
-         _acc,
-         caller_guard,
-         rest
-       ) do
-    case ExecutionEnvelope.admit_candidate(ctx.execution_envelope) do
-      {:ok, envelope} ->
-        execute_on_channel(channel, rest, %{ctx | execution_envelope: envelope}, caller_guard)
-
-      {:error, reason} ->
-        finalize_bounded_error(ctx, reason)
-    end
   end
 
   defp do_attempt_channels([%Channel{} = channel], ctx, param_rejected, caller_guard, rest) do
@@ -682,7 +654,7 @@ defmodule Lasso.RPC.RequestPipeline do
             )
 
             ctx = RequestContext.increment_retries(ctx)
-            attempt_channels(rest, ctx, param_rejected ++ [channel], caller_guard)
+            attempt_channels(rest, ctx, [reason | param_rejected], caller_guard)
         end
 
       {:error, reason} ->
@@ -785,15 +757,35 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp retry_param_rejected(channels, ctx, caller_guard) do
-    Logger.warning("All channels rejected by parameter limits, attempting anyway",
-      chain_id: ctx.chain_id,
-      method: ctx.method,
-      request_id: ctx.request_id,
-      candidates: length(channels)
-    )
+  # No upstream is sent the request. The error names the widest declared limit, the most
+  # any candidate serves.
+  defp refuse_declared_limits(ctx, rejections, caller_guard) do
+    limits = for {_kind, _value} = limit <- rejections, do: limit
 
-    attempt_channels(channels, %{ctx | bypass_param_limits: true}, [], caller_guard)
+    case Enum.max_by(limits, &elem(&1, 1), fn -> nil end) do
+      nil ->
+        exhausted(ctx, caller_guard)
+
+      limit ->
+        finalize_error(declared_limit_error(limit, ctx.method), %{
+          ctx
+          | terminal_reason: :no_candidates
+        })
+    end
+  end
+
+  defp declared_limit_error({:max_block_range, cap}, _method),
+    do: LogRangeLimit.declared_refusal(cap)
+
+  defp declared_limit_error({:max_block_age, depth}, method) do
+    JError.new(
+      -32_000,
+      "No eligible upstream for #{method}: the requested block is older than every provider's declared max_block_age",
+      category: :provider_error,
+      retriable?: false,
+      breaker_penalty?: false,
+      data: %{reason: :archive_required, max_block_age: depth, upstream_attempts: 0}
+    )
   end
 
   defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),
@@ -2183,6 +2175,13 @@ defmodule Lasso.RPC.RequestPipeline do
           selection_source()
         ) ::
           result()
+  defp handle_no_channels(ctx, :unsupported_method, _candidates),
+    do:
+      finalize_error(
+        %{product_policy_error() | data: %{reason: :unsupported_method}},
+        %{ctx | terminal_reason: :no_candidates}
+      )
+
   defp handle_no_channels(ctx, reason, candidates) do
     profile =
       ctx.routing_profile ||

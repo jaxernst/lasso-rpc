@@ -1,0 +1,108 @@
+defmodule Lasso.Test.Harness.DeclaredRefusalTest do
+  use ExUnit.Case, async: false
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+
+  @moduletag :harness
+  @moduletag feature: ["core-declared-refusal-1"]
+  @address "0x0000000000000000000000000000000000000001"
+  @slow_budget %{"requests_per_second" => 0.0833, "burst" => 1}
+
+  test "a log range every declared cap refuses is answered locally without spending a budget" do
+    providers = %{
+      "node" => %{"capabilities" => %{"limits" => %{"max_block_range" => 1_000}}},
+      "indexer" => %{
+        "capabilities" => %{"limits" => %{"max_block_range" => 10_000}},
+        "request_budget" => @slow_budget
+      }
+    }
+
+    world(~w(node indexer), providers, fn tenant, fleets ->
+      for _ <- 1..3 do
+        assert {%{"error" => error}, []} = call(tenant, fleets, "eth_getLogs", logs(50_000))
+        assert error["code"] == -32_005
+        assert error["data"]["reason"] == "log_range_too_large"
+        assert error["data"]["max_block_range"] == 10_000
+      end
+
+      # The budget's single token is still there for a range the indexer declares it serves.
+      Fleet.script(fleets["indexer"], "eth_getLogs", [], {:answer, []})
+      assert {%{"result" => []}, ["indexer"]} = call(tenant, fleets, "eth_getLogs", logs(5_000))
+    end)
+  end
+
+  test "a block older than every declared max_block_age is answered locally" do
+    age = %{"limits" => %{"max_block_age" => 100, "block_age_methods" => ["eth_getBalance"]}}
+
+    world(
+      ~w(pruned-a pruned-b),
+      Map.new(~w(pruned-a pruned-b), &{&1, %{"capabilities" => age}}),
+      fn tenant, fleets ->
+        for fleet <- fleets.ordered do
+          pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+          assert Rpc.call(pinned, "eth_blockNumber").body["result"] == "0x3e8"
+        end
+
+        assert {%{"error" => error}, []} =
+                 call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
+
+        assert error["data"]["reason"] == "archive_required"
+        assert error["data"]["max_block_age"] == 100
+        assert {%{"result" => "0x10"}, [_]} = call(tenant, fleets, "eth_getBalance", balance())
+      end
+    )
+  end
+
+  test "a method every provider declares unsupported is refused without a send" do
+    unsupported = %{"capabilities" => %{"unsupported_categories" => ["trace", "debug"]}}
+    names = ~w(full-a full-b full-c)
+
+    world(names, Map.new(names, &{&1, unsupported}), fn tenant, fleets ->
+      for strategy <- ~w(priority load-balanced fastest balanced-fast) do
+        routed = %{
+          tenant
+          | rpc_url: String.replace(tenant.rpc_url, "/priority/", "/#{strategy}/")
+        }
+
+        params = [%{"fromBlock" => "0x1", "toBlock" => "0x2"}]
+
+        assert {%{"error" => error}, []} = call(routed, fleets, "trace_filter", params)
+        assert error["code"] == -32_601
+        assert error["message"] == "Method not supported by proxy"
+      end
+    end)
+  end
+
+  defp world(names, providers, scenario) do
+    fleets = Map.new(names, &{&1, Fleet.start!(self(), &1)})
+    ordered = Enum.map(names, &fleets[&1])
+
+    try do
+      tenant = Tenant.open!(ordered, providers: providers)
+
+      try do
+        scenario.(tenant, Map.put(fleets, :ordered, ordered))
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(ordered, &Fleet.stop/1)
+    end
+  end
+
+  # The response body and the sorted names of the fleets the request reached.
+  defp call(tenant, fleets, method, params) do
+    {response, sends} =
+      Settle.closed(
+        fn -> Rpc.call(tenant, method, params) end,
+        fleets.ordered,
+        %{method: method, params: params}
+      )
+
+    {response.body, sends |> Enum.map(& &1.fleet) |> Enum.sort()}
+  end
+
+  defp logs(span),
+    do: [%{"fromBlock" => "0x1", "toBlock" => "0x" <> Integer.to_string(span + 1, 16)}]
+
+  defp balance, do: [@address, "latest"]
+end

@@ -87,8 +87,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
 
   defp filter_by_provider_capabilities(channels, method) do
     {capable, filtered} = Enum.split_with(channels, &method_supported?(&1, method))
-
-    apply_safety_check(capable, filtered, channels, method)
+    {:ok, capable, filtered}
   end
 
   defp provider_supports_method?(%Channel{provider_id: id} = channel, method) do
@@ -202,20 +201,5 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   defp handle_validation_result(other, provider_id, _method) do
     Logger.warning("Invalid validation result for #{provider_id}: #{inspect(other)}")
     :ok
-  end
-
-  defp apply_safety_check([], _filtered, [_ | _] = all_channels, method) do
-    Logger.warning("No providers support #{method}, allowing all (fail-open)")
-
-    :telemetry.execute([:lasso, :capabilities, :safety_override], %{count: 1}, %{
-      reason: :zero_capable,
-      method: method
-    })
-
-    {:ok, all_channels, []}
-  end
-
-  defp apply_safety_check(capable, filtered, _all, _method) do
-    {:ok, capable, filtered}
   end
 end

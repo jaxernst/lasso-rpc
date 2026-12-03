@@ -130,11 +130,7 @@ defmodule Lasso.RPC.RequestContext do
           terminal_attempt_projection: struct() | nil,
           public_response_attempt: struct() | nil,
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
-          terminal_reason: atom() | nil,
-
-          # Set when declared parameter limits eliminate every candidate so the
-          # safety retry dispatches instead of failing the request outright.
-          bypass_param_limits: boolean()
+          terminal_reason: atom() | nil
         }
 
   @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
@@ -220,8 +216,7 @@ defmodule Lasso.RPC.RequestContext do
             terminal_attempt_projection: nil,
             public_response_attempt: nil,
             request_dispatch_certainty: :not_dispatched,
-            terminal_reason: nil,
-            bypass_param_limits: false
+            terminal_reason: nil
 
   @doc """
   Creates a new request context with request_id and start_time.
@@ -284,7 +279,6 @@ defmodule Lasso.RPC.RequestContext do
         fallback_reason: reason,
         visited_profiles: Map.put(ctx.visited_profiles, profile, true),
         phase_attempt_count: 0,
-        bypass_param_limits: false,
         execution_envelope: ExecutionEnvelope.enter_fallback_phase(ctx.execution_envelope)
     }
   end

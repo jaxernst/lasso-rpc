@@ -19,7 +19,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   }
 
   alias Lasso.RPC.ProviderKnowledge.{Decision, Effects}
-  alias Lasso.RPC.Providers.AdapterFilter
+  alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.{HeadSuitability, SiblingLast}
   alias Lasso.RPC.Strategies.LoadBalanced
@@ -55,9 +55,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 excluded_fallback: nil,
                 diversity_seen: nil,
                 diversity_ordered_tiers: MapSet.new(),
-                supported?: false,
-                supported_deferred: @empty_queues,
-                unsupported_deferred: @empty_queues
+                supported_deferred: @empty_queues
               ]
 
   @type descriptor ::
@@ -214,9 +212,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
 
   def pending?(%__MODULE__{} = cursor) do
-    cursor.descriptors != [] or
-      deferred_pending?(cursor.supported_deferred) or
-      deferred_pending?(cursor.unsupported_deferred)
+    cursor.descriptors != [] or deferred_pending?(cursor.supported_deferred)
   end
 
   @doc "Explains static exclusions from the captured selection plan without probing providers."
@@ -239,6 +235,12 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
       transport_providers == [] ->
         :transport_unavailable
+
+      Enum.all?(
+        transport_providers,
+        &(Capabilities.supports_method?(cursor.method, &1.capabilities) != :ok)
+      ) ->
+        :unsupported_method
 
       cursor.filters.requires_archival and
           Enum.all?(transport_providers, &(&1.archival == false)) ->
@@ -289,7 +291,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         descriptors:
           Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
         supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
-        unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
         excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
     }
   end
@@ -299,8 +300,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     case materialize(cursor, descriptor) do
       {:ok, channel, tier, true} ->
-        cursor = %{cursor | supported?: true, unsupported_deferred: @empty_queues}
-
         case {tier, bucket(cursor, descriptor)} do
           {1, :ordinary} = key ->
             if defer_alternate?(cursor, channel),
@@ -311,13 +310,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
             cursor |> defer(:supported_deferred, key, channel) |> scan()
         end
 
-      {:ok, _channel, _tier, false} when cursor.supported? ->
+      {:ok, _channel, _tier, false} ->
         scan(cursor)
-
-      {:ok, channel, tier, false} ->
-        cursor
-        |> defer(:unsupported_deferred, {tier, bucket(cursor, descriptor)}, channel)
-        |> scan()
 
       {:skip, reason} ->
         case scan(cursor) do
@@ -346,11 +340,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  defp scan(%__MODULE__{supported?: true} = cursor),
-    do: pop_deferred(cursor, :supported_deferred, @queue_keys)
-
   defp scan(%__MODULE__{} = cursor),
-    do: pop_deferred(cursor, :unsupported_deferred, @queue_keys)
+    do: pop_deferred(cursor, :supported_deferred, @queue_keys)
 
   defp diversity_seen(:load_balanced, method, opts) do
     if is_nil(Keyword.get(opts, :preferred_head_height)) and

@@ -102,7 +102,7 @@ defmodule Lasso.Config.ChainstackTemplateTest do
 
       assert :ok = Capabilities.validate_params("eth_getLogs", within, caps, %{})
 
-      assert {:error, {:param_limit, "max 100 block range (got 101)"}} =
+      assert {:error, {:max_block_range, 100}} =
                Capabilities.validate_params("eth_getLogs", beyond, caps, %{})
     end
   end

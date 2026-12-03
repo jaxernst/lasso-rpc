@@ -21,6 +21,24 @@ Candidate Pool → Strategy Ranking → Health Tiering → Execution
 
 The pipeline ensures that healthy providers receive preference while recovering providers are gradually reintroduced. Open-circuit providers are excluded entirely.
 
+## Declared capabilities
+
+An operator's capability declaration is a fact about the provider. A provider
+whose `unsupported_methods`, `unsupported_categories` or declared limits rule out
+a request is never sent it. When they rule out every candidate, Lasso answers the
+request itself, before admission and before any `request_budget` token is spent:
+
+- A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
+- An `eth_getLogs` range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and `data.max_block_range`, the largest declared cap.
+- A block older than every declared `max_block_age` returns `-32000` with `data.reason: "archive_required"` and `data.max_block_age`, the largest declared age.
+
+When a candidate is passed over for another reason, such as an empty
+`request_budget`, the request gets that candidate's error instead, since it could
+serve the request later. A wrong declaration therefore refuses requests the
+provider could serve; correct the declaration. Learned limits differ: a learned
+refusal defers a route and keeps it as a last resort (see
+[learned provider limits](#learned-provider-limits)).
+
 ## Head freshness
 
 A request that needs the chain's moving head prefers routes measured at it.
