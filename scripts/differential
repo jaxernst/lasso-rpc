@@ -37,8 +37,9 @@ build() {
     # shellcheck disable=SC2086
     identity="worktree at $(git rev-parse --short HEAD), changes $(git diff HEAD -- $sources | shasum | cut -c1-12)"
   else
-    # shellcheck disable=SC2086
-    git archive "$rev" $sources | tar -x -C "$tree"
+    # Sources the branch added, such as its compile tools, are taken only where the rev has them.
+    # shellcheck disable=SC2046,SC2086
+    git archive "$rev" $(git ls-tree --name-only "$rev" $sources) | tar -x -C "$tree"
     identity="$(git rev-parse --short "$rev")"
   fi
   # Where the application truly races, each patch in orders/ forces one order, the same in
