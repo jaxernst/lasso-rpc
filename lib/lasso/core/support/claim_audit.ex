@@ -7,7 +7,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   Only canonical dispatched attempts enter the census. No customer body or
   provider identifier is retained by the census or exported as a metric label.
 
-  The execution envelope owns the extra-send allowance shared with numeric-null
+  The request machine spends the extra-send allowance shared with numeric-null
   recovery. Audit state retains the original response and peer attribution.
   """
 
@@ -108,30 +108,23 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   defp observe_peer(_outcome, _ctx), do: :ok
 
-  @doc "Spends the shared extra-send allowance and retains the original claim for its peer."
-  @spec start(map(), map(), map(), ExecutionScope.CallerGuard.t() | nil) ::
-          {:ok, map()} | {:error, :extra_send_spent}
+  @doc """
+  Retains the original claim for its peer. The request machine spends the shared extra-send
+  allowance before the peer is sent.
+  """
+  @spec start(map(), map(), map(), ExecutionScope.CallerGuard.t() | nil) :: map()
   def start(ctx, outcome, channel, caller_guard) do
-    case ExecutionEnvelope.spend_extra_send(RequestContext.envelope(ctx)) do
-      {:ok, envelope} ->
-        {:ok,
-         %{
-           RequestContext.put_envelope(ctx, envelope)
-           | claim_audit: %State{
-               original_error: error(outcome),
-               original_channel:
-                 RequestContext.set_executed_channel(ctx, channel).executed_channel,
-               original_vendor: vendor_group(channel),
-               original_fact: outcome.fact,
-               dispatch_limit: envelope.dispatch_limit,
-               caller_guard: caller_guard
-             }
-         }}
-
-      {:error, :extra_send_spent} = denial ->
-        :ok = decision(ctx, :extra_send_spent)
-        denial
-    end
+    %{
+      ctx
+      | claim_audit: %State{
+          original_error: error(outcome),
+          original_channel: RequestContext.set_executed_channel(ctx, channel).executed_channel,
+          original_vendor: vendor_group(channel),
+          original_fact: outcome.fact,
+          dispatch_limit: ctx.request.budget.dispatch_limit,
+          caller_guard: caller_guard
+        }
+    }
   end
 
   @doc "Caps fallback dispatches; the envelope alone tracks the shared extra-send allowance."

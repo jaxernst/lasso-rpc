@@ -8,8 +8,6 @@ defmodule LassoCore.RequestSurfaceTest do
 
   alias LassoCore.{Budget, Request}
 
-  @route {"p", :http}
-
   defp request, do: Request.new(Budget.new(100, {:replay_safe, :registry}, :none, "n"))
 
   # request_context.ex:172-223 and execution_envelope.ex:63-95; `awaiting` starts the branch
@@ -35,6 +33,7 @@ defmodule LassoCore.RequestSurfaceTest do
              pin: :unpinned,
              recovering: false,
              transaction: :none,
+             log_read: false,
              attempt: :none,
              awaiting: :start
            }
@@ -60,45 +59,6 @@ defmodule LassoCore.RequestSurfaceTest do
                budget: %{request.budget | dispatch_limit: 5},
                awaiting: :select
            }
-  end
-
-  # request_context.ex:540-562.
-  test "retries and error categories count one at a time" do
-    request = request() |> Request.increment_retries() |> Request.increment_retries()
-    assert request.retries == 2
-
-    counted =
-      request
-      |> Request.track_error_category(:rate_limit)
-      |> Request.track_error_category(:rate_limit)
-      |> Request.track_error_category(:server_error)
-
-    assert counted.repeated_error_categories == %{rate_limit: 2, server_error: 1}
-    assert Request.error_category_count(counted, :rate_limit) == 2
-    assert Request.error_category_count(counted, :timeout) == 0
-  end
-
-  # request_context.ex:633-692: an attempt is appended after the earlier ones and counts in the
-  # phase; an upstream without a stable instance counts without being marked attempted.
-  test "attempts are recorded in order and counted in the phase" do
-    first = %{channel: :first}
-    second = %{channel: :second}
-
-    request =
-      request()
-      |> Request.record_attempt({:some, @route}, first)
-      |> Request.record_attempt(:none, second)
-
-    assert request.attempted_channels == [first, second]
-    assert request.attempted_instance_transports == %{@route => true}
-    assert request.phase_attempt_count == 2
-    assert Request.attempted?(request, @route)
-    refute Request.attempted?(request, {"p", :ws})
-
-    marked = request() |> Request.mark_attempted({:some, @route}) |> Request.mark_attempted(:none)
-    assert marked.attempted_instance_transports == %{@route => true}
-    assert marked.phase_attempt_count == 2
-    assert marked.attempted_channels == []
   end
 
   # request_pipeline.ex:807 and 2221 keep a reason that already stands.

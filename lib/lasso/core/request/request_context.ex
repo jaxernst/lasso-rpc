@@ -607,31 +607,6 @@ defmodule Lasso.RPC.RequestContext do
   end
 
   @doc """
-  Increment retry counter.
-  """
-  @spec increment_retries(t()) :: t()
-  def increment_retries(%__MODULE__{} = ctx),
-    do: update_request(ctx, &Request.increment_retries/1)
-
-  @doc """
-  Track an error category to detect repeated failures across providers.
-
-  Used for detecting when the same error (e.g., result size violation) occurs
-  across multiple providers, indicating a universal limitation rather than
-  provider-specific issue.
-  """
-  @spec track_error_category(t(), atom()) :: t()
-  def track_error_category(%__MODULE__{} = ctx, category) when is_atom(category),
-    do: update_request(ctx, &Request.track_error_category(&1, category))
-
-  @doc """
-  Get the count for a specific error category.
-  """
-  @spec get_error_category_count(t(), atom()) :: non_neg_integer()
-  def get_error_category_count(%__MODULE__{} = ctx, category) when is_atom(category),
-    do: Request.error_category_count(ctx.request, category)
-
-  @doc """
   Records the channel that successfully executed the request.
   Also updates selected_provider for backwards compatibility.
   """
@@ -690,55 +665,6 @@ defmodule Lasso.RPC.RequestContext do
     end
   end
 
-  @doc """
-  Records a failed channel attempt for observability/debugging.
-  Appends to the attempted_channels list to maintain audit trail.
-  """
-  @spec record_channel_attempt(t(), Channel.t(), term(), atom() | nil) :: t()
-  def record_channel_attempt(
-        %__MODULE__{} = ctx,
-        %Channel{} = channel,
-        error,
-        exhaustion_category \\ nil
-      ) do
-    {category, code} = normalized_error(error)
-
-    attempt = %{
-      channel: channel_identity(channel),
-      outcome: :error,
-      category: category,
-      code: code,
-      exhaustion_category: exhaustion_category || exhaustion_category(ctx.method, error, category)
-    }
-
-    %{
-      update_request(ctx, &Request.record_attempt(&1, route(channel), attempt))
-      | last_attempt_error:
-          JError.from(error, provider_id: channel.provider_id, transport: channel.transport)
-    }
-  end
-
-  @doc """
-  Records a successful channel attempt. Called before set_executed_channel
-  to capture the full attempt history.
-  """
-  @spec record_channel_success(t(), Channel.t()) :: t()
-  def record_channel_success(%__MODULE__{} = ctx, %Channel{} = channel) do
-    attempt = %{
-      channel: channel_identity(channel),
-      outcome: :success,
-      category: nil,
-      code: nil
-    }
-
-    update_request(ctx, &Request.record_attempt(&1, route(channel), attempt))
-  end
-
-  @doc "Records a physical instance and transport in the bounded request history."
-  @spec mark_channel_attempted(t(), Channel.t()) :: t()
-  def mark_channel_attempted(%__MODULE__{} = ctx, %Channel{} = channel),
-    do: update_request(ctx, &Request.mark_attempted(&1, route(channel)))
-
   @doc "Reports whether a physical instance and transport were already attempted."
   @spec attempted_instance?(t(), String.t() | nil, :http | :ws) :: boolean()
   def attempted_instance?(%__MODULE__{}, nil, _transport), do: false
@@ -747,11 +673,6 @@ defmodule Lasso.RPC.RequestContext do
     do: Request.attempted?(ctx.request, {instance_id, transport})
 
   # Private helpers
-
-  defp route(%Channel{instance_id: id, transport: transport}) when is_binary(id),
-    do: {:some, {id, transport}}
-
-  defp route(%Channel{}), do: :none
 
   defp bounded_request_id(nil), do: generate_request_id()
 
@@ -815,22 +736,6 @@ defmodule Lasso.RPC.RequestContext do
   end
 
   defp normalize_selected_provider(_other), do: nil
-
-  defp exhaustion_category(
-         "eth_getLogs",
-         %JError{resolution: %{constraint_claim: claim}},
-         _category
-       )
-       when claim in [:block_span, :result_volume],
-       do: :log_range_limit
-
-  defp exhaustion_category(_method, _error, category), do: category
-
-  defp normalized_error(%{category: category, code: code}) when is_integer(code),
-    do: {bounded_category(category), code}
-
-  defp normalized_error(error) when is_atom(error), do: {bounded_category(error), nil}
-  defp normalized_error(_error), do: {:unknown, nil}
 
   defp bounded_category(category) when is_atom(category), do: category
   defp bounded_category(_category), do: :unknown

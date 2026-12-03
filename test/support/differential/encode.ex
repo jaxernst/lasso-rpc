@@ -67,7 +67,7 @@ defmodule Lasso.Test.Differential.Encode do
   # kind of transaction the method sends, what the latest attempt established, and the command
   # the request waits on. Replay checks these; a request field in neither list fails the
   # recording, so a new field is compared or named here before it can pass.
-  @machine_fields ~w(pin recovering transaction attempt awaiting)a
+  @machine_fields ~w(pin recovering transaction log_read attempt awaiting)a
 
   @doc "The request fields a recording compares."
   def decision_fields, do: @decision_fields

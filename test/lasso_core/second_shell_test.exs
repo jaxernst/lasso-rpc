@@ -481,19 +481,19 @@ defmodule LassoCore.SecondShellTest do
         now_us: shell.now_us + cost_us,
         sends: shell.sends ++ [shell.channel],
         leases: shell.leases ++ [token],
-        ledger: Leases.hold(shell.ledger, {:some, token}),
-        request: Request.mark_attempted(shell.request, {:some, {shell.channel, :http}})
+        ledger: Leases.hold(shell.ledger, {:some, token})
     }
 
     observe(
       shell,
       {:attempted, ending(answer), certainty(answer), answer == :timeout,
        upstream_of(shell, attempt).fallback?, shell.last_error != nil,
-       %{instance_id: shell.channel, transport: :http, provider_id: shell.channel}}
+       %{instance_id: shell.channel, transport: :http, provider_id: shell.channel},
+       {:some, {shell.channel, :http}}, report(answer)}
     )
   end
 
-  defp perform(shell, :qualify), do: observe(shell, {:qualified, disposition(shell)})
+  defp perform(shell, :qualify), do: observe(shell, qualified(disposition(shell), shell.attempt))
 
   defp perform(shell, {:qualify_projection, _qualification}),
     do: observe(shell, {:projected, projection(shell.attempt.answer)})
@@ -526,16 +526,17 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, {:follow, verdict}), do: follow(shell, verdict)
 
-  defp perform(shell, :claim_peer) do
+  defp perform(shell, :find_peer) do
     case shell.rest do
-      [peer | remaining] ->
-        shell = failed(shell)
-        claim = %{original: shell.attempt, status: :peer}
-        next(%{shell | claim: claim, source: [peer | remaining], passed_over: []})
-
-      [] ->
-        terminal(shell)
+      [_peer | _remaining] -> observe(shell, {:peer, :some})
+      [] -> observe(shell, {:peer, :none})
     end
+  end
+
+  defp perform(shell, :claim_peer) do
+    shell = failed(shell)
+    claim = %{original: shell.attempt, status: :peer}
+    next(%{shell | claim: claim, source: shell.rest, passed_over: []})
   end
 
   defp perform(shell, {:claim_denied, _denied}), do: terminal(shell)
@@ -642,11 +643,8 @@ defmodule LassoCore.SecondShellTest do
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
   # send retires it or the finish replaces it.
-  defp failed(%{attempt: %{answer: answer} = attempt} = shell) when answer in [:success, :null],
-    do: %{shell | request: Request.increment_retries(shell.request), attempt: attempt}
-
-  defp failed(shell),
-    do: %{shell | last_error: shell.attempt, request: Request.increment_retries(shell.request)}
+  defp failed(%{attempt: %{answer: answer}} = shell) when answer in [:success, :null], do: shell
+  defp failed(shell), do: %{shell | last_error: shell.attempt}
 
   defp terminal(shell), do: shell |> failed() |> terminal_held()
 
@@ -790,6 +788,13 @@ defmodule LassoCore.SecondShellTest do
     do: upstream_of(shell, shell.attempt).head_decision
 
   defp disposition(_shell), do: :continue
+
+  defp qualified(:retry, attempt), do: {:qualified, :retry, report(attempt.answer)}
+  defp qualified(disposition, _attempt), do: {:qualified, disposition}
+
+  defp report({:error, category}), do: {:typed, category, :none, :none}
+  defp report(:timeout), do: {:untyped, :timeout}
+  defp report(_answer), do: :opaque
 
   defp projection(answer) when answer in [:success, :null], do: :success
   defp projection(_answer), do: :failure

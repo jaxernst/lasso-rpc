@@ -15,6 +15,7 @@ defmodule LassoCore.RequestStepTest do
   @success {:response, :success, :none, :none, :replay_safe, 2_000}
   @rpc_error {:response, :application_error, {:some, -32_000}, {:some, :server_error},
               :replay_safe, 2_000}
+  @server_error {:typed, :server_error, {:some, -32_000}, :none}
   @predispatch {:predispatch_failure, :connect_failure, 100}
   @deadline {:deadline, :dispatched, :replay_safe, 2_000}
   @transport_timeout {:transport_failure, :indeterminate, :replay_safe, {:some, 2_000}}
@@ -53,6 +54,7 @@ defmodule LassoCore.RequestStepTest do
         pin: :unpinned,
         recovering: false,
         transaction: :none,
+        log_read: false,
         attempt: :none,
         awaiting: awaiting
       },
@@ -68,6 +70,10 @@ defmodule LassoCore.RequestStepTest do
         timed_out: false,
         fallback_eligible: false,
         identity: @identity,
+        route: {:some, @route},
+        error: @server_error,
+        rejection: :none,
+        exhaustion: :default,
         disposition: :continue,
         held: false,
         claim_peer: false,
@@ -80,6 +86,29 @@ defmodule LassoCore.RequestStepTest do
   end
 
   defp budget(state, overrides), do: Map.merge(state.budget, overrides)
+
+  # 549f3e034:request_context.ex:633-692. A failure records its normalized category and code,
+  # with the category it exhausts on; a success records neither. Either marks its instance and
+  # transport and counts in the phase.
+  @failed %{
+    channel: @identity,
+    outcome: :error,
+    category: :server_error,
+    code: -32_000,
+    exhaustion_category: :server_error
+  }
+  @served %{channel: @identity, outcome: :success, category: nil, code: nil}
+
+  defp recorded(input, entry, changes \\ %{}) do
+    Map.merge(
+      %{
+        attempted_channels: input.attempted_channels ++ [entry],
+        attempted_instance_transports: Map.put(input.attempted_instance_transports, @route, true),
+        phase_attempt_count: input.phase_attempt_count + 1
+      },
+      changes
+    )
+  end
 
   defp transition(input, observation, commands, changes \\ %{}) do
     expected = input |> Map.merge(changes) |> Map.put(:awaiting, List.last(commands))
@@ -190,9 +219,13 @@ defmodule LassoCore.RequestStepTest do
       {:bounded, :deadline_exhausted}
     ])
 
-    transition(state(:recover, %{recovering: true}), {:next, :deadline_exhausted}, [
-      {:return_original, :alternate_failed}
-    ])
+    # 549f3e034:request_pipeline.ex:2013-2019 counts the alternate as a retry before the walk.
+    transition(
+      state(:recover, %{recovering: true}),
+      {:next, :deadline_exhausted},
+      [{:return_original, :alternate_failed}],
+      %{retries: 1}
+    )
 
     transition(state(:pop), {:popped, :listed}, [:check_refusal])
     transition(state(:pop), {:popped, :cursor}, [:admit_candidate])
@@ -333,7 +366,10 @@ defmodule LassoCore.RequestStepTest do
   end
 
   # request_pipeline.ex:1620-1710. Eligibility beats ordinary range handling,
-  # capability refusal beats eligibility and exactly 25 ms is sufficient.
+  # capability refusal beats eligibility and exactly 25 ms is sufficient. At 549f3e034 a denied
+  # or peerless claim records the failure at 1680-1710 and 1790-1797 through 1855-1867; a
+  # capability refusal answers with its own error at 1637-1644, and an upstream range limit
+  # exhausts on the range limit at 1650-1662.
   test "claim and fallback honor precedence and both budget boundaries" do
     input = state(:read_claim_mode, %{attempt: attempt(@rpc_error)})
     transition(input, {:claim_mode, :on}, [:assess_claim])
@@ -352,7 +388,17 @@ defmodule LassoCore.RequestStepTest do
     ])
 
     eligible = %{input | awaiting: :translate_range, attempt: assessed}
-    transition(eligible, {:range, :capability_refusal}, [{:fallback, :capability_refusal}])
+    refusal = {:typed, :capability_violation, {:some, -32_602}, :none}
+
+    transition(
+      eligible,
+      {:range, {:capability_refusal, refusal}},
+      [{:fallback, :capability_refusal}],
+      %{
+        attempt: %{assessed | error: refusal}
+      }
+    )
+
     transition(eligible, {:range, :range_limit}, [{:read_clock, :claim}])
 
     at_limit = %{
@@ -364,10 +410,22 @@ defmodule LassoCore.RequestStepTest do
           })
     }
 
-    transition(at_limit, {:range, :not_range_limit}, [{:claim_denied, :dispatch_budget_denied}])
+    transition(
+      at_limit,
+      {:range, :not_range_limit},
+      [{:claim_denied, :dispatch_budget_denied}],
+      recorded(at_limit, @failed)
+    )
+
     ordinary = %{input | awaiting: :translate_range}
     transition(ordinary, {:range, :range_limit}, [:check_upstream_limit])
-    transition(ordinary, {:range, :not_range_limit}, [{:follow, :terminal}])
+
+    transition(
+      ordinary,
+      {:range, :not_range_limit},
+      [{:follow, :terminal}],
+      recorded(ordinary, @failed)
+    )
 
     transition(
       %{ordinary | attempt: %{ordinary.attempt | fallback_eligible: true}},
@@ -375,28 +433,61 @@ defmodule LassoCore.RequestStepTest do
       [{:fallback, :plain}]
     )
 
-    transition(%{input | awaiting: :check_upstream_limit}, {:upstream_limit, true}, [
-      {:fallback, :range_limit}
-    ])
+    transition(
+      %{input | awaiting: :check_upstream_limit},
+      {:upstream_limit, true},
+      [{:fallback, :range_limit}],
+      %{attempt: %{input.attempt | exhaustion: :log_range_limit}}
+    )
 
-    transition(%{input | awaiting: :check_upstream_limit}, {:upstream_limit, false}, [
-      {:follow, :range_terminal}
-    ])
+    transition(
+      %{input | awaiting: :check_upstream_limit},
+      {:upstream_limit, false},
+      [{:follow, :range_terminal}],
+      recorded(input, @failed)
+    )
 
-    for {clock, command} <- [
-          {74_999, :claim_peer},
-          {75_000, :claim_peer},
-          {75_001, {:claim_denied, :deadline_denied}}
-        ] do
-      transition(%{eligible | awaiting: {:read_clock, :claim}}, {:clock, :claim, clock}, [command])
-    end
+    clock = %{eligible | awaiting: {:read_clock, :claim}}
+    transition(clock, {:clock, :claim, 74_999}, [:find_peer])
+    transition(clock, {:clock, :claim, 75_000}, [:find_peer])
+
+    transition(
+      clock,
+      {:clock, :claim, 75_001},
+      [{:claim_denied, :deadline_denied}],
+      recorded(clock, @failed)
+    )
+
+    # 549f3e034:request_pipeline.ex:1690-1708 and execution_envelope.ex:118-121. A peer spends
+    # the extra send, then the failure is recorded and counted as a retry; without a peer, or
+    # with the extra send spent, the failure is the answer.
+    finding = %{eligible | awaiting: :find_peer}
+
+    transition(finding, {:peer, :none}, [{:claim_denied, :no_peer}], recorded(finding, @failed))
+
+    spent = %{finding | budget: budget(finding, %{extra_send: :spent})}
+
+    transition(
+      spent,
+      {:peer, :some},
+      [{:claim_denied, :extra_send_spent}],
+      recorded(spent, @failed)
+    )
+
+    transition(
+      finding,
+      {:peer, :some},
+      [:claim_peer],
+      recorded(finding, @failed, %{retries: 1, budget: budget(finding, %{extra_send: :spent})})
+    )
   end
 
   # null_recovery.ex:87-107 and request_pipeline.ex:1573-1593, 1937-2016,
   # 2040-2063 and 2078-2096. Recovery reserves 25 ms for the original answer.
   test "recovery keeps the original and applies the extra-send and clock rules in order" do
-    input = state(:assess_missing)
-    transition(input, {:missing, :ordinary}, [:serve_success])
+    input = state(:assess_missing, %{attempt: attempt(@success, %{disposition: :ok})})
+    # 549f3e034:request_pipeline.ex:2112-2127 records the served attempt.
+    transition(input, {:missing, :ordinary}, [:serve_success], recorded(input, @served))
     transition(input, {:missing, {:declined, :no_alternate}}, [{:decline_missing, :no_alternate}])
     transition(input, {:missing, :recover}, [{:read_clock, :recovery}])
     max = %{dispatch_count: 3, dispatched_channels: [@route, {"q", :http}, {"r", :http}]}
@@ -414,28 +505,48 @@ defmodule LassoCore.RequestStepTest do
     clock = %{input | awaiting: {:read_clock, :recovery}}
     reserved = budget(input, %{deadline_us: 75_000, extra_send: :spent})
 
+    # 549f3e034:request_pipeline.ex:2006-2008 and 2046-2050 record the original as served
+    # before the alternate is chosen.
     for now <- [49_999, 50_000] do
-      transition(clock, {:clock, :recovery, now}, [:recover], %{
-        recovering: true,
-        budget: reserved
-      })
+      transition(
+        clock,
+        {:clock, :recovery, now},
+        [:recover],
+        recorded(clock, @served, %{recovering: true, budget: reserved})
+      )
     end
 
     transition(clock, {:clock, :recovery, 50_001}, [{:decline_missing, :deadline_denied}])
 
+    declined = %{input | awaiting: {:decline_missing, :no_alternate}}
+
+    transition(
+      declined,
+      {:missing_declined, :ok},
+      [:finish_missing],
+      recorded(declined, @served)
+    )
+
     for {open, command} <- [
-          ok: :finish_missing,
           caller_abandoned: {:missing_closed, :caller_abandoned},
           deadline_exhausted: {:missing_closed, :deadline_exhausted}
         ] do
-      transition(state({:decline_missing, :no_alternate}), {:missing_declined, open}, [command])
+      transition(declined, {:missing_declined, open}, [command])
     end
 
     recovering =
       state(:check_null, %{recovering: true, budget: reserved, attempt: attempt(@success)})
 
-    transition(recovering, {:null_result, true}, [:alternate_null])
-    transition(recovering, {:null_result, false}, [:alternate_replaced])
+    # 549f3e034:request_pipeline.ex:1957-1969 records a null alternate as served, and a
+    # replacing one through 2112-2127.
+    transition(recovering, {:null_result, true}, [:alternate_null], recorded(recovering, @served))
+
+    transition(
+      recovering,
+      {:null_result, false},
+      [:alternate_replaced],
+      recorded(recovering, @served)
+    )
 
     transition(%{recovering | awaiting: :alternate_null}, {:original_held, true}, [
       :serve_original
@@ -445,49 +556,64 @@ defmodule LassoCore.RequestStepTest do
       :abandon_original
     ])
 
-    transition(%{recovering | awaiting: :read_claim_mode}, {:claim_mode, :on}, [:assess_claim])
+    # 549f3e034:request_pipeline.ex:1582-1593 records the alternate's failure.
+    failed = %{recovering | attempt: attempt(@rpc_error)}
+    transition(%{failed | awaiting: :read_claim_mode}, {:claim_mode, :on}, [:assess_claim])
 
-    transition(%{recovering | awaiting: :read_claim_mode}, {:claim_mode, :off}, [
-      {:alternate_failed, :unexplained}
-    ])
+    transition(
+      %{failed | awaiting: :read_claim_mode},
+      {:claim_mode, :off},
+      [{:alternate_failed, :unexplained}],
+      recorded(failed, @failed)
+    )
 
-    transition(%{recovering | awaiting: :assess_claim}, {:claim_assessment, :eligible_claim}, [
-      {:alternate_failed, :explained}
-    ])
+    transition(
+      %{failed | awaiting: :assess_claim},
+      {:claim_assessment, :eligible_claim},
+      [{:alternate_failed, :explained}],
+      recorded(failed, @failed)
+    )
 
-    transition(%{recovering | awaiting: :assess_claim}, {:claim_assessment, :disabled}, [
-      {:alternate_failed, :unexplained}
-    ])
+    transition(
+      %{failed | awaiting: :assess_claim},
+      {:claim_assessment, :disabled},
+      [{:alternate_failed, :unexplained}],
+      recorded(failed, @failed)
+    )
   end
 
   # 549f3e034:request_pipeline.ex:1097-1143. Retirement precedes qualification, then
   # breaker reporting, optional probe, projection, evidence and sibling marking.
   test "attempt qualification preserves the effect order and probe predicate" do
-    for {ending, certainty, held, commands} <- [
-          {@success, :dispatched, false, [:qualify]},
-          {@rpc_error, :dispatched, true, [:retire_dispatched_error, :qualify]},
-          {@predispatch, :not_dispatched, true, [:qualify]}
+    for {ending, certainty, held, error, commands} <- [
+          {@success, :dispatched, false, :opaque, [:qualify]},
+          {@rpc_error, :dispatched, true, @server_error, [:retire_dispatched_error, :qualify]},
+          {@predispatch, :not_dispatched, true, {:untyped, :connect_failure}, [:qualify]}
         ] do
       transition(
         state(:send),
-        {:attempted, ending, certainty, false, false, held, @identity},
+        {:attempted, ending, certainty, false, false, held, @identity, :none, error},
         commands,
-        %{attempt: attempt(ending, %{certainty: certainty})}
+        %{attempt: attempt(ending, %{certainty: certainty, route: :none, error: error})}
       )
     end
 
     start = state(:qualify, %{attempt: attempt(@success)})
 
-    for {disposition, projection} <- [
-          ok: :accepted,
-          error: :policy_rejected,
-          retry: :policy_rejected,
-          continue: :accepted
-        ] do
+    for {disposition, projection} <- [ok: :accepted, error: :policy_rejected, continue: :accepted] do
       transition(start, {:qualified, disposition}, [{:qualify_projection, projection}], %{
         attempt: %{start.attempt | disposition: disposition}
       })
     end
+
+    rejection = {:typed, :head_policy, {:some, -32_000}, :none}
+
+    transition(
+      start,
+      {:qualified, :retry, rejection},
+      [{:qualify_projection, :policy_rejected}],
+      %{attempt: %{start.attempt | disposition: :retry, rejection: rejection}}
+    )
 
     for {ending, timed_out, effect, probes} <- [
           {@deadline, true, :failure, [:request_probe]},
@@ -697,9 +823,14 @@ defmodule LassoCore.RequestStepTest do
     transition(input, {:settled, false, false}, [:assess_missing])
     transition(%{input | awaiting: :check_caller}, {:caller, true}, [:assess_missing])
 
-    transition(%{input | awaiting: :check_caller}, {:caller, false}, [
-      {:follow, {:serve, :caller_abandoned}}
-    ])
+    # 549f3e034:request_pipeline.ex:1529-1544 records a rejected or abandoned success as
+    # served, and 1555-1562 records a policy retry's rejection and counts the retry.
+    transition(
+      %{input | awaiting: :check_caller},
+      {:caller, false},
+      [{:follow, {:serve, :caller_abandoned}}],
+      recorded(input, @served)
+    )
 
     transition(%{input | recovering: true, awaiting: :check_caller}, {:caller, true}, [
       :check_null
@@ -708,28 +839,48 @@ defmodule LassoCore.RequestStepTest do
     transition(
       %{input | attempt: %{input.attempt | disposition: :error}},
       {:settled, false, false},
-      [{:follow, :success_rejected}]
+      [{:follow, :success_rejected}],
+      recorded(input, @served)
     )
 
-    retry = %{input.attempt | disposition: :retry}
-    transition(%{input | attempt: retry}, {:settled, false, false}, [{:follow, :policy_retry}])
+    retry = %{
+      input.attempt
+      | disposition: :retry,
+        rejection: {:typed, :head_policy, {:some, -32_000}, :none}
+    }
 
-    transition(%{input | recovering: true, attempt: retry}, {:settled, false, false}, [
-      {:follow, :policy_retry}
-    ])
+    rejected = %{@failed | category: :head_policy, exhaustion_category: :head_policy}
+
+    transition(
+      %{input | attempt: retry},
+      {:settled, false, false},
+      [{:follow, :policy_retry}],
+      recorded(input, rejected, %{retries: 1})
+    )
+
+    transition(
+      %{input | recovering: true, attempt: retry},
+      {:settled, false, false},
+      [{:follow, :policy_retry}],
+      recorded(input, rejected, %{retries: 1})
+    )
 
     transition(
       %{input | attempt: retry},
       {:settled, true, true},
       [{:follow, :peer_policy_rejected}],
-      %{attempt: %{retry | held: true, claim_peer: true}}
+      recorded(input, rejected, %{retries: 1, attempt: %{retry | held: true, claim_peer: true}})
     )
 
     ordinary = %{input | attempt: attempt(@rpc_error)}
 
-    transition(ordinary, {:settled, false, true}, [{:follow, :peer_inconclusive}], %{
-      attempt: %{ordinary.attempt | claim_peer: true}
-    })
+    # 549f3e034:request_pipeline.ex:1790-1797 records the failure every terminal answers with.
+    transition(
+      ordinary,
+      {:settled, false, true},
+      [{:follow, :peer_inconclusive}],
+      recorded(ordinary, @failed, %{attempt: %{ordinary.attempt | claim_peer: true}})
+    )
 
     transition(%{ordinary | recovering: true}, {:settled, false, false}, [:read_claim_mode])
     # Synthetic overlap. Base 1573-1606 checks recovery before claim peer.
@@ -755,12 +906,19 @@ defmodule LassoCore.RequestStepTest do
         attempt: attempt(unavailable)
     }
 
-    transition(default, {:settled, false, false}, [{:follow, :method_unavailable}])
+    transition(
+      default,
+      {:settled, false, false},
+      [{:follow, :method_unavailable}],
+      recorded(default, @failed)
+    )
+
     # Synthetic overlap. The fact guard at base 1505-1516 takes precedence.
     transition(
       %{default | attempt: %{default.attempt | disposition: :error}},
       {:settled, false, false},
-      [{:follow, :method_unavailable}]
+      [{:follow, :method_unavailable}],
+      recorded(default, @failed)
     )
 
     signed = %{
@@ -792,7 +950,12 @@ defmodule LassoCore.RequestStepTest do
           attempt: attempt(ending)
       }
 
-      transition(input, {:settled, false, false}, [{:follow, :indeterminate_send}])
+      transition(
+        input,
+        {:settled, false, false},
+        [{:follow, :indeterminate_send}],
+        recorded(input, @failed)
+      )
     end
 
     for {ending, timed_out, next} <- [
@@ -803,9 +966,12 @@ defmodule LassoCore.RequestStepTest do
           {{:transport_failure, :not_dispatched, :replay_safe, :none}, true, :order_rest}
         ] do
       input = %{ordinary | transaction: :sync, attempt: attempt(ending, %{timed_out: timed_out})}
-      transition(input, {:settled, false, false}, [next])
+      transition(input, {:settled, false, false}, [next], settled_record(input, next))
     end
   end
+
+  defp settled_record(input, {:follow, _verdict}), do: recorded(input, @failed)
+  defp settled_record(_input, _next), do: %{}
 
   # 549f3e034:request_pipeline.ex:1724-1779. Dispatch exhaustion precedes the special
   # predispatch case, while a mixed method-not-found error walks on. A silent upstream cut off
@@ -828,9 +994,12 @@ defmodule LassoCore.RequestStepTest do
           })
     }
 
-    transition(full, :fallback_none, [{:fallback_ended, :recorded, :exhaust_dispatch}], %{
-      terminal_reason: :dispatch_budget_exhausted
-    })
+    transition(
+      full,
+      :fallback_none,
+      [{:fallback_ended, :recorded, :exhaust_dispatch}],
+      recorded(full, @failed, %{terminal_reason: :dispatch_budget_exhausted})
+    )
 
     # Synthetic overlap to pin the explicit precedence of the base cond at 1755-1762.
     # A real predispatch commit normally releases its slot before this decision.
@@ -845,18 +1014,89 @@ defmodule LassoCore.RequestStepTest do
       %{full | attempt: attempt(@deadline)},
       :fallback_none,
       [{:fallback_ended, :recorded, :exhaust_dispatch}],
-      %{terminal_reason: :dispatch_budget_exhausted}
+      recorded(full, @failed, %{terminal_reason: :dispatch_budget_exhausted})
     )
 
-    transition(%{input | awaiting: :check_mixed_not_found}, {:mixed_not_found, true}, [
-      {:fallback_ended, :recorded, :walk_on}
-    ])
+    transition(
+      %{input | awaiting: :check_mixed_not_found},
+      {:mixed_not_found, true},
+      [{:fallback_ended, :recorded, :walk_on}],
+      recorded(input, @failed)
+    )
 
     transition(
       %{input | awaiting: :check_mixed_not_found},
       {:mixed_not_found, false},
       [{:fallback_ended, :unrecorded, :terminal}],
-      %{terminal_reason: :providers_exhausted}
+      recorded(input, @failed, %{terminal_reason: :providers_exhausted})
+    )
+
+    # 549f3e034:request_pipeline.ex:1722-1732 records a fallback's failure once the next
+    # candidate is taken, counts a retry and tracks its category, which 2837-2839 reads from a
+    # typed error or the open circuit and otherwise takes as unknown. An upstream range limit
+    # exhausts on the range limit; a log read claiming its block span or result volume does too,
+    # at request_context.ex:766-774.
+    for {attempt, entry, category} <- [
+          {attempt(@rpc_error), @failed, :server_error},
+          {attempt(@rpc_error, %{exhaustion: :log_range_limit}),
+           %{@failed | exhaustion_category: :log_range_limit}, :server_error},
+          {attempt(@rpc_error, %{error: {:untyped, :circuit_open}}),
+           %{@failed | category: :circuit_open, code: nil, exhaustion_category: :circuit_open},
+           :circuit_open},
+          {attempt(@rpc_error, %{error: {:untyped, :timeout}}),
+           %{@failed | category: :timeout, code: nil, exhaustion_category: :timeout}, :unknown},
+          {attempt(@rpc_error, %{error: :opaque}),
+           %{@failed | category: :unknown, code: nil, exhaustion_category: :unknown}, :unknown},
+          {attempt(@rpc_error, %{error: {:typed, nil, :none, :none}}),
+           %{@failed | category: :unknown, code: nil, exhaustion_category: :unknown}, :unknown},
+          {attempt(@rpc_error, %{error: {:typed, nil, {:some, -32_000}, :none}}),
+           %{@failed | category: nil, exhaustion_category: nil}, :unknown},
+          {attempt(@predispatch, %{route: :none, error: {:untyped, :connect_failure}}), nil,
+           :unknown}
+        ] do
+      walked = %{input | attempt: attempt, repeated_error_categories: %{unknown: 1}}
+
+      counted = %{
+        retries: 1,
+        repeated_error_categories: Map.update(%{unknown: 1}, category, 1, &(&1 + 1))
+      }
+
+      changes =
+        case entry do
+          nil -> counted
+          entry -> recorded(walked, entry, counted)
+        end
+
+      transition(walked, {:next, :ok}, [:pop], changes)
+    end
+
+    claim = {:typed, :invalid_params, {:some, -32_602}, {:some, :block_span}}
+    claimed = %{@failed | category: :invalid_params, code: -32_602}
+
+    for {log_read, error, exhaustion} <- [
+          {true, claim, :log_range_limit},
+          {true, put_elem(claim, 3, {:some, :result_volume}), :log_range_limit},
+          {true, put_elem(claim, 3, {:some, :method}), :invalid_params},
+          {false, claim, :invalid_params}
+        ] do
+      walked = %{input | log_read: log_read, attempt: attempt(@rpc_error, %{error: error})}
+
+      transition(
+        walked,
+        {:next, :ok},
+        [:pop],
+        recorded(walked, %{claimed | exhaustion_category: exhaustion}, %{
+          retries: 1,
+          repeated_error_categories: %{invalid_params: 1}
+        })
+      )
+    end
+
+    transition(
+      state(:start),
+      {:method, :allowed, "eth_getLogs"},
+      [:initialize_head],
+      %{log_read: true}
     )
   end
 
@@ -870,13 +1110,14 @@ defmodule LassoCore.RequestStepTest do
           :walk_on,
           :retry_passed_over,
           :claim_peer,
-          :recover,
-          {:fallback, :plain},
           {:follow, :policy_retry},
           {:fallback_ended, :recorded, :walk_on}
         ] do
       transition(state(command), {:next, :ok}, [:pop])
     end
+
+    # 549f3e034:request_pipeline.ex:2013-2019 counts the alternate as a retry.
+    transition(state(:recover), {:next, :ok}, [:pop], %{retries: 1})
 
     for command <- [
           :recover,

@@ -56,6 +56,7 @@ defmodule LassoCore.Request do
           pin: pin(),
           recovering: boolean(),
           transaction: transaction(),
+          log_read: boolean(),
           attempt: attempt_state() | :none,
           awaiting: :start | :select | command()
         }
@@ -73,6 +74,10 @@ defmodule LassoCore.Request do
           timed_out: boolean(),
           fallback_eligible: boolean(),
           identity: route_identity(),
+          route: {:some, route()} | :none,
+          error: error_report(),
+          rejection: error_report() | :none,
+          exhaustion: :default | :log_range_limit,
           disposition: disposition(),
           held: boolean(),
           claim_peer: boolean(),
@@ -80,6 +85,15 @@ defmodule LassoCore.Request do
           budget_effect: :keep | :release | :exclude,
           refusal: budget_refusal()
         }
+
+  @typedoc """
+  An error as the shell received it: a typed error's category, its code when that is an
+  integer and the constraint its resolution claims; a bare reason; or anything else.
+  """
+  @type error_report ::
+          {:typed, atom() | nil, {:some, integer()} | :none, {:some, atom()} | :none}
+          | {:untyped, atom()}
+          | :opaque
 
   @typedoc "The head policy's disposition of an attempt's answer."
   @type disposition :: :ok | :error | :retry | :continue
@@ -117,6 +131,7 @@ defmodule LassoCore.Request do
       pin: :unpinned,
       recovering: false,
       transaction: :none,
+      log_read: false,
       attempt: :none,
       awaiting: :start
     }
@@ -133,46 +148,6 @@ defmodule LassoCore.Request do
         awaiting: :select
     }
   end
-
-  @doc "Counts one more candidate passed over or retried."
-  @spec increment_retries(t()) :: t()
-  def increment_retries(%{retries: retries} = request), do: %{request | retries: retries + 1}
-
-  @doc "Counts one more failure of `category` across the request's upstreams."
-  @spec track_error_category(t(), atom()) :: t()
-  def track_error_category(%{repeated_error_categories: counts} = request, category) do
-    %{request | repeated_error_categories: Map.put(counts, category, count(counts, category) + 1)}
-  end
-
-  @doc "How many of the request's upstreams failed with `category`."
-  @spec error_category_count(t(), atom()) :: non_neg_integer()
-  def error_category_count(%{repeated_error_categories: counts}, category),
-    do: count(counts, category)
-
-  @doc """
-  Records an attempt on a route, `:none` when the upstream has no stable instance, counting it
-  in the current phase.
-  """
-  @spec record_attempt(t(), {:some, route()} | :none, attempt()) :: t()
-  def record_attempt(%{attempted_channels: attempts} = request, route, attempt) do
-    %{mark_attempted(request, route) | attempted_channels: attempts ++ [attempt]}
-  end
-
-  @doc "Counts an attempt on a route in the current phase without recording its outcome."
-  @spec mark_attempted(t(), {:some, route()} | :none) :: t()
-  def mark_attempted(
-        %{attempted_instance_transports: attempted, phase_attempt_count: count} = request,
-        {:some, route}
-      ) do
-    %{
-      request
-      | attempted_instance_transports: Map.put(attempted, route, true),
-        phase_attempt_count: count + 1
-    }
-  end
-
-  def mark_attempted(%{phase_attempt_count: count} = request, :none),
-    do: %{request | phase_attempt_count: count + 1}
 
   @doc "Whether the request already attempted the route."
   @spec attempted?(t(), route()) :: boolean()
@@ -320,8 +295,9 @@ defmodule LassoCore.Request do
           | {:reservation, route(), integer(), boolean()}
           | {:activated, :ok | {:stale, route()}}
           | {:attempted, Ending.t(), :not_dispatched | :indeterminate | :dispatched, boolean(),
-             boolean(), boolean(), route_identity()}
-          | {:qualified, disposition()}
+             boolean(), boolean(), route_identity(), {:some, route()} | :none, error_report()}
+          | {:qualified, :ok | :error | :continue}
+          | {:qualified, :retry, error_report()}
           | {:projected, atom()}
           | {:siblings_marked, [atom()]}
           | {:commit_facts, boolean(), budget_refusal()}
@@ -332,9 +308,10 @@ defmodule LassoCore.Request do
           | :rest_ordered
           | {:claim_mode, atom()}
           | {:claim_assessment, atom()}
-          | {:range, :capability_refusal | :range_limit | :not_range_limit}
+          | {:range, {:capability_refusal, error_report()} | :range_limit | :not_range_limit}
           | {:upstream_limit, boolean()}
           | {:clock, :claim | :recovery, integer()}
+          | {:peer, :some | :none}
           | {:null_result, boolean()}
           | {:missing, :ordinary | {:declined, atom()} | :recover}
           | {:missing_declined, openness()}
@@ -409,11 +386,14 @@ defmodule LassoCore.Request do
           | {:read_clock, :claim | :recovery}
           | :check_null
           | {:follow, verdict()}
+          | :find_peer
           | :claim_peer
-          | {:claim_denied, :dispatch_budget_denied | :deadline_denied}
+          | {:claim_denied,
+             :dispatch_budget_denied | :deadline_denied | :no_peer | :extra_send_spent}
           | {:fallback, :plain | :range_limit | :capability_refusal}
           | :check_mixed_not_found
-          | {:fallback_ended, :recorded | :unrecorded, :exhaust_dispatch | :walk_on | :terminal}
+          | {:fallback_ended, :recorded, :exhaust_dispatch | :walk_on}
+          | {:fallback_ended, :unrecorded, :walk_on | :terminal}
           | {:alternate_failed, :explained | :unexplained}
           | :alternate_null
           | :alternate_replaced
@@ -473,8 +453,9 @@ defmodule LassoCore.Request do
   def step(%{awaiting: awaiting} = request, observation) do
     case answers?(awaiting, observation) do
       true ->
-        {request, commands} = advance(request, observation)
-        {%{request | awaiting: awaited(commands)}, commands}
+        {request, commands} = advance(answered(request, awaiting, observation), observation)
+        command = awaited(commands)
+        {%{issued(request, command) | awaiting: command}, commands}
 
       false ->
         :erlang.error({:unanswered, awaiting, observation})
@@ -482,7 +463,9 @@ defmodule LassoCore.Request do
   end
 
   defp advance(request, {:method, :allowed, method}),
-    do: {%{request | transaction: transaction(method)}, [:initialize_head]}
+    do:
+      {%{request | transaction: transaction(method), log_read: log_read(method)},
+       [:initialize_head]}
 
   defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
   defp advance(request, :head_initialized), do: {request, [:capture_route]}
@@ -503,7 +486,7 @@ defmodule LassoCore.Request do
 
   defp advance(request, {:selected, :stale, openness}),
     do:
-      step(
+      advance(
         %{request | terminal_reason: :routing_configuration_changed},
         {:selected, :none, openness}
       )
@@ -533,7 +516,7 @@ defmodule LassoCore.Request do
 
   defp advance(request, {:popped_none, passed_over, :stale}),
     do:
-      step(
+      advance(
         %{request | terminal_reason: :routing_configuration_changed},
         {:popped_none, passed_over, :done}
       )
@@ -596,7 +579,8 @@ defmodule LassoCore.Request do
 
   defp advance(
          request,
-         {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity}
+         {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity,
+          route, error}
        ) do
     attempt = %{
       ending: ending,
@@ -604,6 +588,10 @@ defmodule LassoCore.Request do
       timed_out: timed_out,
       fallback_eligible: fallback_eligible,
       identity: identity,
+      route: route,
+      error: error,
+      rejection: :none,
+      exhaustion: :default,
       disposition: :continue,
       held: false,
       claim_peer: false,
@@ -618,6 +606,11 @@ defmodule LassoCore.Request do
   defp advance(%{attempt: attempt} = request, {:qualified, disposition}) do
     {%{request | attempt: %{attempt | disposition: disposition}},
      [{:qualify_projection, qualification(disposition)}]}
+  end
+
+  defp advance(%{attempt: attempt} = request, {:qualified, :retry, rejection}) do
+    {%{request | attempt: %{attempt | disposition: :retry, rejection: rejection}},
+     [{:qualify_projection, :policy_rejected}]}
   end
 
   defp advance(
@@ -678,8 +671,8 @@ defmodule LassoCore.Request do
   defp advance(request, {:claim_assessment, assessment}),
     do: translate(request, assessment == :eligible_claim)
 
-  defp advance(request, {:range, :capability_refusal}),
-    do: {request, [{:fallback, :capability_refusal}]}
+  defp advance(%{attempt: attempt} = request, {:range, {:capability_refusal, refusal}}),
+    do: {%{request | attempt: %{attempt | error: refusal}}, [{:fallback, :capability_refusal}]}
 
   defp advance(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
     do: follow(request, :claim)
@@ -690,15 +683,27 @@ defmodule LassoCore.Request do
     do: {request, [{:fallback, :plain}]}
 
   defp advance(request, {:range, :not_range_limit}), do: follow(request, :terminal)
-  defp advance(request, {:upstream_limit, true}), do: {request, [{:fallback, :range_limit}]}
+
+  defp advance(%{attempt: attempt} = request, {:upstream_limit, true}),
+    do:
+      {%{request | attempt: %{attempt | exhaustion: :log_range_limit}},
+       [{:fallback, :range_limit}]}
+
   defp advance(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
 
   defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
     case Budget.remaining_ms(budget, now_us) < 25 do
       true -> {request, [{:claim_denied, :deadline_denied}]}
-      false -> {request, [:claim_peer]}
+      false -> {request, [:find_peer]}
     end
   end
+
+  defp advance(request, {:peer, :none}), do: {request, [{:claim_denied, :no_peer}]}
+
+  defp advance(%{budget: %{extra_send: :spent}} = request, {:peer, :some}),
+    do: {request, [{:claim_denied, :extra_send_spent}]}
+
+  defp advance(request, {:peer, :some}), do: {request, [:claim_peer]}
 
   defp advance(request, {:null_result, true}), do: {request, [:alternate_null]}
   defp advance(request, {:null_result, false}), do: {request, [:alternate_replaced]}
@@ -771,9 +776,148 @@ defmodule LassoCore.Request do
 
   defp retirement(false, _ending), do: [:qualify]
 
+  defp log_read("eth_getLogs"), do: true
+  defp log_read(_method), do: false
+
   defp qualification(:error), do: :policy_rejected
-  defp qualification(:retry), do: :policy_rejected
   defp qualification(_disposition), do: :accepted
+
+  # What an answer adds to the request's record of its attempts once the shell took the next
+  # candidate: a fallback counts the failure it moves past, and a recovery its alternate.
+  defp answered(
+         %{attempt: %{exhaustion: exhaustion, error: error}} = request,
+         {:fallback, _kind},
+         {:next, _openness}
+       ),
+       do:
+         request
+         |> record_failure(exhaustion)
+         |> increment_retries()
+         |> track_error_category(tracked(error))
+
+  defp answered(request, :recover, {:next, _openness}), do: increment_retries(request)
+  defp answered(request, _awaiting, _observation), do: request
+
+  # What a command records of the attempt it acts on before the shell performs it.
+  defp issued(request, {:follow, :success_rejected}), do: record_success(request)
+  defp issued(request, {:follow, {:serve, :caller_abandoned}}), do: record_success(request)
+  defp issued(request, {:follow, :policy_retry}), do: rejected(request)
+  defp issued(request, {:follow, :peer_policy_rejected}), do: rejected(request)
+  defp issued(request, {:follow, _verdict}), do: record_failure(request, :default)
+  defp issued(request, {:claim_denied, _reason}), do: record_failure(request, :default)
+
+  defp issued(%{budget: budget} = request, :claim_peer) do
+    {:ok, budget} = Budget.spend_extra_send(budget)
+    increment_retries(%{record_failure(request, :default) | budget: budget})
+  end
+
+  defp issued(
+         %{attempt: %{exhaustion: exhaustion}} = request,
+         {:fallback_ended, :recorded, _next}
+       ),
+       do: record_failure(request, exhaustion)
+
+  defp issued(request, {:fallback_ended, :unrecorded, :terminal}),
+    do: record_failure(request, :default)
+
+  defp issued(request, {:alternate_failed, _explained}), do: record_failure(request, :default)
+  defp issued(request, :alternate_null), do: record_success(request)
+  defp issued(request, :alternate_replaced), do: record_success(request)
+  defp issued(request, :serve_success), do: record_success(request)
+  defp issued(request, :finish_missing), do: record_success(request)
+  defp issued(request, :recover), do: record_success(request)
+  defp issued(request, _command), do: request
+
+  defp rejected(%{attempt: %{rejection: rejection}} = request),
+    do: increment_retries(record_error(request, rejection, :default))
+
+  # A failure proven never dispatched leaves no attempt to record.
+  defp record_failure(%{attempt: %{ending: ending, error: error}} = request, exhaustion) do
+    case Ending.authoritative_not_dispatched?(ending) do
+      true -> request
+      false -> record_error(request, error, exhaustion)
+    end
+  end
+
+  defp record_error(%{attempt: %{identity: identity, route: route}} = request, error, exhaustion) do
+    {category, code} = classified(error)
+
+    record_attempt(request, route, %{
+      channel: identity,
+      outcome: :error,
+      category: category,
+      code: code,
+      exhaustion_category: exhausted(request, error, exhaustion, category)
+    })
+  end
+
+  defp record_success(%{attempt: %{identity: identity, route: route}} = request),
+    do:
+      record_attempt(request, route, %{
+        channel: identity,
+        outcome: :success,
+        category: nil,
+        code: nil
+      })
+
+  defp record_attempt(
+         %{
+           attempted_channels: attempts,
+           attempted_instance_transports: attempted,
+           phase_attempt_count: count
+         } = request,
+         route,
+         attempt
+       ) do
+    %{
+      request
+      | attempted_channels: attempts ++ [attempt],
+        attempted_instance_transports: mark(attempted, route),
+        phase_attempt_count: count + 1
+    }
+  end
+
+  defp mark(attempted, {:some, route}), do: Map.put(attempted, route, true)
+  defp mark(attempted, :none), do: attempted
+
+  defp increment_retries(%{retries: retries} = request), do: %{request | retries: retries + 1}
+
+  defp track_error_category(%{repeated_error_categories: counts} = request, category),
+    do: %{
+      request
+      | repeated_error_categories: Map.put(counts, category, count(counts, category) + 1)
+    }
+
+  defp classified({:typed, category, {:some, code}, _claim}), do: {category, code}
+  defp classified({:untyped, reason}), do: {reason, nil}
+  defp classified(_error), do: {:unknown, nil}
+
+  defp tracked({:typed, nil, _code, _claim}), do: :unknown
+  defp tracked({:typed, category, _code, _claim}), do: category
+  defp tracked({:untyped, :circuit_open}), do: :circuit_open
+  defp tracked(_error), do: :unknown
+
+  # A log read refused for its block span or result volume exhausts on the range limit,
+  # whichever category its error carries.
+  defp exhausted(_request, _error, :log_range_limit, _category), do: :log_range_limit
+
+  defp exhausted(
+         %{log_read: true},
+         {:typed, _category, _code, {:some, :block_span}},
+         :default,
+         _
+       ),
+       do: :log_range_limit
+
+  defp exhausted(
+         %{log_read: true},
+         {:typed, _category, _code, {:some, :result_volume}},
+         :default,
+         _
+       ),
+       do: :log_range_limit
+
+  defp exhausted(_request, _error, :default, category), do: category
 
   @evidence [:project_attempt, :gather_evidence, :mark_siblings]
 
@@ -1076,6 +1220,7 @@ defmodule LassoCore.Request do
   defp expects({:decline_missing, _reason}), do: [:missing_declined]
   defp expects({:fallback, _kind}), do: [:fallback_none, :next]
   defp expects(:recover), do: [:next, :original_held]
+  defp expects(:find_peer), do: [:peer]
   defp expects(command), do: walks_on(command) ++ returns_original(command)
 
   # Commands after which the shell takes the next candidate.
