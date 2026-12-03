@@ -21,6 +21,32 @@ Candidate Pool → Strategy Ranking → Health Tiering → Execution
 
 The pipeline ensures that healthy providers receive preference while recovering providers are gradually reintroduced. Open-circuit providers are excluded entirely.
 
+## Declared capabilities
+
+An operator's capability declaration is a fact about the provider. A provider
+whose `unsupported_methods`, `unsupported_categories` or declared limits rule out
+a request is never sent it. When they rule out every candidate, Lasso answers the
+request itself, before admission and before any `request_budget` token is spent:
+
+- A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
+- An `eth_getLogs` range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and `data.max_block_range`, the largest declared cap.
+- A block older than every declared `max_block_age` returns `-32000` with `data.reason: "archive_required"` and `data.max_block_age`, the largest declared age.
+
+Lasso decides this once, before selection, from the providers the request's
+route allows, so circuit breakers and budgets do not change the answer. When
+every circuit is open, a request every declaration refuses still gets the
+declared refusal. A provider with no declaration against the request that is
+passed over for an open circuit breaker or an empty `request_budget` keeps the
+request on its ordinary, retryable error, since it could serve the request later.
+A direct provider pin is checked against the pinned provider's declarations
+alone, so a pin to a provider that declares the method unsupported or whose
+declared limits refuse the request is answered locally too. A pin that allows
+failover goes on to the other providers instead of sending its own provider a
+request that provider's declarations refuse. A wrong declaration
+refuses requests the provider could serve; correct the declaration.
+Probe-observed and learned limits differ: they defer a route and keep it as a
+last resort (see [learned provider limits](#learned-provider-limits)).
+
 ## Head freshness
 
 A request that needs the chain's moving head prefers routes measured at it.

@@ -43,7 +43,7 @@ defmodule Lasso.RPC.Providers.AdapterHelpersTest do
 
     ctx = %{chain_id: chain_id}
 
-    assert {:error, {:requires_archival, _}} =
+    assert {:error, {:max_block_age, 100}} =
              Capabilities.validate_params(
                "eth_call",
                [%{"to" => "0xabc"}, "0x320", %{"0xabc" => %{}}],
@@ -51,7 +51,7 @@ defmodule Lasso.RPC.Providers.AdapterHelpersTest do
                ctx
              )
 
-    assert {:error, {:requires_archival, _}} =
+    assert {:error, {:max_block_age, 100}} =
              Capabilities.validate_params(
                "eth_getStorageAt",
                ["0xabc", "0x0", %{"blockNumber" => "0x320"}],

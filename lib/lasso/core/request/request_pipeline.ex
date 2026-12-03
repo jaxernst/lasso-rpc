@@ -58,7 +58,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   alias Lasso.RPC.ProviderKnowledge.ShadowAgreement
 
-  alias Lasso.RPC.Providers.AdapterFilter
+  alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -250,12 +250,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
             case request_open(ctx, caller_guard) do
               :ok ->
-                case validate_provider_override(chain_id, opts, ctx) do
-                  :ok ->
-                    execute_admitted_request(ctx, opts, caller_guard)
-
+                with :ok <- validate_provider_override(chain_id, opts, ctx),
+                     :ok <- declared_refusal(ctx) do
+                  execute_admitted_request(ctx, opts, caller_guard)
+                else
                   {:error, jerr} ->
                     finalize_error(jerr, ctx)
+
+                  {:refuse, jerr} ->
+                    finalize_error(jerr, %{ctx | terminal_reason: :no_candidates})
                 end
 
               {:error, :caller_abandoned} ->
@@ -539,12 +542,16 @@ defmodule Lasso.RPC.RequestPipeline do
               ]
           )
 
-        primary_channels ++ failover_channels
+        declared_serving(primary_channels, method) ++ failover_channels
       else
         primary_channels
       end
     end
   end
+
+  # A pin with failover goes on to its peers when its own declaration refuses the method.
+  defp declared_serving(channels, method),
+    do: Enum.reject(channels, &(AdapterFilter.method_refusal(&1, method) == :declared))
 
   # Continuity may select for a different block; its phase captures its own facts.
   defp captured_block_options(%RequestContext{head_policy: nil, block_facts: facts}),
@@ -597,45 +604,14 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp do_attempt_channels([], ctx, [_ | _] = param_rejected, caller_guard) do
-    if ctx.phase_attempt_count == 0 do
-      retry_param_rejected(param_rejected, ctx, caller_guard)
-    else
-      exhausted(ctx, caller_guard)
-    end
-  end
+  defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [_ | _] = observed, caller_guard),
+    do: retry_observed_limits(observed, ctx, caller_guard)
 
-  defp do_attempt_channels([], ctx, _param_rejected, caller_guard),
-    do: exhausted(ctx, caller_guard)
-
-  defp do_attempt_channels(
-         [%Channel{} = channel | rest],
-         %{bypass_param_limits: true} = ctx,
-         _acc,
-         caller_guard
-       ) do
-    do_attempt_channels([channel], ctx, [], caller_guard, rest)
-  end
+  defp do_attempt_channels([], ctx, _observed, caller_guard), do: exhausted(ctx, caller_guard)
 
   defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
        when is_list(rest) do
     do_attempt_channels([channel], ctx, param_rejected, caller_guard, rest)
-  end
-
-  defp do_attempt_channels(
-         [%Channel{} = channel],
-         %{bypass_param_limits: true} = ctx,
-         _acc,
-         caller_guard,
-         rest
-       ) do
-    case ExecutionEnvelope.admit_candidate(ctx.execution_envelope) do
-      {:ok, envelope} ->
-        execute_on_channel(channel, rest, %{ctx | execution_envelope: envelope}, caller_guard)
-
-      {:error, reason} ->
-        finalize_bounded_error(ctx, reason)
-    end
   end
 
   defp do_attempt_channels([%Channel{} = channel], ctx, param_rejected, caller_guard, rest) do
@@ -670,7 +646,7 @@ defmodule Lasso.RPC.RequestPipeline do
         ctx = %{ctx | execution_envelope: envelope}
         %{"method" => method, "params" => params} = ctx.rpc_request
 
-        case AdapterFilter.validate_params(channel, method, params) do
+        case validate_params(channel, method, params, ctx) do
           :ok ->
             execute_on_channel(channel, rest, ctx, caller_guard)
 
@@ -682,7 +658,13 @@ defmodule Lasso.RPC.RequestPipeline do
             )
 
             ctx = RequestContext.increment_retries(ctx)
-            attempt_channels(rest, ctx, param_rejected ++ [channel], caller_guard)
+
+            attempt_channels(
+              rest,
+              ctx,
+              defer_rejected(reason, channel, param_rejected),
+              caller_guard
+            )
         end
 
       {:error, reason} ->
@@ -785,15 +767,91 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp retry_param_rejected(channels, ctx, caller_guard) do
-    Logger.warning("All channels rejected by parameter limits, attempting anyway",
+  defp validate_params(_channel, _method, _params, %{bypass_observed_limits: true}), do: :ok
+
+  defp validate_params(channel, method, params, _ctx),
+    do: AdapterFilter.validate_params(channel, method, params)
+
+  # A declared refusal is final. Any other rejection keeps the channel as a last resort.
+  defp defer_rejected({:declared, _reason}, _channel, deferred), do: deferred
+  defp defer_rejected(_reason, channel, deferred), do: deferred ++ [channel]
+
+  defp retry_observed_limits(channels, ctx, caller_guard) do
+    Logger.warning("Only probe-observed parameter limits refused the remaining channels",
       chain_id: ctx.chain_id,
       method: ctx.method,
       request_id: ctx.request_id,
       candidates: length(channels)
     )
 
-    attempt_channels(channels, %{ctx | bypass_param_limits: true}, [], caller_guard)
+    attempt_channels(channels, %{ctx | bypass_observed_limits: true}, [], caller_guard)
+  end
+
+  # Declarations are facts about a provider, so when they rule out every provider the request
+  # may reach, Lasso answers it before selection: a provider passed over for its breaker or
+  # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
+  # provider that serves the request. A limit refusal names the widest declared limit.
+  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx) do
+    case declared_refusal_providers(ctx) do
+      [] -> :ok
+      providers -> declared_refusal(providers, method, params, ctx)
+    end
+  end
+
+  defp declared_refusal(_ctx), do: :ok
+
+  defp declared_refusal(providers, method, params, ctx) do
+    providers
+    |> Enum.reduce_while([], fn provider, limits ->
+      with :ok <- Capabilities.supports_method?(method, provider.capabilities),
+           {:error, {_kind, _value} = limit} <-
+             Capabilities.validate_params(
+               method,
+               params,
+               provider.capabilities,
+               provider_ctx(ctx, provider)
+             ) do
+        {:cont, [limit | limits]}
+      else
+        {:error, :method_unsupported} -> {:cont, limits}
+        _serves -> {:halt, :serves}
+      end
+    end)
+    |> case do
+      :serves ->
+        :ok
+
+      [] ->
+        {:refuse, %{product_policy_error() | data: %{reason: :unsupported_method}}}
+
+      limits ->
+        {:refuse, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
+    end
+  end
+
+  defp declared_refusal_providers(
+         %{opts: %{provider_override: id, failover_on_override: false}} = ctx
+       )
+       when is_binary(id),
+       do: ctx.routing_capture |> Selection.providers() |> Enum.filter(&(&1.id == id))
+
+  defp declared_refusal_providers(ctx), do: Selection.providers(ctx.routing_capture)
+
+  defp provider_ctx(ctx, provider),
+    do: %{provider_id: provider.id, profile: ctx.opts.profile, chain_id: ctx.chain_id}
+
+  defp declared_limit_error({:max_block_range, cap}, _method),
+    do: LogRangeLimit.declared_refusal(cap)
+
+  defp declared_limit_error({:max_block_age, depth}, method) do
+    JError.new(
+      -32_000,
+      "No eligible upstream for #{method}: the requested block is older than every provider's declared max_block_age",
+      category: :provider_error,
+      retriable?: false,
+      breaker_penalty?: false,
+      data: %{reason: :archive_required, max_block_age: depth, upstream_attempts: 0}
+    )
   end
 
   defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),

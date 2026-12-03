@@ -84,6 +84,18 @@ defmodule Lasso.Core.Support.LogRangeLimit do
 
   def translate(_method, _reason, _opts), do: :not_range_limit
 
+  @doc "The range error for a block range that every candidate's declared cap refuses."
+  @spec declared_refusal(non_neg_integer()) :: JError.t()
+  def declared_refusal(cap) do
+    JError.new(-32_005, @message,
+      data: Map.put(range_advice(nil), :max_block_range, cap),
+      category: :log_range_limit,
+      retriable?: false,
+      breaker_penalty?: false,
+      source: :lasso
+    )
+  end
+
   @doc "Keeps the smallest configured block cap, or uncapped narrowing advice."
   @spec keep_advice(JError.t() | nil, JError.t()) :: JError.t()
   def keep_advice(nil, error), do: error
