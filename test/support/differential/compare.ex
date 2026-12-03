@@ -20,11 +20,13 @@ defmodule Lasso.Test.Differential.Compare do
   field and each differing stream is its own difference. Client calls no session claimed,
   values a test records itself and arrivals no request sent must be equal too.
 
-  Two runs of base differ in three places, base racing with itself, and each is allowed by its
+  Two runs of base differ in four places, base racing with itself, and each is allowed by its
   own narrow pattern: which instance a head reference names, which is erased; which process
-  releases a lease, whose release is kept with the session but not with the process; and how
+  releases a lease, whose release is kept with the session but not with the process; how
   many background head polls (block sync and backfill) a test records, where the distinct
-  polls of one run must all be among the other's. Any other difference fails.
+  polls of one run must all be among the other's; and how many periodic identity probes reach
+  an upstream within a test, where both runs must show the same distinct probes. Any other
+  difference fails.
 
   An approved ruling changes behaviour against base on purpose, and the comparison expects
   exactly that change (`@ruled`, `@repeated_release`). A test carrying a ruled request ends on
@@ -192,7 +194,8 @@ defmodule Lasso.Test.Differential.Compare do
   # What a test recorded outside its sessions.
   defp unmatched(left, right, label) do
     values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
-      multiset(label, "arrivals no request sent", left.background, right.background) ++
+      multiset(label, "arrivals no request sent", unprobed(left, label), unprobed(right, label)) ++
+      distinct(label, "identity probes", probes(left, label), probes(right, label)) ++
       multiset(label, "client calls no session claimed", left.unclaimed, right.unclaimed) ++
       notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{}))
   end
@@ -448,6 +451,29 @@ defmodule Lasso.Test.Differential.Compare do
           "    second: #{inspect(Enum.take(only_b, 3), limit: 12, printable_limit: 80)}"
       ]
     end
+  end
+
+  # The probe scheduler visits each instance once per identity interval, so how many visits a
+  # test's span holds depends on where the span starts.
+  defp identity_probe?({_upstream, :http, "eth_chainId", [], _answer}), do: true
+  defp identity_probe?(_arrival), do: false
+
+  defp unprobed(recording, label),
+    do: %{label => Enum.reject(Map.get(recording.background, label, []), &identity_probe?/1)}
+
+  defp probes(recording, label),
+    do: recording.background |> Map.get(label, []) |> Enum.filter(&identity_probe?/1)
+
+  defp distinct(label, what, a, b) do
+    {a, b} = {a |> Enum.uniq() |> Enum.sort(), b |> Enum.uniq() |> Enum.sort()}
+
+    if a === b,
+      do: [],
+      else: [
+        "DIFF #{label}\n  distinct #{what}\n" <>
+          "    first: #{inspect(a -- b, limit: 12, printable_limit: 80)}\n" <>
+          "    second: #{inspect(b -- a, limit: 12, printable_limit: 80)}"
+      ]
   end
 
   defp notes(_label, a, b) when a === b, do: []
