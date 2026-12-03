@@ -3,50 +3,94 @@ defmodule Lasso.Test.Differential.Reach do
   Which constructors of the request machine's declared `observation` and `command` types the
   scored runs reached.
 
-      reach FILE...
+      reach RECORDING VECTORS...
 
   A constructor is one alternative of the type with each position whose type is a finite set of
   atoms, such as a boolean or `openness()`, fixed to one of them; any other position, such as an
-  integer, a string, a map or a nested record, matches any value. Each file is a recording,
-  whose machine logs hold steps, or a list of `{observation, commands}` pairs a test run
-  collected. Every constructor must be reached by some file; the run fails on any that is not.
+  integer, a string, a map or a nested record, matches any value. `RECORDING` is the scored
+  runs' recording, whose machine logs hold steps; each of `VECTORS` is a list of
+  `{observation, commands}` pairs a test run collected.
+
+  The scored runs must reach every constructor except those `vector_only.exs` lists with the
+  reason no scored scenario reaches them. A listed constructor must be reached by a vector and
+  not by the scored runs, so the list holds only what it has to. The run fails otherwise.
   """
 
   @machine LassoCore.Request
+  @vector_only Path.join(__DIR__, "vector_only.exs")
 
-  def main(files) do
-    pairs = Enum.flat_map(files, &pairs/1)
-    {reached, unreached} = check(pairs)
+  def main([recording | vectors]) do
+    scored = pairs(recording)
+    covered = Enum.flat_map(vectors, &pairs/1)
+    {constructors, problems} = check(scored, covered, listed())
 
-    for {type, constructor} <- unreached,
-        do: IO.puts("UNREACHED #{type} #{inspect(constructor)}")
+    Enum.each(problems, &IO.puts/1)
 
     IO.puts(
-      "reach: #{length(pairs)} steps, #{reached} constructors reached, #{length(unreached)} unreached"
+      "reach: #{length(scored)} scored steps, #{length(covered)} vector steps, " <>
+        "#{constructors} constructors, #{length(problems)} problems"
     )
 
-    if unreached != [] or pairs == [], do: System.halt(1)
+    if problems != [] or scored == [], do: System.halt(1)
   end
 
-  @doc "How many constructors the steps reached and every `{type, constructor}` they did not."
-  def check(pairs) do
-    observations = constructors(:observation)
-    commands = constructors(:command)
+  @doc """
+  How many constructors there are, and a line for each one the scored steps miss without a
+  listing, each listing the scored steps reach or no vector does, and each listed term that
+  names other than one constructor.
+  """
+  def check(scored, covered, listed) do
+    all =
+      for(c <- constructors(:observation), do: {:observation, c}) ++
+        for c <- constructors(:command), do: {:command, c}
 
-    seen =
-      MapSet.new(
-        for {o, cs} <- pairs,
-            term <- [{:observation, o} | for(c <- cs, do: {:command, c})],
-            do: term
-      )
+    named =
+      Map.new(listed, fn {type, term} = entry ->
+        {entry, for({^type, c} <- all, matches?(term, c), do: c)}
+      end)
 
-    reached_by = fn type, constructor ->
-      Enum.any?(seen, fn {t, term} -> t == type and matches?(term, constructor) end)
-    end
+    vector_only = MapSet.new(for {{type, _term}, [c]} <- named, do: {type, c})
+    scored = seen(scored)
+    covered = seen(covered)
 
-    all = for(c <- observations, do: {:observation, c}) ++ for(c <- commands, do: {:command, c})
-    unreached = Enum.reject(all, fn {type, c} -> reached_by.(type, c) end)
-    {length(all) - length(unreached), unreached}
+    misnamed =
+      for {{type, term}, cs} <- named,
+          length(cs) != 1,
+          do: "LISTED #{type} #{inspect(term)} names #{length(cs)} constructors"
+
+    problems =
+      Enum.flat_map(all, fn {type, c} = constructor ->
+        case {reached?(scored, type, c), MapSet.member?(vector_only, constructor)} do
+          {true, true} -> ["LISTED #{type} #{inspect(c)} is reached by the scored runs"]
+          {false, false} -> ["UNREACHED #{type} #{inspect(c)}"]
+          {false, true} -> vector_reach(covered, type, c)
+          {true, false} -> []
+        end
+      end)
+
+    {length(all), misnamed ++ problems}
+  end
+
+  defp vector_reach(covered, type, c) do
+    if reached?(covered, type, c),
+      do: [],
+      else: ["LISTED #{type} #{inspect(c)} is reached by no vector"]
+  end
+
+  defp seen(pairs) do
+    MapSet.new(
+      for {o, cs} <- pairs,
+          term <- [{:observation, o} | for(c <- cs, do: {:command, c})],
+          do: term
+    )
+  end
+
+  defp reached?(seen, type, constructor),
+    do: Enum.any?(seen, fn {t, term} -> t == type and matches?(term, constructor) end)
+
+  defp listed do
+    {groups, _binding} = Code.eval_file(@vector_only)
+    for {_reason, entries} <- groups, entry <- entries, do: entry
   end
 
   @doc "Every constructor of the machine's type `name`."

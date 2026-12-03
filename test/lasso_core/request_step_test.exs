@@ -913,11 +913,12 @@ defmodule LassoCore.RequestStepTest do
     ordinary = %{input | attempt: attempt(@rpc_error)}
 
     # 549f3e034:request_pipeline.ex:1790-1797 records the failure every terminal answers with.
+    # A claim peer's answer is always held, 1534-1536.
     transition(
       ordinary,
-      {:settled, false, true},
+      {:settled, true, true},
       [{:follow, :peer_inconclusive}],
-      recorded(ordinary, @failed, %{attempt: %{ordinary.attempt | claim_peer: true}})
+      recorded(ordinary, @failed, %{attempt: %{ordinary.attempt | held: true, claim_peer: true}})
     )
 
     transition(%{ordinary | recovering: true}, {:settled, false, false}, [:read_claim_mode])

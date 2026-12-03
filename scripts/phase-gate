@@ -15,7 +15,9 @@
 #   replay        every machine step replays, every emitted command is performed and nothing
 #                 else, and every request ends
 #   core          the core and scorer tests, including the shell's single loop
-#   reach         every constructor of the machine's observation and command types reached
+#   reach         every constructor of the machine's observation and command types reached by
+#                 the scored runs, or listed with its reason in
+#                 test/support/differential/vector_only.exs and reached only by a step vector
 #   leaf          every leaf result equal to base's, under the same leaf cases
 #   mutation      every mutant of the machine killed by the core tests, or listed as surviving
 #                 with its reason in scripts/mutation/request.tsv, which also names the controls

@@ -270,7 +270,7 @@ defmodule LassoCore.Request do
   What the shell observed performing the machine's last command. Observing a step that may
   have taken time also reads whether the request is still open. An attempt that timed out in
   its transport is indeterminate: a timeout never leaves a send unsent, and one past the
-  dispatch cutoff ends on the deadline instead.
+  dispatch cutoff ends on the deadline instead. A settled claim peer's answer is always held.
   """
   @type observation ::
           {:method, :allowed, String.t()}
@@ -307,7 +307,8 @@ defmodule LassoCore.Request do
           | {:commit_facts, boolean(), budget_refusal()}
           | {:pruned, boolean()}
           | {:rejection, {:some, atom()} | :none}
-          | {:settled, boolean(), boolean()}
+          | {:settled, true, boolean()}
+          | {:settled, false, false}
           | {:caller, boolean()}
           | :rest_ordered
           | {:claim_mode, atom()}
