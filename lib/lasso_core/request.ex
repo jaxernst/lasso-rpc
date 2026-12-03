@@ -54,53 +54,46 @@ defmodule LassoCore.Request do
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
           bypass_param_limits: boolean(),
           pin: pin(),
-          recovering: boolean()
+          recovering: boolean(),
+          transaction: transaction(),
+          attempt: attempt_state() | :none
         }
+
+  @typedoc "Whether the method sends a signed transaction, and whether it waits for its receipt."
+  @type transaction :: :raw | :sync | :none
+
+  @typedoc """
+  What the request knows of its latest attempt: how it ended, the route it was sent on, and
+  what the shell has reported of it since.
+  """
+  @type attempt_state :: %{
+          ending: Ending.t(),
+          certainty: :not_dispatched | :indeterminate | :dispatched,
+          timed_out: boolean(),
+          fallback_eligible: boolean(),
+          identity: route_identity(),
+          disposition: disposition(),
+          held: boolean(),
+          claim_peer: boolean(),
+          claim_eligible: boolean(),
+          budget_effect: :keep | :release | :exclude,
+          refusal: budget_refusal()
+        }
+
+  @typedoc "The head policy's disposition of an attempt's answer."
+  @type disposition :: :ok | :error | :retry | :continue
+
+  @typedoc """
+  What the commit learns of a budget refusal: an answered attempt, a refusal with the delay
+  it advised and the request's elapsed milliseconds when read, or another error.
+  """
+  @type budget_refusal :: :answered | {:refused, non_neg_integer(), integer()} | :other
 
   @typedoc "Whether the request names the provider it is sent to."
   @type pin :: :pinned | :unpinned
 
-  @typedoc "What the request does once an attempt has ended."
-  @type attempt_verdict ::
-          :indeterminate_send
-          | :method_unavailable
-          | :success_rejected
-          | {:serve, :open | :caller_abandoned}
-          | :peer_policy_rejected
-          | :policy_retry
-          | :alternate_failed
-          | :peer_inconclusive
-          | :capability_fallback
-          | :claim
-          | :range_fallback
-          | :range_terminal
-          | :fallback
-          | :terminal
-
-  @typedoc "Whether a claim audit may spend a send on a peer."
-  @type claim_admission :: :dispatch_budget_denied | :deadline_denied | :admitted
-
-  @typedoc "How a request whose fallback found no next candidate ends."
-  @type exhausted_fallback ::
-          :dispatch_budget_exhausted | :walk_on | :walk_on_recorded | :providers_exhausted
-
   @typedoc "What the walk does after a reservation was refused."
   @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
-
-  @typedoc "A step the shell performs once an attempt has ended, before the request's verdict."
-  @type attempt_step ::
-          :retire_dispatched_error
-          | :qualify
-          | :breaker_report
-          | :probe_request
-          | :attempt_projection
-          | :evidence_options
-          | :sibling_mark
-          | :knowledge_record
-          | :shadow_observation
-          | :learning_observation
-          | :attempt_commit
-          | :census
 
   @doc "A request that has attempted nothing yet."
   @spec new(Budget.t()) :: t()
@@ -121,7 +114,9 @@ defmodule LassoCore.Request do
       request_dispatch_certainty: :not_dispatched,
       bypass_param_limits: false,
       pin: :unpinned,
-      recovering: false
+      recovering: false,
+      transaction: :none,
+      attempt: :none
     }
   end
 
@@ -180,242 +175,6 @@ defmodule LassoCore.Request do
   @spec attempted?(t(), route()) :: boolean()
   def attempted?(%{attempted_instance_transports: attempted}, route),
     do: Map.has_key?(attempted, route)
-
-  @doc "Records a send that may have broadcast a signed transaction without saying so."
-  @spec record_possible_broadcast(t(), route_identity()) :: t()
-  def record_possible_broadcast(%{possible_broadcasts: sends} = request, identity),
-    do: %{request | possible_broadcasts: sends ++ [identity]}
-
-  @doc """
-  What the request does once an attempt has ended with `ending`.
-
-  Asks for its facts as `LassoCore.Facts` describes, in this order and only as the decision
-  reaches them:
-
-    * `:sync_send?`, whether the method is `eth_sendRawTransactionSync`, and `:timed_out?`,
-      whether a transport failure was a timeout;
-    * `:head_decision`, the head policy's disposition of a success: `:ok`, `:error` or
-      `:retry`, or `:continue` when the attempt did not succeed;
-    * for an accepted success, `:answer_held?`, whether an answer waits on a head policy, a
-      recovery or a claim peer, then `:caller_open?`, whether its caller is still waiting and
-      the owner is not shutting down. The deadline bounds the wait for an upstream, so an
-      answer that has arrived is not withdrawn for the time the writes after it took;
-    * `:claim_peer?` when the request is not recovering a missing answer;
-    * for an ordinary failure, first `:ordered_rest`, the rest with the siblings of vendors
-      that refused the request ordered, a live read taken before any other the failure asks
-      for, then `:claim_mode`, `:claim_assessment` when the mode is `:on`,
-      `:range_translation` (`{:capability_refusal, error}`, `{:ok, range_error}` or
-      `:not_range_limit`, the errors held whole),
-      `:upstream_limit?` for a range error and `:fallback_eligible?` otherwise.
-  """
-  @spec after_attempt(t(), Ending.t(), Facts.t()) :: attempt_verdict() | {:read, atom()}
-  def after_attempt(%{budget: budget} = request, ending, facts) do
-    case indeterminate_send?(budget, ending, facts) do
-      true -> :indeterminate_send
-      false -> after_determinate(request, ending, facts)
-      asked -> asked
-    end
-  end
-
-  defp indeterminate_send?(%{classified_by: :signed_bytes}, ending, facts) do
-    case ambiguous_send?(ending) do
-      true -> true
-      false -> sync_timeout?(ending, facts)
-    end
-  end
-
-  defp indeterminate_send?(_budget, ending, facts), do: sync_timeout?(ending, facts)
-
-  defp ambiguous_send?(Ending.invalid_response()), do: true
-
-  defp ambiguous_send?(
-         Ending.response(kind: :application_error, error_category: {:some, :ambiguous})
-       ),
-       do: true
-
-  defp ambiguous_send?(Ending.deadline(dispatch_certainty: certainty)),
-    do: certainty != :not_dispatched
-
-  defp ambiguous_send?(Ending.transport_failure(dispatch_certainty: certainty)),
-    do: certainty != :not_dispatched
-
-  defp ambiguous_send?(_ending), do: false
-
-  defp sync_timeout?(ending, facts) do
-    case Facts.read(facts, :sync_send?) do
-      {:ok, true} -> sync_timeout_ending?(ending, facts)
-      {:ok, false} -> false
-      asked -> asked
-    end
-  end
-
-  defp sync_timeout_ending?(Ending.deadline(dispatch_certainty: certainty), _facts),
-    do: certainty != :not_dispatched
-
-  defp sync_timeout_ending?(Ending.transport_failure(dispatch_certainty: certainty), facts) do
-    case Facts.read(facts, :timed_out?) do
-      {:ok, timed_out?} -> timed_out? and certainty != :not_dispatched
-      asked -> asked
-    end
-  end
-
-  defp sync_timeout_ending?(_ending, _facts), do: false
-
-  defp after_determinate(
-         %{budget: %{classified_by: :default}},
-         Ending.response(kind: :application_error, error_code: {:some, -32_601}),
-         _facts
-       ),
-       do: :method_unavailable
-
-  defp after_determinate(request, _ending, facts) do
-    case Facts.read(facts, :head_decision) do
-      {:ok, :error} -> :success_rejected
-      {:ok, :ok} -> serve(facts)
-      {:ok, :retry} -> retried_success(facts)
-      {:ok, :continue} -> after_failure(request, facts)
-      asked -> asked
-    end
-  end
-
-  defp serve(facts) do
-    case Facts.read(facts, :answer_held?) do
-      {:ok, true} -> open_serve(facts)
-      {:ok, false} -> {:serve, :open}
-      asked -> asked
-    end
-  end
-
-  defp open_serve(facts) do
-    case Facts.read(facts, :caller_open?) do
-      {:ok, true} -> {:serve, :open}
-      {:ok, false} -> {:serve, :caller_abandoned}
-      asked -> asked
-    end
-  end
-
-  defp retried_success(facts) do
-    case Facts.read(facts, :claim_peer?) do
-      {:ok, true} -> :peer_policy_rejected
-      {:ok, false} -> :policy_retry
-      asked -> asked
-    end
-  end
-
-  defp after_failure(%{recovering: true}, _facts), do: :alternate_failed
-  defp after_failure(_request, facts), do: peer_failure(facts)
-
-  defp peer_failure(facts) do
-    case Facts.read(facts, :claim_peer?) do
-      {:ok, true} -> :peer_inconclusive
-      {:ok, false} -> ordinary_failure(facts)
-      asked -> asked
-    end
-  end
-
-  defp ordinary_failure(facts) do
-    with {:ok, _ordered_rest} <- Facts.read(facts, :ordered_rest),
-         {:ok, eligible?} <- claim_eligible(facts) do
-      translated_failure(facts, eligible?)
-    end
-  end
-
-  defp claim_eligible(facts) do
-    case Facts.read(facts, :claim_mode) do
-      {:ok, :on} -> eligible_assessment(facts)
-      {:ok, _mode} -> {:ok, false}
-      asked -> asked
-    end
-  end
-
-  defp eligible_assessment(facts) do
-    case Facts.read(facts, :claim_assessment) do
-      {:ok, assessment} -> {:ok, assessment == :eligible_claim}
-      asked -> asked
-    end
-  end
-
-  defp translated_failure(facts, eligible?) do
-    case Facts.read(facts, :range_translation) do
-      {:ok, {:capability_refusal, _error}} -> :capability_fallback
-      {:ok, translation} -> translated(translation, eligible?, facts)
-      asked -> asked
-    end
-  end
-
-  defp translated(_translation, true, _facts), do: :claim
-  defp translated({:ok, _range_error}, false, facts), do: range_failure(facts)
-  defp translated(:not_range_limit, false, facts), do: fallback_failure(facts)
-
-  defp range_failure(facts) do
-    case Facts.read(facts, :upstream_limit?) do
-      {:ok, true} -> :range_fallback
-      {:ok, false} -> :range_terminal
-      asked -> asked
-    end
-  end
-
-  defp fallback_failure(facts) do
-    case Facts.read(facts, :fallback_eligible?) do
-      {:ok, true} -> :fallback
-      {:ok, false} -> :terminal
-      asked -> asked
-    end
-  end
-
-  @doc """
-  Whether a claim audit may spend a send on a peer: not at the dispatch limit, and not with
-  less than 25 ms left. Asks for `:now_us`, the time since the request's start, only once the
-  dispatch limit allows the send.
-  """
-  @spec claim_admission(t(), Facts.t()) :: claim_admission() | {:read, :now_us}
-  def claim_admission(%{budget: %{dispatch_count: count, dispatch_limit: limit}}, _facts)
-      when count >= limit,
-      do: :dispatch_budget_denied
-
-  def claim_admission(%{budget: budget}, facts) do
-    case Facts.read(facts, :now_us) do
-      {:ok, now} ->
-        case Budget.remaining_ms(budget, now) < 25 do
-          true -> :deadline_denied
-          false -> :admitted
-        end
-
-      asked ->
-        asked
-    end
-  end
-
-  @doc """
-  How a request whose fallback found no next candidate ends after `ending`. Asks for
-  `:mixed_method_not_found?`, whether the request's failures mix a missing method with
-  other errors, only when the earlier rules leave it to decide.
-  """
-  @spec exhausted_fallback(t(), Ending.t(), Facts.t()) ::
-          exhausted_fallback() | {:read, :mixed_method_not_found?}
-  def exhausted_fallback(
-        %{
-          budget: %{
-            execution_safety: :replay_safe,
-            dispatch_count: count,
-            dispatch_limit: limit
-          }
-        },
-        _ending,
-        _facts
-      )
-      when count >= limit,
-      do: :dispatch_budget_exhausted
-
-  def exhausted_fallback(_request, Ending.predispatch_failure(), _facts), do: :walk_on
-
-  def exhausted_fallback(_request, _ending, facts) do
-    case Facts.read(facts, :mixed_method_not_found?) do
-      {:ok, true} -> :walk_on_recorded
-      {:ok, false} -> :providers_exhausted
-      asked -> asked
-    end
-  end
 
   @doc "Records `reason` as why the request ended, unless an earlier reason stands."
   @spec end_with(t(), atom()) :: t()
@@ -534,7 +293,8 @@ defmodule LassoCore.Request do
   have taken time also reads whether the request is still open.
   """
   @type observation ::
-          {:method, :allowed | :disallowed}
+          {:method, :allowed, String.t()}
+          | {:method, :disallowed}
           | :head_initialized
           | {:route_captured, openness()}
           | {:payload, :ok, openness()}
@@ -556,6 +316,28 @@ defmodule LassoCore.Request do
           | {:identity, :ok | :rejected}
           | {:reservation, route(), integer(), boolean()}
           | {:activated, :ok | {:stale, route()}}
+          | {:attempted, Ending.t(), :not_dispatched | :indeterminate | :dispatched, boolean(),
+             boolean(), boolean(), route_identity()}
+          | {:qualified, disposition()}
+          | {:projected, atom()}
+          | {:siblings_marked, [atom()]}
+          | {:commit_facts, boolean(), budget_refusal()}
+          | {:pruned, boolean()}
+          | {:rejection, {:some, atom()} | :none}
+          | {:settled, boolean(), boolean()}
+          | {:caller, boolean()}
+          | :rest_ordered
+          | {:claim_mode, atom()}
+          | {:claim_assessment, atom()}
+          | {:range, :capability_refusal | :range_limit | :not_range_limit}
+          | {:upstream_limit, boolean()}
+          | {:clock, :claim | :recovery, integer()}
+          | {:null_result, boolean()}
+          | {:missing, :ordinary | {:declined, atom()} | :recover}
+          | {:missing_declined, openness()}
+          | {:original_held, boolean()}
+          | :fallback_none
+          | {:mixed_not_found, boolean()}
 
   @typedoc """
   What the shell does next. `:check_local` asks whether a locally published block answers the
@@ -596,10 +378,65 @@ defmodule LassoCore.Request do
           | :abandon_receipt
           | {:activate, integer()}
           | :send
+          | :retire_dispatched_error
+          | :qualify
+          | {:qualify_projection, :accepted | :policy_rejected}
+          | :report_breaker
+          | :request_probe
+          | :project_attempt
+          | :gather_evidence
+          | :mark_siblings
+          | :record_knowledge
+          | :observe_shadow
+          | :observe_learning
+          | :read_commit_facts
+          | :check_pruned
+          | :read_rejection
+          | :commit_attempt
+          | :observe_credential_success
+          | :census
+          | :check_missing
+          | :check_caller
+          | :order_rest
+          | :read_claim_mode
+          | :assess_claim
+          | :translate_range
+          | :check_upstream_limit
+          | {:read_clock, :claim | :recovery}
+          | :check_null
+          | {:follow, verdict()}
+          | :claim_peer
+          | {:claim_denied, :dispatch_budget_denied | :deadline_denied}
+          | {:fallback, :plain | :range_limit | :capability_refusal}
+          | :check_mixed_not_found
+          | {:fallback_ended, :recorded | :unrecorded, :exhaust_dispatch | :walk_on | :terminal}
+          | {:alternate_failed, :explained | :unexplained}
+          | :alternate_null
+          | :alternate_replaced
+          | :assess_missing
+          | :serve_success
+          | :recover
+          | {:decline_missing, atom()}
+          | :finish_missing
+          | {:missing_closed, closed()}
+          | :serve_original
+          | :abandon_original
           | :exhaust_dispatch
           | {:close, :caller_abandoned}
           | {:bounded, atom()}
           | {:return_original, :alternate_failed | :alternate_unavailable}
+
+  @typedoc "How an attempt the shell follows without a further reading ends."
+  @type verdict ::
+          :indeterminate_send
+          | :method_unavailable
+          | :success_rejected
+          | {:serve, :caller_abandoned}
+          | :peer_policy_rejected
+          | :policy_retry
+          | :peer_inconclusive
+          | :range_terminal
+          | :terminal
 
   @typedoc """
   Where a pinned provider the captured route cannot reach stands: in a route that names its
@@ -629,7 +466,9 @@ defmodule LassoCore.Request do
   alternate's deadline sits inside the request's, so the original is still on time.
   """
   @spec step(t(), observation()) :: {t(), [command()]}
-  def step(request, {:method, :allowed}), do: {request, [:initialize_head]}
+  def step(request, {:method, :allowed, method}),
+    do: {%{request | transaction: transaction(method)}, [:initialize_head]}
+
   def step(request, {:method, :disallowed}), do: {request, [:refuse_method]}
   def step(request, :head_initialized), do: {request, [:capture_route]}
   def step(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
@@ -736,6 +575,414 @@ defmodule LassoCore.Request do
      [:abandon_receipt, :walk_on]}
   end
 
+  def step(
+        request,
+        {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity}
+      ) do
+    attempt = %{
+      ending: ending,
+      certainty: certainty,
+      timed_out: timed_out,
+      fallback_eligible: fallback_eligible,
+      identity: identity,
+      disposition: :continue,
+      held: false,
+      claim_peer: false,
+      claim_eligible: false,
+      budget_effect: :keep,
+      refusal: :answered
+    }
+
+    {%{request | attempt: attempt}, retirement(held_error, ending)}
+  end
+
+  def step(%{attempt: attempt} = request, {:qualified, disposition}) do
+    {%{request | attempt: %{attempt | disposition: disposition}},
+     [{:qualify_projection, qualification(disposition)}]}
+  end
+
+  def step(%{attempt: %{ending: ending, timed_out: timed_out}} = request, {:projected, effect}),
+    do: {request, [:report_breaker | probe(ending, effect, timed_out)]}
+
+  def step(request, {:siblings_marked, groups}),
+    do:
+      {%{request | refused_vendor_groups: groups},
+       [:record_knowledge, :observe_shadow, :observe_learning, :read_commit_facts]}
+
+  def step(%{attempt: attempt} = request, {:commit_facts, historical, refusal}) do
+    case budget_effect(request, historical) do
+      :pruned ->
+        {%{request | attempt: %{attempt | refusal: refusal}}, [:check_pruned]}
+
+      effect ->
+        broadcast(%{request | attempt: %{attempt | budget_effect: effect}}, refusal)
+    end
+  end
+
+  def step(%{attempt: %{refusal: refusal} = attempt} = request, {:pruned, true}),
+    do: broadcast(%{request | attempt: %{attempt | budget_effect: :exclude}}, refusal)
+
+  def step(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
+    do: broadcast(request, refusal)
+
+  def step(%{attempt: %{refusal: refusal}} = request, {:rejection, rejection}) do
+    case rejection do
+      {:some, :other} -> commit(possible_broadcast(request), refusal)
+      {:some, _recognized} -> commit(request, refusal)
+      :none -> commit(possible_broadcast(request), refusal)
+    end
+  end
+
+  def step(%{attempt: attempt} = request, {:settled, held, claim_peer}),
+    do: verdict(%{request | attempt: %{attempt | held: held, claim_peer: claim_peer}})
+
+  def step(request, {:caller, true}), do: follow(request, {:serve, :open})
+  def step(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
+  def step(request, :rest_ordered), do: {request, [:read_claim_mode]}
+
+  def step(%{recovering: true} = request, {:claim_mode, :on}), do: {request, [:assess_claim]}
+
+  def step(%{recovering: true} = request, {:claim_mode, _mode}),
+    do: {request, [{:alternate_failed, :unexplained}]}
+
+  def step(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
+    do: {request, [{:alternate_failed, :explained}]}
+
+  def step(%{recovering: true} = request, {:claim_assessment, _assessment}),
+    do: {request, [{:alternate_failed, :unexplained}]}
+
+  def step(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
+  def step(request, {:claim_mode, _mode}), do: translate(request, false)
+
+  def step(request, {:claim_assessment, assessment}),
+    do: translate(request, assessment == :eligible_claim)
+
+  def step(request, {:range, :capability_refusal}),
+    do: {request, [{:fallback, :capability_refusal}]}
+
+  def step(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
+    do: follow(request, :claim)
+
+  def step(request, {:range, :range_limit}), do: {request, [:check_upstream_limit]}
+
+  def step(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
+    do: {request, [{:fallback, :plain}]}
+
+  def step(request, {:range, :not_range_limit}), do: follow(request, :terminal)
+  def step(request, {:upstream_limit, true}), do: {request, [{:fallback, :range_limit}]}
+  def step(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
+
+  def step(%{budget: budget} = request, {:clock, :claim, now_us}) do
+    case Budget.remaining_ms(budget, now_us) < 25 do
+      true -> {request, [{:claim_denied, :deadline_denied}]}
+      false -> {request, [:claim_peer]}
+    end
+  end
+
+  def step(request, {:null_result, true}), do: {request, [:alternate_null]}
+  def step(request, {:null_result, false}), do: {request, [:alternate_replaced]}
+  def step(request, {:missing, :ordinary}), do: {request, [:serve_success]}
+  def step(request, {:missing, {:declined, reason}}), do: {request, [{:decline_missing, reason}]}
+
+  def step(%{budget: %{extra_send: :spent}} = request, {:missing, :recover}),
+    do: {request, [{:decline_missing, :extra_send_spent}]}
+
+  def step(
+        %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
+        {:missing, :recover}
+      )
+      when count >= limit,
+      do: {request, [{:decline_missing, :dispatch_budget_denied}]}
+
+  def step(request, {:missing, :recover}), do: {request, [{:read_clock, :recovery}]}
+
+  def step(%{budget: budget} = request, {:clock, :recovery, now_us}) do
+    case Recovery.deadline_denied?(budget, now_us) do
+      true -> {request, [{:decline_missing, :deadline_denied}]}
+      false -> {%{request | budget: Recovery.reserve(budget), recovering: true}, [:recover]}
+    end
+  end
+
+  def step(request, {:missing_declined, :ok}), do: {request, [:finish_missing]}
+  def step(request, {:missing_declined, closed}), do: {request, [{:missing_closed, closed}]}
+  def step(request, {:original_held, true}), do: {request, [:serve_original]}
+  def step(request, {:original_held, false}), do: {request, [:abandon_original]}
+
+  def step(
+        %{budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit}} =
+          request,
+        :fallback_none
+      )
+      when count >= limit,
+      do:
+        {%{request | terminal_reason: :dispatch_budget_exhausted},
+         [{:fallback_ended, :recorded, :exhaust_dispatch}]}
+
+  def step(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
+    do: {request, [{:fallback_ended, :unrecorded, :walk_on}]}
+
+  def step(request, :fallback_none), do: {request, [:check_mixed_not_found]}
+
+  def step(request, {:mixed_not_found, true}),
+    do: {request, [{:fallback_ended, :recorded, :walk_on}]}
+
+  def step(request, {:mixed_not_found, false}),
+    do:
+      {%{request | terminal_reason: :providers_exhausted},
+       [{:fallback_ended, :unrecorded, :terminal}]}
+
+  defp transaction("eth_sendRawTransaction"), do: :raw
+  defp transaction("eth_sendRawTransactionSync"), do: :sync
+  defp transaction(_method), do: :none
+
+  # An error a send's routing policy kept from an earlier dispatch is retired once a later
+  # attempt may have reached its upstream.
+  defp retirement(true, ending) do
+    case Ending.authoritative_not_dispatched?(ending) do
+      true -> [:qualify]
+      false -> [:retire_dispatched_error, :qualify]
+    end
+  end
+
+  defp retirement(false, _ending), do: [:qualify]
+
+  defp qualification(:error), do: :policy_rejected
+  defp qualification(:retry), do: :policy_rejected
+  defp qualification(_disposition), do: :accepted
+
+  @evidence [:project_attempt, :gather_evidence, :mark_siblings]
+
+  # A shared circuit ignores request timeouts, because one says only that a provider was slower
+  # than this attempt's share of one request's budget. A timed-out attempt whose projection
+  # counts as a breaker failure asks for a probe instead.
+  defp probe(Ending.deadline(), :failure, _timed_out), do: [:request_probe | @evidence]
+  defp probe(Ending.transport_failure(), :failure, true), do: [:request_probe | @evidence]
+  defp probe(_ending, _effect, _timed_out), do: @evidence
+
+  # What the attempt does to the dispatch budget: a send proven never dispatched returns its
+  # reservation; a refusal that executed nothing is not counted against the limit. A replay-safe
+  # historical read answered with pruned state is asked about last.
+  defp budget_effect(
+         %{attempt: %{ending: ending}, budget: %{execution_safety: safety}} = request,
+         historical
+       ) do
+    cond do
+      Ending.authoritative_not_dispatched?(ending) -> :release
+      refused_method?(request) -> :exclude
+      quota_refusal?(request) -> :exclude
+      safety == :replay_safe and historical -> :pruned
+      true -> :keep
+    end
+  end
+
+  defp refused_method?(%{
+         transaction: :raw,
+         attempt: %{
+           ending: Ending.response(kind: :application_error, error_code: {:some, -32_601})
+         }
+       }),
+       do: true
+
+  defp refused_method?(_request), do: false
+
+  defp quota_refusal?(%{
+         budget: %{execution_safety: :raw_transaction_broadcast, classified_by: :registry},
+         attempt: %{
+           ending: Ending.response(kind: :application_error, error_category: {:some, :quota})
+         }
+       }),
+       do: true
+
+  defp quota_refusal?(_request), do: false
+
+  # A raw transaction send with no recognized answer may have broadcast it; whether it did is
+  # left to the rejection its error matched.
+  defp broadcast(%{transaction: :raw, attempt: %{ending: ending} = attempt} = request, refusal) do
+    cond do
+      Ending.authoritative_not_dispatched?(ending) -> commit(request, refusal)
+      match?(Ending.response(kind: :success), ending) -> commit(request, refusal)
+      match?(Ending.response(error_code: {:some, -32_601}), ending) -> commit(request, refusal)
+      true -> {%{request | attempt: %{attempt | refusal: refusal}}, [:read_rejection]}
+    end
+  end
+
+  defp broadcast(request, refusal), do: commit(request, refusal)
+
+  defp possible_broadcast(
+         %{possible_broadcasts: sends, attempt: %{identity: identity}} = request
+       ),
+       do: %{request | possible_broadcasts: sends ++ [identity]}
+
+  defp commit(
+         %{
+           budget: budget,
+           request_dispatch_certainty: held,
+           attempt: %{
+             identity: %{instance_id: instance_id, transport: transport},
+             budget_effect: effect,
+             certainty: certainty,
+             ending: ending
+           }
+         } = request,
+         refusal
+       ) do
+    request = %{
+      budget_outcome(request, refusal)
+      | budget: spend(effect, budget, instance_id, transport),
+        request_dispatch_certainty: strongest(held, certainty),
+        terminal_reason: nil
+    }
+
+    {request, [:commit_attempt | credential(ending, [:census, :check_missing])]}
+  end
+
+  defp spend(:release, budget, instance_id, transport),
+    do: Budget.release_dispatch(budget, instance_id, transport)
+
+  defp spend(:exclude, budget, _instance_id, _transport),
+    do: Budget.exclude_refused_dispatch(budget)
+
+  defp spend(:keep, budget, _instance_id, _transport), do: budget
+
+  defp credential(Ending.response(kind: :success), commands),
+    do: [:observe_credential_success | commands]
+
+  defp credential(_ending, commands), do: commands
+
+  defp budget_outcome(request, :answered), do: request
+
+  defp budget_outcome(
+         %{
+           attempt: %{identity: %{provider_id: provider_id, transport: transport}},
+           budget_refusals: refusals,
+           budget_retry_at_ms: retry_at_ms
+         } = request,
+         {:refused, delay, elapsed_ms}
+       ) do
+    refusal = %{
+      provider_id: provider_id,
+      transport: transport,
+      reason: :upstream_request_budget_exhausted,
+      retry_after_ms: delay
+    }
+
+    retry_at = elapsed_ms + delay
+
+    %{
+      request
+      | budget_refusals: refusals ++ [refusal],
+        budget_retry_at_ms: min(retry_at_ms || retry_at, retry_at)
+    }
+  end
+
+  defp budget_outcome(%{non_budget_attempts: count} = request, :other),
+    do: %{request | non_budget_attempts: count + 1}
+
+  defp strongest(left, right) do
+    case certainty_rank(right) > certainty_rank(left) do
+      true -> right
+      false -> left
+    end
+  end
+
+  defp certainty_rank(:not_dispatched), do: 0
+  defp certainty_rank(:indeterminate), do: 1
+  defp certainty_rank(:dispatched), do: 2
+
+  defp verdict(request) do
+    case indeterminate_send?(request) do
+      true -> follow(request, :indeterminate_send)
+      false -> determinate(request)
+    end
+  end
+
+  # A send that may not run again ends indeterminate once its attempt may have reached the
+  # upstream: a sync send that timed out, or any ambiguous failure of a send classified only by
+  # its signed bytes.
+  defp indeterminate_send?(
+         %{budget: %{classified_by: :signed_bytes}, attempt: %{ending: ending}} = request
+       ),
+       do: ambiguous_send?(ending) or sync_timeout?(request)
+
+  defp indeterminate_send?(request), do: sync_timeout?(request)
+
+  defp ambiguous_send?(Ending.invalid_response()), do: true
+
+  defp ambiguous_send?(
+         Ending.response(kind: :application_error, error_category: {:some, :ambiguous})
+       ),
+       do: true
+
+  defp ambiguous_send?(Ending.deadline(dispatch_certainty: certainty)),
+    do: certainty != :not_dispatched
+
+  defp ambiguous_send?(Ending.transport_failure(dispatch_certainty: certainty)),
+    do: certainty != :not_dispatched
+
+  defp ambiguous_send?(_ending), do: false
+
+  defp sync_timeout?(%{
+         transaction: :sync,
+         attempt: %{ending: Ending.deadline(dispatch_certainty: certainty)}
+       }),
+       do: certainty != :not_dispatched
+
+  defp sync_timeout?(%{
+         transaction: :sync,
+         attempt: %{
+           ending: Ending.transport_failure(dispatch_certainty: certainty),
+           timed_out: timed_out
+         }
+       }),
+       do: timed_out and certainty != :not_dispatched
+
+  defp sync_timeout?(_request), do: false
+
+  defp determinate(
+         %{
+           budget: %{classified_by: :default},
+           attempt: %{
+             ending: Ending.response(kind: :application_error, error_code: {:some, -32_601})
+           }
+         } = request
+       ),
+       do: follow(request, :method_unavailable)
+
+  defp determinate(%{attempt: %{disposition: :error}} = request),
+    do: follow(request, :success_rejected)
+
+  defp determinate(%{attempt: %{disposition: :ok, held: true}} = request),
+    do: {request, [:check_caller]}
+
+  defp determinate(%{attempt: %{disposition: :ok}} = request),
+    do: follow(request, {:serve, :open})
+
+  defp determinate(%{attempt: %{disposition: :retry, claim_peer: true}} = request),
+    do: follow(request, :peer_policy_rejected)
+
+  defp determinate(%{attempt: %{disposition: :retry}} = request),
+    do: follow(request, :policy_retry)
+
+  defp determinate(%{recovering: true} = request), do: {request, [:read_claim_mode]}
+
+  defp determinate(%{attempt: %{claim_peer: true}} = request),
+    do: follow(request, :peer_inconclusive)
+
+  defp determinate(request), do: {request, [:order_rest]}
+
+  defp translate(%{attempt: attempt} = request, eligible),
+    do: {%{request | attempt: %{attempt | claim_eligible: eligible}}, [:translate_range]}
+
+  defp follow(%{recovering: true} = request, {:serve, :open}), do: {request, [:check_null]}
+  defp follow(request, {:serve, :open}), do: {request, [:assess_missing]}
+
+  defp follow(%{budget: %{dispatch_count: count, dispatch_limit: limit}} = request, :claim)
+       when count >= limit,
+       do: {request, [{:claim_denied, :dispatch_budget_denied}]}
+
+  defp follow(request, :claim), do: {request, [{:read_clock, :claim}]}
+  defp follow(request, verdict), do: {request, [{:follow, verdict}]}
+
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
   defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]
 
@@ -786,220 +1033,6 @@ defmodule LassoCore.Request do
       asked -> asked
     end
   end
-
-  @typedoc "What the shell tells the request about an attempt that ended and what followed it."
-  @type walk_event ::
-          {:attempt_ended, Ending.t()}
-          | {:fallback_none, Ending.t()}
-          | {:missing, :ordinary | {:declined, atom()} | {:recover, integer(), term()}}
-          | :original_held
-          | :missing_declined
-
-  @typedoc "What the shell does next after an attempt."
-  @type walk_command ::
-          {:close, :caller_abandoned}
-          | :exhaust_dispatch
-          | {:bounded, atom()}
-          | {:follow, attempt_verdict() | {:range_terminal, term()}}
-          | :claim_peer
-          | {:claim_denied, :dispatch_budget_denied | :deadline_denied}
-          | {:fallback, :plain | {:range_limit, term()} | {:capability_refusal, term()}}
-          | {:fallback_ended, :recorded | :unrecorded, :exhaust_dispatch | :walk_on | :terminal}
-          | :alternate_null
-          | :alternate_replaced
-          | :assess_missing
-          | :serve_success
-          | {:recover, integer(), term()}
-          | {:decline_missing, atom()}
-          | :finish_missing
-          | {:missing_closed, :caller_abandoned | :deadline_exhausted}
-          | {:return_original, :alternate_failed | :alternate_unavailable}
-          | {:alternate_failed, :explained | :unexplained}
-          | :serve_original
-          | :abandon_original
-
-  @doc """
-  What the request does once an attempt has ended, through its fallback or claim and a served
-  or recovered answer: the request after `event` and what the shell does next.
-
-  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`) before a
-  declined recovery's answer is returned, `:now_us` when a claim or recovery is admitted against
-  the budget, `:caller_open?` before a held answer is returned, `:null_result?` for an
-  alternate's served answer, and the facts of `after_attempt/3`, `exhausted_fallback/3` and
-  `Recovery.denial/2`.
-  """
-  @spec step(t(), walk_event(), Facts.t()) :: {t(), walk_command()} | {:read, atom()}
-  def step(request, {:attempt_ended, ending}, facts) do
-    case after_attempt(request, ending, facts) do
-      {:read, _key} = asked -> asked
-      verdict -> follow(request, verdict, facts)
-    end
-  end
-
-  def step(request, {:fallback_none, ending}, facts) do
-    case exhausted_fallback(request, ending, facts) do
-      :dispatch_budget_exhausted ->
-        {%{request | terminal_reason: :dispatch_budget_exhausted},
-         {:fallback_ended, :recorded, :exhaust_dispatch}}
-
-      :walk_on ->
-        {request, {:fallback_ended, :unrecorded, :walk_on}}
-
-      :walk_on_recorded ->
-        {request, {:fallback_ended, :recorded, :walk_on}}
-
-      :providers_exhausted ->
-        {%{request | terminal_reason: :providers_exhausted},
-         {:fallback_ended, :unrecorded, :terminal}}
-
-      asked ->
-        asked
-    end
-  end
-
-  def step(request, {:missing, :ordinary}, _facts), do: {request, :serve_success}
-
-  def step(request, {:missing, {:declined, reason}}, _facts),
-    do: {request, {:decline_missing, reason}}
-
-  def step(%{budget: budget} = request, {:missing, {:recover, height, routes}}, facts) do
-    case Recovery.denial(budget, facts) do
-      :admitted ->
-        {%{request | budget: Recovery.reserve(budget), recovering: true},
-         {:recover, height, routes}}
-
-      :extra_send_spent ->
-        {request, {:decline_missing, :extra_send_spent}}
-
-      :dispatch_budget_denied ->
-        {request, {:decline_missing, :dispatch_budget_denied}}
-
-      :deadline_denied ->
-        {request, {:decline_missing, :deadline_denied}}
-
-      asked ->
-        asked
-    end
-  end
-
-  def step(request, :original_held, facts) do
-    case Facts.read(facts, :caller_open?) do
-      {:ok, true} -> {request, :serve_original}
-      {:ok, false} -> {request, :abandon_original}
-      asked -> asked
-    end
-  end
-
-  def step(request, :missing_declined, facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> {request, :finish_missing}
-      {:ok, :caller_abandoned} -> {request, {:missing_closed, :caller_abandoned}}
-      {:ok, :deadline_exhausted} -> {request, {:missing_closed, :deadline_exhausted}}
-      asked -> asked
-    end
-  end
-
-  defp follow(%{recovering: true} = request, {:serve, :open}, facts),
-    do: alternate_served(request, facts)
-
-  defp follow(request, {:serve, :open}, _facts), do: {request, :assess_missing}
-
-  defp follow(request, :alternate_failed, facts) do
-    case claim_eligible(facts) do
-      {:ok, true} -> {request, {:alternate_failed, :explained}}
-      {:ok, false} -> {request, {:alternate_failed, :unexplained}}
-      asked -> asked
-    end
-  end
-
-  defp follow(request, :claim, facts) do
-    case claim_admission(request, facts) do
-      :admitted -> {request, :claim_peer}
-      :dispatch_budget_denied -> {request, {:claim_denied, :dispatch_budget_denied}}
-      :deadline_denied -> {request, {:claim_denied, :deadline_denied}}
-      asked -> asked
-    end
-  end
-
-  defp follow(request, :range_terminal, %{range_translation: {:ok, range_error}}),
-    do: {request, {:follow, {:range_terminal, range_error}}}
-
-  defp follow(request, :range_fallback, %{range_translation: {:ok, range_error}}),
-    do: {request, {:fallback, {:range_limit, range_error}}}
-
-  defp follow(request, :capability_fallback, %{range_translation: {:capability_refusal, error}}),
-    do: {request, {:fallback, {:capability_refusal, error}}}
-
-  defp follow(request, :fallback, _facts), do: {request, {:fallback, :plain}}
-  defp follow(request, verdict, _facts), do: {request, {:follow, verdict}}
-
-  defp alternate_served(request, facts) do
-    case Facts.read(facts, :null_result?) do
-      {:ok, true} -> {request, :alternate_null}
-      {:ok, false} -> {request, :alternate_replaced}
-      asked -> asked
-    end
-  end
-
-  @doc """
-  The steps the shell performs once an attempt has ended, in order: retire an error a send's
-  routing policy kept, qualify the answer, report it to the breaker, request a probe, project
-  the attempt, read the evidence options the knowledge writers share, then mark siblings,
-  record knowledge, shadow and learning observations, commit the attempt to the request and
-  take the census. The request's verdict on the attempt comes after the last.
-  """
-  @spec attempt_steps() :: [attempt_step()]
-  def attempt_steps,
-    do: [
-      :retire_dispatched_error,
-      :qualify,
-      :breaker_report,
-      :probe_request,
-      :attempt_projection,
-      :evidence_options,
-      :sibling_mark,
-      :knowledge_record,
-      :shadow_observation,
-      :learning_observation,
-      :attempt_commit,
-      :census
-    ]
-
-  @doc """
-  Whether an attempt retires the error a send's routing policy kept from an earlier dispatch:
-  it does when the request holds one and the attempt may have reached its upstream.
-  """
-  @spec retires_dispatched_error?(boolean(), Ending.t()) :: boolean()
-  def retires_dispatched_error?(true, ending),
-    do: not Ending.authoritative_not_dispatched?(ending)
-
-  def retires_dispatched_error?(false, _ending), do: false
-
-  @doc """
-  How an attempt's answer counts as evidence, from the head policy's disposition of it: an
-  answer the policy rejected or retried counts as policy-rejected.
-  """
-  @spec qualification(:ok | :error | :retry | :continue) :: :accepted | :policy_rejected
-  def qualification(:error), do: :policy_rejected
-  def qualification(:retry), do: :policy_rejected
-  def qualification(_disposition), do: :accepted
-
-  @doc """
-  Whether an attempt asks for a probe of its upstream: a timed-out attempt whose projection
-  counts as a breaker failure does, because a shared circuit ignores request timeouts. Asks
-  for `:timed_out?` when a transport failure leaves it to decide.
-  """
-  @spec probe?(Ending.t(), atom(), Facts.t()) :: boolean() | {:read, :timed_out?}
-  def probe?(Ending.deadline(), :failure, _facts), do: true
-
-  def probe?(Ending.transport_failure(), :failure, facts) do
-    case Facts.read(facts, :timed_out?) do
-      {:ok, timed_out?} -> timed_out?
-      asked -> asked
-    end
-  end
-
-  def probe?(_ending, _breaker_effect, _facts), do: false
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 end

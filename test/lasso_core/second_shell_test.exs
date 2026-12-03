@@ -1,9 +1,8 @@
 defmodule LassoCore.SecondShellTest do
   @moduledoc """
   A second shell for the request core. It drives the request machine, `LassoCore.Request.step/2`,
-  and the rules after an attempt, `LassoCore.Request.step/3`, over a scripted fleet: it performs
-  each command against the script, answers each question from it, and reports what it found,
-  without deciding anything the core decides. Every upstream answer
+  over a scripted fleet: it performs each command against the script, answers each question
+  from it, and reports what it found, without deciding anything the core decides. Every upstream answer
   carries a capacity lease, which the shell holds and disposes of through `LassoCore.Leases`
   as each command directs.
 
@@ -368,6 +367,7 @@ defmodule LassoCore.SecondShellTest do
       last_error: nil,
       claim: nil,
       recovery: nil,
+      missing: [],
       original: nil,
       sends: [],
       leases: [],
@@ -390,17 +390,9 @@ defmodule LassoCore.SecondShellTest do
     run(%{shell | request: request, performed: Enum.reverse(commands, shell.performed)}, commands)
   end
 
-  defp run(shell, [:abandon_receipt | commands]), do: run(shell, commands)
+  # Every command before the last is an effect the script has no answer for.
   defp run(shell, [command]), do: perform(shell, command)
-
-  defp event(%{steps: steps} = shell, _event) when steps >= @max_steps,
-    do: finish(shell, {:error, :steps})
-
-  defp event(shell, event) do
-    shell = %{shell | steps: shell.steps + 1, now_us: shell.now_us + 1}
-    {request, command} = ask(&Request.step(shell.request, event, &1), &fact(&1, &2, shell))
-    perform(%{shell | request: request, performed: [command | shell.performed]}, command)
-  end
+  defp run(shell, [_effect | commands]), do: run(shell, commands)
 
   defp next(shell), do: observe(shell, {:next, openness(shell)})
 
@@ -467,8 +459,44 @@ defmodule LassoCore.SecondShellTest do
         request: Request.mark_attempted(shell.request, {:some, {shell.channel, :http}})
     }
 
-    event(shell, {:attempt_ended, ending(answer)})
+    observe(
+      shell,
+      {:attempted, ending(answer), certainty(answer), answer == :timeout,
+       upstream_of(shell, attempt).fallback?, shell.last_error != nil,
+       %{instance_id: shell.channel, transport: :http, provider_id: shell.channel}}
+    )
   end
+
+  defp perform(shell, :qualify), do: observe(shell, {:qualified, disposition(shell)})
+
+  defp perform(shell, {:qualify_projection, _qualification}),
+    do: observe(shell, {:projected, projection(shell.attempt.answer)})
+
+  defp perform(shell, :mark_siblings), do: observe(shell, {:siblings_marked, []})
+  defp perform(shell, :read_commit_facts), do: observe(shell, {:commit_facts, false, :answered})
+
+  defp perform(shell, :check_missing),
+    do:
+      observe(
+        shell,
+        {:settled, shell.recovery != nil or shell.claim != nil, shell.claim != nil}
+      )
+
+  defp perform(shell, :check_caller), do: observe(shell, {:caller, caller_alive?(shell)})
+  defp perform(shell, :order_rest), do: observe(shell, :rest_ordered)
+  defp perform(shell, :read_claim_mode), do: observe(shell, {:claim_mode, shell.claim_mode})
+
+  defp perform(shell, :assess_claim),
+    do: observe(shell, {:claim_assessment, upstream_of(shell, shell.attempt).claim})
+
+  defp perform(shell, :translate_range), do: observe(shell, {:range, :not_range_limit})
+  defp perform(shell, :check_upstream_limit), do: observe(shell, {:upstream_limit, false})
+  defp perform(shell, {:read_clock, purpose}), do: observe(shell, {:clock, purpose, shell.now_us})
+
+  defp perform(shell, :check_null),
+    do: observe(shell, {:null_result, shell.attempt.answer == :null})
+
+  defp perform(shell, :check_mixed_not_found), do: observe(shell, {:mixed_not_found, false})
 
   defp perform(shell, {:follow, verdict}), do: follow(shell, verdict)
 
@@ -489,7 +517,7 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, {:fallback, _kind}) do
     case shell.rest do
       [_next | _] -> next(%{failed(shell) | source: shell.rest, passed_over: []})
-      [] -> event(shell, {:fallback_none, ending(shell.attempt.answer)})
+      [] -> observe(shell, :fallback_none)
     end
   end
 
@@ -528,14 +556,16 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp perform(shell, :assess_missing) do
-    assessment = ask(&Recovery.assess/1, &recovery_fact(&1, &2, shell))
-    event(shell, {:missing, assessment})
+    case ask(&Recovery.assess/1, &recovery_fact(&1, &2, shell)) do
+      {:recover, _height, routes} -> observe(%{shell | missing: routes}, {:missing, :recover})
+      assessment -> observe(shell, {:missing, assessment})
+    end
   end
 
   defp perform(shell, :serve_success), do: serve(shell)
 
-  defp perform(shell, {:recover, _height, routes}) do
-    alternates = for {instance, :http} <- routes, instance in shell.rest, do: instance
+  defp perform(shell, :recover) do
+    alternates = for {instance, :http} <- shell.missing, instance in shell.rest, do: instance
 
     case alternates do
       [alternate | _] ->
@@ -546,7 +576,9 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  defp perform(shell, {:decline_missing, _reason}), do: event(shell, :missing_declined)
+  defp perform(shell, {:decline_missing, _reason}),
+    do: observe(shell, {:missing_declined, openness(shell)})
+
   defp perform(shell, :finish_missing), do: serve(shell)
 
   defp perform(shell, {:missing_closed, reason}),
@@ -628,7 +660,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp return_original(%{recovery: original} = shell) do
     shell = retire(%{shell | original: original}, :null_recovery_discarded)
-    event(%{shell | recovery: nil}, :original_held)
+    observe(%{shell | recovery: nil}, {:original_held, caller_alive?(shell)})
   end
 
   defp retire(%{last_error: nil} = shell, _reason), do: shell
@@ -727,29 +759,17 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  # What the shell reads when the core asks: the clock and caller, the script, and what the
-  # request holds.
-  defp fact(:request_open, _facts, shell), do: openness(shell)
-  defp fact(:now_us, _facts, shell), do: shell.now_us
-  defp fact(:caller_open?, _facts, shell), do: caller_alive?(shell)
-  defp fact(:sync_send?, _facts, _shell), do: false
-  defp fact(:timed_out?, _facts, shell), do: shell.attempt.answer == :timeout
+  # How the script's answer qualifies under the head policy, and what it does to a circuit.
+  defp disposition(%{attempt: %{answer: answer}} = shell) when answer in [:success, :null],
+    do: upstream_of(shell, shell.attempt).head_decision
 
-  defp fact(:head_decision, _facts, %{attempt: %{answer: answer}} = shell)
-       when answer in [:success, :null],
-       do: upstream_of(shell, shell.attempt).head_decision
+  defp disposition(_shell), do: :continue
 
-  defp fact(:head_decision, _facts, _shell), do: :continue
-  defp fact(:answer_held?, _facts, shell), do: shell.recovery != nil or shell.claim != nil
-  defp fact(:claim_peer?, _facts, shell), do: shell.claim != nil
-  defp fact(:ordered_rest, _facts, shell), do: shell.rest
-  defp fact(:claim_mode, _facts, shell), do: shell.claim_mode
-  defp fact(:claim_assessment, _facts, shell), do: upstream_of(shell, shell.attempt).claim
-  defp fact(:range_translation, _facts, _shell), do: :not_range_limit
-  defp fact(:upstream_limit?, _facts, _shell), do: false
-  defp fact(:fallback_eligible?, _facts, shell), do: upstream_of(shell, shell.attempt).fallback?
-  defp fact(:mixed_method_not_found?, _facts, _shell), do: false
-  defp fact(:null_result?, _facts, shell), do: shell.attempt.answer == :null
+  defp projection(answer) when answer in [:success, :null], do: :success
+  defp projection(_answer), do: :failure
+
+  defp certainty(:timeout), do: :indeterminate
+  defp certainty(_answer), do: :dispatched
 
   defp recovery_fact(:origin, _facts, _shell), do: :client
   defp recovery_fact(:head_policy?, _facts, _shell), do: false

@@ -200,7 +200,7 @@ defmodule LassoCore.Recovery do
   def denial(budget, facts) do
     case Facts.read(facts, :now_us) do
       {:ok, now} ->
-        case Budget.remaining_ms(budget, now) < @minimum_alternate_ms + @return_margin_ms do
+        case deadline_denied?(budget, now) do
           true -> :deadline_denied
           false -> :admitted
         end
@@ -209,6 +209,14 @@ defmodule LassoCore.Recovery do
         asked
     end
   end
+
+  @doc """
+  Whether less than an alternate's minimum and the return margin is left at `now_us`, the time
+  since the request's start.
+  """
+  @spec deadline_denied?(Budget.t(), integer()) :: boolean()
+  def deadline_denied?(budget, now_us),
+    do: Budget.remaining_ms(budget, now_us) < @minimum_alternate_ms + @return_margin_ms
 
   @doc "Spends the extra send and keeps the return margin inside the request's deadline."
   @spec reserve(Budget.t()) :: Budget.t()

@@ -621,6 +621,14 @@ defmodule Lasso.Test.Differential.Recorder do
   defp view({Lasso.Core.Support.ClaimAudit = m, :census = f, [outcome, ctx, channel]}),
     do: {m, f, [outcome, Map.take(ctx, [:method]), channel]}
 
+  # A build whose request machine commits the attempt hands the shell its outcome and qualified
+  # projection; the recording names the route's instance as a build without the machine does.
+  defp view(
+         {Lasso.RPC.RequestPipeline = m, :commit_attempt_context = f,
+          [_ctx, channel, %{fact: _} = outcome, _projection]}
+       ),
+       do: {m, f, [channel, channel.instance_id, outcome]}
+
   defp view({Lasso.RPC.RequestPipeline = m, :commit_attempt_context = f, [_ctx | rest]}),
     do: {m, f, rest}
 

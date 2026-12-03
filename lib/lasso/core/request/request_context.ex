@@ -662,11 +662,6 @@ defmodule Lasso.RPC.RequestContext do
     %{ctx | terminal_attempt_fact: fact, terminal_attempt_channel: channel_identity(channel)}
   end
 
-  @doc "Records a send that may have broadcast a signed transaction without saying so."
-  @spec record_possible_broadcast(t(), Channel.t()) :: t()
-  def record_possible_broadcast(%__MODULE__{} = ctx, %Channel{} = channel),
-    do: update_request(ctx, &Request.record_possible_broadcast(&1, channel_identity(channel)))
-
   @doc """
   Names the latest upstream response and its profile as the public answer, leaving the request's own
   counters untouched. A response whose dispatch count disagrees with the request cannot be a
@@ -798,7 +793,9 @@ defmodule Lasso.RPC.RequestContext do
     {result_type, result_size}
   end
 
-  defp channel_identity(channel) do
+  @doc "The identity of the route a channel sends on, as the request records it."
+  @spec channel_identity(Channel.t()) :: Request.route_identity()
+  def channel_identity(channel) do
     %{
       profile: BoundedIdentifier.encode(channel.profile),
       provider_id: BoundedIdentifier.encode(channel.provider_id),
