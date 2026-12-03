@@ -3,7 +3,9 @@ defmodule Lasso.Test.Differential.Recorder do
   Records what one build does with each client request, without touching its code.
 
   Erlang call tracing watches the request entry point, capacity leases, every observation
-  writer and each step that commits an attempt to its request. A request session is the
+  writer, each step that commits an attempt to its request, each half-open admission a request
+  gives back unused and the warning it logs when it skips a route whose chain identity is
+  quarantined. A request session is the
   outermost `RequestPipeline.execute_owned/5` call in one process, whether a client or the
   system made it. The session owns that process from then until the process starts another session,
   and every process it spawns, so effects completed on a worker or by the caller after the
@@ -53,8 +55,14 @@ defmodule Lasso.Test.Differential.Recorder do
     {Lasso.Core.Transport.UpstreamAdmission, :release, 2},
     {Lasso.RPC.Selection.SiblingLast, :mark, 4},
     {Lasso.RPC.ProviderKnowledge.Decision, :observe, 3},
-    {Lasso.Core.Support.ClaimAudit, :census, 3}
+    {Lasso.Core.Support.ClaimAudit, :census, 3},
+    {Lasso.Core.Support.CircuitBreaker, :abandon_unclaimed, 2}
   ]
+
+  # The warning a request logs when it skips a route whose chain identity is quarantined, which
+  # it must log only after giving back the route's half-open admission.
+  @identity_warning {Logger, :__do_log__, 4}
+  @identity_message "HTTP provider chain identity rejected, skipping"
 
   # Private steps of the pipeline, traced locally.
   @steps [{Lasso.RPC.RequestPipeline, :commit_attempt_context, 4}]
@@ -94,7 +102,14 @@ defmodule Lasso.Test.Differential.Recorder do
   def trace_points,
     do:
       Enum.uniq(
-        [@entry, @wire, @test_start, @acquire, @telemetry | @routes ++ @writers] ++
+        [
+          @entry,
+          @wire,
+          @test_start,
+          @acquire,
+          @telemetry,
+          @identity_warning | @routes ++ @writers
+        ] ++
           @steps ++ @returns
       )
 
@@ -229,6 +244,10 @@ defmodule Lasso.Test.Differential.Recorder do
     if machine?(), do: :erlang.trace_pattern(@machine, [{:_, [], [{:return_trace}]}], [:global])
 
     :erlang.trace_pattern(@telemetry, [{[[:lasso | :_], :_, :_], [], []}], [:global])
+
+    :erlang.trace_pattern(@identity_warning, [{[:_, @identity_message, :_, :_], [], []}], [
+      :global
+    ])
 
     :erlang.trace(:all, true, [
       :call,
@@ -631,6 +650,12 @@ defmodule Lasso.Test.Differential.Recorder do
 
   defp view({Lasso.RPC.RequestPipeline = m, :commit_attempt_context = f, [_ctx | rest]}),
     do: {m, f, rest}
+
+  defp view({Lasso.Core.Support.CircuitBreaker = m, :abandon_unclaimed = f, [receipt, _pid]}),
+    do: {m, f, [receipt.breaker_id, receipt.kind]}
+
+  defp view({Logger, :__do_log__, [level, message, _location, _metadata]}),
+    do: {Logger, :log, [level, message]}
 
   defp view(call), do: call
 
