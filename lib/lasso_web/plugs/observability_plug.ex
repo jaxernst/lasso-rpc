@@ -55,6 +55,22 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
   end
 
   @doc """
+  Lists each batch entry's metadata in response order when headers were requested, with `nil`
+  for an entry Lasso answered without a request context, such as an invalid entry.
+  """
+  def inject_batch_metadata(%{assigns: %{include_meta: :headers}} = conn, contexts) do
+    case for %RequestContext{request_id: id} <- contexts, do: id do
+      [] ->
+        conn
+
+      request_ids ->
+        put_metadata_headers(conn, request_ids, Enum.map(contexts, &batch_entry_metadata/1))
+    end
+  end
+
+  def inject_batch_metadata(conn, _contexts), do: conn
+
+  @doc """
   Enriches a JSON-RPC response map with lasso_meta field.
 
   Used when include_meta=body is requested.
@@ -90,22 +106,21 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
     end
   end
 
-  defp inject_metadata_headers(conn, request_context) do
-    # Always include request ID
-    conn = put_resp_header(conn, "x-lasso-request-id", request_context.request_id)
+  defp inject_metadata_headers(conn, request_context),
+    do: put_metadata_headers(conn, [request_context.request_id], build_metadata(request_context))
 
-    # Try to encode full metadata
-    metadata = build_metadata(request_context)
+  # The request ID header survives metadata too large to encode.
+  defp put_metadata_headers(conn, request_ids, metadata) do
+    conn = put_resp_header(conn, "x-lasso-request-id", Enum.join(request_ids, ", "))
 
     case Lasso.RPC.Observability.encode_metadata_for_header(metadata) do
-      {:ok, encoded} ->
-        put_resp_header(conn, "x-lasso-meta", encoded)
-
-      {:error, :too_large} ->
-        # Metadata too large, just include request_id
-        conn
+      {:ok, encoded} -> put_resp_header(conn, "x-lasso-meta", encoded)
+      {:error, :too_large} -> conn
     end
   end
+
+  defp batch_entry_metadata(%RequestContext{} = context), do: build_metadata(context)
+  defp batch_entry_metadata(nil), do: nil
 
   defp build_metadata(request_context) do
     Lasso.RPC.Observability.build_client_metadata(request_context)

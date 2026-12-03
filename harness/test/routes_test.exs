@@ -7,6 +7,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
   @moduletag feature: ["core-routing-15"]
   @unavailable {:status, 503, [], "Service Unavailable"}
   @refusal {:error, -32_601, "method not found"}
+  @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111180c0"
 
   test "an only route sends logs to its provider alone while other reads stay in the pool" do
     world(~w(own paid), fn tenant, %{"paid" => paid} = fleets ->
@@ -277,6 +278,35 @@ defmodule Lasso.Test.Harness.RoutesTest do
       assert Enum.sort_by(response, & &1["id"]) |> Enum.map(& &1["result"]) == [[], "0x02"]
       assert reached(fleets, before, "eth_getLogs") == ["paid"]
       assert reached(fleets, before, "eth_call") == ["own"]
+    end)
+  end
+
+  test "each batch entry reports the route it took" do
+    world(~w(node relay), fn tenant, %{"relay" => relay} = fleets ->
+      route!(tenant, fleets, %{"sends" => %{"only" => ["relay"]}}, ["relay"])
+      hash = "0x" <> String.duplicate("ab", 32)
+      Fleet.script(relay, "eth_sendRawTransaction", [], {:answer, hash})
+      sends = %{"key" => "sends", "mode" => "only", "providers" => ["relay"]}
+      entries = [{"eth_getBalance", balance()}, {"eth_sendRawTransaction", [@raw]}]
+
+      {_headers, [read, send]} = batch_response(tenant, entries, "body")
+      assert {read["id"], read["result"]} == {0, "0x10"}
+      assert {send["id"], send["result"]} == {1, hash}
+      assert served(read["lasso_meta"]) == {"node", nil}
+      assert served(send["lasso_meta"]) == {"relay", sends}
+
+      {headers, [_read, _send]} = batch_response(tenant, entries, "headers")
+
+      meta =
+        headers
+        |> header!("x-lasso-meta")
+        |> Base.url_decode64!(padding: false)
+        |> Jason.decode!()
+
+      assert Enum.map(meta, &served/1) == [{"node", nil}, {"relay", sends}]
+
+      assert header!(headers, "x-lasso-request-id") ==
+               Enum.map_join(meta, ", ", & &1["request_id"])
     end)
   end
 
@@ -671,7 +701,9 @@ defmodule Lasso.Test.Harness.RoutesTest do
     end
   end
 
-  defp batch(tenant, entries) do
+  defp batch(tenant, entries), do: tenant |> batch_response(entries, "none") |> elem(1)
+
+  defp batch_response(tenant, entries, include_meta) do
     body =
       for {{method, params}, id} <- Enum.with_index(entries),
           do: %{jsonrpc: "2.0", id: id, method: method, params: params}
@@ -679,14 +711,17 @@ defmodule Lasso.Test.Harness.RoutesTest do
     {:ok, response} =
       Finch.build(
         :post,
-        tenant.rpc_url,
+        tenant.rpc_url <> "?include_meta=" <> include_meta,
         [{"content-type", "application/json"}],
         Jason.encode!(body)
       )
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
-    Jason.decode!(response.body)
+    {response.headers, Jason.decode!(response.body)}
   end
+
+  defp header!(headers, name), do: headers |> List.keyfind!(name, 0) |> elem(1)
+  defp served(meta), do: {meta["selected_provider"]["id"], meta["route"]}
 
   defp cursors(fleets), do: Enum.map(fleets.ordered, &length(Fleet.drain(&1)))
 
