@@ -139,13 +139,14 @@ defmodule LeafParity.Cases do
     do: Process.put(:leaf_events, [{event, measurements, metadata} | Process.get(:leaf_events)])
 
   # The branch keeps the budget and decision fields in the context's decision state; they are
-  # compared where the leaf base keeps them. The branch's lease ledger is left out: the leaf base
-  # has none, and the differential records every release it performs.
+  # compared where the leaf base keeps them. The machine's control state is left out by name,
+  # and any other field fails the recording. The branch's lease ledger is left out: the leaf
+  # base has none, and the differential records every release it performs.
   defp normalize(%{__struct__: RequestContext, request: request, started_at_us: start} = ctx) do
     {budget, decisions} =
       case request do
-        %{budget: budget} = request -> {budget, Map.delete(request, :budget)}
-        nil -> {nil, Map.delete(LassoCore.Request.new(nil), :budget)}
+        %{budget: budget} -> {budget, decisions(request)}
+        nil -> {nil, decisions(LassoCore.Request.new(nil))}
       end
 
     decisions =
@@ -167,6 +168,19 @@ defmodule LeafParity.Cases do
     |> Map.merge(decisions)
     |> Map.put(:execution_envelope, envelope)
     |> normalize()
+  end
+
+  defp decisions(request) do
+    compared = Lasso.Test.Differential.Encode.decision_fields()
+    machine = Lasso.Test.Differential.Encode.machine_fields()
+
+    case Map.keys(request) -- [:budget | compared ++ machine] do
+      [] ->
+        Map.take(request, compared)
+
+      unlisted ->
+        raise "request fields #{inspect(unlisted)} are neither compared nor machine-only"
+    end
   end
 
   # An envelope's nonce is drawn per build; references and processes differ per VM.
@@ -1386,7 +1400,9 @@ defmodule LeafParity.Cases do
   # an accepted head's age, a transaction provider's retry advice and where a protocol ending
   # meets the attempt deadline, each at and around its boundaries.
   defp boundary_cases do
-    timeouts = %{connect_failure: 1_000, auth_error: 10_000}
+    # An operator's breaker settings reach both transports, so a connect failure's recovery
+    # timeout may sit above the default.
+    timeouts = [%{connect_failure: 1_000, auth_error: 10_000}, %{connect_failure: 2_000}]
 
     categories = [
       :connect_failure,
@@ -1413,14 +1429,15 @@ defmodule LeafParity.Cases do
       for error <- errors,
           opens <- [1, 2, 3, 4, 5, 6],
           max <- [30_000, 60_000],
-          do: {error, error.category, opens, max}
+          timeouts <- timeouts,
+          do: {error, error.category, opens, max, timeouts}
 
     seconds = [0, 1, 999, 1_000, 1_001, 1_999, 2_000, 59_999, 60_000, 60_001]
     now = 1_700_000_000_000
 
     [
       {{CircuitBreaker, :leaf_reopen_delay, 6}, reopenings,
-       fn {e, c, o, m} -> CircuitBreaker.leaf_reopen_delay(e, c, o, timeouts, 1_000, m) end},
+       fn {e, c, o, m, t} -> CircuitBreaker.leaf_reopen_delay(e, c, o, t, 1_000, m) end},
       {{CircuitBreaker, :leaf_add_jitter, 2},
        for(
          delay <- [0, 1, 19, 20, 21, 39, 40, 1_000, 4_000, 60_000],

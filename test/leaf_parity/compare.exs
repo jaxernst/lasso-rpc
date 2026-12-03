@@ -24,9 +24,9 @@ differing =
       if length(head_results) != length(base_results) do
         [{:input_count, length(base_results), length(head_results)}]
       else
-        for {{input, left}, {_input, right}} <- Enum.zip(base_results, head_results),
-            left !== right,
-            do: {input, left, right}
+        for {{input, left}, {head_input, right}} <- Enum.zip(base_results, head_results),
+            input !== head_input or left !== right,
+            do: {input, left, if(input === head_input, do: right, else: {:input, head_input})}
       end
 
     {module, name, arity} = key

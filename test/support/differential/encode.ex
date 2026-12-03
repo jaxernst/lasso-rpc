@@ -61,6 +61,19 @@ defmodule Lasso.Test.Differential.Encode do
                       refused_vendor_groups terminal_reason request_dispatch_certainty
                       bypass_param_limits)a
 
+  # The request machine's control state, which a build without the machine holds in the shell or
+  # not at all: whether a provider is pinned, whether a missing answer is being recovered, the
+  # kind of transaction the method sends, what the latest attempt established, and the command
+  # the request waits on. Replay checks these; a request field in neither list fails the
+  # recording, so a new field is compared or named here before it can pass.
+  @machine_fields ~w(pin recovering transaction attempt awaiting)a
+
+  @doc "The request fields a recording compares."
+  def decision_fields, do: @decision_fields
+
+  @doc "The request machine's control state, which no recording compares."
+  def machine_fields, do: @machine_fields
+
   @counter_fields Map.merge(
                     %{
                       epoch: :epoch,
@@ -549,16 +562,24 @@ defmodule Lasso.Test.Differential.Encode do
   # record, whose budget carries neither the request's identifier nor its start, which the
   # context states once. A context's lease ledger is left out: a build may keep none, and every
   # lease it holds is recorded as its own grant, transfer and release. A decision record also
-  # keeps the request machine's control state, such as whether a provider is pinned, which a
-  # build without the machine holds elsewhere; the record keeps only the decision fields.
+  # keeps the request machine's control state, which the record leaves out by name.
   defp context_record(ctx),
     do: ctx |> Map.from_struct() |> Map.delete(:leases) |> decision_record()
 
-  defp decision_record(%{request: %{budget: budget} = request} = fields),
-    do: %{
-      fields
-      | request: request |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(budget))
-    }
+  defp decision_record(%{request: %{budget: budget} = request} = fields) do
+    case Map.keys(request) -- [:budget | @decision_fields ++ @machine_fields] do
+      [] ->
+        %{
+          fields
+          | request:
+              request |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(budget))
+        }
+
+      unlisted ->
+        raise ArgumentError,
+              "request fields #{inspect(unlisted)} are neither compared nor machine-only"
+    end
+  end
 
   defp decision_record(%{execution_envelope: envelope} = fields) do
     fields
