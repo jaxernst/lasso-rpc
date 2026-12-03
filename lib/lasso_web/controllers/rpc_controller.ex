@@ -503,11 +503,9 @@ defmodule LassoWeb.RPCController do
   defp bounded_batch_reason(_reason), do: :owner_failed
 
   defp send_batch_response(conn, responses) do
-    try do
-      write_batch(conn, responses, conn.assigns[:include_meta])
-    after
-      Enum.each(responses, &release_response_capacity(&1.response, :batch_sent))
-    end
+    write_batch(conn, responses, conn.assigns[:include_meta])
+  after
+    Enum.each(responses, &release_response_capacity(&1.response, :batch_sent))
   end
 
   defp write_batch(conn, responses, :body) do
