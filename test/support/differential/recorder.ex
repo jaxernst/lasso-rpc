@@ -2,20 +2,21 @@ defmodule Lasso.Test.Differential.Recorder do
   @moduledoc """
   Records what one build does with each client request, without touching its code.
 
-  Erlang call tracing watches the request entry point, capacity leases and every observation
-  writer. A request session is the outermost `RequestPipeline.execute_owned/5` call in one
-  process. The session owns that process from then until the process starts another session,
+  Erlang call tracing watches the request entry point, capacity leases, every observation
+  writer and each step that commits an attempt to its request. A request session is the
+  outermost `RequestPipeline.execute_owned/5` call in one process, whether a client or the
+  system made it. The session owns that process from then until the process starts another session,
   and every process it spawns, so effects completed on a worker or by the caller after the
   pipeline returns stay with their request. Each session keeps one ledger, ordered by the
   runtime's strictly monotonic trace timestamps and kept as one stream per process: writer calls with their arguments, telemetry
   with measurements and metadata, lease grants, transfers and releases, and every physical
-  arrival at a fake upstream with its parameters. Arrivals no client request sent, such as
-  probes and head polls, are kept per test. The test clients report what the caller actually
-  received.
+  arrival at a fake upstream with its parameters. Arrivals no request sent, such as probes and
+  head polls, are kept per test. The test clients report what the caller actually received,
+  and each client call is claimed by the session it started; calls no session claims are kept
+  per test.
 
   Values are encoded when the event is handled, so a fake upstream's name, a profile and an
-  instance are resolved while the fixture that owns them is alive. Background work that is not
-  a client request is not recorded.
+  instance are resolved while the fixture that owns them is alive.
   """
   use GenServer
 
@@ -42,7 +43,19 @@ defmodule Lasso.Test.Differential.Recorder do
     {Lasso.RPC.Selection.Exhaustion, :log_failure, 3},
     {Lasso.RPC.RequestProjection, :record_and_enqueue, 7},
     {Lasso.Core.Transport.UpstreamAdmission, :transfer, 2},
-    {Lasso.Core.Transport.UpstreamAdmission, :release, 2}
+    {Lasso.Core.Transport.UpstreamAdmission, :release, 2},
+    {Lasso.RPC.Selection.SiblingLast, :mark, 4},
+    {Lasso.RPC.ProviderKnowledge.Decision, :observe, 3},
+    {Lasso.Core.Support.ClaimAudit, :census, 3}
+  ]
+
+  # Private steps of the pipeline, traced locally.
+  @steps [{Lasso.RPC.RequestPipeline, :commit_attempt_context, 4}]
+
+  # Calls whose result the recording keeps, through `returned/2`.
+  @returns [
+    {Lasso.RPC.Selection.SiblingLast, :mark, 4},
+    {Lasso.RPC.HeadPolicy, :accept, 3}
   ]
 
   @exhaustion_reads [
@@ -67,7 +80,12 @@ defmodule Lasso.Test.Differential.Recorder do
   @optional [{Lasso.RPC.Selection.Exhaustion, :log_failure, 3}]
 
   @doc "Every traced function; a recording in which one never ran is not evidence."
-  def trace_points, do: [@entry, @wire, @test_start, @acquire, @telemetry | @routes ++ @writers]
+  def trace_points,
+    do:
+      Enum.uniq(
+        [@entry, @wire, @test_start, @acquire, @telemetry | @routes ++ @writers] ++
+          @steps ++ @returns
+      )
 
   @doc "Traced functions a recording must reach."
   def required_trace_points, do: trace_points() -- @optional
@@ -93,9 +111,23 @@ defmodule Lasso.Test.Differential.Recorder do
   @doc "Notes a profile a fixture created."
   def profile(slug), do: cast({:profile, slug})
 
-  @doc "Notes one physical arrival at a fake upstream and what it was scripted to do."
-  def arrival(name, transport, request, action),
-    do: cast({:arrival, name, transport, request, action, stamp()})
+  @doc """
+  Notes one physical arrival at a fake upstream and what it was scripted to do, once every
+  trace message the send produced has reached the recorder, so the arrival finds its request.
+  """
+  def arrival(name, transport, request, action) do
+    stamp = stamp()
+
+    if attached?() do
+      ref = :erlang.trace_delivered(:all)
+
+      receive do
+        {:trace_delivered, :all, ^ref} -> :ok
+      end
+    end
+
+    cast({:arrival, name, transport, request, action, stamp})
+  end
 
   @doc "Notes a client request before it is sent."
   def client(id, ingress, method, params, target),
@@ -107,7 +139,7 @@ defmodule Lasso.Test.Differential.Recorder do
   @doc "Records a value a test computed, compared in order within the test."
   def value(term), do: cast({:value, term})
 
-  @doc "Counts a named fixture event, such as a slowed writer actually delaying a request."
+  @doc "Counts a named fixture event in the running test, such as a slowed writer's delay passing."
   def note(name), do: cast({:note, name})
 
   @doc """
@@ -180,6 +212,8 @@ defmodule Lasso.Test.Differential.Recorder do
     :erlang.trace_pattern(@instance, [{:_, [], [{:return_trace}]}], [:local])
 
     for mfa <- [@wire | @routes ++ @writers], do: :erlang.trace_pattern(mfa, true, [:global])
+    for mfa <- @steps, do: :erlang.trace_pattern(mfa, true, [:local])
+    for mfa <- @returns, do: :erlang.trace_pattern(mfa, [{:_, [], [{:return_trace}]}], [:global])
 
     :erlang.trace_pattern(@telemetry, [{[[:lasso | :_], :_, :_], [], []}], [:global])
 
@@ -233,17 +267,20 @@ defmodule Lasso.Test.Differential.Recorder do
   end
 
   def handle_call(:collect, _from, state) do
-    sessions =
+    {sessions, claims} =
       state.sessions
       |> Map.values()
-      |> Enum.filter(& &1.client?)
-      |> Enum.map(&Encode.finish(&1, state.clients))
+      |> Enum.map_reduce(%{}, fn session, claims ->
+        {client, finished} = Encode.finish(session, state.clients)
+        {finished, if(client, do: Map.update(claims, client, 1, &(&1 + 1)), else: claims)}
+      end)
 
     recording = %{
       build: System.get_env("LASSO_DIFF_BUILD"),
       port: System.get_env("PORT"),
       labels: state.labels,
       sessions: Enum.group_by(sessions, & &1.label, &Map.delete(&1, :label)),
+      unclaimed: unclaimed(state.clients, claims),
       values: Map.new(state.values, fn {label, values} -> {label, Enum.reverse(values)} end),
       background:
         Map.new(state.background, fn {label, arrivals} -> {label, Enum.sort(arrivals)} end),
@@ -372,6 +409,16 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | derivations: derivations, names: Encode.instance(s.names, instance, config)}}
   end
 
+  def handle_info({:trace_ts, pid, :return_from, mfa, result, ts}, s) when mfa in @returns do
+    case Map.fetch(s.owners, pid) do
+      {:ok, id} ->
+        {:noreply, update(s, id, &Encode.event(&1, pid, returned(mfa, result), ts, s.names))}
+
+      :error ->
+        {:noreply, s}
+    end
+  end
+
   def handle_info({:trace_ts, pid, :call, {_module, _function, _args} = call, ts}, s) do
     {_module, _function, args} = mfa = view(call)
     s = s |> hit(mfa) |> note_channels(args)
@@ -399,7 +446,7 @@ defmodule Lasso.Test.Differential.Recorder do
 
       :error ->
         arrival =
-          Encode.term({name, transport, request["method"], request["params"], action}, s.names)
+          Encode.payload({name, transport, request["method"], request["params"], action}, s.names)
 
         {:noreply,
          %{s | background: Map.update(s.background, s.label, [arrival], &[arrival | &1])}}
@@ -412,12 +459,13 @@ defmodule Lasso.Test.Differential.Recorder do
       pid: pid,
       ingress: ingress,
       method: method,
-      params: Encode.term(params, s.names),
-      target: Encode.term(target, s.names),
+      params: Encode.payload(params, s.names),
+      target: Encode.payload(target, s.names),
       output: :none,
       stamp: stamp
     }
 
+    client = Map.put(client, :index, s.clients |> Map.get(id, []) |> length())
     {:noreply, %{s | clients: Map.update(s.clients, id, [client], &(&1 ++ [client]))}}
   end
 
@@ -427,8 +475,11 @@ defmodule Lasso.Test.Differential.Recorder do
     clients =
       Map.update(s.clients, id, [], fn calls ->
         case Enum.split_while(calls, &(&1.output != :none or &1.label != s.label)) do
-          {done, [call | rest]} -> done ++ [%{call | output: Encode.term(output, s.names)} | rest]
-          {done, []} -> done
+          {done, [call | rest]} ->
+            done ++ [%{call | output: Encode.payload(output, s.names)} | rest]
+
+          {done, []} ->
+            done
         end
       end)
 
@@ -439,7 +490,14 @@ defmodule Lasso.Test.Differential.Recorder do
     do: {:noreply, %{s | values: Map.update(s.values, s.label, [term], &[term | &1])}}
 
   def handle_info({:note, name}, s),
-    do: {:noreply, %{s | notes: Map.update(s.notes, name, 1, &(&1 + 1))}}
+    do:
+      {:noreply,
+       update_in(
+         s.notes,
+         &Map.update(&1, s.label, %{name => 1}, fn notes ->
+           Map.update(notes, name, 1, fn n -> n + 1 end)
+         end)
+       )}
 
   def handle_info(_message, s), do: {:noreply, s}
 
@@ -489,7 +547,41 @@ defmodule Lasso.Test.Differential.Recorder do
   defp view({Lasso.RPC.Selection.Exhaustion = m, f, [ctx | rest]}),
     do: {m, f, [Map.take(ctx, @exhaustion_reads) | rest]}
 
+  defp view({Lasso.RPC.Selection.SiblingLast = m, :mark = f, [ctx | rest]}),
+    do: {m, f, [refused_groups(ctx) | rest]}
+
+  defp view({Lasso.Core.Support.ClaimAudit = m, :census = f, [outcome, ctx, channel]}),
+    do: {m, f, [outcome, Map.take(ctx, [:method]), channel]}
+
+  defp view({Lasso.RPC.RequestPipeline = m, :commit_attempt_context = f, [_ctx | rest]}),
+    do: {m, f, rest}
+
   defp view(call), do: call
+
+  defp returned({Lasso.RPC.Selection.SiblingLast = m, :mark = f, 4}, ctx),
+    do: {:returned, m, f, refused_groups(ctx)}
+
+  defp returned({Lasso.RPC.HeadPolicy = m, :accept = f, 3}, result),
+    do: {:returned, m, f, elem(result, 0)}
+
+  # Vendor groups a failed attempt marked as refused, which the context keeps in its own field
+  # or in its decision state.
+  defp refused_groups(%{request: %{refused_vendor_groups: groups}}), do: groups
+  defp refused_groups(%{refused_vendor_groups: groups}), do: groups
+
+  defp unclaimed(clients, claims) do
+    for {id, calls} <- clients,
+        call <- calls,
+        Map.get(claims, {id, call.index}, 0) != 1,
+        reduce: %{} do
+      acc ->
+        entry =
+          {call.ingress, call.target, call.method, call.params, call.output,
+           claims: Map.get(claims, {id, call.index}, 0)}
+
+        Map.update(acc, call.label, [entry], &Enum.sort([entry | &1]))
+    end
+  end
 
   defp nonce(%{request: %{budget: budget}}), do: budget.execution_nonce
   defp nonce(ctx), do: ctx.execution_envelope.execution_nonce

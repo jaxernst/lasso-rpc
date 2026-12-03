@@ -2,25 +2,31 @@ defmodule Lasso.Test.Differential.Encode do
   @moduledoc """
   Encodes recorded values into terms two builds must agree on exactly.
 
-  Every field is kept, with three kinds of value renamed rather than compared raw, because no
-  two runs share them:
+  Every field is kept. A value is read in one of two scopes, and only Lasso's own structures
+  rename what no two runs share:
 
-    * readings of a clock (`@clock_fields`, under an atom or a string key) are dropped, and
-      retry advice Lasso computes from its own clock, such as how long until a request budget
-      refills, is named `:clock_reading` above its floor of 1 ms, which an answer reaches only
-      once that time has passed;
-    * runtime counters (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded
-      in base64, as in attempt and wire identifiers) are named by the order the session first
-      saw each value, so equal stays equal and different stays different;
-    * identifiers a fixture creates are named by the fixture: a fake upstream by its name
-      without the unique suffix the test gave it, its URLs and instances by that name, a
-      profile by the order the test opened it in, and a reading of the fixture's own clock
-      as `:fixture_clock`. An upstream's port is named with its URL wherever a value carries
-      it as an origin, since a port another process holds moves the upstream to the next.
+    * Lasso's internal values: writer arguments, telemetry, lease calls and the pipeline's
+      context. Here readings of a clock (`@clock_fields`) are dropped, and runtime counters
+      (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded in base64, or 32
+      lowercase hex digits standing alone, as a request identifier is) are named by the order
+      the session first saw each value, so equal stays equal and different stays different.
+    * Payloads, which carry what a caller or an upstream sent or received: request parameters,
+      results, response bytes (decoded when they are JSON), error data, arrivals at the fake
+      upstreams and what a client received. A payload is compared as it is, except at the
+      positions Lasso writes into an error's data: its request identifier is named like a
+      counter, and the retry advice Lasso computes from its own clock for the errors in
+      `@clock_advice` is named `:clock_reading` above its floor of 1 ms, with the whole seconds
+      its message states. A payload field under an internal key keeps every key.
+
+  In both scopes, identifiers a fixture creates are named by the fixture: a fake upstream by
+  its name without the unique suffix the test gave it, its URLs and instances by that name, a
+  profile by the order the test opened it in, and a reading of the fixture's own clock as
+  `:fixture_clock`. An upstream's port is named with its URL wherever a value carries it as an
+  origin, since a port another process holds moves the upstream to the next.
 
   Processes are named by their relation to the request: the requesting process, and each
   worker by its parent and the order the parent spawned it. A capacity lease is named by the
-  order the session acquired it; the shard holding it is not part of it. Processes outside
+  order the session acquired it, with its admission server and shard. Processes outside
   the request, such as a shared server, are all `:unrelated_process`. A port, or any other
   value with no encoding, fails the recording.
 
@@ -75,9 +81,16 @@ defmodule Lasso.Test.Differential.Encode do
     "transaction_providers_unavailable"
   ]
 
+  # Fields of Lasso's structures that hold a payload.
+  @payload_fields [:raw_bytes, :result, :params, :body, :data, :error_data, :original_params] ++
+                    ~w(result params body data)
+
   @release {Lasso.Core.Transport.UpstreamAdmission, :release}
 
-  def names, do: %{ids: %{}, canonical: %{}, profiles: 0, clocks: []}
+  def names, do: %{ids: %{}, canonical: %{}, profiles: 0, clocks: [], scope: :internal}
+
+  @doc "Encodes a payload outside any session, as a client's request or what it received."
+  def payload(value, names), do: term(value, %{names | scope: :payload})
 
   @doc """
   Names values a fixture read from its clock, such as the timestamp of a block it serves, both
@@ -92,7 +105,10 @@ defmodule Lasso.Test.Differential.Encode do
   end
 
   @doc "Starts a test's own naming scope: profile ordinals, suffix collisions and fixture clock readings are per test."
-  def label(names), do: %{names | canonical: %{}, profiles: 0, clocks: []}
+  def label(names) do
+    ids = Map.reject(names.ids, fn {_value, name} -> name == :fixture_clock end)
+    %{names | ids: ids, canonical: %{}, profiles: 0, clocks: []}
+  end
 
   def upstream(names, raw, urls) do
     {canonical, names} = canonical(names, String.replace(raw, ~r/-\d{3,}$/, ""), raw)
@@ -166,7 +182,8 @@ defmodule Lasso.Test.Differential.Encode do
   def session(label, pid, method, params, opts, stamp, names) do
     session = %{
       label: label,
-      client?: opts.request_origin == :client,
+      origin: opts.request_origin,
+      tag: tag(opts.request_id),
       jsonrpc_id: opts.jsonrpc_id,
       method: method,
       stamp: stamp,
@@ -180,11 +197,25 @@ defmodule Lasso.Test.Differential.Encode do
       facts: %{}
     }
 
-    {request, session} =
-      encode({params, %{transport: opts.transport, strategy: opts.strategy}}, session, names)
+    {params, session} = encode(params, session, %{names | scope: :payload})
+
+    {options, session} =
+      encode(%{transport: opts.transport, strategy: opts.strategy}, session, names)
+
+    request = {params, options}
 
     Map.put(session, :request, request)
   end
+
+  # A system request names its kind before a colon in its identifier, as a hedge does.
+  defp tag(request_id) when is_binary(request_id) do
+    case String.split(request_id, ":", parts: 2) do
+      [tag, _unique] -> tag
+      _plain -> nil
+    end
+  end
+
+  defp tag(_request_id), do: nil
 
   def worker(session, parent, child) do
     parent = Map.fetch!(session.pids, parent)
@@ -200,8 +231,9 @@ defmodule Lasso.Test.Differential.Encode do
   def lease(session, pid, lease, stamp) do
     ordinal = session.leases + 1
     refs = Map.put(session.refs, lease.token, {:lease, ordinal})
-    entry = {stamp, actor(session, pid), {:lease, ordinal}}
-    %{session | leases: ordinal, refs: refs, ledger: [entry | session.ledger]}
+    session = %{session | leases: ordinal, refs: refs}
+    {encoded, session} = encode(lease, session, names())
+    %{session | ledger: [{stamp, actor(session, pid), encoded} | session.ledger]}
   end
 
   def event(session, pid, event, stamp, names) do
@@ -210,7 +242,7 @@ defmodule Lasso.Test.Differential.Encode do
   end
 
   def arrival(session, arrival, stamp, names) do
-    {encoded, session} = encode(arrival, session, names)
+    {encoded, session} = encode(arrival, session, %{names | scope: :payload})
     %{session | ledger: [{stamp, :upstreams, encoded} | session.ledger]}
   end
 
@@ -246,7 +278,10 @@ defmodule Lasso.Test.Differential.Encode do
   defp classified_by(%{classified_by: classified_by}), do: classified_by
   defp classified_by(_envelope), do: nil
 
-  @doc "The finished record of a session, joined with the client call that made it."
+  @doc """
+  The finished record of a session, joined with the client call that made it, and that call's
+  key, `{jsonrpc_id, index}`, when there is one.
+  """
   def finish(session, clients) do
     client = client(session, clients)
     ledger = Enum.sort(session.ledger)
@@ -257,14 +292,16 @@ defmodule Lasso.Test.Differential.Encode do
       |> Enum.map(fn {stamp, actor, event} -> {actor, ordered(event, stamp, arrivals)} end)
       |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
-    %{
-      label: session.label,
-      identity: identity(session, client),
-      received: if(client, do: client.output, else: :not_a_client_call),
-      answer: session.answer,
-      ledger: streams,
-      facts: session.facts
-    }
+    {client && {session.jsonrpc_id, client.index},
+     %{
+       label: session.label,
+       identity: identity(session, client),
+       method: session.method,
+       received: if(client, do: client.output, else: :not_a_client_call),
+       answer: session.answer,
+       ledger: streams,
+       facts: session.facts
+     }}
   end
 
   defp ordered({module, :release, _args} = event, stamp, arrivals)
@@ -274,6 +311,7 @@ defmodule Lasso.Test.Differential.Encode do
   defp ordered(event, _stamp, _arrivals), do: event
 
   defp client(%{jsonrpc_id: nil}, _clients), do: nil
+  defp client(%{origin: origin}, _clients) when origin != :client, do: nil
 
   defp client(session, clients) do
     clients
@@ -282,7 +320,10 @@ defmodule Lasso.Test.Differential.Encode do
     |> Enum.min_by(&abs(elem(&1.stamp, 0) - elem(session.stamp, 0)), fn -> nil end)
   end
 
-  defp identity(session, nil), do: {:direct, session.method, session.request}
+  defp identity(%{origin: :client} = session, nil),
+    do: {:direct, session.method, session.request}
+
+  defp identity(session, nil), do: {session.origin, session.tag, session.method, session.request}
 
   defp identity(session, client),
     do: {client.ingress, client.target, session.method, session.request}
@@ -294,9 +335,10 @@ defmodule Lasso.Test.Differential.Encode do
   end
 
   defp encode(value, session, names) when is_binary(value) do
-    case Map.fetch(names.ids, value) do
-      {:ok, name} -> {name, session}
-      :error -> value |> fixture_clocks(names.clocks) |> tokens(session)
+    case {Map.fetch(names.ids, value), names.scope} do
+      {{:ok, name}, _scope} -> {name, session}
+      {:error, :internal} -> value |> fixture_clocks(names.clocks) |> tokens(session)
+      {:error, :payload} -> {fixture_clocks(value, names.clocks), session}
     end
   end
 
@@ -328,8 +370,18 @@ defmodule Lasso.Test.Differential.Encode do
     {{tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms}, session}
   end
 
-  defp encode(%Lasso.Core.Transport.UpstreamAdmission.Lease{token: token}, session, names),
-    do: encode(token, session, names)
+  # A lease is named by the order the session acquired it, with the admission server and the
+  # shard that hold it.
+  defp encode(
+         %Lasso.Core.Transport.UpstreamAdmission.Lease{} = lease,
+         session,
+         names
+       ) do
+    {[token, admission, shard], session} =
+      encode([lease.token, lease.admission, lease.worker_index], session, names)
+
+    {{token, admission, shard}, session}
+  end
 
   # A fixture's origin, as in a prepared request: its port is named by the upstream, as its URL
   # is, since a port another process holds moves the upstream to the next one.
@@ -380,13 +432,20 @@ defmodule Lasso.Test.Differential.Encode do
     {{:struct, module, fields}, session}
   end
 
-  defp encode({reason, retry_after_ms}, session, _names)
-       when reason in @clock_advice and is_integer(retry_after_ms) and retry_after_ms > 1,
-       do: {{reason, :clock_reading}, session}
+  defp encode(value, session, %{scope: :payload} = names) when is_map(value) do
+    value
+    |> error_data()
+    |> Enum.sort()
+    |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
+      {encoded_key, session} = encode(key, session, names)
+      {item, session} = payload_field(key, item, session, names)
+      {Map.put(map, encoded_key, item), session}
+    end)
+  end
 
   defp encode(value, session, names) when is_map(value) do
     value
-    |> retry_advice()
+    |> error_data()
     |> Enum.reject(fn {key, _} -> key in @clock_names end)
     |> Enum.sort()
     |> Enum.reduce({%{}, session}, fn {key, item}, {map, session} ->
@@ -399,26 +458,35 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(value, _session, _names),
     do: raise(ArgumentError, "the differential cannot encode #{inspect(value)}")
 
-  # An error's message states its advice in whole seconds.
-  defp retry_advice(%{message: message, data: %{reason: reason, retry_after_ms: ms}} = map)
-       when reason in @clock_advice and is_integer(ms) and ms > 1,
-       do: %{map | message: advised_in(message)}
+  # An error Lasso made states its clock-computed advice in its data and, in whole seconds, in
+  # its message; its data names the request it answered.
+  defp error_data(%{message: message, data: %{} = data} = map),
+    do: %{map | message: advised_in(message, data), data: advice(data)}
 
-  defp retry_advice(
-         %{"message" => message, "data" => %{"reason" => reason, "retry_after_ms" => ms}} = map
-       )
-       when reason in @clock_advice and is_integer(ms) and ms > 1,
-       do: %{map | "message" => advised_in(message)}
+  defp error_data(%{"message" => message, "data" => %{} = data} = map),
+    do: %{map | "message" => advised_in(message, data), "data" => advice(data)}
 
-  defp retry_advice(%{reason: reason, retry_after_ms: ms} = map)
-       when reason in @clock_advice and is_integer(ms) and ms > 1,
-       do: %{map | retry_after_ms: :clock_reading}
+  defp error_data(map), do: map
 
-  defp retry_advice(%{"reason" => reason, "retry_after_ms" => ms} = map)
+  defp advice(%{reason: reason, retry_after_ms: ms} = data)
        when reason in @clock_advice and is_integer(ms) and ms > 1,
-       do: %{map | "retry_after_ms" => :clock_reading}
+       do: %{data | retry_after_ms: :clock_reading}
 
-  defp retry_advice(map), do: map
+  defp advice(%{"reason" => reason, "retry_after_ms" => ms} = data)
+       when reason in @clock_advice and is_integer(ms) and ms > 1,
+       do: %{data | "retry_after_ms" => :clock_reading}
+
+  defp advice(data), do: data
+
+  defp advised_in(message, %{reason: reason, retry_after_ms: ms})
+       when reason in @clock_advice and is_integer(ms) and ms > 1 and is_binary(message),
+       do: advised_in(message)
+
+  defp advised_in(message, %{"reason" => reason, "retry_after_ms" => ms})
+       when reason in @clock_advice and is_integer(ms) and ms > 1 and is_binary(message),
+       do: advised_in(message)
+
+  defp advised_in(message, _data), do: message
 
   defp id_set(ids, session, names) do
     {encoded, session} = encode(ids, session, names)
@@ -483,11 +551,36 @@ defmodule Lasso.Test.Differential.Encode do
   # A transport answers `{:ok | :error, value, io_latency_ms}`; the latency is a clock reading.
   defp field(:result, {status, value, latency_ms}, session, names)
        when status in [:ok, :error] and is_integer(latency_ms) do
-    {value, session} = encode(value, session, names)
+    {value, session} = encode(value, session, %{names | scope: :payload})
     {{status, value, :io_latency_ms}, session}
   end
 
+  defp field(:raw_bytes, bytes, session, names) when is_binary(bytes),
+    do: payload_bytes(bytes, session, names)
+
+  defp field(key, value, session, names) when key in @payload_fields,
+    do: encode(value, session, %{names | scope: :payload})
+
   defp field(_key, value, session, names), do: encode(value, session, names)
+
+  # Lasso names the request it answered in an error's data.
+  defp payload_field(key, value, session, names)
+       when key in [:request_id, "request_id"] and is_binary(value),
+       do: ordinal(:request_id, value, session, names)
+
+  defp payload_field(_key, value, session, names), do: encode(value, session, names)
+
+  # Response bytes are compared as the JSON they carry, when they carry JSON.
+  defp payload_bytes(bytes, session, names) do
+    case Jason.decode(bytes) do
+      {:ok, decoded} ->
+        {decoded, session} = encode(decoded, session, %{names | scope: :payload})
+        {{:json, decoded}, session}
+
+      {:error, _} ->
+        encode(bytes, session, %{names | scope: :payload})
+    end
+  end
 
   defp ordinal(domain, value, session, names) do
     with :error <- Map.fetch(names.ids, value),
@@ -524,10 +617,11 @@ defmodule Lasso.Test.Differential.Encode do
 
   defp encode_list([], session, _names, acc), do: {Enum.reverse(acc), session}
 
-  defp encode_list([{key, _} | rest], session, names, acc) when key in @clock_names,
-    do: encode_list(rest, session, names, acc)
+  defp encode_list([{key, _} | rest], %{} = session, %{scope: :internal} = names, acc)
+       when key in @clock_names,
+       do: encode_list(rest, session, names, acc)
 
-  defp encode_list([{key, value} | rest], session, names, acc)
+  defp encode_list([{key, value} | rest], session, %{scope: :internal} = names, acc)
        when is_map_key(@counter_fields, key) do
     {value, session} = field(key, value, session, names)
     encode_list(rest, session, names, [{key, value} | acc])
