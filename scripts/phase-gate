@@ -29,7 +29,8 @@ root=$(pwd -P)
 export LASSO_DIFF_BLOCK=${LASSO_DIFF_BLOCK:-57000} LASSO_DIFF_SEEDS=${SEEDS:-1-200}
 shard="harness and seeds $LASSO_DIFF_SEEDS"
 tests=(harness/test --include differential)
-selection=(harness/test --exclude differential)
+# The manifest reads the test files, not the test helper, so it is given the helper's exclusion.
+selection=("${tests[@]}" --exclude differential)
 
 digest() { cat "$@" | shasum -a 256 | cut -c1-64; }
 leaf_digest() { digest test/leaf_parity/*.exs; }
