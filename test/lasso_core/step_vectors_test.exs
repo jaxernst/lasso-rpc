@@ -155,10 +155,17 @@ defmodule LassoCore.StepVectorsTest do
     end
   end
 
-  test "an observation that answers another command is refused" do
+  test "an observation that answers another command is refused with what was awaited" do
     {_steps, request} = walk(@prepared)
 
-    assert_raise ErlangError, fn -> Request.step(request, {:admission_clock, 0}) end
-    assert_raise ErlangError, fn -> Request.step(request, {:local, :continue, :ok}) end
+    for observation <- [{:admission_clock, 0}, {:local, :continue, :ok}, {:original_held, true}] do
+      assert catch_error(Request.step(request, observation)) ==
+               {:unanswered, :select, observation}
+    end
+
+    {_steps, request} = walk(Enum.take(@prepared, 1))
+
+    assert catch_error(Request.step(request, {:original_held, true})) ==
+             {:unanswered, :initialize_head, {:original_held, true}}
   end
 end
