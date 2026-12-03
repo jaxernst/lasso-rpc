@@ -226,6 +226,9 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
      )}
   end
 
+  # The head read that sees the round's verdict lands either side of the 20-block agreement
+  # band after the round's answers, so one more head read 500 ms on leaves the peers out of
+  # agreement, and the head reference ambiguous, in every run.
   defp deferred!(tenant, fleets, laggard) do
     Settle.rounds("the round keeps head reads off the laggard", tenant, fn ->
       case sends(tenant, fleets, "eth_blockNumber", []) do
@@ -233,6 +236,12 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         other -> other
       end
     end)
+
+    Settle.at(
+      "a head read lands outside the round's agreement band",
+      System.monotonic_time(:millisecond) + 500,
+      fn -> {:ok, sends(tenant, fleets, "eth_blockNumber", [])} end
+    )
   end
 
   # The peers support block @start at any age, so the laggard goes first for it only once
