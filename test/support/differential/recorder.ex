@@ -327,10 +327,14 @@ defmodule Lasso.Test.Differential.Recorder do
     end
   end
 
+  # Trace messages from two processes reach the recorder in either order, so a child that has
+  # already started its own session keeps it when its parent's spawn arrives.
   def handle_info({:trace_ts, parent, :spawn, child, _mfa, _ts}, s) do
     case Map.fetch(s.owners, parent) do
       {:ok, id} ->
-        {:noreply, s |> own(child, id) |> update(id, &Encode.worker(&1, parent, child))}
+        {:noreply,
+         %{s | owners: Map.put_new(s.owners, child, id)}
+         |> update(id, &Encode.worker(&1, parent, child))}
 
       :error ->
         {:noreply, s}

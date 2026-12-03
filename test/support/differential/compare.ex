@@ -2,12 +2,9 @@ defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
   Compares recordings exactly.
 
-      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A... B
+      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A B
 
-  Each `A` is a recording of the left build and `B` one of the right. With more than one `A`,
-  each request identity's sessions, and what a test recorded outside them, agree when they
-  agree with any of them: two runs of base that differ there show base racing, and the other
-  build must take one of base's outcomes.
+  `A` is a recording of the left build and `B` one of the right.
 
   Each recording must come from the build named for its side, on the same port block, and
   must contain exactly the tests the manifest lists, each completed with the state the
@@ -21,6 +18,12 @@ defmodule Lasso.Test.Differential.Compare do
   what the client received, what the pipeline returned and every ledger stream; each differing
   field and each differing stream is its own difference. Client calls no session claimed,
   values a test records itself and arrivals no request sent must be equal too.
+
+  Two runs of base differ in three places, base racing with itself, and each is allowed by its
+  own narrow pattern: which instance a head reference names, which is erased; which process
+  releases a lease, whose release is kept with the session but not with the process; and how
+  many background head polls (block sync and backfill) a test records, where the distinct
+  polls of one run must all be among the other's. Any other difference fails.
 
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
   builds, the trace points each side reached and which tests reached each outcome.
@@ -41,23 +44,21 @@ defmodule Lasso.Test.Differential.Compare do
       )
 
     manifest = opts |> Keyword.fetch!(:manifest) |> read()
-    {left_files, [right_file]} = Enum.split(files, -1)
-    [left | _] = lefts = Enum.map(left_files, &read/1)
-    right = read(right_file)
+    [left, right] = Enum.map(files, &read/1)
 
     builds = {Keyword.fetch!(opts, :left_build), Keyword.fetch!(opts, :right_build)}
 
-    for {recording, which} <- Enum.map(lefts, &{&1, "first"}) ++ [{right, "second"}],
+    for {recording, which} <- [{left, "first"}, {right, "second"}],
         do: IO.puts("#{which}: build #{inspect(recording.build)}\n  #{summary(recording)}")
 
     failures =
-      Enum.flat_map(lefts, &build(&1, elem(builds, 0), "first")) ++
+      build(left, elem(builds, 0), "first") ++
         build(right, elem(builds, 1), "second") ++
         same_build(builds, Keyword.get(opts, :self, false)) ++
-        Enum.flat_map(lefts, &port_block(&1, right)) ++
-        Enum.flat_map(lefts, &tests(manifest, &1, "first")) ++
+        port_block(left, right) ++
+        tests(manifest, left, "first") ++
         tests(manifest, right, "second") ++
-        differences(lefts, right)
+        differences(left, right)
 
     for failure <- failures, do: IO.puts(failure <> "\n")
     IO.puts("#{length(failures)} differences")
@@ -133,13 +134,13 @@ defmodule Lasso.Test.Differential.Compare do
     "tests #{inspect(labels)}, #{silent} without a session\n  reached #{inspect(reached)}"
   end
 
-  defp differences([left | _] = lefts, right) do
+  defp differences(left, right) do
     (Map.keys(left.labels) ++ Map.keys(right.labels))
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.flat_map(fn label ->
-      any(lefts, &unmatched(&1, right, label)) ++
-        sessions(label, Enum.map(lefts, &Map.get(&1.sessions, label, [])), right.sessions[label])
+      unmatched(left, right, label) ++
+        sessions(label, left.sessions[label], right.sessions[label])
     end)
   end
 
@@ -151,26 +152,66 @@ defmodule Lasso.Test.Differential.Compare do
       notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{}))
   end
 
-  # No differences when any left recording agrees; otherwise those against the first.
-  defp any(lefts, differences) do
-    found = Enum.map(lefts, differences)
-    if Enum.member?(found, []), do: [], else: hd(found)
-  end
-
-  # Sessions of one request identity agree when they agree with that identity's sessions in any
-  # left recording.
-  defp sessions(label, lefts, right) do
-    lefts = Enum.map(lefts, &Enum.group_by(&1, fn session -> session.identity end))
+  defp sessions(label, left, right) do
+    left = Enum.group_by(left || [], & &1.identity)
     right = Enum.group_by(right || [], & &1.identity)
 
-    (Enum.flat_map(lefts, &Map.keys/1) ++ Map.keys(right))
+    (Map.keys(left) ++ Map.keys(right))
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.flat_map(fn identity ->
-      b = group(right, identity)
-      any(lefts, &requests(label, identity, group(&1, identity), b))
+      [a, b] = Enum.map([left, right], &(&1 |> group(identity) |> Enum.map(fn s -> erase(s) end)))
+
+      if background_poll?(identity) and nested?(Enum.uniq(a), Enum.uniq(b)),
+        do: [],
+        else: requests(label, identity, a, b)
     end)
   end
+
+  defp erase(session),
+    do: %{session | ledger: session.ledger |> peerless(false) |> releases_apart()}
+
+  # A test records as many background head polls as fit its run, each of the kinds the other run
+  # recorded.
+  defp background_poll?({:system, caller, "eth_blockNumber", _request}),
+    do: caller in ["block-sync", "backfill"]
+
+  defp background_poll?(_identity), do: false
+
+  defp nested?(a, b), do: a -- b == [] or b -- a == []
+
+  # Within a head reference, which instance it names.
+  defp peerless(map, inside?) when is_map(map),
+    do:
+      Map.new(map, fn
+        {:instance_id, _id} when inside? -> {:instance_id, :peer}
+        {key, value} -> {key, peerless(value, inside? or key == :reference)}
+      end)
+
+  defp peerless(list, inside?) when is_list(list), do: Enum.map(list, &peerless(&1, inside?))
+
+  defp peerless(tuple, inside?) when is_tuple(tuple),
+    do: tuple |> Tuple.to_list() |> peerless(inside?) |> List.to_tuple()
+
+  defp peerless(term, _inside?), do: term
+
+  # Lease releases taken out of the streams of the processes that made them.
+  defp releases_apart(ledger) do
+    {releases, streams} =
+      Enum.reduce(ledger, {[], %{}}, fn {actor, events}, {releases, streams} ->
+        case Enum.split_with(events, &release?/1) do
+          {mine, []} -> {mine ++ releases, streams}
+          {mine, rest} -> {mine ++ releases, Map.put(streams, actor, rest)}
+        end
+      end)
+
+    Map.put(streams, :releases, Enum.sort(releases))
+  end
+
+  defp release?({{Lasso.Core.Transport.UpstreamAdmission, :release, _args}, _arrivals}),
+    do: true
+
+  defp release?(_event), do: false
 
   defp group(sessions, identity),
     do: sessions |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()

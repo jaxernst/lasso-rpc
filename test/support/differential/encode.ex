@@ -7,9 +7,10 @@ defmodule Lasso.Test.Differential.Encode do
 
     * Lasso's internal values: writer arguments, telemetry, lease calls and the pipeline's
       context. Here readings of a clock (`@clock_fields`) are dropped, and runtime counters
-      (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded in base64, or 32
-      lowercase hex digits standing alone, as a request identifier is) are named by the order
-      the session first saw each value, so equal stays equal and different stays different.
+      (`@counter_fields`, with the random token of a breaker's admission) and opaque runtime
+      tokens (an Erlang term encoded in base64, or 32 lowercase hex digits standing alone, as a
+      request identifier is) are named by the order the session first saw each value, so equal
+      stays equal and different stays different.
     * Payloads, which carry what a caller or an upstream sent or received: request parameters,
       results, response bytes (decoded when they are JSON), error data, arrivals at the fake
       upstreams and what a client received. A payload is compared as it is, except at the
@@ -69,7 +70,8 @@ defmodule Lasso.Test.Differential.Encode do
                       client_id: :wire_id,
                       generation: :generation,
                       route_generation: :generation,
-                      operation: :operation
+                      operation: :operation,
+                      token: :admission_token
                     },
                     %{"request_id" => :request_id, "route_generation" => :generation}
                   )
