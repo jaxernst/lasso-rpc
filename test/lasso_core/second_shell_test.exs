@@ -153,6 +153,22 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
+  test "an observation that does not answer the command the request waits on is refused" do
+    request = Request.new(Budget.new(@timeout_ms, {:replay_safe, :registry}, :none, "nonce"))
+
+    assert_raise ErlangError, ~r/unanswered/, fn -> Request.step(request, {:activated, :ok}) end
+
+    {request, [:initialize_head]} = Request.step(request, {:method, :allowed, "eth_getBalance"})
+    assert_raise ErlangError, ~r/unanswered/, fn -> Request.step(request, {:next, :ok}) end
+
+    {request, [:capture_route]} = Request.step(request, :head_initialized)
+
+    {request, [{:bounded, :deadline_exhausted}]} =
+      Request.step(request, {:route_captured, :deadline_exhausted})
+
+    assert_raise ErlangError, ~r/unanswered/, fn -> Request.step(request, :head_initialized) end
+  end
+
   describe "phases around the walk" do
     test "a granted publication serves the latest header without a send" do
       acquisition = Head.protected(:client, "eth_getBlockByNumber", ["latest", false])
@@ -378,7 +394,7 @@ defmodule LassoCore.SecondShellTest do
       handed_off: []
     }
 
-    observe(shell, {:selected, if(shell.source == [], do: :none, else: :some), openness(shell)})
+    observe(shell, {:method, :allowed, "eth_getBalance"})
   end
 
   defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
@@ -395,6 +411,16 @@ defmodule LassoCore.SecondShellTest do
   defp run(shell, [_effect | commands]), do: run(shell, commands)
 
   defp next(shell), do: observe(shell, {:next, openness(shell)})
+
+  defp perform(shell, :initialize_head), do: observe(shell, :head_initialized)
+  defp perform(shell, :capture_route), do: observe(shell, {:route_captured, openness(shell)})
+  defp perform(shell, :prepare_payload), do: observe(shell, {:payload, :ok, openness(shell)})
+  defp perform(shell, :check_override), do: observe(shell, {:override, :ok, :unpinned})
+  defp perform(shell, :check_local), do: observe(shell, {:local, :continue, openness(shell)})
+
+  defp perform(shell, :select),
+    do:
+      observe(shell, {:selected, if(shell.source == [], do: :none, else: :some), openness(shell)})
 
   defp perform(shell, :start_upstream), do: next(shell)
 

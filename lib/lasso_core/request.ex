@@ -56,7 +56,8 @@ defmodule LassoCore.Request do
           pin: pin(),
           recovering: boolean(),
           transaction: transaction(),
-          attempt: attempt_state() | :none
+          attempt: attempt_state() | :none,
+          awaiting: :start | :select | command()
         }
 
   @typedoc "Whether the method sends a signed transaction, and whether it waits for its receipt."
@@ -116,7 +117,8 @@ defmodule LassoCore.Request do
       pin: :unpinned,
       recovering: false,
       transaction: :none,
-      attempt: :none
+      attempt: :none,
+      awaiting: :start
     }
   end
 
@@ -127,7 +129,8 @@ defmodule LassoCore.Request do
       request
       | phase_attempt_count: 0,
         bypass_param_limits: false,
-        budget: Budget.enter_fallback_phase(budget)
+        budget: Budget.enter_fallback_phase(budget),
+        awaiting: :select
     }
   end
 
@@ -467,97 +470,110 @@ defmodule LassoCore.Request do
   alternate's deadline sits inside the request's, so the original is still on time.
   """
   @spec step(t(), observation()) :: {t(), [command()]}
-  def step(request, {:method, :allowed, method}),
+  def step(%{awaiting: awaiting} = request, observation) do
+    case answers?(awaiting, observation) do
+      true ->
+        {request, commands} = advance(request, observation)
+        {%{request | awaiting: awaited(commands)}, commands}
+
+      false ->
+        :erlang.error({:unanswered, awaiting, observation})
+    end
+  end
+
+  defp advance(request, {:method, :allowed, method}),
     do: {%{request | transaction: transaction(method)}, [:initialize_head]}
 
-  def step(request, {:method, :disallowed}), do: {request, [:refuse_method]}
-  def step(request, :head_initialized), do: {request, [:capture_route]}
-  def step(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
-  def step(request, {:route_captured, closed}), do: {request, closed(closed)}
-  def step(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
-  def step(request, {:payload, :ok, closed}), do: {request, closed(closed)}
-  def step(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  def step(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_local]}
+  defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
+  defp advance(request, :head_initialized), do: {request, [:capture_route]}
+  defp advance(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
+  defp advance(request, {:route_captured, closed}), do: {request, closed(closed)}
+  defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
+  defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
+  defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
+  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_local]}
 
-  def step(request, {:override, :missing, scope}),
+  defp advance(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
 
-  def step(request, {:local, :continue, :ok}), do: {request, [:select]}
-  def step(request, {:local, :served, :ok}), do: {request, [:serve_local]}
-  def step(request, {:local, :error}), do: {request, [:return_local_error]}
-  def step(request, {:local, _outcome, closed}), do: {request, closed(closed)}
+  defp advance(request, {:local, :continue, :ok}), do: {request, [:select]}
+  defp advance(request, {:local, :served, :ok}), do: {request, [:serve_local]}
+  defp advance(request, {:local, :error}), do: {request, [:return_local_error]}
+  defp advance(request, {:local, _outcome, closed}), do: {request, closed(closed)}
 
-  def step(request, {:selected, :stale, openness}),
+  defp advance(request, {:selected, :stale, openness}),
     do:
       step(
         %{request | terminal_reason: :routing_configuration_changed},
         {:selected, :none, openness}
       )
 
-  def step(request, {:selected, :some, :ok}), do: {request, [:start_upstream]}
-  def step(request, {:selected, :none, :ok}), do: {request, [:no_channels]}
+  defp advance(request, {:selected, :some, :ok}), do: {request, [:start_upstream]}
+  defp advance(request, {:selected, :none, :ok}), do: {request, [:no_channels]}
 
-  def step(request, {:selected, _found, :caller_abandoned}),
+  defp advance(request, {:selected, _found, :caller_abandoned}),
     do: {request, closed(:caller_abandoned)}
 
-  def step(request, {:selected, found, :deadline_exhausted}),
+  defp advance(request, {:selected, found, :deadline_exhausted}),
     do: {request, [{:selection_bounded, found}]}
 
-  def step(request, {:next, :ok}), do: {request, [:pop]}
-  def step(request, {:next, :caller_abandoned}), do: {request, closed(:caller_abandoned)}
-  def step(request, {:next, :deadline_exhausted}), do: bounded(request, :deadline_exhausted)
+  defp advance(request, {:next, :ok}), do: {request, [:pop]}
+  defp advance(request, {:next, :caller_abandoned}), do: {request, closed(:caller_abandoned)}
+  defp advance(request, {:next, :deadline_exhausted}), do: bounded(request, :deadline_exhausted)
 
-  def step(%{bypass_param_limits: true} = request, {:popped, _rest}),
+  defp advance(%{bypass_param_limits: true} = request, {:popped, _rest}),
     do: {request, [:admit_candidate]}
 
-  def step(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
-  def step(request, {:popped, _rest}), do: {request, [:admit_candidate]}
-  def step(request, {:refused, true}), do: {request, [:check_rest_refusal]}
-  def step(request, {:refused, false}), do: {request, [:admit_candidate]}
-  def step(request, {:rest_refused, true}), do: {request, [:admit_candidate]}
-  def step(request, {:rest_refused, false}), do: {request, [:demote]}
+  defp advance(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
+  defp advance(request, {:popped, _rest}), do: {request, [:admit_candidate]}
+  defp advance(request, {:refused, true}), do: {request, [:check_rest_refusal]}
+  defp advance(request, {:refused, false}), do: {request, [:admit_candidate]}
+  defp advance(request, {:rest_refused, true}), do: {request, [:admit_candidate]}
+  defp advance(request, {:rest_refused, false}), do: {request, [:demote]}
 
-  def step(request, {:popped_none, passed_over, :stale}),
+  defp advance(request, {:popped_none, passed_over, :stale}),
     do:
       step(
         %{request | terminal_reason: :routing_configuration_changed},
         {:popped_none, passed_over, :done}
       )
 
-  def step(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
+  defp advance(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
     do: {%{request | bypass_param_limits: true}, [:retry_passed_over]}
 
-  def step(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
+  defp advance(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
     do: {request, [{:return_original, :alternate_unavailable}]}
 
-  def step(request, {:popped_none, _passed_over, :done}), do: {request, [:exhaust]}
+  defp advance(request, {:popped_none, _passed_over, :done}), do: {request, [:exhaust]}
 
-  def step(%{budget: budget} = request, {:admission_clock, now_us}) do
+  defp advance(%{budget: budget} = request, {:admission_clock, now_us}) do
     case Budget.admit_candidate(budget, now_us) do
       {:ok, budget} -> {%{request | budget: budget}, [validation(request)]}
       {:error, reason} -> bounded(request, reason)
     end
   end
 
-  def step(request, {:params, :ok}), do: {request, [:admit_breaker]}
-  def step(request, {:params, :rejected}), do: {skip_candidate(request, :none), [:pass_over]}
-  def step(request, {:breaker, :admitted}), do: {request, [:check_identity]}
-  def step(request, {:breaker, :unidentified}), do: {skip_candidate(request, :none), [:walk_on]}
+  defp advance(request, {:params, :ok}), do: {request, [:admit_breaker]}
+  defp advance(request, {:params, :rejected}), do: {skip_candidate(request, :none), [:pass_over]}
+  defp advance(request, {:breaker, :admitted}), do: {request, [:check_identity]}
 
-  def step(request, {:breaker, {:rejected, reason}}),
+  defp advance(request, {:breaker, :unidentified}),
+    do: {skip_candidate(request, :none), [:walk_on]}
+
+  defp advance(request, {:breaker, {:rejected, reason}}),
     do: {skip_candidate(request, {:some, breaker_rejection(reason)}), [:walk_on]}
 
-  def step(request, {:identity, :ok}), do: {request, [:reserve]}
+  defp advance(request, {:identity, :ok}), do: {request, [:reserve]}
 
-  def step(request, {:identity, :rejected}),
+  defp advance(request, {:identity, :rejected}),
     do:
       {skip_candidate(request, {:some, :chain_identity_rejected}),
        [:abandon_receipt, :log_identity_rejection, :walk_on]}
 
-  def step(
-        %{budget: budget} = request,
-        {:reservation, {instance_id, transport}, now_us, fallback_available?}
-      ) do
+  defp advance(
+         %{budget: budget} = request,
+         {:reservation, {instance_id, transport}, now_us, fallback_available?}
+       ) do
     case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
       {:ok, budget, timeout_ms} ->
         {%{request | budget: budget},
@@ -569,19 +585,19 @@ defmodule LassoCore.Request do
     end
   end
 
-  def step(request, {:activated, :ok}), do: {request, [:send]}
+  defp advance(request, {:activated, :ok}), do: {request, [:send]}
 
-  def step(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
+  defp advance(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
     budget = Budget.release_dispatch(budget, instance_id, transport)
 
     {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}),
      [:abandon_receipt, :walk_on]}
   end
 
-  def step(
-        request,
-        {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity}
-      ) do
+  defp advance(
+         request,
+         {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity}
+       ) do
     attempt = %{
       ending: ending,
       certainty: certainty,
@@ -599,20 +615,23 @@ defmodule LassoCore.Request do
     {%{request | attempt: attempt}, retirement(held_error, ending)}
   end
 
-  def step(%{attempt: attempt} = request, {:qualified, disposition}) do
+  defp advance(%{attempt: attempt} = request, {:qualified, disposition}) do
     {%{request | attempt: %{attempt | disposition: disposition}},
      [{:qualify_projection, qualification(disposition)}]}
   end
 
-  def step(%{attempt: %{ending: ending, timed_out: timed_out}} = request, {:projected, effect}),
-    do: {request, [:report_breaker | probe(ending, effect, timed_out)]}
+  defp advance(
+         %{attempt: %{ending: ending, timed_out: timed_out}} = request,
+         {:projected, effect}
+       ),
+       do: {request, [:report_breaker | probe(ending, effect, timed_out)]}
 
-  def step(request, {:siblings_marked, groups}),
+  defp advance(request, {:siblings_marked, groups}),
     do:
       {%{request | refused_vendor_groups: groups},
        [:record_knowledge, :observe_shadow, :observe_learning, :read_commit_facts]}
 
-  def step(%{attempt: attempt} = request, {:commit_facts, historical, refusal}) do
+  defp advance(%{attempt: attempt} = request, {:commit_facts, historical, refusal}) do
     case budget_effect(request, historical) do
       :pruned ->
         {%{request | attempt: %{attempt | refusal: refusal}}, [:check_pruned]}
@@ -622,13 +641,13 @@ defmodule LassoCore.Request do
     end
   end
 
-  def step(%{attempt: %{refusal: refusal} = attempt} = request, {:pruned, true}),
+  defp advance(%{attempt: %{refusal: refusal} = attempt} = request, {:pruned, true}),
     do: broadcast(%{request | attempt: %{attempt | budget_effect: :exclude}}, refusal)
 
-  def step(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
+  defp advance(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
     do: broadcast(request, refusal)
 
-  def step(%{attempt: %{refusal: refusal}} = request, {:rejection, rejection}) do
+  defp advance(%{attempt: %{refusal: refusal}} = request, {:rejection, rejection}) do
     case rejection do
       {:some, :other} -> commit(possible_broadcast(request), refusal)
       {:some, _recognized} -> commit(request, refusal)
@@ -636,100 +655,104 @@ defmodule LassoCore.Request do
     end
   end
 
-  def step(%{attempt: attempt} = request, {:settled, held, claim_peer}),
+  defp advance(%{attempt: attempt} = request, {:settled, held, claim_peer}),
     do: verdict(%{request | attempt: %{attempt | held: held, claim_peer: claim_peer}})
 
-  def step(request, {:caller, true}), do: follow(request, {:serve, :open})
-  def step(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
-  def step(request, :rest_ordered), do: {request, [:read_claim_mode]}
+  defp advance(request, {:caller, true}), do: follow(request, {:serve, :open})
+  defp advance(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
+  defp advance(request, :rest_ordered), do: {request, [:read_claim_mode]}
 
-  def step(%{recovering: true} = request, {:claim_mode, :on}), do: {request, [:assess_claim]}
+  defp advance(%{recovering: true} = request, {:claim_mode, :on}), do: {request, [:assess_claim]}
 
-  def step(%{recovering: true} = request, {:claim_mode, _mode}),
+  defp advance(%{recovering: true} = request, {:claim_mode, _mode}),
     do: {request, [{:alternate_failed, :unexplained}]}
 
-  def step(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
+  defp advance(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
     do: {request, [{:alternate_failed, :explained}]}
 
-  def step(%{recovering: true} = request, {:claim_assessment, _assessment}),
+  defp advance(%{recovering: true} = request, {:claim_assessment, _assessment}),
     do: {request, [{:alternate_failed, :unexplained}]}
 
-  def step(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
-  def step(request, {:claim_mode, _mode}), do: translate(request, false)
+  defp advance(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
+  defp advance(request, {:claim_mode, _mode}), do: translate(request, false)
 
-  def step(request, {:claim_assessment, assessment}),
+  defp advance(request, {:claim_assessment, assessment}),
     do: translate(request, assessment == :eligible_claim)
 
-  def step(request, {:range, :capability_refusal}),
+  defp advance(request, {:range, :capability_refusal}),
     do: {request, [{:fallback, :capability_refusal}]}
 
-  def step(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
+  defp advance(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
     do: follow(request, :claim)
 
-  def step(request, {:range, :range_limit}), do: {request, [:check_upstream_limit]}
+  defp advance(request, {:range, :range_limit}), do: {request, [:check_upstream_limit]}
 
-  def step(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
+  defp advance(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
     do: {request, [{:fallback, :plain}]}
 
-  def step(request, {:range, :not_range_limit}), do: follow(request, :terminal)
-  def step(request, {:upstream_limit, true}), do: {request, [{:fallback, :range_limit}]}
-  def step(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
+  defp advance(request, {:range, :not_range_limit}), do: follow(request, :terminal)
+  defp advance(request, {:upstream_limit, true}), do: {request, [{:fallback, :range_limit}]}
+  defp advance(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
 
-  def step(%{budget: budget} = request, {:clock, :claim, now_us}) do
+  defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
     case Budget.remaining_ms(budget, now_us) < 25 do
       true -> {request, [{:claim_denied, :deadline_denied}]}
       false -> {request, [:claim_peer]}
     end
   end
 
-  def step(request, {:null_result, true}), do: {request, [:alternate_null]}
-  def step(request, {:null_result, false}), do: {request, [:alternate_replaced]}
-  def step(request, {:missing, :ordinary}), do: {request, [:serve_success]}
-  def step(request, {:missing, {:declined, reason}}), do: {request, [{:decline_missing, reason}]}
+  defp advance(request, {:null_result, true}), do: {request, [:alternate_null]}
+  defp advance(request, {:null_result, false}), do: {request, [:alternate_replaced]}
+  defp advance(request, {:missing, :ordinary}), do: {request, [:serve_success]}
 
-  def step(%{budget: %{extra_send: :spent}} = request, {:missing, :recover}),
+  defp advance(request, {:missing, {:declined, reason}}),
+    do: {request, [{:decline_missing, reason}]}
+
+  defp advance(%{budget: %{extra_send: :spent}} = request, {:missing, :recover}),
     do: {request, [{:decline_missing, :extra_send_spent}]}
 
-  def step(
-        %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
-        {:missing, :recover}
-      )
-      when count >= limit,
-      do: {request, [{:decline_missing, :dispatch_budget_denied}]}
+  defp advance(
+         %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
+         {:missing, :recover}
+       )
+       when count >= limit,
+       do: {request, [{:decline_missing, :dispatch_budget_denied}]}
 
-  def step(request, {:missing, :recover}), do: {request, [{:read_clock, :recovery}]}
+  defp advance(request, {:missing, :recover}), do: {request, [{:read_clock, :recovery}]}
 
-  def step(%{budget: budget} = request, {:clock, :recovery, now_us}) do
+  defp advance(%{budget: budget} = request, {:clock, :recovery, now_us}) do
     case Recovery.deadline_denied?(budget, now_us) do
       true -> {request, [{:decline_missing, :deadline_denied}]}
       false -> {%{request | budget: Recovery.reserve(budget), recovering: true}, [:recover]}
     end
   end
 
-  def step(request, {:missing_declined, :ok}), do: {request, [:finish_missing]}
-  def step(request, {:missing_declined, closed}), do: {request, [{:missing_closed, closed}]}
-  def step(request, {:original_held, true}), do: {request, [:serve_original]}
-  def step(request, {:original_held, false}), do: {request, [:abandon_original]}
+  defp advance(request, {:missing_declined, :ok}), do: {request, [:finish_missing]}
+  defp advance(request, {:missing_declined, closed}), do: {request, [{:missing_closed, closed}]}
+  defp advance(request, {:original_held, true}), do: {request, [:serve_original]}
+  defp advance(request, {:original_held, false}), do: {request, [:abandon_original]}
 
-  def step(
-        %{budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit}} =
-          request,
-        :fallback_none
-      )
-      when count >= limit,
-      do:
-        {%{request | terminal_reason: :dispatch_budget_exhausted},
-         [{:fallback_ended, :recorded, :exhaust_dispatch}]}
+  defp advance(
+         %{
+           budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit}
+         } =
+           request,
+         :fallback_none
+       )
+       when count >= limit,
+       do:
+         {%{request | terminal_reason: :dispatch_budget_exhausted},
+          [{:fallback_ended, :recorded, :exhaust_dispatch}]}
 
-  def step(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
+  defp advance(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
     do: {request, [{:fallback_ended, :unrecorded, :walk_on}]}
 
-  def step(request, :fallback_none), do: {request, [:check_mixed_not_found]}
+  defp advance(request, :fallback_none), do: {request, [:check_mixed_not_found]}
 
-  def step(request, {:mixed_not_found, true}),
+  defp advance(request, {:mixed_not_found, true}),
     do: {request, [{:fallback_ended, :recorded, :walk_on}]}
 
-  def step(request, {:mixed_not_found, false}),
+  defp advance(request, {:mixed_not_found, false}),
     do:
       {%{request | terminal_reason: :providers_exhausted},
        [{:fallback_ended, :unrecorded, :terminal}]}
@@ -985,6 +1008,77 @@ defmodule LassoCore.Request do
 
   defp follow(request, :claim), do: {request, [{:read_clock, :claim}]}
   defp follow(request, verdict), do: {request, [{:follow, verdict}]}
+
+  # The command a request waits on is the last one it returned; a command that ends the request
+  # waits on nothing.
+  defp awaited([command]), do: command
+  defp awaited([_effect | commands]), do: awaited(commands)
+
+  # Which observations answer each command. The first observation of a request, or of a
+  # fallback phase's selection, answers the start of that phase.
+  defp answers?(:start, {:method, :allowed, _method}), do: true
+  defp answers?(:start, {:method, :disallowed}), do: true
+  defp answers?(:select, {:selected, _found, _openness}), do: true
+  defp answers?(:initialize_head, :head_initialized), do: true
+  defp answers?(:capture_route, {:route_captured, _openness}), do: true
+  defp answers?(:prepare_payload, {:payload, :ok, _openness}), do: true
+  defp answers?(:prepare_payload, {:payload, :invalid}), do: true
+  defp answers?(:check_override, {:override, _found, _pin}), do: true
+  defp answers?(:check_local, {:local, _outcome, _openness}), do: true
+  defp answers?(:check_local, {:local, :error}), do: true
+  defp answers?(:pop, {:popped, _rest}), do: true
+  defp answers?(:pop, {:popped_none, _passed_over, _end}), do: true
+  defp answers?(:check_refusal, {:refused, _refused}), do: true
+  defp answers?(:check_rest_refusal, {:rest_refused, _refused}), do: true
+  defp answers?(:admit_candidate, {:admission_clock, _now_us}), do: true
+  defp answers?(:validate_params, {:params, _verdict}), do: true
+  defp answers?(:admit_breaker, {:breaker, _verdict}), do: true
+  defp answers?(:check_identity, {:identity, _verdict}), do: true
+  defp answers?(:reserve, {:reservation, _route, _now_us, _fallback}), do: true
+  defp answers?({:activate, _deadline_us}, {:activated, _activation}), do: true
+  defp answers?(:send, {:attempted, _, _, _, _, _, _}), do: true
+  defp answers?(:qualify, {:qualified, _disposition}), do: true
+  defp answers?({:qualify_projection, _qualification}, {:projected, _effect}), do: true
+  defp answers?(:mark_siblings, {:siblings_marked, _groups}), do: true
+  defp answers?(:read_commit_facts, {:commit_facts, _historical, _refusal}), do: true
+  defp answers?(:check_pruned, {:pruned, _pruned}), do: true
+  defp answers?(:read_rejection, {:rejection, _rejection}), do: true
+  defp answers?(:check_missing, {:settled, _held, _claim_peer}), do: true
+  defp answers?(:check_caller, {:caller, _open}), do: true
+  defp answers?(:order_rest, :rest_ordered), do: true
+  defp answers?(:read_claim_mode, {:claim_mode, _mode}), do: true
+  defp answers?(:assess_claim, {:claim_assessment, _assessment}), do: true
+  defp answers?(:translate_range, {:range, _translation}), do: true
+  defp answers?(:check_upstream_limit, {:upstream_limit, _limited}), do: true
+  defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
+  defp answers?(:check_null, {:null_result, _null}), do: true
+  defp answers?(:check_mixed_not_found, {:mixed_not_found, _mixed}), do: true
+  defp answers?(:assess_missing, {:missing, _assessment}), do: true
+  defp answers?({:decline_missing, _reason}, {:missing_declined, _openness}), do: true
+  defp answers?({:fallback, _kind}, :fallback_none), do: true
+  defp answers?(command, {:next, _openness}), do: walks_on?(command)
+  defp answers?(command, {:original_held, _open}), do: returns_original?(command)
+  defp answers?(_command, _observation), do: false
+
+  # Commands after which the shell takes the next candidate.
+  defp walks_on?(:start_upstream), do: true
+  defp walks_on?(:demote), do: true
+  defp walks_on?(:pass_over), do: true
+  defp walks_on?(:walk_on), do: true
+  defp walks_on?(:retry_passed_over), do: true
+  defp walks_on?(:claim_peer), do: true
+  defp walks_on?(:recover), do: true
+  defp walks_on?({:fallback, _kind}), do: true
+  defp walks_on?({:follow, :policy_retry}), do: true
+  defp walks_on?({:fallback_ended, _recorded, :walk_on}), do: true
+  defp walks_on?(_command), do: false
+
+  # Commands after which the shell returns a held original answer.
+  defp returns_original?(:recover), do: true
+  defp returns_original?({:return_original, _reason}), do: true
+  defp returns_original?({:alternate_failed, _explained}), do: true
+  defp returns_original?(:alternate_null), do: true
+  defp returns_original?(_command), do: false
 
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
   defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]
