@@ -559,7 +559,7 @@ defmodule Lasso.RPC.RequestPipeline do
     run(commands, walk)
   end
 
-  defp run([command], walk), do: walk_command(command, walk)
+  defp run([command], walk), do: perform(command, walk)
 
   defp next(%{ctx: ctx, guard: caller_guard} = walk),
     do: walk({:next, request_openness(ctx, caller_guard)}, walk)
@@ -569,7 +569,7 @@ defmodule Lasso.RPC.RequestPipeline do
     {{request, command}, facts} =
       Facts.collect(&Request.step(ctx.request, event, &1), &walk_fact(&1, &2, walk))
 
-    walk_command(command, %{
+    perform(command, %{
       walk
       | ctx: %{ctx | request: request},
         rest: ordered_rest(facts, walk)
@@ -591,13 +591,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp walk_fact(key, _facts, %{attempt: attempt, ctx: ctx}), do: attempt_fact(key, attempt, ctx)
 
-  defp walk_command(:start_upstream, %{source: {_channel, remaining}, ctx: ctx} = walk) do
+  defp perform(:start_upstream, %{source: {_channel, remaining}, ctx: ctx} = walk) do
     result = next(%{walk | ctx: RequestContext.mark_upstream_start(ctx)})
     StaleHedge.maybe_start(remaining, result)
     result
   end
 
-  defp walk_command(:no_channels, %{selection: candidates, source: {nil, remaining}} = walk) do
+  defp perform(:no_channels, %{selection: candidates, source: {nil, remaining}} = walk) do
     handle_no_channels(
       walk.ctx,
       selection_exhaustion_reason(candidates),
@@ -605,19 +605,19 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp walk_command({:selection_bounded, picked}, %{selection: candidates} = walk) do
+  defp perform({:selection_bounded, picked}, %{selection: candidates} = walk) do
     %{source: {_selected, remaining}, ctx: ctx} = walk
     result = finalize_bounded_error(ctx, :deadline_exhausted)
     log_selection_deadline(picked, result, ctx, exhausted_selection(remaining, candidates))
     result
   end
 
-  defp walk_command(:pop, walk), do: pop(walk)
+  defp perform(:pop, walk), do: pop(walk)
 
-  defp walk_command({:close, :caller_abandoned}, %{ctx: ctx}),
+  defp perform({:close, :caller_abandoned}, %{ctx: ctx}),
     do: finalize_caller_abandoned(ctx)
 
-  defp walk_command(:retry_passed_over, %{ctx: ctx, passed_over: passed_over} = walk) do
+  defp perform(:retry_passed_over, %{ctx: ctx, passed_over: passed_over} = walk) do
     Logger.warning("All channels rejected by parameter limits, attempting anyway",
       chain_id: ctx.chain_id,
       method: ctx.method,
@@ -628,20 +628,20 @@ defmodule Lasso.RPC.RequestPipeline do
     next(%{walk | source: passed_over, passed_over: []})
   end
 
-  defp walk_command(:exhaust, %{ctx: ctx}), do: exhausted(ctx)
+  defp perform(:exhaust, %{ctx: ctx}), do: exhausted(ctx)
 
-  defp walk_command(:check_refusal, %{ctx: ctx, channel: channel} = walk),
+  defp perform(:check_refusal, %{ctx: ctx, channel: channel} = walk),
     do: walk({:refused, learned_method_refused?(ctx, channel)}, walk)
 
-  defp walk_command(:check_rest_refusal, %{ctx: ctx, rest: rest} = walk),
+  defp perform(:check_rest_refusal, %{ctx: ctx, rest: rest} = walk),
     do: walk({:rest_refused, Enum.all?(rest, &learned_method_refused?(ctx, &1))}, walk)
 
-  defp walk_command(:admit_candidate, %{ctx: ctx} = walk),
+  defp perform(:admit_candidate, %{ctx: ctx} = walk),
     do: walk({:admission_clock, RequestContext.since_start_us(ctx)}, walk)
 
   # A learned-refused channel moves behind the rest as their last resort, and is
   # tried in its turn once only learned-refused channels remain.
-  defp walk_command(:demote, %{ctx: ctx, channel: channel, rest: rest} = walk) do
+  defp perform(:demote, %{ctx: ctx, channel: channel, rest: rest} = walk) do
     Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
       route: {channel.instance_id, channel.transport},
       kind: :method_refusal,
@@ -651,7 +651,7 @@ defmodule Lasso.RPC.RequestPipeline do
     next(%{walk | source: rest ++ [channel]})
   end
 
-  defp walk_command(:validate_params, %{ctx: ctx, channel: channel} = walk) do
+  defp perform(:validate_params, %{ctx: ctx, channel: channel} = walk) do
     %{"method" => method, "params" => params} = ctx.rpc_request
 
     case AdapterFilter.validate_params(channel, method, params) do
@@ -669,13 +669,13 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command(:pass_over, %{channel: channel, rest: rest} = walk),
+  defp perform(:pass_over, %{channel: channel, rest: rest} = walk),
     do: next(%{walk | source: rest, passed_over: walk.passed_over ++ [channel]})
 
-  defp walk_command(:walk_on, %{rest: rest} = walk),
+  defp perform(:walk_on, %{rest: rest} = walk),
     do: next(%{walk | source: rest, passed_over: []})
 
-  defp walk_command(:admit_breaker, %{channel: %Channel{instance_id: instance_id}} = walk)
+  defp perform(:admit_breaker, %{channel: %Channel{instance_id: instance_id}} = walk)
        when is_binary(instance_id) do
     %{channel: channel, ctx: ctx} = walk
 
@@ -689,7 +689,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command(:admit_breaker, %{channel: channel, ctx: ctx} = walk) do
+  defp perform(:admit_breaker, %{channel: channel, ctx: ctx} = walk) do
     Logger.error("Channel has no stable upstream instance identity",
       channel: Channel.to_string(channel),
       request_id: ctx.request_id
@@ -698,7 +698,7 @@ defmodule Lasso.RPC.RequestPipeline do
     walk({:breaker, :unidentified}, walk)
   end
 
-  defp walk_command(:check_identity, %{channel: channel, ctx: ctx} = walk) do
+  defp perform(:check_identity, %{channel: channel, ctx: ctx} = walk) do
     case check_chain_identity(channel, ctx) do
       :ok ->
         walk({:identity, :ok}, walk)
@@ -713,13 +713,13 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command(:reserve, %{channel: channel, ctx: ctx, rest: rest} = walk) do
+  defp perform(:reserve, %{channel: channel, ctx: ctx, rest: rest} = walk) do
     reserved_at_us = RequestContext.since_start_us(ctx)
     route = {channel.instance_id, channel.transport}
     walk({:reservation, route, reserved_at_us, fallback_channel_available?(rest, ctx)}, walk)
   end
 
-  defp walk_command({:activate, deadline_us}, %{channel: channel, ctx: ctx} = walk) do
+  defp perform({:activate, deadline_us}, %{channel: channel, ctx: ctx} = walk) do
     receipt = walk.receipt
     cb_state = if receipt.kind == :half_open, do: :half_open, else: :closed
 
@@ -746,7 +746,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command(:send, %{channel: channel, ctx: ctx} = walk) do
+  defp perform(:send, %{channel: channel, ctx: ctx} = walk) do
     {ctx, outcome, decision} =
       run_owned_attempt(
         channel,
@@ -778,19 +778,19 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp walk_command({:follow, verdict}, walk), do: follow_attempt(verdict, walk)
-  defp walk_command(:claim_peer, walk), do: claim_peer(walk)
+  defp perform({:follow, verdict}, walk), do: follow_attempt(verdict, walk)
+  defp perform(:claim_peer, walk), do: claim_peer(walk)
 
-  defp walk_command({:claim_denied, denied}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform({:claim_denied, denied}, %{attempt: attempt, ctx: ctx} = walk) do
     :ok = ClaimAudit.decision(ctx, denied)
     handle_owner_terminal(attempt.outcome, attempt.channel, ctx, nil, walk.guard)
   end
 
-  defp walk_command({:fallback, kind}, walk), do: fall_back(kind, walk)
+  defp perform({:fallback, kind}, walk), do: fall_back(kind, walk)
 
   # Recovery keeps its original-null terminal. An explained failure says why the alternate's
   # request-fault claim cannot spend a second exploratory send.
-  defp walk_command({:alternate_failed, explained}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform({:alternate_failed, explained}, %{attempt: attempt, ctx: ctx} = walk) do
     %{outcome: outcome, channel: channel} = attempt
     {reason, _latency_ms} = owner_error(outcome)
     explain_alternate_failure(explained, ctx)
@@ -798,9 +798,9 @@ defmodule Lasso.RPC.RequestPipeline do
     return_original(:alternate_failed, %{walk | ctx: ctx})
   end
 
-  defp walk_command({:return_original, decision}, walk), do: return_original(decision, walk)
+  defp perform({:return_original, decision}, walk), do: return_original(decision, walk)
 
-  defp walk_command(:serve_original, %{original: original, ctx: ctx}) do
+  defp perform(:serve_original, %{original: original, ctx: ctx}) do
     ctx =
       ctx
       |> RequestContext.set_executed_channel(original.original_channel)
@@ -814,13 +814,13 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command(:abandon_original, %{original: original, ctx: ctx}) do
+  defp perform(:abandon_original, %{original: original, ctx: ctx}) do
     ctx
     |> RequestContext.release_lease(original.original, :caller_abandoned)
     |> finalize_caller_abandoned()
   end
 
-  defp walk_command(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
 
     ctx =
@@ -832,24 +832,24 @@ defmodule Lasso.RPC.RequestPipeline do
     return_original(:alternate_null, %{walk | ctx: ctx})
   end
 
-  defp walk_command(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
+  defp perform(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
     ctx = RequestContext.release_lease(ctx, ctx.null_recovery.original, :null_recovery_replaced)
     :ok = NullRecovery.decision(ctx, :replaced)
     handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
   end
 
-  defp walk_command(:assess_missing, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform(:assess_missing, %{attempt: attempt, ctx: ctx} = walk) do
     %{decision: {:ok, result}, channel: channel, head: head} = attempt
     decide({:missing, NullRecovery.assess(ctx, channel, result, head)}, walk)
   end
 
-  defp walk_command(:serve_success, %{attempt: attempt, ctx: ctx}) do
+  defp perform(:serve_success, %{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
     handle_success(result, fact_latency_ms(fact), channel, ctx)
   end
 
-  defp walk_command({:recover, height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform({:recover, height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
 
     ctx = %{
@@ -882,12 +882,12 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command({:decline_missing, reason}, %{ctx: ctx} = walk) do
+  defp perform({:decline_missing, reason}, %{ctx: ctx} = walk) do
     :ok = NullRecovery.decision(ctx, reason)
     decide(:missing_declined, walk)
   end
 
-  defp walk_command(:finish_missing, %{attempt: attempt, ctx: ctx, guard: caller_guard}) do
+  defp perform(:finish_missing, %{attempt: attempt, ctx: ctx, guard: caller_guard}) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
 
     case result do
@@ -905,7 +905,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp walk_command({:missing_closed, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
+  defp perform({:missing_closed, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
     %{decision: {:ok, result}} = attempt
 
     ctx
@@ -913,7 +913,7 @@ defmodule Lasso.RPC.RequestPipeline do
     |> finalize_caller_abandoned()
   end
 
-  defp walk_command({:missing_closed, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
+  defp perform({:missing_closed, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
     %{decision: {:ok, result}} = attempt
 
     ctx
@@ -921,13 +921,13 @@ defmodule Lasso.RPC.RequestPipeline do
     |> finalize_bounded_error(:deadline_exhausted)
   end
 
-  defp walk_command({:fallback_ended, recorded, next}, %{attempt: attempt, ctx: ctx} = walk),
+  defp perform({:fallback_ended, recorded, next}, %{attempt: attempt, ctx: ctx} = walk),
     do: fallback_ended(next, %{walk | ctx: fallback_recorded(recorded, ctx, attempt)})
 
-  defp walk_command(:exhaust_dispatch, %{ctx: ctx}),
+  defp perform(:exhaust_dispatch, %{ctx: ctx}),
     do: finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
 
-  defp walk_command({:bounded, reason}, %{ctx: ctx}), do: finalize_bounded_error(ctx, reason)
+  defp perform({:bounded, reason}, %{ctx: ctx}), do: finalize_bounded_error(ctx, reason)
 
   defp exhausted_selection(%CandidateCursor{} = cursor, _candidates), do: cursor
   defp exhausted_selection(_remaining, candidates), do: candidates
@@ -1703,7 +1703,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp fallback_ended(:exhaust_dispatch, %{attempt: attempt, ctx: ctx} = walk),
     do:
-      walk_command(:exhaust_dispatch, %{
+      perform(:exhaust_dispatch, %{
         walk
         | ctx: last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
       })
