@@ -2,7 +2,12 @@
 # functions the shell calls directly, with their call sites, and the branches left in the
 # request driver (clauses of each case, receive and if, and each function clause after a
 # function's first). The clauses of the driver's command interpreter, `perform`, are counted
-# apart: they dispatch on a command's tag and decide nothing.
+# apart: they dispatch on a command's tag and decide nothing. Branches outside `perform` and
+# outside the `observe` functions, which only turn an effect's result into an observation, are
+# counted again on their own: they are where the driver still decides.
+#
+# Core calls are split between the request path and the modules listed in `elsewhere`, which
+# run apart from any one request, each with its reason.
 # Usage: elixir scripts/core_progress.exs [EBIN], default _build/test.
 ebin = List.first(System.argv(), "_build/test/lib/lasso/ebin")
 beams = Path.wildcard(Path.join(ebin, "Elixir.*.beam"))
@@ -35,16 +40,39 @@ walk = fn walk, term, acc ->
   end
 end
 
+elsewhere = %{
+  Lasso.Core.Support.CircuitBreaker =>
+    "a route's breaker, one process shared by every request on the route",
+  Lasso.Config.FileSchema => "configuration loading at boot"
+}
+
 shell = for path <- beams, {mod, fs} = forms.(path), not core?.(mod), do: {mod, walk.(walk, fs, [])}
 
 calls = for {mod, events} <- shell, {:call, m, f, a} <- events, core?.(m), do: {mod, {m, f, a}}
 distinct = calls |> Enum.map(&elem(&1, 1)) |> Enum.uniq()
 IO.puts("direct core calls: #{length(distinct)} functions, #{length(calls)} sites, #{calls |> Enum.map(&elem(&1, 0)) |> Enum.uniq() |> length()} shell modules")
 
+{away, request_path} = Enum.split_with(calls, fn {mod, _mfa} -> Map.has_key?(elsewhere, mod) end)
+IO.puts("request-path core calls: #{request_path |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length()} functions")
+
+for {mod, reason} <- elsewhere,
+    do: IO.puts("  elsewhere #{inspect(mod)}: #{away |> Enum.filter(&(elem(&1, 0) == mod)) |> Enum.map(&elem(&1, 1)) |> Enum.uniq() |> length()} functions; #{reason}")
+
 for driver <- [Lasso.RPC.RequestPipeline] do
   {_, events} = List.keyfind(shell, driver, 0)
   count = fn kind -> events |> Enum.map(fn {^kind, n} -> n; _ -> 0 end) |> Enum.sum() end
   IO.puts("driver branches #{inspect(driver)}: #{count.(:branches)}, command dispatch clauses: #{count.(:dispatch)}")
+
+  {^driver, forms} = forms.(Path.join(ebin, "#{driver}.beam"))
+
+  deciding =
+    for {:function, _, name, _, _} = form <- forms,
+        name != :perform and not String.starts_with?(Atom.to_string(name), "observe"),
+        {:branches, n} <- walk.(walk, form, []),
+        reduce: 0,
+        do: (acc -> acc + n)
+
+  IO.puts("driver branches outside perform and observe: #{deciding}")
 end
 
 if System.get_env("LIST"), do: for(mfa <- Enum.sort(distinct), do: IO.puts("  #{inspect(mfa)}"))
