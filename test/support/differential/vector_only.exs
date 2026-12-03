@@ -3,20 +3,15 @@
 # check fails when the scored runs reach a listed constructor, so a scenario added for one
 # retires its entry.
 [
-  {"no scored scenario sends a method the profile disallows, an invalid payload or a pin the profile lacks",
+  {"no caller hands the machine a payload it cannot prepare: both ingresses validate the id and method, and decoded JSON always encodes",
    [
-     {:observation, {:method, :disallowed}},
-     {:command, :refuse_method},
      {:observation, {:payload, :invalid}},
-     {:command, :refuse_payload},
-     {:command, {:refuse_pin, :not_found}}
+     {:command, :refuse_payload}
    ]},
-  {"no scored scenario reads a block that local publication serves or refuses",
+  {"no scored scenario runs a block publication, so no scored read is served a published block",
    [
      {:observation, {:local, :served, :ok}},
-     {:command, :serve_local},
-     {:observation, {:local, :error}},
-     {:command, :return_local_error}
+     {:command, :serve_local}
    ]},
   {"no scored scenario closes a request at an openness read before its first send",
    [

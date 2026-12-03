@@ -168,6 +168,7 @@ a red gate.
 | A worker's trace events can reach the recorder before the event of the spawn that made it | recorder | both: events of an unowned process wait until a spawn assigns them |
 | The head comparison carries a round's answers forward one block per 20 ms, so a later head read's reference depends on when it lands | head comparison | the read lands 700 ms after the round's verdict, inside the span where the laggard agrees with the peer it reads |
 | Head recovery copies accepted heads every 100 ms, so a read right after a reorg may see the floor before or after the copy | head recovery | every read after a head change waits 300 ms, after the copy |
+| A head told only by newHeads lands before or after the next head-freshness round, so the round that first defers it, and the client reads the test makes until then, vary | harness fixture | the head is told midway between two rounds, and only rounds judged after it count |
 | A subscription's replay after resubscribing reads the head HTTP serves, and the chain may move before or after it asks | subscription recovery | the chain moves only once the replay has asked |
 | A replayed answer restores a request id carrying a runtime-wide counter, so the response's result offset shifts when the counter gains a digit | recorder | both: the offset is read as whether it points at the result |
 | A latency-ranked read offers an unmeasured upstream a background hedge, and whether the hedge's latency is recorded before the next read decides where that read ranks it | selection | each latency-ranked read waits 300 ms, after its hedge finishes |
@@ -942,7 +943,7 @@ atoms fixed to one of them. The scored runs must reach every constructor. Those 
 scenario reaches are listed in `test/support/differential/vector_only.exs`, grouped by that
 reason. Each listed one must be reached by a step vector, and the check fails once a scored run
 reaches it, so a scenario added for a constructor retires its entry. Today the types have 201
-constructors and 59 are listed.
+constructors and 54 are listed.
 
 Two combinations base cannot produce are kept out of the types instead:
 
