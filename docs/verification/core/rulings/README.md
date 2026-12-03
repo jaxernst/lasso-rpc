@@ -254,7 +254,9 @@ detector's own 4,096-grapheme cut (`lib/lasso/core/support/log_range_limit.ex:16
 code and is unchanged.
 
 **Who can see it.** An upstream whose error is longer than 4,096 bytes and shorter than 4,096
-graphemes with a classifying phrase past the byte cut. On one runtime, the same message changes
+graphemes with a classifying phrase past the byte cut. Every message longer than 4,096 bytes
+that is not plain ASCII also changes the `message_fingerprint` the classification telemetry
+reports, because the fingerprint is taken over the bounded message. On one runtime, the same message changes
 classification: a quota phrase after 1,400 copies of `é` written as `e` and a combining mark
 (4,200 bytes, 1,400 graphemes) is quota exhaustion on base and is not read on the branch.
 
@@ -263,8 +265,11 @@ classification: a quota phrase after 1,400 copies of `é` written as `e` and a c
 **Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that the quota phrase after 1,400
 combining sequences is not read and one after 1,300 is, that the cut falls back to a whole code
 point, and that stray continuation bytes at the cut are kept while an unfinished sequence is
-dropped. No harness test sends a message this long, so the trace differential needs no
-exception.
+dropped. In the trace differential, the second ambiguous failure of "signed envelope methods
+stay in the transaction set and ambiguous responses end indeterminate"
+(`harness/test/send_policy_test.exs`, 10,000 copies of `ambiguous λ `) differs from base in
+that fingerprint alone, in the stream of the process that classified it (`@ruled` in
+`test/support/differential/compare.ex`).
 
 ## 8. A locally settled claim's original is released once
 

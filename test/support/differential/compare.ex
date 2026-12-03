@@ -26,11 +26,11 @@ defmodule Lasso.Test.Differential.Compare do
   polls of one run must all be among the other's. Any other difference fails.
 
   An approved ruling changes behaviour against base on purpose, and the comparison expects
-  exactly that change (`@ruled`, `@repeated_release`). A ruling pin that harness traffic
-  reaches fails on base, and its named request differs from base in exactly the fields and
-  ledger streams it lists, every one of them. A ruling that removes a repeated release drops
-  that repeat from base, and its pin must show base repeating it. `--self` compares base with itself and expects none of
-  them.
+  exactly that change (`@ruled`, `@repeated_release`). A test carrying a ruled request ends on
+  base as it names, failing when it pins the ruling, and the named request differs from base in
+  exactly the fields and ledger streams it lists, every one of them. A ruling that removes a
+  repeated release drops that repeat from base, and its pin must show base repeating it.
+  `--self` compares base with itself and expects none of them.
 
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
   builds, the trace points each side reached and which tests reached each outcome.
@@ -38,19 +38,26 @@ defmodule Lasso.Test.Differential.Compare do
 
   alias Lasso.Test.Differential.Outcomes
 
-  # The pins of each approved ruling that harness traffic reaches: the test, the request it
-  # names by method and parameters, and the fields and ledger streams in which that request
-  # differs from base.
+  # The requests of each approved ruling that harness traffic reaches: the test, the request it
+  # names by method and parameters, the fields and ledger streams in which that request differs
+  # from base, and how the test ends on base. A pin of the ruling fails there; a test that only
+  # carries the changed request passes.
   @ruled %{
     "Lasso.Test.Harness.RequestSamplingTest test a claim peer's answer is served though the writes after it cross the deadline" =>
       {1, "eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"],
-       [:received, :answer, :facts, :releases, :requester]},
+       [:received, :answer, :facts, :releases, :requester], :failed},
     "Lasso.Test.Harness.RequestSamplingTest test a head-policy answer is served though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["latest", false], [:received, :answer, :releases, :requester]},
+      {1, "eth_getBlockByNumber", ["latest", false], [:received, :answer, :releases, :requester],
+       :failed},
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's block is judged though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["0x2712", false], [:received, :answer, :releases, :requester]},
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:received, :answer, :releases, :requester],
+       :failed},
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's null is judged though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["0x2712", false], [:releases, :requester]}
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:releases, :requester], :failed},
+    "Lasso.Test.Harness.SendPolicyTest test signed envelope methods stay in the transaction set and ambiguous responses end indeterminate" =>
+      {7, "vendor_submission_1",
+       ["0x02e2018001028252089411111111111111111111111111111111111111118080c0800101"],
+       [{:requester, 1}], :passed}
   }
 
   # The tests in which base releases a locally settled claim's original twice.
@@ -138,7 +145,7 @@ defmodule Lasso.Test.Differential.Compare do
   defp tests(manifest, recording, which, base?) do
     missing =
       for {label, listed} <- Enum.sort(manifest),
-          expected = if(base? and Map.has_key?(@ruled, label), do: :failed, else: listed),
+          expected = if(base?, do: base_state(label, listed), else: listed),
           Map.get(recording.labels, label) != expected,
           do:
             "TEST #{label}\n  expected #{expected} in the #{which} run, got #{inspect(Map.get(recording.labels, label, :not_run))}"
@@ -207,14 +214,21 @@ defmodule Lasso.Test.Differential.Compare do
 
   defp ruled(label, {_ingress, _route, method, {params, _opts}}) do
     case Map.fetch(@ruled, label) do
-      {:ok, {_ruling, ^method, ^params, _differs} = ruled} -> ruled
+      {:ok, {_ruling, ^method, ^params, _differs, _base} = ruled} -> ruled
       _other -> nil
     end
   end
 
   defp ruled(_label, _identity), do: nil
 
-  defp ruled_request(label, identity, a, b, {ruling, _method, _params, differs}) do
+  defp base_state(label, listed) do
+    case Map.fetch(@ruled, label) do
+      {:ok, {_ruling, _method, _params, _differs, base}} -> base
+      :error -> listed
+    end
+  end
+
+  defp ruled_request(label, identity, a, b, {ruling, _method, _params, differs, _base}) do
     found =
       if length(a) == length(b),
         do: a |> Enum.zip(b) |> Enum.flat_map(fn {x, y} -> differing(x, y) end) |> Enum.uniq(),
