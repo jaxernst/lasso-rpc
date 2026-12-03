@@ -3,7 +3,7 @@
 # to the machine can retire or rename them, and the gate fails until this list is reviewed.
 31f23d05ad79	killed	control: a refused method marks the request as recovering
 212e0d105b76	killed	control: candidate admission reads the clock one microsecond early
-e6d97d96d095	survived	equivalent: both swapped error_openness clauses return {:close, :caller_abandoned} without reading facts
+89a257147ab8	survived	equivalent: both swapped error_openness clauses return {:close, :caller_abandoned} without reading facts
 11c9b5e77612	survived	equivalent: equal certainty ranks mean the same certainty, so keeping either on a tie is identical
 9f00ea7624b4	survived	equivalent: ranks -1, 1, 2 keep the strict order of 0, 1, 2 for every pair of certainties
 1c6f824ff9de	survived	equivalent: ranks 0, 1, 3 keep the strict order of 0, 1, 2 for every pair of certainties

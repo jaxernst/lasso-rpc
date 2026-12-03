@@ -930,6 +930,36 @@ in the shell on a read, with minor collections unchanged; reclaimed words still 
 Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
 words rose 1.3% against phase 1.
 
+The shell no longer edits the request between steps. The machine records each attempt, counts
+the retries and the repeated error categories, and classifies the error from the attempt's raw
+report on every path: recovery, plain fallback, a policy retry, a claimed peer and an
+alternate. It also spends the extra send when it claims a peer; `ClaimAudit.start/4` only
+opens the audit.
+
+## What the scored runs reach
+
+`Lasso.Test.Differential.Reach` expands the machine's declared `observation` and `command`
+types into constructors: each alternative with every position whose type is a finite set of
+atoms fixed to one of them. The scored runs must reach every constructor. Those no scored
+scenario reaches are listed in `test/support/differential/vector_only.exs`, grouped by that
+reason. Each listed one must be reached by a step vector, and the check fails once a scored run
+reaches it, so a scenario added for a constructor retires its entry. Today the types have 201
+constructors and 59 are listed.
+
+Two combinations base cannot produce are kept out of the types instead:
+
+- **A transport timeout is indeterminate.** After ruling 5 a timeout never proves a send
+  unsent: a failure before dispatch, on either transport, is a predispatch failure. A send
+  already dispatched times out only at or after its cutoff: Finch's receive and request
+  timeouts are the remaining time plus one second, the task wait runs to the deadline, a late
+  reply is judged against the attempt cutoff, and the WebSocket timer uses the owner's cutoff.
+  The owner judges a completion stamped at or after the cutoff a deadline
+  (`request_owner.ex:178-195`), which ends `Deadline`, not a timed-out transport failure. What
+  times out before the cutoff is a connect or a started send that cannot prove dispatch.
+- **A settled claim peer is held.** Base reads the caller before serving whenever a head
+  policy, a null recovery or a claim peer holds the request (`549f3e034:request_pipeline.ex:1534-1536`),
+  and the shell's held flag is the same disjunction.
+
 ## Mutants of the machine
 
 `scripts/mutation/mutate.exs lib/lasso_core/request.ex` compiles `lib/lasso_core` in memory,
@@ -945,7 +975,7 @@ unless that list names it as surviving with its reason, and the two controls it 
 method marked as recovering and admission one microsecond early, must be killed. The four listed
 survivors are equivalent: two swapped `error_openness` clauses that return the same value
 without reading facts, and three edits to the certainty ranks that keep their strict order.
-At `request.ex` today 843 of 847 compiling mutants are killed.
+At `request.ex` today 921 of 925 compiling mutants are killed.
 
 ## Observation producers
 
@@ -977,14 +1007,14 @@ judgement rows below as the fourth progress number.
 | `{:identity, verdict}` | `check_chain_identity/2` | judgement | the diagnostic and WebSocket exemptions apply before the quarantine row |
 | `{:reservation, route, now_us, fallback}` | `fallback_channel_available?/2` | judgement | the clock is a reading; whether a fallback remains is not |
 | `{:activated, activation}` | `CircuitBreaker` receipt activation | service | receipt activation |
-| `{:attempted, ...}` | `observe_attempt/3` | judgement | the ending is the owner's result; fallback eligibility and the held error are shell verdicts |
-| `{:qualified, disposition}` | `HeadPolicy.accept/3` | judgement | the head policy judges the answer |
+| `{:attempted, ...}` | `observe_attempt/3` | judgement | the ending is the owner's result and the route and raw error are readings; fallback eligibility and the held error are shell verdicts |
+| `{:qualified, disposition}`, `{:qualified, :retry, error}` | `HeadPolicy.accept/3` | judgement | the head policy judges the answer |
 | `{:projected, effect}` | `ExecutionProjector.qualify/2` | judgement | the projection decides the breaker effect |
 | `{:siblings_marked, groups}` | `SiblingLast.mark/4` | judgement | the writer decides which vendor groups refused |
 | `{:commit_facts, historical, refusal}` | `historical_state_read?/1`, `observe_refusal/2` | judgement | the shell classifies the read and the refusal |
 | `{:pruned, pruned}` | `Constraint.pruned_state?/1` | judgement | the shell classifies the error |
 | `{:rejection, rejection}` | `rejection/1` | judgement | the shell classifies the error |
-| `{:settled, held, claim_peer}` | `perform(:check_missing)` | judgement | reads holders the shell keeps for the machine |
+| `{:settled, held, claim_peer}` | `perform(:check_missing)` | judgement | reads holders the shell keeps for the machine; a claim peer is always held |
 | `{:caller, open}` | `caller_open?/1` | reading | |
 | `:rest_ordered` | `order_siblings/2` | judgement | the shell orders the rest |
 | `{:claim_mode, mode}` | `ClaimAudit.mode/1` | reading | |
@@ -992,6 +1022,7 @@ judgement rows below as the fourth progress number.
 | `{:range, translation}` | `LogRangeLimit` translation | judgement | the shell translates the range error |
 | `{:upstream_limit, limited}` | `LogRangeLimit.upstream_limit?/1` | judgement | the shell classifies the limit |
 | `{:clock, purpose, now_us}` | `RequestContext.since_start_us/1` | reading | |
+| `{:peer, found}` | `perform(:find_peer)` | reading | the next channel of the rest, if any |
 | `{:null_result, null}` | `Success.null_result?/1` | reading | the answer's result is null |
 | `{:mixed_not_found, mixed}` | `mixed_method_not_found?/2` | judgement | the shell reads the attempt history |
 | `{:missing, assessment}` | `NullRecovery.assess/4` | judgement | `LassoCore.Recovery.assess/1` decides, fed by a fact loop |
