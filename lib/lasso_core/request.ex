@@ -376,6 +376,7 @@ defmodule LassoCore.Request do
           | :check_identity
           | :reserve
           | :abandon_receipt
+          | :log_identity_rejection
           | {:activate, integer()}
           | :send
           | :retire_dispatched_error
@@ -549,7 +550,9 @@ defmodule LassoCore.Request do
   def step(request, {:identity, :ok}), do: {request, [:reserve]}
 
   def step(request, {:identity, :rejected}),
-    do: {skip_candidate(request, {:some, :chain_identity_rejected}), [:abandon_receipt, :walk_on]}
+    do:
+      {skip_candidate(request, {:some, :chain_identity_rejected}),
+       [:abandon_receipt, :log_identity_rejection, :walk_on]}
 
   def step(
         %{budget: budget} = request,

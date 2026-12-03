@@ -587,6 +587,15 @@ defmodule Lasso.RPC.RequestPipeline do
     walk
   end
 
+  defp effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
+    Logger.warning("HTTP provider chain identity rejected, skipping",
+      instance_id: channel.instance_id,
+      request_id: ctx.request_id
+    )
+
+    walk
+  end
+
   defp effect(:retire_dispatched_error, %{ctx: ctx} = walk),
     do: %{walk | ctx: retire_last_error(ctx, :retry_dispatched)}
 
@@ -789,11 +798,6 @@ defmodule Lasso.RPC.RequestPipeline do
         walk({:identity, :ok}, walk)
 
       {:error, :chain_identity_rejected} ->
-        Logger.warning("HTTP provider chain identity rejected, skipping",
-          instance_id: channel.instance_id,
-          request_id: ctx.request_id
-        )
-
         walk({:identity, :rejected}, walk)
     end
   end
