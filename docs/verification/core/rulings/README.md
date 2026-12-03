@@ -134,7 +134,8 @@ client or upstream can see differ from base.
 
 Status: approved, on `main` as 549f3e034 and merged here, so the base itself answers the
 deadline whichever timer is handled first. Which of them stops the request task still decides
-whether that task releases its lease, so the differential keeps its silent-upstream order.
+whether that task releases its lease, so the differential keeps its silent-upstream order: a
+transport inside an attempt owner's worker waits for the owner's cutoff.
 
 **Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
 request gives when its last allowed send ends that way. Probes, config validation and

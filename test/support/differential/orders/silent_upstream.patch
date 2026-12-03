@@ -1,17 +1,34 @@
 --- a/lib/lasso/core/transport/http/adapters/finch.ex
 +++ b/lib/lasso/core/transport/http/adapters/finch.ex
-@@ -426,3 +426,6 @@
+@@ -425,5 +425,10 @@
+     wait_ms = max(-Integer.floor_div(System.monotonic_time(:microsecond) - deadline_us, 1_000), 0)
  
 -    case Task.yield(task, wait_ms) do
-+    # Forced order for the trace differential: an attempt's transport never gives up on its
-+    # own, so the attempt owner's cutoff always stops a silent upstream's request task, and
-+    # whether that task released its lease does not depend on which timer fired first.
-+    case Task.yield(task, if(context, do: :infinity, else: wait_ms)) do
++    # Forced order for the trace differential: a transport inside an attempt owner's worker
++    # never gives up on its own, so the owner's cutoff always stops a silent upstream's
++    # request task, and whether that task released its lease does not depend on which timer
++    # fired first. A configured adapter may drop its attempt options, so the worker's own
++    # installed context decides.
++    case Task.yield(task, if(AttemptProtocol.context(), do: :infinity, else: wait_ms)) do
        {:ok, {{:returned, result}, state}} ->
+         DispatchTracker.merge_attempt(context, state)
 --- a/lib/lasso/core/transport/websocket/websocket.ex
 +++ b/lib/lasso/core/transport/websocket/websocket.ex
-@@ -432 +432,3 @@
+@@ -299,5 +299,7 @@
+              deadline_us,
+              encoded,
+-             call_timeout_ms(deadline_us)
++             # Forced order for the trace differential: a worker's send held at its connection
++             # waits for the attempt owner's cutoff instead of timing out with it.
++             if(context, do: :infinity, else: call_timeout_ms(deadline_us))
+            ) do
+       await_transport_response(%{
+@@ -430,5 +432,7 @@
+         end
+ 
 -      {:ws_transport_timeout, ^token, ^generation} ->
 +      # Forced order for the trace differential: an attempt's transport never gives up on its
 +      # own; the attempt owner's cutoff always ends a silent upstream.
 +      {:ws_transport_timeout, ^token, ^generation} when is_nil(context) ->
+         report(context, Websocket.lost_report(:timeout, certainty))
+         {:error, normalize_ws_error(:timeout, provider_id)}

@@ -142,12 +142,14 @@ same build see the same names. Where base truly races, a patch in
 `test/support/differential/orders/` forces one order in every build compared. There are two.
 `request_draws.patch` seeds each request's random draws from the request itself, so a random
 rank falls the same way in both builds; it goes once draws cross into the core as data.
-`silent_upstream.patch` keeps an attempt's HTTP and WebSocket transports from giving up on
-their own, so the attempt owner's cutoff always stops a silent upstream. Since
+`silent_upstream.patch` keeps a transport running inside an attempt owner's worker from giving
+up on its own, so the owner's cutoff always stops a silent upstream. It covers the HTTP
+adapter's wait (keyed on the worker's installed context, since a configured adapter may drop
+its attempt options), the WebSocket send's authorization call and its timeout. Since
 [ruling 5](../rulings/README.md#5-silence-through-an-attempts-allotted-window-is-one-ending)
-a silent upstream ends as a deadline on base either way, but the adapter's wait and the owner's
-timer still expire together, and whether the stopped request task released its lease first
-depends on which is handled first.
+a silent upstream ends as a deadline on base either way, but each of those waits and the
+owner's timer still expire in the same millisecond, and whether the stopped request task
+released its lease first depends on which is handled first.
 
 `harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public
@@ -346,8 +348,7 @@ disposes of entered the core.
 Leaf parity reaches the adapter's and both transports' private choices through bridges run
 inside an attempt context, and compares exception messages with their flat maps' entries
 sorted, since inspected atom keys print in each build's atom-table order. The silent-upstream
-order patch anchors on the WebSocket timeout clause alone, so it applies to the base and the
-moved code alike. Each step was compared with both baselines over every harness test and seeds
+order patch anchors on lines both the base and the moved code share, so it applies to each. Each step was compared with both baselines over every harness test and seeds
 1 to 2000; every difference fell in a class where the base varies between its own runs, and a
 difference seen once in load-balanced deferral and in seed 925 matched the base in three runs
 of each alone.
