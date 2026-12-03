@@ -358,9 +358,9 @@ defmodule LassoCore.Rank do
   defp race_keys([], uniforms), do: {[], uniforms}
 
   defp race_keys([{item, weight} | weighted], [uniform | uniforms]) do
+    key = [(0 - :math.log(min(max(uniform, @least_uniform), 1.0))) / weight]
     {keyed, uniforms} = race_keys(weighted, uniforms)
-    draw = 0 - :math.log(min(max(uniform, @least_uniform), 1.0))
-    {[{[draw / weight], item} | keyed], uniforms}
+    {[{key, item} | keyed], uniforms}
   end
 
   # Each item takes the next draw in order, and the items sort by draw from the last drawn to
