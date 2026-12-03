@@ -52,8 +52,13 @@ defmodule LassoCore.Request do
           refused_vendor_groups: [atom()],
           terminal_reason: atom() | nil,
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
-          bypass_param_limits: boolean()
+          bypass_param_limits: boolean(),
+          pin: pin(),
+          recovering: boolean()
         }
+
+  @typedoc "Whether the request names the provider it is sent to."
+  @type pin :: :pinned | :unpinned
 
   @typedoc "What the request does once an attempt has ended."
   @type attempt_verdict ::
@@ -78,12 +83,6 @@ defmodule LassoCore.Request do
   @typedoc "How a request whose fallback found no next candidate ends."
   @type exhausted_fallback ::
           :dispatch_budget_exhausted | :walk_on | :walk_on_recorded | :providers_exhausted
-
-  @typedoc "How the candidate walk treats its next candidate."
-  @type candidate_turn :: :admit_unchecked | :demote | :admit
-
-  @typedoc "What the walk does once its candidates run out."
-  @type no_candidate :: :retry_param_rejected | :exhausted
 
   @typedoc "What the walk does after a reservation was refused."
   @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
@@ -120,7 +119,9 @@ defmodule LassoCore.Request do
       refused_vendor_groups: [],
       terminal_reason: nil,
       request_dispatch_certainty: :not_dispatched,
-      bypass_param_limits: false
+      bypass_param_limits: false,
+      pin: :unpinned,
+      recovering: false
     }
   end
 
@@ -199,7 +200,7 @@ defmodule LassoCore.Request do
       recovery or a claim peer, then `:caller_open?`, whether its caller is still waiting and
       the owner is not shutting down. The deadline bounds the wait for an upstream, so an
       answer that has arrived is not withdrawn for the time the writes after it took;
-    * `:recovering?` and `:claim_peer?`;
+    * `:claim_peer?` when the request is not recovering a missing answer;
     * for an ordinary failure, first `:ordered_rest`, the rest with the siblings of vendors
       that refused the request ordered, a live read taken before any other the failure asks
       for, then `:claim_mode`, `:claim_assessment` when the mode is `:on`,
@@ -208,10 +209,10 @@ defmodule LassoCore.Request do
       `:upstream_limit?` for a range error and `:fallback_eligible?` otherwise.
   """
   @spec after_attempt(t(), Ending.t(), Facts.t()) :: attempt_verdict() | {:read, atom()}
-  def after_attempt(%{budget: budget}, ending, facts) do
+  def after_attempt(%{budget: budget} = request, ending, facts) do
     case indeterminate_send?(budget, ending, facts) do
       true -> :indeterminate_send
-      false -> after_determinate(budget, ending, facts)
+      false -> after_determinate(request, ending, facts)
       asked -> asked
     end
   end
@@ -261,18 +262,18 @@ defmodule LassoCore.Request do
   defp sync_timeout_ending?(_ending, _facts), do: false
 
   defp after_determinate(
-         %{classified_by: :default},
+         %{budget: %{classified_by: :default}},
          Ending.response(kind: :application_error, error_code: {:some, -32_601}),
          _facts
        ),
        do: :method_unavailable
 
-  defp after_determinate(_budget, _ending, facts) do
+  defp after_determinate(request, _ending, facts) do
     case Facts.read(facts, :head_decision) do
       {:ok, :error} -> :success_rejected
       {:ok, :ok} -> serve(facts)
       {:ok, :retry} -> retried_success(facts)
-      {:ok, :continue} -> after_failure(facts)
+      {:ok, :continue} -> after_failure(request, facts)
       asked -> asked
     end
   end
@@ -301,13 +302,8 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp after_failure(facts) do
-    case Facts.read(facts, :recovering?) do
-      {:ok, true} -> :alternate_failed
-      {:ok, false} -> peer_failure(facts)
-      asked -> asked
-    end
-  end
+  defp after_failure(%{recovering: true}, _facts), do: :alternate_failed
+  defp after_failure(_request, facts), do: peer_failure(facts)
 
   defp peer_failure(facts) do
     case Facts.read(facts, :claim_peer?) do
@@ -421,60 +417,6 @@ defmodule LassoCore.Request do
     end
   end
 
-  @doc """
-  How the candidate walk treats its next candidate. A request already past its parameter
-  limits admits it without checking them. Otherwise a candidate whose upstream learned to
-  refuse the method moves behind the rest when no provider is pinned and some of the rest
-  does not refuse it.
-
-  Asks, in this order and only as the decision reaches them, for `:listed_rest?`, whether the
-  rest is a plain list, `:pinned?`, whether the request names its provider, `:refused?`,
-  whether the candidate's upstream refuses the method, and `:rest_refused?`, whether every
-  one of the rest does.
-  """
-  @spec candidate_turn(t(), Facts.t()) :: candidate_turn() | {:read, atom()}
-  def candidate_turn(%{bypass_param_limits: true}, _facts), do: :admit_unchecked
-
-  def candidate_turn(_request, facts) do
-    case Facts.read(facts, :listed_rest?) do
-      {:ok, true} -> unpinned_turn(facts)
-      {:ok, false} -> :admit
-      asked -> asked
-    end
-  end
-
-  defp unpinned_turn(facts) do
-    case Facts.read(facts, :pinned?) do
-      {:ok, false} -> refused_turn(facts)
-      {:ok, true} -> :admit
-      asked -> asked
-    end
-  end
-
-  defp refused_turn(facts) do
-    case Facts.read(facts, :refused?) do
-      {:ok, true} -> demoted_turn(facts)
-      {:ok, false} -> :admit
-      asked -> asked
-    end
-  end
-
-  defp demoted_turn(facts) do
-    case Facts.read(facts, :rest_refused?) do
-      {:ok, false} -> :demote
-      {:ok, true} -> :admit
-      asked -> asked
-    end
-  end
-
-  @doc """
-  What the walk does once its candidates run out: candidates passed over only for their
-  parameter limits, `:some`, are tried past those limits when the phase has attempted nothing.
-  """
-  @spec no_candidate(t(), :some | :none) :: no_candidate()
-  def no_candidate(%{phase_attempt_count: 0}, :some), do: :retry_param_rejected
-  def no_candidate(_request, _param_rejected), do: :exhausted
-
   @doc "Records `reason` as why the request ended, unless an earlier reason stands."
   @spec end_with(t(), atom()) :: t()
   def end_with(%{terminal_reason: nil} = request, reason),
@@ -578,10 +520,18 @@ defmodule LassoCore.Request do
   @typedoc "Whether the request may go on, or who closed it."
   @type openness :: :ok | :caller_abandoned | :deadline_exhausted
 
+  @typedoc "Who closed a request that may not go on."
+  @type closed :: :caller_abandoned | :deadline_exhausted
+
   @typedoc """
-  What the shell observed performing the machine's last command. Performing a command that
-  captures the route or prepares a valid payload also reads whether the request is still open;
-  finding no reachable pinned provider also reads where that provider stands.
+  What a selection or a pop found: a candidate, none, or none because the routing
+  configuration the cursor was built from changed.
+  """
+  @type found :: :some | :none | :stale
+
+  @typedoc """
+  What the shell observed performing the machine's last command. Observing a step that may
+  have taken time also reads whether the request is still open.
   """
   @type observation ::
           {:method, :allowed | :disallowed}
@@ -589,24 +539,67 @@ defmodule LassoCore.Request do
           | {:route_captured, openness()}
           | {:payload, :ok, openness()}
           | {:payload, :invalid}
-          | {:override, :ok}
+          | {:override, :ok, pin()}
           | {:override, :missing, pin_scope()}
+          | {:local, :continue | :served, openness()}
+          | {:local, :closed, closed()}
+          | {:local, :error}
+          | {:selected, found(), openness()}
+          | {:next, openness()}
+          | {:popped, :listed | :cursor}
+          | {:popped_none, :some | :none, :done | :stale}
+          | {:refused, boolean()}
+          | {:rest_refused, boolean()}
+          | {:admission_clock, integer()}
+          | {:params, :ok | :rejected}
+          | {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
+          | {:identity, :ok | :rejected}
+          | {:reservation, route(), integer(), boolean()}
+          | {:activated, :ok | {:stale, route()}}
 
   @typedoc """
-  What the shell does next. `:admit` hands the prepared request to local publication and then
-  the walk.
+  What the shell does next. `:check_local` asks whether a locally published block answers the
+  request; `:select` ranks its candidates. `:pass_over` and `:walk_on` both move to the rest of
+  the candidates; the first keeps the current one among those passed over for their
+  parameters, the second forgets every candidate passed over so far. `:abandon_receipt` gives
+  back the current candidate's breaker admission. `{:activate, deadline_us}` carries the
+  attempt's cutoff, counted from the request's start.
   """
   @type command ::
           :initialize_head
           | :capture_route
           | :prepare_payload
           | :check_override
-          | :admit
+          | :check_local
           | :refuse_method
           | :refuse_payload
           | {:refuse_pin, pin_refusal()}
+          | :serve_local
+          | :return_local_error
+          | :select
+          | :start_upstream
+          | :no_channels
+          | {:selection_bounded, :some | :none}
+          | :pop
+          | :check_refusal
+          | :check_rest_refusal
+          | :demote
+          | :admit_candidate
+          | :retry_passed_over
+          | :exhaust
+          | :validate_params
+          | :pass_over
+          | :walk_on
+          | :admit_breaker
+          | :check_identity
+          | :reserve
+          | :abandon_receipt
+          | {:activate, integer()}
+          | :send
+          | :exhaust_dispatch
           | {:close, :caller_abandoned}
-          | {:bounded, :deadline_exhausted}
+          | {:bounded, atom()}
+          | {:return_original, :alternate_failed | :alternate_unavailable}
 
   @typedoc """
   Where a pinned provider the captured route cannot reach stands: in a route that names its
@@ -618,11 +611,22 @@ defmodule LassoCore.Request do
 
   @type pin_refusal :: :outside_route | :reserved | :not_found
 
+  @type breaker_refusal ::
+          :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
+
   @doc """
   The request machine: the request after `observation` and the commands the shell performs
-  next, in order. It covers preparation, from the method check through head setup, route
-  capture, the encoded payload and a pinned provider, with the request's openness checked after
-  capture and again after the payload.
+  next, in order.
+
+  It covers preparation, from the method check through head setup, route capture, the encoded
+  payload and a pinned provider; a locally published answer; and the walk over the selection's
+  candidates up to each send. A candidate whose upstream learned to refuse the method moves
+  behind the rest when the request pins no provider, its rest is a plain list and some of the
+  rest does not refuse it; a request already past its parameter limits admits every candidate
+  without checking them. Candidates passed over only for their parameter limits are tried past
+  those limits when the walk runs out before the phase has attempted anything. A request
+  recovering a missing answer returns that answer rather than ending on its own failure: the
+  alternate's deadline sits inside the request's, so the original is still on time.
   """
   @spec step(t(), observation()) :: {t(), [command()]}
   def step(request, {:method, :allowed}), do: {request, [:initialize_head]}
@@ -633,13 +637,123 @@ defmodule LassoCore.Request do
   def step(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
   def step(request, {:payload, :ok, closed}), do: {request, closed(closed)}
   def step(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  def step(request, {:override, :ok}), do: {request, [:admit]}
+  def step(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_local]}
 
   def step(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
 
+  def step(request, {:local, :continue, :ok}), do: {request, [:select]}
+  def step(request, {:local, :served, :ok}), do: {request, [:serve_local]}
+  def step(request, {:local, :error}), do: {request, [:return_local_error]}
+  def step(request, {:local, _outcome, closed}), do: {request, closed(closed)}
+
+  def step(request, {:selected, :stale, openness}),
+    do:
+      step(
+        %{request | terminal_reason: :routing_configuration_changed},
+        {:selected, :none, openness}
+      )
+
+  def step(request, {:selected, :some, :ok}), do: {request, [:start_upstream]}
+  def step(request, {:selected, :none, :ok}), do: {request, [:no_channels]}
+
+  def step(request, {:selected, _found, :caller_abandoned}),
+    do: {request, closed(:caller_abandoned)}
+
+  def step(request, {:selected, found, :deadline_exhausted}),
+    do: {request, [{:selection_bounded, found}]}
+
+  def step(request, {:next, :ok}), do: {request, [:pop]}
+  def step(request, {:next, :caller_abandoned}), do: {request, closed(:caller_abandoned)}
+  def step(request, {:next, :deadline_exhausted}), do: bounded(request, :deadline_exhausted)
+
+  def step(%{bypass_param_limits: true} = request, {:popped, _rest}),
+    do: {request, [:admit_candidate]}
+
+  def step(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
+  def step(request, {:popped, _rest}), do: {request, [:admit_candidate]}
+  def step(request, {:refused, true}), do: {request, [:check_rest_refusal]}
+  def step(request, {:refused, false}), do: {request, [:admit_candidate]}
+  def step(request, {:rest_refused, true}), do: {request, [:admit_candidate]}
+  def step(request, {:rest_refused, false}), do: {request, [:demote]}
+
+  def step(request, {:popped_none, passed_over, :stale}),
+    do:
+      step(
+        %{request | terminal_reason: :routing_configuration_changed},
+        {:popped_none, passed_over, :done}
+      )
+
+  def step(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
+    do: {%{request | bypass_param_limits: true}, [:retry_passed_over]}
+
+  def step(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
+    do: {request, [{:return_original, :alternate_unavailable}]}
+
+  def step(request, {:popped_none, _passed_over, :done}), do: {request, [:exhaust]}
+
+  def step(%{budget: budget} = request, {:admission_clock, now_us}) do
+    case Budget.admit_candidate(budget, now_us) do
+      {:ok, budget} -> {%{request | budget: budget}, [validation(request)]}
+      {:error, reason} -> bounded(request, reason)
+    end
+  end
+
+  def step(request, {:params, :ok}), do: {request, [:admit_breaker]}
+  def step(request, {:params, :rejected}), do: {skip_candidate(request, :none), [:pass_over]}
+  def step(request, {:breaker, :admitted}), do: {request, [:check_identity]}
+  def step(request, {:breaker, :unidentified}), do: {skip_candidate(request, :none), [:walk_on]}
+
+  def step(request, {:breaker, {:rejected, reason}}),
+    do: {skip_candidate(request, {:some, breaker_rejection(reason)}), [:walk_on]}
+
+  def step(request, {:identity, :ok}), do: {request, [:reserve]}
+
+  def step(request, {:identity, :rejected}),
+    do: {skip_candidate(request, {:some, :chain_identity_rejected}), [:abandon_receipt, :walk_on]}
+
+  def step(
+        %{budget: budget} = request,
+        {:reservation, {instance_id, transport}, now_us, fallback_available?}
+      ) do
+    case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
+      {:ok, budget, timeout_ms} ->
+        {%{request | budget: budget},
+         [{:activate, Budget.attempt_deadline_us(budget, now_us, timeout_ms)}]}
+
+      {:error, reason} ->
+        {request, commands} = refused_dispatch(request, dispatch_rejection(reason), reason)
+        {request, [:abandon_receipt | commands]}
+    end
+  end
+
+  def step(request, {:activated, :ok}), do: {request, [:send]}
+
+  def step(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
+    budget = Budget.release_dispatch(budget, instance_id, transport)
+
+    {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}),
+     [:abandon_receipt, :walk_on]}
+  end
+
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
   defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]
+
+  defp validation(%{bypass_param_limits: true}), do: :admit_breaker
+  defp validation(_request), do: :validate_params
+
+  defp refused_dispatch(request, :next_candidate, _reason), do: {request, [:walk_on]}
+
+  defp refused_dispatch(request, :profile_exhausted, reason),
+    do: {%{request | terminal_reason: reason}, [:exhaust_dispatch]}
+
+  defp refused_dispatch(request, {:bounded, reason}, _reason),
+    do: bounded(%{request | terminal_reason: reason}, reason)
+
+  defp bounded(%{recovering: true} = request, _reason),
+    do: {request, [{:return_original, :alternate_failed}]}
+
+  defp bounded(request, reason), do: {request, [{:bounded, reason}]}
 
   @doc "Why a pinned provider the captured route cannot reach is refused."
   @spec pin_refusal(pin_scope()) :: pin_refusal()
@@ -673,46 +787,17 @@ defmodule LassoCore.Request do
     end
   end
 
-  @typedoc "What the shell tells the request's walk it found or did."
+  @typedoc "What the shell tells the request about an attempt that ended and what followed it."
   @type walk_event ::
-          {:selected, :some | :none}
-          | :next
-          | :popped
-          | {:popped_none, :some | :none}
-          | {:params, :ok | :rejected}
-          | {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
-          | {:identity, :ok | :rejected}
-          | {:reserved, :ok | {:error, atom()}}
-          | {:activated, :ok | {:stale, route()}}
-          | {:attempt_ended, Ending.t()}
+          {:attempt_ended, Ending.t()}
           | {:fallback_none, Ending.t()}
           | {:missing, :ordinary | {:declined, atom()} | {:recover, integer(), term()}}
-          | {:end_bounded, atom()}
           | :original_held
           | :missing_declined
 
-  @typedoc """
-  What the shell does next on the request's walk. `:pass_over` and `:walk_on` both move to the
-  rest of the candidates; the first keeps the current one among those passed over for their
-  parameters, the second forgets every candidate passed over so far.
-  """
+  @typedoc "What the shell does next after an attempt."
   @type walk_command ::
-          :start_upstream
-          | :no_channels
-          | {:selection_bounded, :some | :none}
-          | :pop
-          | {:close, :caller_abandoned}
-          | :retry_passed_over
-          | :exhaust
-          | :demote
-          | :validate_params
-          | :pass_over
-          | :walk_on
-          | :admit_breaker
-          | :check_identity
-          | :reserve
-          | :activate
-          | :send
+          {:close, :caller_abandoned}
           | :exhaust_dispatch
           | {:bounded, atom()}
           | {:follow, attempt_verdict() | {:range_terminal, term()}}
@@ -733,90 +818,17 @@ defmodule LassoCore.Request do
           | :serve_original
           | :abandon_original
 
-  @type breaker_refusal ::
-          :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
-
   @doc """
-  One turn of the request's walk, from the selection's first candidate through each attempt's
-  verdict, its fallback or claim, and a served or recovered answer: the request after `event`
-  and what the shell does next.
+  What the request does once an attempt has ended, through its fallback or claim and a served
+  or recovered answer: the request after `event` and what the shell does next.
 
-  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`), the candidate
-  turn's facts, `:now_us` when a candidate, claim or recovery is admitted against the budget,
-  `:recovering?` when the request may end while it holds a missing answer, `:caller_open?`
-  before that answer is returned, `:null_result?` for an alternate's served answer, and the
-  facts of `after_attempt/3`, `exhausted_fallback/3` and `Recovery.denial/2`.
+  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`) before a
+  declined recovery's answer is returned, `:now_us` when a claim or recovery is admitted against
+  the budget, `:caller_open?` before a held answer is returned, `:null_result?` for an
+  alternate's served answer, and the facts of `after_attempt/3`, `exhausted_fallback/3` and
+  `Recovery.denial/2`.
   """
   @spec step(t(), walk_event(), Facts.t()) :: {t(), walk_command()} | {:read, atom()}
-  def step(request, {:selected, picked}, facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> selected(request, picked)
-      {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
-      {:ok, :deadline_exhausted} -> {request, {:selection_bounded, picked}}
-      asked -> asked
-    end
-  end
-
-  def step(request, :next, facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> {request, :pop}
-      {:ok, :caller_abandoned} -> {request, {:close, :caller_abandoned}}
-      {:ok, :deadline_exhausted} -> bounded(request, :deadline_exhausted, facts)
-      asked -> asked
-    end
-  end
-
-  def step(request, {:popped_none, passed_over}, facts) do
-    case no_candidate(request, passed_over) do
-      :retry_param_rejected -> {%{request | bypass_param_limits: true}, :retry_passed_over}
-      :exhausted -> exhausted(request, facts)
-    end
-  end
-
-  def step(request, :popped, facts) do
-    case candidate_turn(request, facts) do
-      :admit_unchecked -> admit(request, :admit_breaker, facts)
-      :admit -> admit(request, :validate_params, facts)
-      :demote -> {request, :demote}
-      asked -> asked
-    end
-  end
-
-  def step(request, {:params, :ok}, _facts), do: {request, :admit_breaker}
-
-  def step(request, {:params, :rejected}, _facts),
-    do: {skip_candidate(request, :none), :pass_over}
-
-  def step(request, {:breaker, :admitted}, _facts), do: {request, :check_identity}
-
-  def step(request, {:breaker, :unidentified}, _facts),
-    do: {skip_candidate(request, :none), :walk_on}
-
-  def step(request, {:breaker, {:rejected, reason}}, _facts),
-    do: {skip_candidate(request, {:some, breaker_rejection(reason)}), :walk_on}
-
-  def step(request, {:identity, :ok}, _facts), do: {request, :reserve}
-
-  def step(request, {:identity, :rejected}, _facts),
-    do: {skip_candidate(request, {:some, :chain_identity_rejected}), :walk_on}
-
-  def step(request, {:reserved, :ok}, _facts), do: {request, :activate}
-
-  def step(request, {:reserved, {:error, reason}}, facts) do
-    case dispatch_rejection(reason) do
-      :next_candidate -> {request, :walk_on}
-      :profile_exhausted -> {%{request | terminal_reason: reason}, :exhaust_dispatch}
-      {:bounded, reason} -> bounded(%{request | terminal_reason: reason}, reason, facts)
-    end
-  end
-
-  def step(request, {:activated, :ok}, _facts), do: {request, :send}
-
-  def step(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}, _facts) do
-    budget = Budget.release_dispatch(budget, instance_id, transport)
-    {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}), :walk_on}
-  end
-
   def step(request, {:attempt_ended, ending}, facts) do
     case after_attempt(request, ending, facts) do
       {:read, _key} = asked -> asked
@@ -852,15 +864,23 @@ defmodule LassoCore.Request do
 
   def step(%{budget: budget} = request, {:missing, {:recover, height, routes}}, facts) do
     case Recovery.denial(budget, facts) do
-      :admitted -> {%{request | budget: Recovery.reserve(budget)}, {:recover, height, routes}}
-      :extra_send_spent -> {request, {:decline_missing, :extra_send_spent}}
-      :dispatch_budget_denied -> {request, {:decline_missing, :dispatch_budget_denied}}
-      :deadline_denied -> {request, {:decline_missing, :deadline_denied}}
-      asked -> asked
+      :admitted ->
+        {%{request | budget: Recovery.reserve(budget), recovering: true},
+         {:recover, height, routes}}
+
+      :extra_send_spent ->
+        {request, {:decline_missing, :extra_send_spent}}
+
+      :dispatch_budget_denied ->
+        {request, {:decline_missing, :dispatch_budget_denied}}
+
+      :deadline_denied ->
+        {request, {:decline_missing, :deadline_denied}}
+
+      asked ->
+        asked
     end
   end
-
-  def step(request, {:end_bounded, reason}, facts), do: bounded(request, reason, facts)
 
   def step(request, :original_held, facts) do
     case Facts.read(facts, :caller_open?) do
@@ -879,13 +899,10 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp follow(request, {:serve, :open}, facts) do
-    case Facts.read(facts, :recovering?) do
-      {:ok, true} -> alternate_served(request, facts)
-      {:ok, false} -> {request, :assess_missing}
-      asked -> asked
-    end
-  end
+  defp follow(%{recovering: true} = request, {:serve, :open}, facts),
+    do: alternate_served(request, facts)
+
+  defp follow(request, {:serve, :open}, _facts), do: {request, :assess_missing}
 
   defp follow(request, :alternate_failed, facts) do
     case claim_eligible(facts) do
@@ -920,37 +937,6 @@ defmodule LassoCore.Request do
     case Facts.read(facts, :null_result?) do
       {:ok, true} -> {request, :alternate_null}
       {:ok, false} -> {request, :alternate_replaced}
-      asked -> asked
-    end
-  end
-
-  defp selected(request, :some), do: {request, :start_upstream}
-  defp selected(request, :none), do: {request, :no_channels}
-
-  defp admit(%{budget: budget} = request, next, facts) do
-    case Facts.read(facts, :now_us) do
-      {:ok, now_us} -> admitted(request, Budget.admit_candidate(budget, now_us), next, facts)
-      asked -> asked
-    end
-  end
-
-  defp admitted(request, {:ok, budget}, next, _facts), do: {%{request | budget: budget}, next}
-  defp admitted(request, {:error, reason}, _next, facts), do: bounded(request, reason, facts)
-
-  # A request holding a missing answer returns it rather than ending on its own failure: the
-  # alternate's deadline sits inside the request's, so the original is still on time.
-  defp bounded(request, reason, facts) do
-    case Facts.read(facts, :recovering?) do
-      {:ok, true} -> {request, {:return_original, :alternate_failed}}
-      {:ok, false} -> {request, {:bounded, reason}}
-      asked -> asked
-    end
-  end
-
-  defp exhausted(request, facts) do
-    case Facts.read(facts, :recovering?) do
-      {:ok, true} -> {request, {:return_original, :alternate_unavailable}}
-      {:ok, false} -> {request, :exhaust}
       asked -> asked
     end
   end

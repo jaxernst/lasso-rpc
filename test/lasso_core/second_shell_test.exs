@@ -1,8 +1,9 @@
 defmodule LassoCore.SecondShellTest do
   @moduledoc """
-  A second shell for the request core. It drives `LassoCore.Request.step/3` over a scripted
-  fleet: it performs each command against the script, answers each question from it, and
-  reports what it found, without deciding anything the core decides. Every upstream answer
+  A second shell for the request core. It drives the request machine, `LassoCore.Request.step/2`,
+  and the rules after an attempt, `LassoCore.Request.step/3`, over a scripted fleet: it performs
+  each command against the script, answers each question from it, and reports what it found,
+  without deciding anything the core decides. Every upstream answer
   carries a capacity lease, which the shell holds and disposes of through `LassoCore.Leases`
   as each command directs.
 
@@ -370,8 +371,20 @@ defmodule LassoCore.SecondShellTest do
       handed_off: []
     }
 
-    event(shell, {:selected, if(shell.source == [], do: :none, else: :some)})
+    observe(shell, {:selected, if(shell.source == [], do: :none, else: :some), openness(shell)})
   end
+
+  defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
+    do: finish(shell, {:error, :steps})
+
+  defp observe(shell, observation) do
+    shell = %{shell | steps: shell.steps + 1, now_us: shell.now_us + 1}
+    {request, commands} = Request.step(shell.request, observation)
+    run(%{shell | request: request, performed: Enum.reverse(commands, shell.performed)}, commands)
+  end
+
+  defp run(shell, [:abandon_receipt | commands]), do: run(shell, commands)
+  defp run(shell, [command]), do: perform(shell, command)
 
   defp event(%{steps: steps} = shell, _event) when steps >= @max_steps,
     do: finish(shell, {:error, :steps})
@@ -382,52 +395,52 @@ defmodule LassoCore.SecondShellTest do
     perform(%{shell | request: request, performed: [command | shell.performed]}, command)
   end
 
-  defp perform(shell, :start_upstream), do: event(shell, :next)
+  defp next(shell), do: observe(shell, {:next, openness(shell)})
+
+  defp perform(shell, :start_upstream), do: next(shell)
 
   defp perform(shell, :pop) do
     case shell.source do
       [channel | rest] ->
-        event(%{shell | channel: channel, rest: rest, source: rest}, :popped)
+        observe(%{shell | channel: channel, rest: rest, source: rest}, {:popped, :listed})
 
       [] ->
-        event(shell, {:popped_none, if(shell.passed_over == [], do: :none, else: :some)})
+        passed_over = if(shell.passed_over == [], do: :none, else: :some)
+        observe(shell, {:popped_none, passed_over, :done})
     end
   end
 
-  defp perform(shell, :retry_passed_over),
-    do: event(%{shell | source: shell.passed_over, passed_over: []}, :next)
+  defp perform(shell, :check_refusal), do: observe(shell, {:refused, current(shell).refused?})
 
-  defp perform(shell, :demote), do: event(%{shell | source: shell.rest ++ [shell.channel]}, :next)
-
-  defp perform(shell, :validate_params), do: event(shell, {:params, current(shell).params})
-
-  defp perform(shell, :pass_over),
+  defp perform(shell, :check_rest_refusal),
     do:
-      event(
-        %{shell | source: shell.rest, passed_over: shell.passed_over ++ [shell.channel]},
-        :next
+      observe(
+        shell,
+        {:rest_refused, Enum.all?(shell.rest, &Map.fetch!(shell.fleet, &1).refused?)}
       )
 
-  defp perform(shell, :walk_on), do: event(%{shell | source: shell.rest, passed_over: []}, :next)
-  defp perform(shell, :admit_breaker), do: event(shell, {:breaker, current(shell).breaker})
-  defp perform(shell, :check_identity), do: event(shell, {:identity, current(shell).identity})
+  defp perform(shell, :admit_candidate), do: observe(shell, {:admission_clock, shell.now_us})
 
-  defp perform(shell, :reserve) do
-    %{request: %{budget: budget} = request} = shell
+  defp perform(shell, :retry_passed_over),
+    do: next(%{shell | source: shell.passed_over, passed_over: []})
 
-    case Budget.reserve_dispatch(budget, shell.channel, :http, shell.now_us, shell.rest != []) do
-      {:ok, budget, _timeout_ms} ->
-        event(%{shell | request: %{request | budget: budget}}, {:reserved, :ok})
+  defp perform(shell, :demote), do: next(%{shell | source: shell.rest ++ [shell.channel]})
+  defp perform(shell, :validate_params), do: observe(shell, {:params, current(shell).params})
 
-      {:error, reason} ->
-        event(shell, {:reserved, {:error, reason}})
-    end
-  end
+  defp perform(shell, :pass_over),
+    do: next(%{shell | source: shell.rest, passed_over: shell.passed_over ++ [shell.channel]})
 
-  defp perform(shell, :activate) do
+  defp perform(shell, :walk_on), do: next(%{shell | source: shell.rest, passed_over: []})
+  defp perform(shell, :admit_breaker), do: observe(shell, {:breaker, current(shell).breaker})
+  defp perform(shell, :check_identity), do: observe(shell, {:identity, current(shell).identity})
+
+  defp perform(shell, :reserve),
+    do: observe(shell, {:reservation, {shell.channel, :http}, shell.now_us, shell.rest != []})
+
+  defp perform(shell, {:activate, _deadline_us}) do
     case current(shell).activation do
-      :ok -> event(shell, {:activated, :ok})
-      :stale -> event(shell, {:activated, {:stale, {shell.channel, :http}}})
+      :ok -> observe(shell, {:activated, :ok})
+      :stale -> observe(shell, {:activated, {:stale, {shell.channel, :http}}})
     end
   end
 
@@ -457,7 +470,7 @@ defmodule LassoCore.SecondShellTest do
       [peer | remaining] ->
         shell = failed(shell)
         claim = %{original: shell.attempt, status: :peer}
-        event(%{shell | claim: claim, source: [peer | remaining], passed_over: []}, :next)
+        next(%{shell | claim: claim, source: [peer | remaining], passed_over: []})
 
       [] ->
         terminal(shell)
@@ -468,7 +481,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, {:fallback, _kind}) do
     case shell.rest do
-      [_next | _] -> event(%{failed(shell) | source: shell.rest, passed_over: []}, :next)
+      [_next | _] -> next(%{failed(shell) | source: shell.rest, passed_over: []})
       [] -> event(shell, {:fallback_none, ending(shell.attempt.answer)})
     end
   end
@@ -478,7 +491,7 @@ defmodule LassoCore.SecondShellTest do
 
     case next do
       :exhaust_dispatch -> finish(shell, {:bounded, :dispatch_budget_exhausted})
-      :walk_on -> event(%{shell | source: [], passed_over: []}, :next)
+      :walk_on -> next(%{shell | source: [], passed_over: []})
       :terminal -> terminal(shell)
     end
   end
@@ -519,7 +532,7 @@ defmodule LassoCore.SecondShellTest do
 
     case alternates do
       [alternate | _] ->
-        event(%{shell | recovery: shell.attempt, source: [alternate], passed_over: []}, :next)
+        next(%{shell | recovery: shell.attempt, source: [alternate], passed_over: []})
 
       [] ->
         return_original(%{shell | recovery: shell.attempt})
@@ -559,7 +572,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp follow(shell, :policy_retry) do
     shell = release(shell, shell.attempt, :head_policy_rejected)
-    event(%{shell | source: shell.rest, passed_over: []}, :next)
+    next(%{shell | source: shell.rest, passed_over: []})
   end
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
@@ -709,21 +722,7 @@ defmodule LassoCore.SecondShellTest do
 
   # What the shell reads when the core asks: the clock and caller, the script, and what the
   # request holds.
-  defp fact(:request_open, _facts, shell) do
-    cond do
-      not caller_alive?(shell) -> :caller_abandoned
-      shell.now_us >= shell.request.budget.deadline_us -> :deadline_exhausted
-      true -> :ok
-    end
-  end
-
-  defp fact(:listed_rest?, _facts, _shell), do: true
-  defp fact(:pinned?, _facts, _shell), do: false
-  defp fact(:refused?, _facts, shell), do: current(shell).refused?
-
-  defp fact(:rest_refused?, _facts, shell),
-    do: Enum.all?(shell.rest, &Map.fetch!(shell.fleet, &1).refused?)
-
+  defp fact(:request_open, _facts, shell), do: openness(shell)
   defp fact(:now_us, _facts, shell), do: shell.now_us
   defp fact(:caller_open?, _facts, shell), do: caller_alive?(shell)
   defp fact(:sync_send?, _facts, _shell), do: false
@@ -735,7 +734,6 @@ defmodule LassoCore.SecondShellTest do
 
   defp fact(:head_decision, _facts, _shell), do: :continue
   defp fact(:answer_held?, _facts, shell), do: shell.recovery != nil or shell.claim != nil
-  defp fact(:recovering?, _facts, shell), do: shell.recovery != nil
   defp fact(:claim_peer?, _facts, shell), do: shell.claim != nil
   defp fact(:ordered_rest, _facts, shell), do: shell.rest
   defp fact(:claim_mode, _facts, shell), do: shell.claim_mode
@@ -771,6 +769,14 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp upstream_of(shell, %{channel: channel}), do: Map.fetch!(shell.fleet, channel)
+
+  defp openness(shell) do
+    cond do
+      not caller_alive?(shell) -> :caller_abandoned
+      shell.now_us >= shell.request.budget.deadline_us -> :deadline_exhausted
+      true -> :ok
+    end
+  end
 
   defp caller_alive?(%{caller: :alive}), do: true
   defp caller_alive?(%{caller: {:gone_at, sends}, sends: done}), do: length(done) < sends
