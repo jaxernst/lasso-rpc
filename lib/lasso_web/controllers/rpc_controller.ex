@@ -215,23 +215,15 @@ defmodule LassoWeb.RPCController do
   end
 
   defp send_single_success(conn, _request, %Response.Success{raw_bytes: bytes} = response, ctx) do
-    case conn.assigns[:include_meta] do
-      :body ->
-        case Jason.decode(bytes) do
-          {:ok, decoded} ->
-            json(conn, ObservabilityPlug.enrich_response_body(decoded, ctx))
+    bytes =
+      case conn.assigns[:include_meta] do
+        :body -> ObservabilityPlug.enrich_response_bytes(bytes, ctx)
+        _mode -> bytes
+      end
 
-          {:error, _} ->
-            conn
-            |> put_resp_content_type("application/json")
-            |> send_resp(200, bytes)
-        end
-
-      _mode ->
-        conn
-        |> put_resp_content_type("application/json")
-        |> send_resp(200, bytes)
-    end
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, bytes)
   after
     release_response_capacity(response, :sent)
   end
@@ -337,6 +329,11 @@ defmodule LassoWeb.RPCController do
   end
 
   defp response_to_map(map, _req_id) when is_map(map), do: map
+
+  defp response_bytes(%Response.Success{raw_bytes: bytes}, _req_id), do: bytes
+
+  defp response_bytes(response, req_id),
+    do: response |> response_to_map(req_id) |> Jason.encode!()
 
   defp prepare_batch_item(request, index, chain, conn, started_at_us) do
     case validate_json_rpc_request(request) do
@@ -509,14 +506,16 @@ defmodule LassoWeb.RPCController do
   end
 
   defp write_batch(conn, responses, :body) do
-    json(
-      conn,
+    entries =
       Enum.map(responses, fn entry ->
         entry.response
-        |> response_to_map(entry.request_id)
-        |> ObservabilityPlug.enrich_response_body(entry.context)
+        |> response_bytes(entry.request_id)
+        |> ObservabilityPlug.enrich_response_bytes(entry.context)
       end)
-    )
+
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, ["[", Enum.intersperse(entries, ","), "]"])
   end
 
   defp write_batch(conn, responses, _include_meta) do

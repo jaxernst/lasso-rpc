@@ -127,7 +127,8 @@ hash and serving instance. Decode the base64url `x-lasso-meta` header. If your
 application also reads several values at one block, test
 [Read at one block](READ_AT_ONE_BLOCK.md) through multiple instances.
 Missing metadata means evidence is incomplete, not that a different block was
-selected. HTTP batch headers contain only one context.
+selected. An HTTP batch header holds one context per entry while it fits the
+header limit; body mode carries them all.
 
 In a release console:
 

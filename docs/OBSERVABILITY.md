@@ -205,7 +205,6 @@ when no routing context was created. `service_profile_id` identifies the service
 the effective route. Core currently uses the same file-profile identity for
 both fields; treat them as opaque values.
 
-HTTP batch headers expose only one item's routing context. Oversized metadata
-can be omitted. If complete per-request diagnostics are required, use individual
-HTTP requests and record missing metadata explicitly; this is a diagnostics
-choice, not a requirement for consistent reads.
+HTTP batch metadata follows the response array, one item per entry. Header mode
+omits `X-Lasso-Meta` when the batch's metadata is over the header limit; body
+mode carries every entry's metadata at any batch size.
