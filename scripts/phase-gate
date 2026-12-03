@@ -58,8 +58,10 @@ base() {
   leaf_digest > "$dir/LEAF"
   echo "$shard" > "$dir/SHARD"
   rm -rf _build/differential/$name
+  # Base fails the tests that pin a ruling; the check holds every test of both runs to the
+  # ending the manifest expects, so the run's own exit status decides nothing here.
   echo "base $(cat "$dir/REV" | cut -c1-9): run exit $run ($(grep -h 'tests, ' "$dir/run.log" | tail -1)), leaf exit $leaf"
-  [ $run = 0 ] && [ $leaf = 0 ]
+  [ $leaf = 0 ]
 }
 
 check() {
