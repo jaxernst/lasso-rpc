@@ -1,5 +1,7 @@
 # Lists every leaf result that differs between two recordings, and every export or case one of
-# them lacks. Exits 1 when anything differs.
+# them lacks. Exits 1 when anything differs. Results pair by the position of their case's input;
+# an input built from a build's own request context differs in shape between builds, so inputs
+# are shown, not compared.
 [base_file, head_file] = System.argv()
 read = fn file -> file |> File.read!() |> :erlang.binary_to_term() end
 {base, head} = {read.(base_file), read.(head_file)}
@@ -24,9 +26,12 @@ differing =
       if length(head_results) != length(base_results) do
         [{:input_count, length(base_results), length(head_results)}]
       else
-        for {{input, left}, {head_input, right}} <- Enum.zip(base_results, head_results),
-            input !== head_input or left !== right,
-            do: {input, left, if(input === head_input, do: right, else: {:input, head_input})}
+        for {{position, input, left}, {head_position, _head_input, right}} <-
+              Enum.zip(base_results, head_results),
+            position !== head_position or left !== right,
+            do:
+              {input, left,
+               if(position === head_position, do: right, else: {:position, head_position})}
       end
 
     {module, name, arity} = key

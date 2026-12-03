@@ -176,6 +176,8 @@ defmodule Lasso.Test.Differential.Replay do
   defp drive_event({:answer, request, _status}, states, last),
     do: {unaccounted(:answer, last), {Map.delete(states, request), last}}
 
+  defp drive_event({:performed, _request, _command}, states, last), do: {[], {states, last}}
+
   defp drive_event({effect, value}, states, {_request, commands} = last) do
     findings =
       if accounts?(commands, [effect_command(effect), value]),

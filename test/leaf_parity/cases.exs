@@ -91,7 +91,12 @@ defmodule LeafParity.Cases do
       uncovered: uncovered,
       cases:
         Map.new(cases, fn {key, inputs, fun} ->
-          {key, Enum.map(inputs, &{&1, observe(fn -> fun.(&1) end)})}
+          {key,
+           inputs
+           |> Enum.with_index()
+           |> Enum.map(fn {input, position} ->
+             {position, input, observe(fn -> fun.(input) end)}
+           end)}
         end)
     }
   end
