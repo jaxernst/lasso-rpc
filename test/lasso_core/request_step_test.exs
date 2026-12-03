@@ -488,6 +488,18 @@ defmodule LassoCore.RequestStepTest do
     input = state(:assess_missing, %{attempt: attempt(@success, %{disposition: :ok})})
     # 549f3e034:request_pipeline.ex:2112-2127 records the served attempt.
     transition(input, {:missing, :ordinary}, [:serve_success], recorded(input, @served))
+
+    # 549f3e034:request_context.ex:678-686. A channel whose instance the catalog no longer
+    # holds is counted in the phase but marks no instance and transport.
+    unmarked = %{input | attempt: %{input.attempt | route: :none}}
+
+    transition(
+      unmarked,
+      {:missing, :ordinary},
+      [:serve_success],
+      recorded(unmarked, @served, Map.take(unmarked, [:attempted_instance_transports]))
+    )
+
     transition(input, {:missing, {:declined, :no_alternate}}, [{:decline_missing, :no_alternate}])
     transition(input, {:missing, :recover}, [{:read_clock, :recovery}])
     max = %{dispatch_count: 3, dispatched_channels: [@route, {"q", :http}, {"r", :http}]}
