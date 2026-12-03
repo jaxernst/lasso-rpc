@@ -9,7 +9,7 @@
 # type alone, since a moved rule may raise it from a different function.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-base=${1:-549f3e034}
+base=${1:-87a7ff323}
 root=$(pwd -P)
 out=$root/_build/leaf-parity
 mkdir -p "$out"
