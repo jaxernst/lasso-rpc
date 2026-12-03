@@ -286,16 +286,19 @@ defmodule Lasso.Test.Harness.RoutesTest do
       route!(tenant, fleets, %{"sends" => %{"only" => ["relay"]}}, ["relay"])
       hash = "0x" <> String.duplicate("ab", 32)
       Fleet.script(relay, "eth_sendRawTransaction", [], {:answer, hash})
+      chained = %{lasso_meta: %{"selected_provider" => %{"id" => "upstream"}}}
+      Fleet.script(fleets["node"], "eth_getBalance", [], {:answer, "0x10", chained})
       sends = %{"key" => "sends", "mode" => "only", "providers" => ["relay"]}
       entries = [{"eth_getBalance", balance()}, {"eth_sendRawTransaction", [@raw]}]
 
-      {_headers, [read, send]} = batch_response(tenant, entries, "body")
+      {_headers, [read, send], raw} = batch_response(tenant, entries, "body")
+      assert length(String.split(raw, ~s("lasso_meta"))) == 3
       assert {read["id"], read["result"]} == {0, "0x10"}
       assert {send["id"], send["result"]} == {1, hash}
       assert served(read["lasso_meta"]) == {"node", nil}
       assert served(send["lasso_meta"]) == {"relay", sends}
 
-      {headers, [_read, _send]} = batch_response(tenant, entries, "headers")
+      {headers, [_read, _send], _raw} = batch_response(tenant, entries, "headers")
 
       meta =
         headers
@@ -717,7 +720,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
       )
       |> Finch.request(Lasso.Finch, receive_timeout: 5_000)
 
-    {response.headers, Jason.decode!(response.body)}
+    {response.headers, Jason.decode!(response.body), response.body}
   end
 
   defp header!(headers, name), do: headers |> List.keyfind!(name, 0) |> elem(1)

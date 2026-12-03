@@ -84,11 +84,28 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
 
   @doc """
   Adds `lasso_meta` to an encoded JSON-RPC response object without decoding it, so
-  an upstream's result keeps its bytes and is never expanded on the heap.
+  an upstream's result keeps its bytes and is never expanded on the heap. Bytes that
+  already mention `lasso_meta`, such as an upstream that is itself a Lasso endpoint,
+  are decoded so the member is replaced rather than repeated.
   """
   def enrich_response_bytes(bytes, nil), do: bytes
 
   def enrich_response_bytes(bytes, %RequestContext{} = request_context) do
+    case :binary.match(bytes, ~s("lasso_meta")) do
+      :nomatch ->
+        append_metadata(bytes, request_context)
+
+      _found ->
+        bytes
+        |> Jason.decode!()
+        |> enrich_response_body(request_context)
+        |> Jason.encode!()
+    end
+  end
+
+  # Private helpers
+
+  defp append_metadata(bytes, request_context) do
     object = String.trim_trailing(bytes)
     body = binary_part(object, 0, byte_size(object) - 1)
     separator = if String.trim_trailing(body) == "{", do: "", else: ","
@@ -101,8 +118,6 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
       "}"
     ])
   end
-
-  # Private helpers
 
   defp parse_include_meta_option(conn) do
     # Check query parameter first
