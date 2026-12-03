@@ -1014,71 +1014,83 @@ defmodule LassoCore.Request do
   defp awaited([command]), do: command
   defp awaited([_effect | commands]), do: awaited(commands)
 
-  # Which observations answer each command. The first observation of a request, or of a
-  # fallback phase's selection, answers the start of that phase.
-  defp answers?(:start, {:method, :allowed, _method}), do: true
-  defp answers?(:start, {:method, :disallowed}), do: true
-  defp answers?(:select, {:selected, _found, _openness}), do: true
-  defp answers?(:initialize_head, :head_initialized), do: true
-  defp answers?(:capture_route, {:route_captured, _openness}), do: true
-  defp answers?(:prepare_payload, {:payload, :ok, _openness}), do: true
-  defp answers?(:prepare_payload, {:payload, :invalid}), do: true
-  defp answers?(:check_override, {:override, _found, _pin}), do: true
-  defp answers?(:check_local, {:local, _outcome, _openness}), do: true
-  defp answers?(:check_local, {:local, :error}), do: true
-  defp answers?(:pop, {:popped, _rest}), do: true
-  defp answers?(:pop, {:popped_none, _passed_over, _end}), do: true
-  defp answers?(:check_refusal, {:refused, _refused}), do: true
-  defp answers?(:check_rest_refusal, {:rest_refused, _refused}), do: true
-  defp answers?(:admit_candidate, {:admission_clock, _now_us}), do: true
-  defp answers?(:validate_params, {:params, _verdict}), do: true
-  defp answers?(:admit_breaker, {:breaker, _verdict}), do: true
-  defp answers?(:check_identity, {:identity, _verdict}), do: true
-  defp answers?(:reserve, {:reservation, _route, _now_us, _fallback}), do: true
-  defp answers?({:activate, _deadline_us}, {:activated, _activation}), do: true
-  defp answers?(:send, {:attempted, _, _, _, _, _, _}), do: true
-  defp answers?(:qualify, {:qualified, _disposition}), do: true
-  defp answers?({:qualify_projection, _qualification}, {:projected, _effect}), do: true
-  defp answers?(:mark_siblings, {:siblings_marked, _groups}), do: true
-  defp answers?(:read_commit_facts, {:commit_facts, _historical, _refusal}), do: true
-  defp answers?(:check_pruned, {:pruned, _pruned}), do: true
-  defp answers?(:read_rejection, {:rejection, _rejection}), do: true
-  defp answers?(:check_missing, {:settled, _held, _claim_peer}), do: true
-  defp answers?(:check_caller, {:caller, _open}), do: true
-  defp answers?(:order_rest, :rest_ordered), do: true
-  defp answers?(:read_claim_mode, {:claim_mode, _mode}), do: true
-  defp answers?(:assess_claim, {:claim_assessment, _assessment}), do: true
-  defp answers?(:translate_range, {:range, _translation}), do: true
-  defp answers?(:check_upstream_limit, {:upstream_limit, _limited}), do: true
+  @doc "Whether the request has ended: the command it last returned waits on no observation."
+  @spec ended?(t()) :: boolean()
+  def ended?(%{awaiting: awaiting}), do: none?(expects(awaiting))
+
+  defp none?([]), do: true
+  defp none?(_tags), do: false
+
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
-  defp answers?(:check_null, {:null_result, _null}), do: true
-  defp answers?(:check_mixed_not_found, {:mixed_not_found, _mixed}), do: true
-  defp answers?(:assess_missing, {:missing, _assessment}), do: true
-  defp answers?({:decline_missing, _reason}, {:missing_declined, _openness}), do: true
-  defp answers?({:fallback, _kind}, :fallback_none), do: true
-  defp answers?(command, {:next, _openness}), do: walks_on?(command)
-  defp answers?(command, {:original_held, _open}), do: returns_original?(command)
-  defp answers?(_command, _observation), do: false
+  defp answers?({:read_clock, _purpose}, _observation), do: false
+  defp answers?(awaiting, observation), do: member?(tag(observation), expects(awaiting))
+
+  defp tag(:head_initialized), do: :head_initialized
+  defp tag(:rest_ordered), do: :rest_ordered
+  defp tag(:fallback_none), do: :fallback_none
+  defp tag(observation), do: elem(observation, 0)
+
+  defp member?(_tag, []), do: false
+  defp member?(tag, [tag | _tags]), do: true
+  defp member?(tag, [_other | tags]), do: member?(tag, tags)
+
+  # The observations that answer each command, by tag. The first observation of a request, or
+  # of a fallback phase's selection, answers the start of that phase.
+  defp expects(:start), do: [:method]
+  defp expects(:select), do: [:selected]
+  defp expects(:initialize_head), do: [:head_initialized]
+  defp expects(:capture_route), do: [:route_captured]
+  defp expects(:prepare_payload), do: [:payload]
+  defp expects(:check_override), do: [:override]
+  defp expects(:check_local), do: [:local]
+  defp expects(:pop), do: [:popped, :popped_none]
+  defp expects(:check_refusal), do: [:refused]
+  defp expects(:check_rest_refusal), do: [:rest_refused]
+  defp expects(:admit_candidate), do: [:admission_clock]
+  defp expects(:validate_params), do: [:params]
+  defp expects(:admit_breaker), do: [:breaker]
+  defp expects(:check_identity), do: [:identity]
+  defp expects(:reserve), do: [:reservation]
+  defp expects({:activate, _deadline_us}), do: [:activated]
+  defp expects(:send), do: [:attempted]
+  defp expects(:qualify), do: [:qualified]
+  defp expects({:qualify_projection, _qualification}), do: [:projected]
+  defp expects(:mark_siblings), do: [:siblings_marked]
+  defp expects(:read_commit_facts), do: [:commit_facts]
+  defp expects(:check_pruned), do: [:pruned]
+  defp expects(:read_rejection), do: [:rejection]
+  defp expects(:check_missing), do: [:settled]
+  defp expects(:check_caller), do: [:caller]
+  defp expects(:order_rest), do: [:rest_ordered]
+  defp expects(:read_claim_mode), do: [:claim_mode]
+  defp expects(:assess_claim), do: [:claim_assessment]
+  defp expects(:translate_range), do: [:range]
+  defp expects(:check_upstream_limit), do: [:upstream_limit]
+  defp expects({:read_clock, _purpose}), do: [:clock]
+  defp expects(:check_null), do: [:null_result]
+  defp expects(:check_mixed_not_found), do: [:mixed_not_found]
+  defp expects(:assess_missing), do: [:missing]
+  defp expects({:decline_missing, _reason}), do: [:missing_declined]
+  defp expects({:fallback, _kind}), do: [:fallback_none, :next]
+  defp expects(:recover), do: [:next, :original_held]
+  defp expects(command), do: walks_on(command) ++ returns_original(command)
 
   # Commands after which the shell takes the next candidate.
-  defp walks_on?(:start_upstream), do: true
-  defp walks_on?(:demote), do: true
-  defp walks_on?(:pass_over), do: true
-  defp walks_on?(:walk_on), do: true
-  defp walks_on?(:retry_passed_over), do: true
-  defp walks_on?(:claim_peer), do: true
-  defp walks_on?(:recover), do: true
-  defp walks_on?({:fallback, _kind}), do: true
-  defp walks_on?({:follow, :policy_retry}), do: true
-  defp walks_on?({:fallback_ended, _recorded, :walk_on}), do: true
-  defp walks_on?(_command), do: false
+  defp walks_on(:start_upstream), do: [:next]
+  defp walks_on(:demote), do: [:next]
+  defp walks_on(:pass_over), do: [:next]
+  defp walks_on(:walk_on), do: [:next]
+  defp walks_on(:retry_passed_over), do: [:next]
+  defp walks_on(:claim_peer), do: [:next]
+  defp walks_on({:follow, :policy_retry}), do: [:next]
+  defp walks_on({:fallback_ended, _recorded, :walk_on}), do: [:next]
+  defp walks_on(_command), do: []
 
   # Commands after which the shell returns a held original answer.
-  defp returns_original?(:recover), do: true
-  defp returns_original?({:return_original, _reason}), do: true
-  defp returns_original?({:alternate_failed, _explained}), do: true
-  defp returns_original?(:alternate_null), do: true
-  defp returns_original?(_command), do: false
+  defp returns_original({:return_original, _reason}), do: [:original_held]
+  defp returns_original({:alternate_failed, _explained}), do: [:original_held]
+  defp returns_original(:alternate_null), do: [:original_held]
+  defp returns_original(_command), do: []
 
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
   defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]

@@ -31,27 +31,82 @@ defmodule Lasso.Test.Differential.Replay do
   @machine LassoCore.Request
 
   def main([trace]) do
-    recording = trace |> File.read!() |> :erlang.binary_to_term()
-    logs = Map.get(recording, :machine, %{})
-    sessions = Map.new(logs, fn {id, {label, events}} -> {id, {label, steps(events)}} end)
-    types = types(@machine)
-    steps = sessions |> Map.values() |> Enum.map(fn {_label, steps} -> length(steps) end)
-
-    problems =
-      for {id, {label, steps}} <- Enum.sort(sessions),
-          problem <- session(steps, types),
-          do: {label, id, problem}
+    logs = trace |> File.read!() |> :erlang.binary_to_term() |> Map.get(:machine, %{})
+    {steps, problems} = check(logs)
 
     for {label, id, problem} <- problems,
         do: IO.puts("STEP #{label} session #{id}: #{inspect(problem, limit: 12)}")
 
-    IO.puts(
-      "#{length(steps)} sessions, #{Enum.sum(steps)} steps replayed, #{length(problems)} problems"
-    )
+    IO.puts("#{map_size(logs)} sessions, #{steps} steps replayed, #{length(problems)} problems")
 
     drive(logs)
-    if problems !== [] or steps === [], do: System.halt(1)
+    if problems !== [] or steps === 0, do: System.halt(1)
   end
+
+  @doc """
+  Replays a recording's machine logs, keyed by session, and returns how many steps it replayed
+  and every problem it found, with the session's label and id.
+  """
+  def check(logs) do
+    types = types(@machine)
+
+    problems =
+      for {id, {label, events}} <- Enum.sort(logs),
+          problem <- session(steps(events), types) ++ join(events),
+          do: {label, id, problem}
+
+    {logs
+     |> Map.values()
+     |> Enum.map(fn {_label, events} -> length(steps(events)) end)
+     |> Enum.sum(), problems}
+  end
+
+  # Each request starts at a method observation and ends at an answer, once its machine has
+  # ended. The shell performs every command a step returns, once, in order and with the payload
+  # it was given, before the request's next step or answer, and performs nothing else.
+  defp join(events) do
+    {problems, requests} = Enum.flat_map_reduce(events, %{}, &join_event/2)
+    problems ++ for {request, {:open, left, _state}} <- requests, do: {:unanswered, request, left}
+  end
+
+  defp join_event({:step, request, _state, observation, next, commands}, open) do
+    problems =
+      case {kind(observation), Map.get(open, request, :idle)} do
+        {:method, :idle} -> []
+        {:method, {:open, left, _state}} -> [{:restarted, left}]
+        {kind, :idle} -> [{:no_start, kind}]
+        {_kind, {:open, [], _state}} -> []
+        {kind, {:open, left, _state}} -> [{:unperformed, left, kind}]
+      end
+
+    {problems, Map.put(open, request, {:open, commands, next})}
+  end
+
+  defp join_event({:performed, request, command}, open) do
+    case Map.get(open, request, :idle) do
+      {:open, [^command | left], state} -> {[], Map.put(open, request, {:open, left, state})}
+      {:open, left, _state} -> {[{:performed, command, left}], open}
+      :idle -> {[{:performed, command, :no_request}], open}
+    end
+  end
+
+  defp join_event({:answer, request, _status}, open) do
+    problems =
+      case Map.get(open, request, :idle) do
+        :idle ->
+          []
+
+        {:open, [_ | _] = left, _state} ->
+          [{:unperformed, left, :answer}]
+
+        {:open, [], state} ->
+          if @machine.ended?(state), do: [], else: [{:not_ended, state.awaiting}]
+      end
+
+    {problems, Map.put(open, request, :idle)}
+  end
+
+  defp join_event(_event, open), do: {[], open}
 
   # Every step of each request, in order, as the state and observation it was given and what it
   # returned.

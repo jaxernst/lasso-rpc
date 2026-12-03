@@ -1604,12 +1604,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp fallback_recorded(:unrecorded, ctx, _attempt), do: ctx
 
-  defp fallback_ended(:exhaust_dispatch, %{attempt: attempt, ctx: ctx} = walk),
-    do:
-      perform(:exhaust_dispatch, %{
-        walk
-        | ctx: last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
-      })
+  defp fallback_ended(:exhaust_dispatch, %{attempt: attempt, ctx: ctx}) do
+    ctx = last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
+    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+  end
 
   defp fallback_ended(:walk_on, walk), do: next(%{walk | source: [], passed_over: []})
 

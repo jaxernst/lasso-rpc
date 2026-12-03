@@ -21,7 +21,7 @@ defmodule Lasso.Test.Differential.Recorder do
   ledger, for `Lasso.Test.Differential.Replay`, in trace order: each call of
   `LassoCore.Request.step/2` with the request it belongs to (its process and how many requests
   that process had open), the state and observation it was given and what it returned; each
-  upstream send with its route; each capacity lease's release or transfer with its token; and
+  command the shell performs; each upstream send with its route; each capacity lease's release or transfer with its token; and
   each request's answer.
 
   Values are encoded when the event is handled, so a fake upstream's name, a profile and an
@@ -93,6 +93,10 @@ defmodule Lasso.Test.Differential.Recorder do
   # The request machine's entry point. A build without it records no steps; the replay checks
   # the steps of a build that has it.
   @machine {LassoCore.Request, :step, 2}
+
+  # Where the shell performs each command the machine returned: effects before the last
+  # command, and the last command itself.
+  @performs [{Lasso.RPC.RequestPipeline, :effect, 2}, {Lasso.RPC.RequestPipeline, :perform, 2}]
 
   # Logs a request that ran out of time between entry and its first candidate, which only a
   # publication handoff wait reaches; it is compared whenever it runs.
@@ -241,7 +245,10 @@ defmodule Lasso.Test.Differential.Recorder do
     for mfa <- @steps, do: :erlang.trace_pattern(mfa, true, [:local])
     for mfa <- @returns, do: :erlang.trace_pattern(mfa, [{:_, [], [{:return_trace}]}], [:global])
 
-    if machine?(), do: :erlang.trace_pattern(@machine, [{:_, [], [{:return_trace}]}], [:global])
+    if machine?() do
+      :erlang.trace_pattern(@machine, [{:_, [], [{:return_trace}]}], [:global])
+      for mfa <- @performs, do: :erlang.trace_pattern(mfa, true, [:local])
+    end
 
     :erlang.trace_pattern(@telemetry, [{[[:lasso | :_], :_, :_], [], []}], [:global])
 
@@ -470,6 +477,13 @@ defmodule Lasso.Test.Differential.Recorder do
     step = {:step, request(s, pid), state, observation, next, commands}
     {:noreply, log(%{s | steps: steps}, Map.fetch(s.owners, pid), step, ts)}
   end
+
+  def handle_info(
+        {:trace_ts, pid, :call, {Lasso.RPC.RequestPipeline, f, [command, _shell]}, ts},
+        s
+      )
+      when f in [:effect, :perform],
+      do: {:noreply, log(s, Map.fetch(s.owners, pid), {:performed, request(s, pid), command}, ts)}
 
   def handle_info({:trace_ts, pid, :return_from, mfa, result, ts}, s) when mfa in @returns do
     case Map.fetch(s.owners, pid) do
