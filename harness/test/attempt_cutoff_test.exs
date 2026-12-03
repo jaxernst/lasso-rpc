@@ -11,6 +11,8 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   alias Lasso.RPC.{ExecutionEnvelope, RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
 
+  @machine LassoCore.Request
+
   @moduletag :harness
   @moduletag feature: ["core-failover-1"]
   @read "eth_getBalance"
@@ -77,7 +79,9 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   end
 
   # Each send as {reservation time, owner cutoff}, read from the reservation's own clock
-  # reading and the cutoff its attempt owner receives.
+  # reading and the cutoff its attempt owner receives. A build whose request machine reserves
+  # the send reads the clock from the request's start; the attempt deadline the machine returns
+  # for that reservation, against the owner's absolute cutoff, places the start.
   defp owner_cutoffs(fun) do
     collector = spawn_link(&collect/0)
     session = :trace.session_create(:attempt_cutoffs, collector, [])
@@ -85,7 +89,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     try do
       Code.ensure_loaded!(RequestOwner)
       Code.ensure_loaded!(ExecutionEnvelope)
-      1 = :trace.function(session, {ExecutionEnvelope, :reserve_dispatch, 5}, true, [])
+      trace_reservations(session)
       1 = :trace.function(session, {RequestOwner, :execute, 4}, true, [])
       1 = :trace.process(session, self(), true, [:call])
       result = fun.()
@@ -100,10 +104,24 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     end
   end
 
+  defp trace_reservations(session) do
+    if Code.ensure_loaded?(@machine) do
+      reservation = [{[:_, {:reservation, :_, :_, :_}], [], [{:return_trace}]}]
+      1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
+    else
+      1 = :trace.function(session, {ExecutionEnvelope, :reserve_dispatch, 5}, true, [])
+    end
+  end
+
   defp sends([]), do: []
 
   defp sends([{:reserved, reserved_us}, {:cutoff, cutoff_us} | rest]),
     do: [{reserved_us, cutoff_us} | sends(rest)]
+
+  defp sends([{:reserved_since_start, reserved_us}, {:activated, deadline_us} | rest]) do
+    [{:cutoff, cutoff_us} | rest] = rest
+    [{cutoff_us - deadline_us + reserved_us, cutoff_us} | sends(rest)]
+  end
 
   defp sends(events), do: flunk("unpaired reservation and cutoff: #{inspect(events)}")
 
@@ -112,6 +130,15 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       {:trace, _pid, :call,
        {ExecutionEnvelope, :reserve_dispatch, [_envelope, _instance, _transport, reserved_us, _]}} ->
         collect([{:reserved, reserved_us} | events])
+
+      {:trace, _pid, :call, {@machine, :step, [_request, {:reservation, _, reserved_us, _}]}} ->
+        collect([{:reserved_since_start, reserved_us} | events])
+
+      {:trace, _pid, :return_from, {@machine, :step, 2}, {_request, [{:activate, deadline_us}]}} ->
+        collect([{:activated, deadline_us} | events])
+
+      {:trace, _pid, :return_from, {@machine, :step, 2}, _refused} ->
+        collect(events)
 
       {:trace, _pid, :call, {RequestOwner, :execute, [_identity, cutoff_us | _]}} ->
         collect([{:cutoff, cutoff_us} | events])

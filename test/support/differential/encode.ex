@@ -548,12 +548,17 @@ defmodule Lasso.Test.Differential.Encode do
   # envelope holding its budget, or in one decision record holding both. It is encoded as the
   # record, whose budget carries neither the request's identifier nor its start, which the
   # context states once. A context's lease ledger is left out: a build may keep none, and every
-  # lease it holds is recorded as its own grant, transfer and release.
+  # lease it holds is recorded as its own grant, transfer and release. A decision record also
+  # keeps the request machine's control state, such as whether a provider is pinned, which a
+  # build without the machine holds elsewhere; the record keeps only the decision fields.
   defp context_record(ctx),
     do: ctx |> Map.from_struct() |> Map.delete(:leases) |> decision_record()
 
   defp decision_record(%{request: %{budget: budget} = request} = fields),
-    do: %{fields | request: %{request | budget: budget_record(budget)}}
+    do: %{
+      fields
+      | request: request |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(budget))
+    }
 
   defp decision_record(%{execution_envelope: envelope} = fields) do
     fields

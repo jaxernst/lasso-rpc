@@ -143,6 +143,7 @@ defmodule Lasso.Test.Differential.Replay do
 
   defp conforms?(term, {:type, _, :pos_integer, []}, _types), do: is_integer(term) and term > 0
   defp conforms?(term, {:type, _, :binary, [_, _]}, _types), do: is_binary(term)
+  defp conforms?(term, {:type, _, :binary, []}, _types), do: is_binary(term)
 
   defp conforms?(term, {:type, _, :range, [low, high]}, types),
     do: is_integer(term) and term >= value(low, types) and term <= value(high, types)
