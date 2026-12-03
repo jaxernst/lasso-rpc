@@ -81,6 +81,23 @@ defmodule Lasso.Test.Harness.Settle do
       else: await(name, predicate, timeout)
   end
 
+  @doc """
+  Like `rounds/4`, but the first check waits for the profile's next verdict rather than its
+  first, so rounds already judged before the caller changed the world are not counted.
+  """
+  def next_rounds(name, tenant, predicate, timeout \\ 5_000) do
+    if Recorder.attached?(),
+      do:
+        check_rounds(
+          name,
+          tenant.profile,
+          predicate,
+          deadline(timeout),
+          Recorder.verdict_count(tenant.profile) + 1
+        ),
+      else: await(name, predicate, timeout)
+  end
+
   defp check_rounds(name, profile, predicate, deadline, round) do
     :ok = Recorder.verdicts(profile, round, max(deadline - now(), 0))
 

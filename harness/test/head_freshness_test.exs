@@ -326,8 +326,11 @@ defmodule Lasso.Harness.HeadFreshnessTest do
 
       try do
         subscription = subscription!(primary)
+        # The primary's head arrives only by newHeads, so it is told midway between two rounds
+        # and the next round is the first that can defer it.
+        Settle.between_rounds(tenant, 1_000)
         Fleet.notify(subscription, head(@behind))
-        lead(tenant, fleets)
+        lead(tenant, fleets, &Settle.next_rounds/3)
 
         # The peer's polls never answer, so no round can measure the primary again.
         Fleet.script(peer, "eth_blockNumber", [], {:respond, fn _ -> {:hold, make_ref()} end})
@@ -460,8 +463,8 @@ defmodule Lasso.Harness.HeadFreshnessTest do
   defp head(height),
     do: %{"number" => hex(height), "timestamp" => Fleet.block_timestamp()}
 
-  defp lead(tenant, [primary | _current] = fleets) do
-    Settle.rounds("a round defers the lagging primary for latest reads", tenant, fn ->
+  defp lead(tenant, [primary | _current] = fleets, rounds \\ &Settle.rounds/3) do
+    rounds.("a round defers the lagging primary for latest reads", tenant, fn ->
       case sends(tenant, fleets, "eth_getBalance", [@address, "latest"]) do
         [name] = sent when name != primary.name -> {:ok, sent}
         other -> other

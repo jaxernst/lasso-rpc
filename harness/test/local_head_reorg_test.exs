@@ -48,6 +48,7 @@ defmodule Lasso.Harness.LocalHeadReorgTest do
       serve(primary, a, a)
       serve(fallback, a, b)
       assert head(tenant) == a
+      recovered!()
       token = make_ref()
       Fleet.script(primary, "eth_getBlockByNumber", [{:hold, token}], {:answer, b})
       old = Task.async(fn -> Rpc.call(tenant, "eth_getBlockByNumber", ["latest", false]) end)
