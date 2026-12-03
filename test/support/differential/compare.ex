@@ -2,7 +2,8 @@ defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
   Compares recordings exactly.
 
-      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A B
+      compare --manifest FILE --left-build ID --right-build ID [--self]
+              [--summary FILE --shard ID] A B
 
   `A` is a recording of the left build and `B` one of the right.
 
@@ -33,7 +34,8 @@ defmodule Lasso.Test.Differential.Compare do
   `--self` compares base with itself and expects none of them.
 
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
-  builds, the trace points each side reached and which tests reached each outcome.
+  builds, whether it compared a build with itself, the shard and the digest of the manifest it
+  was compared under, the trace points each side reached and which tests reached each outcome.
   """
 
   alias Lasso.Test.Differential.Outcomes
@@ -73,11 +75,13 @@ defmodule Lasso.Test.Differential.Compare do
           left_build: :string,
           right_build: :string,
           self: :boolean,
-          summary: :string
+          summary: :string,
+          shard: :string
         ]
       )
 
-    manifest = opts |> Keyword.fetch!(:manifest) |> read()
+    manifest_file = Keyword.fetch!(opts, :manifest)
+    manifest = read(manifest_file)
     [left, right] = Enum.map(files, &read/1)
 
     builds = {Keyword.fetch!(opts, :left_build), Keyword.fetch!(opts, :right_build)}
@@ -105,6 +109,10 @@ defmodule Lasso.Test.Differential.Compare do
           equal: failures == [],
           differences: length(failures),
           builds: builds,
+          self: self?,
+          shard: Keyword.fetch!(opts, :shard),
+          manifest:
+            :crypto.hash(:sha256, File.read!(manifest_file)) |> Base.encode16(case: :lower),
           hits: {left.hits, right.hits},
           outcomes: {Outcomes.reached(left), Outcomes.reached(right)}
         })
