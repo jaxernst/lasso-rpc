@@ -175,6 +175,8 @@ defmodule Lasso.Test.Differential.Replay do
       previous not in [:none, {:some, state}] && {:edited, n, observation},
       not conforms?(observation, {:user_type, 0, :observation, []}, types) &&
         {:observation, n, observation},
+      not conforms?(state, {:user_type, 0, :t, []}, types) && {:state, n, observation},
+      not conforms?(next, {:user_type, 0, :t, []}, types) && {:next_state, n, observation},
       impure(state) && {:impure_state, n, impure(state)},
       impure(next) && {:impure_state, n, impure(next)}
     ]
@@ -237,6 +239,23 @@ defmodule Lasso.Test.Differential.Replay do
   defp conforms?(term, {:type, _, :list, []}, _types), do: is_list(term)
   defp conforms?(term, {:type, _, nil, []}, _types), do: term === []
   defp conforms?(term, {:type, _, :map, :any}, _types), do: is_map(term) and not is_struct(term)
+
+  defp conforms?(term, {:type, _, :map, fields}, types)
+       when is_map(term) and not is_struct(term) do
+    exact = for {:type, _, :map_field_exact, [{:atom, _, key}, type]} <- fields, do: {key, type}
+    optional = for {:type, _, :map_field_assoc, [key, value]} <- fields, do: {key, value}
+
+    Enum.all?(exact, fn {key, type} ->
+      Map.has_key?(term, key) and conforms?(Map.fetch!(term, key), type, types)
+    end) and
+      Enum.all?(Map.drop(term, Keyword.keys(exact)), fn {key, value} ->
+        Enum.any?(optional, fn {key_type, value_type} ->
+          conforms?(key, key_type, types) and conforms?(value, value_type, types)
+        end)
+      end)
+  end
+
+  defp conforms?(_term, {:type, _, :map, _fields}, _types), do: false
   defp conforms?(term, {:type, _, :atom, []}, _types), do: is_atom(term)
   defp conforms?(term, {:type, _, :boolean, []}, _types), do: is_boolean(term)
   defp conforms?(term, {:type, _, :integer, []}, _types), do: is_integer(term)
