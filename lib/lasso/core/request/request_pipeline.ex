@@ -250,12 +250,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
             case request_open(ctx, caller_guard) do
               :ok ->
-                case validate_provider_override(chain_id, opts, ctx) do
-                  :ok ->
-                    execute_admitted_request(ctx, opts, caller_guard)
-
+                with :ok <- validate_provider_override(chain_id, opts, ctx),
+                     :ok <- declared_refusal(ctx) do
+                  execute_admitted_request(ctx, opts, caller_guard)
+                else
                   {:error, jerr} ->
                     finalize_error(jerr, ctx)
+
+                  {:refuse, jerr} ->
+                    finalize_error(jerr, %{ctx | terminal_reason: :no_candidates})
                 end
 
               {:error, :caller_abandoned} ->
@@ -600,13 +603,6 @@ defmodule Lasso.RPC.RequestPipeline do
   defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [_ | _] = observed, caller_guard),
     do: retry_observed_limits(observed, ctx, caller_guard)
 
-  defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [], caller_guard) do
-    case declared_refusal(ctx) do
-      nil -> exhausted(ctx, caller_guard)
-      error -> finalize_error(error, %{ctx | terminal_reason: :no_candidates})
-    end
-  end
-
   defp do_attempt_channels([], ctx, _observed, caller_guard), do: exhausted(ctx, caller_guard)
 
   defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
@@ -787,29 +783,47 @@ defmodule Lasso.RPC.RequestPipeline do
     attempt_channels(channels, %{ctx | bypass_observed_limits: true}, [], caller_guard)
   end
 
-  # Decided from the request's routing plan rather than the channels tried, so a provider passed
-  # over for its breaker or budget keeps the request retryable. The error names the widest
-  # declared limit, the most any provider serves.
+  # Declarations are facts about a provider, so when they rule out every provider the request
+  # may reach, Lasso answers it before selection: a provider passed over for its breaker or
+  # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
+  # provider that serves the request. A limit refusal names the widest declared limit.
   defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx) do
-    rejections =
-      for provider <- declared_refusal_providers(ctx),
-          do:
-            Capabilities.validate_params(
-              method,
-              params,
-              provider.capabilities,
-              provider_ctx(ctx, provider)
-            )
-
-    if rejections != [] and Enum.all?(rejections, &match?({:error, {_kind, _limit}}, &1)) do
-      rejections
-      |> Enum.map(fn {:error, limit} -> limit end)
-      |> Enum.max_by(&elem(&1, 1))
-      |> declared_limit_error(method)
+    case declared_refusal_providers(ctx) do
+      [] -> :ok
+      providers -> declared_refusal(providers, method, params, ctx)
     end
   end
 
-  defp declared_refusal(_ctx), do: nil
+  defp declared_refusal(_ctx), do: :ok
+
+  defp declared_refusal(providers, method, params, ctx) do
+    providers
+    |> Enum.reduce_while([], fn provider, limits ->
+      with :ok <- Capabilities.supports_method?(method, provider.capabilities),
+           {:error, {_kind, _value} = limit} <-
+             Capabilities.validate_params(
+               method,
+               params,
+               provider.capabilities,
+               provider_ctx(ctx, provider)
+             ) do
+        {:cont, [limit | limits]}
+      else
+        {:error, :method_unsupported} -> {:cont, limits}
+        _serves -> {:halt, :serves}
+      end
+    end)
+    |> case do
+      :serves ->
+        :ok
+
+      [] ->
+        {:refuse, %{product_policy_error() | data: %{reason: :unsupported_method}}}
+
+      limits ->
+        {:refuse, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
+    end
+  end
 
   defp declared_refusal_providers(
          %{opts: %{provider_override: id, failover_on_override: false}} = ctx
@@ -2223,13 +2237,6 @@ defmodule Lasso.RPC.RequestPipeline do
           selection_source()
         ) ::
           result()
-  defp handle_no_channels(ctx, :unsupported_method, _candidates),
-    do:
-      finalize_error(
-        %{product_policy_error() | data: %{reason: :unsupported_method}},
-        %{ctx | terminal_reason: :no_candidates}
-      )
-
   defp handle_no_channels(ctx, reason, candidates) do
     profile =
       ctx.routing_profile ||

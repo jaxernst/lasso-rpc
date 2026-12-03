@@ -2,6 +2,8 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   use ExUnit.Case, async: false
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Observations.HeadSnapshot
+  alias Lasso.Providers.HeadEvidence
   alias Lasso.RPC.Providers.CapabilityObservation
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
@@ -10,6 +12,7 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   @address "0x0000000000000000000000000000000000000001"
   @slow_budget %{"requests_per_second" => 0.0833, "burst" => 1}
   @chain_id 31_337
+  @capped %{"capabilities" => %{"limits" => %{"max_block_range" => 10}}}
 
   test "a log range every declared cap refuses is answered locally without spending a budget" do
     providers = %{
@@ -41,10 +44,7 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
       ~w(pruned-a pruned-b),
       Map.new(~w(pruned-a pruned-b), &{&1, %{"capabilities" => age}}),
       fn tenant, fleets ->
-        for fleet <- fleets.ordered do
-          pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
-          assert Rpc.call(pinned, "eth_blockNumber").body["result"] == "0x3e8"
-        end
+        observe_qualified_head(tenant, fleets, 1_000)
 
         assert {%{"error" => error}, []} =
                  call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
@@ -77,21 +77,46 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
   end
 
   test "a capable provider behind an open breaker keeps a declared range cap from refusing" do
-    capped = %{"capabilities" => %{"limits" => %{"max_block_range" => 10}}}
-
-    world(~w(capped open), %{"capped" => capped}, fn tenant, fleets ->
-      instance =
-        Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, @chain_id, "open")
-
-      breaker = {instance, :http}
-      CircuitBreaker.open(breaker)
-
-      Settle.await("open circuit", fn ->
-        if CircuitBreaker.get_state(breaker).state == :open, do: {:ok, :open}, else: :pending
-      end)
+    world(~w(capped open), %{"capped" => @capped}, fn tenant, fleets ->
+      open_circuit!(tenant, "open")
 
       assert {%{"error" => error}, []} = call(tenant, fleets, "eth_getLogs", logs(100))
       refute error["data"]["reason"] == "log_range_too_large"
+    end)
+  end
+
+  test "a declared range cap refuses locally when every circuit is open" do
+    world(~w(capped-a capped-b), Map.new(~w(capped-a capped-b), &{&1, @capped}), fn tenant,
+                                                                                    fleets ->
+      Enum.each(~w(capped-a capped-b), &open_circuit!(tenant, &1))
+
+      assert {%{"error" => error}, []} = call(tenant, fleets, "eth_getLogs", logs(100))
+      assert error["code"] == -32_005
+      assert error["data"]["reason"] == "log_range_too_large"
+      assert error["data"]["max_block_range"] == 10
+    end)
+  end
+
+  test "a pin to a provider whose declaration refuses the request is refused locally" do
+    capabilities = %{
+      "limits" => %{"max_block_range" => 10},
+      "unsupported_categories" => ["trace"]
+    }
+
+    providers = %{"capped" => %{"capabilities" => capabilities}}
+
+    world(~w(capped open), providers, fn tenant, fleets ->
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=capped"}
+
+      assert {%{"error" => range}, []} = call(pinned, fleets, "eth_getLogs", logs(100))
+      assert range["data"]["reason"] == "log_range_too_large"
+
+      params = [%{"fromBlock" => "0x1", "toBlock" => "0x2"}]
+      assert {%{"error" => method}, []} = call(pinned, fleets, "trace_filter", params)
+      assert method["code"] == -32_601
+
+      Fleet.script(fleets["capped"], "eth_getLogs", [], {:answer, []})
+      assert {%{"result" => []}, ["capped"]} = call(pinned, fleets, "eth_getLogs", logs(5))
     end)
   end
 
@@ -127,6 +152,36 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
       Fleet.script(probed, method, [], {:answer, answer})
       assert {%{"result" => ^answer}, ["probed"]} = call(tenant, fleets, method, params)
+    end)
+  end
+
+  # The age check reads the profile's corroborated head and lets a read through while there is
+  # none. Background polls may record it before the pinned reads, so this waits on the head itself.
+  defp observe_qualified_head(tenant, fleets, height) do
+    for fleet <- fleets.ordered do
+      pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+      assert Rpc.call(pinned, "eth_blockNumber").body["result"] == "0x3e8"
+    end
+
+    Settle.await("both providers corroborate head #{height}", fn ->
+      case HeadEvidence.snapshot(tenant.profile, @chain_id) do
+        {:ok, %HeadSnapshot{qualification: :qualified, reference_height: ^height}} ->
+          {:ok, :qualified}
+
+        {_status, snapshot} ->
+          {:waiting, snapshot}
+      end
+    end)
+  end
+
+  defp open_circuit!(tenant, provider) do
+    breaker =
+      {Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, @chain_id, provider), :http}
+
+    CircuitBreaker.open(breaker)
+
+    Settle.await("#{provider} circuit open", fn ->
+      if CircuitBreaker.get_state(breaker).state == :open, do: {:ok, :open}, else: :pending
     end)
   end
 

@@ -19,7 +19,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   }
 
   alias Lasso.RPC.ProviderKnowledge.{Decision, Effects}
-  alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
+  alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.{HeadSuitability, SiblingLast}
   alias Lasso.RPC.Strategies.LoadBalanced
@@ -239,12 +239,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
       transport_providers == [] ->
         :transport_unavailable
-
-      Enum.all?(
-        transport_providers,
-        &(Capabilities.supports_method?(cursor.method, &1.capabilities) != :ok)
-      ) ->
-        :unsupported_method
 
       cursor.filters.requires_archival and
           Enum.all?(transport_providers, &(&1.archival == false)) ->
