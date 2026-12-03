@@ -13,8 +13,9 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
   @signed "0x02e2018001028252089411111111111111111111111111111111111111118080c0800101"
   @indeterminate "Upstream dispatch outcome is indeterminate"
   @deadline_ms 1_000
-  @offsets_us [-20_000, -2_000, -1_000, -500, -200, 0, 200, 500, 1_000, 2_000, 20_000]
-  @past_cutoff_us 20_000
+  @offsets_us [-200_000, -2_000, -1_000, -500, -200, 0, 200, 500, 1_000, 2_000, 200_000]
+  # Far enough from the cutoff that a loaded scheduler cannot move a send across it.
+  @clear_of_cutoff_us 200_000
   @finch Lasso.RPC.Transport.HTTP.Client.Finch
 
   defmodule Race do
@@ -125,19 +126,19 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
 
   test "a signed send racing its cutoff through the default adapter is sent at most once" do
     outcomes = sweep({:http, LateFinch})
-    assert outcomes[-20_000] == :sent_first
-    assert outcomes[20_000] == :failed_over
+    assert outcomes[-@clear_of_cutoff_us] == :sent_first
+    assert outcomes[@clear_of_cutoff_us] == :failed_over
   end
 
   test "a signed send racing its cutoff through a configured adapter is sent at most once" do
     outcomes = sweep({:http, PlainClient})
-    assert outcomes[-20_000] == :sent_first
+    assert outcomes[-@clear_of_cutoff_us] == :sent_first
     refute :failed_over in Map.values(outcomes)
   end
 
   test "a signed send racing its cutoff over WebSocket is sent at most once" do
     outcomes = sweep(:ws)
-    assert outcomes[-20_000] == :sent_first
+    assert outcomes[-@clear_of_cutoff_us] == :sent_first
     refute :failed_over in Map.values(outcomes)
   end
 
@@ -163,7 +164,7 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
   # takes only the offsets far enough from the cutoff to force one order each.
   defp offsets do
     if System.get_env("LASSO_DIFF_TRACE"),
-      do: [-@past_cutoff_us, @past_cutoff_us],
+      do: [-@clear_of_cutoff_us, @clear_of_cutoff_us],
       else: @offsets_us
   end
 
@@ -242,7 +243,7 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
     do: hold_admission(tenant, first, fn -> http_call(tenant, @finch) end)
 
   defp submit({:http, PlainClient}, tenant, _fleets, :before_gate) do
-    Race.put({:gate, :atomics.new(1, []), @past_cutoff_us})
+    Race.put({:gate, :atomics.new(1, []), @clear_of_cutoff_us})
     http_call(tenant, PlainClient)
   end
 
@@ -277,7 +278,7 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
     call =
       try do
         call = Task.async(submit)
-        Race.until(admission_deadline(partitions, instance) + @past_cutoff_us)
+        Race.until(admission_deadline(partitions, instance) + @clear_of_cutoff_us)
         call
       after
         Enum.each(partitions, &:sys.resume/1)

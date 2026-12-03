@@ -246,15 +246,40 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
                  []
       end
 
+      # A range one block wider than the declared span is never hedged.
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x3ea")]).body[
+               "result"
+             ] == []
+
       assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
 
-      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x10")]).body["result"] ==
-               []
+      # A range spanning exactly the declared limit is.
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x3e9")]).body[
+               "result"
+             ] == []
 
       await_hedges(tenant, {stale.name, :http}, 1)
 
-      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x10"}]}}] =
+      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x3e9"}]}}] =
                Enum.filter(Fleet.drain(stale), &(&1.request["method"] == "eth_getLogs"))
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a stale route with a declared request budget takes no hedge" do
+    budget = %{"request_budget" => %{"requests_per_second" => 100, "burst" => 100}}
+
+    world(["a-best", "z-budgeted"], [providers: %{"z-budgeted" => budget}], fn tenant,
+                                                                               url,
+                                                                               [best, budgeted] ->
+      measure!([best, budgeted], url <> "?provider_override=" <> best.name, best)
+      assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+      # A hedge starts beside the read once it answers and sends within milliseconds; none
+      # comes for a route whose sends are scarce.
+      Process.sleep(300)
+      assert request_sends(budgeted) == 0
+      assert hedges!(tenant)[{budgeted.name, :http}] == %{window: 0, total: 0}
     end)
   end
 
