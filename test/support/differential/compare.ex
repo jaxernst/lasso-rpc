@@ -19,11 +19,10 @@ defmodule Lasso.Test.Differential.Compare do
   field and each differing stream is its own difference. Client calls no session claimed,
   values a test records itself and arrivals no request sent must be equal too.
 
-  Two runs of base differ in three places, base racing with itself, and each is allowed by its
-  own narrow pattern: which instance a head reference names, which is erased; which process
-  releases a lease, whose release is kept with the session but not with the process; and how
-  many background head polls (block sync and backfill) a test records, where the distinct
-  polls of one run must all be among the other's. Any other difference fails.
+  Two runs of base differ in two places, base racing with itself, and each is allowed by its
+  own narrow pattern: which instance a head reference names, which is erased; and how many
+  background head polls (block sync and backfill) a test records, where the distinct polls of
+  one run must all be among the other's. Any other difference fails.
 
   An approved ruling changes behaviour against base on purpose, and the comparison expects
   exactly that change (`@ruled`, `@repeated_release`). A ruling pin that harness traffic
@@ -44,13 +43,13 @@ defmodule Lasso.Test.Differential.Compare do
   @ruled %{
     "Lasso.Test.Harness.RequestSamplingTest test a claim peer's answer is served though the writes after it cross the deadline" =>
       {1, "eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"],
-       [:received, :answer, :facts, :releases, :requester]},
+       [:received, :answer, :facts, :requester]},
     "Lasso.Test.Harness.RequestSamplingTest test a head-policy answer is served though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["latest", false], [:received, :answer, :releases, :requester]},
+      {1, "eth_getBlockByNumber", ["latest", false], [:received, :answer, :requester]},
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's block is judged though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["0x2712", false], [:received, :answer, :releases, :requester]},
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:received, :answer, :requester]},
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's null is judged though the writes after it cross the deadline" =>
-      {1, "eth_getBlockByNumber", ["0x2712", false], [:releases, :requester]}
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:requester]}
   }
 
   # The tests in which base releases a locally settled claim's original twice.
@@ -246,11 +245,16 @@ defmodule Lasso.Test.Differential.Compare do
   # the last error it was replaced by; the repeat is dropped from base.
   defp once_released(sessions) do
     Enum.map_reduce(sessions, 0, fn session, repeats ->
-      releases = session.ledger.releases
-      local = for {{_m, :release, [lease, :claim_audit_local_terminal]}, _} <- releases, do: lease
-      kept = Enum.reject(releases, &repeat?(&1, local))
+      events = session.ledger |> Map.values() |> Enum.concat()
+      local = for {{_m, :release, [lease, :claim_audit_local_terminal]}, _} <- events, do: lease
 
-      {put_in(session.ledger.releases, kept), repeats + length(releases) - length(kept)}
+      ledger =
+        Map.new(session.ledger, fn {actor, stream} ->
+          {actor, Enum.reject(stream, &repeat?(&1, local))}
+        end)
+
+      kept = ledger |> Map.values() |> Enum.concat() |> length()
+      {%{session | ledger: ledger}, repeats + length(events) - kept}
     end)
   end
 
@@ -268,7 +272,7 @@ defmodule Lasso.Test.Differential.Compare do
   defp repeat_shown(_label, _identity, _repeats, _self?), do: []
 
   defp erase(session),
-    do: %{session | ledger: session.ledger |> peerless(false) |> releases_apart()}
+    do: %{session | ledger: peerless(session.ledger, false)}
 
   # A test records as many background head polls as fit its run, each of the kinds the other run
   # recorded.
@@ -293,24 +297,6 @@ defmodule Lasso.Test.Differential.Compare do
     do: tuple |> Tuple.to_list() |> peerless(inside?) |> List.to_tuple()
 
   defp peerless(term, _inside?), do: term
-
-  # Lease releases taken out of the streams of the processes that made them.
-  defp releases_apart(ledger) do
-    {releases, streams} =
-      Enum.reduce(ledger, {[], %{}}, fn {actor, events}, {releases, streams} ->
-        case Enum.split_with(events, &release?/1) do
-          {mine, []} -> {mine ++ releases, streams}
-          {mine, rest} -> {mine ++ releases, Map.put(streams, actor, rest)}
-        end
-      end)
-
-    Map.put(streams, :releases, Enum.sort(releases))
-  end
-
-  defp release?({{Lasso.Core.Transport.UpstreamAdmission, :release, _args}, _arrivals}),
-    do: true
-
-  defp release?(_event), do: false
 
   defp group(sessions, identity),
     do: sessions |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()

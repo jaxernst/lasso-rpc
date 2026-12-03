@@ -132,8 +132,8 @@ client or upstream can see differ from base.
 
 ## 5. Silence through an attempt's allotted window is one ending
 
-Status: approved. The fix lands on `main` as its own change and is merged here from there, so
-the base itself loses the race and the differential needs no projection or exception for it.
+Status: approved, on `main` as 549f3e034 and merged here, so the base itself loses the race
+and the differential needs no projection or exception for it.
 
 **Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
 request gives when its last allowed send ends that way. Probes, config validation and
@@ -185,9 +185,9 @@ is HTTP only.
 2. At the dispatch limit the last attempt's error is the answer. The owner reports a
    dispatched attempt's cutoff as the atom `:deadline_expired`, which rendered as
    `-32000 Unknown error`. That answer becomes the one a lone route's cutoff gives
-   (`owner_terminal_error`, `request_pipeline.ex:1811`): `-32007 Request timeout`, category
-   `:timeout`, not retriable, with the breaker penalty kept. An attempt proven never
-   dispatched keeps its own error.
+   (`owner_terminal_error`): `-32007 Request timeout`, category `:timeout`, not retriable,
+   with the breaker penalty kept. An attempt proven never dispatched returns its send to the
+   budget first, so it never ends at the limit and keeps its own retriable timeout.
 
 **Who can see it.** Clients of the raw sends in the table, which get the deadline column in
 every sample, and of the read at the dispatch limit, which gets `-32007 Request timeout`.
@@ -196,21 +196,20 @@ Provider evidence for these silences is always the censored deadline.
 **Why.** One silence should have one meaning, and an upstream should not be judged to have
 failed before its allotted window ended. An answer should name the timeout it is.
 
-**Pins.** `harness/test/silent_upstream_test.exs`, in the two commits:
+**Pins.** `harness/test/silent_upstream_test.exs`:
 
-- the adapter called directly against a silent upstream never returns before its deadline
-  (the adapter-first order);
-- for HTTP with and without write acknowledgement and for WebSocket with and without it, on a
-  spare and a lone route, the silent attempt's terminal event is the deadline, with the
-  public answer, the send count, the failovers and the dispatch count asserted;
-- both raw sends give the same answer in every sample, the deadline column above;
-- with the second commit, two refusing routes and a silent third answer
-  `-32007 Request timeout`, category `:timeout`, not retriable, a breaker penalty, three
-  dispatches and a censored ending in every sample.
-
-The silent-upstream order in `test/support/differential/orders/` stays until both commits are
-on `main` and merged here, and the cap pin passes on the base; the base-against-base run must
-then show no race without it.
+- the default HTTP adapter called directly against a silent upstream never expires before its
+  deadline;
+- an HTTP and a WebSocket upstream silent through the attempt's window end at the cutoff on a
+  spare route and on a lone one;
+- an exact raw send answers `-32007 Request timeout` and a sync raw send answers
+  indeterminate without the upstream's message, in every sample, each with one send;
+- two refusing routes and a silent third answer `-32007 Request timeout`, category
+  `:timeout`, not retriable, with a breaker penalty, three dispatches and a censored ending,
+  in every sample, through the client and through the pipeline;
+- a third send held past its cutoff before it leaves is proven never dispatched, so the
+  request ends with every route tried after two dispatches and answers with its retriable
+  timeout.
 
 ## 6. A contraction with either apostrophe negates a quota phrase
 

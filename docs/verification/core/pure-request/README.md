@@ -125,7 +125,7 @@ the leaf cases compare it exactly. Any value the encoder does not know fails the
 Sessions within a test are matched by request identity: how the request was sent, its route,
 method, parameters and options. Two runs of base differ in a few named places, base racing
 with itself, and each is allowed by its own narrow pattern: which instance a head reference
-names, which process releases a lease, and how many background head polls a test records.
+names, and how many background head polls a test records.
 `--self` on two base recordings measures what is left. Each differing field and each
 differing ledger stream is reported on its own. Client calls no session claimed, arrivals no request sent, and values a
 test records itself must match too. Each shard's summary records which tests reached each
@@ -139,13 +139,11 @@ writer actually delaying a request. It prints the tests that reached each one.
 Base must agree with itself before a comparison means anything. The harness draws its
 unique values, fake upstream ports and request ids from per-test counters, so two runs of the
 same build see the same names. Where base truly races, a patch in
-`test/support/differential/orders/` forces one order in every build compared. There are two.
+`test/support/differential/orders/` forces one order in every build compared. There is one:
 `request_draws.patch` seeds each request's random draws from the request itself, so a random
-rank falls the same way in both builds; it goes once draws cross into the core as data.
-`silent_upstream.patch` makes an attempt's HTTP and WebSocket transports wait for the attempt
-owner's cutoff, so an upstream silent until the cutoff always ends as a deadline;
-[ruling 5](../rulings/README.md#5-silence-through-an-attempts-allotted-window-is-one-ending)
-makes that the base behaviour, and the patch is deleted once it is merged here.
+rank falls the same way in both builds; it goes once draws cross into the core as data. An
+upstream silent until an attempt's cutoff always ends as a deadline on base too
+([ruling 5](../rulings/README.md#5-silence-through-an-attempts-allotted-window-is-one-ending)).
 
 `harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public
