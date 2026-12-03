@@ -19,6 +19,7 @@ defmodule LassoCore.RequestStepTest do
   @predispatch {:predispatch_failure, :connect_failure, 100}
   @deadline {:deadline, :dispatched, :replay_safe, 2_000}
   @transport_timeout {:transport_failure, :indeterminate, :replay_safe, {:some, 2_000}}
+  @transport_closed {:transport_failure, :indeterminate, :replay_safe, :none}
 
   # Independent fixture in the branch protocol representation. RequestContext and
   # ExecutionEnvelope supply the base defaults. No fixture is obtained by stepping the machine.
@@ -168,7 +169,8 @@ defmodule LassoCore.RequestStepTest do
     transition(state(:check_override), {:override, :ok, :unpinned}, [:check_local])
   end
 
-  # request_pipeline.ex:209-239. Publication has a final caller/deadline check.
+  # 549f3e034:request_pipeline.ex:209-239. Publication has a final caller/deadline check; a
+  # continuation reads openness before selection at 386-390.
   test "local publication continues, serves, closes or returns its own error" do
     transition(state(:check_local), {:local, :continue, :ok}, [:select])
     transition(state(:check_local), {:local, :served, :ok}, [:serve_local])
@@ -180,6 +182,7 @@ defmodule LassoCore.RequestStepTest do
         ] do
       transition(state(:check_local), {:local, :closed, reason}, [command])
       transition(state(:check_local), {:local, :served, reason}, [command])
+      transition(state(:check_local), {:local, :continue, reason}, [command])
     end
   end
 
@@ -595,18 +598,41 @@ defmodule LassoCore.RequestStepTest do
   end
 
   # 549f3e034:request_pipeline.ex:1097-1143. Retirement precedes qualification, then
-  # breaker reporting, optional probe, projection, evidence and sibling marking.
+  # breaker reporting, optional probe, projection, evidence and sibling marking. A held error
+  # retires unless the ending proves nothing was sent (1110-1112); certainty, timeout and
+  # fallback eligibility are kept as reported.
   test "attempt qualification preserves the effect order and probe predicate" do
-    for {ending, certainty, held, error, commands} <- [
-          {@success, :dispatched, false, :opaque, [:qualify]},
-          {@rpc_error, :dispatched, true, @server_error, [:retire_dispatched_error, :qualify]},
-          {@predispatch, :not_dispatched, true, {:untyped, :connect_failure}, [:qualify]}
+    connect = {:untyped, :connect_failure}
+    closed = {:untyped, :closed}
+
+    for {ending, certainty, timed_out, fallback, held, error, commands} <- [
+          {@success, :dispatched, false, false, false, :opaque, [:qualify]},
+          {@rpc_error, :dispatched, false, false, true, @server_error,
+           [:retire_dispatched_error, :qualify]},
+          {@predispatch, :not_dispatched, false, false, true, connect, [:qualify]},
+          {@predispatch, :not_dispatched, false, false, false, connect, [:qualify]},
+          {@transport_timeout, :indeterminate, true, true, true, {:untyped, :timeout},
+           [:retire_dispatched_error, :qualify]},
+          {@transport_closed, :indeterminate, false, true, true, closed,
+           [:retire_dispatched_error, :qualify]},
+          {@transport_closed, :indeterminate, false, false, true, closed,
+           [:retire_dispatched_error, :qualify]},
+          {@transport_closed, :indeterminate, false, false, false, closed, [:qualify]}
         ] do
       transition(
         state(:send),
-        {:attempted, ending, certainty, false, false, held, @identity, :none, error},
+        {:attempted, ending, certainty, timed_out, fallback, held, @identity, :none, error},
         commands,
-        %{attempt: attempt(ending, %{certainty: certainty, route: :none, error: error})}
+        %{
+          attempt:
+            attempt(ending, %{
+              certainty: certainty,
+              timed_out: timed_out,
+              fallback_eligible: fallback,
+              route: :none,
+              error: error
+            })
+        }
       )
     end
 
@@ -628,8 +654,8 @@ defmodule LassoCore.RequestStepTest do
     )
 
     for {ending, timed_out, effect, probes} <- [
-          {@deadline, true, :failure, [:request_probe]},
-          {@deadline, true, :none, []},
+          {@deadline, false, :failure, [:request_probe]},
+          {@deadline, false, :none, []},
           {@transport_timeout, true, :failure, [:request_probe]},
           {@transport_timeout, false, :failure, []},
           {@rpc_error, false, :failure, []}

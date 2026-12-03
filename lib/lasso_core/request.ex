@@ -268,7 +268,9 @@ defmodule LassoCore.Request do
 
   @typedoc """
   What the shell observed performing the machine's last command. Observing a step that may
-  have taken time also reads whether the request is still open.
+  have taken time also reads whether the request is still open. An attempt that timed out in
+  its transport is indeterminate: a timeout never leaves a send unsent, and one past the
+  dispatch cutoff ends on the deadline instead.
   """
   @type observation ::
           {:method, :allowed, String.t()}
@@ -294,8 +296,10 @@ defmodule LassoCore.Request do
           | {:identity, :ok | :rejected}
           | {:reservation, route(), integer(), boolean()}
           | {:activated, :ok | {:stale, route()}}
-          | {:attempted, Ending.t(), :not_dispatched | :indeterminate | :dispatched, boolean(),
-             boolean(), boolean(), route_identity(), {:some, route()} | :none, error_report()}
+          | {:attempted, Ending.t(), :indeterminate, boolean(), boolean(), boolean(),
+             route_identity(), {:some, route()} | :none, error_report()}
+          | {:attempted, Ending.t(), :not_dispatched | :dispatched, false, boolean(), boolean(),
+             route_identity(), {:some, route()} | :none, error_report()}
           | {:qualified, :ok | :error | :continue}
           | {:qualified, :retry, error_report()}
           | {:projected, atom()}
