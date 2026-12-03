@@ -199,7 +199,9 @@ defmodule LassoCore.Request do
       recovery or a claim peer, then `:request_open`: `:ok`, `:caller_abandoned` or
       `:deadline_exhausted`;
     * `:recovering?` and `:claim_peer?`;
-    * for an ordinary failure, `:claim_mode`, `:claim_assessment` when the mode is `:on`,
+    * for an ordinary failure, first `:ordered_rest`, the rest with the siblings of vendors
+      that refused the request ordered, a live read taken before any other the failure asks
+      for, then `:claim_mode`, `:claim_assessment` when the mode is `:on`,
       `:range_translation` (`{:capability_refusal, error}`, `{:ok, range_error}` or
       `:not_range_limit`, the errors held whole),
       `:upstream_limit?` for a range error and `:fallback_eligible?` otherwise.
@@ -316,9 +318,9 @@ defmodule LassoCore.Request do
   end
 
   defp ordinary_failure(facts) do
-    case claim_eligible(facts) do
-      {:ok, eligible?} -> translated_failure(facts, eligible?)
-      asked -> asked
+    with {:ok, _ordered_rest} <- Facts.read(facts, :ordered_rest),
+         {:ok, eligible?} <- claim_eligible(facts) do
+      translated_failure(facts, eligible?)
     end
   end
 

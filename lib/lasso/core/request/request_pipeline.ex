@@ -546,11 +546,19 @@ defmodule Lasso.RPC.RequestPipeline do
   # The core decides each turn of the request's walk; the shell performs the command and
   # answers with what it found.
   defp walk(event, %{ctx: ctx} = walk) do
-    {request, command} =
-      Facts.ask(&Request.step(ctx.request, event, &1), &walk_fact(&1, &2, walk))
+    {{request, command}, facts} =
+      Facts.collect(&Request.step(ctx.request, event, &1), &walk_fact(&1, &2, walk))
 
-    walk_command(command, %{walk | ctx: %{ctx | request: request}})
+    walk_command(command, %{
+      walk
+      | ctx: %{ctx | request: request},
+        rest: ordered_rest(facts, walk)
+    })
   end
+
+  # The rest the walk continues with is the one ordered when the core asked for it.
+  defp ordered_rest(%{ordered_rest: rest}, _walk), do: rest
+  defp ordered_rest(_facts, %{rest: rest}), do: rest
 
   defp walk_fact(:request_open, _facts, %{ctx: ctx, guard: caller_guard}),
     do: request_openness(ctx, caller_guard)
@@ -565,6 +573,7 @@ defmodule Lasso.RPC.RequestPipeline do
     do: Enum.all?(rest, &learned_method_refused?(ctx, &1))
 
   defp walk_fact(:now_us, _facts, %{ctx: ctx}), do: RequestContext.since_start_us(ctx)
+  defp walk_fact(:ordered_rest, _facts, %{rest: rest, ctx: ctx}), do: order_siblings(rest, ctx)
 
   defp walk_fact(:caller_open?, _facts, %{guard: caller_guard}),
     do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
@@ -1634,7 +1643,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp claim_peer(%{attempt: attempt, ctx: ctx, guard: caller_guard} = walk) do
     %{outcome: outcome, channel: channel} = attempt
 
-    case pop_candidate(order_siblings(walk.rest, ctx), ctx) do
+    case pop_candidate(walk.rest, ctx) do
       {%Channel{} = peer, remaining, ctx} ->
         case ClaimAudit.start(ctx, outcome, channel, caller_guard) do
           {:ok, ctx} ->
@@ -1659,7 +1668,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp fall_back(kind, %{attempt: attempt, ctx: ctx} = walk) do
-    rest = order_siblings(walk.rest, ctx)
+    rest = walk.rest
     {%{outcome: outcome, channel: channel} = attempt, ctx} = fallback_attempt(kind, attempt, ctx)
     {reason, _latency_ms} = owner_error(outcome)
     next_channels = maybe_exclude_provider_for_method_not_found(rest, channel, reason)

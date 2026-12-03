@@ -744,6 +744,7 @@ defmodule LassoCore.SecondShellTest do
   defp fact(:answer_held?, _facts, shell), do: shell.recovery != nil or shell.claim != nil
   defp fact(:recovering?, _facts, shell), do: shell.recovery != nil
   defp fact(:claim_peer?, _facts, shell), do: shell.claim != nil
+  defp fact(:ordered_rest, _facts, shell), do: shell.rest
   defp fact(:claim_mode, _facts, shell), do: shell.claim_mode
   defp fact(:claim_assessment, _facts, shell), do: upstream_of(shell, shell.attempt).claim
   defp fact(:range_translation, _facts, _shell), do: :not_range_limit

@@ -4,6 +4,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   the observation writes that follow each attempt.
   """
   use ExUnit.Case, async: false
+  alias Lasso.Core.Support.ClaimAudit
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
@@ -84,6 +85,27 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
+  # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
+  # before the claim audit mode is read, on a terminal failure as on a fallback.
+  for {label, second} <- [terminal: nil, fallback: {:answer, "0x42"}] do
+    test "a #{label} failure orders its siblings before it reads claim audit mode" do
+      names = ["sampling-order-first", "sampling-order-second"]
+
+      with_upstreams(names, [], fn [first, second], tenant ->
+        Fleet.script(first, @method, [], failure(unquote(label)))
+        if unquote(second), do: Fleet.script(second, @method, [], unquote(second))
+
+        {result, calls} =
+          traced_calls(fn ->
+            RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+          end)
+
+        with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
+        assert [:order_siblings, :mode | _] = Enum.uniq(calls)
+      end)
+    end
+  end
+
   test "a predispatch refusal clears the earlier parameter refusals" do
     names = ["sampling-span-first", "sampling-no-send", "sampling-span-last"]
     span_limit = %{"limits" => %{"logs_span" => 1}}
@@ -124,6 +146,39 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert Enum.map(traffic, & &1.fleet) == [last.name]
       assert dispatch_count(ctx) == 1
     end)
+  end
+
+  defp failure(:terminal), do: {:error, -32_602, "invalid params"}
+  defp failure(:fallback), do: {:error, -32_000, "internal error"}
+
+  # The names of the sibling ordering and claim mode calls the request makes, in order.
+  defp traced_calls(fun) do
+    collector = spawn_link(&collect_calls/0)
+    session = :trace.session_create(:sibling_order, collector, [])
+
+    try do
+      Code.ensure_loaded!(RequestPipeline)
+      Code.ensure_loaded!(ClaimAudit)
+      1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
+      1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+      1 = :trace.process(session, self(), true, [:call])
+      result = fun.()
+      :trace.process(session, self(), false, [:call])
+      ref = :erlang.trace_delivered(self())
+      assert_receive {:trace_delivered, _, ^ref}, 1_000
+      send(collector, {:report, self()})
+      assert_receive {:calls, calls}, 1_000
+      {result, calls}
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  defp collect_calls(calls \\ []) do
+    receive do
+      {:trace, _pid, :call, {_module, name, _args}} -> collect_calls([name | calls])
+      {:report, observer} -> send(observer, {:calls, Enum.reverse(calls)})
+    end
   end
 
   # The budget sits in the context's own field in base and in its decision state in the branch,
