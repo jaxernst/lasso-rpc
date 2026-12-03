@@ -25,11 +25,31 @@ defmodule Lasso.Test.Differential.Compare do
   many background head polls (block sync and backfill) a test records, where the distinct
   polls of one run must all be among the other's. Any other difference fails.
 
+  An approved ruling changes behaviour against base on purpose, and the comparison expects
+  exactly that change (`@ruled`). A ruling pin that harness traffic reaches fails on base,
+  and its named request differs from base in exactly the fields and ledger streams it lists,
+  every one of them. `--self` compares base with itself and expects none of them.
+
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
   builds, the trace points each side reached and which tests reached each outcome.
   """
 
   alias Lasso.Test.Differential.Outcomes
+
+  # The pins of each approved ruling that harness traffic reaches: the test, the request it
+  # names by method and parameters, and the fields and ledger streams in which that request
+  # differs from base.
+  @ruled %{
+    "Lasso.Test.Harness.RequestSamplingTest test a claim peer's answer is served though the writes after it cross the deadline" =>
+      {1, "eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"],
+       [:received, :answer, :facts, :releases, :requester]},
+    "Lasso.Test.Harness.RequestSamplingTest test a head-policy answer is served though the writes after it cross the deadline" =>
+      {1, "eth_getBlockByNumber", ["latest", false], [:received, :answer, :releases, :requester]},
+    "Lasso.Harness.MissingBlockRecoveryTest test an alternate's block is judged though the writes after it cross the deadline" =>
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:received, :answer, :releases, :requester]},
+    "Lasso.Harness.MissingBlockRecoveryTest test an alternate's null is judged though the writes after it cross the deadline" =>
+      {1, "eth_getBlockByNumber", ["0x2712", false], [:releases, :requester]}
+  }
 
   def main(args) do
     {opts, files} =
@@ -47,6 +67,7 @@ defmodule Lasso.Test.Differential.Compare do
     [left, right] = Enum.map(files, &read/1)
 
     builds = {Keyword.fetch!(opts, :left_build), Keyword.fetch!(opts, :right_build)}
+    self? = Keyword.get(opts, :self, false)
 
     for {recording, which} <- [{left, "first"}, {right, "second"}],
         do: IO.puts("#{which}: build #{inspect(recording.build)}\n  #{summary(recording)}")
@@ -54,11 +75,11 @@ defmodule Lasso.Test.Differential.Compare do
     failures =
       build(left, elem(builds, 0), "first") ++
         build(right, elem(builds, 1), "second") ++
-        same_build(builds, Keyword.get(opts, :self, false)) ++
+        same_build(builds, self?) ++
         port_block(left, right) ++
-        tests(manifest, left, "first") ++
-        tests(manifest, right, "second") ++
-        differences(left, right)
+        tests(manifest, left, "first", true) ++
+        tests(manifest, right, "second", self?) ++
+        differences(left, right, self?)
 
     for failure <- failures, do: IO.puts(failure <> "\n")
     IO.puts("#{length(failures)} differences")
@@ -107,9 +128,10 @@ defmodule Lasso.Test.Differential.Compare do
       "PORT BLOCK the runs used ports #{inspect(left.port)} and #{inspect(right.port)}; run both on one named block"
     ]
 
-  defp tests(manifest, recording, which) do
+  defp tests(manifest, recording, which, base?) do
     missing =
-      for {label, expected} <- Enum.sort(manifest),
+      for {label, listed} <- Enum.sort(manifest),
+          expected = if(base? and Map.has_key?(@ruled, label), do: :failed, else: listed),
           Map.get(recording.labels, label) != expected,
           do:
             "TEST #{label}\n  expected #{expected} in the #{which} run, got #{inspect(Map.get(recording.labels, label, :not_run))}"
@@ -134,13 +156,13 @@ defmodule Lasso.Test.Differential.Compare do
     "tests #{inspect(labels)}, #{silent} without a session\n  reached #{inspect(reached)}"
   end
 
-  defp differences(left, right) do
+  defp differences(left, right, self?) do
     (Map.keys(left.labels) ++ Map.keys(right.labels))
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.flat_map(fn label ->
       unmatched(left, right, label) ++
-        sessions(label, left.sessions[label], right.sessions[label])
+        sessions(label, left.sessions[label], right.sessions[label], self?)
     end)
   end
 
@@ -152,7 +174,7 @@ defmodule Lasso.Test.Differential.Compare do
       notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{}))
   end
 
-  defp sessions(label, left, right) do
+  defp sessions(label, left, right, self?) do
     left = Enum.group_by(left || [], & &1.identity)
     right = Enum.group_by(right || [], & &1.identity)
 
@@ -162,10 +184,54 @@ defmodule Lasso.Test.Differential.Compare do
     |> Enum.flat_map(fn identity ->
       [a, b] = Enum.map([left, right], &(&1 |> group(identity) |> Enum.map(fn s -> erase(s) end)))
 
-      if background_poll?(identity) and nested?(Enum.uniq(a), Enum.uniq(b)),
-        do: [],
-        else: requests(label, identity, a, b)
+      cond do
+        background_poll?(identity) and nested?(Enum.uniq(a), Enum.uniq(b)) ->
+          []
+
+        ruled = not self? and ruled(label, identity) ->
+          ruled_request(label, identity, a, b, ruled)
+
+        true ->
+          requests(label, identity, a, b)
+      end
     end)
+  end
+
+  defp ruled(label, {_ingress, _route, method, {params, _opts}}) do
+    case Map.fetch(@ruled, label) do
+      {:ok, {_ruling, ^method, ^params, _differs} = ruled} -> ruled
+      _other -> nil
+    end
+  end
+
+  defp ruled(_label, _identity), do: nil
+
+  defp ruled_request(label, identity, a, b, {ruling, _method, _params, differs}) do
+    found =
+      if length(a) == length(b),
+        do: a |> Enum.zip(b) |> Enum.flat_map(fn {x, y} -> differing(x, y) end) |> Enum.uniq(),
+        else: :sessions
+
+    if found != :sessions and Enum.sort(found) == Enum.sort(differs),
+      do: [],
+      else: [
+        "RULING #{ruling} #{label}\n  request #{short(identity)}\n  " <>
+          "differs from base in #{inspect(found)}, expected exactly #{inspect(differs)}"
+      ]
+  end
+
+  defp differing(x, y) do
+    fields =
+      for field <- [:received, :answer, :facts],
+          Map.get(x, field) !== Map.get(y, field),
+          do: field
+
+    streams =
+      for actor <- Enum.uniq(Map.keys(x.ledger) ++ Map.keys(y.ledger)),
+          Map.get(x.ledger, actor) !== Map.get(y.ledger, actor),
+          do: actor
+
+    fields ++ streams
   end
 
   defp erase(session),

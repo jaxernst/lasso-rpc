@@ -60,7 +60,7 @@ defmodule LassoCore.Request do
           :indeterminate_send
           | :method_unavailable
           | :success_rejected
-          | {:serve, :open | :caller_abandoned | :deadline_exhausted}
+          | {:serve, :open | :caller_abandoned}
           | :peer_policy_rejected
           | :policy_retry
           | :alternate_failed
@@ -196,8 +196,9 @@ defmodule LassoCore.Request do
     * `:head_decision`, the head policy's disposition of a success: `:ok`, `:error` or
       `:retry`, or `:continue` when the attempt did not succeed;
     * for an accepted success, `:answer_held?`, whether an answer waits on a head policy, a
-      recovery or a claim peer, then `:request_open`: `:ok`, `:caller_abandoned` or
-      `:deadline_exhausted`;
+      recovery or a claim peer, then `:caller_open?`, whether its caller is still waiting and
+      the owner is not shutting down. The deadline bounds the wait for an upstream, so an
+      answer that has arrived is not withdrawn for the time the writes after it took;
     * `:recovering?` and `:claim_peer?`;
     * for an ordinary failure, first `:ordered_rest`, the rest with the siblings of vendors
       that refused the request ordered, a live read taken before any other the failure asks
@@ -285,10 +286,9 @@ defmodule LassoCore.Request do
   end
 
   defp open_serve(facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> {:serve, :open}
-      {:ok, :caller_abandoned} -> {:serve, :caller_abandoned}
-      {:ok, :deadline_exhausted} -> {:serve, :deadline_exhausted}
+    case Facts.read(facts, :caller_open?) do
+      {:ok, true} -> {:serve, :open}
+      {:ok, false} -> {:serve, :caller_abandoned}
       asked -> asked
     end
   end

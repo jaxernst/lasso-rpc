@@ -554,12 +554,6 @@ defmodule LassoCore.SecondShellTest do
   defp follow(shell, {:serve, :caller_abandoned}),
     do: shell |> release(shell.attempt, :caller_abandoned) |> finish({:closed, :caller_abandoned})
 
-  defp follow(shell, {:serve, :deadline_exhausted}) do
-    shell
-    |> release(shell.attempt, :deadline_exhausted)
-    |> event({:end_bounded, :deadline_exhausted})
-  end
-
   defp follow(shell, :peer_policy_rejected),
     do: shell |> release(shell.attempt, :head_policy_rejected) |> terminal_held()
 

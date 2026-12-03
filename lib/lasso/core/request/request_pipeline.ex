@@ -1596,17 +1596,6 @@ defmodule Lasso.RPC.RequestPipeline do
     |> finalize_caller_abandoned()
   end
 
-  defp follow_attempt({:serve, :deadline_exhausted}, %{attempt: attempt, ctx: ctx} = walk) do
-    %{decision: {:ok, result}} = attempt
-
-    ctx =
-      ctx
-      |> RequestContext.release_lease(result, :deadline_exhausted)
-      |> RequestContext.record_channel_success(attempt.channel)
-
-    walk({:end_bounded, :deadline_exhausted}, %{walk | ctx: ctx})
-  end
-
   defp follow_attempt(:peer_policy_rejected, walk) do
     {error, ctx} = policy_rejected(walk)
     :ok = ClaimAudit.decision(ctx, :peer_policy_rejected)

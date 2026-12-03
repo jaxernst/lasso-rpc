@@ -69,10 +69,13 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
-  # Until ruling 1 is approved, a recovery alternate's answer is checked against the deadline
-  # again after the writes that follow it, and the held null is returned either way.
-  for {name, alternate} <- [{"block", :block}, {"null", :null}] do
-    test "an alternate's #{name} is withheld when the writes after it cross the deadline" do
+  # An alternate's answer that arrives in time is judged as any other, however long the writes
+  # after it take: a block replaces the held null, and a null leaves it.
+  for {name, alternate, result, decision} <- [
+        {"block", :block, :block, :replaced},
+        {"null", :null, nil, :alternate_null}
+      ] do
+    test "an alternate's #{name} is judged though the writes after it cross the deadline" do
       world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
         deferred!(tenant, fleets, laggard)
         observed_by = System.monotonic_time(:millisecond)
@@ -92,16 +95,20 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
           })
 
         assert_receive {:census_slowed, ^slowed}, 200
-        assert %{"result" => nil} = response.body
         assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+
+        assert number(response.body) == if(unquote(result) == :block, do: hex(height))
 
         Settle.event(
           decisions,
-          &(&1.profile == tenant.profile and &1.result == :alternate_failed)
+          &(&1.profile == tenant.profile and &1.result == unquote(decision))
         )
       end)
     end
   end
+
+  defp number(%{"result" => nil}), do: nil
+  defp number(%{"result" => %{"number" => number}}), do: number
 
   defp slow_second_census(tenant) do
     put_env(:claim_audit_mode, :on)

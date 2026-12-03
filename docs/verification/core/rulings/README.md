@@ -4,16 +4,17 @@ The pure request core behaves exactly as the merge base with `main`, except wher
 below has been approved. Each entry says what the base does, what the branch does, who can
 see the difference, why, and the test that pins it. Until an entry is approved, the branch
 keeps the base behaviour at that place and the pin asserts the base behaviour. An approved
-entry that changes what a client or an upstream sees becomes one named exception in the trace
-differential's comparator (`@rulings` in `test/support/differential/compare.ex`), no wider
-than the entry; an entry that no harness path can reach needs none.
+entry that harness traffic reaches becomes one named expectation in the trace differential's
+comparator (`@ruled` in `test/support/differential/compare.ex`), no
+wider than the entry: the difference it names must appear, and no other may; an entry that no
+harness path can reach needs none.
 
 Line numbers refer to the merge base. Paths without a directory are under
 `lib/lasso/core/request/`.
 
 ## 1. A served answer is not withdrawn because the writes after it crossed the deadline
 
-Status: proposed.
+Status: approved.
 
 **Scope.** One read in one place. `do_handle_owner_outcome` (`request_pipeline.ex:1518-1553`)
 reaches the `{:ok, result}` arm of the head-policy decision after head qualification
@@ -22,70 +23,61 @@ and after every writer through the census at 1175 and the missing-block capture.
 request has a head policy (local or global), a missing-answer recovery in progress or a claim
 peer running (`require_open?`, 1534-1536), the arm calls `request_open`: the caller's liveness,
 then the owner's shutdown flag, then the clock. The branch drops the clock from this call and
-keeps the other two reads in the same order. Every other check keeps its rule: an ordinary
-success still has no check, the local publication grant at 215, the null, empty and decline
-checks in `serve_success`, the claim settlement's own clock read in `ClaimAudit.finish_failure`
-and every other `request_open` site.
+keeps the other two reads in the same order: the core asks `:caller_open?` there instead of
+`:request_open`. Every other check keeps its rule: an ordinary success still has no check, the
+local publication grant at 215, the null, empty and decline checks in `serve_success`, the
+claim settlement's own clock read in `ClaimAudit.finish_failure` and every other
+`request_open` site.
 
 **Base.** A clock at or past the deadline releases the answer as `:deadline_exhausted`, credits
 the route with a success in the attempt history without its latency, and calls
-`finalize_bounded_error(ctx, :deadline_exhausted)` (`request_pipeline.ex:1546-1552`):
-
-- with a recovery in progress, `request_pipeline.ex:2407-2408` returns the held original
-  through `return_original_null(ctx, :alternate_failed, ...)` (2078-2097), which retires the
-  last error and re-credits the original route;
-- otherwise the request answers `-32000` with reason `deadline_exhausted`; for a claim peer,
-  `ClaimAudit.finish_failure` (`lib/lasso/core/support/claim_audit.ex:241-288`) sees the
-  deadline, releases the held original as `:claim_audit_local_terminal` and settles the audit
-  as `:local_terminal`.
+`finalize_bounded_error(ctx, :deadline_exhausted)` (`request_pipeline.ex:1546-1552`): with a
+recovery in progress, `request_pipeline.ex:2407-2408` returns the held original through
+`return_original_null(ctx, :alternate_failed, ...)` (2078-2097); otherwise the request answers
+`-32000` with reason `deadline_exhausted`, and for a claim peer `ClaimAudit.finish_failure`
+(`lib/lasso/core/support/claim_audit.ex:241-288`) releases the held original and settles the
+audit as `:local_terminal`.
 
 **Branch.** The accepted answer goes to `serve_success` exactly as an answer that arrived with
 time left: the recovery clauses at 1937-1958, then `handle_success`.
 
-| Path | Base | Branch |
-|---|---|---|
-| Head policy, local or global, accepted | answer released `:deadline_exhausted`; `-32000 deadline_exhausted` | answer served |
-| Claim peer success | peer answer released `:deadline_exhausted`, held original released `:claim_audit_local_terminal`, audit `:local_terminal`; `-32000 deadline_exhausted` | peer answer served, held original released `:claim_audit_succeeded`, audit `:served` |
-| Recovery alternate, not null | alternate released `:deadline_exhausted`, decision `:alternate_failed`; held original returned | held original released `:null_recovery_replaced`, decision `:replaced`; alternate served |
-| Recovery alternate, null | alternate released `:deadline_exhausted`, decision `:alternate_failed`; held original returned | alternate released `:null_recovery_alternate_null`, decision `:alternate_null`; held original returned |
-| Caller gone or owner shutting down | answer released `:caller_abandoned`; abandoned | the same |
+Each row as the trace differential recorded it on its pin, base then branch. A served answer's
+lease is handed to the caller and released as `:sent` after the write.
 
-**What changes on the first four rows.**
+| Path | Answer | Terminal and credited route | Releases | Recorded decision |
+|---|---|---|---|---|
+| Head policy, local or global, accepted | `-32000 Request deadline exhausted`, reason `deadline_exhausted` → the header | a dispatched deadline, no route → the upstream's response, crediting it | answer `:deadline_exhausted` → answer `:sent` | none |
+| Claim peer success | `-32000 Request deadline exhausted` → the peer's answer | a dispatched deadline, no route → the peer's response, crediting the peer | peer answer `:deadline_exhausted`, held original `:claim_audit_local_terminal` → held original `:claim_audit_succeeded`, peer answer `:sent` | audit `:local_terminal` → `:served` |
+| Recovery alternate, not null | the held null → the alternate's block | the original's response, crediting the lagging route → the alternate's response, crediting the alternate; missing-block result `:missing` → `:present` | alternate `:deadline_exhausted`, held null `:sent` → held null `:null_recovery_replaced`, alternate `:sent` | `:alternate_failed` → `:replaced` |
+| Recovery alternate, null | the held null, unchanged | the original's response, unchanged | alternate `:deadline_exhausted` → `:null_recovery_alternate_null`; held null `:sent` in both | `:alternate_failed` → `:alternate_null` |
+| Caller gone or owner shutting down | abandoned, answer released `:caller_abandoned` | unchanged | unchanged | unchanged |
 
-- The client's answer, except on the null-alternate row, where both return the held original.
-- The request terminal (`RequestTerminal`, the `[:lasso, :rpc, :request, :terminal]` and
-  `:stop` events): an upstream success instead of a local deadline failure, and the route it
-  credits (executed channel, selected provider, effective profile, public response attempt).
-- The release reason of the answer and of any held original, as in the table.
-- The attempt history: the branch adds the served or null alternate's upstream latency, which
-  base leaves out.
-- The request projection and traffic record built from the terminal.
-- The recovery decision event (`[:lasso, :rpc, :null_recovery, :decision]`) and the claim
-  audit's settled outcome in the returned context.
+Two rows change an error into an answer, one changes which answer is served, and the null
+alternate changes only how its answer is released and the decision it records.
 
 **What does not change.** Physical sends: the answer has arrived and no path above sends
 again. Every write before the arm, which has already run when the check is made: the breaker
 report, the probe request, the attempt projection, the knowledge, shadow and learning
 observations, the census at 1175 and the missing-block capture. Circuit and health state follow
-those writes, so they do not change either.
+those writes, so they do not change either. The trace differential found no difference outside
+each pin's own request.
 
 **Why.** The deadline bounds the caller's wait for an upstream. Time Lasso spends on its own
 writes after the answer arrived is not the upstream's, and ordinary successes are already
 served this way.
 
 **Pins.** Each slows the census writer for the accepted answer past a 600 ms deadline and
-asserts the base column. The trace differential runs them, so physical sends, the terminal,
-provenance and every release are compared as well.
+asserts the branch column. They fail on base, and the trace differential expects exactly that:
+`@ruled` in `test/support/differential/compare.ex` names each pin's request and the fields and
+ledger streams in which it differs from base, and every one of them must differ.
 
 | Path | Test |
 |---|---|
-| Head policy | `harness/test/request_sampling_test.exs`, "a head-policy answer is withheld when the writes after it cross the deadline" |
-| Claim peer | `harness/test/request_sampling_test.exs`, "a claim peer's answer is withheld when the writes after it cross the deadline" |
-| Recovery alternate, not null | `harness/test/missing_block_recovery_test.exs`, "an alternate's block is withheld when the writes after it cross the deadline" |
-| Recovery alternate, null | `harness/test/missing_block_recovery_test.exs`, "an alternate's null is withheld when the writes after it cross the deadline" |
+| Head policy | `harness/test/request_sampling_test.exs`, "a head-policy answer is served though the writes after it cross the deadline" |
+| Claim peer | `harness/test/request_sampling_test.exs`, "a claim peer's answer is served though the writes after it cross the deadline" |
+| Recovery alternate, not null | `harness/test/missing_block_recovery_test.exs`, "an alternate's block is judged though the writes after it cross the deadline" |
+| Recovery alternate, null | `harness/test/missing_block_recovery_test.exs`, "an alternate's null is judged though the writes after it cross the deadline" |
 | Caller gone | `harness/test/request_sampling_test.exs`, "a caller gone while the writes after a head-policy answer run abandons the request" |
-
-On approval the first four flip to the branch column; the fifth stays.
 
 ## 2. Whether a raw transaction may have been broadcast follows the typed ending
 

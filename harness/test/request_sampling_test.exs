@@ -25,16 +25,16 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     assert get_in(report, ["error", "code"]) == -32_602
   end
 
-  test "a claim peer's answer is withheld when the writes after it cross the deadline" do
+  # The deadline bounds the wait for an upstream, so an accepted answer is served however long
+  # the writes after it take.
+  test "a claim peer's answer is served though the writes after it cross the deadline" do
     {names, report} = claim_with_census_writer(:cross_deadline)
 
     assert names == ["sampling-first", "sampling-second"]
-    assert get_in(report, ["error", "data", "reason"]) == "deadline_exhausted"
+    assert report == %{"result" => "0x42"}
   end
 
-  # Until ruling 1 is approved, an accepted answer under a head policy is checked against the
-  # deadline again after the writes that follow it.
-  test "a head-policy answer is withheld when the writes after it cross the deadline" do
+  test "a head-policy answer is served though the writes after it cross the deadline" do
     head_policy_read(fn fleets, tenant, terminals ->
       {response, sends} =
         Settle.closed(
@@ -45,8 +45,8 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
       assert_receive {:census_writer, :slow_success}, 200
       assert Enum.map(sends, & &1.fleet) == ["sampling-head"]
-      assert get_in(response.body, ["error", "data", "reason"]) == "deadline_exhausted"
-      assert {_, _, %{result: :error}} = terminal(terminals, tenant)
+      assert get_in(response.body, ["result", "number"]) == "0x2710"
+      assert {_, _, %{result: :success}} = terminal(terminals, tenant)
     end)
   end
 
