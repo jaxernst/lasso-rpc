@@ -22,7 +22,7 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
 
   import Plug.Conn
 
-  alias Lasso.RPC.RequestContext
+  alias Lasso.RPC.{RequestContext, Response}
 
   def init(opts), do: opts
 
@@ -55,6 +55,22 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
   end
 
   @doc """
+  Lists each batch entry's metadata in response order when headers were requested, with `nil`
+  for an entry Lasso answered without a request context, such as an invalid entry.
+  """
+  def inject_batch_metadata(%{assigns: %{include_meta: :headers}} = conn, contexts) do
+    case for %RequestContext{request_id: id} <- contexts, do: id do
+      [] ->
+        conn
+
+      request_ids ->
+        put_metadata_headers(conn, request_ids, Enum.map(contexts, &batch_entry_metadata/1))
+    end
+  end
+
+  def inject_batch_metadata(conn, _contexts), do: conn
+
+  @doc """
   Enriches a JSON-RPC response map with lasso_meta field.
 
   Used when include_meta=body is requested.
@@ -64,6 +80,33 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
   def enrich_response_body(response_map, %RequestContext{} = request_context) do
     metadata = build_metadata(request_context)
     Map.put(response_map, "lasso_meta", metadata)
+  end
+
+  @doc """
+  Encodes a successful response with `lasso_meta` around the upstream's result bytes, so
+  the result is never decoded and any other member the upstream added is left out.
+  """
+  def enrich_success(%Response.Success{raw_bytes: bytes}, nil), do: bytes
+
+  def enrich_success(%Response.Success{} = response, %RequestContext{} = request_context) do
+    case Response.Success.result_bytes(response) do
+      {:ok, result} ->
+        IO.iodata_to_binary([
+          ~s({"jsonrpc":"2.0","id":),
+          Jason.encode_to_iodata!(response.id),
+          ~s(,"result":),
+          result,
+          ~s(,"lasso_meta":),
+          Jason.encode_to_iodata!(build_metadata(request_context)),
+          "}"
+        ])
+
+      :error ->
+        response.raw_bytes
+        |> Jason.decode!()
+        |> enrich_response_body(request_context)
+        |> Jason.encode!()
+    end
   end
 
   # Private helpers
@@ -90,22 +133,21 @@ defmodule LassoWeb.Plugs.ObservabilityPlug do
     end
   end
 
-  defp inject_metadata_headers(conn, request_context) do
-    # Always include request ID
-    conn = put_resp_header(conn, "x-lasso-request-id", request_context.request_id)
+  defp inject_metadata_headers(conn, request_context),
+    do: put_metadata_headers(conn, [request_context.request_id], build_metadata(request_context))
 
-    # Try to encode full metadata
-    metadata = build_metadata(request_context)
+  # The request ID header survives metadata too large to encode.
+  defp put_metadata_headers(conn, request_ids, metadata) do
+    conn = put_resp_header(conn, "x-lasso-request-id", Enum.join(request_ids, ", "))
 
     case Lasso.RPC.Observability.encode_metadata_for_header(metadata) do
-      {:ok, encoded} ->
-        put_resp_header(conn, "x-lasso-meta", encoded)
-
-      {:error, :too_large} ->
-        # Metadata too large, just include request_id
-        conn
+      {:ok, encoded} -> put_resp_header(conn, "x-lasso-meta", encoded)
+      {:error, :too_large} -> conn
     end
   end
+
+  defp batch_entry_metadata(%RequestContext{} = context), do: build_metadata(context)
+  defp batch_entry_metadata(nil), do: nil
 
   defp build_metadata(request_context) do
     Lasso.RPC.Observability.build_client_metadata(request_context)

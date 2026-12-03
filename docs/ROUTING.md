@@ -21,6 +21,32 @@ Candidate Pool → Strategy Ranking → Health Tiering → Execution
 
 The pipeline ensures that healthy providers receive preference while recovering providers are gradually reintroduced. Open-circuit providers are excluded entirely.
 
+## Declared capabilities
+
+An operator's capability declaration is a fact about the provider. A provider
+whose `unsupported_methods`, `unsupported_categories` or declared limits rule out
+a request is never sent it. When they rule out every candidate, Lasso answers the
+request itself, before admission and before any `request_budget` token is spent:
+
+- A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
+- An `eth_getLogs` range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and `data.max_block_range`, the largest declared cap.
+- A block older than every declared `max_block_age` returns `-32000` with `data.reason: "archive_required"` and `data.max_block_age`, the largest declared age.
+
+Lasso decides this once, before selection, from the providers the request's
+route allows, so circuit breakers and budgets do not change the answer. When
+every circuit is open, a request every declaration refuses still gets the
+declared refusal. A provider with no declaration against the request that is
+passed over for an open circuit breaker or an empty `request_budget` keeps the
+request on its ordinary, retryable error, since it could serve the request later.
+A direct provider pin is checked against the pinned provider's declarations
+alone, so a pin to a provider that declares the method unsupported or whose
+declared limits refuse the request is answered locally too. A pin that allows
+failover goes on to the other providers instead of sending its own provider a
+request that provider's declarations refuse. A wrong declaration
+refuses requests the provider could serve; correct the declaration.
+Probe-observed and learned limits differ: they defer a route and keep it as a
+last resort (see [learned provider limits](#learned-provider-limits)).
+
 ## Head freshness
 
 A request that needs the chain's moving head prefers routes measured at it.
@@ -260,7 +286,7 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
 
 #### Stale-route hedge
 
-Client reads go to measured upstreams, so an upstream without current latency evidence in the family, none yet or only expired evidence, is measured by a hedge instead. When a replay-safe client read's first pick has current latency evidence, Lasso may send a copy of the read to one upstream from the reliable group that has none, picked at random. The hedge is a system request (`request_origin: :system`) pinned to that upstream and run in its own unsupervised task (`Lasso.RPC.StaleHedge`), so starting it never waits on another process. The client read is ranked, dispatched and failed over exactly as it would be without the hedge. The hedge starts only once that read has its answer, after any failover, so it never competes with the read for capacity; the client path only claims the hedge window, and the task materializes the upstream's channel, applies its gates and sends. The hedge gets its own deadline from the moment it is sent, the timeout an ordinary read of the method gets (`Lasso.Config.MethodPolicy.timeout_for/1`), so a read that spent its deadline on failover never hands its hedge a false timeout. Preparing the hedge's channel has a separate cap of the same length; a preparation that runs out sends nothing and records no evidence. The hedge's answer is released and dropped: nothing returns it to the client. The hedge's outcome, a success at its latency or a timeout at the time it waited, lands in the upstream's system evidence for the read's family. Ranking uses that evidence for client reads until client evidence replaces it, so a route that answers quickly earns traffic back, and the client-facing best route keeps its usual contract.
+Client reads go to measured upstreams, so an upstream without current latency evidence in the family, none yet or only expired evidence, is measured by a hedge instead. When a replay-safe client read's first pick has current latency evidence, Lasso may send a copy of the read to one upstream from the reliable group that has none, picked at random. The hedge is a system request (`request_origin: :system`) pinned to that upstream and run in its own unsupervised task (`Lasso.RPC.StaleHedge`), so starting it never waits on another process. The client read is ranked, dispatched and failed over exactly as it would be without the hedge. The hedge starts only once that read has its answer, after any failover, so it never competes with the read for capacity; the client path only looks at the read's own params and the upstream's declared budget, with no head or catalog lookup, and claims the hedge window, and the task materializes the upstream's channel, applies its gates and sends. The hedge gets its own deadline from the moment it is sent, the timeout an ordinary read of the method gets (`Lasso.Config.MethodPolicy.timeout_for/1`), so a read that spent its deadline on failover never hands its hedge a false timeout. Preparing the hedge's channel has a separate cap of the same length; a preparation that runs out sends nothing and records no evidence. The hedge's answer is released and dropped: nothing returns it to the client. The hedge's outcome, a success at its latency or a timeout at the time it waited, lands in the upstream's system evidence for the read's family. Ranking uses that evidence for client reads until client evidence replaces it, so a route that answers quickly earns traffic back, and the client-facing best route keeps its usual contract.
 
 **Profile scope.** A hedge goes only to an upstream that the client's profile includes, taken from the candidates its read was ranked over, so no request reaches an upstream the profile didn't configure. Only the latency evidence is shared across profiles: system evidence is keyed by upstream instance, so every profile on the node that includes the upstream ranks on it, as with head polls.
 
@@ -280,7 +306,7 @@ Client reads go to measured upstreams, so an upstream without current latency ev
 - The provider declares a `request_budget`. Its sends are scarce, so it takes no hedges.
 - The upstream already took a hedge for the family in the current window.
 
-The hedge's task checks the upstream's own refusals (span, capabilities, params, budget, and closed circuit or rate-limit gates) before it sends, and any of them hands the window back to the next read, as does a hedge that admission refuses before it reaches the upstream; only a hedge that is sent holds it.
+A read whose upstream declares a budget, or whose logs range has an end that is neither a block number nor `latest` or runs backwards, never claims the window, so it cannot keep the next read from taking a hedge. The hedge's task checks the rest of the upstream's refusals (`latest` without a qualified head, span, capabilities, params, and closed circuit or rate-limit gates) before it sends, and any of them hands the window back to the next read, as does a hedge that admission refuses before it reaches the upstream; only a hedge that is sent holds it.
 
 **Limits**:
 

@@ -30,13 +30,24 @@ defmodule LassoCore.Eligibility do
 
   @doc """
   Each candidate with only the transports that support the method, dropping candidates with
-  none; when no candidate supports it, every candidate as given.
+  none. When no candidate supports it, each with the transports only a probe observation
+  refuses, as their last resort; a declared refusal is never kept. Each entry is a candidate,
+  its supporting transports and its transports only an observation refuses.
   """
-  @spec capable([{map(), [transport()]}]) :: [map()]
-  def capable(pairs) do
-    case :lists.flatmap(&with_capable/1, pairs) do
-      [] -> :lists.map(fn {candidate, _capable} -> candidate end, pairs)
-      capable -> capable
+  @spec capable([{map(), [transport()], [transport()]}]) :: [map()]
+  def capable(listed) do
+    case :lists.flatmap(
+           fn {candidate, supported, _observed} -> with_capable({candidate, supported}) end,
+           listed
+         ) do
+      [] ->
+        :lists.flatmap(
+          fn {candidate, _supported, observed} -> with_capable({candidate, observed}) end,
+          listed
+        )
+
+      capable ->
+        capable
     end
   end
 

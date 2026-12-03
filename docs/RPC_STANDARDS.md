@@ -72,7 +72,10 @@ Lasso's local response-size cap still returns range advice immediately.
 
 When a range-refusing provider has an operator-configured
 `capabilities.limits.max_block_range`, `data.max_block_range` carries the smallest
-such configured cap among this request's refusals. Without that configuration,
+such configured cap among this request's refusals. A range every provider's
+declared cap refuses is answered by Lasso without a send, and there
+`data.max_block_range` is the largest declared cap, the widest range any provider
+serves (see [declared capabilities](ROUTING.md#declared-capabilities)). Without that configuration,
 the response gives narrowing advice without a number. Provider error wording,
 including numbers about retained history or result counts, never supplies a cap.
 A configured cap is a span limit, not a guarantee that every filter or upstream

@@ -160,15 +160,20 @@ defmodule Lasso.Providers.CandidateListing do
   defp filter_by_method(candidates, _plan, method) when not is_binary(method),
     do: candidates
 
+  # A route only a probe observation refuses is kept when no route supports the method, so head
+  # fallback otherwise compares capable routes. A declared refusal is never kept.
   defp filter_by_method(candidates, plan, method) do
     candidates
     |> Enum.map(fn candidate ->
-      {candidate, Enum.filter(candidate.transports, &method_supported?(plan, candidate, &1, method))}
+      refusals =
+        Enum.map(candidate.transports, &{&1, method_refusal(plan, candidate, &1, method)})
+
+      {candidate, for({t, nil} <- refusals, do: t), for({t, :observed} <- refusals, do: t)}
     end)
     |> Eligibility.capable()
   end
 
-  defp method_supported?(plan, candidate, transport, method) do
+  defp method_refusal(plan, candidate, transport, method) do
     channel = %Channel{
       profile: plan.profile,
       chain_id: plan.chain_id,
@@ -179,7 +184,7 @@ defmodule Lasso.Providers.CandidateListing do
       provider_capabilities: Map.get(candidate.config, :capabilities)
     }
 
-    AdapterFilter.method_supported?(channel, method)
+    AdapterFilter.method_refusal(channel, method)
   end
 
   defp eligibility(filters) do
@@ -368,5 +373,4 @@ defmodule Lasso.Providers.CandidateListing do
   defp ws_instance_connected?(instance_id) do
     InstanceState.read_ws_status(instance_id).status == :connected
   end
-
 end

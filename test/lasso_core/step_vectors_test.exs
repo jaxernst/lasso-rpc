@@ -16,7 +16,8 @@ defmodule LassoCore.StepVectorsTest do
     {:head_initialized, [:capture_route]},
     {{:route_captured, :ok}, [:prepare_payload]},
     {{:payload, :ok, :ok}, [:check_override]},
-    {{:override, :ok, :unpinned}, [:check_local]},
+    {{:override, :ok, :unpinned}, [:check_declared]},
+    {{:declared, :serves}, [:check_local]},
     {{:local, :continue, :ok}, [:select]}
   ]
 
@@ -65,7 +66,7 @@ defmodule LassoCore.StepVectorsTest do
       for _n <- 1..Budget.max_candidate_admissions() do
         [
           {{:admission_clock, 0}, [:validate_params]},
-          {{:params, :rejected}, [:pass_over]},
+          {{:params, {:rejected, :observed}}, [:pass_over]},
           {{:next, :ok}, [:pop]},
           {{:popped, :cursor}, [:admit_candidate]}
         ]
@@ -94,14 +95,14 @@ defmodule LassoCore.StepVectorsTest do
           {Enum.take(@prepared, 3) ++
              [{{:payload, :ok, :deadline_exhausted}, [{:bounded, :deadline_exhausted}]}],
            :bounded},
-          {Enum.take(@prepared, 5) ++ [{{:local, :served, :ok}, [:serve_local]}], :served},
-          {Enum.take(@prepared, 5) ++ [{{:local, :error}, [:return_local_error]}], :local_error},
-          {Enum.take(@prepared, 5) ++
+          {Enum.take(@prepared, 6) ++ [{{:local, :served, :ok}, [:serve_local]}], :served},
+          {Enum.take(@prepared, 6) ++ [{{:local, :error}, [:return_local_error]}], :local_error},
+          {Enum.take(@prepared, 6) ++
              [{{:local, :closed, :caller_abandoned}, [{:close, :caller_abandoned}]}], :closed},
-          {Enum.take(@prepared, 5) ++
+          {Enum.take(@prepared, 6) ++
              [{{:local, :served, :deadline_exhausted}, [{:bounded, :deadline_exhausted}]}],
            :bounded},
-          {Enum.take(@prepared, 5) ++
+          {Enum.take(@prepared, 6) ++
              [{{:local, :continue, :caller_abandoned}, [{:close, :caller_abandoned}]}], :closed}
         ] do
       request = assert_vector(vector)
@@ -127,7 +128,7 @@ defmodule LassoCore.StepVectorsTest do
     end
 
     request =
-      assert_vector(Enum.take(@prepared, 4) ++ [{{:override, :ok, :pinned}, [:check_local]}])
+      assert_vector(Enum.take(@prepared, 4) ++ [{{:override, :ok, :pinned}, [:check_declared]}])
 
     assert request.pin == :pinned
   end

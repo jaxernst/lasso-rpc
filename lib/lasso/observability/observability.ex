@@ -54,10 +54,10 @@ defmodule Lasso.RPC.Observability do
   end
 
   @doc """
-  Encodes client metadata as base64url for header transmission.
+  Encodes client metadata, or a batch's list of it, as base64url for header transmission.
   Returns {:ok, encoded_string} or {:error, :too_large}.
   """
-  def encode_metadata_for_header(metadata) when is_map(metadata) do
+  def encode_metadata_for_header(metadata) when is_map(metadata) or is_list(metadata) do
     json = Jason.encode!(metadata)
     encoded = Base.url_encode64(json, padding: false)
     max_bytes = get_config(:max_meta_header_bytes, 4096)

@@ -28,7 +28,7 @@ defmodule Lasso.RPC.Providers.AdapterHelpers do
   def validate_block_range([%{"fromBlock" => from, "toBlock" => to}], ctx, limit) do
     with {:ok, range} <- compute_block_range(from, to, ctx),
          true <- range > limit do
-      {:error, {:param_limit, "max #{limit} block range (got #{range})"}}
+      {:error, {:max_block_range, limit}}
     else
       _ -> :ok
     end
@@ -130,8 +130,7 @@ defmodule Lasso.RPC.Providers.AdapterHelpers do
           if age <= max_age do
             :ok
           else
-            {:error,
-             {:requires_archival, "Block is #{age} blocks old, max archive depth: #{max_age}"}}
+            {:error, {:max_block_age, max_age}}
           end
         end
 

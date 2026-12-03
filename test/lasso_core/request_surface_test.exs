@@ -29,7 +29,7 @@ defmodule LassoCore.RequestSurfaceTest do
              refused_vendor_groups: [],
              terminal_reason: nil,
              request_dispatch_certainty: :not_dispatched,
-             bypass_param_limits: false,
+             bypass_observed_limits: false,
              pin: :unpinned,
              recovering: false,
              transaction: :none,
@@ -46,7 +46,7 @@ defmodule LassoCore.RequestSurfaceTest do
     request = %{
       request()
       | phase_attempt_count: 4,
-        bypass_param_limits: true,
+        bypass_observed_limits: true,
         retries: 2,
         awaiting: :pop,
         budget: %{request().budget | dispatch_count: 2, dispatch_limit: 3}
@@ -55,7 +55,7 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.enter_fallback_phase(request) === %{
              request
              | phase_attempt_count: 0,
-               bypass_param_limits: false,
+               bypass_observed_limits: false,
                budget: %{request.budget | dispatch_limit: 5},
                awaiting: :select
            }

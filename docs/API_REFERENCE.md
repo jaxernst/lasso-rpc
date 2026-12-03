@@ -212,6 +212,19 @@ Response body includes a `lasso_meta` field:
 }
 ```
 
+### Batches
+
+Each batch entry carries the metadata of its own request, including the
+`route` it took. Body mode adds `lasso_meta` to every routed entry. Header mode
+puts a JSON array in `X-Lasso-Meta` with one item per response entry, in
+response order, and `null` for an entry answered without routing;
+`X-Lasso-Request-ID` lists the routed entries' request IDs, separated by
+commas. The array falls under the same size limit as a single response's
+metadata, which a batch of three or more entries usually exceeds; Lasso then
+omits `X-Lasso-Meta` and keeps the request IDs. Use body mode for route
+evidence on larger batches. See
+[Observability](OBSERVABILITY.md#response-metadata).
+
 Timing is measured through the end of routing, before the response is encoded.
 `upstream_latency_ms` is the time spent waiting on providers,
 `end_to_end_latency_ms` is the time from receiving the request until routing
@@ -334,7 +347,7 @@ The `websocket_url` mirrors the HTTP request path — for example, a request to
 | `-32602` | Invalid params (unsupported chain, missing chain_id) |
 | `-32603` | Internal error |
 | `-32000` | Server error (for example, upstream rate limiting or exhausted routing) |
-| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. Exhaustion preserves this advice across later timeouts and rate limits, without their retry delays. `data.max_block_range`, when present, is the smallest operator-configured block cap among refusing providers, never a number parsed from upstream wording; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
+| `-32005` | All eligible routes exhausted their configured outbound request budgets (`data.reason: "upstream_request_budget_exhausted"`, `data.retry_after_ms` gives the earliest refill), a local response-size/framing limit, or a known `eth_getLogs` range/result limit. The latter returns `data.reason: "log_range_too_large"` and `data.action: "reduce_block_range"`; retry with a narrower range. Exhaustion preserves this advice across later timeouts and rate limits, without their retry delays. `data.max_block_range`, when present, is an operator-declared block cap, never a number parsed from upstream wording. When every provider's declared cap refuses the range and Lasso answers without a send, it is the largest declared cap, the widest range any provider serves. When upstreams refused the range after it was sent, it is the smallest declared cap among the refusing providers; see [log range exhaustion](RPC_STANDARDS.md#log-range-exhaustion). These limits do not penalize upstream reliability. |
 | `-32008` | Local transport capacity unavailable before dispatch; eligible routes may be retried |
 
 With `include_meta=body` or WebSocket metadata enabled, `budget_refusals` lists

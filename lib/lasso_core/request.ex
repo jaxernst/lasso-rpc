@@ -52,7 +52,7 @@ defmodule LassoCore.Request do
           refused_vendor_groups: [atom()],
           terminal_reason: atom() | nil,
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
-          bypass_param_limits: boolean(),
+          bypass_observed_limits: boolean(),
           pin: pin(),
           recovering: boolean(),
           transaction: transaction(),
@@ -127,7 +127,7 @@ defmodule LassoCore.Request do
       refused_vendor_groups: [],
       terminal_reason: nil,
       request_dispatch_certainty: :not_dispatched,
-      bypass_param_limits: false,
+      bypass_observed_limits: false,
       pin: :unpinned,
       recovering: false,
       transaction: :none,
@@ -143,7 +143,7 @@ defmodule LassoCore.Request do
     %{
       request
       | phase_attempt_count: 0,
-        bypass_param_limits: false,
+        bypass_observed_limits: false,
         budget: Budget.enter_fallback_phase(budget),
         awaiting: :select
     }
@@ -281,6 +281,7 @@ defmodule LassoCore.Request do
           | {:payload, :invalid}
           | {:override, :ok, pin()}
           | {:override, :missing, pin_scope()}
+          | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
           | {:local, :closed, closed()}
           | {:local, :error}
@@ -291,7 +292,7 @@ defmodule LassoCore.Request do
           | {:refused, boolean()}
           | {:rest_refused, boolean()}
           | {:admission_clock, integer()}
-          | {:params, :ok | :rejected}
+          | {:params, :ok | {:rejected, :declared | :observed}}
           | {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
           | {:identity, :ok | :rejected}
           | {:reservation, route(), integer(), boolean()}
@@ -325,22 +326,26 @@ defmodule LassoCore.Request do
           | {:mixed_not_found, boolean()}
 
   @typedoc """
-  What the shell does next. `:check_local` asks whether a locally published block answers the
-  request; `:select` ranks its candidates. `:pass_over` and `:walk_on` both move to the rest of
-  the candidates; the first keeps the current one among those passed over for their
-  parameters, the second forgets every candidate passed over so far. `:abandon_receipt` gives
-  back the current candidate's breaker admission. `{:activate, deadline_us}` carries the
-  attempt's cutoff, counted from the request's start.
+  What the shell does next. `:check_declared` asks whether declarations rule out every
+  provider the request may reach; `:check_local` whether a locally published block answers
+  the request; `:select` ranks its candidates. `:pass_over`, `:drop_candidate` and `:walk_on`
+  all move to the rest of the candidates: the first keeps the current one among those passed
+  over for probe-observed limits, the second leaves it out of them, the third forgets every
+  candidate passed over so far. `:abandon_receipt` gives back the current candidate's breaker
+  admission. `{:activate, deadline_us}` carries the attempt's cutoff, counted from the
+  request's start.
   """
   @type command ::
           :initialize_head
           | :capture_route
           | :prepare_payload
           | :check_override
+          | :check_declared
           | :check_local
           | :refuse_method
           | :refuse_payload
           | {:refuse_pin, pin_refusal()}
+          | {:refuse_declared, declared_refusal()}
           | :serve_local
           | :return_local_error
           | :select
@@ -356,6 +361,7 @@ defmodule LassoCore.Request do
           | :exhaust
           | :validate_params
           | :pass_over
+          | :drop_candidate
           | :walk_on
           | :admit_breaker
           | :check_identity
@@ -437,6 +443,12 @@ defmodule LassoCore.Request do
 
   @type pin_refusal :: :outside_route | :reserved | :not_found
 
+  @typedoc """
+  How declarations rule out every provider a request may reach: none supports the method, or
+  each that does declares a limit the request exceeds.
+  """
+  @type declared_refusal :: :unsupported_method | :declared_limit
+
   @type breaker_refusal ::
           :circuit_open | :half_open_busy | :admission_timeout | :admission_unavailable
 
@@ -479,7 +491,11 @@ defmodule LassoCore.Request do
   defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
   defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
   defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_local]}
+  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_declared]}
+  defp advance(request, {:declared, :serves}), do: {request, [:check_local]}
+
+  defp advance(request, {:declared, refusal}),
+    do: {%{request | terminal_reason: :no_candidates}, [{:refuse_declared, refusal}]}
 
   defp advance(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
@@ -509,9 +525,6 @@ defmodule LassoCore.Request do
   defp advance(request, {:next, :caller_abandoned}), do: {request, closed(:caller_abandoned)}
   defp advance(request, {:next, :deadline_exhausted}), do: bounded(request, :deadline_exhausted)
 
-  defp advance(%{bypass_param_limits: true} = request, {:popped, _rest}),
-    do: {request, [:admit_candidate]}
-
   defp advance(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
   defp advance(request, {:popped, _rest}), do: {request, [:admit_candidate]}
   defp advance(request, {:refused, true}), do: {request, [:check_rest_refusal]}
@@ -527,7 +540,7 @@ defmodule LassoCore.Request do
       )
 
   defp advance(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
-    do: {%{request | bypass_param_limits: true}, [:retry_passed_over]}
+    do: {%{request | bypass_observed_limits: true}, [:retry_passed_over]}
 
   defp advance(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
     do: {request, [{:return_original, :alternate_unavailable}]}
@@ -542,7 +555,13 @@ defmodule LassoCore.Request do
   end
 
   defp advance(request, {:params, :ok}), do: {request, [:admit_breaker]}
-  defp advance(request, {:params, :rejected}), do: {skip_candidate(request, :none), [:pass_over]}
+
+  defp advance(request, {:params, {:rejected, :observed}}),
+    do: {skip_candidate(request, :none), [:pass_over]}
+
+  defp advance(request, {:params, {:rejected, :declared}}),
+    do: {skip_candidate(request, :none), [:drop_candidate]}
+
   defp advance(request, {:breaker, :admitted}), do: {request, [:check_identity]}
 
   defp advance(request, {:breaker, :unidentified}),
@@ -1194,6 +1213,7 @@ defmodule LassoCore.Request do
   defp expects(:capture_route), do: [:route_captured]
   defp expects(:prepare_payload), do: [:payload]
   defp expects(:check_override), do: [:override]
+  defp expects(:check_declared), do: [:declared]
   defp expects(:check_local), do: [:local]
   defp expects(:pop), do: [:popped, :popped_none]
   defp expects(:check_refusal), do: [:refused]
@@ -1232,6 +1252,7 @@ defmodule LassoCore.Request do
   defp walks_on(:start_upstream), do: [:next]
   defp walks_on(:demote), do: [:next]
   defp walks_on(:pass_over), do: [:next]
+  defp walks_on(:drop_candidate), do: [:next]
   defp walks_on(:walk_on), do: [:next]
   defp walks_on(:retry_passed_over), do: [:next]
   defp walks_on(:claim_peer), do: [:next]
@@ -1248,7 +1269,7 @@ defmodule LassoCore.Request do
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
   defp closed(:deadline_exhausted), do: [{:bounded, :deadline_exhausted}]
 
-  defp validation(%{bypass_param_limits: true}), do: :admit_breaker
+  defp validation(%{bypass_observed_limits: true}), do: :admit_breaker
   defp validation(_request), do: :validate_params
 
   defp refused_dispatch(request, :next_candidate, _reason), do: {request, [:walk_on]}

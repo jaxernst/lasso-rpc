@@ -215,23 +215,15 @@ defmodule LassoWeb.RPCController do
   end
 
   defp send_single_success(conn, _request, %Response.Success{raw_bytes: bytes} = response, ctx) do
-    case conn.assigns[:include_meta] do
-      :body ->
-        case Jason.decode(bytes) do
-          {:ok, decoded} ->
-            json(conn, ObservabilityPlug.enrich_response_body(decoded, ctx))
+    bytes =
+      case conn.assigns[:include_meta] do
+        :body -> ObservabilityPlug.enrich_success(response, ctx)
+        _mode -> bytes
+      end
 
-          {:error, _} ->
-            conn
-            |> put_resp_content_type("application/json")
-            |> send_resp(200, bytes)
-        end
-
-      _mode ->
-        conn
-        |> put_resp_content_type("application/json")
-        |> send_resp(200, bytes)
-    end
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, bytes)
   after
     release_response_capacity(response, :sent)
   end
@@ -300,12 +292,14 @@ defmodule LassoWeb.RPCController do
           |> Enum.map(fn {item, result} -> finish_batch_item(item, result) end)
       end
 
-    completed = Enum.sort_by(immediate ++ executed, & &1.index)
-    contexts = completed |> Enum.map(& &1.context) |> Enum.reject(&is_nil/1)
+    {responses, discarded} =
+      immediate
+      |> Enum.concat(executed)
+      |> Enum.sort_by(& &1.index)
+      |> Enum.split_with(& &1.respond?)
 
-    conn = maybe_inject_observability_metadata(conn, List.first(contexts))
-    {responses, discarded} = Enum.split_with(completed, & &1.respond?)
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
+    conn = ObservabilityPlug.inject_batch_metadata(conn, Enum.map(responses, & &1.context))
 
     if responses == [] do
       send_resp(conn, 204, "")
@@ -501,28 +495,49 @@ defmodule LassoWeb.RPCController do
   defp bounded_batch_reason(_reason), do: :owner_failed
 
   defp send_batch_response(conn, responses) do
+    write_batch(conn, responses, conn.assigns[:include_meta])
+  after
+    Enum.each(responses, &release_response_capacity(&1.response, :batch_sent))
+  end
+
+  defp write_batch(conn, responses, :body) do
+    entries =
+      Enum.map(responses, &body_entry(&1.response, &1.request_id, &1.context))
+
+    conn
+    |> put_resp_content_type("application/json")
+    |> send_resp(200, ["[", Enum.intersperse(entries, ","), "]"])
+  end
+
+  defp write_batch(conn, responses, _include_meta) do
     items = Enum.map(responses, & &1.response)
     request_ids = Enum.map(responses, & &1.request_id)
 
-    try do
-      if Enum.all?(items, &(match?(%Response.Success{}, &1) or match?(%Response.Error{}, &1))) do
-        case Response.Batch.build(items, request_ids) do
-          {:ok, batch} ->
-            {:ok, bytes} = Response.Batch.to_bytes(batch)
+    if Enum.all?(items, &(match?(%Response.Success{}, &1) or match?(%Response.Error{}, &1))) do
+      case Response.Batch.build(items, request_ids) do
+        {:ok, batch} ->
+          {:ok, bytes} = Response.Batch.to_bytes(batch)
 
-            conn
-            |> put_resp_content_type("application/json")
-            |> send_resp(200, bytes)
+          conn
+          |> put_resp_content_type("application/json")
+          |> send_resp(200, bytes)
 
-          {:error, _reason} ->
-            json(conn, Enum.zip_with(items, request_ids, &response_to_map/2))
-        end
-      else
-        json(conn, Enum.zip_with(items, request_ids, &response_to_map/2))
+        {:error, _reason} ->
+          json(conn, Enum.zip_with(items, request_ids, &response_to_map/2))
       end
-    after
-      Enum.each(items, &release_response_capacity(&1, :batch_sent))
+    else
+      json(conn, Enum.zip_with(items, request_ids, &response_to_map/2))
     end
+  end
+
+  defp body_entry(%Response.Success{} = response, _request_id, context),
+    do: ObservabilityPlug.enrich_success(response, context)
+
+  defp body_entry(response, request_id, context) do
+    response
+    |> response_to_map(request_id)
+    |> ObservabilityPlug.enrich_response_body(context)
+    |> Jason.encode!()
   end
 
   defp release_response_capacity(response, reason),

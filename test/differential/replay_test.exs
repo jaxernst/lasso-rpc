@@ -34,6 +34,7 @@ defmodule Lasso.Test.Differential.ReplayTest do
           {:route_captured, :ok},
           {:payload, :ok, :ok},
           {:override, :ok, :unpinned},
+          {:declared, :serves},
           {:local, :closed, :deadline_exhausted}
         ],
         state,

@@ -51,7 +51,7 @@ defmodule LassoCore.RequestStepTest do
         refused_vendor_groups: [],
         terminal_reason: nil,
         request_dispatch_certainty: :not_dispatched,
-        bypass_param_limits: false,
+        bypass_observed_limits: false,
         pin: :unpinned,
         recovering: false,
         transaction: :none,
@@ -165,8 +165,24 @@ defmodule LassoCore.RequestStepTest do
       transition(state(:check_override), {:override, :missing, scope}, [{:refuse_pin, reason}])
     end
 
-    transition(state(:check_override), {:override, :ok, :pinned}, [:check_local], %{pin: :pinned})
-    transition(state(:check_override), {:override, :ok, :unpinned}, [:check_local])
+    transition(state(:check_override), {:override, :ok, :pinned}, [:check_declared], %{
+      pin: :pinned
+    })
+
+    transition(state(:check_override), {:override, :ok, :unpinned}, [:check_declared])
+  end
+
+  # fe712f3f1:request_pipeline.ex:253-262 and 794-830. Declarations that rule out every
+  # provider the request may reach answer it locally, before publication and selection, and
+  # end it as having no candidates; otherwise publication is checked next.
+  test "declarations that rule out every reachable provider refuse the request locally" do
+    transition(state(:check_declared), {:declared, :serves}, [:check_local])
+
+    for refusal <- [:unsupported_method, :declared_limit] do
+      transition(state(:check_declared), {:declared, refusal}, [{:refuse_declared, refusal}], %{
+        terminal_reason: :no_candidates
+      })
+    end
   end
 
   # 549f3e034:request_pipeline.ex:209-239. Publication has a final caller/deadline check; a
@@ -233,7 +249,9 @@ defmodule LassoCore.RequestStepTest do
     transition(state(:pop), {:popped, :listed}, [:check_refusal])
     transition(state(:pop), {:popped, :cursor}, [:admit_candidate])
     transition(state(:pop, %{pin: :pinned}), {:popped, :listed}, [:admit_candidate])
-    transition(state(:pop, %{bypass_param_limits: true}), {:popped, :listed}, [:admit_candidate])
+
+    # fe712f3f1:request_pipeline.ex:617-631. The observed-limit retry still meets learned refusals.
+    transition(state(:pop, %{bypass_observed_limits: true}), {:popped, :listed}, [:check_refusal])
     transition(state(:check_refusal), {:refused, true}, [:check_rest_refusal])
     transition(state(:check_refusal), {:refused, false}, [:admit_candidate])
     transition(state(:check_rest_refusal), {:rest_refused, true}, [:admit_candidate])
@@ -241,7 +259,7 @@ defmodule LassoCore.RequestStepTest do
     transition(state(:pop), {:popped_none, :none, :done}, [:exhaust])
 
     transition(state(:pop), {:popped_none, :some, :done}, [:retry_passed_over], %{
-      bypass_param_limits: true
+      bypass_observed_limits: true
     })
 
     transition(state(:pop, %{phase_attempt_count: 1}), {:popped_none, :some, :done}, [:exhaust])
@@ -252,7 +270,7 @@ defmodule LassoCore.RequestStepTest do
 
     transition(state(:pop), {:popped_none, :some, :stale}, [:retry_passed_over], %{
       terminal_reason: :routing_configuration_changed,
-      bypass_param_limits: true
+      bypass_observed_limits: true
     })
 
     transition(state(:pop, %{recovering: true}), {:popped_none, :none, :done}, [
@@ -263,7 +281,7 @@ defmodule LassoCore.RequestStepTest do
       state(:pop, %{recovering: true}),
       {:popped_none, :some, :done},
       [:retry_passed_over],
-      %{bypass_param_limits: true}
+      %{bypass_observed_limits: true}
     )
   end
 
@@ -278,14 +296,23 @@ defmodule LassoCore.RequestStepTest do
     transition(input, {:admission_clock, 100_000}, [{:bounded, :deadline_exhausted}])
     exhausted = %{input | budget: budget(input, %{candidate_admission_count: 16})}
     transition(exhausted, {:admission_clock, 0}, [{:bounded, :candidate_budget_exhausted}])
-    bypass = %{input | bypass_param_limits: true}
+    bypass = %{input | bypass_observed_limits: true}
 
     transition(bypass, {:admission_clock, 0}, [:admit_breaker], %{
       budget: budget(bypass, %{candidate_admission_count: 1})
     })
 
     transition(state(:validate_params), {:params, :ok}, [:admit_breaker])
-    transition(state(:validate_params), {:params, :rejected}, [:pass_over], %{retries: 1})
+
+    # fe712f3f1:request_pipeline.ex:770-777. Only a channel probe-observed limits refused stays a
+    # last resort; a declared refusal leaves it out and keeps the others passed over.
+    transition(state(:validate_params), {:params, {:rejected, :observed}}, [:pass_over], %{
+      retries: 1
+    })
+
+    transition(state(:validate_params), {:params, {:rejected, :declared}}, [:drop_candidate], %{
+      retries: 1
+    })
   end
 
   # request_pipeline.ex:868-930, 1257-1309 and 2124-2149. Identity rejection

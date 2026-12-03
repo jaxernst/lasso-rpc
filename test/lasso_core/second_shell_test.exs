@@ -227,13 +227,12 @@ defmodule LassoCore.SecondShellTest do
     end
 
     test "a served read claims the stale hedge, and the hedge keeps its window once sent" do
-      claim = %{attempted: false, claim: true}
+      claim = %{attempted: false, small_budget: false, claim: true}
 
-      assert ask(&Hedge.claim(:client, :replay_safe, :state, &1), scripted(claim)) ==
+      assert ask(&Hedge.claim(:client, :replay_safe, :state, :other, &1), scripted(claim)) ==
                :start
 
       hedge = %{
-        small_budget: false,
         target: {:found, {"c", :http}},
         supported: true,
         params_valid: true,
@@ -323,7 +322,10 @@ defmodule LassoCore.SecondShellTest do
   defp upstream_draw(draw) do
     {breaker, draw} = pick(draw, [:admitted, :admitted, :admitted, {:rejected, :circuit_open}])
     {identity, draw} = pick(draw, [:ok, :ok, :ok, :rejected])
-    {params, draw} = pick(draw, [:ok, :ok, :ok, :rejected])
+
+    {params, draw} =
+      pick(draw, [:ok, :ok, :ok, {:rejected, :observed}, {:rejected, :declared}])
+
     {activation, draw} = pick(draw, [:ok, :ok, :ok, :stale])
 
     {answer, draw} =
@@ -416,6 +418,7 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :capture_route), do: observe(shell, {:route_captured, openness(shell)})
   defp perform(shell, :prepare_payload), do: observe(shell, {:payload, :ok, openness(shell)})
   defp perform(shell, :check_override), do: observe(shell, {:override, :ok, :unpinned})
+  defp perform(shell, :check_declared), do: observe(shell, {:declared, :serves})
   defp perform(shell, :check_local), do: observe(shell, {:local, :continue, openness(shell)})
 
   defp perform(shell, :select),
@@ -455,6 +458,7 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :pass_over),
     do: next(%{shell | source: shell.rest, passed_over: shell.passed_over ++ [shell.channel]})
 
+  defp perform(shell, :drop_candidate), do: next(%{shell | source: shell.rest})
   defp perform(shell, :walk_on), do: next(%{shell | source: shell.rest, passed_over: []})
   defp perform(shell, :admit_breaker), do: observe(shell, {:breaker, current(shell).breaker})
   defp perform(shell, :check_identity), do: observe(shell, {:identity, current(shell).identity})

@@ -60,7 +60,7 @@ defmodule Lasso.Test.Differential.Encode do
                       repeated_error_categories attempted_channels possible_broadcasts
                       budget_refusals budget_retry_at_ms non_budget_attempts
                       refused_vendor_groups terminal_reason request_dispatch_certainty
-                      bypass_param_limits)a
+                      bypass_observed_limits)a
 
   # The request machine's control state, which a build without the machine holds in the shell or
   # not at all: whether a provider is pinned, whether a missing answer is being recovered, the
