@@ -293,11 +293,17 @@ defmodule Lasso.Test.Differential.Compare do
 
   defp nested?(a, b), do: a -- b == [] or b -- a == []
 
-  # Within a head reference, which instance it names.
+  # Within a head reference, which instance it names. A head scope's instances and observers
+  # and a budget's dispatched channels are sets the recording keeps sorted by raw identifier,
+  # which hashes a fixture's URL and so its port; they are compared sorted by name.
+  defp peerless({:struct, Lasso.Observations.HeadScope, fields}, inside?),
+    do: {:struct, Lasso.Observations.HeadScope, fields |> by_name() |> peerless(inside?)}
+
   defp peerless(map, inside?) when is_map(map),
     do:
       Map.new(map, fn
         {:instance_id, _id} when inside? -> {:instance_id, :peer}
+        {:dispatched_channels, sent} -> {:dispatched_channels, Enum.sort(sent)}
         {key, value} -> {key, peerless(value, inside? or key == :reference)}
       end)
 
@@ -307,6 +313,20 @@ defmodule Lasso.Test.Differential.Compare do
     do: tuple |> Tuple.to_list() |> peerless(inside?) |> List.to_tuple()
 
   defp peerless(term, _inside?), do: term
+
+  defp by_name(%{scope_id: id, cache_key: key} = scope),
+    do: %{
+      scope
+      | instance_ids: Enum.sort(scope.instance_ids),
+        observer_ids: Enum.sort(scope.observer_ids),
+        scope_id: sorted_members(id),
+        cache_key: sorted_members(key)
+    }
+
+  defp sorted_members(id),
+    do: Enum.reduce([3, 4], id, &put_elem(&2, &1, sorted_tuple(elem(&2, &1))))
+
+  defp sorted_tuple(tuple), do: tuple |> Tuple.to_list() |> Enum.sort() |> List.to_tuple()
 
   # Lease releases taken out of the streams of the processes that made them.
   defp releases_apart(ledger) do
