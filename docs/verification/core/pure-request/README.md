@@ -866,14 +866,20 @@ on a state holding a process, port, reference, function or struct.
 Each phase reports three progress numbers: branches left in the request driver
 (`Lasso.RPC.RequestPipeline`: clauses of each `case`, `receive` and `if`, and each function
 clause after a function's first), distinct core functions the shell calls directly, both read
-from the compiled modules by `scripts/core_progress.exs`, and minor collections and heap words
-reclaimed per request for a read and a failover, from the CPU bar's count mode, which must not
-rise against the previous phase.
+from the compiled modules by `scripts/core_progress.exs`, and exact reductions and heap words
+reclaimed per request for a read and a three-send failover, the middle of five count-mode
+trials, which must not rise against the previous phase. Base `cba13f54a` measures 20,262 and
+29,189 a read and 44,696 and 74,077 a failover.
 
-| Phase | Driver branches | Direct core calls | Read: minor GCs, words | Failover: minor GCs, words |
+| Phase | Driver branches (dispatch clauses) | Direct core calls | Read: reductions, words reclaimed | Failover: reductions, words reclaimed |
 |---|---|---|---|---|
-| Before the machine | PENDING | PENDING | PENDING | PENDING |
-| 1. Preparation | PENDING | PENDING | PENDING | PENDING |
+| Before the machine (`3e6fc92fb`) | 2,165 (0) | 200 | 22,004, 28,666 | 49,658, 80,184 |
+| 1. Preparation | 2,161 (9) | 200 | 22,029, 30,427 | 49,311, 87,258 |
+
+Phase 1 against the head before it in one run: reductions fell 0.4% on a read and 0.6% on a
+failover, and the traced heap the request path allocates moved by 24 bytes in the core and -187
+in the shell on a read, with minor collections unchanged; reclaimed words still rose 4.8% and
+8.8%, the failover's rise attributed to the projection lane and other background loops.
 
 ## Differential evidence before C2
 
