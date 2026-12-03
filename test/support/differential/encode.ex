@@ -15,11 +15,12 @@ defmodule Lasso.Test.Differential.Encode do
       results, response bytes (decoded when they are JSON), error data, arrivals at the fake
       upstreams and what a client received. A payload is compared as it is, except at the
       positions Lasso writes: the id of a JSON-RPC message and the request identifier in an
-      error's data are named like counters, the metadata Lasso adds for a client is read as
-      its own, and the retry advice Lasso computes from its own clock for the errors in
-      `@clock_advice` is named `:clock_reading` above its floor of 1 ms, with the whole seconds
-      its message states. A struct inside a payload is Lasso's own record and is read as one;
-      a payload field under an internal key keeps every key.
+      error's data are named like counters, a response's result offset is read as whether it
+      points at the result, the metadata Lasso adds for a client is read as its own, and the
+      retry advice Lasso computes from its own clock for the errors in `@clock_advice` is named
+      `:clock_reading` above its floor of 1 ms, with the whole seconds its message states. A
+      struct inside a payload is Lasso's own record and is read as one; a payload field under an
+      internal key keeps every key.
 
   In both scopes, identifiers a fixture creates are named by the fixture: a fake upstream by
   its name without the unique suffix the test gave it, its URLs and instances by that name, a
@@ -476,6 +477,24 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(%Lasso.RPC.RequestContext{} = ctx, session, names) do
     {fields, session} = encode(context_record(ctx), session, names)
     {{:struct, Lasso.RPC.RequestContext, fields}, session}
+  end
+
+  # A response's result offset counts the bytes before its result, the id Lasso restored among
+  # them, and the encoding names that id. It is read as whether it points just past the result
+  # key, or as its count when it does not.
+  defp encode(
+         %Lasso.RPC.Response.Success{raw_bytes: bytes, result_offset: offset} = response,
+         session,
+         names
+       )
+       when is_binary(bytes) and is_integer(offset) and offset <= byte_size(bytes) do
+    at_result? = Regex.match?(~r/"result"\s*:\s*\z/, binary_part(bytes, 0, offset))
+
+    encode(
+      %{response | result_offset: if(at_result?, do: :at_result, else: {:bytes, offset})},
+      session,
+      names
+    )
   end
 
   # A struct is Lasso's own record wherever it sits; its payload fields switch back.

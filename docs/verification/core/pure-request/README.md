@@ -143,8 +143,11 @@ writer actually delaying a request. It prints the tests that reached each one.
 Base must agree with itself before a comparison means anything. The harness draws its
 unique values, fake upstream ports and request ids from per-test counters, so two runs of the
 same build see the same names. Where base truly races, a patch in
-`test/support/differential/orders/` forces one order in every build compared. There are two.
-`request_draws.patch` seeds each request's random draws from the request itself, so a random
+`test/support/differential/orders/` forces one order in every build compared. There are four.
+`socket_channel.patch` opens a socket channel from the configured provider whichever reaches
+the transport registry first, the connect event or a routed lookup; otherwise the channel a
+socket head read captures carries one config or the other. `instance_ports.patch` leaves a fake upstream's port out of its instance identity, since the
+port is whichever its block had free. `request_draws.patch` seeds each request's random draws from the request itself, so a random
 rank falls the same way in both builds; it goes once draws cross into the core as data.
 `silent_upstream.patch` keeps a transport running inside an attempt owner's worker from giving
 up on its own, so the owner's cutoff always stops a silent upstream. It covers the HTTP
@@ -154,6 +157,20 @@ its attempt options), the WebSocket send's authorization call and its timeout. S
 a silent upstream ends as a deadline on base either way, but each of those waits and the
 owner's timer still expire in the same millisecond, and whether the stopped request task
 released its lease first depends on which is handled first.
+
+The other races the self-compare found never reach the machine as two orders of one request's
+observations: each changes what the shell reads before it answers the machine, or what the
+recorder sees. Each is closed where it lives, one order tested, and a race that fires anyway is
+a red gate.
+
+| Race | Where it lives | Order tested |
+|---|---|---|
+| A worker's trace events can reach the recorder before the event of the spawn that made it | recorder | both: events of an unowned process wait until a spawn assigns them |
+| The head comparison carries a round's answers forward one block per 20 ms, so a later head read's reference depends on when it lands | head comparison | the read lands 700 ms after the round's verdict, inside the span where the laggard agrees with the peer it reads |
+| Head recovery copies accepted heads every 100 ms, so a read right after a reorg may see the floor before or after the copy | head recovery | every read after a head change waits 300 ms, after the copy |
+| A subscription's replay after resubscribing reads the head HTTP serves, and the chain may move before or after it asks | subscription recovery | the chain moves only once the replay has asked |
+| A replayed answer restores a request id carrying a runtime-wide counter, so the response's result offset shifts when the counter gains a digit | recorder | both: the offset is read as whether it points at the result |
+| A latency-ranked read offers an unmeasured upstream a background hedge, and whether the hedge's latency is recorded before the next read decides where that read ranks it | selection | each latency-ranked read waits 300 ms, after its hedge finishes |
 
 `harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public

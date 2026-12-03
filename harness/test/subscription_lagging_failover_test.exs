@@ -810,7 +810,8 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
 
   # Block 103 has no matching log on the first branch. While HTTP trails the replacement's head
   # at 106, its socket goes down with its reconnects held, and the chain reorgs from 103 onto a
-  # branch whose block 103 has a matching log; HTTP then serves that branch.
+  # branch whose block 103 has a matching log; HTTP then serves that branch. The replay after
+  # resubscribing reads the head HTTP serves, so the chain moves to 107 only once it has asked.
   defp reorg_while_socket_down(w, live) do
     w = w |> await_head_request() |> push_logs(live)
     w = w |> answer_head(102, 104) |> answer_head(104, 106) |> await_head_request()
@@ -821,9 +822,18 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
     w = serve_head(w, 106)
     w = await(w, &reached?(&1, 106), "logs through 106")
 
+    asked = length(w.log_requests)
     Fleet.script(w.fleets.b, "fixture_upgrade", [], {:answer, true})
     for token <- w.upgrades, do: Fleet.release(w.fleets.b, token, {:answer, true})
     w = await(w, &(Enum.count(&1.subs.b, fn report -> logs?(report) end) > 1), "resubscription")
+
+    w =
+      await(
+        w,
+        &Enum.any?(Enum.drop(&1.log_requests, asked), fn {from, _to} -> from == 104 end),
+        "the replay after resubscribing"
+      )
+
     w = advance_b(%{w | upgrades: []}, 107)
     await(w, &reached?(&1, 107), "log 107")
   end
