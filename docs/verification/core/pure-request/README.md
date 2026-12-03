@@ -643,7 +643,6 @@ generators stay inside the valid domain.
 | `Attempt.Report.gate_observations([], %{certainty: :dispatched})` without its timestamp | raises on the missing key | returns `[]`; snapshot constructors always set it |
 | `RequestContext` carried into the pipeline in base's shape, or `increment_retries/1` and `last_dispatched_attempt/1` before initialization | flat fields and an absolute envelope; retry 1 and nil | one decision record, a nested budget and `started_at_us`; the request is nil until initialization |
 | The context the pipeline returns | has no lease ledger | carries `leases` with the lease structs it released and handed off |
-| `config :lasso, :circuit_breaker, category_recovery_timeouts` with a `connect_failure` delay above 1,000 ms; no profile field or documented option reaches it | the 4,000 ms cap on a reopened connect failure's delay | the same; leaf parity's generators keep the shipped 1,000 ms default, under which doubling never reaches the cap, so a changed cap is not distinguished |
 | `BlockSelector` (`position/1`, `hash_position/1`, `extract/2`) and `MethodParamsValidator` (`eip1898_methods/0`, `eip1898_selector/1`, `quantity?/1`, `hash32?/1`) | exported | removed; their rules live in `LassoCore.Analysis`, and no reader outside the request path called them |
 
 ## Boundary of the core

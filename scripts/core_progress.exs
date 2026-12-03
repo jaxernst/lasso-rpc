@@ -1,10 +1,11 @@
 # The request machine's progress numbers, read from compiled modules: the distinct core
 # functions the shell calls directly, with their call sites, and the branches left in the
 # request driver (clauses of each case, receive and if, and each function clause after a
-# function's first). The clauses of the driver's command interpreter, `perform`, are counted
-# apart: they dispatch on a command's tag and decide nothing. Branches outside `perform` and
-# outside the `observe` functions, which only turn an effect's result into an observation, are
-# counted again on their own: they are where the driver still decides.
+# function's first). The unguarded clauses of the driver's command interpreter, `perform` and
+# `effect`, are counted apart: they dispatch on a command's tag and decide nothing; a guarded
+# clause decides, so it counts as a branch. Branches outside those two and outside the
+# `observe` functions, which only turn an effect's result into an observation, are counted
+# again on their own: they are where the driver still decides.
 #
 # Core calls are split between the request path and the modules listed in `elsewhere`, which
 # run apart from any one request, each with its reason.
@@ -28,7 +29,10 @@ walk = fn walk, term, acc ->
       {:receive, _, clauses} -> [{:branches, length(clauses)} | acc]
       {:receive, _, clauses, _, _} -> [{:branches, length(clauses) + 1} | acc]
       {:if, _, clauses} -> [{:branches, length(clauses)} | acc]
-      {:function, _, :perform, _, clauses} -> [{:dispatch, length(clauses) - 1} | acc]
+      {:function, _, f, _, clauses} when f in [:perform, :effect] ->
+        guarded = Enum.count(clauses, &match?({:clause, _, _, [_ | _], _}, &1))
+        [{:dispatch, max(length(clauses) - guarded - 1, 0)}, {:branches, guarded} | acc]
+
       {:function, _, _, _, clauses} -> [{:branches, length(clauses) - 1} | acc]
       _ -> acc
     end
@@ -67,12 +71,12 @@ for driver <- [Lasso.RPC.RequestPipeline] do
 
   deciding =
     for {:function, _, name, _, _} = form <- forms,
-        name != :perform and not String.starts_with?(Atom.to_string(name), "observe"),
+        name not in [:perform, :effect] and not String.starts_with?(Atom.to_string(name), "observe"),
         {:branches, n} <- walk.(walk, form, []),
         reduce: 0,
         do: (acc -> acc + n)
 
-  IO.puts("driver branches outside perform and observe: #{deciding}")
+  IO.puts("driver branches outside perform, effect and observe: #{deciding}")
 end
 
 if System.get_env("LIST"), do: for(mfa <- Enum.sort(distinct), do: IO.puts("  #{inspect(mfa)}"))
