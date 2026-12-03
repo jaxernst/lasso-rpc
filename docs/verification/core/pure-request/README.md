@@ -928,6 +928,10 @@ in the shell on a read, with minor collections unchanged; reclaimed words still 
 Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
 words rose 1.3% against phase 1.
 
+Moving the attempt records into the machine left reductions flat against the head before it
+(-0.1% on a read, +0.2% on a failover, five trials each); reclaimed words fell 6.0% on a read
+and rose 10.6% on a failover.
+
 The shell no longer edits the request between steps. The machine records each attempt, counts
 the retries and the repeated error categories, and classifies the error from the attempt's raw
 report on every path: recovery, plain fallback, a policy retry, a claimed peer and an
