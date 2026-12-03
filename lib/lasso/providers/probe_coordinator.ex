@@ -290,9 +290,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
   defp do_tick(state), do: state |> due_tick() |> scheduled_tick()
 
   # The oldest eligible instance is probed; the others keep their place until they are eligible.
+  # An instance no profile references leaves the queue.
   defp due_tick(state) do
     now = System.monotonic_time(:millisecond)
-    due = Enum.filter(state.due, &Map.has_key?(state.instances, &1))
+    due = Enum.filter(state.due, &(Map.has_key?(state.instances, &1) and referenced?(&1, state)))
 
     case Enum.find(due, &due?(Map.fetch!(state.instances, &1), now)) do
       nil ->
@@ -359,7 +360,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
         {false, 0}
 
       {interval, last} ->
-        {interval_elapsed?(inst, now, interval, last) and referenced?(inst, state), interval}
+        {interval_elapsed?(inst, now, interval, last) and referenced?(inst.instance_id, state),
+         interval}
     end
   end
 
@@ -368,8 +370,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   defp interval_elapsed?(inst, now, interval, last),
     do: now - last >= max(inst.current_backoff_ms, interval)
 
-  defp referenced?(inst, state),
-    do: ObservationPolicy.references(inst.instance_id, state.chain_id) != []
+  defp referenced?(instance_id, state),
+    do: ObservationPolicy.references(instance_id, state.chain_id) != []
 
   defp effective_probe_interval_ms(state, instance_id) do
     inst = Map.get(state.instances, instance_id)
