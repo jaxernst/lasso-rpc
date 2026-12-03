@@ -15,11 +15,13 @@ defmodule Lasso.RPC.StaleHedge do
 
   A route takes at most one hedge per family and transport per evidence lifetime on this node.
   The window is a claim row in `:lasso_stale_hedges`, taken on the client path before the task
-  starts. A hedge that is sent keeps it until it expires with the evidence, so one whose outcome
-  records nothing still waits out the window. A hedge the route refuses before sending (a
-  declared request budget, an unsupported method, a read outside its limits, closed gates), or
-  one that admission refuses before it reaches the upstream, hands the window back. The row
-  counts the hedges dispatched upstream since the node started.
+  starts. A read its own params rule out leaves it untouched: a route with a declared request
+  budget, or a logs read with an end that is neither a block number nor `latest`, or a reversed
+  range. A hedge that is sent keeps the window until it expires with the evidence, so one whose
+  outcome records nothing still waits out the window. A hedge the route refuses before sending
+  (an unsupported method, a read outside its limits, `latest` without a qualified head, closed
+  gates), or one that admission refuses before it reaches the upstream, hands the window back.
+  The row counts the hedges dispatched upstream since the node started.
 
   Trace and debug reads are never hedged, and logs reads only within the route's learned or
   declared span. A missing table refuses every hedge.
@@ -55,8 +57,8 @@ defmodule Lasso.RPC.StaleHedge do
 
   @doc """
   Claims the hedge window for the cursor's stale route once the client read has its answer, and
-  starts the hedge in its own task. The caller pays only the claim; the task materializes the
-  route, applies its gates and sends.
+  starts the hedge in its own task. The caller pays the claim and a look at the read's own params
+  and the route's config; the task materializes the route, applies its gates and sends.
   """
   @spec maybe_start(CandidateCursor.t() | term(), RequestPipeline.result()) :: :ok
   def maybe_start(
@@ -69,8 +71,10 @@ defmodule Lasso.RPC.StaleHedge do
          true <- ctx.execution_envelope.execution_safety == :replay_safe,
          true <- elem(key, 3) in @hedged_families,
          false <- RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
+         false <- small_budget?(candidate.config),
+         true <- hedgeable_range?(ctx),
          true <- claim(key) do
-      start(cursor, candidate.config, key, ctx)
+      start(cursor, key, ctx)
     end
 
     :ok
@@ -109,7 +113,7 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> %{}
   end
 
-  defp start(cursor, config, key, ctx) do
+  defp start(cursor, key, ctx) do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
 
@@ -120,8 +124,7 @@ defmodule Lasso.RPC.StaleHedge do
       # evidence; one that finishes leaves the send its full timeout.
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
 
-      with false <- small_budget?(config),
-           {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
+      with {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
            true <- eligible?(target, method, params),
            true <- dispatched?(send_hedge(target, {chain_id, method, params}, timeout_ms)) do
         :ets.update_counter(@table, key, {3, 1})
@@ -135,6 +138,24 @@ defmodule Lasso.RPC.StaleHedge do
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
   defp small_budget?(config), do: Map.get(config, :request_budget) != nil
+
+  # A logs read whose range can never be bounded takes no claim. This reads only the params, so
+  # the reply never waits on a head lookup; the task resolves `latest` against the head.
+  defp hedgeable_range?(%RequestContext{method: "eth_getLogs", params: params}) do
+    with [%{} = filter] <- List.wrap(params),
+         {:ok, from} <- range_end(Map.get(filter, "fromBlock", "latest")),
+         {:ok, to} <- range_end(Map.get(filter, "toBlock", "latest")) do
+      :latest in [from, to] or to >= from
+    else
+      _unbounded -> false
+    end
+  end
+
+  defp hedgeable_range?(_ctx), do: true
+
+  defp range_end("latest"), do: {:ok, :latest}
+  defp range_end("0x" <> _ = bound), do: AdapterHelpers.parse_block_number(bound, %{})
+  defp range_end(_bound), do: :error
 
   defp eligible?(target, method, params) do
     AdapterFilter.method_supported?(target, method) and
