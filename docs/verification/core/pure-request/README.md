@@ -907,6 +907,58 @@ in the shell on a read, with minor collections unchanged; reclaimed words still 
 Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
 words rose 1.3% against phase 1.
 
+## Observation producers
+
+An observation is one of two things. A reading: a clock, whether a process is alive, a row or
+rows from a table, a configuration value, or an effect's result. Or the verdict of a shared
+service that must decide atomically across requests: breaker admission, receipt activation,
+the capacity lease, the owner's send authorization and the publication handoff wait. Anything
+else is a judgement the shell made before the machine saw it, and belongs in the machine. Plain
+sensor reads may be taken together in one observation; reads of state other requests change
+keep base's order and count, each as its own command. `scripts/core_progress.exs` counts the
+judgement rows below as the fourth progress number.
+
+| Observation | Producer | Kind | Why |
+|---|---|---|---|
+| `{:method, :allowed, method}`, `{:method, :disallowed}` | `observe_method/1` | judgement | the shell applies the method policy |
+| `:head_initialized` | `HeadPolicy.initialize/1` | judgement | the head policy's eligibility, mode, floor and generation are chosen in the helper |
+| `{:route_captured, openness}` | `request_openness/2` | judgement | caller, shutdown and clock are folded into open or closed |
+| `{:payload, :ok, openness}`, `{:payload, :invalid}` | `PreparedRequest.new/2`, `request_openness/2` | judgement | validation and the encoder fallback run in the shell, and openness is folded |
+| `{:override, :ok, pin}`, `{:override, :missing, scope}` | `pin/1`, `pin_scope/3` | judgement | the shell decides the pin and the scope of a missing provider |
+| `{:local, outcome, openness}`, `{:local, :error}` | `Admission.choose/1`, `Handoff` | judgement | the handoff wait is a service verdict; serving or continuing is not |
+| `{:selected, found, openness}` | `select/4` | judgement | ranking, cursor, gates and exclusions reduce to some, none or stale |
+| `{:next, openness}` | `next/1` | judgement | openness is folded |
+| `{:popped, rest}`, `{:popped_none, passed_over, ending}` | `pop/1` | judgement | the cursor chooses the next eligible candidate |
+| `{:refused, refused}` | `learned_method_refused?/2` | judgement | workload, evidence and mode reduce to a boolean |
+| `{:rest_refused, refused}` | `learned_method_refused?/2` over the rest | judgement | quantifies over the remaining candidates |
+| `{:admission_clock, now_us}` | `RequestContext.since_start_us/1` | reading | |
+| `{:params, verdict}` | `AdapterFilter.validate_params/3` | judgement | limits, span and depth are applied in the shell |
+| `{:breaker, verdict}` | `CircuitBreaker` admission | service | breaker admission; `:unidentified` is the shell's instance guard |
+| `{:identity, verdict}` | `check_chain_identity/2` | judgement | the diagnostic and WebSocket exemptions apply before the quarantine row |
+| `{:reservation, route, now_us, fallback}` | `fallback_channel_available?/2` | judgement | the clock is a reading; whether a fallback remains is not |
+| `{:activated, activation}` | `CircuitBreaker` receipt activation | service | receipt activation |
+| `{:attempted, ...}` | `observe_attempt/3` | judgement | the ending is the owner's result; fallback eligibility and the held error are shell verdicts |
+| `{:qualified, disposition}` | `HeadPolicy.accept/3` | judgement | the head policy judges the answer |
+| `{:projected, effect}` | `ExecutionProjector.qualify/2` | judgement | the projection decides the breaker effect |
+| `{:siblings_marked, groups}` | `SiblingLast.mark/4` | judgement | the writer decides which vendor groups refused |
+| `{:commit_facts, historical, refusal}` | `historical_state_read?/1`, `observe_refusal/2` | judgement | the shell classifies the read and the refusal |
+| `{:pruned, pruned}` | `Constraint.pruned_state?/1` | judgement | the shell classifies the error |
+| `{:rejection, rejection}` | `rejection/1` | judgement | the shell classifies the error |
+| `{:settled, held, claim_peer}` | `perform(:check_missing)` | judgement | reads holders the shell keeps for the machine |
+| `{:caller, open}` | `caller_open?/1` | reading | |
+| `:rest_ordered` | `order_siblings/2` | judgement | the shell orders the rest |
+| `{:claim_mode, mode}` | `ClaimAudit.mode/1` | reading | |
+| `{:claim_assessment, assessment}` | `ClaimAudit.assess/2` | judgement | the shell assesses the claim |
+| `{:range, translation}` | `LogRangeLimit` translation | judgement | the shell translates the range error |
+| `{:upstream_limit, limited}` | `LogRangeLimit.upstream_limit?/1` | judgement | the shell classifies the limit |
+| `{:clock, purpose, now_us}` | `RequestContext.since_start_us/1` | reading | |
+| `{:null_result, null}` | `Success.null_result?/1` | reading | the answer's result is null |
+| `{:mixed_not_found, mixed}` | `mixed_method_not_found?/2` | judgement | the shell reads the attempt history |
+| `{:missing, assessment}` | `NullRecovery.assess/4` | judgement | `LassoCore.Recovery.assess/1` decides, fed by a fact loop |
+| `{:missing_declined, openness}` | `request_openness/2` | judgement | openness is folded |
+| `{:original_held, open}` | `caller_open?/1` | reading | |
+| `:fallback_none` | `fall_back/3` | judgement | the shell finds no candidate left |
+
 ## Differential evidence before C2
 
 Each comparison names the commit or worktree each recording was built from and how many trace
