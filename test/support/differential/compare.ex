@@ -31,7 +31,8 @@ defmodule Lasso.Test.Differential.Compare do
   base as it names, failing when it pins the ruling, and the named request differs from base in
   exactly the fields and ledger streams it lists, every one of them. A ruling that removes a
   repeated release drops that repeat from base, and its pin must show base repeating it.
-  `--self` compares base with itself and expects none of them.
+  `--self` compares two runs of one build under that build's own manifest and expects none of
+  them.
 
   The summary keeps what the gate needs across shards: whether the comparison was equal, the
   builds, whether it compared a build with itself, the shard and the digest of the manifest it
@@ -95,8 +96,8 @@ defmodule Lasso.Test.Differential.Compare do
         build(right, elem(builds, 1), "second") ++
         same_build(builds, self?) ++
         port_block(left, right) ++
-        tests(manifest, left, "first", true) ++
-        tests(manifest, right, "second", self?) ++
+        tests(manifest, left, "first", not self?) ++
+        tests(manifest, right, "second", false) ++
         differences(left, right, self?)
 
     for failure <- failures, do: IO.puts(failure <> "\n")
