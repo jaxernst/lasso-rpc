@@ -7,6 +7,7 @@ defmodule LeafParity.Cases do
   import LeafParity.Inputs
 
   alias Lasso.Core.Support.{
+    CircuitBreaker,
     ClaimAudit,
     ErrorClassification,
     ErrorClassifier,
@@ -213,7 +214,8 @@ defmodule LeafParity.Cases do
       confirmation_cases() ++
       strategy_cases() ++
       eligibility_cases() ++
-      pipeline_cases()
+      pipeline_cases() ++
+      boundary_cases()
   end
 
   defp envelope_cases do
@@ -1379,6 +1381,68 @@ defmodule LeafParity.Cases do
     do: tuple |> Tuple.to_list() |> Enum.map(&mask/1) |> List.to_tuple()
 
   defp mask(value), do: value
+
+  # The breaker's reopen delays, seeded jitter and shared counting, the WebSocket send's wait,
+  # an accepted head's age, a transaction provider's retry advice and where a protocol ending
+  # meets the attempt deadline, each at and around its boundaries.
+  defp boundary_cases do
+    timeouts = %{connect_failure: 1_000, auth_error: 10_000}
+
+    categories = [
+      :connect_failure,
+      :rate_limit,
+      :server_error,
+      :network_error,
+      :timeout,
+      :auth_error
+    ]
+
+    errors =
+      for category <- categories,
+          data <- [
+            nil,
+            %{retry_after_ms: 0},
+            %{retry_after_ms: 2_500},
+            %{"retry_after_ms" => 90_000}
+          ],
+          penalty <- [nil, false, true],
+          do:
+            JError.new(-32_000, "leaf", category: category, data: data, breaker_penalty?: penalty)
+
+    reopenings =
+      for error <- errors,
+          opens <- [1, 2, 3, 4, 5, 6],
+          max <- [30_000, 60_000],
+          do: {error, error.category, opens, max}
+
+    seconds = [0, 1, 999, 1_000, 1_001, 1_999, 2_000, 59_999, 60_000, 60_001]
+    now = 1_700_000_000_000
+
+    [
+      {{CircuitBreaker, :leaf_reopen_delay, 6}, reopenings,
+       fn {e, c, o, m} -> CircuitBreaker.leaf_reopen_delay(e, c, o, timeouts, 1_000, m) end},
+      {{CircuitBreaker, :leaf_add_jitter, 2},
+       for(
+         delay <- [0, 1, 19, 20, 21, 39, 40, 1_000, 4_000, 60_000],
+         seed <- 1..8,
+         do: {delay, seed}
+       ), fn {d, seed} -> CircuitBreaker.leaf_add_jitter(d, {seed, 7, 11}) end},
+      {{CircuitBreaker, :leaf_counts?, 2},
+       for(e <- errors, shared <- [true, false, nil], do: {e, shared}),
+       fn {e, shared} -> CircuitBreaker.leaf_counts?(e, shared) == true end},
+      {{WsTransport, :leaf_call_timeout_ms, 1}, [0, 1, 999, 1_000, 1_001, 1_999, 2_000, 2_001],
+       &WsTransport.leaf_call_timeout_ms/1},
+      {{HeadPolicy, :leaf_block_age_ms, 2},
+       for(stamp <- [-1, 0, 1, 2, 999, 1_000, 1_001, 1_002], do: {1_000_000 + stamp, 1_000}) ++
+         [{now, div(now, 1_000) + 1}, {now, div(now, 1_000)}, {now, div(now, 1_000) - 61}],
+       fn {n, t} -> HeadPolicy.leaf_block_age_ms(n, t) end},
+      {{TransactionConfirmation, :leaf_retry_text, 1}, [nil | seconds],
+       &TransactionConfirmation.leaf_retry_text/1},
+      {{RequestOwner, :leaf_protocol_past_deadline?, 2},
+       for(event <- [-1, 0, 1, 99, 100, 101], do: {100, event}),
+       fn {d, e} -> RequestOwner.leaf_protocol_past_deadline?(d, e) end}
+    ]
+  end
 
   # Every reply a WebSocket send settles, each send refusal, each request deadline, and each
   # run of messages a send awaits, all inside an attempt context.

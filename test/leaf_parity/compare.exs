@@ -44,11 +44,20 @@ differing =
     length(differences)
   end
 
+only_one =
+  for key <- Enum.sort(Map.keys(head.cases) -- Map.keys(base.cases)),
+      do: IO.puts("ONLY IN HEAD #{inspect(key)}")
+
+unreached =
+  for {{module, name, arity}, 0} <- Enum.sort(Map.get(head, :core_reach, %{})),
+      do: IO.puts("UNREACHED #{inspect(module)}.#{name}/#{arity}")
+
 total = Enum.sum(differing)
 inputs = base.cases |> Map.values() |> Enum.map(&length/1) |> Enum.sum()
 
 IO.puts(
-  "#{map_size(base.cases)} functions, #{inputs} inputs, #{total} differ, #{length(removed)} exports removed, #{length(head.uncovered)} uncovered"
+  "#{map_size(base.cases)} functions, #{inputs} inputs, #{total} differ, #{length(removed)} exports removed, " <>
+    "#{length(head.uncovered)} uncovered, #{length(only_one)} only in head, #{length(unreached)} core exports unreached"
 )
 
-if total + length(removed) + length(head.uncovered) > 0, do: System.halt(1)
+if total + length(removed) + length(head.uncovered) + length(only_one) > 0, do: System.halt(1)

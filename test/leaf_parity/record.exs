@@ -123,6 +123,9 @@ owner_bridges =
 
         bounded
       end
+
+      def leaf_protocol_past_deadline?(deadline_us, event_us),
+        do: Attempt.ending(deadline_us, event_us, {:protocol, :leaf}) == :deadline
     """
   else
     """
@@ -131,6 +134,9 @@ owner_bridges =
       def leaf_terminal_observations(events, gate), do: terminal_observations(events, gate)
       def leaf_protocol_reason(reason), do: bounded_protocol_reason(reason)
       def leaf_exit_reason(reason), do: normalize_exit_reason(reason)
+
+      def leaf_protocol_past_deadline?(deadline_us, event_us),
+        do: not ExecutionReducer.eligible?(struct(ExecutionReducer, deadline_us: deadline_us), event_us)
     """
   end
 
@@ -231,7 +237,19 @@ http_bridges = """
 
 # The WebSocket transport's private choices about a send and its reply, each run inside an
 # installed attempt context, answering with what it returned and the terminal it reported.
+ws_source = File.read!("lib/lasso/core/transport/websocket/websocket.ex")
+
+call_timeout =
+  case Regex.run(~r/\n    (case remaining_us\(deadline_us\) do\n.*?\n    end)\n/s, ws_source) do
+    [_, expression] -> String.replace(expression, "remaining_us(deadline_us)", "remaining_us")
+    nil -> "Websocket.call_timeout_ms(remaining_us)"
+  end
+
 ws_bridges = """
+  def leaf_call_timeout_ms(remaining_us) do
+    #{call_timeout}
+  end
+
   def leaf_settle(validation, raw_bytes, method) do
     leaf_in_context(1_000_000_000_000_000_000, fn context ->
       settle_validated_response(%{
@@ -329,8 +347,7 @@ ws_bridges = """
   end
 """
 
-"lib/lasso/core/transport/websocket/websocket.ex"
-|> File.read!()
+ws_source
 |> String.trim_trailing()
 |> String.replace(~r/end\z/, ws_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/transport/websocket/websocket.ex")
@@ -377,8 +394,11 @@ head_bridges =
     """
   end
 
+[_, block_age] = Regex.run(~r/\n\s+block_age_ms: (.*?),\n/, head_source)
+
 head_source
 |> String.trim_trailing()
+|> String.replace(~r/end\z/, "  def leaf_block_age_ms(now, timestamp), do: #{block_age}\nend")
 |> String.replace(~r/end\z/, head_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/core/request/head_policy.ex")
 
@@ -465,7 +485,86 @@ listing_source
 |> String.replace(~r/end\z/, listing_bridges <> "end\n")
 |> Code.compile_string("lib/lasso/providers/candidate_listing.ex")
 
+# The breaker's delays and counting, reached the same way. The jitter draw is seeded, so two
+# builds agree exactly when they draw from the same bound.
+breaker_source = File.read!("lib/lasso/core/support/circuit_breaker.ex")
+
+breaker_bridges =
+  if breaker_source =~ "Breaker.reopen_delay(" do
+    """
+      def leaf_reopen_delay(error, category, opens, timeouts, base, max),
+        do: Breaker.reopen_delay(category, retry_hint(error), opens, timeouts, base, max)
+
+      def leaf_counts?(error, shared?), do: counts_against_breaker?(error, %{shared_mode: shared?})
+    """
+  else
+    """
+      def leaf_reopen_delay(error, category, opens, timeouts, base, max) do
+        state = %{
+          consecutive_open_count: opens,
+          category_recovery_timeouts: timeouts,
+          base_recovery_timeout: base,
+          max_recovery_timeout: max
+        }
+
+        compute_reopen_delay(state, error, category)
+      end
+
+      def leaf_counts?(error, shared?), do: shared_breaker_penalty?(error, %{shared_mode: shared?})
+    """
+  end
+
+breaker_source
+|> String.trim_trailing()
+|> String.replace(
+  ~r/end\z/,
+  breaker_bridges <>
+    """
+      def leaf_add_jitter(delay_ms, seed) do
+        :rand.seed(:exsss, seed)
+        add_jitter(delay_ms)
+      end
+    end
+    """
+)
+|> Code.compile_string("lib/lasso/core/support/circuit_breaker.ex")
+
+# The retry advice an unavailable transaction provider's message gives, from the line that
+# writes it.
+confirmation_source = File.read!("lib/lasso/core/request/transaction_confirmation.ex")
+[retry_line] = Regex.run(~r/retry = if retry_ms, do: .*?, else: ""/, confirmation_source)
+
+confirmation_source
+|> String.trim_trailing()
+|> String.replace(~r/end\z/, """
+  def leaf_retry_text(retry_ms) do
+    #{retry_line}
+    retry
+  end
+end
+""")
+|> Code.compile_string("lib/lasso/core/request/transaction_confirmation.ex")
+
 Code.require_file("inputs.exs", __DIR__)
 Code.require_file("cases.exs", __DIR__)
 
-File.write!(out, :erlang.term_to_binary(LeafParity.Cases.record()))
+# Every export of the pure core is counted as the cases run, so the comparison can name the
+# core functions no case reached. A build without the core counts nothing.
+
+core =
+  for module <- Application.spec(:lasso, :modules),
+      String.starts_with?(Atom.to_string(module), "Elixir.LassoCore."),
+      do: Code.ensure_loaded!(module)
+
+for module <- core, do: :erlang.trace_pattern({module, :_, :_}, true, [:call_count])
+:erlang.trace(:all, true, [:call])
+recorded = LeafParity.Cases.record()
+:erlang.trace(:all, false, [:call])
+
+reach =
+  for module <- core, {name, arity} <- module.__info__(:functions), into: %{} do
+    {:call_count, count} = :erlang.trace_info({module, name, arity}, :call_count)
+    {{module, name, arity}, count || 0}
+  end
+
+File.write!(out, :erlang.term_to_binary(Map.put(recorded, :core_reach, reach)))
