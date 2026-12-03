@@ -292,11 +292,11 @@ API and delegates to the core, so callers and arities are unchanged.
 
 **As landed.** `LassoCore.Request.step/3` takes the request, an event the shell reports and
 the facts read so far, and returns the request with the next command, or the fact it still
-needs. It covers the selection's open check, the candidate walk (turn, admission, parameters,
-breaker, chain identity, reservation, activation), each attempt's verdict with its fallback,
-claim or retry, a served answer, a missing-block recovery and the return of a held original.
-Live reads (the clock, caller liveness, learned refusals, claim and range facts) are facts the
-rule asks for when it reaches them, not event payloads. `Request.attempt_steps/0` lists the
+needs. It covers each attempt's verdict with its fallback, claim or retry, a served answer, a
+missing-block recovery and the return of a held original; the selection's open check and the
+candidate walk up to the send have since moved into the machine's single step (phase 2 under
+move 16). Live reads (the clock, caller liveness, claim and range facts) are facts the rule
+asks for when it reaches them, not event payloads. `Request.attempt_steps/0` lists the
 writes after a send in the order above. The driver is `walk/2` in `request_pipeline.ex`: it
 performs each command and answers with the next event. A command whose continuation depends
 only on what the shell observed, such as a popped peer or a started claim audit, continues
@@ -422,6 +422,27 @@ the capture, the encoding with its fallback encoder (bytes stay in the shell) an
 and renders each refusal. The effective timeout needs no move: the shell supplies the method
 timeout, and `Budget.new/4` and `Budget.cap_deadline/2` already take the earlier of it and the
 caller's deadline.
+
+**Move 16, walk and selection.** The machine's second phase runs from a found pin to the
+send. A passed override check reports whether the request names a provider, which sets the
+state's `pin`; `:check_local` then asks whether a locally published block answers, and the shell reports
+that it continues, served, closed or failed, with openness read after a continue or a serve.
+`:select` ranks the candidates and the shell reports whether it found one, none, or none
+because the cursor's routing configuration changed, which the machine records as the request's
+terminal reason. Each `:pop` reports a candidate with whether its rest is a plain list, or no
+candidate with whether any were passed over for their parameters. The candidate's turn is a
+match on the state and that report: past its parameter limits it is admitted unchecked;
+unpinned with a listed rest it is checked for a learned refusal and, if refused, so is the
+rest, and it moves behind the rest unless every one of them refuses too. Admission takes the
+clock in its own observation, and the reservation takes the route, the time since start and
+whether a fallback channel remains, so the machine reserves the send against its own budget
+and hands the shell the attempt's cutoff with `{:activate, deadline_us}`. A refused identity,
+reservation or stale activation returns `:abandon_receipt` before the next command, so the
+shell gives back the breaker admission where the machine says. The state's `recovering` is set
+when a missing-answer recovery is admitted; with it, a walk that runs out or is bounded returns
+the held original. The shell keeps the selection itself, the cursor and its captures, the
+breaker, the identity check and the refusal lookups, and no longer writes the budget or the
+stale reason into the request.
 
 **Move 17, strategy orders.** `LassoCore.Rank` now holds every strategy's order on a stable
 merge sort whose keys are lists of numbers compared by value: priority order (lower first,
@@ -875,11 +896,15 @@ trials, which must not rise against the previous phase. Base `cba13f54a` measure
 |---|---|---|---|---|
 | Before the machine (`3e6fc92fb`) | 2,165 (0) | 200 | 22,004, 28,666 | 49,658, 80,184 |
 | 1. Preparation | 2,161 (9) | 200 | 22,029, 30,427 | 49,311, 87,258 |
+| 2. Walk and selection | 2,113 (51) | 200 | 21,514, 30,808 | 47,799, 82,570 |
 
 Phase 1 against the head before it in one run: reductions fell 0.4% on a read and 0.6% on a
 failover, and the traced heap the request path allocates moved by 24 bytes in the core and -187
 in the shell on a read, with minor collections unchanged; reclaimed words still rose 4.8% and
 8.8%, the failover's rise attributed to the projection lane and other background loops.
+
+Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
+words rose 1.3% against phase 1.
 
 ## Differential evidence before C2
 
