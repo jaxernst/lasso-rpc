@@ -488,7 +488,11 @@ every reason and wait.
 carrying it reaches the request, however many slots refer to that answer; a release names the
 reason of the path that discarded it, and only the first release of a lease takes it out of the
 ledger; an error that replaces another releases the old lease unless the new answer carries it;
-the finish hands off the answer's lease and releases whatever is still held. The request context carries the ledger, and the shell
+the finish hands off the answer's lease and releases nothing, as base does: a lease still held
+then stays with the request until the lease table reclaims it from the request's process. What
+is exact is each lease's one effective disposal, its first release with that path's reason or
+its handoff with the answer; the commands repeat a release where base repeats it (ruling 8).
+The request context carries the ledger, and the shell
 performs each release it emits against the lease table. The pipeline's own lease comparison at
 the finish and `Capacity.discard` on the retirement path are gone; leaf parity leaves the ledger
 out of compared contexts, since the leaf base has none.
@@ -507,8 +511,8 @@ disposes of each upstream answer's lease through `LassoCore.Leases`, and decides
 core decides. It walks the pipeline's named paths, the phases around the walk (head
 admission's publication, the rank order of the fleet, transaction confirmation's lookups and a
 hedge's claim and run) and 20,000 generated fleets. Every generated walk finishes once within a
-bounded number of steps, with no lease held, none released twice, every lease released or
-handed off, and the dispatch count equal to the channels sent. Between them the walks reach
+bounded number of steps, with each lease released or handed off at most once or left held, and
+the dispatch count equal to the channels sent. Between them the walks reach
 the twenty-one commands the test lists, from a pop to each way a walk ends, so the checks
 are not vacuous.
 

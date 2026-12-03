@@ -200,7 +200,7 @@ defmodule LassoCore.SecondShellTest do
       {ledger, [{:release, :send, :transaction_found}]} =
         Leases.release(ledger, {:some, :send}, :transaction_found)
 
-      assert {%{held: []}, []} = Leases.finish(ledger, :none, :request_finished)
+      assert %{held: []} = Leases.finish(ledger, :none)
     end
 
     test "a served read claims the stale hedge, and the hedge keeps its window once sent" do
@@ -224,7 +224,7 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  test "every generated walk finishes once and leaves no lease held" do
+  test "every generated walk finishes once and disposes of each lease at most once" do
     runs =
       for seed <- 1..20_000 do
         {fleet, options} = fleet(seed)
@@ -234,11 +234,12 @@ defmodule LassoCore.SecondShellTest do
     for {seed, run} <- runs do
       assert run.steps < @max_steps, "seed #{seed}"
       assert run.ledger.finished, "seed #{seed}"
-      assert run.ledger.held == [], "seed #{seed}"
 
       released = for {:release, token, _reason} <- run.commands, do: token
       assert released == Enum.uniq(released), "seed #{seed}"
-      assert Enum.sort(released ++ run.handed_off) == Enum.sort(run.leases), "seed #{seed}"
+
+      assert Enum.sort(released ++ run.handed_off ++ run.ledger.held) == Enum.sort(run.leases),
+             "seed #{seed}"
 
       %{dispatch_count: count, dispatched_channels: channels} = run.request.budget
       assert count == length(channels), "seed #{seed}"
@@ -647,12 +648,10 @@ defmodule LassoCore.SecondShellTest do
 
   defp finish(shell, answer) do
     handed = handed(answer)
-    {ledger, commands} = Leases.finish(shell.ledger, handed, :request_finished)
 
     %{
       shell
-      | ledger: ledger,
-        commands: shell.commands ++ commands,
+      | ledger: Leases.finish(shell.ledger, handed),
         answer: shown(answer),
         handed_off: for({:some, token} <- [handed], do: token)
     }

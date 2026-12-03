@@ -56,7 +56,7 @@ defmodule LassoCore.LawsTest do
     end
   end
 
-  test "every lease the request holds leaves it once, released with its reason or handed off" do
+  test "each lease the request disposes of has one effective disposal, and the finish releases none" do
     for seed <- 1..@runs do
       {ops, draw} = lease_ops(draws(seed))
       {answer, _draw} = lease(draw)
@@ -67,24 +67,25 @@ defmodule LassoCore.LawsTest do
           {ledger, commands ++ emitted}
         end)
 
-      {finished, final} = Leases.finish(ledger, answer, :request_finished)
+      finished = Leases.finish(ledger, answer)
       discards = Enum.flat_map(ops, &discard/1)
       discarded = for {:release, token, _reason} <- discards, do: token
 
-      at_finish =
+      kept =
         for {:hold, {:some, token}} <- ops,
             token not in discarded and {:some, token} != answer,
             uniq: true,
-            do: {:release, token, :request_finished}
+            do: token
 
-      assert commands ++ final == discards ++ at_finish, "seed #{seed}"
-      assert finished.held == [], "seed #{seed}"
+      assert commands == discards, "seed #{seed}"
+      assert finished.held == kept, "seed #{seed}"
       assert finished.released == Enum.uniq(finished.released), "seed #{seed}"
+      assert effective(finished.released, discards) == first_reasons(discards), "seed #{seed}"
 
       assert MapSet.disjoint?(MapSet.new(finished.released), MapSet.new(finished.handed_off)),
              "seed #{seed}"
 
-      assert Enum.sort(finished.released ++ finished.handed_off) ==
+      assert Enum.sort(finished.released ++ finished.handed_off ++ finished.held) ==
                Enum.sort(touched(ops, answer)),
              "seed #{seed}"
     end
@@ -99,7 +100,7 @@ defmodule LassoCore.LawsTest do
       {ledger, _commands} =
         Enum.reduce(ops, {Leases.new(), []}, fn op, {ledger, _} -> lease_op(ledger, op) end)
 
-      {finished, _final} = Leases.finish(ledger, answer, :request_finished)
+      finished = Leases.finish(ledger, answer)
 
       for op <- [{:finish, answer} | later] do
         {after_op, emitted} = lease_op(finished, op)
@@ -115,7 +116,19 @@ defmodule LassoCore.LawsTest do
   defp lease_op(ledger, {:replace, lease, answer, reason}),
     do: Leases.replace(ledger, lease, answer, reason)
 
-  defp lease_op(ledger, {:finish, answer}), do: Leases.finish(ledger, answer, :request_finished)
+  defp lease_op(ledger, {:finish, answer}), do: {Leases.finish(ledger, answer), []}
+
+  # Each released lease's effective disposal: the reason of the first release naming it.
+  defp effective(released, discards) do
+    reasons = first_reasons(discards)
+    Map.new(released, &{&1, Map.fetch!(reasons, &1)})
+  end
+
+  defp first_reasons(discards) do
+    Enum.reduce(discards, %{}, fn {:release, token, reason}, reasons ->
+      Map.put_new(reasons, token, reason)
+    end)
+  end
 
   # What a finished request emits for a later event: one release for a discarded lease it did
   # not hand off, nothing otherwise.

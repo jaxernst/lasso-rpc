@@ -145,7 +145,7 @@ defmodule Lasso.RPC.RequestContext do
   @doc "Hands off the answer's capacity lease and releases every lease the request still holds."
   @spec finish_leases(t(), term()) :: t()
   def finish_leases(%{leases: leases} = ctx, answer),
-    do: perform_leases(ctx, Leases.finish(leases, lease(answer), :request_finished))
+    do: %{ctx | leases: Leases.finish(leases, lease(answer))}
 
   defp perform_leases(ctx, {leases, commands}) do
     Enum.each(commands, fn {:release, lease, reason} ->

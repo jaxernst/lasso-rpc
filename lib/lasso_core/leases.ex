@@ -2,12 +2,14 @@ defmodule LassoCore.Leases do
   @moduledoc """
   The capacity leases one request owns and how each leaves it. A lease is an opaque token the
   shell compares only for equality. The request holds a lease from the moment an answer that
-  carries it reaches the request, however many of its slots refer to that answer. Each lease
-  leaves once: released with the reason of the path that first discarded it, or handed off with
-  the request's answer. Every discard of a lease the request did not hand off yields a release,
-  so a path that discards a lease already released repeats its release, which the lease table
-  ignores. The finish hands off the answer's lease and releases every lease still held. A
-  finished request changes no more.
+  carries it reaches the request, however many of its slots refer to that answer.
+
+  What is exact is each lease's one effective disposal: released with the reason of the path
+  that first discarded it, or handed off to the caller with the request's answer. The commands
+  are base's: every discard of a lease the request did not hand off yields a release, so a path
+  that discards a lease already released repeats its release, which the lease table ignores.
+  The finish hands off the answer's lease and releases nothing; the request's paths dispose of
+  every other lease before it. A finished request changes no more.
   """
 
   @type token :: term()
@@ -69,17 +71,12 @@ defmodule LassoCore.Leases do
   def replace(ledger, lease, _answer, reason), do: release(ledger, lease, reason)
 
   @doc """
-  Finishes the request: the answer's lease leaves with the answer, and every lease still held
-  is released once with `reason`, in the order the request took them.
+  Finishes the request: the answer's lease leaves with the answer. A lease still held stays
+  held and unreleased.
   """
-  @spec finish(t(), lease(), atom()) :: {t(), [command()]}
-  def finish(%{finished: true} = ledger, _answer, _reason), do: {ledger, []}
-
-  def finish(ledger, answer, reason) do
-    %{held: held, released: released} = ledger = hand_off(ledger, answer)
-
-    {%{ledger | held: [], released: held ++ released, finished: true}, released(held, reason)}
-  end
+  @spec finish(t(), lease()) :: t()
+  def finish(%{finished: true} = ledger, _answer), do: ledger
+  def finish(ledger, answer), do: %{hand_off(ledger, answer) | finished: true}
 
   @doc """
   What a finished request does with a lease that reaches it: nothing for the lease it handed
@@ -103,9 +100,6 @@ defmodule LassoCore.Leases do
       false -> %{ledger | held: List.delete(held, token), handed_off: [token | handed_off]}
     end
   end
-
-  defp released([], _reason), do: []
-  defp released([token | rest], reason), do: [{:release, token, reason} | released(rest, reason)]
 
   defp known?(%{held: held} = ledger, token),
     do: :lists.member(token, held) or gone?(ledger, token)
