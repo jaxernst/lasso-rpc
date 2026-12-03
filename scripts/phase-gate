@@ -83,6 +83,8 @@ check() {
   declare -a results=()
   record() { results+=("$1 $2"); }
 
+  # The recordings are read by this checkout's test build, which mixrun does not compile.
+  MIX_ENV=test nice -n 10 mix compile > "$out/compile.log" 2>&1 || { echo "compile failed"; exit 1; }
   nice -n 10 scripts/differential build $name HEAD > "$out/build.log" 2>&1 || { echo "build failed"; exit 1; }
   local id
   id=$(scripts/differential identity $name) || exit 1
