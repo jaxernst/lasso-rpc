@@ -37,6 +37,13 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
       slow_writer: nil,
       actions: [[{:status, 401, [], "unauthorized"}], [{:answer, "0x10"}]]
     },
+    "a claim audit whose decision writer is slowed" => %{
+      kind: :call,
+      claim_audit: :on,
+      timeout_ms: 1_000,
+      slow_writer: {[:lasso, :rpc, :claim_audit, :decision], 50},
+      actions: [[{:error, -32_602, "invalid params"}], [{:answer, "0x10"}]]
+    },
     "a deadline shorter than one attempt sends nothing" => %{
       kind: :read,
       timeout_ms: 20,

@@ -65,7 +65,10 @@ defmodule Lasso.Test.Differential.Outcomes do
           {[:lasso, :rpc, :transaction_lookup], %{result: result}} <- telemetry,
           do: lookup(result)
         ) ++
-        for({:returned, Lasso.RPC.HeadPolicy, :accept, kind} <- events, do: head(kind)) ++
+        Enum.flat_map(
+          for({:returned, Lasso.RPC.HeadPolicy, :accept, k} <- events, do: k),
+          &head/1
+        ) ++
         claim(session.facts[:claim]) ++
         signed_bytes(session, arrivals) ++
         abandoned(session.received, answered?) ++
@@ -81,9 +84,12 @@ defmodule Lasso.Test.Differential.Outcomes do
   defp lookup(:found), do: :lookup_found
   defp lookup(_result), do: :lookup_not_found
 
-  defp head(:ok), do: :head_accepted
-  defp head(:retry), do: :head_retried
-  defp head(:error), do: :head_refused
+  # The local check refuses an answer by retrying elsewhere; an error is the publication guard.
+  # An answer accepted with no head policy decided nothing.
+  defp head({:ok, :local}), do: [:head_accepted]
+  defp head({:ok, _mode}), do: []
+  defp head({:retry, _mode}), do: [:head_refused]
+  defp head({:error, _mode}), do: [:head_publication_refused]
 
   defp claim({:done, :served}), do: [:claim_served]
   defp claim({:done, :inconclusive}), do: [:claim_retained_original]

@@ -421,7 +421,7 @@ defmodule Lasso.Test.Differential.Recorder do
 
   def handle_info({:trace_ts, pid, :call, {_module, _function, _args} = call, ts}, s) do
     {_module, _function, args} = mfa = view(call)
-    s = s |> hit(mfa) |> note_channels(args)
+    s = s |> hit(call) |> note_channels(args)
 
     case session_of(s, pid, mfa, args) do
       {:ok, id} -> {:noreply, update(s, id, &Encode.event(&1, pid, mfa, ts, s.names))}
@@ -562,7 +562,7 @@ defmodule Lasso.Test.Differential.Recorder do
     do: {:returned, m, f, refused_groups(ctx)}
 
   defp returned({Lasso.RPC.HeadPolicy = m, :accept = f, 3}, result),
-    do: {:returned, m, f, elem(result, 0)}
+    do: {:returned, m, f, {elem(result, 0), head_mode(elem(result, tuple_size(result) - 1))}}
 
   # Vendor groups a failed attempt marked as refused, which the context keeps in its own field
   # or in its decision state.
@@ -599,6 +599,10 @@ defmodule Lasso.Test.Differential.Recorder do
     do: hit(s, {module, function, length(args)})
 
   defp hit(s, mfa), do: %{s | hits: Map.update(s.hits, mfa, 1, &(&1 + 1))}
+
+  defp head_mode(%{head_policy: %{mode: "global"}}), do: :global
+  defp head_mode(%{head_policy: %{}}), do: :local
+  defp head_mode(_ctx), do: :none
 
   defp update(s, id, fun), do: %{s | sessions: Map.update!(s.sessions, id, fun)}
 end

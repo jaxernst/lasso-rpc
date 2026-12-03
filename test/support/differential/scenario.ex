@@ -9,7 +9,7 @@ defmodule Lasso.Test.Differential.Scenario do
   well inside their attempt or well past the whole request, so a scenario's outcome does not
   hinge on scheduler timing. A protected head request runs under the local head policy and
   meets fresh, stale and lower heads; a numeric block read follows the client's read of the
-  head that names the block, and meets upstreams that answer it with null.
+  head that names the block from one upstream, and meets others that answer it with null.
 
   Every upstream's WebSocket is connected, and its channels opened, before the request is sent,
   so the request's candidates and the configuration its channels carry never depend on how far
@@ -59,7 +59,7 @@ defmodule Lasso.Test.Differential.Scenario do
       kind: kind,
       client: client,
       timeout_ms: timeout,
-      head_policy: if(kind == :head, do: "local", else: pick(["off", "off", "local"])),
+      head_policy: head_policy(kind),
       claim_audit: pick([:off, :off, :on]),
       slow_writer: pick([nil, nil, {pick(@slow_events), pick([50, timeout + 200])}]),
       upstreams:
@@ -71,8 +71,15 @@ defmodule Lasso.Test.Differential.Scenario do
           }
         end
     }
+    |> lacking_first()
     |> held_for_abandonment()
   end
+
+  # A block read's first upstream lacks the block the last one told the client about.
+  defp lacking_first(%{kind: :recovery, upstreams: [first | rest]} = scenario),
+    do: %{scenario | upstreams: [%{first | actions: [{:answer, nil} | first.actions]} | rest]}
+
+  defp lacking_first(scenario), do: scenario
 
   @doc "Makes an abandoning client's first upstream hold the request past its deadline."
   def held_for_abandonment(%{client: :ws_abandoned, upstreams: [first | rest]} = scenario) do
@@ -83,6 +90,12 @@ defmodule Lasso.Test.Differential.Scenario do
   def held_for_abandonment(scenario), do: scenario
 
   defp pick(list), do: Enum.random(list)
+
+  # Under the local head policy the client's head read would take a block read's scripted
+  # answers, so a block read runs without it.
+  defp head_policy(:head), do: "local"
+  defp head_policy(:recovery), do: "off"
+  defp head_policy(_kind), do: pick(["off", "off", "local"])
 
   defp action(kind, timeout, websocket?) do
     disconnect = if not websocket? or kind in @reads, do: [{:disconnect, 1011}], else: []
@@ -115,7 +128,12 @@ defmodule Lasso.Test.Differential.Scenario do
   # A protected head request also meets a stale head and a lower one; a block read also meets
   # more upstreams that lack the block the client was told about.
   defp particular(:head),
-    do: [{:answer, {:header, @height, :stale}}, {:answer, {:header, @height - 1, :fresh}}]
+    do: [
+      {:answer, {:header, @height, :stale}},
+      {:answer, {:header, @height, :stale}},
+      {:answer, {:header, @height, :stale}},
+      {:answer, {:header, @height - 1, :fresh}}
+    ]
 
   defp particular(:recovery), do: [{:answer, nil}, {:answer, nil}]
   defp particular(_kind), do: []
@@ -165,7 +183,7 @@ defmodule Lasso.Test.Differential.Scenario do
 
       try do
         Enum.each(fleets, &Tenant.connected!(tenant, &1))
-        told_head(scenario, tenant)
+        told_head(scenario, tenant, fleets)
 
         with_environment(scenario, method, tenant, fn restore_audit ->
           send_request(scenario, tenant, hd(fleets), {method, params}, restore_audit)
@@ -181,12 +199,14 @@ defmodule Lasso.Test.Differential.Scenario do
     end
   end
 
-  # A block read follows the client's read of the head that names the block, so the route that
-  # told it is known when an upstream answers null.
-  defp told_head(%{kind: :recovery}, tenant),
-    do: Rpc.call(Tenant.credentials(tenant), "eth_blockNumber", [])
+  # A block read follows the client's read of the head that names the block, pinned to the last
+  # upstream, so the route that told it is known when an earlier one answers null.
+  defp told_head(%{kind: :recovery}, tenant, fleets) do
+    pinned = tenant.rpc_url <> "?provider_override=" <> List.last(fleets).name
+    Rpc.call(%{rpc_url: pinned}, "eth_blockNumber", [])
+  end
 
-  defp told_head(_scenario, _tenant), do: :ok
+  defp told_head(_scenario, _tenant, _fleets), do: :ok
 
   defp send_request(%{client: :http}, tenant, _first, {method, params}, _restore_audit),
     do: Rpc.call(Tenant.credentials(tenant), method, params)
