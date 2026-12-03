@@ -174,30 +174,34 @@ defmodule Lasso.Providers.CandidateListing do
   defp filter_by_method(candidates, _plan, method) when not is_binary(method),
     do: candidates
 
+  # A route only a probe observation refuses is kept when no route supports the method, so head
+  # fallback otherwise compares capable routes. A declared refusal is never kept.
   defp filter_by_method(candidates, plan, method) do
-    capable =
-      Enum.flat_map(candidates, fn candidate ->
-        transports =
-          Enum.filter(candidate.transports, fn transport ->
-            channel = %Channel{
-              profile: plan.profile,
-              chain_id: plan.chain_id,
-              provider_id: candidate.id,
-              instance_id: candidate.instance_id,
-              route_generation: plan.generation,
-              transport: transport,
-              provider_capabilities: Map.get(candidate.config, :capabilities)
-            }
+    case routes_where(candidates, plan, method, &is_nil/1) do
+      [] -> routes_where(candidates, plan, method, &(&1 != :declared))
+      capable -> capable
+    end
+  end
 
-            AdapterFilter.method_supported?(channel, method)
-          end)
+  defp routes_where(candidates, plan, method, keep?) do
+    Enum.flat_map(candidates, fn candidate ->
+      transports =
+        Enum.filter(candidate.transports, fn transport ->
+          channel = %Channel{
+            profile: plan.profile,
+            chain_id: plan.chain_id,
+            provider_id: candidate.id,
+            instance_id: candidate.instance_id,
+            route_generation: plan.generation,
+            transport: transport,
+            provider_capabilities: Map.get(candidate.config, :capabilities)
+          }
 
-        if transports == [], do: [], else: [%{candidate | transports: transports}]
-      end)
+          keep?.(AdapterFilter.method_refusal(channel, method))
+        end)
 
-    # Preserve the existing capability fail-open only when no eligible route
-    # supports the method. Head fallback must otherwise compare capable routes.
-    if capable == [], do: candidates, else: capable
+      if transports == [], do: [], else: [%{candidate | transports: transports}]
+    end)
   end
 
   @doc "Returns the soonest open-circuit recovery among the supplied routing view."

@@ -88,10 +88,8 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
 
       params = [%{"fromBlock" => "0x1", "toBlock" => "0x3EB"}]
 
-      assert {:error, {:param_limit, msg}} =
+      assert {:error, {:max_block_range, 1000}} =
                Capabilities.validate_params("eth_getLogs", params, caps, ctx)
-
-      assert msg =~ "max 1000 block range"
     end
 
     test "uses custom block range from capabilities" do
@@ -103,10 +101,8 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
 
       params = [%{"fromBlock" => "0x1", "toBlock" => "0x1F6"}]
 
-      assert {:error, {:param_limit, msg}} =
+      assert {:error, {:max_block_range, 500}} =
                Capabilities.validate_params("eth_getLogs", params, caps, ctx)
-
-      assert msg =~ "max 500 block range"
     end
 
     test "skips validation for non-getLogs methods" do

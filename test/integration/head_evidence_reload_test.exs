@@ -175,7 +175,7 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
     assert :ok =
              AdapterHelpers.validate_block_age(["0x64"], %{profile: slug, chain_id: chain_id}, 5)
 
-    assert {:error, {:requires_archival, _}} =
+    assert {:error, {:max_block_age, 5}} =
              AdapterHelpers.validate_block_age(
                ["0x64"],
                %{profile: other_slug, chain_id: chain_id},

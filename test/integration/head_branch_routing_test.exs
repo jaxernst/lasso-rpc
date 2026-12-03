@@ -281,7 +281,6 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
         exclude: [minority]
       )
 
-    assert {:ok, %{provider_id: selected}, _} = CandidateCursor.next(cursor)
-    assert selected in [majority_a, majority_b]
+    assert :done = CandidateCursor.next(cursor)
   end
 end

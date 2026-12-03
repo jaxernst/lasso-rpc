@@ -132,9 +132,9 @@ defmodule Lasso.RPC.RequestContext do
           request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
           terminal_reason: atom() | nil,
 
-          # Set when declared parameter limits eliminate every candidate so the
-          # safety retry dispatches instead of failing the request outright.
-          bypass_param_limits: boolean()
+          # Set while the request retries the channels only probe-observed limits refused, as
+          # their last resort. Their declared limits already passed.
+          bypass_observed_limits: boolean()
         }
 
   @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
@@ -221,7 +221,7 @@ defmodule Lasso.RPC.RequestContext do
             public_response_attempt: nil,
             request_dispatch_certainty: :not_dispatched,
             terminal_reason: nil,
-            bypass_param_limits: false
+            bypass_observed_limits: false
 
   @doc """
   Creates a new request context with request_id and start_time.
@@ -284,7 +284,7 @@ defmodule Lasso.RPC.RequestContext do
         fallback_reason: reason,
         visited_profiles: Map.put(ctx.visited_profiles, profile, true),
         phase_attempt_count: 0,
-        bypass_param_limits: false,
+        bypass_observed_limits: false,
         execution_envelope: ExecutionEnvelope.enter_fallback_phase(ctx.execution_envelope)
     }
   end

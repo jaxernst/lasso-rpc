@@ -47,7 +47,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
-  test "a predispatch refusal clears the earlier parameter refusals" do
+  test "a budget refusal keeps declared limits from refusing the request" do
     names = ["sampling-span-first", "sampling-no-send", "sampling-span-last"]
     span_limit = %{"limits" => %{"logs_span" => 1}}
     budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
@@ -82,10 +82,10 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
           %{method: method, params: params}
         )
 
-      assert {:ok, response, ctx} = result
-      Capacity.release(response, :test_complete)
-      assert Enum.map(traffic, & &1.fleet) == [last.name]
-      assert ctx.execution_envelope.dispatch_count == 1
+      assert {:error, error, ctx} = result
+      assert error.data.reason == :upstream_request_budget_exhausted
+      assert traffic == []
+      assert ctx.execution_envelope.dispatch_count == 0
     end)
   end
 
