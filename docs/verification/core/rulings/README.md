@@ -132,8 +132,8 @@ client or upstream can see differ from base.
 
 ## 5. Silence through an attempt's allotted window is one ending
 
-Status: proposed. The fix is two shell commits made against `main`, so the base itself loses
-the race and the differential needs no projection or exception for it.
+Status: approved. The fix lands on `main` as its own change and is merged here from there, so
+the base itself loses the race and the differential needs no projection or exception for it.
 
 **Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
 request gives when its last allowed send ends that way. Probes, config validation and
@@ -165,10 +165,10 @@ censored one) and in diagnostics, and a client can see them differ:
 | `eth_sendRawTransaction` on a lone route | `-32004 Upstream timeout` | `-32007 Request timeout` |
 | `eth_sendRawTransactionSync` on a lone route | `-32000` indeterminate, with `upstream_message` | `-32000` indeterminate, no `data` |
 
-On `main` at 39f09538a, six samples of each raw send split three and three. A replay-safe read
-whose third and last allowed send is the silent one answers with that attempt's error; when
-the deadline comes first, as in six of six samples, it is
-`-32000 Unknown error: :deadline_expired`, category `:unknown_error`.
+On `main` at 39f09538a, six samples of each raw send split three and three between `-32004`
+and `-32007`. A replay-safe read whose third and last allowed send is the silent one answers
+with that attempt's error. At the pinned base it answered `-32007 Request timeout` in 3 of 16
+runs and `-32000 Unknown error: :deadline_expired`, category `:unknown_error`, in 13 of 16.
 
 The WebSocket transport takes the owner's cutoff as its own deadline
 (`lib/lasso/core/transport/websocket/websocket.ex:233-239`) and has no early timer, so the race
