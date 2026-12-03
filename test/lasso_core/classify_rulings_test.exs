@@ -6,9 +6,10 @@ defmodule LassoCore.ClassifyRulingsTest do
 
   alias LassoCore.Classify
 
-  test "a contraction negates a quota phrase only with a straight apostrophe" do
+  test "a contraction negates a quota phrase with either apostrophe" do
     refute Classify.quota_exhausted?("daily limit isn't exceeded")
-    assert Classify.quota_exhausted?("daily limit isn’t exceeded")
+    refute Classify.quota_exhausted?("daily limit isn’t exceeded")
+    assert Classify.quota_exhausted?("daily limit exceeded")
   end
 
   test "the classifier reads a message's first 4,096 graphemes" do

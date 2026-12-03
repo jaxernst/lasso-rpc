@@ -220,9 +220,9 @@ The silent-upstream order in `test/support/differential/orders/` stays until bot
 on `main` and merged here, and the cap pin passes on the base; the base-against-base run must
 then show no race without it.
 
-## 6. A contraction with a curly apostrophe does not negate a quota phrase
+## 6. A contraction with either apostrophe negates a quota phrase
 
-Status: proposed. The branch keeps the base behaviour.
+Status: approved.
 
 **Base.** `quota_exhausted?/1` reads a clause as negated when it matches
 `\b\w+n['’]t\b` (`lib/lasso/core/support/error_classification.ex:515`). The pattern has no
@@ -230,15 +230,19 @@ Unicode flag, so `’` is three separate bytes in the character class, and a con
 written with it never matches. "limit isn't exceeded" is not quota exhaustion; "limit isn’t
 exceeded" is.
 
-**Branch.** Unchanged until approved. The proposal reads both apostrophes as negating.
+**Branch.** Both apostrophes negate: the pattern is `\b\w+n(?:'|’)t\b`, the curly
+apostrophe's three bytes matched as one sequence. Only the apostrophe changes; the pattern
+still has no Unicode flag, so `\b` and `\w` keep their byte meaning.
 
 **Who can see it.** An upstream whose error message uses a curly contraction near quota
-wording: base treats its upstream as out of quota, with the cooldown and routing that follow.
+wording: base treats its upstream as out of quota, with the cooldown and routing that follow;
+the branch does not.
 
 **Why.** The pattern was written to accept both apostrophes.
 
-**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts the base reading of both
-spellings.
+**Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that both spellings negate and
+that the same clause without the contraction is still quota exhaustion. No harness test sends
+such a message, so the trace differential needs no exception.
 
 ## 7. The classified part of a message is counted in graphemes
 

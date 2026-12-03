@@ -510,7 +510,7 @@ defmodule LassoCore.Classify do
   def provider_billing?(message), do: Regex.match?(@provider_billing_pattern, message)
 
   defp affirmative_quota_exhaustion?(clause) do
-    negated? = Regex.match?(~r/\b(?:not|never|without)\b|\b\w+n['’]t\b/, clause)
+    negated? = Regex.match?(~r/\b(?:not|never|without)\b|\b\w+n(?:'|’)t\b/, clause)
 
     exhausted? =
       contains_any?(clause, [
