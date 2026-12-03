@@ -6,10 +6,21 @@
 #                                                 test/support/differential/orders, as its own application in
 #                                                 _build/differential/NAME, with this checkout's
 #                                                 test support and harness
+#   scripts/differential identity NAME           print NAME's identity: a digest of every source,
+#                                                 patch, test support and harness file it was built
+#                                                 from and every dependency it loads
+#   scripts/differential manifest NAME FILE ARGS write the tests a run with ARGS selects in NAME's
+#                                                 build, from the test files, to FILE; give the
+#                                                 test helper's exclusions as --exclude
 #   scripts/differential run NAME TRACE [ARGS]   run harness tests in NAME's build, recording TRACE
-#   scripts/differential compare [--coverage] TRACE TRACE
-#                                                 list every difference between two recordings;
-#                                                 --coverage also enforces the scenario minimums
+#   scripts/differential compare OPTIONS TRACE TRACE
+#                                                 list every difference between two recordings of
+#                                                 the manifest's tests from the named builds; see
+#                                                 Lasso.Test.Differential.Compare
+#   scripts/differential gate [--outcomes FILE] SUMMARY...
+#                                                 decide a run from its shards' compare summaries:
+#                                                 every shard equal, every trace point and outcome
+#                                                 reached across them
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=_build/differential
@@ -46,15 +57,52 @@ build() {
     [ "$(basename "$dep")" = lasso ] || cp -c -R "$dep" "$tree/_build/test/lib/"
   done
   (cd "$tree" && MIX_ENV=test mix compile >/dev/null)
+  identity="$identity, content $(digest "$tree")"
   echo "$identity" > "$tree/BUILD"
   echo "$name: $identity"
+}
+
+# Every file a build compiles or loads, wherever it came from: application sources after the
+# order patches and the optional patch, test support, the harness, and the dependencies' compiled code.
+digest() {
+  local paths=()
+  for path in $sources test harness _build/test/lib; do
+    [ -e "$1/$path" ] && paths+=("$path")
+  done
+  (cd "$1" && find "${paths[@]}" -type f ! -path '_build/test/lib/lasso/*' ! -name '.*' -print0 |
+    LC_ALL=C sort -z | xargs -0 shasum | shasum | cut -c1-16)
+}
+
+identity() {
+  local tree=$root/$1
+  [ -f "$tree/BUILD" ] || { echo "no finished build named $1" >&2; return 2; }
+  local recorded content
+  recorded=$(cat "$tree/BUILD")
+  content=$(digest "$tree")
+  [ "${recorded##*content }" = "$content" ] || {
+    echo "build $1 changed since it was built: $recorded, now $content" >&2
+    return 2
+  }
+  echo "$recorded"
+}
+
+manifest() {
+  local name=$1 file=$2
+  shift 2
+  local tree=$root/$name
+  identity "$name" >/dev/null
+  mkdir -p "$(dirname "$file")"
+  file="$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")"
+  (cd "$tree" && LASSO_TEST_HARNESS=1 MIX_ENV=test \
+    mix run --no-start -e 'Lasso.Test.Differential.Manifest.main(System.argv())' -- "$file" "$@")
 }
 
 run() {
   local name=$1 trace=$2
   shift 2
   local tree=$root/$name
-  [ -f "$tree/BUILD" ] || { echo "no finished build named $name" >&2; return 2; }
+  local build
+  build=$(identity "$name")
   mkdir -p "$(dirname "$trace")"
   trace="$(cd "$(dirname "$trace")" && pwd -P)/$(basename "$trace")"
   local scratch
@@ -79,7 +127,7 @@ for start in [int(os.environ["LASSO_DIFF_BLOCK"])] if os.environ.get("LASSO_DIFF
     finally:
         s.close()')
   [ -n "$port" ] || { echo "no free port block" >&2; return 2; }
-  (cd "$tree" && LASSO_DIFF_BUILD="$(cat BUILD)" LASSO_DIFF_TRACE="$trace" \
+  (cd "$tree" && LASSO_DIFF_BUILD="$build" LASSO_DIFF_TRACE="$trace" \
     LASSO_PROFILES_DIR="$scratch/profiles" LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port \
     LASSO_DIFF_PORTS=$((port + 1)) \
     mix test --no-start --seed 0 --max-requires 1 "$@") || status=$?
@@ -91,11 +139,18 @@ compare() {
   MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$@"
 }
 
+gate() {
+  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Gate.main(System.argv())' -- "$@"
+}
+
 command=${1:-}
 shift || true
 case "$command" in
   build) build "$@" ;;
+  identity) identity "$@" ;;
+  manifest) manifest "$@" ;;
   run) run "$@" ;;
   compare) compare "$@" ;;
-  *) sed -n '2,12p' "$0"; exit 2 ;;
+  gate) gate "$@" ;;
+  *) sed -n '2,25p' "$0"; exit 2 ;;
 esac

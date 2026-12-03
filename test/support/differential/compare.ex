@@ -2,153 +2,140 @@ defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
   Compares two recordings exactly.
 
-  Both recordings must run on the same port block and the same tests with the same results,
-  and every trace point must have fired in each. Within a test, sessions are matched by request identity: how the
-  client sent the request (or that the test called the pipeline directly), the method, its
-  parameters and request options. Sessions with the same identity are compared as a sorted
-  multiset, so independent clients may start in any order. Matched sessions must be equal
-  with `===` in what the client received, what the pipeline returned and every ledger stream.
-  Values a test records itself must be equal and in the same order.
+      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A B
 
-  With `--coverage`, each recording must also reach every scenario in `@minimums`.
+  Each recording must come from the build named for its side, on the same port block, and
+  must contain exactly the tests the manifest lists, each completed with the state the
+  manifest expects. `--self` compares two recordings of one build, to measure how far a build
+  agrees with itself.
+
+  Within a test, sessions are matched by request identity: how the client sent the request,
+  or that a system caller or the test called the pipeline directly, the method, its parameters
+  and request options. Sessions with the same identity are compared as a sorted multiset, so
+  independent clients may start in any order. Matched sessions must be equal with `===` in
+  what the client received, what the pipeline returned and every ledger stream; each differing
+  field and each differing stream is its own difference. Client calls no session claimed,
+  values a test records itself and arrivals no request sent must be equal too.
+
+  The summary keeps what the gate needs across shards: whether the comparison was equal, the
+  builds, the trace points each side reached and which tests reached each outcome.
   """
 
-  @minimums [
-    recovery: 1,
-    head_policy: 1,
-    claim_peer: 1,
-    signed_bytes_once: 1,
-    caller_abandoned: 1,
-    ws_disconnect: 1,
-    slowed_census: 1,
-    slowed_decision: 1,
-    slowed_capacity: 1
-  ]
+  alias Lasso.Test.Differential.Outcomes
 
   def main(args) do
-    {coverage?, [left, right]} =
-      case args do
-        ["--coverage" | files] -> {true, files}
-        files -> {false, files}
-      end
+    {opts, [left_file, right_file]} =
+      OptionParser.parse!(args,
+        strict: [
+          manifest: :string,
+          left_build: :string,
+          right_build: :string,
+          self: :boolean,
+          summary: :string
+        ]
+      )
 
-    {left, right} = {read(left), read(right)}
+    manifest = opts |> Keyword.fetch!(:manifest) |> read()
+    {left, right} = {read(left_file), read(right_file)}
+
+    builds = {Keyword.fetch!(opts, :left_build), Keyword.fetch!(opts, :right_build)}
 
     for {recording, which} <- [{left, "first"}, {right, "second"}],
-        do:
-          IO.puts(
-            "#{which}: build #{inspect(Map.get(recording, :build))}\n  #{summary(recording)}"
-          )
+        do: IO.puts("#{which}: build #{inspect(recording.build)}\n  #{summary(recording)}")
 
     failures =
-      port_block(left, right) ++
-        unfired(left, "first") ++
-        unfired(right, "second") ++
-        short(left, "first", coverage?) ++
-        short(right, "second", coverage?) ++
+      build(left, elem(builds, 0), "first") ++
+        build(right, elem(builds, 1), "second") ++
+        same_build(builds, Keyword.get(opts, :self, false)) ++
+        port_block(left, right) ++
+        tests(manifest, left, "first") ++
+        tests(manifest, right, "second") ++
         differences(left, right)
 
     for failure <- failures, do: IO.puts(failure <> "\n")
     IO.puts("#{length(failures)} differences")
+
+    if file = opts[:summary] do
+      File.write!(
+        file,
+        :erlang.term_to_binary(%{
+          equal: failures == [],
+          differences: length(failures),
+          builds: builds,
+          hits: {left.hits, right.hits},
+          outcomes: {Outcomes.reached(left), Outcomes.reached(right)}
+        })
+      )
+    end
+
     if failures != [], do: System.halt(1)
   end
 
   def read(file), do: file |> File.read!() |> :erlang.binary_to_term()
 
+  defp build(%{build: build}, build, _which), do: []
+
+  defp build(recording, expected, which),
+    do: [
+      "BUILD the #{which} recording is #{inspect(recording.build)}, expected #{inspect(expected)}"
+    ]
+
+  defp same_build({build, build}, false),
+    do: ["BUILD both sides name #{inspect(build)}; comparing a build with itself takes --self"]
+
+  defp same_build({left, right}, true) when left != right,
+    do: [
+      "BUILD --self compares one build, but the sides name #{inspect(left)} and #{inspect(right)}"
+    ]
+
+  defp same_build(_builds, _self?), do: []
+
   # Upstream instance identifiers hash their URLs, and the order of instances on equal footing
   # follows those identifiers, so only runs on one port block compare.
-  defp port_block(%{port: port}, %{port: port}), do: []
+  defp port_block(%{port: port}, %{port: port}) when is_binary(port) and port != "", do: []
 
   defp port_block(left, right),
     do: [
-      "PORT BLOCK the runs used ports #{inspect(Map.get(left, :port))} and #{inspect(Map.get(right, :port))}; run both on one block"
+      "PORT BLOCK the runs used ports #{inspect(left.port)} and #{inspect(right.port)}; run both on one named block"
     ]
 
-  defp unfired(recording, which) do
-    for {{module, function, arity} = mfa, 0} <- recording.hits,
-        mfa in Lasso.Test.Differential.Recorder.required_trace_points(),
-        do: "TRACE POINT #{inspect(module)}.#{function}/#{arity} never ran in the #{which} run"
+  defp tests(manifest, recording, which) do
+    missing =
+      for {label, expected} <- Enum.sort(manifest),
+          Map.get(recording.labels, label) != expected,
+          do:
+            "TEST #{label}\n  expected #{expected} in the #{which} run, got #{inspect(Map.get(recording.labels, label, :not_run))}"
+
+    extra =
+      for label <- recording.labels |> Map.keys() |> Enum.sort(),
+          not Map.has_key?(manifest, label),
+          do: "TEST #{label}\n  ran in the #{which} run but the manifest does not list it"
+
+    missing ++ extra
   end
-
-  @doc "Counts each scenario the minimums ask for."
-  def counts(recording) do
-    sessions = recording.sessions |> Map.values() |> List.flatten()
-    notes = recording.notes
-
-    %{
-      sessions: length(sessions),
-      recovery: Enum.count(sessions, &emitted?(&1, [:lasso, :rpc, :null_recovery, :decision])),
-      head_policy: Enum.count(sessions, &(&1.facts[:head_policy] == true)),
-      claim_peer:
-        Enum.count(sessions, &match?({:done, outcome} when outcome != nil, &1.facts[:claim])),
-      signed_bytes_once: Enum.count(sessions, &(&1.facts[:classified_by] == :signed_bytes)),
-      caller_abandoned: Enum.count(sessions, &(&1.received == :abandoned)),
-      ws_disconnect:
-        Enum.count(
-          sessions,
-          &Enum.any?(Map.get(&1.ledger, :upstreams, []), fn e -> ws_disconnect?(e) end)
-        ),
-      slowed_census: Map.get(notes, {:slowed, [:lasso, :rpc, :claim_audit, :census]}, 0),
-      slowed_decision: Map.get(notes, {:slowed, [:lasso, :rpc, :claim_audit, :decision]}, 0),
-      slowed_capacity: Map.get(notes, {:slowed, [:lasso, :rpc, :upstream_capacity]}, 0),
-      background_arrivals: recording.background |> Map.values() |> List.flatten() |> length()
-    }
-  end
-
-  defp emitted?(session, event) do
-    session.ledger
-    |> Map.values()
-    |> Enum.any?(fn events ->
-      Enum.any?(events, &match?({:telemetry, :execute, [^event | _]}, &1))
-    end)
-  end
-
-  defp ws_disconnect?({:arrival, _, :ws, _, _, {:disconnect, _}}), do: true
-  defp ws_disconnect?(_event), do: false
 
   defp summary(recording) do
     labels = Enum.frequencies(Map.values(recording.labels))
     silent = Enum.count(recording.labels, fn {label, _} -> recording.sessions[label] == nil end)
 
-    "tests #{inspect(labels)}, #{silent} without a client session\n  reached #{inspect(counts(recording))}"
-  end
+    reached =
+      recording
+      |> Outcomes.reached()
+      |> Map.new(fn {outcome, labels} -> {outcome, length(labels)} end)
 
-  defp short(_recording, _which, false), do: []
-
-  defp short(recording, which, true) do
-    counts = counts(recording)
-
-    for {name, minimum} <- @minimums,
-        counts[name] < minimum,
-        do: "COVERAGE #{which} run: #{name} reached #{counts[name]} times, below #{minimum}"
+    "tests #{inspect(labels)}, #{silent} without a session\n  reached #{inspect(reached)}"
   end
 
   defp differences(left, right) do
-    labels = Enum.sort(Enum.uniq(Map.keys(left.labels) ++ Map.keys(right.labels)))
-
-    Enum.flat_map(labels, fn label ->
-      case {Map.get(left.labels, label), Map.get(right.labels, label)} do
-        {nil, _} ->
-          ["DIFF #{label}\n  only in the second run"]
-
-        {_, nil} ->
-          ["DIFF #{label}\n  only in the first run"]
-
-        {a, b} ->
-          result =
-            if a == b,
-              do: [],
-              else: ["DIFF #{label}\n  test #{a} in the first run, #{b} in the second"]
-
-          result ++
-            values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
-            background(
-              label,
-              Map.get(left.background, label, []),
-              Map.get(right.background, label, [])
-            ) ++
-            sessions(label, Map.get(left.sessions, label, []), Map.get(right.sessions, label, []))
-      end
+    (Map.keys(left.labels) ++ Map.keys(right.labels))
+    |> Enum.uniq()
+    |> Enum.sort()
+    |> Enum.flat_map(fn label ->
+      values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
+        multiset(label, "arrivals no request sent", left.background, right.background) ++
+        multiset(label, "client calls no session claimed", left.unclaimed, right.unclaimed) ++
+        notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{})) ++
+        sessions(label, Map.get(left.sessions, label, []), Map.get(right.sessions, label, []))
     end)
   end
 
@@ -162,66 +149,100 @@ defmodule Lasso.Test.Differential.Compare do
     |> Enum.flat_map(fn identity ->
       a = left |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
       b = right |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
+      head = "DIFF #{label}\n  request #{short(identity)}\n"
 
-      if a === b,
-        do: [],
-        else: ["DIFF #{label}\n  request #{short(identity)}\n" <> detail(a, b)]
+      cond do
+        a === b ->
+          []
+
+        length(a) != length(b) ->
+          [head <> "  #{length(a)} sessions against #{length(b)}"]
+
+        true ->
+          a
+          |> Enum.zip(b)
+          |> Enum.with_index(1)
+          |> Enum.flat_map(fn {{x, y}, n} -> session(head <> "  session #{n}\n", x, y) end)
+      end
     end)
+  end
+
+  # Every field and every ledger stream that differs is reported on its own, so one difference
+  # never stands for another.
+  defp session(head, x, y) do
+    fields =
+      for field <- [:received, :answer, :facts],
+          Map.get(x, field) !== Map.get(y, field),
+          do: head <> "  #{field}\n" <> leaves(Map.get(x, field), Map.get(y, field))
+
+    streams =
+      for actor <- Enum.sort(Enum.uniq(Map.keys(x.ledger) ++ Map.keys(y.ledger))),
+          Map.get(x.ledger, actor) !== Map.get(y.ledger, actor),
+          do: head <> stream(actor, Map.get(x.ledger, actor, []), Map.get(y.ledger, actor, []))
+
+    fields ++ streams
+  end
+
+  defp stream(actor, x, y) do
+    differing =
+      for {{p, q}, index} <- Enum.with_index(Enum.zip(x, y)), p !== q, do: index
+
+    first = List.first(differing) || min(length(x), length(y))
+
+    "  ledger of #{inspect(actor)}: #{length(x)} against #{length(y)} events, " <>
+      "#{length(differing)} aligned positions differ, first at #{first}\n" <>
+      leaves(Enum.at(x, first), Enum.at(y, first))
   end
 
   defp values(_label, a, b) when a === b, do: []
 
   defp values(label, a, b) do
-    index = Enum.find_index(Enum.zip(a, b), fn {x, y} -> x !== y end) || min(length(a), length(b))
+    differing =
+      for {{x, y}, index} <- Enum.with_index(Enum.zip(a, b)), x !== y, do: index
+
+    first = List.first(differing) || min(length(a), length(b))
 
     [
-      "DIFF #{label}\n  value #{index} (#{length(a)} against #{length(b)})\n" <>
-        leaves(Enum.at(a, index), Enum.at(b, index))
+      "DIFF #{label}\n  values: #{length(a)} against #{length(b)}, #{length(differing)} aligned differ, first at #{first}\n" <>
+        leaves(Enum.at(a, first), Enum.at(b, first))
     ]
   end
 
-  defp background(_label, a, b) when a === b, do: []
+  defp multiset(label, what, left, right) do
+    {a, b} = {Map.get(left, label, []), Map.get(right, label, [])}
 
-  defp background(label, a, b) do
-    {only_a, only_b} = {a -- b, b -- a}
+    if a === b do
+      []
+    else
+      {only_a, only_b} = {a -- b, b -- a}
 
-    [
-      "DIFF #{label}\n  arrivals no client sent: #{length(only_a)} only in the first run, " <>
-        "#{length(only_b)} only in the second\n" <>
-        "    first: #{inspect(Enum.take(only_a, 3), limit: 12, printable_limit: 80)}\n" <>
-        "    second: #{inspect(Enum.take(only_b, 3), limit: 12, printable_limit: 80)}"
-    ]
+      [
+        "DIFF #{label}\n  #{what}: #{length(only_a)} only in the first run, " <>
+          "#{length(only_b)} only in the second\n" <>
+          "    first: #{inspect(Enum.take(only_a, 3), limit: 12, printable_limit: 80)}\n" <>
+          "    second: #{inspect(Enum.take(only_b, 3), limit: 12, printable_limit: 80)}"
+      ]
+    end
   end
 
-  defp detail(a, b) when length(a) != length(b),
-    do: "  #{length(a)} sessions against #{length(b)}"
+  defp notes(_label, a, b) when a === b, do: []
 
-  defp detail(a, b) do
-    {x, y} = a |> Enum.zip(b) |> Enum.find(fn {x, y} -> x !== y end)
-    field = Enum.find([:received, :answer, :ledger, :facts], &(Map.get(x, &1) !== Map.get(y, &1)))
-    field(field, Map.get(x, field), Map.get(y, field))
-  end
-
-  defp field(:ledger, a, b) do
-    actor = Enum.find(Enum.uniq(Map.keys(a) ++ Map.keys(b)), &(Map.get(a, &1) !== Map.get(b, &1)))
-    {x, y} = {Map.get(a, actor, []), Map.get(b, actor, [])}
-    index = Enum.find_index(Enum.zip(x, y), fn {p, q} -> p !== q end) || min(length(x), length(y))
-
-    "  ledger of #{inspect(actor)} from position #{index} (#{length(x)} against #{length(y)})\n" <>
-      leaves(Enum.at(x, index), Enum.at(y, index))
-  end
-
-  defp field(field, a, b), do: "  #{field}\n" <> leaves(a, b)
+  defp notes(label, a, b),
+    do: ["DIFF #{label}\n  fixture notes\n" <> leaves(a, b)]
 
   defp leaves(a, b) do
-    a
-    |> paths(b, [])
-    |> Enum.take(6)
-    |> Enum.map_join("\n", fn {path, x, y} ->
-      "    at #{inspect(Enum.reverse(path), limit: 20)}\n" <>
-        "      first: #{inspect(x, limit: 30, printable_limit: 160)}\n" <>
-        "      second: #{inspect(y, limit: 30, printable_limit: 160)}"
-    end)
+    paths = paths(a, b, [])
+
+    shown =
+      paths
+      |> Enum.take(6)
+      |> Enum.map_join("\n", fn {path, x, y} ->
+        "    at #{inspect(Enum.reverse(path), limit: 20)}\n" <>
+          "      first: #{inspect(x, limit: 30, printable_limit: 160)}\n" <>
+          "      second: #{inspect(y, limit: 30, printable_limit: 160)}"
+      end)
+
+    if length(paths) > 6, do: shown <> "\n    and #{length(paths) - 6} more leaves", else: shown
   end
 
   defp paths(a, b, _path) when a === b, do: []
