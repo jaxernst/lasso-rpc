@@ -95,35 +95,39 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     end)
   end
 
-  for {name, observed, method, params, answer} <- [
-        {"method", %{unsupported_methods: ["eth_getCode"]}, "eth_getCode", [@address, "latest"],
-         "0x10"},
-        {"log range", %{limits: %{max_block_range: 10}}, "eth_getLogs",
-         [%{"fromBlock" => "0x1", "toBlock" => "0x65"}], []}
-      ] do
-    @observed observed
-    @method method
-    @params params
-    @answer answer
+  test "a probe-observed method refusal with no declaration still serves as a last resort" do
+    observed_last_resort(
+      %{unsupported_methods: ["eth_getCode"]},
+      "eth_getCode",
+      [
+        @address,
+        "latest"
+      ],
+      "0x10"
+    )
+  end
 
-    test "a probe-observed #{name} refusal with no declaration still serves as a last resort" do
-      world(~w(probed), %{}, fn tenant, %{"probed" => probed} = fleets ->
-        {:ok, provider} = ConfigStore.get_provider(tenant.profile, @chain_id, probed.name)
-        capabilities = CapabilityObservation.capture(@observed)
+  test "a probe-observed log range refusal with no declaration still serves as a last resort" do
+    observed_last_resort(%{limits: %{max_block_range: 10}}, "eth_getLogs", logs(100), [])
+  end
 
-        assert :ok =
-                 ConfigStore.update_provider_runtime(
-                   tenant.profile,
-                   @chain_id,
-                   probed.name,
-                   provider,
-                   %{provider | capabilities: capabilities}
-                 )
+  defp observed_last_resort(observed, method, params, answer) do
+    world(~w(probed), %{}, fn tenant, %{"probed" => probed} = fleets ->
+      {:ok, provider} = ConfigStore.get_provider(tenant.profile, @chain_id, probed.name)
+      capabilities = CapabilityObservation.capture(observed)
 
-        Fleet.script(probed, @method, [], {:answer, @answer})
-        assert {%{"result" => @answer}, ["probed"]} = call(tenant, fleets, @method, @params)
-      end)
-    end
+      assert :ok =
+               ConfigStore.update_provider_runtime(
+                 tenant.profile,
+                 @chain_id,
+                 probed.name,
+                 provider,
+                 %{provider | capabilities: capabilities}
+               )
+
+      Fleet.script(probed, method, [], {:answer, answer})
+      assert {%{"result" => ^answer}, ["probed"]} = call(tenant, fleets, method, params)
+    end)
   end
 
   defp world(names, providers, scenario) do
