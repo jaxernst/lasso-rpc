@@ -3,13 +3,13 @@
 # and the request pipeline's private choices through bridges, on the same generated inputs in
 # a build of BASE and in this checkout, and lists every result that differs.
 #
-#   scripts/leaf-parity [BASE]   BASE defaults to the revision the core was extracted from
+#   scripts/leaf-parity [BASE]   BASE defaults to the phase gate's base
 #
 # Results compare with ===, exceptions by type and message; a FunctionClauseError compares by
 # type alone, since a moved rule may raise it from a different function.
 set -euo pipefail
 cd "$(dirname "$0")/.."
-base=${1:-cba13f54a}
+base=${1:-549f3e034}
 root=$(pwd -P)
 out=$root/_build/leaf-parity
 mkdir -p "$out"

@@ -460,7 +460,7 @@ defmodule LassoCore.RequestStepTest do
     ])
   end
 
-  # request_pipeline.ex:1097-1143. Retirement precedes qualification, then
+  # 549f3e034:request_pipeline.ex:1097-1143. Retirement precedes qualification, then
   # breaker reporting, optional probe, projection, evidence and sibling marking.
   test "attempt qualification preserves the effect order and probe predicate" do
     for {ending, certainty, held, commands} <- [
@@ -685,7 +685,7 @@ defmodule LassoCore.RequestStepTest do
     end
   end
 
-  # request_pipeline.ex:1473-1618, 1937-1969 and approved ruling 1.
+  # 549f3e034:request_pipeline.ex:1473-1618, 1949-1981 and approved ruling 1.
   test "the settled attempt chooses a caller check, a retry, or the terminal decision" do
     input = state(:check_missing, %{attempt: attempt(@success, %{disposition: :ok})})
 
@@ -806,8 +806,10 @@ defmodule LassoCore.RequestStepTest do
     end
   end
 
-  # request_pipeline.ex:1724-1775. Dispatch exhaustion precedes the special
-  # predispatch case, while a mixed method-not-found error walks on.
+  # 549f3e034:request_pipeline.ex:1724-1779. Dispatch exhaustion precedes the special
+  # predispatch case, while a mixed method-not-found error walks on. A silent upstream cut off
+  # at the attempt deadline exhausts dispatch like any other recorded failure; the shell then
+  # answers with its timeout error at 1758-1761.
   test "fallback exhaustion preserves whether the failure was recorded" do
     input = state({:fallback, :plain}, %{attempt: attempt(@rpc_error)})
     transition(input, :fallback_none, [:check_mixed_not_found])
@@ -833,6 +835,13 @@ defmodule LassoCore.RequestStepTest do
     # A real predispatch commit normally releases its slot before this decision.
     transition(
       %{full | attempt: attempt(@predispatch)},
+      :fallback_none,
+      [{:fallback_ended, :recorded, :exhaust_dispatch}],
+      %{terminal_reason: :dispatch_budget_exhausted}
+    )
+
+    transition(
+      %{full | attempt: attempt(@deadline)},
       :fallback_none,
       [{:fallback_ended, :recorded, :exhaust_dispatch}],
       %{terminal_reason: :dispatch_budget_exhausted}
