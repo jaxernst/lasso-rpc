@@ -605,6 +605,10 @@ defmodule Lasso.Test.Differential.Encode do
        when key in [:raw_bytes, :raw_response] and is_binary(bytes),
        do: payload_bytes(bytes, session, names)
 
+  # A budget refusal's wait is read from the budget's clock; the budget grid checks it exactly.
+  defp field(:budget_refusals, refusals, session, names) when is_list(refusals),
+    do: refusals |> Enum.map(&clock_wait/1) |> encode(session, names)
+
   defp field(key, value, session, names) when key in @payload_fields,
     do: encode(value, session, %{names | scope: :payload})
 
@@ -634,6 +638,11 @@ defmodule Lasso.Test.Differential.Encode do
   defp wire_id(id, session, names), do: encode(id, session, names)
 
   # Response bytes are compared as the JSON they carry, when they carry JSON.
+  defp clock_wait(%{retry_after_ms: ms} = refusal) when is_integer(ms),
+    do: %{refusal | retry_after_ms: :clock_reading}
+
+  defp clock_wait(refusal), do: refusal
+
   defp payload_bytes(bytes, session, names) do
     case Jason.decode(bytes) do
       {:ok, decoded} ->

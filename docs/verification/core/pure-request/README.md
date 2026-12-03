@@ -77,12 +77,13 @@ same harness against each build under one external driver:
 scripts/differential build base <revision>
 scripts/differential build branch worktree
 scripts/differential manifest base base.manifest harness/test --include differential --exclude differential
-scripts/differential run base base.bin harness/test --include differential
+scripts/differential run base base0.bin harness/test --include differential
+scripts/differential run base base1.bin harness/test --include differential
 scripts/differential run branch branch.bin harness/test --include differential
 scripts/differential compare --manifest base.manifest \
   --left-build "$(scripts/differential identity base)" \
   --right-build "$(scripts/differential identity branch)" \
-  --summary shard.sum base.bin branch.bin
+  --summary shard.sum base0.bin base1.bin branch.bin
 scripts/differential gate shard.sum ...
 ```
 
@@ -123,7 +124,9 @@ compare it exactly; the age of an accepted head reads the wall clock, so it is d
 the leaf cases compare it exactly. Any value the encoder does not know fails the recording.
 
 Sessions within a test are matched by request identity: how the request was sent, its route,
-method, parameters and options. Each differing field and each differing ledger stream is
+method, parameters and options. Base is recorded twice. Where the two runs differ, base races,
+and the sessions of a request identity agree when they agree with either run; everywhere else
+the two runs are one requirement. Each differing field and each differing ledger stream is
 reported on its own. Client calls no session claimed, arrivals no request sent, and values a
 test records itself must match too. Each shard's summary records which tests reached each
 outcome in `test/support/differential/outcomes.ex`; the gate sums trace points and outcomes

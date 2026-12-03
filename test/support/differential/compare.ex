@@ -1,8 +1,13 @@
 defmodule Lasso.Test.Differential.Compare do
   @moduledoc """
-  Compares two recordings exactly.
+  Compares recordings exactly.
 
-      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A B
+      compare --manifest FILE --left-build ID --right-build ID [--self] [--summary FILE] A... B
+
+  Each `A` is a recording of the left build and `B` one of the right. With more than one `A`,
+  each request identity's sessions, and what a test recorded outside them, agree when they
+  agree with any of them: two runs of base that differ there show base racing, and the other
+  build must take one of base's outcomes.
 
   Each recording must come from the build named for its side, on the same port block, and
   must contain exactly the tests the manifest lists, each completed with the state the
@@ -24,7 +29,7 @@ defmodule Lasso.Test.Differential.Compare do
   alias Lasso.Test.Differential.Outcomes
 
   def main(args) do
-    {opts, [left_file, right_file]} =
+    {opts, files} =
       OptionParser.parse!(args,
         strict: [
           manifest: :string,
@@ -36,21 +41,23 @@ defmodule Lasso.Test.Differential.Compare do
       )
 
     manifest = opts |> Keyword.fetch!(:manifest) |> read()
-    {left, right} = {read(left_file), read(right_file)}
+    {left_files, [right_file]} = Enum.split(files, -1)
+    [left | _] = lefts = Enum.map(left_files, &read/1)
+    right = read(right_file)
 
     builds = {Keyword.fetch!(opts, :left_build), Keyword.fetch!(opts, :right_build)}
 
-    for {recording, which} <- [{left, "first"}, {right, "second"}],
+    for {recording, which} <- Enum.map(lefts, &{&1, "first"}) ++ [{right, "second"}],
         do: IO.puts("#{which}: build #{inspect(recording.build)}\n  #{summary(recording)}")
 
     failures =
-      build(left, elem(builds, 0), "first") ++
+      Enum.flat_map(lefts, &build(&1, elem(builds, 0), "first")) ++
         build(right, elem(builds, 1), "second") ++
         same_build(builds, Keyword.get(opts, :self, false)) ++
-        port_block(left, right) ++
-        tests(manifest, left, "first") ++
+        Enum.flat_map(lefts, &port_block(&1, right)) ++
+        Enum.flat_map(lefts, &tests(manifest, &1, "first")) ++
         tests(manifest, right, "second") ++
-        differences(left, right)
+        differences(lefts, right)
 
     for failure <- failures, do: IO.puts(failure <> "\n")
     IO.puts("#{length(failures)} differences")
@@ -126,45 +133,64 @@ defmodule Lasso.Test.Differential.Compare do
     "tests #{inspect(labels)}, #{silent} without a session\n  reached #{inspect(reached)}"
   end
 
-  defp differences(left, right) do
+  defp differences([left | _] = lefts, right) do
     (Map.keys(left.labels) ++ Map.keys(right.labels))
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.flat_map(fn label ->
-      values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
-        multiset(label, "arrivals no request sent", left.background, right.background) ++
-        multiset(label, "client calls no session claimed", left.unclaimed, right.unclaimed) ++
-        notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{})) ++
-        sessions(label, Map.get(left.sessions, label, []), Map.get(right.sessions, label, []))
+      any(lefts, &unmatched(&1, right, label)) ++
+        sessions(label, Enum.map(lefts, &Map.get(&1.sessions, label, [])), right.sessions[label])
     end)
   end
 
-  defp sessions(label, left, right) do
-    left = Enum.group_by(left, & &1.identity)
-    right = Enum.group_by(right, & &1.identity)
+  # What a test recorded outside its sessions.
+  defp unmatched(left, right, label) do
+    values(label, Map.get(left.values, label, []), Map.get(right.values, label, [])) ++
+      multiset(label, "arrivals no request sent", left.background, right.background) ++
+      multiset(label, "client calls no session claimed", left.unclaimed, right.unclaimed) ++
+      notes(label, Map.get(left.notes, label, %{}), Map.get(right.notes, label, %{}))
+  end
 
-    (Map.keys(left) ++ Map.keys(right))
+  # No differences when any left recording agrees; otherwise those against the first.
+  defp any(lefts, differences) do
+    found = Enum.map(lefts, differences)
+    if Enum.member?(found, []), do: [], else: hd(found)
+  end
+
+  # Sessions of one request identity agree when they agree with that identity's sessions in any
+  # left recording.
+  defp sessions(label, lefts, right) do
+    lefts = Enum.map(lefts, &Enum.group_by(&1, fn session -> session.identity end))
+    right = Enum.group_by(right || [], & &1.identity)
+
+    (Enum.flat_map(lefts, &Map.keys/1) ++ Map.keys(right))
     |> Enum.uniq()
     |> Enum.sort()
     |> Enum.flat_map(fn identity ->
-      a = left |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
-      b = right |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
-      head = "DIFF #{label}\n  request #{short(identity)}\n"
-
-      cond do
-        a === b ->
-          []
-
-        length(a) != length(b) ->
-          [head <> "  #{length(a)} sessions against #{length(b)}"]
-
-        true ->
-          a
-          |> Enum.zip(b)
-          |> Enum.with_index(1)
-          |> Enum.flat_map(fn {{x, y}, n} -> session(head <> "  session #{n}\n", x, y) end)
-      end
+      b = group(right, identity)
+      any(lefts, &requests(label, identity, group(&1, identity), b))
     end)
+  end
+
+  defp group(sessions, identity),
+    do: sessions |> Map.get(identity, []) |> Enum.map(&Map.delete(&1, :identity)) |> Enum.sort()
+
+  defp requests(label, identity, a, b) do
+    head = "DIFF #{label}\n  request #{short(identity)}\n"
+
+    cond do
+      a === b ->
+        []
+
+      length(a) != length(b) ->
+        [head <> "  #{length(a)} sessions against #{length(b)}"]
+
+      true ->
+        a
+        |> Enum.zip(b)
+        |> Enum.with_index(1)
+        |> Enum.flat_map(fn {{x, y}, n} -> session(head <> "  session #{n}\n", x, y) end)
+    end
   end
 
   # Every field and every ledger stream that differs is reported on its own, so one difference
