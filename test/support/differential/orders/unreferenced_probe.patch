@@ -1,0 +1,17 @@
+--- a/lib/lasso/providers/probe_coordinator.ex
++++ b/lib/lasso/providers/probe_coordinator.ex
+@@ -350,8 +350,14 @@
+ 
+   defp should_probe?(inst, now, state) do
+     effective_ms = effective_probe_interval_ms(state, inst.instance_id)
++
++    # Forced order for the trace differential: a profile's chain and its catalog references are
++    # published and retired one after the other, so a scheduled visit may find an instance no
++    # profile references yet or any longer. The visit always lands outside that span.
++    unreferenced? = ObservationPolicy.references(inst.instance_id, state.chain_id) == []
+ 
+     case {effective_ms, inst.last_probe_monotonic} do
++      _ when unreferenced? -> {false, nil}
+       {0, _last} -> {false, 0}
+       {_, nil} -> {true, effective_ms}
+       {interval, last} -> {now - last >= max(inst.current_backoff_ms, interval), interval}

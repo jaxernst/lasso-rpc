@@ -143,7 +143,7 @@ writer actually delaying a request. It prints the tests that reached each one.
 Base must agree with itself before a comparison means anything. The harness draws its
 unique values, fake upstream ports and request ids from per-test counters, so two runs of the
 same build see the same names. Where base truly races, a patch in
-`test/support/differential/orders/` forces one order in every build compared. There are four.
+`test/support/differential/orders/` forces one order in every build compared. There are six.
 `socket_channel.patch` opens a socket channel from the configured provider whichever reaches
 the transport registry first, the connect event or a routed lookup; otherwise the channel a
 socket head read captures carries one config or the other. `instance_ports.patch` leaves a fake upstream's port out of its instance identity, since the
@@ -157,6 +157,11 @@ its attempt options), the WebSocket send's authorization call and its timeout. S
 a silent upstream ends as a deadline on base either way, but each of those waits and the
 owner's timer still expire in the same millisecond, and whether the stopped request task
 released its lease first depends on which is handled first.
+`latency_rank.patch` gives every measured route the same mean latency, since local upstreams
+answer in noise-level times; a latency-ranked read then orders measured routes by its seeded
+draws alone. `unreferenced_probe.patch` keeps the probe scheduler from visiting an instance that
+no profile references, which happens only between the two writes that publish or retire a
+profile.
 
 The other races the self-compare found never reach the machine as two orders of one request's
 observations: each changes what the shell reads before it answers the machine, or what the
@@ -171,6 +176,8 @@ a red gate.
 | A subscription's replay after resubscribing reads the head HTTP serves, and the chain may move before or after it asks | subscription recovery | the chain moves only once the replay has asked |
 | A replayed answer restores a request id carrying a runtime-wide counter, so the response's result offset shifts when the counter gains a digit | recorder | both: the offset is read as whether it points at the result |
 | A latency-ranked read offers an unmeasured upstream a background hedge, and whether the hedge's latency is recorded before the next read decides where that read ranks it | selection | each latency-ranked read waits 300 ms, after its hedge finishes |
+| A latency-ranked read weighs measured routes by their mean latency, and two local upstreams' means differ by noise | selection | every measured route weighs the same; seeded draws order them |
+| The probe scheduler's visit can fall between the two writes that publish or retire a profile, when the instance has no references and takes the default interval | probe scheduler | the visit lands outside that span |
 
 `harness/test/support/differential_scenarios_test.exs` adds seeded scenarios (`--include
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public
