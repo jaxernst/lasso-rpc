@@ -77,6 +77,13 @@ defmodule LassoCore.SecondShellTest do
       assert run.handed_off == [{"c", 1}]
     end
 
+    test "a half-open circuit busy with its probe passes its route over as an open circuit" do
+      run = walk(%{"a" => upstream(breaker: {:rejected, :half_open_busy})})
+
+      assert run.answer == {:bounded, :exhausted}
+      assert run.request.terminal_reason == :circuit_open
+    end
+
     test "a source whose every route fails ends exhausted with the last error" do
       run =
         walk(%{

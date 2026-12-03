@@ -9,7 +9,9 @@ defmodule Lasso.Test.Differential.Replay do
     * returns anything else, or raises, when run again on the same state and observation;
     * is given a state other than the one the request's previous step returned, which means
       the shell edited the machine's state. A session may run further requests of its own, such
-      as a sent transaction's lookups; each starts at a `{:method, _}` observation;
+      as a sent transaction's lookups; each starts at a `{:method, _}` observation. An attempt
+      and what follows it still run outside the machine, so the step after a `:send` command
+      starts from the state they leave;
     * is given an observation, or returns a command, outside the machine's declared
       `observation` and `command` types;
     * is given or returns a state holding a process, port, reference, function or struct.
@@ -48,11 +50,14 @@ defmodule Lasso.Test.Differential.Replay do
       |> Enum.with_index(1)
       |> Enum.flat_map_reduce(:none, fn {{state, observation, next, commands}, n}, previous ->
         previous = if match?({:method, _}, observation), do: :none, else: previous
-        {step(n, state, observation, next, commands, previous, types), {:some, next}}
+        {step(n, state, observation, next, commands, previous, types), continued(next, commands)}
       end)
 
     problems
   end
+
+  defp continued(_next, [:send]), do: :none
+  defp continued(next, _commands), do: {:some, next}
 
   defp step(n, state, observation, next, commands, previous, types) do
     replayed =
