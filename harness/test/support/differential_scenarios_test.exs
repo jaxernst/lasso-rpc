@@ -42,6 +42,31 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
       timeout_ms: 20,
       slow_writer: nil,
       actions: [[{:answer, "0x10"}], [{:answer, "0x10"}]]
+    },
+    # An abandoned send under the claim audit, with the audit mode restored once the server
+    # finishes and, in the other order, before the client closes.
+    "an abandoned send read under the claim audit" => %{
+      kind: :raw,
+      client: :ws_abandoned,
+      claim_audit: :on,
+      timeout_ms: 600,
+      slow_writer: nil,
+      actions: [
+        [{:error, -32_000, "internal error"}],
+        [{:answer, "0x" <> String.duplicate("ab", 32)}]
+      ]
+    },
+    "an abandoned send whose closure is read after the claim audit is switched off" => %{
+      kind: :raw,
+      client: :ws_abandoned,
+      claim_audit: :on,
+      restore_audit: :before_close,
+      timeout_ms: 600,
+      slow_writer: nil,
+      actions: [
+        [{:error, -32_000, "internal error"}],
+        [{:answer, "0x" <> String.duplicate("ab", 32)}]
+      ]
     }
   }
 
@@ -49,19 +74,22 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
     test name do
       fixed = unquote(Macro.escape(fixed))
 
-      Scenario.run(%{
+      %{
         seed: unquote(name),
         kind: fixed.kind,
-        client: :http,
+        client: Map.get(fixed, :client, :http),
         timeout_ms: fixed.timeout_ms,
         head_policy: "off",
-        claim_audit: :off,
+        claim_audit: Map.get(fixed, :claim_audit, :off),
+        restore_audit: Map.get(fixed, :restore_audit, :after_settlement),
         slow_writer: fixed.slow_writer,
         upstreams:
           for {actions, index} <- Enum.with_index(fixed.actions, 1) do
             %{name: "up#{index}", actions: actions, lookup: {:answer, nil}}
           end
-      })
+      }
+      |> Scenario.held_for_abandonment()
+      |> Scenario.run()
     end
   end
 end

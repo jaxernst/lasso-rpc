@@ -7,7 +7,9 @@ defmodule Lasso.Test.Differential.Scenario do
   request's method kind and deadline, how the client sends it, the chain's head policy, the
   claim audit mode, and whether an observation writer is slowed. Slow answers either land
   well inside their attempt or well past the whole request, so a scenario's outcome does not
-  hinge on scheduler timing.
+  hinge on scheduler timing. A protected head request runs under the local head policy and
+  meets fresh, stale and lower heads; a numeric block read follows the client's read of the
+  head that names the block, and meets upstreams that answer it with null.
 
   Every upstream's WebSocket is connected, and its channels opened, before the request is sent,
   so the request's candidates and the configuration its channels carry never depend on how far
@@ -17,10 +19,17 @@ defmodule Lasso.Test.Differential.Scenario do
   deadline and the client closes its socket once that upstream has it. An upstream may close
   its WebSocket on a read; reads send no later lookup, so the reconnect schedule decides
   nothing a scenario records.
+
+  The claim audit mode and method timeout a scenario sets are restored only once the server
+  has finished the client's request, which its terminal telemetry marks, so every decision
+  the request makes reads the scenario's settings. A scenario may instead restore the audit
+  mode on purpose before an abandoning client closes (`restore_audit: :before_close`), so
+  the request's handling of the closure reads the mode the test runs under; both orders are
+  pinned that way rather than left to the scheduler.
   """
 
   alias Lasso.Test.Differential.Recorder
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @signed "0x02f86c827a6980843b9aca00843b9aca0082520894" <>
             String.duplicate("11", 20) <>
@@ -28,8 +37,9 @@ defmodule Lasso.Test.Differential.Scenario do
   @hash "0x" <> String.duplicate("ab", 32)
   @address "0x1111111111111111111111111111111111111111"
 
-  @kinds [:read, :call, :logs, :unknown, :raw, :raw_sync, :bundle, :once]
-  @reads [:read, :call, :logs, :unknown]
+  @kinds [:read, :call, :logs, :unknown, :raw, :raw_sync, :bundle, :once, :head, :recovery]
+  @reads [:read, :call, :logs, :unknown, :head, :recovery]
+  @height 10_000
 
   @slow_events [
     [:lasso, :rpc, :claim_audit, :census],
@@ -49,7 +59,7 @@ defmodule Lasso.Test.Differential.Scenario do
       kind: kind,
       client: client,
       timeout_ms: timeout,
-      head_policy: pick(["off", "off", "local"]),
+      head_policy: if(kind == :head, do: "local", else: pick(["off", "off", "local"])),
       claim_audit: pick([:off, :off, :on]),
       slow_writer: pick([nil, nil, {pick(@slow_events), pick([50, timeout + 200])}]),
       upstreams:
@@ -64,12 +74,13 @@ defmodule Lasso.Test.Differential.Scenario do
     |> held_for_abandonment()
   end
 
-  defp held_for_abandonment(%{client: :ws_abandoned, upstreams: [first | rest]} = scenario) do
+  @doc "Makes an abandoning client's first upstream hold the request past its deadline."
+  def held_for_abandonment(%{client: :ws_abandoned, upstreams: [first | rest]} = scenario) do
     held = {:slow, scenario.timeout_ms + 400, {:answer, answer(scenario.kind)}}
     %{scenario | upstreams: [%{first | actions: [held | first.actions]} | rest]}
   end
 
-  defp held_for_abandonment(scenario), do: scenario
+  def held_for_abandonment(scenario), do: scenario
 
   defp pick(list), do: Enum.random(list)
 
@@ -97,11 +108,21 @@ defmodule Lasso.Test.Differential.Scenario do
         {:status, 200, [], "not json"},
         {:slow, 40, {:answer, answer(kind)}},
         {:slow, timeout + 400, {:answer, answer(kind)}}
-      ] ++ disconnect
+      ] ++ disconnect ++ particular(kind)
     )
   end
 
+  # A protected head request also meets a stale head and a lower one; a block read also meets
+  # more upstreams that lack the block the client was told about.
+  defp particular(:head),
+    do: [{:answer, {:header, @height, :stale}}, {:answer, {:header, @height - 1, :fresh}}]
+
+  defp particular(:recovery), do: [{:answer, nil}, {:answer, nil}]
+  defp particular(_kind), do: []
+
   defp answer(:logs), do: [%{"blockNumber" => "0x5"}]
+  defp answer(:head), do: {:header, @height, :fresh}
+  defp answer(:recovery), do: {:header, @height, :fresh}
   defp answer(kind) when kind in [:raw, :raw_sync, :bundle, :once], do: @hash
   defp answer(_kind), do: "0x10"
 
@@ -113,6 +134,8 @@ defmodule Lasso.Test.Differential.Scenario do
   def request(%{kind: :raw_sync}), do: {"eth_sendRawTransactionSync", [@signed]}
   def request(%{kind: :bundle}), do: {"eth_sendBundle", [%{"txs" => [@signed]}]}
   def request(%{kind: :once}), do: {"lasso_fixtureSubmit", [@signed]}
+  def request(%{kind: :head}), do: {"eth_getBlockByNumber", ["latest", false]}
+  def request(%{kind: :recovery}), do: {"eth_getBlockByNumber", [hex(@height), false]}
 
   @doc "Runs one scenario against the live application and waits until its upstreams are quiet."
   def run(scenario) do
@@ -126,8 +149,10 @@ defmodule Lasso.Test.Differential.Scenario do
           fleet,
           method,
           Enum.map(upstream.actions, &scripted(&1, fleet, releasers)),
-          {:answer, answer(scenario.kind)}
+          scripted({:answer, answer(scenario.kind)}, fleet, releasers)
         )
+
+        Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(@height)})
 
         Fleet.script(fleet, "eth_getTransactionByHash", [], upstream.lookup)
       end
@@ -140,9 +165,10 @@ defmodule Lasso.Test.Differential.Scenario do
 
       try do
         Enum.each(fleets, &Tenant.connected!(tenant, &1))
+        told_head(scenario, tenant)
 
-        with_environment(scenario, method, tenant, fn ->
-          send_request(scenario.client, tenant, hd(fleets), method, params)
+        with_environment(scenario, method, tenant, fn restore_audit ->
+          send_request(scenario, tenant, hd(fleets), {method, params}, restore_audit)
         end)
 
         await_releasers(releasers)
@@ -155,10 +181,17 @@ defmodule Lasso.Test.Differential.Scenario do
     end
   end
 
-  defp send_request(:http, tenant, _first, method, params),
+  # A block read follows the client's read of the head that names the block, so the route that
+  # told it is known when an upstream answers null.
+  defp told_head(%{kind: :recovery}, tenant),
+    do: Rpc.call(Tenant.credentials(tenant), "eth_blockNumber", [])
+
+  defp told_head(_scenario, _tenant), do: :ok
+
+  defp send_request(%{client: :http}, tenant, _first, {method, params}, _restore_audit),
     do: Rpc.call(Tenant.credentials(tenant), method, params)
 
-  defp send_request(:ws, tenant, _first, method, params) do
+  defp send_request(%{client: :ws}, tenant, _first, {method, params}, _restore_audit) do
     wire = wire!(tenant)
 
     try do
@@ -169,7 +202,8 @@ defmodule Lasso.Test.Differential.Scenario do
     end
   end
 
-  defp send_request(:ws_abandoned, tenant, first, method, params) do
+  defp send_request(%{client: :ws_abandoned} = scenario, tenant, first, request, restore_audit) do
+    {method, params} = request
     wire = wire!(tenant)
     flush_arrivals()
     Rpc.send!(wire, method, params)
@@ -181,6 +215,7 @@ defmodule Lasso.Test.Differential.Scenario do
       5_000 -> raise "the first upstream never received #{method}"
     end
 
+    if Map.get(scenario, :restore_audit) == :before_close, do: restore_audit.()
     Rpc.close!(wire)
     Recorder.received(1, :abandoned)
   end
@@ -217,7 +252,7 @@ defmodule Lasso.Test.Differential.Scenario do
        releaser =
          spawn(fn ->
            Process.sleep(delay)
-           Fleet.release(fleet, token, action)
+           Fleet.release(fleet, token, block(action))
          end)
 
        :ets.insert(releasers, {:releaser, releaser})
@@ -225,7 +260,29 @@ defmodule Lasso.Test.Differential.Scenario do
      end}
   end
 
+  defp scripted({:answer, {:header, _height, _age}} = action, _fleet, _releasers),
+    do: {:respond, fn _request -> block(action) end}
+
   defp scripted(action, _fleet, _releasers), do: action
+
+  # A block header is stamped when it is served, so a fresh one is within any head age limit
+  # and a stale one, from the first second of the epoch, past every one.
+  defp block({:answer, {:header, height, age}}) do
+    timestamp = if age == :fresh, do: Fleet.block_timestamp(), else: "0x1"
+
+    {:answer,
+     %{
+       "number" => hex(height),
+       "hash" => "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "0"),
+       "parentHash" => "0x" <> String.pad_leading(Integer.to_string(height - 1, 16), 64, "0"),
+       "timestamp" => timestamp,
+       "transactions" => []
+     }}
+  end
+
+  defp block(action), do: action
+
+  defp hex(n), do: "0x" <> String.downcase(Integer.to_string(n, 16))
 
   defp await_releasers(releasers) do
     for {:releaser, pid} <- :ets.lookup(releasers, :releaser) do
@@ -245,10 +302,18 @@ defmodule Lasso.Test.Differential.Scenario do
     Application.put_env(:lasso, :claim_audit_mode, scenario.claim_audit)
     Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, scenario.timeout_ms))
     handler = attach_slow_writer(scenario.slow_writer, tenant.profile)
+    terminal = Settle.listen([:lasso, :rpc, :request, :terminal])
 
     try do
-      fun.()
+      fun.(fn -> Application.put_env(:lasso, :claim_audit_mode, claim_audit) end)
+
+      Settle.event(
+        terminal,
+        &(&1.profile == tenant.profile and &1.method == method and &1.request_origin == :client),
+        2 * scenario.timeout_ms + 5_000
+      )
     after
+      Settle.unlisten(terminal)
       if handler, do: :telemetry.detach(handler)
       Application.put_env(:lasso, :method_timeouts, timeouts)
       Application.put_env(:lasso, :claim_audit_mode, claim_audit)
@@ -266,8 +331,8 @@ defmodule Lasso.Test.Differential.Scenario do
   @doc false
   def slow_writer(event, _measurements, metadata, {profile, delay}) do
     if Map.get(metadata, :profile) in [profile, nil] do
-      Recorder.note({:slowed, event})
       Process.sleep(delay)
+      Recorder.note({:slowed, event})
     end
   end
 end
