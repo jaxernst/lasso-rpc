@@ -76,36 +76,62 @@ same harness against each build under one external driver:
 ```bash
 scripts/differential build base <revision>
 scripts/differential build branch worktree
+scripts/differential manifest base base.manifest harness/test --include differential --exclude differential
 scripts/differential run base base.bin harness/test --include differential
 scripts/differential run branch branch.bin harness/test --include differential
-scripts/differential compare --coverage base.bin branch.bin
+scripts/differential compare --manifest base.manifest \
+  --left-build "$(scripts/differential identity base)" \
+  --right-build "$(scripts/differential identity branch)" \
+  --summary shard.sum base.bin branch.bin
+scripts/differential gate shard.sum ...
 ```
 
+A build's identity is its revision and a digest of everything it was built from: the
+application sources, the test support, the harness and every dependency's compiled modules.
+`identity` recomputes the digest, so a build changed after it was made has no identity, and a
+recording names the identity it was made from. The manifest lists the tests a recording must
+hold from the test files themselves, with the configured seed range, and the comparison fails
+when a test is missing, extra, or did not end as expected. A build compared with itself needs
+`--self`, which measures how far a build agrees with itself.
+
 The recorder (`test/support/differential/recorder.ex`) watches the build with Erlang call
-tracing and changes none of its code. For each client request it keeps:
+tracing and changes none of its code. For each request, whether a client, a system caller or
+the test itself sent it, it keeps:
 
 - what the caller actually received, from the test's own HTTP or WebSocket client, or that
   the caller abandoned it;
 - what the pipeline returned;
 - every physical arrival at a fake upstream with its parameters and what the upstream was
   scripted to do;
-- every observation writer's arguments, every telemetry event under `[:lasso | _]`, and every
-  capacity lease's grant, transfer and release, named by the order the request acquired it;
+- every observation writer's arguments, what the sibling marker and the local head check
+  returned, every learned-knowledge decision, every committed attempt context, every
+  telemetry event under `[:lasso | _]`, and every capacity lease's grant, transfer and
+  release, the lease named by the order the request acquired it together with the server and
+  shard that admitted it;
 - one stream per process taking part in the request, each in the runtime's strictly
   monotonic order, the arrivals as their own stream, and for each lease release the number
   of the request's arrivals before it.
 
-Arrivals no client request sent, such as probes and head polls, are kept per test. Values
-are compared with `===`. Readings of a clock are dropped by field name; runtime counters and
-opaque tokens are named by first appearance within the request; identifiers a fixture
-creates are named by the fixture. Any value the encoder does not know fails the recording.
-Sessions within a test are matched by request identity: how the client sent it, its route,
-method, parameters and options. Every trace point must fire in each recording, every test
-must have the same result in both, and with `--coverage` each recording must reach the
-scenario minimums in `test/support/differential/compare.ex`: recovery decisions,
-head-policy requests, claim-peer settlements, once-only sends classified by signed bytes,
-caller abandonment, WebSocket disconnects, and each slowed writer actually delaying a
-request. Each run prints those counts.
+Values are encoded by where they sit. Inside the runtime's own records, readings of a clock
+are dropped by field name, and runtime counters and opaque tokens are named by first
+appearance within the request. What crosses the wire (parameters, results, bodies, raw bytes
+and error data) is kept as it is: raw bytes are decoded as JSON, and only a request id and the
+retry advice Lasso computes from its own clock inside error data are named. Three projections
+are narrower than the value, and each has an exact check elsewhere: circuit epochs are unique
+integers, so they are named per request; the clock retry advice is masked, and the leaf cases
+compare it exactly; the age of an accepted head reads the wall clock, so it is dropped, and
+the leaf cases compare it exactly. Any value the encoder does not know fails the recording.
+
+Sessions within a test are matched by request identity: how the request was sent, its route,
+method, parameters and options. Each differing field and each differing ledger stream is
+reported on its own. Client calls no session claimed, arrivals no request sent, and values a
+test records itself must match too. Each shard's summary records which tests reached each
+outcome in `test/support/differential/outcomes.ex`; the gate sums trace points and outcomes
+across shards and fails unless each side reached every one: recovery started, replaced and
+declined, a protected head accepted and refused, claim audits served, retained and ended
+locally, once-only sends classified by signed bytes, caller abandonment, WebSocket
+disconnects, transaction lookups found and not found, a stale hedge sent, and each slowed
+writer actually delaying a request. It prints the tests that reached each one.
 
 Base must agree with itself before a comparison means anything. The harness draws its
 unique values, fake upstream ports and request ids from per-test counters, so two runs of the
@@ -122,9 +148,12 @@ makes that the base behaviour, and the patch is deleted once it is merged here.
 differential`, seeds from `LASSO_DIFF_SEEDS`, for example `1-2000`), sent through the public
 HTTP and WebSocket endpoints: two to five upstreams with a random mix of answers, errors,
 statuses, malformed bodies, slow answers and disconnects, across plain reads, calls, log
-reads, unknown methods, raw and synchronous raw transactions, bundles and once-only methods,
-with head policy and claim audit on or off, a caller that may abandon its request, and
-optionally one observation writer slowed. `differential_budget_grid_test.exs` evaluates the
+reads, unknown methods, raw and synchronous raw transactions, bundles, once-only methods,
+protected head requests and numeric block reads that may need recovery, with head policy and
+claim audit on or off, a caller that may abandon its request, and optionally one observation
+writer slowed. The claim audit mode and method timeout a scenario sets hold until the server
+reports the client's request finished; fixed scenarios pin both orders of restoring the audit
+mode around an abandoning caller's closure. `differential_budget_grid_test.exs` evaluates the
 budget's clock rules on a fixed grid of readings, because a real run cannot give two builds
 the same clock readings.
 
