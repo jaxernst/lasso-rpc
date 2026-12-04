@@ -1,4 +1,4 @@
-defmodule LassoCore.Recovery do
+defmodule LassoCore.Request.Recovery do
   @moduledoc """
   One extra send for a client's missing numeric block, authorized only by fresh evidence of
   the block on another physical instance in the current phase scope.

@@ -1,9 +1,9 @@
-%% LassoCore.Claim: each term after the first is {Function, Args, Result}, where Result is
+%% LassoCore.Request.Claim: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
 %% the calls the shell made into this core on generated inputs at 448788654, kept only from
 %% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
 %% every mutant the full recording kills. The results are this core's, not read from main.
-{module,'Elixir.LassoCore.Claim'}.
+{module,'Elixir.LassoCore.Request.Claim'}.
 {assess,[application_error,
          {some,{code,provider_error}},
          -32700,replay_safe,true,false],

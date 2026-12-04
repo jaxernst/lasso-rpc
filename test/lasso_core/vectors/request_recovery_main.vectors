@@ -1,9 +1,9 @@
-%% LassoCore.Recovery: each term after the first is {Function, Args, Result}, where Result is
+%% LassoCore.Request.Recovery: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Missing answers and recovery decisions across head
 %% evidence on the answering route, a sibling transport and two peers, with results from main's
 %% NullRecovery and MissingBlock at fe712f3f1. Main holds routes in a set; the expected lists
 %% keep observation order. Chosen to kill every mutant those cases kill.
-{module,'Elixir.LassoCore.Recovery'}.
+{module,'Elixir.LassoCore.Request.Recovery'}.
 {assess,[client,false,false,success,<<"eth_getLogs">>,{some,10},true,none],
         {ok,ordinary}}.
 {assess,[client,false,false,success,<<"eth_getLogs">>,none,true,none],

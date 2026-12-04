@@ -17,18 +17,10 @@ defmodule LassoCore.SecondShellTest do
   use ExUnit.Case, async: true
 
   require LassoCore.Ending
-  require LassoCore.Recovery
+  require LassoCore.Request.Recovery
 
-  alias LassoCore.{
-    Budget,
-    Claim,
-    Confirmation,
-    Ending,
-    Head,
-    Rank,
-    Recovery,
-    Request
-  }
+  alias LassoCore.{Budget, Ending, Head, Rank, Request}
+  alias LassoCore.Request.{Claim, Confirmation, Recovery}
 
   @timeout_ms 1_000
   @step_us 1_000

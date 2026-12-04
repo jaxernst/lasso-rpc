@@ -1,4 +1,4 @@
-defmodule LassoCore.Confirmation do
+defmodule LassoCore.Request.Confirmation do
   @moduledoc """
   What a raw transaction send that ended in an error tells its caller. A send no upstream
   received gets a hint only. Once an earlier send may have broadcast the transaction, the

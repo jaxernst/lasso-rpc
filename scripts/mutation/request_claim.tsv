@@ -1,4 +1,4 @@
-# Mutants of lib/lasso_core/claim.ex that survive the core tests and vectors, by id, status and reason.
+# Mutants of lib/lasso_core/request/claim.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
 a865fe2ee62a	survived	equivalent: execution_revert is not among the claim categories, so the clauses cannot overlap

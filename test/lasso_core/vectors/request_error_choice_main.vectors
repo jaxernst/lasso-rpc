@@ -1,9 +1,9 @@
-%% LassoCore.ErrorChoice: each term after the first is {Function, Args, Result}, where Result
+%% LassoCore.Request.ErrorChoice: each term after the first is {Function, Args, Result}, where Result
 %% is {ok, Value} or {raise, Class, Reason}. Exhaustion, dispatch-limit and profile errors,
 %% method-not-found settlement, no-candidate answers, recovery waits and request endings, with
 %% results from main at fe712f3f1: the decisions in RequestPipeline followed as written. Chosen
 %% to kill every mutant those cases kill.
-{module,'Elixir.LassoCore.ErrorChoice'}.
+{module,'Elixir.LassoCore.Request.ErrorChoice'}.
 {dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
                         head_policy_error => none,last_attempt_error => none,
                         last_attempt => none,'budget_only?' => true,

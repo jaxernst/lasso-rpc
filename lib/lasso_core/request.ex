@@ -9,7 +9,8 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.{Budget, ErrorChoice, Recovery}
+  alias LassoCore.Budget
+  alias LassoCore.Request.{ErrorChoice, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 

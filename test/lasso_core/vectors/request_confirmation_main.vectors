@@ -1,8 +1,8 @@
-%% LassoCore.Confirmation: each term after the first is {Function, Args, Result}, where Result
+%% LassoCore.Request.Confirmation: each term after the first is {Function, Args, Result}, where Result
 %% is {ok, Value} or {raise, Class, Reason}. Send paths, possible broadcasts, lookup routes,
 %% lookup answers and verdicts, with results from main at fe712f3f1: the decisions in
 %% TransactionConfirmation followed as written. Chosen to kill every mutant those cases kill.
-{module,'Elixir.LassoCore.Confirmation'}.
+{module,'Elixir.LassoCore.Request.Confirmation'}.
 {path,[ok,send_raw,broadcast,none,captured],{ok,pass}}.
 {path,[{error,provider_error},send_raw,broadcast,none,uncaptured],
       {ok,confirm}}.

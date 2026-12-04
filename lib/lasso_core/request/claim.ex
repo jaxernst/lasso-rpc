@@ -1,4 +1,4 @@
-defmodule LassoCore.Claim do
+defmodule LassoCore.Request.Claim do
   @moduledoc """
   Request-local policy for auditing an upstream request-fault claim.
 

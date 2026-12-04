@@ -1,8 +1,8 @@
-%% LassoCore.Claim: each term after the first is {Function, Args, Result}, read from main
+%% LassoCore.Request.Claim: each term after the first is {Function, Args, Result}, read from main
 %% c37a86cfd lib/lasso/core/support/claim_audit.ex. Mode: mode/1 (48-53). Vendor relation:
 %% 196-205. Attempt kind and peer result: attempt_kind/1 (356-360) and 105-108, over the
 %% terminals of execution_fact/terminals.ex. Settlement: 244-275.
-{module,'Elixir.LassoCore.Claim'}.
+{module,'Elixir.LassoCore.Request.Claim'}.
 {mode,[on],{ok,on}}.
 {mode,[off],{ok,off}}.
 {mode,[shadow],{ok,off}}.

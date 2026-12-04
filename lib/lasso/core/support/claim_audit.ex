@@ -17,7 +17,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
-  alias LassoCore.Claim
+  alias LassoCore.Request.Claim
 
   defmodule State do
     @moduledoc false

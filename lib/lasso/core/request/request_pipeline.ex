@@ -61,9 +61,10 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Analysis, Attempt, Budget, Ending, ErrorChoice, Request}
+  alias LassoCore.{Analysis, Attempt, Budget, Ending, Request}
+  alias LassoCore.Request.ErrorChoice
 
-  require LassoCore.ErrorChoice
+  require LassoCore.Request.ErrorChoice
 
   # Type definitions
   @type chain_id :: pos_integer()
@@ -2149,7 +2150,8 @@ defmodule Lasso.RPC.RequestPipeline do
   # said so and the context still holds the latest rejection whole. That rejection is then
   # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
   # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
-  # diagnostic summary, never becomes the answer. The choice is `LassoCore.ErrorChoice`'s.
+  # diagnostic summary, never becomes the answer. The choice is
+  # `LassoCore.Request.ErrorChoice`'s.
   defp errors(%RequestContext{request: %{budget: budget, attempted_channels: attempts}} = ctx) do
     %{
       budget_only?: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx),

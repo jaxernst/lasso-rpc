@@ -8,9 +8,9 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.{RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
-  alias LassoCore.Recovery
+  alias LassoCore.Request.Recovery
 
-  require LassoCore.Recovery
+  require LassoCore.Request.Recovery
 
   @doc "Whether a validated numeric answer needs head evidence for its missing-block decision."
   @spec candidate?(term(), term()) :: boolean()

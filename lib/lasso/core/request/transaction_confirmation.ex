@@ -8,7 +8,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{AttemptTerminal, RequestContext, Selection}
   alias Lasso.RPC.Response.Success
-  alias LassoCore.Confirmation
+  alias LassoCore.Request.Confirmation
 
   @doc "Confirms the send outcome and attaches the send's route metadata to errors."
   @spec confirm(
