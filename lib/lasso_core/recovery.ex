@@ -68,8 +68,6 @@ defmodule LassoCore.Recovery do
   def missing(:success, "eth_getLogs", {:some, height}, true, {:some, {head, route}}),
     do: gap_routes(head, route, height) != []
 
-  def missing(:success, "eth_getLogs", _height, _checked?, {:some, _head}), do: false
-
   def missing(:success, method, _height, checked?, _head) when method in @null_methods,
     do: checked?
 
