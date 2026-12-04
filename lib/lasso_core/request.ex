@@ -1194,16 +1194,12 @@ defmodule LassoCore.Request do
 
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
   defp answers?({:read_clock, _purpose}, _observation), do: false
-  defp answers?(awaiting, observation), do: member?(tag(observation), expects(awaiting))
+  # An observation's tag is the observation itself when it is a bare atom, else its first element.
+  defp answers?(awaiting, observation)
+       when observation in [:head_initialized, :rest_ordered, :fallback_none],
+       do: :lists.member(observation, expects(awaiting))
 
-  defp tag(:head_initialized), do: :head_initialized
-  defp tag(:rest_ordered), do: :rest_ordered
-  defp tag(:fallback_none), do: :fallback_none
-  defp tag(observation), do: elem(observation, 0)
-
-  defp member?(_tag, []), do: false
-  defp member?(tag, [tag | _tags]), do: true
-  defp member?(tag, [_other | tags]), do: member?(tag, tags)
+  defp answers?(awaiting, observation), do: :lists.member(elem(observation, 0), expects(awaiting))
 
   # The observations that answer each command, by tag. The first observation of a request, or
   # of a fallback phase's selection, answers the start of that phase.

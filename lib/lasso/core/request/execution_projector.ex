@@ -49,8 +49,16 @@ defmodule Lasso.RPC.ExecutionProjector do
   defp unsupported(version),
     do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")
 
-  defp from_record(record),
-    do: struct!(__MODULE__, Projection.projection(record))
+  defp from_record(record) do
+    %__MODULE__{
+      version: Projection.projection(record, :version),
+      fallback_eligible: Projection.projection(record, :fallback_eligible),
+      recommended_action: Projection.projection(record, :recommended_action),
+      breaker_effect: Projection.projection(record, :breaker_effect),
+      evidence_qualification: Projection.projection(record, :evidence_qualification),
+      diagnostic: Projection.projection(record, :diagnostic)
+    }
+  end
 
   defp to_record(%__MODULE__{} = projection) do
     Projection.projection(
