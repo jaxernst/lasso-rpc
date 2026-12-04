@@ -1,0 +1,29 @@
+%% LassoCore.Attempt.Http: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. HTTP statuses at each class boundary and answers
+%% whose lease could not be kept, with results from main at fe712f3f1: the Finch adapter's
+%% status handling and the HTTP transport's lease releases followed as written. Chosen to kill
+%% every mutant those cases kill.
+{module,'Elixir.LassoCore.Attempt.Http'}.
+{status,"Ç",{ok,check_body}}.
+{status,"È",{ok,success}}.
+{status,[299],{ok,success}}.
+{status,[300],{ok,check_body}}.
+{status,[402],{ok,rate_limited}}.
+{status,[429],{ok,rate_limited}}.
+{failed_status,[408],{ok,server_error}}.
+{failed_status,[499],{ok,client_error}}.
+{failed_status,[500],{ok,server_error}}.
+{refused_answer,
+    [success,0],
+    {ok,{handoff_failed,
+            {terminal,response,
+                #{error_category => local_capacity_rejection,
+                  error_code => -32005,io_duration_us => 0,
+                  response_kind => error}}}}}.
+{refused_answer,
+    [error,0],
+    {ok,{retention_refused,
+            {terminal,response,
+                #{error_category => local_capacity_rejection,
+                  error_code => -32005,io_duration_us => 0,
+                  response_kind => error}}}}}.

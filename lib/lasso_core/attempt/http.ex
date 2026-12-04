@@ -16,7 +16,7 @@ defmodule LassoCore.Attempt.Http do
   """
   @spec status(integer()) :: :rate_limited | :success | :check_body
   def status(status) when status in [402, 429], do: :rate_limited
-  def status(status) when is_integer(status) and status >= 200 and status <= 299, do: :success
+  def status(status) when status >= 200 and status <= 299, do: :success
   def status(_status), do: :check_body
 
   @doc """
