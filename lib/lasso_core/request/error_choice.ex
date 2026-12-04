@@ -1,4 +1,4 @@
-defmodule LassoCore.ErrorChoice do
+defmodule LassoCore.Request.ErrorChoice do
   @moduledoc """
   Which error a request answers with when it does not answer with an upstream success, and
   which request ending that answer records.
@@ -43,7 +43,20 @@ defmodule LassoCore.ErrorChoice do
           | {:last_attempt_summary, {:some, integer()} | :none, {:some, category()} | :none}
           | {:no_upstream_completed, :upstream_attempts_exhausted | :admission_unavailable}
           | {:replaced, choice(), choice()}
-  @type errors :: map()
+  @type errors :: %{
+          budget_only?: boolean(),
+          dispatch_spent?: boolean(),
+          dispatch_count: non_neg_integer(),
+          head_policy_error: {:some, category()} | :none,
+          last_attempt_error: {:some, category()} | :none,
+          last_attempt:
+            {:some, {{:some, integer()} | :none, {:some, category()} | :none}} | :none,
+          log_range_advice?: boolean(),
+          log_range_error?: boolean(),
+          policy_dispatched?: boolean(),
+          terminal_response?: boolean(),
+          attempts: [LassoCore.Request.attempt()]
+        }
 
   @bounded %{
     deadline_exhausted: :timeout,
@@ -117,19 +130,17 @@ defmodule LassoCore.ErrorChoice do
 
   defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 
-  @doc """
-  Whether every upstream the request reached answered that the method is unsupported and the
-  latest rejection is still held whole, so that rejection is the answer.
-  """
+  # Whether every upstream the request reached answered that the method is unsupported and the
+  # latest rejection is still held whole, so that rejection is the answer.
   @spec rejection_is_answer?(errors()) :: boolean()
-  def rejection_is_answer?(%{
-        last_attempt_error: {:some, :method_not_found},
-        terminal_response?: true,
-        attempts: [%{category: :method_not_found} | rest]
-      }),
-      do: :lists.all(fn attempt -> match?(%{category: :method_not_found}, attempt) end, rest)
+  defp rejection_is_answer?(%{
+         last_attempt_error: {:some, :method_not_found},
+         terminal_response?: true,
+         attempts: [%{category: :method_not_found} | rest]
+       }),
+       do: :lists.all(fn attempt -> match?(%{category: :method_not_found}, attempt) end, rest)
 
-  def rejection_is_answer?(_errors), do: false
+  defp rejection_is_answer?(_errors), do: false
 
   @doc "Whether a method-not-found rejection sits among attempts that failed otherwise."
   @spec mixed_method_not_found?([map()], category()) :: boolean()

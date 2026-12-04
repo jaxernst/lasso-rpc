@@ -5,9 +5,6 @@
 %% and the decisions in HeadPolicy.accept and Admission.choose followed as written. Chosen to
 %% kill every mutant those cases kill.
 {module,'Elixir.LassoCore.Head'}.
-{check,[5,115,99999,none,none,60000],{ok,{error,head_in_future}}}.
-{check,[5,115,100000,none,none,60000],{ok,ok}}.
-{check,[5,39,99999,{some,6},none,60000],{ok,{error,target_mismatch}}}.
 {header,[100001,{ok,6,40,#{}},{none,{some,6},60000}],
         {ok,{reject,head_too_old}}}.
 {header,[100000,{ok,6,40,#{}},{{some,6},none,60000}],{ok,advance}}.
@@ -28,3 +25,10 @@
 {admit,[{latest_block,full},{granted,grant},global],{ok,fetch_published}}.
 {admit,[{latest_block,header},{granted,grant},global],
        {ok,{serve_published,header}}}.
+%% The rows that follow were recorded for check/6, a private helper, and are called through
+%% header/3 with the height and timestamp decoded; each result is the recorded one, mapped as that
+%% function maps it.
+{header,[99999,{ok,5,115,#{}},{none,none,60000}],{ok,{reject,head_in_future}}}.
+{header,[100000,{ok,5,115,#{}},{none,none,60000}],{ok,advance}}.
+{header,[99999,{ok,5,39,#{}},{{some,6},none,60000}],
+        {ok,{reject,target_mismatch}}}.

@@ -80,10 +80,10 @@ defmodule LassoCore.Analysis do
   def position(method) when method in @third, do: 2
   def position(_method), do: nil
 
-  @doc "The zero-based position of the block hash in a block-hash-only method."
+  # The zero-based position of the block hash in a block-hash-only method.
   @spec hash_position(term()) :: 0 | nil
-  def hash_position(method) when method in @hash_first, do: 0
-  def hash_position(_method), do: nil
+  defp hash_position(method) when method in @hash_first, do: 0
+  defp hash_position(_method), do: nil
 
   @doc "The method's block selector parameter, or nil when it has none or the request omits it."
   @spec extract(term(), term()) :: term()

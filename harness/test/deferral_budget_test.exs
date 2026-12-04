@@ -1,5 +1,7 @@
 defmodule Lasso.Harness.DeferralBudgetTest do
   use ExUnit.Case, async: false
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
@@ -17,6 +19,35 @@ defmodule Lasso.Harness.DeferralBudgetTest do
       {response, sends} = call(tenant, fleets, "eth_getCode", params("eth_getCode"))
       assert %{"result" => "0x11"} = response.body
       assert Enum.sort(Enum.map(sends, & &1.fleet)) == Enum.sort([refuser.name, peer.name])
+    end)
+  end
+
+  test "a failover pin to a route learned to refuse still tries the pin first" do
+    with_fleets(2, fn tenant, [refuser, peer] = fleets ->
+      learn(tenant, fleets, refuser, "eth_getCode", @refusal, "method_refusal")
+      Fleet.script(refuser, "eth_getCode", [], {:answer, "0x11"})
+      Fleet.script(peer, "eth_getCode", [], {:answer, "0x22"})
+      params = params("eth_getCode")
+
+      options = %RequestOptions{
+        profile: tenant.profile,
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: 2_000,
+        provider_override: refuser.name,
+        failover_on_override: true
+      }
+
+      {result, sends} =
+        Settle.closed(
+          fn -> RequestPipeline.execute_via_channels(31_337, "eth_getCode", params, options) end,
+          fleets,
+          %{method: "eth_getCode", params: params}
+        )
+
+      assert {:ok, %Success{} = response, _ctx} = result
+      Capacity.release(response, :test_complete)
+      assert Enum.map(sends, & &1.fleet) == [refuser.name]
     end)
   end
 

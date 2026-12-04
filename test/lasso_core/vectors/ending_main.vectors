@@ -1,8 +1,7 @@
 %% LassoCore.Ending: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Written from main at c37a86cfd,
 %% lib/lasso/core/request/request_pipeline.ex: any ending whose dispatch certainty is
-%% not_dispatched proves nothing was sent (1983-1988), and an attempt result that is not an error
-%% is reported as unexpected with its kind (1867-1873, 2000-2004).
+%% not_dispatched proves nothing was sent (1983-1988).
 {module,'Elixir.LassoCore.Ending'}.
 {'authoritative_not_dispatched?',[{request,upstream_response,{some,not_dispatched}}],{ok,true}}.
 {'authoritative_not_dispatched?',[{request,upstream_response,{some,dispatched}}],{ok,false}}.
@@ -10,8 +9,3 @@
 {'authoritative_not_dispatched?',[{unknown,{some,not_dispatched}}],{ok,true}}.
 {'authoritative_not_dispatched?',[{unknown,{some,indeterminate}}],{ok,false}}.
 {'authoritative_not_dispatched?',[{unknown,none}],{ok,false}}.
-{owner_error,[{ok,1},5],{ok,{{unexpected_attempt_result,success},5}}}.
-{owner_error,[{ok,1,2},5],{ok,{{unexpected_attempt_result,success},5}}}.
-{owner_error,[timeout,5],{ok,{{unexpected_attempt_result,unknown},5}}}.
-{owner_error,[{error,refused},3],{ok,{refused,3}}}.
-{owner_error,[{error,refused,9},3],{ok,{refused,3}}}.

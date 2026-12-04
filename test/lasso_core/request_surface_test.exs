@@ -8,14 +8,20 @@ defmodule LassoCore.RequestSurfaceTest do
 
   alias LassoCore.{Budget, Request}
 
-  defp request, do: Request.new(Budget.new(100, {:replay_safe, :registry}, :none, "n"))
+  defp request,
+    do:
+      Request.new(
+        Budget.new(100, {:replay_safe, :registry}, :none, "n"),
+        "eth_getBalance",
+        :unpinned
+      )
 
   # request_context.ex:172-223 and execution_envelope.ex:63-95; `awaiting` starts the branch
   # protocol at the method check.
   test "a new request has attempted nothing" do
     budget = Budget.new(100, {:replay_safe, :registry}, :none, "n")
 
-    assert Request.new(budget) === %{
+    assert Request.new(budget, "eth_getLogs", :pinned) === %{
              budget: budget,
              attempted_instance_transports: %{},
              phase_attempt_count: 0,
@@ -30,10 +36,10 @@ defmodule LassoCore.RequestSurfaceTest do
              terminal_reason: nil,
              request_dispatch_certainty: :not_dispatched,
              bypass_observed_limits: false,
-             pin: :unpinned,
+             pin: :pinned,
              recovering: false,
              transaction: :none,
-             log_read: false,
+             log_read: true,
              attempt: :none,
              awaiting: :start
            }

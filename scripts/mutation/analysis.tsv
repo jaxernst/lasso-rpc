@@ -1,24 +1,24 @@
 # Mutants of lib/lasso_core/analysis.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-5c9373e28aa2	survived	equivalent: patterns cannot overlap
-173e70df9102	survived	equivalent: patterns cannot overlap
-05eb1649708a	survived	equivalent: patterns cannot overlap
-42b3234bb9f9	survived	equivalent: patterns cannot overlap
-fcd475602666	survived	equivalent: patterns cannot overlap
-5f2c7d18bbb6	survived	equivalent: an object with both keys is unusable before these clauses, so they cannot overlap
-d8ace3574113	survived	equivalent: patterns cannot overlap
-b1ae1e93ae04	survived	equivalent: patterns cannot overlap
-5bb6baa92099	survived	equivalent: patterns cannot overlap
-b0c28cbfd7f7	survived	equivalent: patterns cannot overlap
-e22e04e1c540	survived	equivalent: patterns cannot overlap
-14f04c00f8b5	survived	equivalent: patterns cannot overlap
-c8dda6d0f678	survived	equivalent: patterns cannot overlap
-5d64fa83f855	survived	equivalent: patterns cannot overlap
-f5093ff86f46	survived	equivalent: patterns cannot overlap
-9fb276eb4f04	survived	equivalent: patterns cannot overlap
-af2920d9bdd8	survived	equivalent: patterns cannot overlap
-9df11e35ad76	survived	equivalent: patterns cannot overlap
-8257c24e2364	survived	equivalent: both swapped range clauses return :unusable
-1b07a1b53cd9	survived	equivalent: patterns cannot overlap
-aa2351bcaaeb	survived	equivalent: a canonical seventeen-digit quantity is at least 2^64, above the largest block number, so it stays unusable
+ee17a66f7419	survived	equivalent: patterns cannot overlap
+da3d461928fa	survived	equivalent: patterns cannot overlap
+88900b977bd1	survived	equivalent: both swapped range clauses return :unusable
+bef8c9170d2a	survived	equivalent: patterns cannot overlap
+e18f8b311de7	survived	equivalent: patterns cannot overlap
+200accebbea6	survived	equivalent: patterns cannot overlap
+be7cf3cbe916	survived	equivalent: patterns cannot overlap
+0dd9063e5071	survived	equivalent: an object with both keys is unusable before these clauses, so they cannot overlap
+3dbc6f0e05a4	survived	equivalent: a canonical seventeen-digit quantity is at least 2^64, above the largest block number, so it stays unusable
+7e5e4d91c8f7	survived	equivalent: patterns cannot overlap
+a519e3d7476a	survived	equivalent: patterns cannot overlap
+97269a5227bc	survived	equivalent: patterns cannot overlap
+25b2baf72bed	survived	equivalent: patterns cannot overlap
+bf74665b4214	survived	equivalent: patterns cannot overlap
+9691a5983d07	survived	equivalent: patterns cannot overlap
+13be3531ac07	survived	equivalent: patterns cannot overlap
+fb7724cd4981	survived	equivalent: patterns cannot overlap
+561cb38656c6	survived	equivalent: patterns cannot overlap
+2df858109146	survived	equivalent: patterns cannot overlap
+d42245a05266	survived	equivalent: patterns cannot overlap
+e015963e60a5	survived	equivalent: patterns cannot overlap

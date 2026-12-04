@@ -246,11 +246,11 @@ defmodule LassoCore.Rank do
   defp stale_reliable({item, :reliable, :stale}), do: [item]
   defp stale_reliable(_entry), do: []
 
-  @doc "Each latency's weight: the least latency over it, raised to `beta`."
+  # Each latency's weight: the least latency over it, raised to `beta`.
   @spec relative_weights([number()], number()) :: [float()]
-  def relative_weights([], _beta), do: []
+  defp relative_weights([], _beta), do: []
 
-  def relative_weights(latencies, beta) do
+  defp relative_weights(latencies, beta) do
     best = :lists.min(latencies)
     :lists.map(fn latency -> :math.pow(best / latency, beta) end, latencies)
   end
@@ -338,17 +338,9 @@ defmodule LassoCore.Rank do
       else: distinct(entries, Map.put(placed, instance, true), [item | first], alternates)
   end
 
-  @doc """
-  A weighted random permutation by exponential race: each item's key is an exponential draw
-  over its weight, from the next of `uniforms`, and the smallest key leads, so an item leads
-  with probability proportional to its weight. Weights are positive.
-  """
-  @spec weighted_permutation([{term(), number()}], [float()]) :: [term()]
-  def weighted_permutation(weighted, uniforms) do
-    {items, _uniforms} = permute(weighted, uniforms)
-    items
-  end
-
+  # A weighted random permutation by exponential race: each item's key is an exponential draw
+  # over its weight, from the next of `uniforms`, and the smallest key leads, so an item leads
+  # with probability proportional to its weight. Weights are positive.
   defp permute(weighted, uniforms) do
     {keyed, uniforms} = race_keys(weighted, uniforms)
     {:lists.map(&unkey/1, sort(keyed)), uniforms}

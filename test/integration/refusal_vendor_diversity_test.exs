@@ -226,7 +226,11 @@ defmodule Lasso.RefusalVendorDiversityTest do
           |> Lasso.RPC.ExecutionEnvelope.budget(@params, 2_000, started_at_us, nil)
           |> Map.put(:dispatch_limit, budget)
 
-        ctx = %{ctx | started_at_us: started_at_us, request: LassoCore.Request.new(limited)}
+        ctx = %{
+          ctx
+          | started_at_us: started_at_us,
+            request: LassoCore.Request.new(limited, "eth_getBalance", :unpinned)
+        }
 
         assert {:ok, _, completed} =
                  RequestPipeline.execute_via_channels(

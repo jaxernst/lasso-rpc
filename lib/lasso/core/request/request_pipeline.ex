@@ -61,9 +61,10 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Analysis, Budget, Ending, ErrorChoice, Request}
+  alias LassoCore.{Analysis, Attempt, Budget, Ending, Request}
+  alias LassoCore.Request.ErrorChoice
 
-  require LassoCore.ErrorChoice
+  require LassoCore.Request.ErrorChoice
 
   # Type definitions
   @type chain_id :: pos_integer()
@@ -210,14 +211,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp run([command | commands], walk), do: run(commands, effect(command, walk))
 
   defp observe_method(method),
-    do:
-      if(MethodConstraints.disallowed?(method),
-        do: {:method, :disallowed},
-        else: {:method, :allowed, method}
-      )
-
-  defp pin(%RequestOptions{provider_override: nil}), do: :unpinned
-  defp pin(%RequestOptions{}), do: :pinned
+    do: {:method, if(MethodConstraints.disallowed?(method), do: :disallowed, else: :allowed)}
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
@@ -529,7 +523,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp perform(:check_override, %{ctx: %{opts: opts} = ctx} = walk) do
     case provider_override(opts, ctx) do
       :ok ->
-        walk({:override, :ok, pin(opts)}, walk)
+        walk({:override, :ok}, walk)
 
       :missing ->
         scope = pin_scope(ctx.routing_capture, opts.provider_override)
@@ -1687,7 +1681,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp record_public_response_attempt(ctx, _fact), do: ctx
 
   defp owner_error(%{result: result, fact: fact}),
-    do: Ending.owner_error(result, fact_latency_ms(fact))
+    do: Attempt.owner_error(result, fact_latency_ms(fact))
 
   defp owner_terminal_error(outcome, channel) do
     unsafe? =
@@ -1977,7 +1971,7 @@ defmodule Lasso.RPC.RequestPipeline do
          request: %{budget: %{execution_safety: safety}},
          last_attempt_error: error
        }) do
-    if Ending.policy_dispatched_error?(
+    if Request.policy_dispatched_error?(
          match?({:ok, _, %{route: %{}}}, capture),
          safety,
          match?(%JError{}, error)
@@ -2149,7 +2143,8 @@ defmodule Lasso.RPC.RequestPipeline do
   # said so and the context still holds the latest rejection whole. That rejection is then
   # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
   # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
-  # diagnostic summary, never becomes the answer. The choice is `LassoCore.ErrorChoice`'s.
+  # diagnostic summary, never becomes the answer. The choice is
+  # `LassoCore.Request.ErrorChoice`'s.
   defp errors(%RequestContext{request: %{budget: budget, attempted_channels: attempts}} = ctx) do
     %{
       budget_only?: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx),

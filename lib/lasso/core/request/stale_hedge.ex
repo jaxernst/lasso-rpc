@@ -48,7 +48,7 @@ defmodule Lasso.RPC.StaleHedge do
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.CandidateCursor
-  alias LassoCore.Hedge
+  alias LassoCore.Request
 
   @table :lasso_stale_hedges
 
@@ -68,7 +68,7 @@ defmodule Lasso.RPC.StaleHedge do
     key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
     claimable? =
-      Hedge.claim?(
+      Request.hedge_claim?(
         ctx.opts.request_origin,
         ctx.request.budget.execution_safety,
         elem(key, 3),
@@ -143,7 +143,7 @@ defmodule Lasso.RPC.StaleHedge do
     case CandidateCursor.hedge_channel(cursor) do
       {:ok, target} ->
         AdapterFilter.method_supported?(target, method) and
-          Hedge.within_span?(span(method, target, params)) and
+          Request.hedge_within_span?(span(method, target, params)) and
           AdapterFilter.validate_params(target, method, params) == :ok and
           dispatched?(send_hedge(target, request, timeout_ms))
 

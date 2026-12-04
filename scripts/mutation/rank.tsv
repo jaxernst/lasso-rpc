@@ -1,10 +1,10 @@
 # Mutants of lib/lasso_core/rank.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-791224dd0d7b	survived	equivalent: both clauses defer the item
-b02b1544a122	survived	equivalent: patterns cannot overlap
+a4af24ecc13a	survived	equivalent: both clauses defer the item
 90860a2df471	survived	equivalent: only the transports' relative rank is compared
 80b73aa37bae	survived	equivalent: only the transports' relative rank is compared
 c79b5bd6ca81	survived	equivalent: any tier outside 1 to 4 is left out
-5366844b27fe	survived	equivalent: a rate equal to the reference weighs 1 either way
-48731dfdce86	survived	equivalent: only whether an instance is placed is read, not its value
+6e9b79552833	survived	equivalent: a rate equal to the reference weighs 1 either way
+3bbe3a7ef7dd	survived	equivalent: patterns cannot overlap
+665a12066f53	survived	equivalent: only whether an instance is placed is read, not its value

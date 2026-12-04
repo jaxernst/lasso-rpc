@@ -33,7 +33,7 @@ defmodule LassoCore.Classify.RetryAfter do
   def bounded(_delay), do: nil
 
   @spec from_payload(term()) :: non_neg_integer() | nil
-  def from_payload(error_data) when is_map(error_data) do
+  defp from_payload(error_data) when is_map(error_data) do
     cond do
       is_integer(Map.get(error_data, :retry_after_ms)) and
           Map.get(error_data, :retry_after_ms) >= 0 ->
@@ -59,20 +59,20 @@ defmodule LassoCore.Classify.RetryAfter do
     end
   end
 
-  def from_payload(_), do: nil
+  defp from_payload(_), do: nil
 
   # Parse retry-after value from header (seconds → milliseconds)
   @spec header_value(term()) :: non_neg_integer() | nil
-  def header_value(value) when is_integer(value), do: seconds_to_ms(value)
+  defp header_value(value) when is_integer(value), do: seconds_to_ms(value)
 
-  def header_value(value) when is_binary(value) do
+  defp header_value(value) when is_binary(value) do
     case Regex.run(~r/\A[+-]?\d+/, value) do
       [digits] -> digits |> bounded_digits(600) |> seconds_to_ms()
       nil -> nil
     end
   end
 
-  def header_value(_), do: nil
+  defp header_value(_), do: nil
 
   @spec websocket_data(term()) :: %{retry_after_ms: non_neg_integer()} | nil
   def websocket_data(headers) when is_list(headers) do

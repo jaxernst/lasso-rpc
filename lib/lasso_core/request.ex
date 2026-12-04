@@ -9,7 +9,8 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.{Budget, ErrorChoice, Recovery}
+  alias LassoCore.Budget
+  alias LassoCore.Request.{ErrorChoice, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -110,9 +111,9 @@ defmodule LassoCore.Request do
   @typedoc "What the walk does after a reservation was refused."
   @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
 
-  @doc "A request that has attempted nothing yet."
-  @spec new(Budget.t()) :: t()
-  def new(budget) do
+  @doc "A request for `method` that has attempted nothing yet; `pin` says whether it names its provider."
+  @spec new(Budget.t(), String.t(), pin()) :: t()
+  def new(budget, method, pin) do
     %{
       budget: budget,
       attempted_instance_transports: %{},
@@ -128,10 +129,10 @@ defmodule LassoCore.Request do
       terminal_reason: nil,
       request_dispatch_certainty: :not_dispatched,
       bypass_observed_limits: false,
-      pin: :unpinned,
+      pin: pin,
       recovering: false,
-      transaction: :none,
-      log_read: false,
+      transaction: transaction(method),
+      log_read: log_read(method),
       attempt: :none,
       awaiting: :start
     }
@@ -221,30 +222,89 @@ defmodule LassoCore.Request do
   def error_openness(:checked, _terminal_reason, :cancelled), do: {:close, :caller_abandoned}
   def error_openness(:checked, _terminal_reason, _category), do: :ask
 
-  @doc "Passes over a candidate, recording why the walk moved on when it says."
+  @doc """
+  Whether a routed signed-transaction request keeps its last dispatched error as the answer
+  when routing is exhausted.
+  """
+  @spec policy_dispatched_error?(boolean(), atom(), boolean()) :: boolean()
+  def policy_dispatched_error?(captured_route?, execution_safety, last_error?),
+    do: captured_route? and execution_safety == :raw_transaction_broadcast and last_error?
+
+  @typedoc "A logs read's range ends, each a block number, `:latest` or `:unbounded`; `:any` for other reads."
+  @type hedge_range :: {term(), term()} | :any
+
+  @typedoc """
+  A logs hedge's span on its route: the route's span limit and each end of the range resolved
+  against its head; `:any` for other reads.
+  """
+  @type hedge_span ::
+          {{:some, non_neg_integer()} | :none, {:ok, integer()} | :error,
+           {:ok, integer()} | :error}
+          | :any
+
+  @doc """
+  Whether a finished read may claim the stale hedge window for the stale route its ranking
+  left: a client read, replay safe, in the basic, state, logs or transaction family, that did
+  not try the route, whose route declares no request budget, and whose logs range can be
+  bounded. The claim itself is the shell's to take.
+  """
+  @spec hedge_claim?(:client | :system, atom(), atom(), boolean(), boolean(), hedge_range()) ::
+          boolean()
+  def hedge_claim?(:client, :replay_safe, family, false, false, range),
+    do: hedged?(family) and bounded_range?(range)
+
+  def hedge_claim?(_origin, _safety, _family, _attempted, _small_budget, _range), do: false
+
+  @doc """
+  Whether a detached logs hedge's range runs forward within its route's known span; other
+  reads have no span to check. A hedge that is not sent, or whose send never reaches an
+  upstream, hands the window back.
+  """
+  @spec hedge_within_span?(hedge_span()) :: boolean()
+  def hedge_within_span?(:any), do: true
+
+  def hedge_within_span?({{:some, limit}, {:ok, from}, {:ok, to}}),
+    do: to >= from and limit >= to - from
+
+  def hedge_within_span?(_span), do: false
+
+  # `latest` is resolved against the head once the hedge runs, and as an atom it compares above
+  # any block number; a range of two block numbers must run forward.
+  defp bounded_range?(:any), do: true
+
+  defp bounded_range?({from, to}),
+    do: from != :unbounded and to != :unbounded and (from == :latest or to >= from)
+
+  defp hedged?(:basic), do: true
+  defp hedged?(:state), do: true
+  defp hedged?(:logs), do: true
+  defp hedged?(:transaction), do: true
+  defp hedged?(_family), do: false
+
+  # Passes over a candidate, recording why the walk moved on when it says.
   @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
-  def skip_candidate(request, {:some, reason}),
+  defp skip_candidate(request, {:some, reason}),
     do: %{increment_retries(request) | terminal_reason: reason}
 
-  def skip_candidate(request, :none), do: increment_retries(request)
+  defp skip_candidate(request, :none), do: increment_retries(request)
 
-  @doc "Why the walk passes over a candidate whose circuit breaker refused it."
+  # Why the walk passes over a candidate whose circuit breaker refused it.
   @spec breaker_rejection(
           :circuit_open
           | :half_open_busy
           | :admission_timeout
           | :admission_unavailable
         ) :: atom()
-  def breaker_rejection(:circuit_open), do: :circuit_open
-  def breaker_rejection(:half_open_busy), do: :circuit_open
-  def breaker_rejection(:admission_timeout), do: :breaker_admission_timeout
-  def breaker_rejection(:admission_unavailable), do: :breaker_unavailable
+  defp breaker_rejection(:circuit_open), do: :circuit_open
+  defp breaker_rejection(:half_open_busy), do: :circuit_open
+  defp breaker_rejection(:admission_timeout), do: :breaker_admission_timeout
+  defp breaker_rejection(:admission_unavailable), do: :breaker_unavailable
 
-  @doc "What the walk does after the budget refused to reserve a send for `reason`."
+  # What the walk does after the budget refused to reserve a send for `reason`.
   @spec dispatch_rejection(atom()) :: dispatch_rejection()
-  def dispatch_rejection(:duplicate_dispatch), do: :next_candidate
-  def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
-  def dispatch_rejection(reason), do: {:bounded, reason}
+  defp dispatch_rejection(:duplicate_dispatch), do: :next_candidate
+  defp dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
+  defp dispatch_rejection(reason), do: {:bounded, reason}
 
   @typedoc "Whether the request may go on, or who closed it."
   @type openness :: :ok | :caller_abandoned | :deadline_exhausted
@@ -278,12 +338,11 @@ defmodule LassoCore.Request do
   checked, each read only while the request is still open and the reads before it allow.
   """
   @type admission ::
-          {:method, :allowed, String.t()}
-          | {:method, :disallowed}
+          {:method, :allowed | :disallowed}
           | {:route_captured, openness()}
           | {:payload, :ok, openness()}
           | {:payload, :invalid}
-          | {:override, :ok, pin()}
+          | {:override, :ok}
           | {:override, :missing, pin_scope()}
           | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
@@ -511,10 +570,7 @@ defmodule LassoCore.Request do
   end
 
   # Admit: the method, preparation, declarations, a local answer and selection.
-  defp advance(request, {:method, :allowed, method}),
-    do:
-      {%{request | transaction: transaction(method), log_read: log_read(method)},
-       [:initialize_head, :capture_route]}
+  defp advance(request, {:method, :allowed}), do: {request, [:initialize_head, :capture_route]}
 
   defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
 
@@ -523,7 +579,7 @@ defmodule LassoCore.Request do
   defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
   defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
   defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_declared]}
+  defp advance(request, {:override, :ok}), do: {request, [:check_declared]}
 
   defp advance(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
@@ -1306,13 +1362,13 @@ defmodule LassoCore.Request do
 
   defp bounded(request, reason), do: {request, [{:bounded, reason}]}
 
-  @doc "Why a pinned provider the captured route cannot reach is refused."
+  # Why a pinned provider the captured route cannot reach is refused.
   @spec pin_refusal(pin_scope()) :: pin_refusal()
-  def pin_refusal({:only_route, :outside}), do: :outside_route
-  def pin_refusal({:only_route, :member}), do: :not_found
-  def pin_refusal({:shared_route, :reserved}), do: :reserved
-  def pin_refusal({:shared_route, :open}), do: :not_found
-  def pin_refusal(:uncaptured), do: :not_found
+  defp pin_refusal({:only_route, :outside}), do: :outside_route
+  defp pin_refusal({:only_route, :member}), do: :not_found
+  defp pin_refusal({:shared_route, :reserved}), do: :reserved
+  defp pin_refusal({:shared_route, :open}), do: :not_found
+  defp pin_refusal(:uncaptured), do: :not_found
 
   @typedoc """
   Where a request's channels come from: the channel a system request captured, a ranked

@@ -23,17 +23,11 @@
 {acquisition,[<<"eth_blockNumber">>,[]],{ok,{some,block_number}}}.
 {acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>,true]],
              {ok,{some,{latest_block,full}}}}.
-{'acquisition?',[<<"eth_getBlockByNumber">>,[<<"latest">>,false]],{ok,true}}.
-{'acquisition?',[<<"eth_getBlockByNumber">>,[<<"latest">>]],{ok,false}}.
 {age_ms,[1001000,1000],{ok,1000}}.
 {age_ms,[999999,1000],{ok,0}}.
 {'full?',[block_number],{ok,false}}.
 {'full?',[{latest_block,full}],{ok,true}}.
 {'full?',[{latest_block,header}],{ok,false}}.
-{check,[99,1700000016,1700000000000,{some,100},none,60000],
-       {ok,{error,target_mismatch}}}.
-{check,[100,1700000015,1700000000000,{some,100},none,48000],{ok,ok}}.
-{check,[100,1699999940,1700000000000,none,{some,100},60000],{ok,ok}}.
 {max_age_ms,[none],{ok,60000}}.
 {max_age_ms,[{some,20000}],{ok,80000}}.
 {block_time,[0],{ok,none}}.
@@ -52,3 +46,14 @@
 {target,[retry,none],{ok,none}}.
 {recovery_gap,[{some,99},100],{ok,{some,0}}}.
 {recovery_gap,[none,100],{ok,none}}.
+%% The rows that follow were recorded for check/6, a private helper, and are called through
+%% header/3 with the height and timestamp decoded; each result is the recorded one, mapped as that
+%% function maps it.
+{header,[1700000000000,{ok,99,1700000016,#{}},{{some,100},none,60000}],
+        {ok,{reject,target_mismatch}}}.
+{header,[1700000000000,{ok,100,1700000015,#{}},{{some,100},none,48000}],
+        {ok,advance}}.
+{header,[1700000000000,{ok,100,1699999940,#{}},{none,{some,100},60000}],
+        {ok,advance}}.
+%% The recorded acquisition?/2 rows that acquire nothing: their acquisition is none.
+{acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>]],{ok,none}}.

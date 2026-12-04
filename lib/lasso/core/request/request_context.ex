@@ -396,7 +396,9 @@ defmodule Lasso.RPC.RequestContext do
                timeout_ms,
                started_at_us,
                deadline_us
-             )
+             ),
+             ctx.method,
+             if(opts.provider_override, do: :pinned, else: :unpinned)
            )}
       end
 
