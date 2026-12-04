@@ -70,6 +70,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       profile: work.profile,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
+      ingress_transport: :ws,
       request_context: context,
       provider_override: work.provider_id,
       jsonrpc_id: work.jsonrpc_id,
