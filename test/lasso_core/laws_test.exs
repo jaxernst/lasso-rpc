@@ -5,7 +5,7 @@ defmodule LassoCore.LawsTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Attempt, Budget, Leases}
+  alias LassoCore.{Attempt, Budget, Request}
 
   @runs 500
   @deadline_us 100
@@ -56,141 +56,97 @@ defmodule LassoCore.LawsTest do
     end
   end
 
-  test "each lease the request disposes of is released once, and the finish releases none" do
+  test "the core's retirements and settlements release each lease at most once" do
     for seed <- 1..@runs do
-      {ops, draw} = lease_ops(draws(seed))
-      {answer, _draw} = lease(draw)
+      draw = draws(seed)
+      {route, draw} = pick(draw, [:captured, :uncaptured])
+      {safety, draw} = pick(draw, [:broadcast, :other])
+      {events, draw} = lease_events(draw)
+      {settlement, _draw} = pick(draw, [:served, :local_terminal, :inconclusive])
 
-      {ledger, commands} =
-        Enum.reduce(ops, {Leases.new(), []}, fn op, {ledger, commands} ->
-          {ledger, emitted} = lease_op(ledger, op)
-          {ledger, commands ++ emitted}
+      run =
+        Enum.reduce(events, %{last: nil, original: nil, released: [], next: 1}, fn event, run ->
+          lease_event(event, run, route, safety)
         end)
 
-      finished = Leases.finish(ledger, answer)
-      {discards, released} = Enum.flat_map_reduce(ops, %{}, &discard/2)
+      {run, answer} = settle(run, settlement)
 
-      kept =
-        for {:hold, {:some, token}} <- ops,
-            not Map.has_key?(released, token) and {:some, token} != answer,
-            uniq: true,
-            do: token
-
-      assert commands == discards, "seed #{seed}"
-      assert Enum.sort(tokens(finished, :held)) == Enum.sort(kept), "seed #{seed}"
-
-      assert Enum.sort(tokens(finished, :released)) == Enum.sort(Map.keys(released)),
-             "seed #{seed}"
-
-      assert Enum.sort(Map.keys(finished.leases)) == Enum.sort(touched(ops, answer)),
-             "seed #{seed}"
+      assert run.released == Enum.uniq(run.released), "seed #{seed}"
+      refute answer != nil and answer in run.released, "seed #{seed}"
     end
   end
 
-  test "a finished request changes no more and releases only what it did not dispose of" do
-    for seed <- 1..@runs do
-      {ops, draw} = lease_ops(draws(seed))
-      {answer, draw} = lease(draw)
-      {later, _draw} = lease_ops(draw)
+  # An attempt starting retires the last error as the core decides; a failed attempt's error
+  # becomes the last; an audit holds the last typed error as its original.
+  defp lease_event({:fail, typed}, run, route, safety) do
+    run = retire(run, route, safety, :retry_started)
+    %{run | last: %{token: run.next, typed: typed}, next: run.next + 1}
+  end
 
-      {ledger, _commands} =
-        Enum.reduce(ops, {Leases.new(), []}, fn op, {ledger, _} -> lease_op(ledger, op) end)
+  defp lease_event(
+         :audit,
+         %{original: nil, last: %{typed: :typed} = last} = run,
+         _route,
+         _safety
+       ),
+       do: %{run | original: last}
 
-      finished = Leases.finish(ledger, answer)
+  defp lease_event({:retire, reason}, run, route, safety), do: retire(run, route, safety, reason)
+  defp lease_event(_event, run, _route, _safety), do: run
 
-      for op <- [{:finish, answer} | later] do
-        {after_op, emitted} = lease_op(finished, op)
-        assert after_op == finished, "seed #{seed}"
-        assert emitted == late(finished, op), "seed #{seed}"
-      end
+  defp retire(%{last: nil} = run, _route, _safety, _reason), do: run
+
+  defp retire(%{last: last} = run, route, safety, reason) do
+    case Request.retirement(route, safety, last.typed, reason, last == run.original) do
+      :keep -> run
+      :summarize -> %{run | last: %{last | token: nil}}
+      :discard -> %{release(run, last) | last: %{last | token: nil}}
     end
   end
 
-  defp lease_op(ledger, {:hold, lease}), do: {Leases.hold(ledger, lease), []}
-  defp lease_op(ledger, {:release, lease, reason}), do: Leases.release(ledger, lease, reason)
+  # The finish: an audit settles first, releasing its original and the last error's hold on it;
+  # then the answer replaces the last error, which leaves unless the answer carries its lease.
+  defp settle(%{original: nil} = run, _settlement), do: replace(run, nil)
 
-  defp lease_op(ledger, {:replace, lease, answer, reason}),
-    do: Leases.replace(ledger, lease, answer, reason)
+  defp settle(%{original: original} = run, :inconclusive),
+    do: replace(%{run | original: nil}, original.token)
 
-  defp lease_op(ledger, {:finish, answer}), do: {Leases.finish(ledger, answer), []}
+  defp settle(%{original: original} = run, settlement) do
+    run = %{release(run, original) | original: nil}
+    run = if run.last == original, do: %{run | last: %{original | token: nil}}, else: run
 
-  defp tokens(%{leases: leases}, disposition),
-    do: for({token, ^disposition} <- leases, do: token)
-
-  # What a finished request emits for a later event: one release for a discarded lease it
-  # neither released nor handed off, nothing otherwise.
-  defp late(%{leases: leases}, {:release, {:some, token}, reason}),
-    do: if(Map.get(leases, token, :held) == :held, do: [{:release, token, reason}], else: [])
-
-  defp late(finished, {:replace, lease, lease, _reason}), do: late(finished, :none)
-
-  defp late(finished, {:replace, lease, _answer, reason}),
-    do: late(finished, {:release, lease, reason})
-
-  defp late(_finished, _op), do: []
-
-  # Every lease the request held, discarded or answered with. A replacement whose answer carries
-  # the replaced lease discards nothing, and the answer a replacement names reaches the request
-  # only through its own hold.
-  defp touched(ops, answer) do
-    tokens =
-      for op <- ops, {:some, token} <- [discarded(op)], do: token
-
-    Enum.uniq(tokens ++ for({:some, token} <- [answer], do: token))
+    case settlement do
+      :served -> {run, run.next}
+      :local_terminal -> replace(run, nil)
+    end
   end
 
-  defp discarded({:hold, lease}), do: lease
-  defp discarded({:release, lease, _reason}), do: lease
-  defp discarded({:replace, lease, lease, _reason}), do: :none
-  defp discarded({:replace, lease, _answer, _reason}), do: lease
+  defp replace(%{last: %{token: token}} = run, token), do: {run, token}
+  defp replace(%{last: nil} = run, answer), do: {run, answer}
+  defp replace(%{last: last} = run, answer), do: {release(run, last), answer}
 
-  # A discard yields a release only for a lease not yet released.
-  defp discard({:replace, lease, lease, _reason}, released), do: {[], released}
+  defp release(run, %{token: nil}), do: run
+  defp release(run, %{token: token}), do: %{run | released: [token | run.released]}
 
-  defp discard({:replace, lease, _answer, reason}, released),
-    do: discard({:release, lease, reason}, released)
-
-  defp discard({:release, {:some, token}, reason}, released) do
-    if Map.has_key?(released, token),
-      do: {[], released},
-      else: {[{:release, token, reason}], Map.put(released, token, reason)}
-  end
-
-  defp discard(_op, released), do: {[], released}
-
-  # Up to twenty holds, releases and replacements over six leases, with `:none` among them.
-  defp lease_ops(draw) do
-    {count, draw} = int(draw, 0..20)
+  defp lease_events(draw) do
+    {count, draw} = int(draw, 0..12)
 
     Enum.map_reduce(1..count//1, draw, fn _step, draw ->
-      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace])
-      {lease, draw} = lease(draw)
-
-      {reason, draw} =
-        pick(draw, [
-          :caller_abandoned,
-          :deadline_exhausted,
-          :retry_started,
-          :claim_audit_local_terminal
-        ])
+      {kind, draw} = pick(draw, [:fail, :fail, :audit, :retire])
 
       case kind do
-        :hold ->
-          {{:hold, lease}, draw}
+        :fail ->
+          {typed, draw} = pick(draw, [:typed, :typed, :untyped])
+          {{:fail, typed}, draw}
 
-        :release ->
-          {{:release, lease, reason}, draw}
+        :audit ->
+          {:audit, draw}
 
-        replace ->
-          {answer, draw} = lease(draw)
-          {{replace, lease, answer, reason}, draw}
+        :retire ->
+          {reason, draw} = pick(draw, [:retry_dispatched, :null_recovery_discarded])
+          {{:retire, reason}, draw}
       end
     end)
-  end
-
-  defp lease(draw) do
-    {token, draw} = int(draw, 0..6)
-    {if(token == 0, do: :none, else: {:some, token}), draw}
   end
 
   defp dispatch_step(:reserve, {instance, transport} = channel, budget, held, draw) do

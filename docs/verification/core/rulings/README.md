@@ -291,9 +291,9 @@ the last error as `:translated_or_replaced`, and when the last error is that sam
 lease is released twice. A replacement on another path, or a lease reaching a finished request,
 repeats a release the same way.
 
-**Branch.** `LassoCore.Leases` keeps one disposition per lease: held, released or handed off.
-A lease's first discard releases it with that path's reason; a later discard of a lease already
-released or handed off emits no release, whatever the path.
+**Branch.** When a claim audit settles and releases its original, a last error that is that
+original gives up its lease with it (`ClaimAudit.release_original`), so the replacement at the
+finish finds no lease to release. Every other path releases straight to the admission worker.
 
 **Who can see it.** No client, upstream or operator. The admission worker removes a lease on its
 first release and emits the `[:lasso, :upstream_admission, :released]` event and the released
@@ -302,13 +302,16 @@ count then; a later release of the same token finds nothing, emits nothing and c
 references, so a repeat can never reach another request's lease. The repeat costs one call to an
 admission worker.
 
-**Why.** One release per lease is the ledger's law, and the repeat is a round trip on the
-request path that changes nothing.
+**Why.** The repeat is a round trip on the request path that changes nothing. The worker's
+idempotent release and its reclaim of every lease whose owner exits (the `:DOWN` handler,
+`upstream_admission.ex:769-774`) are what bound a lease's life; the request keeps no ledger of
+its own.
 
 **Pins.** The scenario "a claim audit whose decision writer is slowed past the deadline"
 (`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
 the deadline, so the audit settles as a local terminal before any peer is tried and the last
 error is still the original. The repeated release is not something a client, upstream or
-operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` asserts
-that a discard yields a release only for a lease not yet released, and that a finished request
-releases only a lease it neither released nor handed off.
+operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` drives
+the core's retirements and claim settlements and fails on a second release of any lease, and
+`test/lasso_core/second_shell_test.exs` fails a generated walk that releases a lease twice,
+releases one after the finish, or both releases and hands off one.

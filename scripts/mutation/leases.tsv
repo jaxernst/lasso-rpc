@@ -1,5 +1,0 @@
-# Mutants of lib/lasso_core/leases.ex that survive the core tests and vectors, by id, status and reason.
-# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
-# module can retire or rename them, and the check fails until this list is reviewed.
-53383235bb71	survived	equivalent: a :none lease on a finished ledger returns the ledger unchanged under either clause
-1910320e5f0f	survived	equivalent: a :none lease on a finished ledger returns the ledger unchanged under either clause

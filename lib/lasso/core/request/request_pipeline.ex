@@ -1379,7 +1379,7 @@ defmodule Lasso.RPC.RequestPipeline do
         )
       end)
 
-    {RequestContext.hold_lease(ctx, outcome.result), outcome, knowledge_dispatch}
+    {ctx, outcome, knowledge_dispatch}
   end
 
   defp observe_attempt(outcome, channel, ctx) do
@@ -2285,7 +2285,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
-    ctx = RequestContext.finish_leases(ctx, value)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
     request_terminal = build_request_terminal(status, value, ctx)
