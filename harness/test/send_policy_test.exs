@@ -287,17 +287,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     journey(fn tenant, [public, provider] = fleets ->
       Tenant.replace!(tenant, fleets, routed(provider))
 
-      for {method, params} <- [
-            {"eth_sendRawTransactionConditional", [@raw, %{}]},
-            {"eth_sendRawTransactionSync", [@raw]},
-            {"eth_sendPrivateRawTransaction", [@raw]},
-            {"eth_sendPrivateTransaction", [%{"tx" => @raw}]},
-            {"eth_cancelPrivateTransaction", [%{"txHash" => hash()}]},
-            {"eth_sendBundle", [%{"txs" => [@raw], "blockNumber" => "0x1"}]},
-            {"eth_cancelBundle",
-             [%{"replacementUuid" => "00000000-0000-0000-0000-000000000001"}]},
-            {"mev_sendBundle", [%{"version" => "v0.1", "body" => [%{"tx" => @raw}]}]}
-          ] do
+      for {method, params} <- relay_native() do
         result = %{"accepted" => method}
         Fleet.script(provider, method, [], {:answer, result})
         before = cursors(fleets)
@@ -327,6 +317,38 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
+  test "a private send from a WebSocket caller stays on the relay" do
+    journey(fn tenant, [public, relay] = fleets ->
+      Tenant.replace!(tenant, fleets, routed(relay))
+      wire = Rpc.wire!(ws_url(tenant))
+
+      try do
+        for {method, params} <- relay_native() do
+          result = %{"accepted" => method}
+          Fleet.script(relay, method, [], {:answer, result})
+          before = cursors(fleets)
+          assert ws_call(wire, method, params)["result"] == result
+          assert names(ledger(fleets, before, method)) == [relay.name]
+
+          Fleet.script(relay, method, [], {:error, -32602, "native rejection"})
+          before = cursors(fleets)
+          error = ws_call(wire, method, params)["error"]
+          assert error["code"] == -32602
+          assert error["message"] == "native rejection"
+          assert error["data"]["route"] == metadata(relay, false)
+          assert names(ledger(fleets, before, method)) == [relay.name]
+          assert ledger(fleets, before, @lookup) == []
+        end
+
+        before = cursors(fleets)
+        assert ws_call(wire, "eth_getBalance", @balance)["result"] == "0x10"
+        assert names(ledger(fleets, before, "eth_getBalance")) == [public.name]
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
   test "public pre-dispatch capacity rejection preserves the relay's complete error" do
     journey(fn tenant, [public, relay] = fleets ->
       overrides = Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}})
@@ -336,12 +358,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       tokens = Enum.map(1..192, fn _ -> make_ref() end)
       Fleet.script(public, "vendor_hold", Enum.map(tokens, &{:hold, &1}))
 
-      url =
-        tenant.rpc_url
-        |> String.replace("http://", "ws://")
-        |> String.replace("/rpc/", "/ws/rpc/")
-
-      wires = Enum.map(1..12, fn _ -> Rpc.wire!(url) end)
+      wires = Enum.map(1..12, fn _ -> Rpc.wire!(ws_url(tenant)) end)
 
       for {token, id} <- Enum.with_index(tokens, 1) do
         Rpc.send!(Enum.at(wires, rem(id, length(wires))), "vendor_hold", [], id)
@@ -787,7 +804,34 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
   defp submit(tenant, _fleets),
     do: Rpc.call(%{rpc_url: tenant.rpc_url <> "?include_meta=body"}, @send, [@raw])
 
+  defp relay_native,
+    do: [
+      {"eth_sendRawTransactionConditional", [@raw, %{}]},
+      {"eth_sendRawTransactionSync", [@raw]},
+      {"eth_sendPrivateRawTransaction", [@raw]},
+      {"eth_sendPrivateTransaction", [%{"tx" => @raw}]},
+      {"eth_cancelPrivateTransaction", [%{"txHash" => hash()}]},
+      {"eth_sendBundle", [%{"txs" => [@raw], "blockNumber" => "0x1"}]},
+      {"eth_cancelBundle", [%{"replacementUuid" => "00000000-0000-0000-0000-000000000001"}]},
+      {"mev_sendBundle", [%{"version" => "v0.1", "body" => [%{"tx" => @raw}]}]}
+    ]
+
   defp pinned(tenant, fleet), do: %{rpc_url: tenant.rpc_url <> "?provider=" <> fleet.name}
+
+  defp ws_url(tenant),
+    do:
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+
+  defp ws_call(wire, method, params) do
+    id = System.unique_integer([:positive])
+    ref = wire.reference
+    Rpc.send!(wire, method, params, id)
+    assert_receive {:rpc_frame, ^ref, {:text, bytes}}, 5_000
+    assert %{"id" => ^id} = reply = Jason.decode!(bytes)
+    reply
+  end
 
   defp routed(relay, prefer \\ false, providers \\ %{}),
     do: [
