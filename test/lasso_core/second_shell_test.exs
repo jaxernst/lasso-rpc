@@ -38,7 +38,7 @@ defmodule LassoCore.SecondShellTest do
 
   # Commands the generated walks must reach between them, so the checks are not vacuous.
   @reached [
-    :prepare,
+    :capture_route,
     :pop,
     :demote,
     :pass_over,
@@ -46,6 +46,7 @@ defmodule LassoCore.SecondShellTest do
     :retry_passed_over,
     :send,
     :report,
+    :check_missing,
     :follow,
     :claim_peer,
     :fallback,
@@ -186,7 +187,7 @@ defmodule LassoCore.SecondShellTest do
       Request.step(request, {:declared, :serves})
     end
 
-    {request, [:initialize_head, :prepare]} =
+    {request, [:initialize_head, :capture_route]} =
       Request.step(request, {:method, :allowed, "eth_getBalance"})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
@@ -194,10 +195,7 @@ defmodule LassoCore.SecondShellTest do
     end
 
     {request, [{:bounded, :deadline_exhausted}]} =
-      Request.step(
-        request,
-        {:prepared, :deadline_exhausted, :ok, :ok, {:ok, :unpinned}}
-      )
+      Request.step(request, {:route_captured, :deadline_exhausted})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
       Request.step(request, {:declared, :serves})
@@ -423,12 +421,9 @@ defmodule LassoCore.SecondShellTest do
 
   defp next(shell), do: observe(shell, {:next, openness(shell)})
 
-  defp perform(shell, :prepare),
-    do:
-      observe(
-        shell,
-        {:prepared, openness(shell), :ok, openness(shell), {:ok, :unpinned}}
-      )
+  defp perform(shell, :capture_route), do: observe(shell, {:route_captured, openness(shell)})
+  defp perform(shell, :prepare_payload), do: observe(shell, {:payload, :ok, openness(shell)})
+  defp perform(shell, :check_override), do: observe(shell, {:override, :ok, :unpinned})
 
   defp perform(shell, :check_declared), do: observe(shell, {:declared, :serves})
 
@@ -485,13 +480,10 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :admit_breaker),
     do: observe(shell, {:breaker, current(shell).breaker})
 
-  defp perform(shell, :check_identity),
-    do:
-      observe(
-        shell,
-        {:identity, current(shell).identity, {shell.channel, :http}, shell.now_us,
-         shell.rest != []}
-      )
+  defp perform(shell, :check_identity), do: observe(shell, {:identity, current(shell).identity})
+
+  defp perform(shell, :reserve),
+    do: observe(shell, {:reservation, {shell.channel, :http}, shell.now_us, shell.rest != []})
 
   defp perform(shell, {:activate, _deadline_us}) do
     case current(shell).activation do
@@ -531,7 +523,7 @@ defmodule LassoCore.SecondShellTest do
     )
   end
 
-  defp perform(shell, {:report, _probe, _credential}) do
+  defp perform(shell, {:report, _probe}) do
     {disposition, rejection} = qualified(disposition(shell), shell.attempt)
 
     observe(
@@ -542,11 +534,14 @@ defmodule LassoCore.SecondShellTest do
          rejection: rejection,
          refused_vendor_groups: [],
          historical: false,
-         refusal: :answered,
-         held: shell.recovery != nil or shell.claim != nil,
-         claim_peer: shell.claim != nil
+         refusal: :answered
        }}
     )
+  end
+
+  defp perform(shell, :check_missing) do
+    claim_peer = shell.claim != nil
+    observe(shell, {:settled, claim_peer or shell.recovery != nil, claim_peer})
   end
 
   defp perform(shell, :check_caller),

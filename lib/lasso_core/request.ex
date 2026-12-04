@@ -274,15 +274,17 @@ defmodule LassoCore.Request do
           | follow_up()
 
   @typedoc """
-  Preparation and selection. `:prepared` reads, in order, whether the request is still open once
-  its route is captured, whether its payload encodes, whether it is still open after that, and
-  whether a pinned provider is reachable.
+  Preparation and selection. The route is captured, then the payload encoded, then the pin
+  checked, each read only while the request is still open and the reads before it allow.
   """
   @type admission ::
           {:method, :allowed, String.t()}
           | {:method, :disallowed}
-          | {:prepared, openness(), :ok | :invalid, openness(),
-             {:ok, pin()} | {:missing, pin_scope()}}
+          | {:route_captured, openness()}
+          | {:payload, :ok, openness()}
+          | {:payload, :invalid}
+          | {:override, :ok, pin()}
+          | {:override, :missing, pin_scope()}
           | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
           | {:local, :closed, closed()}
@@ -300,12 +302,13 @@ defmodule LassoCore.Request do
           | {:params, :ok | {:rejected, :declared | :observed}}
 
   @typedoc """
-  The live gate before a send. `:identity` carries, with the chain identity check, the route a
-  send would reserve, the time, and whether another candidate could follow it.
+  The live gate before a send. A reservation reads the route a send would reserve, the time, and
+  whether another candidate could follow it.
   """
   @type dispatch ::
           {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
-          | {:identity, :ok | :rejected, route(), integer(), boolean()}
+          | {:identity, :ok | :rejected}
+          | {:reservation, route(), integer(), boolean()}
           | {:activated, :ok | {:stale, route()}}
 
   @typedoc """
@@ -327,11 +330,12 @@ defmodule LassoCore.Request do
         }
 
   @typedoc """
-  What reporting an attempt found: the head policy's disposition of its answer and the error a
-  retry rejects it with, the vendor groups its siblings refuse, whether it read historical
-  state, what it says of a budget refusal, and whether the request holds its answer for a check.
-  A settled claim peer's answer is always held. The machine asks about pruned state and a
-  transaction rejection only on the paths that need them.
+  What reporting an attempt found before the machine accounts for it: the head policy's
+  disposition of its answer and the error a retry rejects it with, the vendor groups its
+  siblings refuse, whether it read historical state, and what it says of a budget refusal. The
+  machine asks about pruned state and a transaction rejection only on the paths that need them.
+  `:settled` follows the commit and says whether the request holds the attempt's answer for a
+  check; a settled claim peer's answer is always held.
   """
   @type reported ::
           {:reported,
@@ -340,12 +344,12 @@ defmodule LassoCore.Request do
              rejection: error_report() | :none,
              refused_vendor_groups: [atom()],
              historical: boolean(),
-             refusal: budget_refusal(),
-             held: boolean(),
-             claim_peer: boolean()
+             refusal: budget_refusal()
            }}
           | {:pruned, boolean()}
           | {:rejection, {:some, atom()} | :none}
+          | {:settled, true, boolean()}
+          | {:settled, false, false}
 
   @typedoc "The reads that follow an attempt's verdict."
   @type follow_up ::
@@ -363,20 +367,24 @@ defmodule LassoCore.Request do
           | :fallback_none
 
   @typedoc """
-  What the shell does next. `:prepare` sets up the request's route, payload and pin;
-  `:check_declared` asks whether declarations rule out every provider the request may reach;
+  What the shell does next. `:capture_route`, `:prepare_payload` and `:check_override` set up
+  the request's route, payload and pin; `:check_declared` asks whether declarations rule out every provider the request may reach;
   `:check_local` whether a locally published block answers the request; `:select` ranks its
   candidates. `:pass_over`, `:drop_candidate` and `:walk_on` all move to the rest of the
   candidates: the first keeps the current one among those passed over for probe-observed limits,
   the second leaves it out of them, the third forgets every candidate passed over so far.
   `:abandon_receipt` gives back the current candidate's breaker admission. `{:activate,
   deadline_us}` carries the attempt's cutoff, counted from the request's start.
-  `{:report, probe, credential}` reports the attempt everywhere it is recorded, asking for a
-  probe and noting a credential that answered when they say so, and reads what it found.
+  `{:report, probe}` reports the attempt everywhere it is recorded, asking for a probe when it
+  says so, and reads what the machine's accounting needs. `{:commit, credential}` commits the
+  accounted attempt, noting a credential that answered when it says so; `:check_missing` then
+  reads whether the answer is a missing block and whether the request holds it.
   """
   @type command ::
           :initialize_head
-          | :prepare
+          | :capture_route
+          | :prepare_payload
+          | :check_override
           | :check_declared
           | :check_local
           | :refuse_method
@@ -402,14 +410,17 @@ defmodule LassoCore.Request do
           | :walk_on
           | :admit_breaker
           | :check_identity
+          | :reserve
           | :abandon_receipt
           | :log_identity_rejection
           | {:activate, integer()}
           | :send
           | :retire_dispatched_error
-          | {:report, boolean(), boolean()}
+          | {:report, boolean()}
           | :check_pruned
           | :read_rejection
+          | {:commit, boolean()}
+          | :check_missing
           | :check_caller
           | :order_rest
           | :read_claim_mode
@@ -503,23 +514,19 @@ defmodule LassoCore.Request do
   defp advance(request, {:method, :allowed, method}),
     do:
       {%{request | transaction: transaction(method), log_read: log_read(method)},
-       [:initialize_head, :prepare]}
+       [:initialize_head, :capture_route]}
 
   defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
 
-  defp advance(request, {:prepared, :ok, :ok, :ok, {:ok, pin}}),
-    do: {%{request | pin: pin}, [:check_declared]}
+  defp advance(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
+  defp advance(request, {:route_captured, closed}), do: {request, closed(closed)}
+  defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
+  defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
+  defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
+  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_declared]}
 
-  defp advance(request, {:prepared, :ok, :ok, :ok, {:missing, scope}}),
+  defp advance(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
-
-  defp advance(request, {:prepared, :ok, :invalid, _openness, _pin}),
-    do: {request, [:refuse_payload]}
-
-  defp advance(request, {:prepared, :ok, :ok, closed, _pin}), do: {request, closed(closed)}
-
-  defp advance(request, {:prepared, closed, _payload, _openness, _pin}),
-    do: {request, closed(closed)}
 
   defp advance(request, {:declared, :serves}), do: {request, [:check_local]}
 
@@ -598,14 +605,16 @@ defmodule LassoCore.Request do
   defp advance(request, {:breaker, {:rejected, reason}}),
     do: {skip_candidate(request, {:some, breaker_rejection(reason)}), [:walk_on]}
 
-  defp advance(request, {:identity, :rejected, _route, _now_us, _fallback_available?}),
+  defp advance(request, {:identity, :ok}), do: {request, [:reserve]}
+
+  defp advance(request, {:identity, :rejected}),
     do:
       {skip_candidate(request, {:some, :chain_identity_rejected}),
        [:abandon_receipt, :log_identity_rejection, :walk_on]}
 
   defp advance(
          %{budget: budget} = request,
-         {:identity, :ok, {instance_id, transport}, now_us, fallback_available?}
+         {:reservation, {instance_id, transport}, now_us, fallback_available?}
        ) do
     case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
       {:ok, budget, timeout_ms} ->
@@ -661,11 +670,11 @@ defmodule LassoCore.Request do
       refusal: :answered
     }
 
-    report = {:report, probe?(ending, effect, timed_out), credential?(ending)}
-    {%{request | attempt: attempt}, retirement(held_error, ending, report)}
+    {%{request | attempt: attempt},
+     retirement(held_error, ending, {:report, probe?(ending, effect, timed_out)})}
   end
 
-  # Reported: what reporting the attempt found, and the verdict.
+  # Reported: what reporting the attempt found, its accounting, and the verdict.
   defp advance(
          %{attempt: attempt} = request,
          {:reported,
@@ -674,18 +683,10 @@ defmodule LassoCore.Request do
             rejection: rejection,
             refused_vendor_groups: groups,
             historical: historical,
-            refusal: refusal,
-            held: held,
-            claim_peer: claim_peer
+            refusal: refusal
           }}
        ) do
-    attempt = %{
-      attempt
-      | disposition: disposition,
-        rejection: rejection,
-        held: held,
-        claim_peer: claim_peer
-    }
+    attempt = %{attempt | disposition: disposition, rejection: rejection}
 
     request = %{request | attempt: attempt, refused_vendor_groups: groups}
 
@@ -713,6 +714,9 @@ defmodule LassoCore.Request do
       false -> commit(request, refusal)
     end
   end
+
+  defp advance(%{attempt: attempt} = request, {:settled, held, claim_peer}),
+    do: verdict(%{request | attempt: %{attempt | held: held, claim_peer: claim_peer}})
 
   # Follow-up: the reads that follow a verdict.
   defp advance(request, {:caller, true}), do: follow(request, {:serve, :open})
@@ -1023,17 +1027,20 @@ defmodule LassoCore.Request do
            attempt: %{
              identity: %{instance_id: instance_id, transport: transport},
              budget_effect: effect,
-             certainty: certainty
+             certainty: certainty,
+             ending: ending
            }
          } = request,
          refusal
        ) do
-    verdict(%{
+    request = %{
       budget_outcome(request, refusal)
       | budget: spend(effect, budget, instance_id, transport),
         request_dispatch_certainty: strongest(held, certainty),
         terminal_reason: nil
-    })
+    }
+
+    {request, [{:commit, credential?(ending)}, :check_missing]}
   end
 
   defp spend(:release, budget, instance_id, transport),
@@ -1237,7 +1244,9 @@ defmodule LassoCore.Request do
   # of a request, or of a fallback phase's selection, answers the start of that phase.
   defp expects(:start), do: [:method]
   defp expects(:select), do: [:selected]
-  defp expects(:prepare), do: [:prepared]
+  defp expects(:capture_route), do: [:route_captured]
+  defp expects(:prepare_payload), do: [:payload]
+  defp expects(:check_override), do: [:override]
   defp expects(:check_declared), do: [:declared]
   defp expects(:check_local), do: [:local]
   defp expects(:pop), do: [:popped, :popped_none]
@@ -1247,11 +1256,13 @@ defmodule LassoCore.Request do
   defp expects(:validate_params), do: [:params]
   defp expects(:admit_breaker), do: [:breaker]
   defp expects(:check_identity), do: [:identity]
+  defp expects(:reserve), do: [:reservation]
   defp expects({:activate, _deadline_us}), do: [:activated]
   defp expects(:send), do: [:attempted]
-  defp expects({:report, _probe, _credential}), do: [:reported]
+  defp expects({:report, _probe}), do: [:reported]
   defp expects(:check_pruned), do: [:pruned]
   defp expects(:read_rejection), do: [:rejection]
+  defp expects(:check_missing), do: [:settled]
   defp expects(:check_caller), do: [:caller]
   defp expects(:read_claim_mode), do: [:claim_mode]
   defp expects(:assess_claim), do: [:claim_assessment]

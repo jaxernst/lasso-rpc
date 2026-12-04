@@ -294,13 +294,6 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp override(%{opts: opts} = ctx) do
-    case provider_override(opts, ctx) do
-      :ok -> {:ok, pin(opts)}
-      :missing -> {:missing, pin_scope(ctx.routing_capture, opts.provider_override)}
-    end
-  end
-
   @spec select(channel_source(), map()) :: result()
   defp select(channel_source, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = if ctx.request_start_ms, do: ctx, else: RequestContext.mark_request_start(ctx)
@@ -477,6 +470,7 @@ defmodule Lasso.RPC.RequestPipeline do
       channel: channel,
       knowledge_dispatch: knowledge_dispatch,
       decision: nil,
+      projection: nil,
       head: nil,
       translation: nil,
       missing: nil
@@ -504,28 +498,43 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp effect(:initialize_head, %{ctx: ctx} = walk), do: %{walk | ctx: HeadPolicy.initialize(ctx)}
 
+  # Commits the accounted attempt: the terminal attempt, a credential that answered when the
+  # machine says so, and the claim census.
+  defp effect({:commit, credential}, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    ctx = commit_attempt_context(ctx, channel, attempt.outcome, attempt.projection)
+    :ok = observe_credential_success(credential, walk.identity)
+    :ok = ClaimAudit.census(attempt.outcome, ctx, channel)
+    %{walk | ctx: ctx}
+  end
+
   defp effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
     do: %{walk | rest: order_siblings(rest, ctx)}
 
-  # Every read here is free of effects, so preparation reads each in order even past one that
-  # ends the request, and the machine decides from all of them.
-  defp perform(:prepare, %{ctx: ctx, guard: caller_guard} = walk) do
+  defp perform(:capture_route, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = capture_routing(ctx)
-    captured = request_openness(ctx, caller_guard)
+    walk({:route_captured, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+  end
 
-    {payload, walk} =
-      case prepare_request(ctx.request, ctx.rpc_request) do
-        {:ok, prepared_request} ->
-          {:ok, %{walk | ctx: RequestContext.set_prepared_request(ctx, prepared_request)}}
+  defp perform(:prepare_payload, %{ctx: ctx, guard: caller_guard} = walk) do
+    case prepare_request(ctx.request, ctx.rpc_request) do
+      {:ok, prepared_request} ->
+        ctx = RequestContext.set_prepared_request(ctx, prepared_request)
+        walk({:payload, :ok, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
 
-        {:error, reason} ->
-          {:invalid, %{walk | ctx: ctx, held: reason}}
-      end
+      {:error, reason} ->
+        walk({:payload, :invalid}, %{walk | held: reason})
+    end
+  end
 
-    prepared =
-      {:prepared, captured, payload, request_openness(walk.ctx, caller_guard), override(walk.ctx)}
+  defp perform(:check_override, %{ctx: %{opts: opts} = ctx} = walk) do
+    case provider_override(opts, ctx) do
+      :ok ->
+        walk({:override, :ok, pin(opts)}, walk)
 
-    walk(prepared, walk)
+      :missing ->
+        scope = pin_scope(ctx.routing_capture, opts.provider_override)
+        walk({:override, :missing, scope}, walk)
+    end
   end
 
   defp perform(:check_declared, %{ctx: ctx} = walk) do
@@ -697,20 +706,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # The identity check and the reservation's reads are free of effects, so the reservation's
   # are read even for a channel the check rejects.
-  defp perform(:check_identity, %{channel: channel, ctx: ctx, rest: rest} = walk) do
-    identity =
-      case check_chain_identity(channel, ctx) do
-        :ok -> :ok
-        {:error, :chain_identity_rejected} -> :rejected
-      end
+  defp perform(:check_identity, %{channel: channel, ctx: ctx} = walk) do
+    case check_chain_identity(channel, ctx) do
+      :ok -> walk({:identity, :ok}, walk)
+      {:error, :chain_identity_rejected} -> walk({:identity, :rejected}, walk)
+    end
+  end
 
+  defp perform(:reserve, %{channel: channel, ctx: ctx, rest: rest} = walk) do
     reserved_at_us = RequestContext.since_start_us(ctx)
     route = {channel.instance_id, channel.transport}
-
-    walk(
-      {:identity, identity, route, reserved_at_us, fallback_channel_available?(rest, ctx)},
-      walk
-    )
+    walk({:reservation, route, reserved_at_us, fallback_channel_available?(rest, ctx)}, walk)
   end
 
   defp perform({:activate, deadline_us}, %{channel: channel, ctx: ctx} = walk) do
@@ -755,12 +761,11 @@ defmodule Lasso.RPC.RequestPipeline do
     walk(observe_attempt(outcome, channel, ctx), walk)
   end
 
-  # Reports the attempt everywhere it is recorded, in order: the head policy's qualification, the
-  # circuit, a probe when the machine asks for one, the attempt projection, provider knowledge,
-  # shadow agreement and learning, the terminal attempt, a credential that answered when the
-  # machine says so, the claim census and the missing-block census. Then answers with what the
-  # reporting found.
-  defp perform({:report, probe, credential}, %{attempt: attempt, channel: channel} = walk) do
+  # Reports the attempt everywhere it is recorded before the machine accounts for it, in order:
+  # the head policy's qualification, the circuit, a probe when the machine asks for one, the
+  # attempt projection, provider knowledge, shadow agreement and learning. Then answers with
+  # what the reporting found and the facts the machine's accounting reads.
+  defp perform({:report, probe}, %{attempt: attempt, channel: channel} = walk) do
     %{outcome: outcome} = attempt
     {decision, ctx} = qualify_response(outcome, walk.ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
@@ -792,17 +797,6 @@ defmodule Lasso.RPC.RequestPipeline do
           LearningDecision.observe(ctx.attempt_observation, outcome.fact, qualification)
     }
 
-    historical = historical_state_read?(ctx)
-    refusal = observe_refusal(outcome, ctx)
-    ctx = commit_attempt_context(ctx, channel, outcome, projection)
-    :ok = observe_credential_success(credential, walk.identity)
-    :ok = ClaimAudit.census(outcome, ctx, channel)
-
-    head =
-      if MissingBlock.candidate?(ctx, outcome), do: MissingBlock.capture(ctx, channel, walk.rest)
-
-    ctx = MissingBlock.observe(ctx, channel, outcome, head)
-    held = ctx.head_policy || ctx.null_recovery || claim_peer?(ctx)
     {disposition, rejection} = disposition(decision)
 
     walk(
@@ -811,12 +805,10 @@ defmodule Lasso.RPC.RequestPipeline do
          disposition: disposition,
          rejection: rejection,
          refused_vendor_groups: marked.request.refused_vendor_groups,
-         historical: historical,
-         refusal: refusal,
-         held: held not in [nil, false],
-         claim_peer: claim_peer?(ctx)
+         historical: historical_state_read?(ctx),
+         refusal: observe_refusal(outcome, ctx)
        }},
-      %{walk | ctx: ctx, attempt: %{attempt | decision: decision, head: head}}
+      %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}
     )
   end
 
@@ -826,6 +818,22 @@ defmodule Lasso.RPC.RequestPipeline do
         {:pruned, Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(attempt.outcome)},
         walk
       )
+
+  defp perform(:check_missing, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    %{outcome: outcome} = attempt
+
+    head =
+      if MissingBlock.candidate?(ctx, outcome),
+        do: MissingBlock.capture(ctx, channel, walk.rest)
+
+    ctx = MissingBlock.observe(ctx, channel, outcome, head)
+    held = ctx.head_policy || ctx.null_recovery || claim_peer?(ctx)
+
+    walk(
+      {:settled, held not in [nil, false], claim_peer?(ctx)},
+      %{walk | ctx: ctx, attempt: %{attempt | head: head}}
+    )
+  end
 
   defp perform(:read_rejection, %{attempt: attempt} = walk),
     do: walk({:rejection, rejection(attempt.outcome)}, walk)
