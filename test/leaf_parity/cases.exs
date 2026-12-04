@@ -66,15 +66,24 @@ defmodule LeafParity.Cases do
     [:lasso, :rpc, :transaction_lookup]
   ]
 
+  # Shell functions whose rules now sit in the core under the same name: a build without the
+  # shell function calls the core's, and counts it among the shell module's exports.
+  @moved %{
+    MethodRegistry => {LassoCore.MethodKind, :all},
+    RequestAnalysis =>
+      {LassoCore.Analysis,
+       [resources: 0, block_facts: 2, historical_height: 2, selector_class: 2]}
+  }
+
   def record do
     exports =
       Map.new(@modules ++ [RequestPipeline], fn module ->
         functions =
-          for {name, arity} <- module.__info__(:functions),
+          for {name, arity} <- own_functions(module) ++ moved_functions(module),
               not String.starts_with?(Atom.to_string(name), ["__", "leaf_"]),
               do: {name, arity}
 
-        {module, functions}
+        {module, Enum.uniq(functions)}
       end)
 
     cases = cases()
@@ -95,10 +104,41 @@ defmodule LeafParity.Cases do
            inputs
            |> Enum.with_index()
            |> Enum.map(fn {input, position} ->
+             mark({key, position})
              {position, input, observe(fn -> fun.(input) end)}
            end)}
         end)
     }
+  end
+
+  defp mark(position) do
+    case Process.get(:leaf_capture) do
+      nil -> :ok
+      tracer -> send(tracer, {:case, position})
+    end
+  end
+
+  defp own_functions(module) do
+    if Code.ensure_loaded?(module), do: module.__info__(:functions), else: []
+  end
+
+  defp moved_functions(module) do
+    case Map.fetch(@moved, module) do
+      {:ok, {core, :all}} ->
+        if own_functions(module) == [], do: core.__info__(:functions), else: []
+
+      {:ok, {_core, functions}} ->
+        functions -- own_functions(module)
+
+      :error ->
+        []
+    end
+  end
+
+  defp call(module, name, args) do
+    if Code.ensure_loaded?(module) and function_exported?(module, name, length(args)),
+      do: apply(module, name, args),
+      else: apply(elem(Map.fetch!(@moved, module), 0), name, args)
   end
 
   # The result, or the exception by type and message, with the telemetry the call emitted.
@@ -191,6 +231,10 @@ defmodule LeafParity.Cases do
   # An envelope's nonce is drawn per build; references and processes differ per VM.
   defp normalize(%{execution_nonce: _} = map),
     do: map |> Map.put(:execution_nonce, :nonce) |> normalize_map()
+
+  # The reducer's observation keys index its observations by their encoding; base had no index.
+  defp normalize(%{__struct__: ExecutionReducer} = reducer),
+    do: reducer |> Map.delete(:observation_keys) |> normalize_map()
 
   defp normalize(%_{} = struct), do: normalize_map(struct)
   defp normalize(map) when is_map(map), do: normalize_map(map)
@@ -474,22 +518,25 @@ defmodule LeafParity.Cases do
 
     [
       {{MethodRegistry, :classify, 2}, pairs,
-       fn {method, param} -> MethodRegistry.classify(method, param) end},
-      {{MethodRegistry, :classify, 1}, methods() ++ [nil, 5], &MethodRegistry.classify/1},
+       fn {method, param} -> call(MethodRegistry, :classify, [method, param]) end},
+      {{MethodRegistry, :classify, 1}, methods() ++ [nil, 5],
+       &call(MethodRegistry, :classify, [&1])},
       {{MethodRegistry, :method_category, 1}, methods() ++ [nil, 5],
-       &MethodRegistry.method_category/1},
+       &call(MethodRegistry, :method_category, [&1])},
       {{MethodRegistry, :unverifiable?, 1}, methods() ++ [nil, 5],
-       &MethodRegistry.unverifiable?/1},
+       &call(MethodRegistry, :unverifiable?, [&1])},
       {{MethodRegistry, :category_methods, 1},
        [:core, :filters, :subscriptions, :debug, :trace, :txpool, :send, :unknown, nil],
-       &MethodRegistry.category_methods/1},
-      {{MethodRegistry, :categories, 0}, [nil], fn _ -> MethodRegistry.categories() end},
+       &call(MethodRegistry, :category_methods, [&1])},
+      {{MethodRegistry, :categories, 0}, [nil],
+       fn _ -> call(MethodRegistry, :categories, []) end},
       # Its order follows an atom-keyed map's iteration, which each VM orders by atom index.
       {{MethodRegistry, :all_methods, 0}, [nil],
-       fn _ -> Enum.sort(MethodRegistry.all_methods()) end},
-      {{MethodRegistry, :send_methods, 0}, [nil], fn _ -> MethodRegistry.send_methods() end},
+       fn _ -> Enum.sort(call(MethodRegistry, :all_methods, [])) end},
+      {{MethodRegistry, :send_methods, 0}, [nil],
+       fn _ -> call(MethodRegistry, :send_methods, []) end},
       {{MethodRegistry, :unverifiable_methods, 0}, [nil],
-       fn _ -> MethodRegistry.unverifiable_methods() end}
+       fn _ -> call(MethodRegistry, :unverifiable_methods, []) end}
     ]
   end
 
@@ -1980,14 +2027,17 @@ defmodule LeafParity.Cases do
     ]
 
     facts =
-      Enum.map(requests, fn {method, params} -> RequestAnalysis.block_facts(method, params) end)
+      Enum.map(requests, fn {method, params} ->
+        call(RequestAnalysis, :block_facts, [method, params])
+      end)
 
     [
-      {{RequestAnalysis, :resources, 0}, [nil], fn nil -> RequestAnalysis.resources() end},
+      {{RequestAnalysis, :resources, 0}, [nil],
+       fn nil -> call(RequestAnalysis, :resources, []) end},
       {{RequestAnalysis, :block_facts, 2}, requests,
-       fn {method, params} -> RequestAnalysis.block_facts(method, params) end},
+       fn {method, params} -> call(RequestAnalysis, :block_facts, [method, params]) end},
       {{RequestAnalysis, :historical_height, 2}, requests,
-       fn {method, params} -> RequestAnalysis.historical_height(method, params) end},
+       fn {method, params} -> call(RequestAnalysis, :historical_height, [method, params]) end},
       {{RequestAnalysis, :analyze, 2}, requests,
        fn {method, params} -> RequestAnalysis.analyze(method, params) end},
       {{RequestAnalysis, :analyze, 3},
@@ -1998,7 +2048,7 @@ defmodule LeafParity.Cases do
          method <- ["eth_blockNumber", "eth_call"],
          fact <- Enum.uniq([nil | facts]),
          do: {method, fact}
-       ), fn {method, fact} -> RequestAnalysis.selector_class(method, fact) end}
+       ), fn {method, fact} -> call(RequestAnalysis, :selector_class, [method, fact]) end}
     ]
   end
 

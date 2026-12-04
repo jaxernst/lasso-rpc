@@ -57,12 +57,15 @@ attempt_deadline =
          ~r/allocated_deadline_us =\n\s+(if attempt_timeout_ms == .*?else: reserved_at_us \+ attempt_timeout_ms \* 1_000)\n/s,
          source
        ) do
-    [_, expression] -> expression
-    nil -> "ExecutionEnvelope.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)"
+    [_, expression] ->
+      expression
+
+    nil ->
+      "Lasso.RPC.ExecutionEnvelope.attempt_deadline_us(envelope, reserved_at_us, attempt_timeout_ms)"
   end
 
 # Where the core decides whether a send may have broadcast and whether a pruned-state answer
-# refused, the bridge asks the core's rule and answers each fact it reads as the shell does.
+# refused, the bridge applies the core's rules to the facts the shell reads.
 refusal_rules =
   if source =~ "defp possible_broadcast?(" do
     """
@@ -74,29 +77,16 @@ refusal_rules =
       def leaf_possible_broadcast?(%{method: "eth_sendRawTransaction"}, outcome) do
         ending = ExecutionEnding.from_fact(outcome.fact)
 
-        leaf_ask(&LassoCore.Ending.possible_broadcast?(ending, &1), %{
-          rejection: fn -> rejection(outcome) end
-        })
+        LassoCore.Ending.rejection_decides?(ending) and
+          LassoCore.Ending.unrecognized_rejection?(rejection(outcome))
       end
 
       def leaf_possible_broadcast?(_ctx, _outcome), do: false
 
       def leaf_pruned_state_refusal?(ctx, outcome),
         do:
-          leaf_ask(&LassoCore.Ending.pruned_state_refusal?/1, %{
-            execution_safety: fn -> ctx.request.budget.execution_safety end,
-            historical_read?: fn -> historical_state_read?(ctx) end,
-            pruned_state?: fn -> Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome) end
-          })
-
-      defp leaf_ask(rule, readers), do: leaf_ask(rule, readers, %{})
-
-      defp leaf_ask(rule, readers, facts) do
-        case rule.(facts) do
-          {:read, key} -> leaf_ask(rule, readers, Map.put(facts, key, Map.fetch!(readers, key).()))
-          answer -> answer
-        end
-      end
+          ctx.request.budget.execution_safety == :replay_safe and historical_state_read?(ctx) and
+            Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
     """
   end
 
@@ -594,15 +584,26 @@ core =
       String.starts_with?(Atom.to_string(module), "Elixir.LassoCore."),
       do: Code.ensure_loaded!(module)
 
-for module <- core, do: :erlang.trace_pattern({module, :_, :_}, true, [:call_count])
-:erlang.trace(:all, true, [:call])
-recorded = LeafParity.Cases.record()
-:erlang.trace(:all, false, [:call])
+capture = System.get_env("LEAF_CAPTURE")
 
-reach =
-  for module <- core, {name, arity} <- module.__info__(:functions), into: %{} do
-    {:call_count, count} = :erlang.trace_info({module, name, arity}, :call_count)
-    {{module, name, arity}, count || 0}
-  end
+if capture && core != [] do
+  # Records each distinct call of a core export with its result, up to a cap per function, for
+  # the core's vector files.
+  Code.require_file("capture.exs", __DIR__)
+  {recorded, calls} = LeafParity.Capture.run(core, &LeafParity.Cases.record/0)
+  File.write!(capture, :erlang.term_to_binary(calls))
+  File.write!(out, :erlang.term_to_binary(recorded))
+else
+  for module <- core, do: :erlang.trace_pattern({module, :_, :_}, true, [:call_count])
+  :erlang.trace(:all, true, [:call])
+  recorded = LeafParity.Cases.record()
+  :erlang.trace(:all, false, [:call])
 
-File.write!(out, :erlang.term_to_binary(Map.put(recorded, :core_reach, reach)))
+  reach =
+    for module <- core, {name, arity} <- module.__info__(:functions), into: %{} do
+      {:call_count, count} = :erlang.trace_info({module, name, arity}, :call_count)
+      {{module, name, arity}, count || 0}
+    end
+
+  File.write!(out, :erlang.term_to_binary(Map.put(recorded, :core_reach, reach)))
+end
