@@ -6,7 +6,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.TransactionOutcome
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, Facts, RequestContext, Selection}
+  alias Lasso.RPC.{AttemptTerminal, RequestContext, Selection}
   alias Lasso.RPC.Response.Success
   alias LassoCore.Confirmation
 
@@ -176,19 +176,13 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   # A matching hash is found and a null result is absent; anything else,
   # including no time left to ask, leaves the transaction unknown.
   defp lookup_transaction(channel, hash, ctx, scope, guard, execute) do
-    case Facts.collect(
-           &Confirmation.lookup(presence(channel), &1),
-           &lookup_fact(&1, &2, ctx, guard)
-         ) do
-      {:ask, %{remaining_ms: remaining}} -> ask(channel, hash, remaining, ctx, scope, execute)
-      {:unknown, _facts} -> {:unknown, ctx}
+    remaining = RequestContext.remaining_ms(ctx)
+
+    case Confirmation.lookup(presence(channel), remaining, ExecutionScope.caller_alive?(guard)) do
+      :ask -> ask(channel, hash, remaining, ctx, scope, execute)
+      :unknown -> {:unknown, ctx}
     end
   end
-
-  defp lookup_fact(:remaining_ms, _facts, ctx, _guard),
-    do: RequestContext.remaining_ms(ctx)
-
-  defp lookup_fact(:caller_alive, _facts, _ctx, guard), do: ExecutionScope.caller_alive?(guard)
 
   defp ask(channel, hash, remaining, ctx, scope, execute) do
     opts = %{

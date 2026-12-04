@@ -8,8 +8,6 @@ defmodule LassoCore.Head do
   request-relative time. Floor storage and its atomic advance stay with the shell.
   """
 
-  alias LassoCore.Facts
-
   @future_tolerance_ms 15_000
   @default_block_time_ms 12_000
 
@@ -56,35 +54,18 @@ defmodule LassoCore.Head do
   @typedoc "The head policy a request runs under."
   @type mode :: :off | :local | :global
 
-  @typedoc "A chain's configured head policy as the shell read it, carrying the chain it read."
-  @type configured(chain) :: {:local | :global, chain} | :off
-
   @typedoc """
   How a provider's head answer is taken: checked against the publication, refused while a
-  publication changes, passed through with no policy, accepted, or rejected with a reason.
+  publication changes, passed through with no policy, or checked by its header.
   """
   @type acceptance ::
           :check_published
           | {:refuse, :publication_changing}
           | :pass
-          | :accept
-          | {:reject, term()}
+          | :check_header
 
   @typedoc "A local policy's target height, floor and maximum head age."
   @type bounds :: {height(), height(), pos_integer()}
-
-  @doc "The head policy a request runs under: only a protected request reads `:configured`."
-  @spec policy({:some, acquisition()} | :none, Facts.t()) :: mode() | {:read, :configured}
-  def policy(:none, _facts), do: :off
-
-  def policy({:some, _acquisition}, facts) do
-    case Facts.read(facts, :configured) do
-      {:ok, {:local, _chain}} -> :local
-      {:ok, {:global, _chain}} -> :global
-      {:ok, :off} -> :off
-      asked -> asked
-    end
-  end
 
   @doc "A configured block time, when it is a positive integer of milliseconds."
   @spec block_time(term()) :: {:some, pos_integer()} | :none
@@ -101,42 +82,52 @@ defmodule LassoCore.Head do
 
   @doc """
   How a provider's head answer is taken. Global policy checks it against the publication.
-  Otherwise a request a publication guards (`:guarded`) is refused while the publication
-  changes, and with no policy the answer passes. Local policy reads the clock (`:now_ms`),
-  then the decoded header (`:header`, `{:ok, height, timestamp_s, header}` or `:invalid`),
-  checks it against the bounds, and only then advances the floor (`:advance`, `:ok` or
-  `{:error, reason}`).
+  Otherwise a request a publication guards is refused while the publication changes, with no
+  policy the answer passes, and local policy checks the answer's header with `header/3`.
   """
-  @spec accept(mode(), bounds() | :none, Facts.t()) :: acceptance() | {:read, atom()}
-  def accept(:global, _bounds, _facts), do: :check_published
+  @spec accept(mode(), boolean()) :: acceptance()
+  def accept(:global, _guarded?), do: :check_published
+  def accept(_mode, true), do: {:refuse, :publication_changing}
+  def accept(:off, false), do: :pass
+  def accept(:local, false), do: :check_header
 
-  def accept(mode, bounds, facts) do
-    case Facts.read(facts, :guarded) do
-      {:ok, true} -> {:refuse, :publication_changing}
-      {:ok, false} -> unguarded(mode, bounds, facts)
-      asked -> asked
+  @doc """
+  Whether local policy takes a decoded header (`{:ok, height, timestamp_s, header}` or
+  `:invalid`) at `now_ms` within the bounds. A header that passes advances the floor, and is
+  accepted only once that succeeds.
+  """
+  @spec header(integer(), {:ok, integer(), integer(), term()} | :invalid, bounds()) ::
+          :advance | {:reject, term()}
+  def header(_now_ms, :invalid, _bounds), do: {:reject, :invalid_head_response}
+
+  def header(now_ms, {:ok, height, timestamp_s, _header}, {target, floor, max_age_ms}) do
+    case check(height, timestamp_s, now_ms, target, floor, max_age_ms) do
+      :ok -> :advance
+      {:error, reason} -> {:reject, reason}
     end
   end
 
   @doc """
-  How a fleet publication admits a protected request. It reads the publication's `:grant`
-  first; only an unmanaged publication reads `:policy_mode` (`:global` or `:other`), and a
-  request already under global policy is refused until the publication returns. A granted
-  request serves the published number or header locally and fetches a full block.
+  How a fleet publication admits a protected request given the publication's grant. Only an
+  unmanaged publication reads the request's policy mode, and a request already under global
+  policy is refused until the publication returns. A granted request serves the published
+  number or header locally and fetches a full block.
   """
-  @spec admit({:some, acquisition()} | :none, Facts.t()) :: admission() | {:read, atom()}
-  def admit(:none, _facts), do: :continue
+  @spec admit(
+          acquisition(),
+          {:granted, term()} | {:refused, atom()} | :unmanaged,
+          :global | :other
+        ) ::
+          admission()
+  def admit(acquisition, {:granted, _grant}, _policy_mode), do: published(acquisition)
+  def admit(_acquisition, {:refused, :caller_abandoned}, _mode), do: {:close, :caller_abandoned}
 
-  def admit({:some, acquisition}, facts) do
-    case Facts.read(facts, :grant) do
-      {:ok, {:granted, _grant}} -> published(acquisition)
-      {:ok, {:refused, :caller_abandoned}} -> {:close, :caller_abandoned}
-      {:ok, {:refused, :deadline_exhausted}} -> {:close, :deadline_exhausted}
-      {:ok, {:refused, reason}} -> {:refuse, reason}
-      {:ok, :unmanaged} -> unmanaged(facts)
-      asked -> asked
-    end
-  end
+  def admit(_acquisition, {:refused, :deadline_exhausted}, _mode),
+    do: {:close, :deadline_exhausted}
+
+  def admit(_acquisition, {:refused, reason}, _mode), do: {:refuse, reason}
+  def admit(_acquisition, :unmanaged, :global), do: {:refuse, :publication_pending}
+  def admit(_acquisition, :unmanaged, :other), do: :continue
 
   @doc """
   Whether a fetched block is the published one: the same height, a hash that matches once
@@ -210,52 +201,12 @@ defmodule LassoCore.Head do
   def reason_text(:floor_unavailable), do: "floor_unavailable"
   def reason_text(_reason), do: "invalid_head_response"
 
-  defp unguarded(:off, _bounds, _facts), do: :pass
-
-  defp unguarded(:local, bounds, facts) do
-    case Facts.read(facts, :now_ms) do
-      {:ok, now_ms} -> local_header(now_ms, bounds, facts)
-      asked -> asked
-    end
-  end
-
-  defp local_header(now_ms, {target, floor, max_age_ms}, facts) do
-    case Facts.read(facts, :header) do
-      {:ok, {:ok, height, timestamp_s, _header}} ->
-        checked(check(height, timestamp_s, now_ms, target, floor, max_age_ms), facts)
-
-      {:ok, :invalid} ->
-        {:reject, :invalid_head_response}
-
-      asked ->
-        asked
-    end
-  end
-
-  defp checked(:ok, facts) do
-    case Facts.read(facts, :advance) do
-      {:ok, :ok} -> :accept
-      {:ok, {:error, reason}} -> {:reject, reason}
-      asked -> asked
-    end
-  end
-
-  defp checked({:error, reason}, _facts), do: {:reject, reason}
-
   defp acquires?({:some, _acquisition}), do: true
   defp acquires?(:none), do: false
 
   defp published(:block_number), do: {:serve_published, :number}
   defp published({:latest_block, :header}), do: {:serve_published, :header}
   defp published({:latest_block, :full}), do: :fetch_published
-
-  defp unmanaged(facts) do
-    case Facts.read(facts, :policy_mode) do
-      {:ok, :global} -> {:refuse, :publication_pending}
-      {:ok, :other} -> :continue
-      asked -> asked
-    end
-  end
 
   # Heights compare by value, so an integer matches an equal float.
   defp same_height?(height, published_height), do: height == published_height

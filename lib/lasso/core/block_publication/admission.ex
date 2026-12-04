@@ -3,7 +3,7 @@ defmodule Lasso.BlockPublication.Admission do
   alias Lasso.BlockPublication.{Gate, Handoff}
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.JSONRPC.{Error, Quantity}
-  alias Lasso.RPC.{Facts, PreparedRequest, RequestContext}
+  alias Lasso.RPC.{PreparedRequest, RequestContext}
   alias Lasso.RPC.Response.Success
   alias LassoCore.Head
 
@@ -12,36 +12,37 @@ defmodule Lasso.BlockPublication.Admission do
           | {:ok, Success.t(), RequestContext.t()}
           | {:error, Error.t() | :caller_abandoned | :deadline_exhausted, RequestContext.t()}
   def choose(ctx, caller_guard \\ nil) do
-    key = {ctx.opts.profile, ctx.chain_id}
-    protected = protected(ctx)
+    case protected(ctx) do
+      {:some, acquisition} ->
+        admit(acquisition, {ctx.opts.profile, ctx.chain_id}, ctx, caller_guard)
 
-    {admission, facts} =
-      Facts.collect(&Head.admit(protected, &1), &admission_fact(&1, &2, key, ctx, caller_guard))
-
-    admitted(admission, facts, key, ctx)
-  end
-
-  defp admission_fact(:grant, _facts, key, ctx, caller_guard) do
-    case read_grant(key, ctx, caller_guard) do
-      {:ok, grant} -> {:granted, grant}
-      {:error, reason} -> {:refused, reason}
-      :unmanaged -> :unmanaged
+      :none ->
+        {:continue, ctx}
     end
   end
 
-  defp admission_fact(:policy_mode, _facts, _key, %{head_policy: %{mode: "global"}}, _guard),
-    do: :global
+  defp admit(acquisition, key, ctx, caller_guard) do
+    grant =
+      case read_grant(key, ctx, caller_guard) do
+        {:ok, grant} -> {:granted, grant}
+        {:error, reason} -> {:refused, reason}
+        :unmanaged -> :unmanaged
+      end
 
-  defp admission_fact(:policy_mode, _facts, _key, _ctx, _guard), do: :other
+    admitted(Head.admit(acquisition, grant, policy_mode(ctx)), grant, key, ctx)
+  end
 
-  defp admitted(:continue, _facts, _key, ctx), do: {:continue, ctx}
-  defp admitted({:close, reason}, _facts, _key, ctx), do: {:error, reason, ctx}
-  defp admitted({:refuse, reason}, _facts, _key, ctx), do: {:error, error(reason), ctx}
+  defp policy_mode(%{head_policy: %{mode: "global"}}), do: :global
+  defp policy_mode(_ctx), do: :other
 
-  defp admitted(:fetch_published, %{grant: {:granted, grant}}, key, ctx),
+  defp admitted(:continue, _grant, _key, ctx), do: {:continue, ctx}
+  defp admitted({:close, reason}, _grant, _key, ctx), do: {:error, reason, ctx}
+  defp admitted({:refuse, reason}, _grant, _key, ctx), do: {:error, error(reason), ctx}
+
+  defp admitted(:fetch_published, {:granted, grant}, key, ctx),
     do: {:continue, granted(ctx, key, grant)}
 
-  defp admitted({:serve_published, shape}, %{grant: {:granted, grant}}, key, ctx) do
+  defp admitted({:serve_published, shape}, {:granted, grant}, key, ctx) do
     ctx = granted(ctx, key, grant)
     id = ctx.rpc_request["id"]
 

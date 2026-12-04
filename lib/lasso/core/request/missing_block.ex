@@ -6,7 +6,7 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.{Facts, RoutingPlan, Selection.CandidateCursor}
+  alias Lasso.RPC.{RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Recovery
 
@@ -102,12 +102,35 @@ defmodule Lasso.RPC.MissingBlock do
   @doc "Whether a numeric-block answer reports a missing block."
   @spec missing?(String.t(), term()) :: boolean()
   def missing?(method, answer),
-    do: recovery(&Recovery.missing/1, %{method: method, head?: false}, nil, answer, nil, nil)
+    do: Recovery.missing(kind(answer), method, :none, checked?(method, answer), :none)
 
   @doc "Whether an answer reports a missing block, with the phase's head evidence."
   @spec missing?(map(), term(), HeadSuitability.t() | nil, map()) :: boolean()
-  def missing?(ctx, answer, head, channel),
-    do: recovery(&Recovery.missing/1, %{method: ctx.method}, ctx, answer, head, channel)
+  def missing?(%{method: method} = ctx, answer, head, channel) do
+    Recovery.missing(
+      kind(answer),
+      method,
+      known_height(ctx),
+      checked?(method, answer),
+      core_head(head, channel)
+    )
+  end
+
+  @doc "Whether a client's answer starts a recovery, is declined, or stands."
+  @spec assess(map(), term(), HeadSuitability.t() | nil, map()) ::
+          :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), [tuple()]}
+  def assess(%{method: method} = ctx, answer, head, channel) do
+    Recovery.assess(
+      ctx.opts.request_origin,
+      not is_nil(ctx.head_policy),
+      not is_nil(ctx.null_recovery),
+      kind(answer),
+      method,
+      known_height(ctx),
+      checked?(method, answer),
+      core_head(head, channel)
+    )
+  end
 
   @doc """
   The peer routes whose evidence shows an empty log answer's propagation gap,
@@ -117,41 +140,18 @@ defmodule Lasso.RPC.MissingBlock do
   def gap_routes(%HeadSuitability{} = head, channel, height),
     do: Recovery.gap_routes(core_head(head), {channel.instance_id, channel.transport}, height)
 
-  @doc false
-  # Answers a recovery rule's questions from the request, its answer, the head evidence and
-  # the answering channel.
-  @spec recovery((map() -> term()), map(), map() | nil, term(), term(), map() | nil) :: term()
-  def recovery(rule, facts, ctx, answer, head, channel),
-    do: Facts.ask(rule, &recovery_fact(&1, &2, ctx, answer, head, channel), facts)
+  defp kind({:ok, %Success{}}), do: :success
+  defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available
+  defp kind(_answer), do: :other
 
-  defp recovery_fact(:origin, _facts, ctx, _answer, _head, _channel),
-    do: ctx.opts.request_origin
-
-  defp recovery_fact(:head_policy?, _facts, ctx, _answer, _head, _channel),
-    do: not is_nil(ctx.head_policy)
-
-  defp recovery_fact(:recovering?, _facts, ctx, _answer, _head, _channel),
-    do: not is_nil(ctx.null_recovery)
-
-  defp recovery_fact(:method, _facts, ctx, _answer, _head, _channel), do: ctx.method
-  defp recovery_fact(:kind, _facts, _ctx, {:ok, %Success{}}, _head, _channel), do: :success
-
-  defp recovery_fact(:kind, _facts, _ctx, {:error, %Error{category: :block_not_available}}, _, _),
-    do: :block_not_available
-
-  defp recovery_fact(:kind, _facts, _ctx, _answer, _head, _channel), do: :other
-
-  defp recovery_fact(:head?, _facts, _ctx, _answer, head, _channel),
-    do: match?(%HeadSuitability{}, head)
-
-  defp recovery_fact(:height, _facts, ctx, _answer, _head, _channel) do
+  defp known_height(ctx) do
     case height(ctx) do
       nil -> :none
       height -> {:some, height}
     end
   end
 
-  defp recovery_fact(:checked?, %{method: method}, _ctx, {:ok, result}, _head, _channel) do
+  defp checked?(method, {:ok, %Success{} = result}) do
     case Recovery.answer_check(method) do
       :null_result -> Success.null_result?(result)
       :empty_array -> Success.empty_array_result?(result)
@@ -159,10 +159,12 @@ defmodule Lasso.RPC.MissingBlock do
     end
   end
 
-  defp recovery_fact(:head, _facts, _ctx, _answer, head, _channel), do: core_head(head)
+  defp checked?(_method, _answer), do: false
 
-  defp recovery_fact(:route, _facts, _ctx, _answer, _head, channel),
-    do: {channel.instance_id, channel.transport}
+  defp core_head(%HeadSuitability{} = head, channel),
+    do: {:some, {core_head(head), {channel.instance_id, channel.transport}}}
+
+  defp core_head(_head, _channel), do: :none
 
   defp core_head(%HeadSuitability{evidence: evidence, band: band}) do
     observations = for {route, observed} <- evidence, do: observation(route, observed)

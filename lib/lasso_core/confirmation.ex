@@ -6,8 +6,6 @@ defmodule LassoCore.Confirmation do
   cannot answer leaves the send indeterminate rather than rejected.
   """
 
-  alias LassoCore.Facts
-
   @typedoc "Whether a finished send is only hinted, confirmed by lookup, or passed through."
   @type path :: :hint | :confirm | :pass
 
@@ -69,20 +67,10 @@ defmodule LassoCore.Confirmation do
     end
   end
 
-  @doc """
-  Whether a lookup may ask its route: it needs a route, then time left (`:remaining_ms`), then
-  a live caller (`:caller_alive`).
-  """
-  @spec lookup(:some | :none, Facts.t()) :: :ask | :unknown | {:read, atom()}
-  def lookup(:none, _facts), do: :unknown
-
-  def lookup(:some, facts) do
-    case Facts.read(facts, :remaining_ms) do
-      {:ok, remaining_ms} when remaining_ms > 0 -> alive(facts)
-      {:ok, _remaining_ms} -> :unknown
-      asked -> asked
-    end
-  end
+  @doc "Whether a lookup may ask its route: it needs a route, time left and a live caller."
+  @spec lookup(:some | :none, integer(), boolean()) :: :ask | :unknown
+  def lookup(:some, remaining_ms, true) when remaining_ms > 0, do: :ask
+  def lookup(_presence, _remaining_ms, _caller_alive), do: :unknown
 
   @doc "What a lookup's answer says about the transaction with `hash`."
   @spec evidence(answer(), String.t()) :: evidence()
@@ -131,14 +119,6 @@ defmodule LassoCore.Confirmation do
   @doc "Whole seconds to wait for a retry delay in milliseconds, rounded up."
   @spec retry_seconds(non_neg_integer()) :: non_neg_integer()
   def retry_seconds(retry_ms), do: div(retry_ms + 999, 1_000)
-
-  defp alive(facts) do
-    case Facts.read(facts, :caller_alive) do
-      {:ok, true} -> :ask
-      {:ok, false} -> :unknown
-      asked -> asked
-    end
-  end
 
   defp any_differs?([], _terminal), do: false
 

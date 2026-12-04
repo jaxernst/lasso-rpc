@@ -7,7 +7,7 @@ defmodule LassoCore.PossibleBroadcastTest do
   use ExUnit.Case, async: true
 
   alias Lasso.Core.Support.{ErrorNormalizer, TransactionOutcome}
-  alias Lasso.RPC.{AttemptIdentity, AttemptTerminal, ExecutionEnding, Facts}
+  alias Lasso.RPC.{AttemptIdentity, AttemptTerminal, ExecutionEnding}
   alias LassoCore.Ending
 
   # Committed by the adapter's stream limit (finch.ex) and by HTTP's retention refusal
@@ -41,8 +41,7 @@ defmodule LassoCore.PossibleBroadcastTest do
     reason = TransactionOutcome.reason(error)
     ending = ExecutionEnding.from_fact(@fact)
 
-    keeps? =
-      Facts.ask(&Ending.possible_broadcast?(ending, &1), fn :rejection, _ -> {:some, reason} end)
+    keeps? = Ending.rejection_decides?(ending) and Ending.unrecognized_rejection?({:some, reason})
 
     {error.code, reason, keeps?, error.retriable?}
   end

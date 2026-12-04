@@ -9,7 +9,6 @@ defmodule Lasso.RPC.NullRecovery do
   alias Lasso.RPC.{Channel, MissingBlock}
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.Selection.HeadSuitability
-  alias LassoCore.Recovery
 
   defmodule State do
     @moduledoc "The original missing answer held while its alternate is sent."
@@ -30,16 +29,11 @@ defmodule Lasso.RPC.NullRecovery do
   @spec assess(map(), Channel.t(), term(), HeadSuitability.t() | nil) ::
           :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), MapSet.t()}
   def assess(ctx, %Channel{} = channel, result, head) do
-    case MissingBlock.recovery(&Recovery.assess/1, %{}, ctx, answer(result), head, channel) do
+    case MissingBlock.assess(ctx, answer(result), head, channel) do
       {:recover, height, routes} -> {:recover, height, MapSet.new(routes)}
       other -> other
     end
   end
-
-  @doc "The method-specific missing-answer predicate."
-  @spec missing?(map(), term(), HeadSuitability.t() | nil, Channel.t()) :: boolean()
-  def missing?(ctx, result, head, channel),
-    do: MissingBlock.recovery(&Recovery.missing/1, %{}, ctx, answer(result), head, channel)
 
   defp answer(%Success{} = result), do: {:ok, result}
   defp answer(result), do: {:error, result}

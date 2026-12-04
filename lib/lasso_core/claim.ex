@@ -8,7 +8,6 @@ defmodule LassoCore.Claim do
   crosses into these rules.
   """
 
-  alias LassoCore.Facts
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -20,63 +19,54 @@ defmodule LassoCore.Claim do
   def mode(_value), do: :off
 
   @doc """
-  Assesses a canonical upstream response without granting physical-send permission.
-
-  Asks for its facts as `LassoCore.Facts` describes. Keys: `:response_kind` (the
-  attempt's response kind, or `:none` when it ended without one), `:resolution` (the error's
-  `{baseline_path, category}`, or `:none`), `:error_code`, `:execution_safety`, `:prepared?`
-  and `:override_prohibits_failover?`.
+  Assesses a canonical upstream response without granting physical-send permission, from the
+  attempt's response kind, the error's retained `{baseline_path, category}` resolution (or
+  `:none`), its code, the execution safety, whether the request was prepared and whether the
+  operator's override prohibits failover.
   """
-  @spec assess(Facts.t()) :: atom() | {:read, atom()}
-  def assess(facts) do
-    case Facts.read(facts, :response_kind) do
-      {:ok, :application_error} -> resolved_claim(facts)
-      {:ok, _kind} -> :not_application_claim
-      asked -> asked
-    end
-  end
+  @spec assess(atom(), {:some, {atom(), atom()}} | :none, term(), atom(), boolean(), boolean()) ::
+          atom()
+  def assess(:application_error, resolution, code, safety, prepared?, prohibited?),
+    do: resolved_claim(resolution, code, safety, prepared?, prohibited?)
 
-  defp resolved_claim(facts) do
-    case Facts.read(facts, :resolution) do
-      {:ok, {:some, {:data_selector, _category}}} -> :structural_revert
-      {:ok, {:some, {_path, category}}} -> code_claim(facts, category)
-      {:ok, :none} -> :missing_resolution
-      asked -> asked
-    end
-  end
+  def assess(_kind, _resolution, _code, _safety, _prepared?, _prohibited?),
+    do: :not_application_claim
 
-  defp code_claim(facts, category) do
-    case Facts.read(facts, :error_code) do
-      {:ok, code} when code == 3 -> :execution_code
-      {:ok, _code} when category == :local_capacity_rejection -> :local_safety
-      {:ok, _code} -> safety_claim(facts, category)
-      asked -> asked
-    end
-  end
+  defp resolved_claim(
+         {:some, {:data_selector, _category}},
+         _code,
+         _safety,
+         _prepared?,
+         _prohibited?
+       ),
+       do: :structural_revert
 
-  defp safety_claim(facts, category) do
-    case Facts.read(facts, :execution_safety) do
-      {:ok, :replay_safe} -> prepared_claim(facts, category)
-      {:ok, _safety} -> :unsafe_execution
-      asked -> asked
-    end
-  end
+  defp resolved_claim({:some, _resolution}, code, _safety, _prepared?, _prohibited?)
+       when code == 3,
+       do: :execution_code
 
-  defp prepared_claim(facts, category) do
-    case Facts.read(facts, :prepared?) do
-      {:ok, true} -> policy_claim(facts, category)
-      {:ok, false} -> :unproven_envelope
-      asked -> asked
-    end
-  end
+  defp resolved_claim(
+         {:some, {_path, :local_capacity_rejection}},
+         _code,
+         _safety,
+         _prepared?,
+         _prohibited?
+       ),
+       do: :local_safety
 
-  defp policy_claim(facts, category) do
-    case Facts.read(facts, :override_prohibits_failover?) do
-      {:ok, true} -> :operator_policy
-      {:ok, false} -> category_claim(category)
-      asked -> asked
-    end
-  end
+  defp resolved_claim({:some, _resolution}, _code, safety, _prepared?, _prohibited?)
+       when safety != :replay_safe,
+       do: :unsafe_execution
+
+  defp resolved_claim({:some, _resolution}, _code, _safety, false, _prohibited?),
+    do: :unproven_envelope
+
+  defp resolved_claim({:some, _resolution}, _code, _safety, true, true), do: :operator_policy
+
+  defp resolved_claim({:some, {_path, category}}, _code, _safety, true, false),
+    do: category_claim(category)
+
+  defp resolved_claim(:none, _code, _safety, _prepared?, _prohibited?), do: :missing_resolution
 
   defp category_claim(:execution_revert), do: :message_revert_shadow_only
   defp category_claim(category) when category in @claim_categories, do: :eligible_claim

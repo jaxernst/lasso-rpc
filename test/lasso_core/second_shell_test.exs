@@ -173,11 +173,10 @@ defmodule LassoCore.SecondShellTest do
     test "a granted publication serves the latest header without a send" do
       acquisition = Head.protected(:client, "eth_getBlockByNumber", ["latest", false])
 
-      assert ask(&Head.admit(acquisition, &1), fn :grant, _ -> {:granted, :grant} end) ==
-               {:serve_published, :header}
+      assert {:some, acquisition} = acquisition
 
-      assert ask(&Head.admit(Head.protected(:system, "eth_blockNumber", []), &1), &unasked/2) ==
-               :continue
+      assert Head.admit(acquisition, {:granted, :grant}, :other) == {:serve_published, :header}
+      assert Head.protected(:system, "eth_blockNumber", []) == :none
     end
 
     test "unranked candidates are walked in the order the core ranks them" do
@@ -210,7 +209,7 @@ defmodule LassoCore.SecondShellTest do
       {evidence, ledger} =
         Enum.reduce_while(routes, {Confirmation.initial(routes), ledger}, fn route,
                                                                              {evidence, ledger} ->
-          :ask = ask(&Confirmation.lookup(:some, &1), &lookup_fact/2)
+          :ask = Confirmation.lookup(:some, 500, true)
           answer = Map.fetch!(answers, route)
           ledger = Leases.hold(ledger, {:some, route})
           {ledger, _released} = Leases.release(ledger, {:some, route}, :transaction_lookup)
@@ -226,23 +225,10 @@ defmodule LassoCore.SecondShellTest do
       assert %{held: []} = Leases.finish(ledger, :none)
     end
 
-    test "a served read claims the stale hedge, and the hedge keeps its window once sent" do
-      claim = %{attempted: false, small_budget: false, claim: true}
-
-      assert ask(&Hedge.claim(:client, :replay_safe, :state, :other, &1), scripted(claim)) ==
-               :start
-
-      hedge = %{
-        target: {:found, {"c", :http}},
-        supported: true,
-        params_valid: true,
-        dispatched: true
-      }
-
-      assert ask(&Hedge.run(:other, &1), scripted(hedge)) == :record
-
-      assert ask(&Hedge.run(:other, &1), scripted(%{hedge | dispatched: false})) ==
-               :reopen
+    test "a served read may claim the stale hedge, and a found route takes the send" do
+      assert Hedge.claim?(:client, :replay_safe, :state, false, false, :any)
+      assert Hedge.send?(true, :any, true)
+      refute Hedge.send?(false, :any, true)
     end
   end
 
@@ -587,7 +573,19 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp perform(shell, :assess_missing) do
-    case ask(&Recovery.assess/1, &recovery_fact(&1, &2, shell)) do
+    assessment =
+      Recovery.assess(
+        :client,
+        false,
+        shell.recovery != nil,
+        answer_kind(shell),
+        "eth_getBlockByNumber",
+        {:some, @height},
+        shell.attempt.answer == :null,
+        {:some, {recovery_head(shell), {shell.attempt.channel, :http}}}
+      )
+
+    case assessment do
       {:recover, _height, routes} -> observe(%{shell | missing: routes}, {:missing, :recover})
       assessment -> observe(shell, {:missing, assessment})
     end
@@ -694,22 +692,14 @@ defmodule LassoCore.SecondShellTest do
   defp retire(%{last_error: nil} = shell, _reason), do: shell
 
   defp retire(%{last_error: error} = shell, reason) do
-    rule = &Request.retirement(:uncaptured, :other, :typed, reason, &1)
-
-    case ask(rule, &retirement_fact(&1, &2, shell)) do
-      :keep -> shell
+    case Request.retirement(:uncaptured, :other, :typed, reason, holds?(shell)) do
       :summarize -> %{shell | last_error: %{error | token: nil}}
       :discard -> %{release(shell, error, reason) | last_error: %{error | token: nil}}
     end
   end
 
-  defp retirement_fact(:claim_holds, _facts, %{claim: %{original: original}, last_error: error}),
-    do: original == error
-
-  defp retirement_fact(:claim_holds, _facts, _shell), do: false
-
-  defp retirement_fact(:recovery_holds, _facts, %{recovery: original, last_error: error}),
-    do: original == error
+  defp holds?(%{claim: %{original: error}, last_error: error}), do: true
+  defp holds?(%{recovery: original, last_error: error}), do: original == error
 
   defp release(shell, nil, _reason), do: shell
 
@@ -773,20 +763,6 @@ defmodule LassoCore.SecondShellTest do
 
   defp current(%{fleet: fleet, channel: channel}), do: Map.fetch!(fleet, channel)
 
-  defp lookup_fact(:remaining_ms, _facts), do: 500
-  defp lookup_fact(:caller_alive, _facts), do: true
-
-  defp unasked(key, _facts), do: flunk("asked for #{key}")
-  defp scripted(answers), do: fn key, _facts -> Map.fetch!(answers, key) end
-
-  # A rule asks for one fact at a time until it decides.
-  defp ask(rule, read, facts \\ %{}) do
-    case rule.(facts) do
-      {:read, key} -> ask(rule, read, Map.put(facts, key, read.(key, facts)))
-      verdict -> verdict
-    end
-  end
-
   # How the script's answer qualifies under the head policy, and what it does to a circuit.
   defp disposition(%{attempt: %{answer: answer}} = shell) when answer in [:success, :null],
     do: upstream_of(shell, shell.attempt).head_decision
@@ -806,22 +782,10 @@ defmodule LassoCore.SecondShellTest do
   defp certainty(:timeout), do: :indeterminate
   defp certainty(_answer), do: :dispatched
 
-  defp recovery_fact(:origin, _facts, _shell), do: :client
-  defp recovery_fact(:head_policy?, _facts, _shell), do: false
-  defp recovery_fact(:recovering?, _facts, shell), do: shell.recovery != nil
-  defp recovery_fact(:height, _facts, _shell), do: {:some, @height}
-  defp recovery_fact(:method, _facts, _shell), do: "eth_getBlockByNumber"
-  defp recovery_fact(:head?, _facts, _shell), do: true
-  defp recovery_fact(:route, _facts, shell), do: {shell.attempt.channel, :http}
-  defp recovery_fact(:checked?, _facts, shell), do: shell.attempt.answer == :null
+  defp answer_kind(%{attempt: %{answer: answer}}) when answer in [:success, :null], do: :success
+  defp answer_kind(_shell), do: :other
 
-  defp recovery_fact(:kind, _facts, %{attempt: %{answer: answer}})
-       when answer in [:success, :null],
-       do: :success
-
-  defp recovery_fact(:kind, _facts, _shell), do: :other
-
-  defp recovery_fact(:head, _facts, shell) do
+  defp recovery_head(shell) do
     observations =
       for {instance, %{head: head}} <- Enum.sort(shell.fleet), head != nil do
         Recovery.observation(route: {instance, :http}, fresh?: true, height: {:some, head})

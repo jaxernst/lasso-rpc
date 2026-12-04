@@ -3,13 +3,14 @@ defmodule LassoCore.Recovery do
   One extra send for a client's missing numeric block, authorized only by fresh evidence of
   the block on another physical instance in the current phase scope.
 
-  Head evidence arrives as a list of route observations and the head band. A route is
-  `{instance_id, transport}`. Of an answer the rules see its kind and the one byte-level fact
-  `answer_check/1` asks the shell to read.
+  Head evidence arrives as a list of route observations and the head band, with the answering
+  route; a route is `{instance_id, transport}`. Of an answer the rules see its kind
+  (`:success`, `:block_not_available` or `:other`) and whether it passed the one byte-level
+  check `answer_check/1` names.
   """
 
   require Record
-  alias LassoCore.{Budget, Facts}
+  alias LassoCore.Budget
 
   @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
   @return_margin_ms 25
@@ -51,46 +52,28 @@ defmodule LassoCore.Recovery do
   own head. An unobserved route's empty answer for a range that ended further back stands, so
   history reads keep one send.
 
-  Asks for its facts as `LassoCore.Facts` describes. Keys: `:kind` (`:success`, `:block_not_available` or `:other`), `:method`,
-  `:head?` (whether head evidence was captured), `:height` (`{:some, height}` or `:none`),
-  `:checked?` (the `answer_check/1` fact of a success), `:head` and `:route`.
+  `height` is the request's numeric height as an option, and `head` the captured head evidence
+  with the answering route, or `:none`.
   """
-  @spec missing(Facts.t()) :: boolean() | {:read, atom()}
-  def missing(facts) do
-    case Facts.read(facts, :kind) do
-      {:ok, :success} -> success_missing(facts)
-      {:ok, :block_not_available} -> true
-      {:ok, _other} -> false
-      asked -> asked
-    end
-  end
+  @spec missing(
+          atom(),
+          binary(),
+          {:some, integer()} | :none,
+          boolean(),
+          {:some, {head(), route()}} | :none
+        ) ::
+          boolean()
+  def missing(:block_not_available, _method, _height, _checked?, _head), do: true
 
-  defp success_missing(facts) do
-    with {:ok, method} <- Facts.read(facts, :method),
-         {:ok, head?} <- Facts.read(facts, :head?) do
-      cond do
-        method == "eth_getLogs" and head? -> log_gap?(facts)
-        method in @null_methods -> checked?(facts)
-        true -> false
-      end
-    end
-  end
+  def missing(:success, "eth_getLogs", {:some, height}, true, {:some, {head, route}}),
+    do: gap_routes(head, route, height) != []
 
-  defp log_gap?(facts) do
-    with {:ok, {:some, height}} <- Facts.read(facts, :height),
-         {:ok, true} <- Facts.read(facts, :checked?),
-         {:ok, head} <- Facts.read(facts, :head),
-         {:ok, route} <- Facts.read(facts, :route) do
-      gap_routes(head, route, height) != []
-    else
-      {:read, key} -> {:read, key}
-      _legitimate_empty -> false
-    end
-  end
+  def missing(:success, "eth_getLogs", _height, _checked?, {:some, _head}), do: false
 
-  defp checked?(facts) do
-    with {:ok, checked?} <- Facts.read(facts, :checked?), do: checked?
-  end
+  def missing(:success, method, _height, checked?, _head) when method in @null_methods,
+    do: checked?
+
+  def missing(_kind, _method, _height, _checked?, _head), do: false
 
   @doc """
   The peer routes whose evidence shows an empty log answer's propagation gap, and so the
@@ -116,49 +99,39 @@ defmodule LassoCore.Recovery do
   Whether a client's answer starts a recovery, is declined for lack of evidence, or stands.
   Recovery needs a client request with no head policy and no recovery already running, a
   numeric height and a missing answer; it may use another instance whose fresh head reached
-  the height, or for empty logs only the peers that showed the gap.
-
-  Asks for facts as `missing/1` does, adding `:origin`, `:head_policy?` and `:recovering?`.
+  the height, or for empty logs only the peers that showed the gap. The answer and evidence
+  are as `missing/5` reads them.
   """
-  @spec assess(Facts.t()) ::
-          :ordinary
-          | {:declined, :no_fresh_evidence}
-          | {:recover, integer(), [route()]}
-          | {:read, atom()}
-  def assess(facts) do
-    with {:ok, :client} <- Facts.read(facts, :origin),
-         {:ok, false} <- Facts.read(facts, :head_policy?),
-         {:ok, false} <- Facts.read(facts, :recovering?),
-         {:ok, {:some, height}} <- Facts.read(facts, :height),
-         true <- missing(facts),
-         routes when is_list(routes) <- alternates(facts, height) do
-      if routes == [], do: {:declined, :no_fresh_evidence}, else: {:recover, height, routes}
-    else
-      {:read, key} -> {:read, key}
-      _ordinary -> :ordinary
+  @spec assess(
+          :client | :system,
+          boolean(),
+          boolean(),
+          atom(),
+          binary(),
+          {:some, integer()} | :none,
+          boolean(),
+          {:some, {head(), route()}} | :none
+        ) :: :ordinary | {:declined, :no_fresh_evidence} | {:recover, integer(), [route()]}
+  def assess(:client, false, false, kind, method, {:some, height} = known, checked?, head) do
+    case missing(kind, method, known, checked?, head) do
+      true -> recovery(height, alternates(kind, method, head, height))
+      false -> :ordinary
     end
   end
 
-  defp alternates(facts, height) do
-    with {:ok, kind} <- Facts.read(facts, :kind),
-         {:ok, log_answer?} <- log_answer?(facts, kind),
-         {:ok, true} <- Facts.read(facts, :head?),
-         {:ok, head} <- Facts.read(facts, :head),
-         {:ok, route} <- Facts.read(facts, :route) do
-      if log_answer?,
-        do: gap_routes(head, route, height),
-        else: fresh_peers(head, route, height)
-    else
-      {:read, key} -> {:read, key}
-      {:ok, false} -> []
-    end
-  end
+  def assess(_origin, _head_policy?, _recovering?, _kind, _method, _height, _checked?, _head),
+    do: :ordinary
 
-  defp log_answer?(facts, :success) do
-    with {:ok, method} <- Facts.read(facts, :method), do: {:ok, method == "eth_getLogs"}
-  end
+  defp recovery(_height, []), do: {:declined, :no_fresh_evidence}
+  defp recovery(height, routes), do: {:recover, height, routes}
 
-  defp log_answer?(_facts, _kind), do: {:ok, false}
+  defp alternates(_kind, _method, :none, _height), do: []
+
+  defp alternates(:success, "eth_getLogs", {:some, {head, route}}, height),
+    do: gap_routes(head, route, height)
+
+  defp alternates(_kind, _method, {:some, {head, route}}, height),
+    do: fresh_peers(head, route, height)
 
   defp fresh_peers(head(observations: observations), {instance_id, _transport}, height),
     do: :lists.map(&elem(&1, 0), reached_peers(observations, instance_id, height))
@@ -179,36 +152,6 @@ defmodule LassoCore.Recovery do
 
   defp in_band({peer, observed}, height, band),
     do: if(observed - height <= band, do: [peer], else: [])
-
-  @doc """
-  Why a request may not spend its extra send on an alternate, or `:admitted`: the extra send
-  is spent, the dispatch limit is reached, or less than the alternate's minimum and the return
-  margin is left. Asks for `:now_us`, the time since the request's start, only once the first
-  two allow the send.
-  """
-  @spec denial(Budget.t(), Facts.t()) ::
-          :extra_send_spent
-          | :dispatch_budget_denied
-          | :deadline_denied
-          | :admitted
-          | {:read, :now_us}
-  def denial(%{extra_send: :spent}, _facts), do: :extra_send_spent
-
-  def denial(%{dispatch_count: count, dispatch_limit: limit}, _facts) when count >= limit,
-    do: :dispatch_budget_denied
-
-  def denial(budget, facts) do
-    case Facts.read(facts, :now_us) do
-      {:ok, now} ->
-        case deadline_denied?(budget, now) do
-          true -> :deadline_denied
-          false -> :admitted
-        end
-
-      asked ->
-        asked
-    end
-  end
 
   @doc """
   Whether less than an alternate's minimum and the return margin is left at `now_us`, the time

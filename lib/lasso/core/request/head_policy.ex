@@ -14,7 +14,7 @@ defmodule Lasso.RPC.HeadPolicy do
   alias Lasso.JSONRPC.{Error, Quantity}
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.HeadEvidence
-  alias Lasso.RPC.{Facts, HeadRecovery, PreparedRequest, RequestContext}
+  alias Lasso.RPC.{HeadRecovery, PreparedRequest, RequestContext}
   alias Lasso.RPC.Response.Success
   alias LassoCore.Head
 
@@ -46,12 +46,13 @@ defmodule Lasso.RPC.HeadPolicy do
 
   @spec initialize(RequestContext.t()) :: RequestContext.t()
   def initialize(ctx) do
-    protected = Head.protected(ctx.opts.request_origin, ctx.method, ctx.params)
-    {mode, facts} = Facts.collect(&Head.policy(protected, &1), &configured(&1, &2, ctx))
-    initialized(mode, facts, ctx)
+    case Head.protected(ctx.opts.request_origin, ctx.method, ctx.params) do
+      {:some, _acquisition} -> initialized(configured(ctx), ctx)
+      :none -> ctx
+    end
   end
 
-  defp configured(:configured, _facts, ctx) do
+  defp configured(ctx) do
     case ConfigStore.get_chain(ctx.opts.profile, ctx.chain_id) do
       {:ok, %{head_policy: "local"} = chain} -> {:local, chain}
       {:ok, %{head_policy: "global"} = chain} -> {:global, chain}
@@ -59,9 +60,9 @@ defmodule Lasso.RPC.HeadPolicy do
     end
   end
 
-  defp initialized(:off, _facts, ctx), do: ctx
+  defp initialized(:off, ctx), do: ctx
 
-  defp initialized(mode, %{configured: {mode, chain}}, ctx) do
+  defp initialized({mode, chain}, ctx) do
     key = {ctx.opts.profile, ctx.chain_id}
     floor = if mode == :local, do: snapshot_floor(key)
     recovery = if mode == :local, do: HeadRecovery.read(key)
@@ -143,31 +144,34 @@ defmodule Lasso.RPC.HeadPolicy do
           | {:retry, Error.t(), RequestContext.t()}
           | {:error, Error.t(), RequestContext.t()}
   def accept(result, ctx, source) do
-    {acceptance, facts} =
-      Facts.collect(
-        &Head.accept(mode(ctx.head_policy), bounds(ctx.head_policy), &1),
-        &acceptance_fact(&1, &2, result, ctx, source)
-      )
-
-    accepted(acceptance, facts, result, ctx)
+    case Head.accept(mode(ctx.head_policy), Admission.guarded?(ctx)) do
+      :check_published -> Admission.accept(result, ctx)
+      {:refuse, reason} -> {:error, Admission.error(reason), ctx}
+      :pass -> {:ok, result, ctx}
+      :check_header -> check_header(result, ctx, source)
+    end
   end
 
   defp mode(nil), do: :off
   defp mode(%{mode: "global"}), do: :global
   defp mode(_policy), do: :local
 
-  defp bounds(nil), do: :none
-  defp bounds(%{mode: "global"}), do: :none
+  defp check_header(result, %{head_policy: policy} = ctx, source) do
+    now = System.system_time(:millisecond)
+    header = header(result)
+    bounds = {option(policy.target), option(policy.minimum_height), policy.max_head_age_ms}
 
-  defp bounds(policy),
-    do: {option(policy.target), option(policy.minimum_height), policy.max_head_age_ms}
+    with :advance <- Head.header(now, header, bounds),
+         {:ok, height, _timestamp, decoded} = header,
+         :ok <- advance(policy, height, decoded["hash"], source) do
+      accepted(now, header, result, ctx)
+    else
+      {:reject, reason} -> reject(ctx, reason)
+      {:error, reason} -> reject(ctx, reason)
+    end
+  end
 
-  defp acceptance_fact(:guarded, _facts, _result, ctx, _source), do: Admission.guarded?(ctx)
-
-  defp acceptance_fact(:now_ms, _facts, _result, _ctx, _source),
-    do: System.system_time(:millisecond)
-
-  defp acceptance_fact(:header, _facts, %Success{} = response, _ctx, _source) do
+  defp header(%Success{} = response) do
     with {:ok, %{"number" => number, "timestamp" => timestamp, "hash" => hash} = header} <-
            Success.decode_result(response),
          {:ok, height} <- Quantity.decode(number),
@@ -179,23 +183,7 @@ defmodule Lasso.RPC.HeadPolicy do
     end
   end
 
-  defp acceptance_fact(:advance, %{header: {:ok, height, _, header}}, _result, ctx, source),
-    do: advance(ctx.head_policy, height, header["hash"], source)
-
-  defp accepted(:check_published, _facts, result, ctx), do: Admission.accept(result, ctx)
-
-  defp accepted({:refuse, reason}, _facts, _result, ctx),
-    do: {:error, Admission.error(reason), ctx}
-
-  defp accepted(:pass, _facts, result, ctx), do: {:ok, result, ctx}
-  defp accepted({:reject, reason}, _facts, _result, ctx), do: reject(ctx, reason)
-
-  defp accepted(
-         :accept,
-         %{now_ms: now, header: {:ok, height, timestamp, header}},
-         response,
-         ctx
-       ) do
+  defp accepted(now, {:ok, height, timestamp, header}, response, ctx) do
     policy = ctx.head_policy
     number = header["number"]
 

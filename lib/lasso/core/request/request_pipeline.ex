@@ -37,7 +37,6 @@ defmodule Lasso.RPC.RequestPipeline do
     Channel,
     ExecutionEnding,
     ExecutionProjector,
-    Facts,
     HeadPolicy,
     MissingBlock,
     NullRecovery,
@@ -1313,7 +1312,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp exhaustion_error(ctx) do
-    {reason, choice} = choose_error(&ErrorChoice.exhaustion/1, ctx)
+    {reason, choice} = ErrorChoice.exhaustion(errors(ctx))
     {reason, render_error(choice, ctx, nil)}
   end
 
@@ -1976,10 +1975,10 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = end_with(ctx, :providers_exhausted)
 
     terminal_error =
-      render_error(choose_error(&ErrorChoice.profile_exhaustion/1, ctx), ctx, terminal_error)
+      render_error(ErrorChoice.profile_exhaustion(errors(ctx)), ctx, terminal_error)
 
     {terminal_error, adopt?} =
-      case choose_error(&ErrorChoice.method_rejection(&1, held_category(terminal_error)), ctx) do
+      case ErrorChoice.method_rejection(errors(ctx), held_category(terminal_error)) do
         {:keep, adopt?} -> {terminal_error, adopt?}
         {:answer, choice, adopt?} -> {render_error(choice, ctx, terminal_error), adopt?}
       end
@@ -2005,16 +2004,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp policy_dispatched_error(_ctx), do: nil
 
   defp retire_last_error(%{last_attempt_error: error} = ctx, reason) do
-    rule =
-      &Request.retirement(
-        captured_route(ctx),
-        broadcast_safety(ctx),
-        typed(error),
-        reason,
-        &1
-      )
+    held? = ClaimAudit.holds_original?(ctx, error) or NullRecovery.holds_original?(ctx, error)
 
-    case Facts.ask(rule, &retirement_fact(&1, &2, ctx, error)) do
+    case Request.retirement(
+           captured_route(ctx),
+           broadcast_safety(ctx),
+           typed(error),
+           reason,
+           held?
+         ) do
       :keep ->
         ctx
 
@@ -2028,12 +2026,6 @@ defmodule Lasso.RPC.RequestPipeline do
         }
     end
   end
-
-  defp retirement_fact(:claim_holds, _facts, ctx, error),
-    do: ClaimAudit.holds_original?(ctx, error)
-
-  defp retirement_fact(:recovery_holds, _facts, ctx, error),
-    do: NullRecovery.holds_original?(ctx, error)
 
   defp captured_route(%{routing_capture: {:ok, _, %{route: %{}}}}), do: :captured
   defp captured_route(_ctx), do: :uncaptured
@@ -2057,15 +2049,10 @@ defmodule Lasso.RPC.RequestPipeline do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
     openness =
-      Facts.ask(
-        &Request.error_openness(
-          guard_state,
-          RequestContext.terminal_reason(ctx),
-          jerr.category,
-          &1
-        ),
-        fn :request_open, _facts -> request_openness(ctx, caller_guard) end
-      )
+      case Request.error_openness(guard_state, RequestContext.terminal_reason(ctx), jerr.category) do
+        :ask -> close(request_openness(ctx, caller_guard))
+        openness -> openness
+      end
 
     case openness do
       :render ->
@@ -2147,6 +2134,9 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
+  defp close(:ok), do: :render
+  defp close(closed), do: {:close, closed}
+
   defp request_openness(ctx, caller_guard) do
     case request_open(ctx, caller_guard) do
       :ok -> :ok
@@ -2188,71 +2178,34 @@ defmodule Lasso.RPC.RequestPipeline do
   # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
   # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
   # diagnostic summary, never becomes the answer. The choice is `LassoCore.ErrorChoice`'s.
-  defp choose_error(rule, ctx), do: Facts.ask(rule, fn key, _facts -> error_fact(key, ctx) end)
-
-  defp mixed_method_not_found?(ctx, reason),
-    do: choose_error(&ErrorChoice.mixed_method_not_found?(&1, error_category(reason)), ctx)
-
-  defp error_fact(:budget_only?, ctx),
-    do: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx)
-
-  defp error_fact(:dispatch_spent?, ctx) do
-    match?(
-      %{
-        request: %{
-          budget: %{
-            execution_safety: :replay_safe,
-            dispatch_count: count,
-            dispatch_limit: limit
-          }
-        }
-      }
-      when count >= limit,
-      ctx
-    )
+  defp errors(%RequestContext{request: %{budget: budget, attempted_channels: attempts}} = ctx) do
+    %{
+      budget_only?: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx),
+      dispatch_spent?:
+        budget.execution_safety == :replay_safe and budget.dispatch_count >= budget.dispatch_limit,
+      dispatch_count: budget.dispatch_count,
+      head_policy_error: held_category(head_policy_error(ctx)),
+      last_attempt_error: held_category(ctx.last_attempt_error),
+      last_attempt: last_attempt(attempts),
+      log_range_advice?: match?(%{method: "eth_getLogs", log_range_error: %JError{}}, ctx),
+      log_range_error?: present(ctx.log_range_error) != :none,
+      policy_dispatched?: not is_nil(policy_dispatched_error(ctx)),
+      terminal_response?: match?(%{terminal_attempt_fact: %AttemptTerminal.Response{}}, ctx),
+      attempts: attempts
+    }
   end
 
-  defp error_fact(:profile_dispatch_spent?, ctx) do
-    ctx.request.budget.dispatch_count >= ctx.request.budget.dispatch_limit and
-      ctx.request.budget.execution_safety == :replay_safe
-  end
+  defp last_attempt([]), do: :none
 
-  defp error_fact(:dispatch_count, ctx), do: ctx.request.budget.dispatch_count
-  defp error_fact(:head_policy_error, ctx), do: held_category(head_policy_error(ctx))
-
-  defp error_fact(:last_attempt_error, %RequestContext{last_attempt_error: error}),
-    do: held_category(error)
-
-  defp error_fact(:last_attempt_error, _ctx), do: :none
-
-  defp error_fact(:last_attempt, %RequestContext{
-         request: %{attempted_channels: [_ | _] = attempts}
-       }) do
-    %{channel: _channel, category: category, code: code} = List.last(attempts)
+  defp last_attempt(attempts) do
+    %{category: category, code: code} = List.last(attempts)
     {:some, {present(code), present(category)}}
   end
 
-  defp error_fact(:last_attempt, _ctx), do: :none
+  defp mixed_method_not_found?(%RequestContext{request: %{attempted_channels: attempts}}, reason),
+    do: ErrorChoice.mixed_method_not_found?(attempts, error_category(reason))
 
-  defp error_fact(:log_range_advice?, ctx),
-    do: match?(%RequestContext{method: "eth_getLogs", log_range_error: %JError{}}, ctx)
-
-  defp error_fact(:log_range_error?, ctx), do: present(ctx.log_range_error) != :none
-  defp error_fact(:policy_dispatched?, ctx), do: not is_nil(policy_dispatched_error(ctx))
-
-  defp error_fact(:terminal_response?, ctx),
-    do: match?(%RequestContext{terminal_attempt_fact: %AttemptTerminal.Response{}}, ctx)
-
-  defp error_fact({:attempt_category, index}, %RequestContext{
-         request: %{attempted_channels: attempts}
-       }) do
-    case Enum.drop(attempts, index) do
-      [attempt | _rest] -> {:some, attempt.category}
-      [] -> :none
-    end
-  end
-
-  defp error_fact({:attempt_category, _index}, _ctx), do: :none
+  defp mixed_method_not_found?(_ctx, _reason), do: false
 
   defp head_policy_error(%{head_policy: %{last_error: %JError{} = error}}), do: error
   defp head_policy_error(_ctx), do: nil
@@ -2268,10 +2221,10 @@ defmodule Lasso.RPC.RequestPipeline do
   defp present(value), do: {:some, value}
 
   defp advised_error(ctx, choice, given),
-    do: render_error(choose_error(&ErrorChoice.advice(&1, choice), ctx), ctx, given)
+    do: render_error(ErrorChoice.advice(errors(ctx), choice), ctx, given)
 
   defp dispatch_exhaustion_error(ctx),
-    do: render_error(choose_error(&ErrorChoice.dispatch_exhaustion/1, ctx), ctx, nil)
+    do: render_error(ErrorChoice.dispatch_exhaustion(errors(ctx)), ctx, nil)
 
   defp render_error({:replaced, made, answer}, ctx, given) do
     render_error(made, ctx, given)

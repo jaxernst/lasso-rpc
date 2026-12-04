@@ -84,36 +84,14 @@ defmodule LassoCore.RequestSurfaceTest do
   # request_pipeline.ex:2278-2297: a raw broadcast through a captured route keeps its error when
   # a retry starts; otherwise a held original is summarized and any other error discarded.
   test "a retired error is kept, summarized or discarded as base retires it" do
-    holds = %{claim_holds: false, recovery_holds: false}
-
-    assert Request.retirement(:captured, :broadcast, :untyped, :retry_started, %{}) == :keep
-    assert Request.retirement(:uncaptured, :other, :untyped, :exhausted, %{}) == :keep
-    assert Request.retirement(:captured, :broadcast, :typed, :retry_started, %{}) == :keep
-
-    assert Request.retirement(:captured, :broadcast, :typed, :exhausted, %{}) ==
-             {:read, :claim_holds}
-
-    assert Request.retirement(:uncaptured, :broadcast, :typed, :retry_started, %{}) ==
-             {:read, :claim_holds}
-
-    assert Request.retirement(:captured, :other, :typed, :retry_started, %{}) ==
-             {:read, :claim_holds}
-
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, %{
-             holds
-             | claim_holds: true
-           }) ==
-             :summarize
-
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, %{claim_holds: false}) ==
-             {:read, :recovery_holds}
-
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, %{
-             holds
-             | recovery_holds: true
-           }) == :summarize
-
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, holds) == :discard
+    assert Request.retirement(:captured, :broadcast, :untyped, :retry_started, false) == :keep
+    assert Request.retirement(:uncaptured, :other, :untyped, :exhausted, true) == :keep
+    assert Request.retirement(:captured, :broadcast, :typed, :retry_started, true) == :keep
+    assert Request.retirement(:captured, :broadcast, :typed, :exhausted, false) == :discard
+    assert Request.retirement(:uncaptured, :broadcast, :typed, :retry_started, false) == :discard
+    assert Request.retirement(:captured, :other, :typed, :retry_started, true) == :summarize
+    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, true) == :summarize
+    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, false) == :discard
   end
 
   # request_pipeline.ex:2346-2349: past the deadline every error but a cancellation becomes
@@ -129,28 +107,16 @@ defmodule LassoCore.RequestSurfaceTest do
   # request_pipeline.ex:2300-2341: without a guard an error renders; with one, a request ended
   # for its caller or a cancellation closes for the caller, and otherwise openness decides.
   test "an error renders or closes as its caller's openness says" do
-    open = %{request_open: :ok}
+    assert Request.error_openness(:unchecked, :caller_abandoned, :cancelled) == :render
 
-    assert Request.error_openness(:unchecked, :caller_abandoned, :cancelled, %{}) == :render
-
-    assert Request.error_openness(:checked, :caller_abandoned, :server_error, open) ==
+    assert Request.error_openness(:checked, :caller_abandoned, :server_error) ==
              {:close, :caller_abandoned}
 
-    assert Request.error_openness(:checked, :providers_exhausted, :cancelled, open) ==
+    assert Request.error_openness(:checked, :providers_exhausted, :cancelled) ==
              {:close, :caller_abandoned}
 
-    assert Request.error_openness(:checked, :providers_exhausted, :server_error, %{}) ==
-             {:read, :request_open}
-
-    assert Request.error_openness(:checked, nil, :server_error, open) == :render
-
-    assert Request.error_openness(:checked, nil, :server_error, %{
-             request_open: :caller_abandoned
-           }) == {:close, :caller_abandoned}
-
-    assert Request.error_openness(:checked, nil, :server_error, %{
-             request_open: :deadline_exhausted
-           }) == {:close, :deadline_exhausted}
+    assert Request.error_openness(:checked, :providers_exhausted, :server_error) == :ask
+    assert Request.error_openness(:checked, nil, :server_error) == :ask
   end
 
   # request_pipeline.ex:471-540: a captured channel serves only a system request; a pin fails

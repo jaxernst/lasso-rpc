@@ -7,7 +7,6 @@ defmodule LassoCore.Ending do
   """
 
   require Record
-  alias LassoCore.Facts
 
   Record.defrecord(:admission, [:reason])
   Record.defrecord(:predispatch_failure, [:reason, :elapsed_us])
@@ -102,48 +101,27 @@ defmodule LassoCore.Ending do
   def authoritative_not_dispatched?(_ending), do: false
 
   @doc """
-  Whether a signed-transaction send with no recognized answer may have broadcast the
-  transaction: an unclassified rejection, an invalid response, a timeout or a dispatched
-  transport failure. A refusal or a recognized rejection did not. Once the ending leaves only
-  the rejection to decide, the answer is `{:read, :rejection}` until `facts` holds it: the
-  rejection rule the attempt's error matched, or `:none` when it has no error value to match.
+  Whether a signed-transaction send's ending leaves its broadcast to the rejection it matched.
+  A refusal, a success or a method-not-found answer did not broadcast; an invalid response, a
+  timeout, a dispatched transport failure or another error may have.
   """
-  @spec possible_broadcast?(t(), Facts.t()) ::
-          boolean() | {:read, :rejection}
-  def possible_broadcast?(ending, facts) do
+  @spec rejection_decides?(t()) :: boolean()
+  def rejection_decides?(ending) do
     cond do
       authoritative_not_dispatched?(ending) -> false
       match?(response(kind: :success), ending) -> false
       match?(response(error_code: {:some, -32_601}), ending) -> false
-      true -> unrecognized_rejection?(facts)
-    end
-  end
-
-  defp unrecognized_rejection?(facts) do
-    case Facts.read(facts, :rejection) do
-      {:ok, {:some, reason}} -> reason == :other
-      {:ok, :none} -> true
-      asked -> asked
+      true -> true
     end
   end
 
   @doc """
-  A recognized pruned-state answer to a replay-safe read of a past block executed nothing and
-  names why, so the read walks past full nodes to an archive within the admission cap.
-  Asks for `:execution_safety`, `:historical_read?` and `:pruned_state?` as
-  `LassoCore.Facts` describes.
+  Whether a rejection leaves the send possibly broadcast: the rule the attempt's error matched
+  is unclassified, or the attempt had no error value to match.
   """
-  @spec pruned_state_refusal?(Facts.t()) :: boolean() | {:read, atom()}
-  def pruned_state_refusal?(facts) do
-    with {:ok, :replay_safe} <- Facts.read(facts, :execution_safety),
-         {:ok, true} <- Facts.read(facts, :historical_read?),
-         {:ok, pruned_state?} <- Facts.read(facts, :pruned_state?) do
-      pruned_state?
-    else
-      {:read, key} -> {:read, key}
-      {:ok, _other} -> false
-    end
-  end
+  @spec unrecognized_rejection?({:some, atom()} | :none) :: boolean()
+  def unrecognized_rejection?({:some, reason}), do: reason == :other
+  def unrecognized_rejection?(:none), do: true
 
   @doc """
   The reason and latency of an attempt that did not succeed. A result of another shape is

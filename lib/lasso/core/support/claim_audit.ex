@@ -14,7 +14,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, Facts, RequestContext}
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.Claim
@@ -55,17 +55,20 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   @doc "Assesses a canonical upstream response without granting physical-send permission."
   @spec assess(map(), map()) :: atom()
-  def assess(%{fact: fact} = outcome, ctx),
-    do: Facts.ask(&Claim.assess/1, fn key, _facts -> claim_fact(key, fact, outcome, ctx) end)
+  def assess(%{fact: %AttemptTerminal.Response{kind: kind} = fact} = outcome, ctx) do
+    Claim.assess(
+      kind,
+      resolution(outcome),
+      fact.error_code,
+      fact.identity.execution_safety,
+      not is_nil(ctx.prepared_request),
+      override_prohibits_failover?(ctx)
+    )
+  end
 
   def assess(_outcome, _ctx), do: :not_application_claim
 
-  defp claim_fact(:response_kind, %AttemptTerminal.Response{kind: kind}, _outcome, _ctx),
-    do: kind
-
-  defp claim_fact(:response_kind, _fact, _outcome, _ctx), do: :none
-
-  defp claim_fact(:resolution, _fact, outcome, _ctx) do
+  defp resolution(outcome) do
     case error(outcome) do
       %JError{resolution: %ErrorResolution{} = resolution} ->
         {:some, {resolution.baseline_path, resolution.category}}
@@ -74,13 +77,6 @@ defmodule Lasso.Core.Support.ClaimAudit do
         :none
     end
   end
-
-  defp claim_fact(:error_code, fact, _outcome, _ctx), do: fact.error_code
-  defp claim_fact(:execution_safety, fact, _outcome, _ctx), do: fact.identity.execution_safety
-  defp claim_fact(:prepared?, _fact, _outcome, ctx), do: not is_nil(ctx.prepared_request)
-
-  defp claim_fact(:override_prohibits_failover?, _fact, _outcome, ctx),
-    do: override_prohibits_failover?(ctx)
 
   @doc "Records one canonical attempt, including denominators and shadow-only revert claims."
   @spec census(map(), map(), map()) :: :ok

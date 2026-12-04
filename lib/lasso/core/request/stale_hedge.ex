@@ -37,7 +37,6 @@ defmodule Lasso.RPC.StaleHedge do
 
   alias Lasso.RPC.{
     AttemptProjection,
-    Facts,
     RequestContext,
     RequestOptions,
     RequestPipeline
@@ -68,19 +67,17 @@ defmodule Lasso.RPC.StaleHedge do
       ) do
     key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
-    rule =
-      &Hedge.claim(
+    claimable? =
+      Hedge.claim?(
         ctx.opts.request_origin,
         ctx.request.budget.execution_safety,
         elem(key, 3),
-        logs(ctx.method),
-        &1
+        RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
+        small_budget?(candidate.config),
+        range_ends(ctx.method, ctx.params)
       )
 
-    case Facts.ask(rule, &claim_fact(&1, &2, ctx, candidate, transport, key)) do
-      :start -> start(cursor, key, ctx)
-      :skip -> :ok
-    end
+    if claimable? and claim(key), do: start(cursor, key, ctx)
 
     :ok
   rescue
@@ -118,17 +115,6 @@ defmodule Lasso.RPC.StaleHedge do
     ArgumentError -> %{}
   end
 
-  defp claim_fact(:attempted, _facts, ctx, candidate, transport, _key),
-    do: RequestContext.attempted_instance?(ctx, candidate.instance_id, transport)
-
-  defp claim_fact(:small_budget, _facts, _ctx, candidate, _transport, _key),
-    do: small_budget?(candidate.config)
-
-  defp claim_fact(:range_ends, _facts, ctx, _candidate, _transport, _key),
-    do: range_ends(ctx.params)
-
-  defp claim_fact(:claim, _facts, _ctx, _candidate, _transport, key), do: claim(key)
-
   defp start(cursor, key, ctx) do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
@@ -139,59 +125,45 @@ defmodule Lasso.RPC.StaleHedge do
       # Preparation gets its own cap. A lookup that runs out sends nothing, so it records no
       # evidence; one that finishes leaves the send its full timeout.
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
-      hedge = %{cursor: %{cursor | deadline_us: prepare_by_us}}
-      request = {chain_id, method, params}
+      cursor = %{cursor | deadline_us: prepare_by_us}
 
-      case Facts.ask(
-             &Hedge.run(logs(method), &1),
-             &hedge_fact(&1, &2, hedge, request, timeout_ms)
-           ) do
-        :record ->
+      case hedge(cursor, {chain_id, method, params}, timeout_ms) do
+        true ->
           :ets.update_counter(@table, key, {3, 1})
           :ets.update_element(@table, key, {4, true})
 
-        :reopen ->
+        false ->
           reopen(key)
       end
     end)
   end
 
-  defp logs("eth_getLogs"), do: :logs
-  defp logs(_method), do: :other
-
-  defp hedge_fact(:target, _facts, %{cursor: cursor}, _request, _timeout_ms) do
+  # Sends the hedge when its route is found and takes it; whether the send reached an upstream.
+  defp hedge(cursor, {_chain_id, method, params} = request, timeout_ms) do
     case CandidateCursor.hedge_channel(cursor) do
       {:ok, target} ->
-        {:found, target}
+        Hedge.send?(
+          AdapterFilter.method_supported?(target, method),
+          span(method, target, params),
+          AdapterFilter.validate_params(target, method, params) == :ok
+        ) and dispatched?(send_hedge(target, request, timeout_ms))
 
       _refused ->
-        :none
+        false
     end
   end
 
-  defp hedge_fact(:supported, facts, _hedge, {_chain_id, method, _params}, _timeout_ms),
-    do: AdapterFilter.method_supported?(target(facts), method)
+  defp span("eth_getLogs", target, params) do
+    limit =
+      case AdapterFilter.logs_span_limit(target) do
+        limit when is_integer(limit) -> {:some, limit}
+        _unbounded -> :none
+      end
 
-  defp hedge_fact(:logs_limit, facts, _hedge, _request, _timeout_ms) do
-    case AdapterFilter.logs_span_limit(target(facts)) do
-      limit when is_integer(limit) -> {:some, limit}
-      _unbounded -> :none
-    end
+    {limit, logs_bound(target, params, "fromBlock"), logs_bound(target, params, "toBlock")}
   end
 
-  defp hedge_fact(:logs_from, facts, _hedge, {_chain_id, _method, params}, _timeout_ms),
-    do: logs_bound(target(facts), params, "fromBlock")
-
-  defp hedge_fact(:logs_to, facts, _hedge, {_chain_id, _method, params}, _timeout_ms),
-    do: logs_bound(target(facts), params, "toBlock")
-
-  defp hedge_fact(:params_valid, facts, _hedge, {_chain_id, method, params}, _timeout_ms),
-    do: AdapterFilter.validate_params(target(facts), method, params) == :ok
-
-  defp hedge_fact(:dispatched, facts, _hedge, request, timeout_ms),
-    do: dispatched?(send_hedge(target(facts), request, timeout_ms))
-
-  defp target(%{target: {:found, target}}), do: target
+  defp span(_method, _target, _params), do: :any
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
@@ -199,6 +171,9 @@ defmodule Lasso.RPC.StaleHedge do
 
   # The ends of a logs read's range from its params alone, so the reply never waits on a head
   # lookup; the task resolves `latest` against the head.
+  defp range_ends("eth_getLogs", params), do: range_ends(params)
+  defp range_ends(_method, _params), do: :any
+
   defp range_ends([%{} = filter]),
     do:
       {range_end(Map.get(filter, "fromBlock", "latest")),

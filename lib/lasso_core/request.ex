@@ -9,7 +9,7 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.{Budget, Facts, Recovery}
+  alias LassoCore.{Budget, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -173,26 +173,21 @@ defmodule LassoCore.Request do
   @doc """
   What becomes of the last attempt's error when the request moves on. A raw transaction
   broadcast through a captured route keeps it whole when a retry starts. Otherwise an error the
-  claim audit (`:claim_holds`) or null recovery (`:recovery_holds`) holds as the original is
-  summarized, and any other is discarded with its lease. An untyped error stays as it is.
+  claim audit or null recovery holds as the original is summarized, and any other is discarded
+  with its lease. An untyped error stays as it is.
   """
   @spec retirement(
           :captured | :uncaptured,
           :broadcast | :other,
           :typed | :untyped,
           atom(),
-          Facts.t()
-        ) :: :keep | :summarize | :discard | {:read, atom()}
-  def retirement(_route, _safety, :untyped, _reason, _facts), do: :keep
-  def retirement(:captured, :broadcast, :typed, :retry_started, _facts), do: :keep
-
-  def retirement(_route, _safety, :typed, _reason, facts) do
-    case Facts.read(facts, :claim_holds) do
-      {:ok, true} -> :summarize
-      {:ok, false} -> recovery_holds(facts)
-      asked -> asked
-    end
-  end
+          boolean()
+        ) ::
+          :keep | :summarize | :discard
+  def retirement(_route, _safety, :untyped, _reason, _held), do: :keep
+  def retirement(:captured, :broadcast, :typed, :retry_started, _held), do: :keep
+  def retirement(_route, _safety, :typed, _reason, true), do: :summarize
+  def retirement(_route, _safety, :typed, _reason, false), do: :discard
 
   @doc """
   Whether a finish past the deadline rewrites its error as deadline advice: every error but a
@@ -208,26 +203,14 @@ defmodule LassoCore.Request do
   guard it renders as chosen. With one, a request that ended for its caller or an error that
   is a cancellation closes for the caller, and otherwise the request's openness decides.
 
-  Facts: `:request_open` (`:ok`, `:caller_abandoned` or `:deadline_exhausted`).
+  `:ask` leaves it to whether the request is still open.
   """
-  @spec error_openness(:unchecked | :checked, atom() | nil, atom() | nil, Facts.t()) ::
-          :render | {:close, :caller_abandoned | :deadline_exhausted} | {:read, atom()}
-  def error_openness(:unchecked, _terminal_reason, _category, _facts), do: :render
-
-  def error_openness(:checked, :caller_abandoned, _category, _facts),
-    do: {:close, :caller_abandoned}
-
-  def error_openness(:checked, _terminal_reason, :cancelled, _facts),
-    do: {:close, :caller_abandoned}
-
-  def error_openness(:checked, _terminal_reason, _category, facts) do
-    case Facts.read(facts, :request_open) do
-      {:ok, :ok} -> :render
-      {:ok, :caller_abandoned} -> {:close, :caller_abandoned}
-      {:ok, :deadline_exhausted} -> {:close, :deadline_exhausted}
-      asked -> asked
-    end
-  end
+  @spec error_openness(:unchecked | :checked, atom() | nil, atom() | nil) ::
+          :render | {:close, :caller_abandoned} | :ask
+  def error_openness(:unchecked, _terminal_reason, _category), do: :render
+  def error_openness(:checked, :caller_abandoned, _category), do: {:close, :caller_abandoned}
+  def error_openness(:checked, _terminal_reason, :cancelled), do: {:close, :caller_abandoned}
+  def error_openness(:checked, _terminal_reason, _category), do: :ask
 
   @doc "Passes over a candidate, recording why the walk moved on when it says."
   @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
@@ -665,7 +648,7 @@ defmodule LassoCore.Request do
     do: broadcast(request, refusal)
 
   defp advance(%{attempt: %{ending: ending, refusal: refusal}} = request, {:rejection, rejection}) do
-    case Ending.possible_broadcast?(ending, %{rejection: rejection}) do
+    case Ending.rejection_decides?(ending) and Ending.unrecognized_rejection?(rejection) do
       true -> commit(possible_broadcast(request), refusal)
       false -> commit(request, refusal)
     end
@@ -964,12 +947,8 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp pruned(%{budget: %{execution_safety: safety}}, historical) do
-    case Ending.pruned_state_refusal?(%{execution_safety: safety, historical_read?: historical}) do
-      {:read, :pruned_state?} -> :pruned
-      false -> :keep
-    end
-  end
+  defp pruned(%{budget: %{execution_safety: :replay_safe}}, true), do: :pruned
+  defp pruned(_request, _historical), do: :keep
 
   defp refused_method?(%{
          transaction: :raw,
@@ -994,12 +973,9 @@ defmodule LassoCore.Request do
   # A raw transaction send with no recognized answer may have broadcast it; whether it did is
   # left to the rejection its error matched.
   defp broadcast(%{transaction: :raw, attempt: %{ending: ending} = attempt} = request, refusal) do
-    case Ending.possible_broadcast?(ending, %{}) do
-      false ->
-        commit(request, refusal)
-
-      {:read, :rejection} ->
-        {%{request | attempt: %{attempt | refusal: refusal}}, [:read_rejection]}
+    case Ending.rejection_decides?(ending) do
+      false -> commit(request, refusal)
+      true -> {%{request | attempt: %{attempt | refusal: refusal}}, [:read_rejection]}
     end
   end
 
@@ -1304,14 +1280,6 @@ defmodule LassoCore.Request do
   def source(_origin, _captured, :none, _failover), do: :selection
   def source(_origin, _captured, :some, true), do: {:pinned, :with_failover}
   def source(_origin, _captured, :some, false), do: {:pinned, :alone}
-
-  defp recovery_holds(facts) do
-    case Facts.read(facts, :recovery_holds) do
-      {:ok, true} -> :summarize
-      {:ok, false} -> :discard
-      asked -> asked
-    end
-  end
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 end

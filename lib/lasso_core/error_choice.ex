@@ -14,12 +14,11 @@ defmodule LassoCore.ErrorChoice do
   - `{:replaced, made, answer}`: Lasso makes the error `made` and then answers with the choice
     `answer` instead, as a log read's range advice replaces any other error.
 
-  The rules ask for the request's error facts as `LassoCore.Facts` describes, and the shell
-  renders a choice's wording and bytes. Keys:
+  The rules read the request's errors, which the shell gathers once, and the shell renders a
+  choice's wording and bytes. Keys:
 
   - `:budget_only?`: every attempt was refused by an upstream request budget;
-  - `:dispatch_spent?`, `:profile_dispatch_spent?`: a replay-safe request reached its
-    dispatch limit, read where the routes ran out and where the profile did;
+  - `:dispatch_spent?`: a replay-safe request reached its dispatch limit;
   - `:dispatch_count`: the request's sends so far;
   - `:head_policy_error`, `:last_attempt_error`: the category of the error held there, as
     `{:some, category}`, or `:none`;
@@ -28,12 +27,11 @@ defmodule LassoCore.ErrorChoice do
   - `:log_range_error?`: the request holds a log range error;
   - `:policy_dispatched?`: a routed signed transaction keeps its last dispatched error;
   - `:terminal_response?`: the latest attempt ended with an upstream response;
-  - `{:attempt_category, index}`: the category of the attempt at `index`, as `{:some,
-    category}`, or `:none` past the last one.
+  - `:attempts`: the request's attempts in order, each with its `:category`.
   """
 
   require LassoCore.Ending
-  alias LassoCore.{Ending, Facts}
+  alias LassoCore.Ending
 
   @type category :: atom()
   @type held_source :: :head_policy | :last_attempt | :log_range | :given
@@ -45,7 +43,7 @@ defmodule LassoCore.ErrorChoice do
           | {:last_attempt_summary, {:some, integer()} | :none, {:some, category()} | :none}
           | {:no_upstream_completed, :upstream_attempts_exhausted | :admission_unavailable}
           | {:replaced, choice(), choice()}
-  @type asked(value) :: value | {:read, term()}
+  @type errors :: map()
 
   @bounded %{
     deadline_exhausted: :timeout,
@@ -61,36 +59,24 @@ defmodule LassoCore.ErrorChoice do
   end
 
   @doc "A log read's range advice replaces any other error the request ends with."
-  @spec advice(Facts.t(), choice()) :: asked(choice())
-  def advice(_facts, {:replaced, _made, {:held, :log_range, _retry}} = choice), do: choice
+  @spec advice(errors(), choice()) :: choice()
+  def advice(_errors, {:replaced, _made, {:held, :log_range, _retry}} = choice), do: choice
 
-  def advice(facts, choice) do
-    case Facts.read(facts, :log_range_advice?) do
-      {:ok, true} -> {:replaced, choice, {:held, :log_range, :as_is}}
-      {:ok, false} -> choice
-      asked -> asked
-    end
-  end
+  def advice(%{log_range_advice?: true}, choice),
+    do: {:replaced, choice, {:held, :log_range, :as_is}}
+
+  def advice(_errors, choice), do: choice
 
   @doc "Why the routes ran out, and the error that says so."
-  @spec exhaustion(Facts.t()) :: asked({atom(), choice()})
-  def exhaustion(facts) do
-    with {reason, choice} when reason != :read <- ordinary_exhaustion(facts) do
-      case advice(facts, choice) do
-        {:read, key} -> {:read, key}
-        advised -> {reason, advised}
-      end
-    end
+  @spec exhaustion(errors()) :: {atom(), choice()}
+  def exhaustion(errors) do
+    {reason, choice} = ordinary_exhaustion(errors)
+    {reason, advice(errors, choice)}
   end
 
   @doc "The error for a replay-safe request that spent its dispatch limit."
-  @spec dispatch_exhaustion(Facts.t()) :: asked(choice())
-  def dispatch_exhaustion(facts) do
-    case ordinary_dispatch_exhaustion(facts) do
-      {:read, key} -> {:read, key}
-      choice -> advice(facts, choice)
-    end
-  end
+  @spec dispatch_exhaustion(errors()) :: choice()
+  def dispatch_exhaustion(errors), do: advice(errors, ordinary_dispatch_exhaustion(errors))
 
   @doc """
   The error a request answers with once its profile has no route left, before
@@ -98,21 +84,11 @@ defmodule LassoCore.ErrorChoice do
   replay-safe request spent its dispatch limit, else a held log range error, the dispatched
   error a routed signed transaction keeps, or the error the exhaustion produced.
   """
-  @spec profile_exhaustion(Facts.t()) :: asked(choice())
-  def profile_exhaustion(facts) do
-    with {:ok, false} <- Facts.read(facts, :profile_dispatch_spent?),
-         {:ok, false} <- Facts.read(facts, :log_range_error?),
-         {:ok, false} <- Facts.read(facts, :policy_dispatched?) do
-      {:held, :given, :as_is}
-    else
-      {:read, key} -> {:read, key}
-      {:ok, true} -> profile_held(facts)
-    end
-  end
-
-  defp profile_held(%{profile_dispatch_spent?: true} = facts), do: exhaustion_choice(facts)
-  defp profile_held(%{log_range_error?: true}), do: {:held, :log_range, :as_is}
-  defp profile_held(_facts), do: {:held, :last_attempt, :as_is}
+  @spec profile_exhaustion(errors()) :: choice()
+  def profile_exhaustion(%{dispatch_spent?: true} = errors), do: exhaustion_choice(errors)
+  def profile_exhaustion(%{log_range_error?: true}), do: {:held, :log_range, :as_is}
+  def profile_exhaustion(%{policy_dispatched?: true}), do: {:held, :last_attempt, :as_is}
+  def profile_exhaustion(_errors), do: {:held, :given, :as_is}
 
   @doc """
   How the method-not-found rejections settle the error a request was about to answer with,
@@ -121,74 +97,55 @@ defmodule LassoCore.ErrorChoice do
   the request adopts its response; a rejection mixed with other outcomes answers with the
   exhaustion error instead. Answers `{:keep, adopt?}` or `{:answer, choice, adopt?}`.
   """
-  @spec method_rejection(Facts.t(), {:some, category()} | :none) ::
-          asked({:keep, boolean()} | {:answer, choice(), boolean()})
-  def method_rejection(facts, {:some, :provider_error}) do
-    case rejection_is_answer?(facts) do
+  @spec method_rejection(errors(), {:some, category()} | :none) ::
+          {:keep, boolean()} | {:answer, choice(), boolean()}
+  def method_rejection(errors, {:some, :provider_error}) do
+    case rejection_is_answer?(errors) do
       true -> {:answer, {:held, :last_attempt, :as_is}, true}
       false -> {:keep, false}
-      asked -> asked
     end
   end
 
-  def method_rejection(facts, {:some, :method_not_found}) do
-    case rejection_is_answer?(facts) do
+  def method_rejection(errors, {:some, :method_not_found}) do
+    case rejection_is_answer?(errors) do
       true -> {:keep, true}
-      false -> with_choice(exhaustion_choice(facts))
-      asked -> asked
+      false -> {:answer, exhaustion_choice(errors), false}
     end
   end
 
-  def method_rejection(_facts, _category), do: {:keep, false}
+  def method_rejection(_errors, _category), do: {:keep, false}
 
-  defp with_choice({:read, key}), do: {:read, key}
-  defp with_choice(choice), do: {:answer, choice, false}
-
-  defp exhaustion_choice(facts) do
-    case exhaustion(facts) do
-      {:read, key} -> {:read, key}
-      {_reason, choice} -> choice
-    end
-  end
+  defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 
   @doc """
   Whether every upstream the request reached answered that the method is unsupported and the
   latest rejection is still held whole, so that rejection is the answer.
   """
-  @spec rejection_is_answer?(Facts.t()) :: asked(boolean())
-  def rejection_is_answer?(facts) do
-    with {:ok, {:some, :method_not_found}} <- Facts.read(facts, :last_attempt_error),
-         {:ok, true} <- Facts.read(facts, :terminal_response?),
-         {:ok, {:some, category}} <- Facts.read(facts, {:attempt_category, 0}) do
-      category == :method_not_found and all_method_not_found?(facts, 1)
-    else
-      {:read, key} -> {:read, key}
-      {:ok, _other} -> false
-    end
-  end
+  @spec rejection_is_answer?(errors()) :: boolean()
+  def rejection_is_answer?(%{
+        last_attempt_error: {:some, :method_not_found},
+        terminal_response?: true,
+        attempts: [%{category: :method_not_found} | rest]
+      }),
+      do: all_method_not_found?(rest)
 
-  defp all_method_not_found?(facts, index) do
-    case Facts.read(facts, {:attempt_category, index}) do
-      {:ok, {:some, :method_not_found}} -> all_method_not_found?(facts, index + 1)
-      {:ok, {:some, _other}} -> false
-      {:ok, :none} -> true
-      asked -> asked
-    end
-  end
+  def rejection_is_answer?(_errors), do: false
+
+  defp all_method_not_found?([]), do: true
+
+  defp all_method_not_found?([%{category: :method_not_found} | rest]),
+    do: all_method_not_found?(rest)
+
+  defp all_method_not_found?(_attempts), do: false
 
   @doc "Whether a method-not-found rejection sits among attempts that failed otherwise."
-  @spec mixed_method_not_found?(Facts.t(), category()) :: asked(boolean())
-  def mixed_method_not_found?(facts, :method_not_found), do: any_other_category?(facts, 0)
-  def mixed_method_not_found?(_facts, _category), do: false
+  @spec mixed_method_not_found?([map()], category()) :: boolean()
+  def mixed_method_not_found?(attempts, :method_not_found), do: any_other_category?(attempts)
+  def mixed_method_not_found?(_attempts, _category), do: false
 
-  defp any_other_category?(facts, index) do
-    case Facts.read(facts, {:attempt_category, index}) do
-      {:ok, {:some, :method_not_found}} -> any_other_category?(facts, index + 1)
-      {:ok, {:some, _other}} -> true
-      {:ok, :none} -> false
-      asked -> asked
-    end
-  end
+  defp any_other_category?([]), do: false
+  defp any_other_category?([%{category: :method_not_found} | rest]), do: any_other_category?(rest)
+  defp any_other_category?(_attempts), do: true
 
   @doc """
   The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of
@@ -223,7 +180,8 @@ defmodule LassoCore.ErrorChoice do
   requested transport missing, or the generic exhaustion, which alone waits for a circuit to
   recover when no provider was eligible.
   """
-  @spec no_candidates(atom()) :: :archive_required | :transport_unavailable | {:exhausted, boolean()}
+  @spec no_candidates(atom()) ::
+          :archive_required | :transport_unavailable | {:exhausted, boolean()}
   def no_candidates(:archive_required), do: :archive_required
   def no_candidates(:transport_unavailable), do: :transport_unavailable
   def no_candidates(:no_eligible_providers), do: {:exhausted, true}
@@ -233,7 +191,8 @@ defmodule LassoCore.ErrorChoice do
   What the generic exhaustion says about the earliest recovery: none known, a positive wait in
   milliseconds with its whole seconds rounded down, or a wait that is not a positive integer.
   """
-  @spec recovery_wait(term()) :: :unknown | {:retry_after, pos_integer(), non_neg_integer()} | :invalid
+  @spec recovery_wait(term()) ::
+          :unknown | {:retry_after, pos_integer(), non_neg_integer()} | :invalid
   def recovery_wait(nil), do: :unknown
 
   def recovery_wait(wait_ms) when is_integer(wait_ms) and wait_ms > 0,
@@ -304,53 +263,36 @@ defmodule LassoCore.ErrorChoice do
   defp value_ending(:error, {:some, _}, _head), do: :ordinary_exhaustion
   defp value_ending(_status, _value, _head), do: {:local_failure, :internal}
 
-  defp ordinary_exhaustion(facts) do
-    with {:ok, false} <- Facts.read(facts, :budget_only?),
-         {:ok, false} <- Facts.read(facts, :dispatch_spent?),
-         {:ok, :none} <- Facts.read(facts, :head_policy_error),
-         {:ok, count} <- Facts.read(facts, :dispatch_count) do
-      {:providers_exhausted,
-       {:no_upstream_completed,
-        if(count > 0, do: :upstream_attempts_exhausted, else: :admission_unavailable)}}
-    else
-      {:read, key} -> {:read, key}
-      {:ok, {:some, _category}} -> {:providers_exhausted, {:held, :head_policy, :as_is}}
-      {:ok, true} -> spent_exhaustion(facts)
-    end
-  end
-
-  defp spent_exhaustion(%{budget_only?: true}),
+  defp ordinary_exhaustion(%{budget_only?: true}),
     do: {:upstream_request_budget_exhausted, :budget_exhausted}
 
-  defp spent_exhaustion(facts) do
-    case dispatch_exhaustion(facts) do
-      {:read, key} -> {:read, key}
-      choice -> {:providers_exhausted, choice}
-    end
-  end
+  defp ordinary_exhaustion(%{dispatch_spent?: true} = errors),
+    do: {:providers_exhausted, dispatch_exhaustion(errors)}
 
-  defp ordinary_dispatch_exhaustion(facts) do
-    with {:ok, :none} <- Facts.read(facts, :head_policy_error),
-         {:ok, :none} <- Facts.read(facts, :last_attempt_error),
-         {:ok, {:some, {code, category}}} <- Facts.read(facts, :last_attempt) do
-      {:last_attempt_summary, code, category}
-    else
-      {:read, key} -> {:read, key}
-      {:ok, :none} -> {:bounded, :dispatch_budget_exhausted}
-      {:ok, {:some, category}} -> held_attempt_error(facts, category)
-    end
-  end
+  defp ordinary_exhaustion(%{head_policy_error: {:some, _category}}),
+    do: {:providers_exhausted, {:held, :head_policy, :as_is}}
 
-  defp held_attempt_error(%{head_policy_error: {:some, _}}, _category),
+  defp ordinary_exhaustion(%{dispatch_count: count}) when count > 0,
+    do: {:providers_exhausted, {:no_upstream_completed, :upstream_attempts_exhausted}}
+
+  defp ordinary_exhaustion(_errors),
+    do: {:providers_exhausted, {:no_upstream_completed, :admission_unavailable}}
+
+  defp ordinary_dispatch_exhaustion(%{head_policy_error: {:some, _category}}),
     do: {:held, :head_policy, :not_retriable}
 
-  defp held_attempt_error(facts, :method_not_found) do
-    case rejection_is_answer?(facts) do
-      false -> {:bounded, :dispatch_budget_exhausted}
+  defp ordinary_dispatch_exhaustion(%{last_attempt_error: {:some, :method_not_found}} = errors) do
+    case rejection_is_answer?(errors) do
       true -> {:held, :last_attempt, :not_retriable}
-      asked -> asked
+      false -> {:bounded, :dispatch_budget_exhausted}
     end
   end
 
-  defp held_attempt_error(_facts, _category), do: {:held, :last_attempt, :not_retriable}
+  defp ordinary_dispatch_exhaustion(%{last_attempt_error: {:some, _category}}),
+    do: {:held, :last_attempt, :not_retriable}
+
+  defp ordinary_dispatch_exhaustion(%{last_attempt: {:some, {code, category}}}),
+    do: {:last_attempt_summary, code, category}
+
+  defp ordinary_dispatch_exhaustion(_errors), do: {:bounded, :dispatch_budget_exhausted}
 end
