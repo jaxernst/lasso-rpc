@@ -1,0 +1,456 @@
+%% LassoCore.Attempt: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. The owner's decisions: abandonment before the transport
+%% starts, a transport completion, an ending the transport did not report, the deadline's
+%% certainty, the terminal and gate observations a commit folds, a fresh attempt, and an id seen
+%% again after the attempt stopped recording ids. Each result is main's at fe712f3f1: its
+%% RequestOwner helpers and AttemptProtocol called directly, and the inline decisions around them
+%% followed as written. Chosen to kill every mutant the generated cases kill.
+{module,'Elixir.LassoCore.Attempt'}.
+{abandonment,[alive,true],{ok,{abandon,owner_shutdown}}}.
+{abandonment,[alive,false],{ok,proceed}}.
+{abandonment,[down,true],{ok,{abandon,caller_abandoned}}}.
+{abandoned,[0,caller_abandoned,not_dispatched],
+           {ok,#{id => -7,reason => caller_abandoned,kind => cancelled,
+                 certainty => not_dispatched,event_us => 0,
+                 censoring_boundary_us => 0}}}.
+{completion,[10,missing,4,success],{ok,{fail,missing_terminal}}}.
+{completion,[10,missing,10,success],{ok,{deadline,none}}}.
+{completion,[10,
+             {ok,#{id => 1,kind => response,event_us => 3,io_duration_us => 5,
+                   response_kind => success}},
+             4,success],
+            {ok,{commit,#{id => 1,kind => response,event_us => 3,
+                          io_duration_us => 5,response_kind => success}}}}.
+{completion,[10,
+             {conflict,#{id => 1,kind => response,event_us => 3,
+                         io_duration_us => 5,response_kind => success}},
+             4,success],
+            {ok,{fail,conflicting_terminal}}}.
+{completion,[10,
+             {ok,#{id => 1,kind => response,event_us => 3,io_duration_us => 5,
+                   response_kind => application_error}},
+             4,error],
+            {ok,{commit,#{id => 1,kind => response,event_us => 3,
+                          io_duration_us => 5,
+                          response_kind => application_error}}}}.
+{completion,[10,{ok,#{id => 1,kind => task_exit,event_us => 3}},4,success],
+            {ok,{fail,terminal_result_mismatch}}}.
+{completion,[10,
+             {ok,#{id => 1,kind => response,event_us => 5,io_duration_us => 5,
+                   response_kind => success}},
+             4,success],
+            {ok,{fail,terminal_after_completion}}}.
+{completion,[10,
+             {ok,#{id => 1,reason => invalid_json,kind => invalid_response,
+                   event_us => 5,io_duration_us => 5}},
+             5,error],
+            {ok,{commit,#{id => 1,reason => invalid_json,
+                          kind => invalid_response,event_us => 5,
+                          io_duration_us => 5}}}}.
+{completion,[10,
+             {ok,#{id => 1,kind => response,event_us => 10,
+                   io_duration_us => 5,response_kind => success}},
+             10,success],
+            {ok,{deadline,{some,#{id => 1,kind => response,event_us => 10,
+                                  io_duration_us => 5,
+                                  response_kind => success}}}}}.
+{ending,[10,3,{protocol,conflicting_terminal}],
+        {ok,{commit,{error,{attempt_protocol,conflicting_terminal}},
+                    [#{id => -3,kind => task_exit,event_us => 3}]}}}.
+{ending,[10,10,{protocol,conflicting_terminal}],{ok,deadline}}.
+{ending,[10,3,{protocol,invalid_completion}],
+        {ok,{commit,{error,{attempt_protocol,invalid_completion}},
+                    [#{id => -3,kind => task_exit,event_us => 3}]}}}.
+{ending,[10,3,{exit,killed}],
+        {ok,{commit,{error,{transport_task_exit,killed}},
+                    [#{id => -4,kind => task_exit,event_us => 3}]}}}.
+{ending,[10,3,{exit,{shutdown,x}}],
+        {ok,{commit,{error,{transport_task_exit,shutdown}},
+                    [#{id => -4,kind => task_exit,event_us => 3}]}}}.
+{ending,[10,3,{exit,boom}],
+        {ok,{commit,{error,{transport_task_exit,transport_crashed}},
+                    [#{id => -4,kind => task_exit,event_us => 3}]}}}.
+{ending,[10,3,{cancel,caller_abandoned,not_dispatched,0}],
+        {ok,{commit,{error,caller_abandoned},
+                    [#{id => -5,reason => caller_abandoned,kind => cancelled,
+                       certainty => not_dispatched,event_us => 3,
+                       censoring_boundary_us => 0}]}}}.
+{ending,[10,3,{cancel,caller_abandoned,indeterminate,3}],
+        {ok,{commit,{error,caller_abandoned},
+                    [#{id => -5,reason => caller_abandoned,kind => cancelled,
+                       certainty => indeterminate,event_us => 3,
+                       censoring_boundary_us => 1}]}}}.
+{deadline_certainty,[not_dispatched,none],{ok,not_dispatched}}.
+{deadline_certainty,[not_dispatched,
+                     {some,#{id => 1,kind => response,event_us => 12,
+                             io_duration_us => 5,response_kind => success}}],
+                    {ok,dispatched}}.
+{deadline_certainty,[not_dispatched,
+                     {some,#{id => 1,reason => timeout,
+                             kind => transport_failure,
+                             certainty => indeterminate,event_us => 12}}],
+                    {ok,indeterminate}}.
+{deadline_certainty,[indeterminate,
+                     {some,#{id => 1,reason => timeout,
+                             kind => transport_failure,
+                             certainty => indeterminate,event_us => 12}}],
+                    {ok,indeterminate}}.
+{terminal_observations,[[#{id => 1,kind => response,event_us => 6,
+                           io_duration_us => 5,response_kind => success}],
+                        #{certainty => indeterminate,confirmed_at_us => nil,
+                          started_at_us => 2}],
+                       {ok,[#{id => 1,kind => response,event_us => 6,
+                              io_duration_us => 5,response_kind => success}]}}.
+{terminal_observations,[[#{id => 1,reason => connect_failure,
+                           kind => predispatch_failure,event_us => 6,
+                           elapsed_us => 3}],
+                        #{certainty => indeterminate,confirmed_at_us => nil,
+                          started_at_us => nil}],
+                       {ok,[#{id => -13,reason => unknown,
+                              kind => transport_failure,
+                              certainty => indeterminate,event_us => 6}]}}.
+{terminal_observations,[[#{id => 1,reason => timeout,
+                           kind => transport_failure,
+                           certainty => indeterminate,event_us => 6}],
+                        #{certainty => not_dispatched,confirmed_at_us => nil,
+                          started_at_us => 2}],
+                       {ok,[#{id => 1,reason => timeout,
+                              kind => transport_failure,
+                              certainty => indeterminate,event_us => 6}]}}.
+{terminal_observations,[[#{id => 1,reason => timeout,
+                           kind => transport_failure,
+                           certainty => indeterminate,event_us => 6}],
+                        #{certainty => dispatched,confirmed_at_us => 3,
+                          started_at_us => 2}],
+                       {ok,[#{id => -2,kind => send_confirmed,event_us => 3},
+                            #{id => -1,kind => send_started,event_us => 2},
+                            #{id => 1,reason => timeout,
+                              kind => transport_failure,
+                              certainty => indeterminate,event_us => 6}]}}.
+{terminal_observations,[[#{id => -9,kind => send_started,event_us => 1},
+                         #{id => -8,kind => send_confirmed,event_us => 2}],
+                        #{certainty => dispatched,confirmed_at_us => 3,
+                          started_at_us => 2}],
+                       {ok,[#{id => -9,kind => send_started,event_us => 1},
+                            #{id => -8,kind => send_confirmed,
+                              event_us => 2}]}}.
+{result_kind,[{ok,1}],{ok,success}}.
+{result_kind,[{ok,1,2}],{ok,success}}.
+{result_kind,[{error,x}],{ok,error}}.
+{result_kind,[{error,x,2}],{ok,error}}.
+{result_kind,[other],{ok,unknown}}.
+{new,[0,10],
+     {ok,#{terminal => nil,seen => #{},sticky_violations => [],
+           protocol_violations => [],started_us => 0,deadline_us => 10,
+           committed => false,terminal_at_us => nil,
+           dispatch_certainty => not_dispatched,observations => #{},
+           observation_keys => #{},late_observations => [],
+           terminal_event => nil}}}.
+{observe,[#{terminal => response,
+            seen =>
+                #{1 => #{id => 1,kind => send_confirmed,event_us => 9},
+                  2 => #{id => 2,kind => not_dispatched,event_us => 9},
+                  3 => #{id => 3,kind => task_exit,event_us => 9},
+                  4 => #{id => 4,kind => send_started,event_us => 9},
+                  5 => #{id => 5,kind => send_confirmed,event_us => 9},
+                  6 => #{id => 6,kind => not_dispatched,event_us => 9},
+                  7 => #{id => 7,kind => task_exit,event_us => 9},
+                  8 => #{id => 8,kind => send_started,event_us => 9},
+                  9 => #{id => 9,kind => send_confirmed,event_us => 9},
+                  10 => #{id => 10,kind => not_dispatched,event_us => 9},
+                  11 => #{id => 11,kind => task_exit,event_us => 9},
+                  12 => #{id => 12,kind => send_started,event_us => 9},
+                  13 => #{id => 13,kind => send_confirmed,event_us => 9},
+                  14 => #{id => 14,kind => not_dispatched,event_us => 9},
+                  15 => #{id => 15,kind => task_exit,event_us => 9},
+                  16 => #{id => 16,kind => send_started,event_us => 9}},
+            sticky_violations => [],
+            protocol_violations =>
+                [#{reason => observation_after_terminal,
+                   event => #{id => 4,kind => send_started,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 1,kind => send_confirmed,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 2,kind => not_dispatched,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 3,kind => task_exit,event_us => 9}}],
+            started_us => 0,deadline_us => 10,committed => false,
+            terminal_at_us => 3,dispatch_certainty => dispatched,
+            observations =>
+                #{response =>
+                      #{id => 50,kind => response,event_us => 3,
+                        io_duration_us => 5,response_kind => success},
+                  not_dispatched =>
+                      #{id => 2,kind => not_dispatched,event_us => 9},
+                  task_exit => #{id => 3,kind => task_exit,event_us => 9},
+                  send_confirmed =>
+                      #{id => 1,kind => send_confirmed,event_us => 9},
+                  send_started =>
+                      #{id => 4,kind => send_started,event_us => 9}},
+            observation_keys =>
+                #{response =>
+                      <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,110,
+                        100,119,8,114,101,115,112,111,110,115,101,119,8,101,
+                        118,101,110,116,95,117,115,97,3,119,13,114,101,115,112,
+                        111,110,115,101,95,107,105,110,100,119,7,115,117,99,99,
+                        101,115,115,119,14,105,111,95,100,117,114,97,116,105,
+                        111,110,95,117,115,97,5>>,
+                  not_dispatched =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,2,119,4,107,105,110,
+                        100,119,14,110,111,116,95,100,105,115,112,97,116,99,
+                        104,101,100,119,8,101,118,101,110,116,95,117,115,97,9>>,
+                  task_exit =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,3,119,4,107,105,110,
+                        100,119,9,116,97,115,107,95,101,120,105,116,119,8,101,
+                        118,101,110,116,95,117,115,97,9>>,
+                  send_confirmed =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,1,119,4,107,105,110,
+                        100,119,14,115,101,110,100,95,99,111,110,102,105,114,
+                        109,101,100,119,8,101,118,101,110,116,95,117,115,97,9>>,
+                  send_started =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,4,119,4,107,105,110,
+                        100,119,12,115,101,110,100,95,115,116,97,114,116,101,
+                        100,119,8,101,118,101,110,116,95,117,115,97,9>>},
+            late_observations => [],
+            terminal_event =>
+                #{id => 50,kind => response,event_us => 3,io_duration_us => 5,
+                  response_kind => success}},
+          [{#{id => 50,kind => response,event_us => 3,io_duration_us => 5,
+              response_kind => success},
+            <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,110,100,119,
+              8,114,101,115,112,111,110,115,101,119,8,101,118,101,110,116,
+              95,117,115,97,3,119,13,114,101,115,112,111,110,115,101,95,107,
+              105,110,100,119,7,115,117,99,99,101,115,115,119,14,105,111,95,
+              100,117,114,97,116,105,111,110,95,117,115,97,5>>}]],
+         {ok,#{terminal => response,
+               seen =>
+                   #{1 => #{id => 1,kind => send_confirmed,event_us => 9},
+                     2 => #{id => 2,kind => not_dispatched,event_us => 9},
+                     3 => #{id => 3,kind => task_exit,event_us => 9},
+                     4 => #{id => 4,kind => send_started,event_us => 9},
+                     5 => #{id => 5,kind => send_confirmed,event_us => 9},
+                     6 => #{id => 6,kind => not_dispatched,event_us => 9},
+                     7 => #{id => 7,kind => task_exit,event_us => 9},
+                     8 => #{id => 8,kind => send_started,event_us => 9},
+                     9 => #{id => 9,kind => send_confirmed,event_us => 9},
+                     10 => #{id => 10,kind => not_dispatched,event_us => 9},
+                     11 => #{id => 11,kind => task_exit,event_us => 9},
+                     12 => #{id => 12,kind => send_started,event_us => 9},
+                     13 => #{id => 13,kind => send_confirmed,event_us => 9},
+                     14 => #{id => 14,kind => not_dispatched,event_us => 9},
+                     15 => #{id => 15,kind => task_exit,event_us => 9},
+                     16 => #{id => 16,kind => send_started,event_us => 9}},
+               sticky_violations => [],
+               protocol_violations =>
+                   [#{reason => observation_after_terminal,
+                      event => #{id => 4,kind => send_started,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event =>
+                          #{id => 1,kind => send_confirmed,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event =>
+                          #{id => 2,kind => not_dispatched,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event => #{id => 3,kind => task_exit,event_us => 9}}],
+               started_us => 0,deadline_us => 10,committed => false,
+               terminal_at_us => 3,dispatch_certainty => dispatched,
+               observations =>
+                   #{response =>
+                         #{id => 50,kind => response,event_us => 3,
+                           io_duration_us => 5,response_kind => success},
+                     not_dispatched =>
+                         #{id => 2,kind => not_dispatched,event_us => 9},
+                     task_exit => #{id => 3,kind => task_exit,event_us => 9},
+                     send_confirmed =>
+                         #{id => 1,kind => send_confirmed,event_us => 9},
+                     send_started =>
+                         #{id => 4,kind => send_started,event_us => 9}},
+               observation_keys =>
+                   #{response =>
+                         <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,
+                           110,100,119,8,114,101,115,112,111,110,115,101,119,8,
+                           101,118,101,110,116,95,117,115,97,3,119,13,114,101,
+                           115,112,111,110,115,101,95,107,105,110,100,119,7,
+                           115,117,99,99,101,115,115,119,14,105,111,95,100,117,
+                           114,97,116,105,111,110,95,117,115,97,5>>,
+                     not_dispatched =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,2,119,4,107,105,
+                           110,100,119,14,110,111,116,95,100,105,115,112,97,
+                           116,99,104,101,100,119,8,101,118,101,110,116,95,117,
+                           115,97,9>>,
+                     task_exit =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,3,119,4,107,105,
+                           110,100,119,9,116,97,115,107,95,101,120,105,116,119,
+                           8,101,118,101,110,116,95,117,115,97,9>>,
+                     send_confirmed =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,1,119,4,107,105,
+                           110,100,119,14,115,101,110,100,95,99,111,110,102,
+                           105,114,109,101,100,119,8,101,118,101,110,116,95,
+                           117,115,97,9>>,
+                     send_started =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,4,119,4,107,105,
+                           110,100,119,12,115,101,110,100,95,115,116,97,114,
+                           116,101,100,119,8,101,118,101,110,116,95,117,115,
+                           97,9>>},
+               late_observations => [],
+               terminal_event =>
+                   #{id => 50,kind => response,event_us => 3,
+                     io_duration_us => 5,response_kind => success}}}}.
+{observe,[#{terminal => response,
+            seen =>
+                #{1 => #{id => 1,kind => send_confirmed,event_us => 9},
+                  2 => #{id => 2,kind => not_dispatched,event_us => 9},
+                  3 => #{id => 3,kind => task_exit,event_us => 9},
+                  4 => #{id => 4,kind => send_started,event_us => 9},
+                  5 => #{id => 5,kind => send_confirmed,event_us => 9},
+                  6 => #{id => 6,kind => not_dispatched,event_us => 9},
+                  7 => #{id => 7,kind => task_exit,event_us => 9},
+                  8 => #{id => 8,kind => send_started,event_us => 9},
+                  9 => #{id => 9,kind => send_confirmed,event_us => 9},
+                  10 => #{id => 10,kind => not_dispatched,event_us => 9},
+                  11 => #{id => 11,kind => task_exit,event_us => 9},
+                  12 => #{id => 12,kind => send_started,event_us => 9},
+                  13 => #{id => 13,kind => send_confirmed,event_us => 9},
+                  14 => #{id => 14,kind => not_dispatched,event_us => 9},
+                  15 => #{id => 15,kind => task_exit,event_us => 9},
+                  16 => #{id => 16,kind => send_started,event_us => 9}},
+            sticky_violations => [],
+            protocol_violations =>
+                [#{reason => observation_after_terminal,
+                   event => #{id => 4,kind => send_started,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 1,kind => send_confirmed,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 2,kind => not_dispatched,event_us => 9}},
+                 #{reason => observation_after_terminal,
+                   event => #{id => 3,kind => task_exit,event_us => 9}}],
+            started_us => 0,deadline_us => 10,committed => false,
+            terminal_at_us => 3,dispatch_certainty => dispatched,
+            observations =>
+                #{response =>
+                      #{id => 50,kind => response,event_us => 3,
+                        io_duration_us => 5,response_kind => success},
+                  not_dispatched =>
+                      #{id => 2,kind => not_dispatched,event_us => 9},
+                  task_exit => #{id => 3,kind => task_exit,event_us => 9},
+                  send_confirmed =>
+                      #{id => 1,kind => send_confirmed,event_us => 9},
+                  send_started =>
+                      #{id => 4,kind => send_started,event_us => 9}},
+            observation_keys =>
+                #{response =>
+                      <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,110,
+                        100,119,8,114,101,115,112,111,110,115,101,119,8,101,
+                        118,101,110,116,95,117,115,97,3,119,13,114,101,115,112,
+                        111,110,115,101,95,107,105,110,100,119,7,115,117,99,99,
+                        101,115,115,119,14,105,111,95,100,117,114,97,116,105,
+                        111,110,95,117,115,97,5>>,
+                  not_dispatched =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,2,119,4,107,105,110,
+                        100,119,14,110,111,116,95,100,105,115,112,97,116,99,
+                        104,101,100,119,8,101,118,101,110,116,95,117,115,97,9>>,
+                  task_exit =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,3,119,4,107,105,110,
+                        100,119,9,116,97,115,107,95,101,120,105,116,119,8,101,
+                        118,101,110,116,95,117,115,97,9>>,
+                  send_confirmed =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,1,119,4,107,105,110,
+                        100,119,14,115,101,110,100,95,99,111,110,102,105,114,
+                        109,101,100,119,8,101,118,101,110,116,95,117,115,97,9>>,
+                  send_started =>
+                      <<131,116,0,0,0,3,119,2,105,100,97,4,119,4,107,105,110,
+                        100,119,12,115,101,110,100,95,115,116,97,114,116,101,
+                        100,119,8,101,118,101,110,116,95,117,115,97,9>>},
+            late_observations => [],
+            terminal_event =>
+                #{id => 50,kind => response,event_us => 3,io_duration_us => 5,
+                  response_kind => success}},
+          [{#{id => 50,kind => response,event_us => 4,io_duration_us => 5,
+              response_kind => success},
+            <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,110,100,119,
+              8,114,101,115,112,111,110,115,101,119,8,101,118,101,110,116,
+              95,117,115,97,4,119,13,114,101,115,112,111,110,115,101,95,107,
+              105,110,100,119,7,115,117,99,99,101,115,115,119,14,105,111,95,
+              100,117,114,97,116,105,111,110,95,117,115,97,5>>}]],
+         {ok,#{terminal => response,
+               seen =>
+                   #{1 => #{id => 1,kind => send_confirmed,event_us => 9},
+                     2 => #{id => 2,kind => not_dispatched,event_us => 9},
+                     3 => #{id => 3,kind => task_exit,event_us => 9},
+                     4 => #{id => 4,kind => send_started,event_us => 9},
+                     5 => #{id => 5,kind => send_confirmed,event_us => 9},
+                     6 => #{id => 6,kind => not_dispatched,event_us => 9},
+                     7 => #{id => 7,kind => task_exit,event_us => 9},
+                     8 => #{id => 8,kind => send_started,event_us => 9},
+                     9 => #{id => 9,kind => send_confirmed,event_us => 9},
+                     10 => #{id => 10,kind => not_dispatched,event_us => 9},
+                     11 => #{id => 11,kind => task_exit,event_us => 9},
+                     12 => #{id => 12,kind => send_started,event_us => 9},
+                     13 => #{id => 13,kind => send_confirmed,event_us => 9},
+                     14 => #{id => 14,kind => not_dispatched,event_us => 9},
+                     15 => #{id => 15,kind => task_exit,event_us => 9},
+                     16 => #{id => 16,kind => send_started,event_us => 9}},
+               sticky_violations =>
+                   [#{reason => observation_id_reused,
+                      event =>
+                          #{id => 50,kind => response,event_us => 4,
+                            io_duration_us => 5,response_kind => success}}],
+               protocol_violations =>
+                   [#{reason => observation_id_reused,
+                      event =>
+                          #{id => 50,kind => response,event_us => 4,
+                            io_duration_us => 5,response_kind => success}},
+                    #{reason => observation_after_terminal,
+                      event => #{id => 4,kind => send_started,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event =>
+                          #{id => 1,kind => send_confirmed,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event =>
+                          #{id => 2,kind => not_dispatched,event_us => 9}},
+                    #{reason => observation_after_terminal,
+                      event => #{id => 3,kind => task_exit,event_us => 9}}],
+               started_us => 0,deadline_us => 10,committed => false,
+               terminal_at_us => 3,dispatch_certainty => dispatched,
+               observations =>
+                   #{response =>
+                         #{id => 50,kind => response,event_us => 3,
+                           io_duration_us => 5,response_kind => success},
+                     not_dispatched =>
+                         #{id => 2,kind => not_dispatched,event_us => 9},
+                     task_exit => #{id => 3,kind => task_exit,event_us => 9},
+                     send_confirmed =>
+                         #{id => 1,kind => send_confirmed,event_us => 9},
+                     send_started =>
+                         #{id => 4,kind => send_started,event_us => 9}},
+               observation_keys =>
+                   #{response =>
+                         <<131,116,0,0,0,5,119,2,105,100,97,50,119,4,107,105,
+                           110,100,119,8,114,101,115,112,111,110,115,101,119,8,
+                           101,118,101,110,116,95,117,115,97,3,119,13,114,101,
+                           115,112,111,110,115,101,95,107,105,110,100,119,7,
+                           115,117,99,99,101,115,115,119,14,105,111,95,100,117,
+                           114,97,116,105,111,110,95,117,115,97,5>>,
+                     not_dispatched =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,2,119,4,107,105,
+                           110,100,119,14,110,111,116,95,100,105,115,112,97,
+                           116,99,104,101,100,119,8,101,118,101,110,116,95,117,
+                           115,97,9>>,
+                     task_exit =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,3,119,4,107,105,
+                           110,100,119,9,116,97,115,107,95,101,120,105,116,119,
+                           8,101,118,101,110,116,95,117,115,97,9>>,
+                     send_confirmed =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,1,119,4,107,105,
+                           110,100,119,14,115,101,110,100,95,99,111,110,102,
+                           105,114,109,101,100,119,8,101,118,101,110,116,95,
+                           117,115,97,9>>,
+                     send_started =>
+                         <<131,116,0,0,0,3,119,2,105,100,97,4,119,4,107,105,
+                           110,100,119,12,115,101,110,100,95,115,116,97,114,
+                           116,101,100,119,8,101,118,101,110,116,95,117,115,
+                           97,9>>},
+               late_observations => [],
+               terminal_event =>
+                   #{id => 50,kind => response,event_us => 3,
+                     io_duration_us => 5,response_kind => success}}}}.

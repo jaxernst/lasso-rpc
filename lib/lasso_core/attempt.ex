@@ -13,6 +13,19 @@ defmodule LassoCore.Attempt do
 
   @max_observations 16
 
+  # Observations at one stamp fold in this order of kinds.
+  @kinds [
+    :send_started,
+    :send_confirmed,
+    :not_dispatched,
+    :predispatch_failure,
+    :task_exit,
+    :transport_failure,
+    :cancelled,
+    :invalid_response,
+    :response
+  ]
+
   @type certainty :: :not_dispatched | :indeterminate | :dispatched
   @type observation :: %{
           required(:id) => integer() | binary(),
@@ -123,11 +136,13 @@ defmodule LassoCore.Attempt do
     end
   end
 
-  defp fresh(%{committed: true} = state, observation, _key, _event_us),
-    do: {:unchanged, late(state, observation)}
-
-  defp fresh(%{deadline_us: deadline_us} = state, observation, _key, event_us)
-       when event_us >= deadline_us,
+  defp fresh(
+         %{committed: committed, deadline_us: deadline_us} = state,
+         observation,
+         _key,
+         event_us
+       )
+       when committed or event_us >= deadline_us,
        do: {:unchanged, late(state, observation)}
 
   defp fresh(state, observation, key, _event_us),
@@ -215,33 +230,39 @@ defmodule LassoCore.Attempt do
         protocol_violations: sticky
     }
 
-    observations
-    |> Map.values()
-    |> in_fold_order([])
+    @kinds
+    |> in_kind_order(observations)
+    |> by_stamp([])
     |> fold_all(start)
   end
 
   defp fold_all([], state), do: state
   defp fold_all([observation | rest], state), do: fold_all(rest, fold(state, observation))
 
-  defp in_fold_order([], sorted), do: sorted
+  defp in_kind_order([], _observations), do: []
 
-  defp in_fold_order([observation | rest], sorted),
-    do: in_fold_order(rest, insert(observation, sorted))
+  defp in_kind_order([kind | kinds], observations) do
+    case observations do
+      %{^kind => observation} -> [observation | in_kind_order(kinds, observations)]
+      _absent -> in_kind_order(kinds, observations)
+    end
+  end
+
+  # A stable sort by stamp, so observations at one stamp keep their order of kinds.
+  defp by_stamp([], sorted), do: sorted
+  defp by_stamp([observation | rest], sorted), do: by_stamp(rest, insert(observation, sorted))
 
   defp insert(observation, []), do: [observation]
 
-  defp insert(observation, [first | rest] = sorted) do
-    case folds_before?(first, observation) do
+  defp insert(
+         %{event_us: event_us} = observation,
+         [%{event_us: first_us} = first | rest] = sorted
+       ) do
+    case first_us <= event_us do
       true -> [first | insert(observation, rest)]
       false -> [observation | sorted]
     end
   end
-
-  # Observations fold by stamp, then by kind in `fold_order/1`; an attempt holds one
-  # observation of each kind, so no two compare equal.
-  defp folds_before?(%{event_us: a_us, kind: a_kind}, %{event_us: b_us, kind: b_kind}),
-    do: a_us < b_us or (a_us == b_us and fold_order(a_kind) < fold_order(b_kind))
 
   defp fold(%{terminal: nil} = state, observation), do: fold_open(state, observation)
   defp fold(state, observation), do: fold_after_terminal(state, observation)
@@ -301,11 +322,7 @@ defmodule LassoCore.Attempt do
       false ->
         state
         |> promote(resolved)
-        |> terminal(
-          kind,
-          event_us,
-          censored(state, %{resolved_observation | certainty: resolved})
-        )
+        |> terminal(kind, event_us, censored(state, resolved_observation))
     end
   end
 
@@ -356,16 +373,6 @@ defmodule LassoCore.Attempt do
   defp take([], _left), do: []
   defp take([item | rest], left), do: [item | take(rest, left - 1)]
 
-  defp fold_order(:send_started), do: 0
-  defp fold_order(:send_confirmed), do: 1
-  defp fold_order(:not_dispatched), do: 2
-  defp fold_order(:predispatch_failure), do: 3
-  defp fold_order(:task_exit), do: 4
-  defp fold_order(:transport_failure), do: 5
-  defp fold_order(:cancelled), do: 6
-  defp fold_order(:invalid_response), do: 7
-  defp fold_order(:response), do: 8
-
   defp observed_certainty(%{kind: kind})
        when kind in [:response, :invalid_response, :send_confirmed],
        do: {:some, :dispatched}
@@ -380,16 +387,9 @@ defmodule LassoCore.Attempt do
          %{kind: :cancelled, event_us: event_us} = observation,
          :not_dispatched
        ) do
-    %{started_us: started_us} = state
-
     case unresolved_send?(state, event_us) do
       true ->
-        {:indeterminate,
-         %{
-           observation
-           | certainty: :indeterminate,
-             censoring_boundary_us: max(event_us - started_us, 1)
-         }}
+        {:indeterminate, %{observation | certainty: :indeterminate}}
 
       false ->
         {:not_dispatched, observation}
@@ -600,11 +600,6 @@ defmodule LassoCore.Attempt do
   @spec terminal_observations([observation()], gate()) :: [observation()]
   def terminal_observations([%{kind: kind} = terminal], _gate)
       when kind in [:response, :invalid_response],
-      do: [terminal]
-
-  def terminal_observations([%{kind: :predispatch_failure} = terminal], %{
-        certainty: :not_dispatched
-      }),
       do: [terminal]
 
   def terminal_observations([%{kind: :predispatch_failure, event_us: event_us}], %{
