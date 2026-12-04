@@ -1,4 +1,4 @@
-defmodule Lasso.Test.Differential.ShellShapeTest do
+defmodule LassoCore.ShellShapeTest do
   @moduledoc """
   The request shell, read from its compiled module, has one loop: it calls the request machine
   at one site and performs, at one site each, only the commands that call returned. A shell

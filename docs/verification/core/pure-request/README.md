@@ -75,9 +75,8 @@ MIX_ENV=test mix run --no-start scripts/mutation/mutate.exs lib/lasso_core/rank.
 A module without a list in `scripts/mutation/` has every mutant killed. The pass is a tool to
 run by hand; it is not part of `mix test` or CI.
 
-## Comparison tool
+## Run recorder
 
-`scripts/differential` runs the harness suite on two builds and compares what clients
-receive, what upstreams are sent, and the metric writes and logs. It is temporary scaffolding
-for the next change, which narrows `Request.step/2`, and is deleted after it; its recorder,
-`test/support/differential/recorder.ex`, stays as a run-history recorder.
+`LASSO_DIFF_TRACE=FILE` with the harness suite records what each test's clients received,
+what its upstreams were sent, and its metric writes and logs, through
+`test/support/differential/recorder.ex`.
