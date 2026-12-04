@@ -3,13 +3,10 @@ defmodule Mutation do
     test/lasso_core/classify_rulings_test.exs
     test/lasso_core/laws_test.exs
     test/lasso_core/second_shell_test.exs
-    test/lasso_core/step_vectors_test.exs
-    test/lasso_core/request_step_test.exs
     test/lasso_core/request_surface_test.exs
     test/lasso_core/hedge_claim_vectors_test.exs
     test/lasso_core/vectors_test.exs
   )
-  @witnessed "test/lasso_core/request_step_test.exs"
   @def_forms [:def, :defp]
   @comparisons %{:< => :<=, :<= => :<, :> => :>=, :>= => :>, :== => :!=, :!= => :==}
   @logical %{and: :or, or: :and, &&: :||, ||: :&&}
@@ -40,7 +37,6 @@ defmodule Mutation do
           only: :string,
           inventory: :boolean,
           expect: :string,
-          witnesses: :boolean,
           timeout: :integer
         ]
       )
@@ -105,9 +101,7 @@ defmodule Mutation do
         _ -> line
       end
 
-    in_def =
-      in_def or match?({form, _, _} when form in @def_forms, node) or
-        match?({:@, _, [{:evidence, _, [_]}]}, node)
+    in_def = in_def or match?({form, _, _} when form in @def_forms, node)
 
     local = candidates(node, in_def, commands)
 
@@ -468,7 +462,7 @@ defmodule Mutation do
     )
 
     Process.register(self(), :mutation_results)
-    modules = Enum.flat_map(@tests, &load_test(&1, options[:witnesses]))
+    modules = Enum.flat_map(@tests, &load_test/1)
     Process.put(:initial_suite, true)
     verify_green(modules)
     selected = select(mutations, options)
@@ -479,7 +473,6 @@ defmodule Mutation do
         changed = replace(ast, path, new)
         {status, detail} = trial(file, changed, module, beam, modules)
         IO.puts(Enum.join([id, "#{file}:#{line}", kind, status, detail, diff(old, new)], "\t"))
-        if options[:witnesses], do: Mutation.Witness.print_smallest(id)
         {id, status}
       end)
 
@@ -532,11 +525,8 @@ defmodule Mutation do
     if options[:limit], do: Enum.take(mutations, options[:limit]), else: mutations
   end
 
-  defp load_test(file, witnesses?) do
+  defp load_test(file) do
     source = File.read!(file)
-
-    source =
-      if file == @witnessed and witnesses?, do: Mutation.Witness.instrument(source), else: source
 
     # Fast failures keep the full generated walk from running for already killed mutants.
     source =
@@ -622,61 +612,6 @@ defmodule Mutation.Formatter do
   end
 
   def handle_cast(_, value), do: {:noreply, value}
-end
-
-defmodule Mutation.Witness do
-  @call "Request.step(input, observation)"
-  def instrument(source) do
-    true = String.contains?(source, @call)
-
-    String.replace(
-      source,
-      @call,
-      "Mutation.Witness.check(Request, input, observation, {expected, commands})"
-    )
-  end
-
-  def check(request, input, observation, expected) do
-    actual = request.step(input, observation)
-    if actual !== expected, do: note(input, observation, expected, actual)
-    actual
-  catch
-    kind, reason ->
-      note(input, observation, expected, {:raised, kind, reason})
-      :erlang.raise(kind, reason, __STACKTRACE__)
-  end
-
-  defp note(input, observation, expected, actual),
-    do: send(:mutation_results, {:mutation_vector, {input, observation, expected, actual}})
-
-  defp drain(acc) do
-    receive do
-      {:mutation_vector, vector} -> drain([vector | acc])
-    after
-      0 -> acc
-    end
-  end
-
-  def print_smallest(id) do
-    case Enum.min_by(
-           drain([]),
-           fn {input, observation, _, _} ->
-             byte_size(:erlang.term_to_binary({input, observation}))
-           end,
-           fn -> nil end
-         ) do
-      nil ->
-        :ok
-
-      vector ->
-        fields =
-          vector
-          |> Tuple.to_list()
-          |> Enum.map(&inspect(&1, limit: :infinity, printable_limit: :infinity))
-
-        IO.puts(Enum.join(["vector", id | fields], "\t"))
-    end
-  end
 end
 
 Code.require_file("shapes.exs", __DIR__)
