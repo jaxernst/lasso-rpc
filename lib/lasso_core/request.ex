@@ -687,8 +687,7 @@ defmodule LassoCore.Request do
           }}
        ) do
     attempt = %{attempt | disposition: disposition, rejection: rejection}
-
-    request = %{request | attempt: attempt, refused_vendor_groups: groups}
+    request = %{request | refused_vendor_groups: groups}
 
     case budget_effect(request, historical) do
       :pruned ->
@@ -847,11 +846,13 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp mixed_method_not_found?(%{attempted_channels: attempts, attempt: %{error: error}}),
-    do: ErrorChoice.mixed_method_not_found?(attempts, typed_category(error))
+  defp mixed_method_not_found?(%{
+         attempted_channels: attempts,
+         attempt: %{error: {:typed, category, _code, _claim}}
+       }),
+       do: ErrorChoice.mixed_method_not_found?(attempts, category)
 
-  defp typed_category({:typed, category, _code, _claim}), do: category
-  defp typed_category(_error), do: nil
+  defp mixed_method_not_found?(_request), do: false
 
   defp transaction("eth_sendRawTransaction"), do: :raw
   defp transaction("eth_sendRawTransactionSync"), do: :sync
@@ -1228,13 +1229,6 @@ defmodule LassoCore.Request do
   defp awaited([command]), do: command
   defp awaited([_effect | commands]), do: awaited(commands)
 
-  @doc "Whether the request has ended: the command it last returned waits on no observation."
-  @spec ended?(t()) :: boolean()
-  def ended?(%{awaiting: awaiting}), do: none?(expects(awaiting))
-
-  defp none?([]), do: true
-  defp none?(_tags), do: false
-
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
   defp answers?({:read_clock, _purpose}, _observation), do: false
   defp answers?(awaiting, :fallback_none), do: :lists.member(:fallback_none, expects(awaiting))
@@ -1268,7 +1262,6 @@ defmodule LassoCore.Request do
   defp expects(:assess_claim), do: [:claim_assessment]
   defp expects(:translate_range), do: [:range]
   defp expects(:check_upstream_limit), do: [:upstream_limit]
-  defp expects({:read_clock, _purpose}), do: [:clock]
   defp expects(:check_null), do: [:null_result]
   defp expects(:assess_missing), do: [:missing]
   defp expects({:decline_missing, _reason}), do: [:missing_declined]
