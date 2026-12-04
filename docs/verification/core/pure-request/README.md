@@ -21,8 +21,9 @@ time, as a tracer and again over the compiled modules, and a violation fails the
 it.
 
 The shell may answer several reads in one observation only when every one of them is free of
-effects and main makes all of them on each path that reaches that observation; any other read
-waits for its own command, so the core decides which reads a request makes.
+effects and the request path made all of them before the split on each path that reaches that
+observation; any other read waits for its own command, so the core decides which reads a request
+makes.
 
 Behaviour on the request path matches what it was before the split, except for the approved
 entries in [Intentional rulings](../rulings/README.md).
