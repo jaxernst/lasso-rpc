@@ -8,43 +8,45 @@ defmodule LassoCore.Rank do
   @type head_class :: 0 | 1 | 2
   @type sibling_entry :: {term(), :unknown} | {term(), atom(), term()}
 
-  # Routes deferred by neither rule lead, head class 0 before 1; learned deferrals follow by
-  # class; routes the head evidence is against come last, the learned ones after the rest.
-  @precedence [{0, false}, {1, false}, {0, true}, {1, true}, {2, false}, {2, true}]
-
   @doc """
   Orders one batch by head suitability and learned deferral, and names the deferred items:
   those the head evidence is against or a learned rule holds back. The third list orders by
   head class alone.
+
+  Routes deferred by neither rule lead, head class 0 before 1; learned deferrals follow by
+  class; routes the head evidence is against come last, the learned ones after the rest.
   """
   @spec precedence([{term(), head_class(), boolean()}]) :: {[term()], [term()], [term()]}
   def precedence(entries) do
-    applied =
-      :lists.flatmap(
-        fn {class, learned} ->
-          :lists.flatmap(fn entry -> in_bucket(entry, class, learned) end, entries)
-        end,
-        @precedence
-      )
-
-    by_class =
-      :lists.flatmap(
-        fn class -> :lists.flatmap(fn entry -> in_class(entry, class) end, entries) end,
-        [0, 1, 2]
-      )
-
-    {applied, :lists.flatmap(&deferred/1, entries), by_class}
+    {buckets, {zero, one, two}, deferred} = sort_in(entries)
+    {first, second, third, fourth, fifth, sixth} = buckets
+    {first ++ second ++ third ++ fourth ++ fifth ++ sixth, deferred, zero ++ one ++ two}
   end
 
-  defp in_bucket({item, class, learned}, class, learned), do: [item]
-  defp in_bucket(_entry, _class, _learned), do: []
+  # Sorts the rest of the batch first, so each item lands ahead of those after it.
+  defp sort_in([]), do: {{[], [], [], [], [], []}, {[], [], []}, []}
 
-  defp in_class({item, class, _learned}, class), do: [item]
-  defp in_class(_entry, _class), do: []
+  defp sort_in([{item, class, learned} | rest]) do
+    {buckets, classes, deferred} = sort_in(rest)
 
-  defp deferred({item, 2, _learned}), do: [item]
-  defp deferred({item, _class, true}), do: [item]
-  defp deferred(_entry), do: []
+    {bucket(class, learned, item, buckets), by_class(class, item, classes),
+     deferred(item, class, learned, deferred)}
+  end
+
+  defp bucket(0, false, item, {a, b, c, d, e, f}), do: {[item | a], b, c, d, e, f}
+  defp bucket(1, false, item, {a, b, c, d, e, f}), do: {a, [item | b], c, d, e, f}
+  defp bucket(0, true, item, {a, b, c, d, e, f}), do: {a, b, [item | c], d, e, f}
+  defp bucket(1, true, item, {a, b, c, d, e, f}), do: {a, b, c, [item | d], e, f}
+  defp bucket(2, false, item, {a, b, c, d, e, f}), do: {a, b, c, d, [item | e], f}
+  defp bucket(2, true, item, {a, b, c, d, e, f}), do: {a, b, c, d, e, [item | f]}
+
+  defp by_class(0, item, {zero, one, two}), do: {[item | zero], one, two}
+  defp by_class(1, item, {zero, one, two}), do: {zero, [item | one], two}
+  defp by_class(2, item, {zero, one, two}), do: {zero, one, [item | two]}
+
+  defp deferred(item, 2, _learned, deferred), do: [item | deferred]
+  defp deferred(item, _class, true, deferred), do: [item | deferred]
+  defp deferred(_item, _class, _learned, deferred), do: deferred
 
   @doc """
   Promotes one independent route over a leading sibling. When the first item belongs to one of
