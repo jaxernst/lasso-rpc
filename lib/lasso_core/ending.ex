@@ -8,6 +8,8 @@ defmodule LassoCore.Ending do
 
   require Record
 
+  alias LassoCore.Attempt
+
   Record.defrecord(:admission, [:reason])
   Record.defrecord(:predispatch_failure, [:reason, :elapsed_us])
 
@@ -132,7 +134,7 @@ defmodule LassoCore.Ending do
   def owner_error({:error, reason}, latency_ms), do: {reason, latency_ms}
 
   def owner_error(other, latency_ms),
-    do: {{:unexpected_attempt_result, result_kind(other)}, latency_ms}
+    do: {{:unexpected_attempt_result, Attempt.result_kind(other)}, latency_ms}
 
   @doc """
   Whether a routed signed-transaction request keeps its last dispatched error as the answer
@@ -141,10 +143,4 @@ defmodule LassoCore.Ending do
   @spec policy_dispatched_error?(boolean(), atom(), boolean()) :: boolean()
   def policy_dispatched_error?(captured_route?, execution_safety, last_error?),
     do: captured_route? and execution_safety == :raw_transaction_broadcast and last_error?
-
-  defp result_kind({:ok, _value}), do: :success
-  defp result_kind({:ok, _value, _latency}), do: :success
-  defp result_kind({:error, _reason}), do: :error
-  defp result_kind({:error, _reason, _latency}), do: :error
-  defp result_kind(_other), do: :unknown
 end
