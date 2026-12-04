@@ -23,6 +23,9 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   @unavailable {:status, 503, [], "<html>unavailable</html>"}
   # How long before entering the adapter a send may have reserved its share.
   @reservation_slack_us 250_000
+  # A budget whose 1 percent exceeds that slack, so no reservation inside it makes a share of
+  # 59 or 61 percent read as 60.
+  @budget_us 30_000_000
 
   defmodule CutoffAdapter do
     @moduledoc false
@@ -84,7 +87,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
         Enum.zip_with(fleets, replies, &Fleet.script(&1, method, [], &2))
 
         started_us = System.monotonic_time(:microsecond)
-        deadline_us = started_us + 2_000_000 + 517
+        deadline_us = started_us + @budget_us + 517
         scope = ExecutionScope.local(self(), deadline_us)
 
         result = RequestPipeline.execute_owned(scope, 31_337, method, params, options(tenant))
@@ -155,6 +158,6 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       profile: tenant.profile,
       strategy: :priority,
       transport: :http,
-      timeout_ms: 5_000
+      timeout_ms: 2 * div(@budget_us, 1_000)
     }
 end
