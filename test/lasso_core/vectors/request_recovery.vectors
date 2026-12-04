@@ -49,3 +49,27 @@
                       2},
                 {<<"leaf-route">>,http}}}],
         {ok,{recover,10,[{<<"peer">>,http}]}}}.
+%% The recorded gap_routes/3 rows, called through missing/5 on a checked empty log answer, which
+%% is missing exactly when that list of routes is not empty.
+{missing,[success,<<"eth_getLogs">>,
+          {some,8},
+          true,
+          {some,{{head,[{observation,{<<"peer">>,http},true,{some,11}}],2},
+                 {<<"leaf-route">>,http}}}],
+         {ok,false}}.
+{missing,[success,<<"eth_getLogs">>,
+          {some,8},
+          true,
+          {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
+                        {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                 {<<"leaf-route">>,http}}}],
+         {ok,false}}.
+{missing,[success,<<"eth_getLogs">>,
+          {some,8},
+          true,
+          {some,{{head,[{observation,{<<"leaf-route">>,http},false,none},
+                        {observation,{<<"peer">>,http},true,{some,10}}],
+                       2},
+                 {<<"leaf-route">>,ws}}}],
+         {ok,true}}.

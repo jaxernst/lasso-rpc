@@ -1,6 +1,6 @@
 # Mutants of lib/lasso_core/request/recovery.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-cd86338efb34	survived	equivalent: patterns cannot overlap
-ba2e3f8979a8	survived	equivalent: patterns cannot overlap
-37a1482b4cab	survived	equivalent: patterns cannot overlap
+4f5020057e23	survived	equivalent: patterns cannot overlap
+c2a52e921e72	survived	equivalent: patterns cannot overlap
+54c8c2200523	survived	equivalent: patterns cannot overlap

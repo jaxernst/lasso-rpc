@@ -268,14 +268,12 @@ defmodule LassoCore.Request do
 
   def hedge_within_span?(_span), do: false
 
-  # `latest` is resolved against the head once the hedge runs; a range of two block numbers
-  # must run forward.
+  # `latest` is resolved against the head once the hedge runs, and as an atom it compares above
+  # any block number; a range of two block numbers must run forward.
   defp bounded_range?(:any), do: true
-  defp bounded_range?({:unbounded, _to}), do: false
-  defp bounded_range?({_from, :unbounded}), do: false
-  defp bounded_range?({:latest, _to}), do: true
-  defp bounded_range?({_from, :latest}), do: true
-  defp bounded_range?({from, to}), do: to >= from
+
+  defp bounded_range?({from, to}),
+    do: from != :unbounded and to != :unbounded and (from == :latest or to >= from)
 
   defp hedged?(:basic), do: true
   defp hedged?(:state), do: true

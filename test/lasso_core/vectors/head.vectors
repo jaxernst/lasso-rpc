@@ -55,3 +55,5 @@
         {ok,advance}}.
 {header,[1700000000000,{ok,100,1699999940,#{}},{none,{some,100},60000}],
         {ok,advance}}.
+%% The recorded acquisition?/2 rows that acquire nothing: their acquisition is none.
+{acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>]],{ok,none}}.
