@@ -3,7 +3,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
 
   alias Lasso.BlockSync.Observation
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
-  alias Lasso.Discovery.ErrorClassifier
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
@@ -84,59 +83,16 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   defp verified_local_head?(_ctx, _outcome), do: false
 
   @spec kind(map()) :: :block_range | :archival | :quota_exhaustion | :result_volume | nil
-  def kind(
-        %{
-          fact: %AttemptTerminal.Response{kind: :application_error},
-          result: {:error, %JError{} = error, _elapsed}
-        } = outcome
-      ) do
-    if Lasso.Core.Support.ErrorClassification.quota_exhausted?(error.http_status) or
-         Lasso.Core.Support.ErrorClassification.quota_exhausted?(error.message),
-       do: :quota_exhaustion,
-       else: request_constraint(error) || historical_kind(outcome)
-  end
+  def kind(%{
+        fact: %AttemptTerminal.Response{kind: :application_error},
+        result: {:error, %JError{} = error, _elapsed}
+      }),
+      do: LassoCore.Classify.constraint_kind(error)
 
   def kind(%{fact: fact, result: {:error, error}}),
     do: kind(%{fact: fact, result: {:error, error, 0}})
 
   def kind(_), do: nil
-
-  @doc "Whether an outcome refuses pruned state: a recognized archival constraint."
-  @spec pruned_state?(map()) :: boolean()
-  def pruned_state?(outcome), do: kind(outcome) == :archival
-
-  defp request_constraint(%JError{resolution: %{constraint_claim: :block_span}}),
-    do: :block_range
-
-  defp request_constraint(%JError{resolution: %{constraint_claim: :result_volume}}),
-    do: :result_volume
-
-  defp request_constraint(_error), do: nil
-
-  defp historical_kind(%{
-         fact: %AttemptTerminal.Response{kind: :application_error},
-         result: {:error, %JError{category: :capability_violation, message: message}, _elapsed}
-       })
-       when is_binary(message) do
-    message = String.slice(message, 0, 4_096)
-
-    if explicit_archival?(message), do: :archival
-  end
-
-  defp historical_kind(%{
-         fact: %AttemptTerminal.Response{kind: :application_error},
-         result: {:error, %JError{category: :block_not_available, message: message}, _elapsed}
-       })
-       when is_binary(message) do
-    if explicit_archival?(String.slice(message, 0, 4_096)), do: :archival
-  end
-
-  defp historical_kind(_), do: nil
-
-  defp explicit_archival?(message) do
-    msg = String.downcase(message)
-    not String.contains?(msg, "header not found") and ErrorClassifier.state_unavailable?(msg)
-  end
 
   defp verified_nonempty?(%{result: {:ok, %Success{} = response, _elapsed}}, method),
     do: Success.verifiable_nonempty?(response, method)

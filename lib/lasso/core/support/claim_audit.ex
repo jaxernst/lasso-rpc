@@ -14,7 +14,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, RequestContext}
+  alias Lasso.RPC.{ExecutionEnding, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.Request.Claim
@@ -53,29 +53,11 @@ defmodule Lasso.Core.Support.ClaimAudit do
     Claim.mode(value)
   end
 
-  @doc "Assesses a canonical upstream response without granting physical-send permission."
-  @spec assess(map(), map()) :: atom()
-  def assess(%{fact: %AttemptTerminal.Response{kind: kind} = fact} = outcome, ctx) do
-    Claim.assess(
-      kind,
-      resolution(outcome),
-      fact.error_code,
-      fact.identity.execution_safety,
-      not is_nil(ctx.prepared_request),
-      override_prohibits_failover?(ctx)
-    )
-  end
-
-  def assess(_outcome, _ctx), do: :not_application_claim
-
-  defp resolution(outcome) do
-    case error(outcome) do
-      %JError{resolution: %ErrorResolution{} = resolution} ->
-        {:some, {resolution.baseline_path, resolution.category}}
-
-      _ ->
-        :none
-    end
+  @doc "The request preparation and override inputs used to assess a claim."
+  @spec inputs(map()) :: {:prepared | :unprepared, boolean()}
+  def inputs(ctx) do
+    prepared = if is_nil(ctx.prepared_request), do: :unprepared, else: :prepared
+    {prepared, is_binary(ctx.opts.provider_override) and not ctx.opts.failover_on_override}
   end
 
   @doc "Records one canonical attempt, including denominators and shadow-only revert claims."
@@ -284,6 +266,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   defp emit_census(outcome, ctx, channel, mode) do
     error = error(outcome)
+    ending = ExecutionEnding.from_fact(outcome.fact)
     resolution = if match?(%JError{}, error), do: error.resolution
 
     :telemetry.execute(
@@ -299,10 +282,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
         classification_path: if(resolution, do: resolution.classification_path, else: :none),
         code_class: code_class(if(match?(%JError{}, error), do: error.code)),
         http_status_class: http_status_class(error),
-        eligibility: assess(outcome, ctx),
+        eligibility: Claim.assess(ending, error || :none, inputs(ctx)),
         revert_claim: revert_claim(error, resolution),
         revert_claim_version: @revert_claim_version,
-        attempt_kind: outcome.fact |> ExecutionEnding.from_fact() |> Claim.attempt_kind(),
+        attempt_kind: Claim.attempt_kind(ending),
         vendor_relation:
           if(ctx.claim_audit, do: ctx.claim_audit.vendor_relation, else: :not_audit),
         audit_role:
@@ -330,9 +313,6 @@ defmodule Lasso.Core.Support.ClaimAudit do
   defp error(%{result: {:error, %JError{} = error, _elapsed}}), do: error
   defp error(%{result: {:error, %JError{} = error}}), do: error
   defp error(_outcome), do: nil
-
-  defp override_prohibits_failover?(ctx),
-    do: is_binary(ctx.opts.provider_override) and not ctx.opts.failover_on_override
 
   defp option(nil), do: :none
   defp option(value), do: {:some, value}

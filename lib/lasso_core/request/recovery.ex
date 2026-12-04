@@ -112,6 +112,24 @@ defmodule LassoCore.Request.Recovery do
   def assess(_origin, _head_policy?, _recovering?, _kind, _method, _height, _checked?, _head),
     do: :ordinary
 
+  @type evidence ::
+          {binary(), :client | :system, boolean(), {:some, non_neg_integer()} | :none,
+           {:some, {head(), route()}} | :none}
+
+  @doc "Assesses a qualified success using its shape and captured head evidence."
+  @spec assess_answer(term(), evidence() | :none) ::
+          :ordinary | {:declined, :no_fresh_evidence} | {:recover, integer(), [route()]}
+  def assess_answer({:success, shape}, {method, origin, head_policy?, height, head}) do
+    checked? = answer_check(method) == shape_check(shape)
+    assess(origin, head_policy?, false, :success, method, height, checked?, head)
+  end
+
+  def assess_answer(_answer, _evidence), do: :ordinary
+
+  defp shape_check(:null), do: :null_result
+  defp shape_check(:empty_array), do: :empty_array
+  defp shape_check(_shape), do: :other
+
   defp recovery(_height, []), do: {:declined, :no_fresh_evidence}
   defp recovery(height, routes), do: {:recover, height, routes}
 

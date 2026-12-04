@@ -176,6 +176,39 @@ defmodule LassoCore.MethodKind do
     ]
   }
 
+  @stateful_filter_methods [
+    "eth_newFilter",
+    "eth_newBlockFilter",
+    "eth_newPendingTransactionFilter",
+    "eth_getFilterChanges",
+    "eth_getFilterLogs",
+    "eth_uninstallFilter"
+  ]
+
+  @signing_and_keystore_methods ["personal_sign", "personal_sendTransaction"]
+
+  @product_restricted_methods :lists.uniq(
+                                Map.fetch!(@standard_methods, :local_only) ++
+                                  @signing_and_keystore_methods ++ @stateful_filter_methods
+                              )
+
+  @doc """
+  Returns true if the hard product policy forbids forwarding the method.
+
+  This policy is independent of provider capabilities. Provider overrides and
+  capability safety fallbacks cannot make a restricted method routable.
+  """
+  @spec disallowed?(String.t()) :: boolean()
+  def disallowed?(method) when is_binary(method), do: method in @product_restricted_methods
+
+  @doc "Methods Lasso never forwards to an upstream provider."
+  @spec disallowed_methods() :: [String.t()]
+  def disallowed_methods, do: @product_restricted_methods
+
+  @doc "Stateful HTTP filter methods that require provider affinity Lasso does not provide."
+  @spec stateful_filter_methods() :: [String.t()]
+  def stateful_filter_methods, do: @stateful_filter_methods
+
   @method_categories for {category, methods} <- @standard_methods,
                          method <- methods,
                          into: %{},

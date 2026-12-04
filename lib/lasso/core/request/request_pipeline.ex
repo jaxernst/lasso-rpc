@@ -21,11 +21,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   require Logger
 
-  alias Lasso.Config.{ChainConfig, MethodConstraints}
+  alias Lasso.Config.ChainConfig
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
-  alias Lasso.Core.Support.{ClaimAudit, CredentialHealth, LogRangeLimit, TransactionOutcome}
+  alias Lasso.Core.Support.{ClaimAudit, CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
 
@@ -175,8 +175,7 @@ defmodule Lasso.RPC.RequestPipeline do
         ExecutionScope.deadline_us(execution_scope)
       )
 
-    method
-    |> observe_method()
+    {:method, method}
     |> walk(new_walk(ctx, caller_guard))
     |> TransactionConfirmation.confirm(
       execution_scope,
@@ -209,9 +208,6 @@ defmodule Lasso.RPC.RequestPipeline do
   # ends the request.
   defp run([command], walk), do: perform(command, walk)
   defp run([command | commands], walk), do: run(commands, effect(command, walk))
-
-  defp observe_method(method),
-    do: {:method, if(MethodConstraints.disallowed?(method), do: :disallowed, else: :allowed)}
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
@@ -465,9 +461,7 @@ defmodule Lasso.RPC.RequestPipeline do
       knowledge_dispatch: knowledge_dispatch,
       decision: nil,
       projection: nil,
-      head: nil,
-      translation: nil,
-      missing: nil
+      translation: nil
     }
 
   defp next(%{ctx: ctx, guard: caller_guard} = walk),
@@ -798,18 +792,14 @@ defmodule Lasso.RPC.RequestPipeline do
          rejection: rejection,
          refused_vendor_groups: marked.request.refused_vendor_groups,
          historical: historical_state_read?(ctx),
+         details: error_details(outcome),
+         answer: answer_shape(decision),
+         claim: claim_inputs(outcome, ctx),
          refusal: observe_refusal(outcome, ctx)
        }},
       %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}
     )
   end
-
-  defp perform(:check_pruned, %{attempt: attempt} = walk),
-    do:
-      walk(
-        {:pruned, Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(attempt.outcome)},
-        walk
-      )
 
   defp perform(:check_missing, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
     %{outcome: outcome} = attempt
@@ -821,23 +811,15 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = MissingBlock.observe(ctx, channel, outcome, head)
     held = ctx.head_policy || ctx.null_recovery || claim_peer?(ctx)
 
-    walk(
-      {:settled, held not in [nil, false], claim_peer?(ctx)},
-      %{walk | ctx: ctx, attempt: %{attempt | head: head}}
-    )
+    recovery = recovery_evidence(attempt.decision, ctx, head, channel)
+    walk({:settled, held not in [nil, false], claim_peer?(ctx), recovery}, %{walk | ctx: ctx})
   end
-
-  defp perform(:read_rejection, %{attempt: attempt} = walk),
-    do: walk({:rejection, rejection(attempt.outcome)}, walk)
 
   defp perform(:check_caller, %{guard: caller_guard} = walk),
     do: walk({:caller, caller_open?(caller_guard)}, walk)
 
   defp perform(:read_claim_mode, %{channel: channel} = walk),
     do: walk({:claim_mode, ClaimAudit.mode(channel.profile)}, walk)
-
-  defp perform(:assess_claim, %{attempt: attempt, ctx: ctx} = walk),
-    do: walk({:claim_assessment, ClaimAudit.assess(attempt.outcome, ctx)}, walk)
 
   defp perform(:translate_range, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
     {reason, _latency_ms} = owner_error(attempt.outcome)
@@ -857,16 +839,8 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp perform(:check_upstream_limit, %{attempt: attempt} = walk) do
-    {reason, _latency_ms} = owner_error(attempt.outcome)
-    walk({:upstream_limit, LogRangeLimit.upstream_limit?(reason)}, walk)
-  end
-
   defp perform({:read_clock, purpose}, %{ctx: ctx} = walk),
     do: walk({:clock, purpose, RequestContext.since_start_us(ctx)}, walk)
-
-  defp perform(:check_null, %{attempt: %{decision: {:ok, result}}} = walk),
-    do: walk({:null_result, Success.null_result?(result)}, walk)
 
   defp perform({:follow, verdict}, walk), do: follow_attempt(verdict, walk)
 
@@ -950,32 +924,16 @@ defmodule Lasso.RPC.RequestPipeline do
     handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
   end
 
-  defp perform(:assess_missing, %{attempt: attempt, ctx: ctx} = walk) do
-    %{decision: {:ok, result}, channel: channel, head: head} = attempt
-
-    case NullRecovery.assess(ctx, channel, result, head) do
-      {:recover, height, routes} ->
-        walk({:missing, :recover}, %{
-          walk
-          | attempt: %{attempt | missing: {height, routes}}
-        })
-
-      assessment ->
-        walk({:missing, assessment}, walk)
-    end
-  end
-
   defp perform(:serve_success, %{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
     handle_success(result, fact_latency_ms(fact), channel, ctx)
   end
 
-  defp perform(:recover, %{attempt: attempt, ctx: ctx} = walk) do
+  defp perform({:recover, height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
     %{
       outcome: %{fact: fact},
       decision: {:ok, result},
-      channel: channel,
-      missing: {height, routes}
+      channel: channel
     } = attempt
 
     ctx = %{
@@ -992,7 +950,7 @@ defmodule Lasso.RPC.RequestPipeline do
     cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
-    case alternate(cursor, ctx, routes) do
+    case alternate(cursor, ctx, MapSet.new(routes)) do
       {%Channel{} = alternate, _rest, ctx} ->
         :ok = NullRecovery.decision(ctx, :proposed)
         next(%{walk | ctx: ctx, source: {alternate, []}, passed_over: []})
@@ -1485,12 +1443,30 @@ defmodule Lasso.RPC.RequestPipeline do
     %{ctx | terminal_attempt_projection: projection}
   end
 
-  defp rejection(outcome) do
-    case owner_error(outcome) do
-      {%JError{} = error, _latency_ms} -> {:some, TransactionOutcome.reason(error)}
-      _ -> :none
-    end
+  defp error_details(%{result: {:error, %JError{} = error, _elapsed}}), do: error
+  defp error_details(%{result: {:error, %JError{} = error}}), do: error
+  defp error_details(_outcome), do: :none
+
+  defp answer_shape({:ok, %Success{result_shape: shape}}), do: {:success, shape}
+  defp answer_shape(_decision), do: :other
+
+  defp claim_inputs(%{fact: %AttemptTerminal.Response{kind: :application_error}}, ctx),
+    do: ClaimAudit.inputs(ctx)
+
+  defp claim_inputs(_outcome, _ctx), do: {:unprepared, false}
+
+  defp recovery_evidence(
+         {:ok, %Success{result_shape: shape}},
+         %{null_recovery: nil} = ctx,
+         head,
+         channel
+       )
+       when shape in [:null, :empty_array] do
+    {height, evidence} = MissingBlock.recovery_evidence(ctx, head, channel)
+    {ctx.method, ctx.opts.request_origin, not is_nil(ctx.head_policy), height, evidence}
   end
+
+  defp recovery_evidence(_decision, _ctx, _head, _channel), do: :none
 
   defp observe_refusal(%{result: {:ok, _result, _latency}}, _ctx), do: :answered
 
@@ -1533,7 +1509,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp observe_translation({:capability_refusal, error}),
     do: {:capability_refusal, error_report(error)}
 
-  defp observe_translation({:ok, _range_error}), do: :range_limit
+  defp observe_translation({:ok, limit, _range_error}), do: {:range_limit, limit}
   defp observe_translation(:not_range_limit), do: :not_range_limit
 
   # A send that may not run again ends indeterminate once its attempt may have
@@ -1589,7 +1565,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp follow_attempt(:range_terminal, %{attempt: attempt, ctx: ctx}) do
-    {:ok, range_error} = attempt.translation
+    {:ok, :local, range_error} = attempt.translation
     handle_owner_terminal(attempt.outcome, attempt.channel, ctx, range_error)
   end
 
@@ -1629,10 +1605,14 @@ defmodule Lasso.RPC.RequestPipeline do
        ),
        do: {%{attempt | outcome: %{outcome | result: {:error, error}}}, ctx}
 
-  defp fallback_attempt(:range_limit, %{translation: {:ok, range_error}} = attempt, ctx),
-    do:
-      {attempt,
-       %{ctx | log_range_error: LogRangeLimit.keep_advice(ctx.log_range_error, range_error)}}
+  defp fallback_attempt(
+         :range_limit,
+         %{translation: {:ok, :upstream, range_error}} = attempt,
+         ctx
+       ),
+       do:
+         {attempt,
+          %{ctx | log_range_error: LogRangeLimit.keep_advice(ctx.log_range_error, range_error)}}
 
   defp fallback_attempt(:plain, attempt, ctx), do: {attempt, ctx}
 
@@ -2471,6 +2451,7 @@ defmodule Lasso.RPC.RequestPipeline do
         shadow_predictions: %{},
         rpc_request: nil,
         prepared_request: nil,
+        request: Request.release_attempt_inputs(ctx.request),
         opts: opts
     }
   end

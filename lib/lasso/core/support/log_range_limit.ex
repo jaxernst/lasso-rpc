@@ -43,15 +43,19 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   ]
 
   @spec translate(String.t(), term(), keyword()) ::
-          {:ok, JError.t()} | :not_range_limit | {:capability_refusal, JError.t()}
+          {:ok, :upstream | :local, JError.t()}
+          | :not_range_limit
+          | {:capability_refusal, JError.t()}
   def translate(method, reason, opts \\ [])
 
   def translate("eth_getLogs", reason, opts) do
     error = JError.from(reason, opts)
 
+    local? = local_response_too_large?(error)
+    upstream? = not local? and provider_range_limit?(error)
+
     cond do
-      not local_response_too_large?(error) and provider_range_limit?(error) and
-          within_known_span?(opts) ->
+      upstream? and within_known_span?(opts) ->
         {:capability_refusal,
          JError.new(
            -32_006,
@@ -65,8 +69,8 @@ defmodule Lasso.Core.Support.LogRangeLimit do
            capacity_lease: error.capacity_lease
          )}
 
-      local_response_too_large?(error) or provider_range_limit?(error) ->
-        {:ok,
+      local? or upstream? ->
+        {:ok, if(local?, do: :local, else: :upstream),
          JError.new(-32_005, @message,
            data: range_advice(Keyword.get(opts, :capabilities)),
            category: :log_range_limit,
@@ -157,11 +161,6 @@ defmodule Lasso.Core.Support.LogRangeLimit do
   end
 
   def plan_range_refusal?(_reason), do: false
-
-  @doc "Whether a translated limit belongs to the upstream rather than to Lasso's response cap."
-  @spec upstream_limit?(term(), keyword()) :: boolean()
-  def upstream_limit?(reason, opts \\ []),
-    do: not local_response_too_large?(JError.from(reason, opts))
 
   defp local_response_too_large?(%JError{category: :local_capacity_rejection, data: data})
        when is_map(data) do

@@ -8,7 +8,6 @@ defmodule Lasso.RPC.NullRecovery do
   alias Lasso.JSONRPC.Error
   alias Lasso.RPC.{Channel, MissingBlock}
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.Selection.HeadSuitability
 
   defmodule State do
     @moduledoc "The original missing answer held while its alternate is sent."
@@ -24,19 +23,6 @@ defmodule Lasso.RPC.NullRecovery do
             caller_guard: Lasso.Core.Request.ExecutionScope.CallerGuard.t() | nil
           }
   end
-
-  @doc "Assesses the current scope snapshot without projecting a future height."
-  @spec assess(map(), Channel.t(), term(), HeadSuitability.t() | nil) ::
-          :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), MapSet.t()}
-  def assess(ctx, %Channel{} = channel, result, head) do
-    case MissingBlock.assess(ctx, answer(result), head, channel) do
-      {:recover, height, routes} -> {:recover, height, MapSet.new(routes)}
-      other -> other
-    end
-  end
-
-  defp answer(%Success{} = result), do: {:ok, result}
-  defp answer(result), do: {:error, result}
 
   @doc "Whether the held error still owns its response bytes during retry setup."
   @spec holds_original?(map(), term()) :: boolean()

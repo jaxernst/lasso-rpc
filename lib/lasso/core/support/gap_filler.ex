@@ -242,7 +242,7 @@ defmodule Lasso.Core.Support.GapFiller do
 
   # The error the request pipeline returns for one eth_getLogs response over the cap.
   defp response_too_large(plan) do
-    {:ok, error} =
+    {:ok, :local, error} =
       LogRangeLimit.translate(
         "eth_getLogs",
         ErrorNormalizer.normalize({:response_limit, :response_too_large},

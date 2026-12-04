@@ -38,7 +38,7 @@ defmodule Lasso.RPC.Transport.HTTP.FinchResponseBoundsTest do
 
     assert {:error, {:response_limit, :response_too_large}} = rpc(url)
 
-    assert {:ok, range_error} =
+    assert {:ok, :local, range_error} =
              LogRangeLimit.translate("eth_getLogs", {:response_limit, :response_too_large})
 
     assert range_error.code == -32_005

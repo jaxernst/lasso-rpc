@@ -153,3 +153,69 @@
                  <<"0x08c379a00000000000000000000000000000000000000000000000000000000000000000">>},
            nil],
           {ok,{execution_revert,data_selector,unknown}}}.
+
+%% Values from the request shell's pure policy functions.
+{'state_unavailable?',[<<"missing trie node">>],{ok,true}}.
+{'state_unavailable?',[<<"header not found">>],{ok,true}}.
+{'state_unavailable?',[<<"state is not available">>],{ok,true}}.
+{'state_unavailable?',[<<"state not available">>],{ok,true}}.
+{'state_unavailable?',[<<"state unavailable">>],{ok,true}}.
+{'state_unavailable?',[<<"no state available">>],{ok,true}}.
+{'state_unavailable?',[<<"PRUNED">>],{ok,true}}.
+{'state_unavailable?',[<<"archive access not enabled">>],{ok,true}}.
+{'state_unavailable?',[<<"archive access requires a fee">>],{ok,true}}.
+{'state_unavailable?',[<<"archive access requires an upgrade">>],{ok,true}}.
+{'state_unavailable?',[<<"archive access on paid plan">>],{ok,true}}.
+{'state_unavailable?',[<<"historical block not available">>],{ok,true}}.
+{'state_unavailable?',[<<"historical data unavailable">>],{ok,true}}.
+{'state_unavailable?',[<<"archive state">>],{ok,false}}.
+{'state_unavailable?',[<<"historical state is served">>],{ok,false}}.
+{'state_unavailable?',[<<"not found">>],{ok,false}}.
+{'state_unavailable?',[<<"block not found">>],{ok,false}}.
+{'state_unavailable?',[<<"timeout">>],{ok,false}}.
+{'state_unavailable?',[#{<<"message">> => <<"missing trie node">>}],{ok,true}}.
+{'state_unavailable?',[#{<<"message">> => nil}],{ok,false}}.
+{'state_unavailable?',[nil],{ok,false}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => block_not_available,resolution => nil,
+                    http_status => nil}],
+                 {ok,archival}}.
+{constraint_kind,[#{code => -32000,message => <<"header not found">>,
+                    category => block_not_available,resolution => nil,
+                    http_status => nil}],
+                 {ok,nil}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => capability_violation,resolution => nil,
+                    http_status => nil}],
+                 {ok,archival}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => invalid_params,resolution => nil,
+                    http_status => nil}],
+                 {ok,nil}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => block_not_available,resolution => nil,
+                    http_status => 402}],
+                 {ok,quota_exhaustion}}.
+{constraint_kind,[#{code => -32000,message => <<"daily limit exceeded">>,
+                    category => block_not_available,resolution => nil,
+                    http_status => nil}],
+                 {ok,quota_exhaustion}}.
+{constraint_kind,[#{code => -32000,
+                    message => <<"missing trie node; daily limit exceeded">>,
+                    category => block_not_available,resolution => nil,
+                    http_status => nil}],
+                 {ok,quota_exhaustion}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => block_not_available,
+                    resolution => #{constraint_claim => block_span},
+                    http_status => nil}],
+                 {ok,block_range}}.
+{constraint_kind,[#{code => -32000,message => <<"missing trie node">>,
+                    category => block_not_available,
+                    resolution => #{constraint_claim => result_volume},
+                    http_status => nil}],
+                 {ok,result_volume}}.
+{constraint_kind,[#{code => -32000,message => nil,
+                    category => block_not_available,resolution => nil,
+                    http_status => nil}],
+                 {ok,nil}}.

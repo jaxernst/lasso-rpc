@@ -46,3 +46,75 @@
         {ok,execution_code}}.
 {settlement,[caller_abandoned,method_not_found],{ok,local_terminal}}.
 {vendor_relation,[{some,alpha},none],{ok,unknown}}.
+
+%% Values from the request shell's pure policy functions.
+{assess,[{response,application_error,{some,-32602},none,replay_safe,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {prepared,false}],
+        {ok,eligible_claim}}.
+{assess,[{response,application_error,{some,3},none,replay_safe,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {prepared,false}],
+        {ok,execution_code}}.
+{assess,[{response,application_error,none,none,replay_safe,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {prepared,false}],
+        {ok,eligible_claim}}.
+{assess,[{response,application_error,{some,-32602},none,replay_safe,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {unprepared,false}],
+        {ok,unproven_envelope}}.
+{assess,[{response,application_error,{some,-32602},none,replay_safe,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {prepared,true}],
+        {ok,operator_policy}}.
+{assess,[{response,application_error,
+                   {some,-32602},
+                   none,raw_transaction_broadcast,1},
+         #{resolution =>
+               #{code => nil,scope => nil,category => invalid_params,
+                 baseline_path => message,'retriable?' => nil,
+                 'breaker_penalty?' => nil,control_category => nil,
+                 'shared_control?' => nil,classification_path => nil,
+                 baseline_category => nil,'provider_health_failure?' => nil,
+                 constraint_claim => unknown}},
+         {prepared,false}],
+        {ok,unsafe_execution}}.
+{assess,[{response,application_error,{some,-32602},none,replay_safe,1},
+         #{resolution => nil},
+         {prepared,false}],
+        {ok,missing_resolution}}.
+{assess,[{response,success,none,none,replay_safe,1},
+         #{resolution => nil},
+         {prepared,false}],
+        {ok,not_application_claim}}.
