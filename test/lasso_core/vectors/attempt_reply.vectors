@@ -1,7 +1,8 @@
 %% LassoCore.Attempt.Reply: each term after the first is {Function, Args, Result}, where Result is
-%% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
-%% core on generated inputs at 448788654, kept only from cases whose result equals
-%% main's, and chosen as the fewest that kill every mutant the full recording kills.
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
 {module,'Elixir.LassoCore.Attempt.Reply'}.
 {before_cutoff,"\n\n",{ok,expired}}.
 {before_cutoff,[5,10],{ok,in_time}}.

@@ -29,9 +29,16 @@ entries in [Intentional rulings](../rulings/README.md).
 `test/lasso_core/vectors/` holds input and result vectors for the core's functions. A file's
 first term names its module; every later term is `{Function, Args, Result}`, where
 `Result` is `{ok, Value}` or `{raise, Class, Reason}`. A file's comment header says where its
-results came from: a `_main` file holds results computed by following the decisions as they
-were written inline in the shell before the split, and most others hold calls the shell made
-into the core on generated inputs, kept where the result equals the shell's before the split.
+results came from:
+
+- A `_main` file holds results from main, computed by following the decisions as they were
+  written inline in the shell before the split.
+- Most other files are branch regression vectors with outer parity to main. They hold the
+  calls the shell made into this core on generated inputs, kept only from cases whose outcome
+  at Lasso's surfaces equals main's. Their results are this core's own, so they pin the core
+  against regressions but are not results from main.
+- `classify_bounded_rule` and `leases_rules` are written from a documented rule where main
+  has no equivalent, and their headers say which.
 
 `test/lasso_core/vectors_test.exs` calls each function on each input and compares the result
 exactly. It runs with the ordinary suite:

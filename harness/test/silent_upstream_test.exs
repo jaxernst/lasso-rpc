@@ -398,6 +398,10 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
       try do
         call = Task.async(fn -> ws_call(tenant) end)
         Settle.event(attempts, &(&1.upstream_instance_id == silent_instance))
+
+        assert authorization_queued?(connection),
+               "the send never reached #{silent.name}'s WebSocket"
+
         call
       after
         :sys.resume(connection)
@@ -405,6 +409,12 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
       end
 
     Task.await(call, 6_000)
+  end
+
+  # The suspended connection still holds the send's authorization call.
+  defp authorization_queued?(connection) do
+    {:messages, messages} = Process.info(connection, :messages)
+    Enum.any?(messages, &match?({:"$gen_call", _, {:authorize_transport, _, _, _, _}}, &1))
   end
 
   defp ws_call(tenant) do
