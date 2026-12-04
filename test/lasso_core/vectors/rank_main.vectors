@@ -1,0 +1,13 @@
+%% LassoCore.Rank: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Availability tiers by circuit state and rate limit, and
+%% head-class groups inside a tier, with results from main at fe712f3f1: Selection's tier sort
+%% and group-by-class sort followed as written. Chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Rank'}.
+{tiers,[[{r0,closed,false},
+         {r1,closed,true},
+         {r2,half_open,false},
+         {r3,half_open,true},
+         {r4,open,false},
+         {r5,open,true}]],
+       {ok,[[r0],[r2],[r1],[r3]]}}.
+{class_groups,[[{r0,2},{r1,0}]],{ok,[[r1],[r0]]}}.
