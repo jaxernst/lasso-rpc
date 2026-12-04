@@ -124,6 +124,38 @@
 {classify,[<<"lasso_custom">>,
            [<<"0x02d50102030405060708090a0bc9c8c7c6c5c4c3c2c101">>]],
           {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d10102030405060708090a0bc5c4c3c2c1c0">>]],
+          {ok,{raw_transaction_broadcast,signed_bytes}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d20102030405060708090a0bc6c5c4c3c2c1c0">>]],
+          {ok,{raw_transaction_broadcast,signed_bytes}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d30102030405060708090a0bc7c6c5c4c3c2c1c0">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d40102030405060708090a0bc8c7c6c5c4c3c2c1c0">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d50102030405060708090a0bc9c8c7c6c5c4c3c2c1c0">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,[<<"0x02cd0102030405060708090a0bc1b8">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,[<<"0x02cd0102030405060708090a0bc1f8">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,[<<"0x02ce0102030405060708090a0bc28501">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,[<<"0x02ce0102030405060708090a0bc2c380">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d50102030405060708090a0bbf000000000000000107">>]],
+          {ok,{raw_transaction_broadcast,signed_bytes}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d50102030405060708090a0bbf000000000000000207">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<"lasso_custom">>,
+           [<<"0x02d60102030405060708090a0bcabf000000000000000107">>]],
+          {ok,{raw_transaction_broadcast,signed_bytes}}}.
 {classify,[<<"lasso_custom">>,[<<"0x02cc0102030405060708090a0b00">>]],
           {ok,{raw_transaction_broadcast,signed_bytes}}}.
 {classify,[<<"lasso_custom">>,[<<"0x02cd0102030405060708090a0b0000">>]],
