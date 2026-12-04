@@ -61,6 +61,10 @@ const SCENARIOS = {
   S9b: { up: S9B_UP, broadcast: 50 },
   // All healthy at start; up1 and up2 start accepting and never answering at 60 s.
   S2m: { up: [{ latency_ms: 20 }, { latency_ms: 30 }, { latency_ms: 50 }], switch_at_s: 60, switch: { up1: { hang: true }, up2: { hang: true } } },
+  // up1 and up2, the quicker two, accept connections and never answer until 60 s, then answer again.
+  // It always runs 480 s: Lasso ranks a route on its hang-time evidence until that expires five
+  // minutes later, so traffic can return only from about 300 s on.
+  S2r: { up: [{ latency_ms: 20, hang: true }, { latency_ms: 30, hang: true }, { latency_ms: 50 }], switch_at_s: 60, switch: { up1: { hang: false }, up2: { hang: false } }, duration_s: 480 },
   // Read mix at 5 per second plus one send every 2 s. S9s: up1 hangs on sends from the start.
   // S9m: all healthy at start; up1 starts hanging on sends at 60 s.
   S9s: { up: S9B_UP, sends_every_ms: 2000 },
@@ -109,7 +113,7 @@ for (const n of requested) if (!CANDIDATES[n]) throw new Error("unknown candidat
 // Idle scenarios measure a proxy process the kit starts, so they run the Lasso candidates only.
 const candNames = scenario.idle_s ? requested.filter((n) => CANDIDATES[n].proxy === "lasso") : requested;
 if (candNames.length < requested.length) console.log(`${scenarioName} is idle; skipping ${requested.filter((n) => !candNames.includes(n)).join(", ")}`);
-const DURATION_S = Number(durArg || 180);
+const DURATION_S = Number(scenario.duration_s || durArg || 180);
 const RUN_ID = process.env.RUN_ID || `${scenarioName}-${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}`;
 const OUT = path.resolve(process.env.RESULTS_DIR || path.join(KIT, "results", "runs"), RUN_ID);
 // Claim the run directory before anything else, so a repeated RUN_ID never touches the earlier run.

@@ -141,6 +141,12 @@ function analyzeCandidate(dir) {
     const t = (rs) => mean(rs.map((r) => (byTag.get(r.tag) || []).length));
     out.tagged.calls_per_request_before_switch = t(tagged.filter((r) => r.since_ready_ms < switchMs));
     out.tagged.calls_per_request_after_switch = t(tagged.filter((r) => r.since_ready_ms >= switchMs));
+    // Upstream calls for tagged reads sent in the run's last 120 s, and how many went to the
+    // upstreams the switch changed.
+    const switched = Object.keys(meta.switch ?? {});
+    const late = tagged.filter((r) => r.since_ready_ms >= (meta.duration_s - 120) * 1000).flatMap((r) => byTag.get(r.tag) || []);
+    const toSwitched = late.filter((u) => switched.includes(u.inst)).length;
+    out.tagged.switched_share_last_120s = { calls: late.length, to_switched: toSwitched, rate: late.length ? toSwitched / late.length : null };
   }
 
   const runStart = firstSend, runEnd = Math.max(...client.map((r) => r.t_recv));
@@ -198,6 +204,7 @@ const readRow = (c, a) => {
   return `| ${c} | ${pc(a.overall.success_rate)} | ${pc(a.first_30s.success_rate)} | ${pc(a.after_30s.success_rate)} | ${f(a.first_success_ms)} | ${f(l.p50)} | ${f(l.p95)} | ${f(l.p99)} | ${f(l.max)} | ${f3(a.tagged.calls_per_request)} | ${sentCell(a.tagged.sent_to_hang_after_30s)} | ${fr.stale_reads === null ? "n/a" : `${fr.stale_reads} (${pc(fr.stale_rate)})`} | ${fr.backwards_any === null ? "n/a" : `${fr.backwards_any} (${fr.backwards_gt1})`} |\n`;
 };
 const sentCell = (w) => (w ? `${w.sent}/${w.requests} (${pc(w.rate)})` : "n/a");
+const switchedCell = (w) => (w ? `${w.to_switched}/${w.calls} (${pc(w.rate)})` : "n/a");
 const BACKFILL_HEAD = "| candidate | windows ok | complete passes | upstream calls per window | window p50 / p95 ms | pass wall time p50 / max s | upstream calls by upstream and outcome | client errors |\n|---|---|---|---|---|---|---|---|\n";
 const secs = (ms) => (ms === null || ms === undefined ? "n/a" : (ms / 1000).toFixed(1));
 const backfillRow = (c, a) => {
@@ -253,10 +260,10 @@ for (const [run, cands] of Object.entries(results.scenarios)) {
     }
   }
   if (Object.values(cands).some((a) => a.switch)) {
-    md += "\nReads around the fault switch (10 s windows start 30 s and 90 s after the switch):\n\n| candidate | before switch | after switch | 30-40 s after | 90-100 s after | last 60 s | calls per tagged request before / after |\n|---|---|---|---|---|---|---|\n";
+    md += "\nReads around the fault switch (10 s windows start 30 s and 90 s after the switch):\n\n| candidate | before switch | after switch | 30-40 s after | 90-100 s after | last 60 s | calls per tagged request before / after | calls to switched upstreams in the last 120 s |\n|---|---|---|---|---|---|---|---|\n";
     for (const [c, a] of Object.entries(cands)) {
       const s = a.switch; if (!s) continue;
-      md += `| ${c} | ${pc(s.before.success_rate)} | ${pc(s.after.success_rate)} | ${pc(s.plus30_10s.success_rate)} | ${pc(s.plus90_10s.success_rate)} | ${pc(s.last_60s.success_rate)} | ${f3(a.tagged.calls_per_request_before_switch)} / ${f3(a.tagged.calls_per_request_after_switch)} |\n`;
+      md += `| ${c} | ${pc(s.before.success_rate)} | ${pc(s.after.success_rate)} | ${pc(s.plus30_10s.success_rate)} | ${pc(s.plus90_10s.success_rate)} | ${pc(s.last_60s.success_rate)} | ${f3(a.tagged.calls_per_request_before_switch)} / ${f3(a.tagged.calls_per_request_after_switch)} | ${switchedCell(a.tagged.switched_share_last_120s)} |\n`;
     }
   }
 }
@@ -322,6 +329,7 @@ const METRICS = {
   stale_rate: { label: "stale reads", value: (a) => a.freshness?.stale_rate },
   sent_to_hang_after_30s: { label: "sent to a hung upstream after 30 s", value: (a) => a.tagged?.sent_to_hang_after_30s?.rate },
   success_after_30s: { label: "success after 30 s", value: (a) => a.after_30s?.success_rate },
+  switched_share_last_120s: { label: "calls to switched upstreams in the last 120 s", value: (a) => a.tagged?.switched_share_last_120s?.rate },
   sends_delivered: { label: "sends delivered", value: (a) => (a.broadcast ? a.broadcast.client_success / a.broadcast.txs : null) },
 };
 const EXPECTED = readJson(path.join(KIT, "expected.json")) ?? {};
