@@ -40,7 +40,8 @@ defmodule Mutation do
           only: :string,
           inventory: :boolean,
           expect: :string,
-          witnesses: :boolean
+          witnesses: :boolean,
+          timeout: :integer
         ]
       )
 
@@ -234,7 +235,10 @@ defmodule Mutation do
         end
 
       if commands == [:refuse_method] and match?({:request, _, nil}, left),
-        do: [{"refusal-recovering", {{:%{}, [], [{:|, [], [left, [recovering: true]]}]}, commands}, nil}],
+        do: [
+          {"refusal-recovering", {{:%{}, [], [{:|, [], [left, [recovering: true]]}]}, commands},
+           nil}
+        ],
         else: returned
     else
       []
@@ -455,7 +459,14 @@ defmodule Mutation do
   defp compact(ast), do: ast |> Macro.to_string() |> String.replace(~r/\s+/, " ")
 
   defp run(file, ast, module, beam, mutations, options) do
-    ExUnit.start(autorun: false, formatters: [Mutation.Formatter], seed: 0, max_cases: 1)
+    ExUnit.start(
+      autorun: false,
+      formatters: [Mutation.Formatter],
+      seed: 0,
+      max_cases: 1,
+      timeout: options[:timeout] || 60_000
+    )
+
     Process.register(self(), :mutation_results)
     modules = Enum.flat_map(@tests, &load_test(&1, options[:witnesses]))
     Process.put(:initial_suite, true)
@@ -473,7 +484,10 @@ defmodule Mutation do
       end)
 
     counts = Enum.frequencies(Map.values(statuses))
-    IO.puts("summary #{inspect(counts)} elapsed_ms=#{System.monotonic_time(:millisecond) - start}")
+
+    IO.puts(
+      "summary #{inspect(counts)} elapsed_ms=#{System.monotonic_time(:millisecond) - start}"
+    )
 
     if options[:expect], do: expect(statuses, options[:expect])
   end
@@ -520,7 +534,10 @@ defmodule Mutation do
 
   defp load_test(file, witnesses?) do
     source = File.read!(file)
-    source = if file == @witnessed and witnesses?, do: Mutation.Witness.instrument(source), else: source
+
+    source =
+      if file == @witnessed and witnesses?, do: Mutation.Witness.instrument(source), else: source
+
     # Fast failures keep the full generated walk from running for already killed mutants.
     source =
       String.replace(
