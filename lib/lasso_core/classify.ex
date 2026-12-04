@@ -395,28 +395,26 @@ defmodule LassoCore.Classify do
     {category, path}
   end
 
-  @doc """
-  Retains the dimension of the static message rule that supplied the category.
-
-  The claim is body-free matcher attribution, not provider truth or a numerical
-  bound. Mixed recognized span/volume rules and truncated messages have no typed
-  claim.
-  """
+  # Retains the dimension of the static message rule that supplied the category.
+  #
+  # The claim is body-free matcher attribution, not provider truth or a numerical
+  # bound. Mixed recognized span/volume rules and truncated messages have no typed
+  # claim.
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
-  def categorize_with_claim(code, message, data) when is_binary(data) do
+  defp categorize_with_claim(code, message, data) when is_binary(data) do
     if revert_data?(data),
       do: {:execution_revert, :data_selector, :unknown},
       else: do_categorize(code, message)
   end
 
-  def categorize_with_claim(code, message, %{"data" => inner}) when is_binary(inner) do
+  defp categorize_with_claim(code, message, %{"data" => inner}) when is_binary(inner) do
     if revert_data?(inner),
       do: {:execution_revert, :data_selector, :unknown},
       else: do_categorize(code, message)
   end
 
-  def categorize_with_claim(code, message, _data), do: do_categorize(code, message)
+  defp categorize_with_claim(code, message, _data), do: do_categorize(code, message)
 
   defp do_categorize(@invalid_request, message) when is_binary(message) do
     {message, complete?} = claim_message(message)

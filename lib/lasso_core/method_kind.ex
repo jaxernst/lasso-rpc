@@ -204,9 +204,6 @@ defmodule LassoCore.MethodKind do
   @doc "Methods whose payload or service state requires transaction routing."
   @spec send_methods() :: [String.t()]
   def send_methods, do: @send_methods
-  @doc "Whether a method's support can be established by probing."
-  @spec unverifiable?(String.t()) :: boolean()
-  def unverifiable?(method), do: method in @unverifiable_methods
   @spec unverifiable_methods() :: [String.t()]
   def unverifiable_methods, do: @unverifiable_methods
 

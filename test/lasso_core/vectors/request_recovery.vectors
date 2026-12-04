@@ -4,22 +4,6 @@
 %% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
 %% every mutant the full recording kills. The results are this core's, not read from main.
 {module,'Elixir.LassoCore.Request.Recovery'}.
-{gap_routes,[{head,[{observation,{<<"peer">>,http},true,{some,11}}],2},
-             {<<"leaf-route">>,http},
-             8],
-            {ok,[]}}.
-{gap_routes,[{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
-                    {observation,{<<"peer">>,http},true,{some,10}}],
-                   2},
-             {<<"leaf-route">>,http},
-             8],
-            {ok,[]}}.
-{gap_routes,[{head,[{observation,{<<"leaf-route">>,http},false,none},
-                    {observation,{<<"peer">>,http},true,{some,10}}],
-                   2},
-             {<<"leaf-route">>,ws},
-             8],
-            {ok,[{<<"peer">>,http}]}}.
 {answer_check,[<<"eth_getBalance">>],{ok,none}}.
 {answer_check,[<<"eth_getLogs">>],{ok,empty_array}}.
 {answer_check,[<<"eth_getBlockByNumber">>],{ok,null_result}}.

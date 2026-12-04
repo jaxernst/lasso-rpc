@@ -7,44 +7,6 @@
 %% chosen to kill every mutant those calls kill. States are plain maps without the shell's
 %% identity.
 {module,'Elixir.LassoCore.Attempt'}.
-{'eligible?',[#{terminal => nil,
-                '__struct__' => 'Elixir.Lasso.RPC.ExecutionReducer',
-                identity =>
-                    #{profile => <<"leaf">>,
-                      '__struct__' => 'Elixir.Lasso.RPC.AttemptIdentity',
-                      transport => http,execution_safety => replay_safe,
-                      classified_by => registry,dispatch_count => 1,
-                      candidate_admission_count => 1,attempt_kind => ordinary,
-                      route_generation => 1,chain_id => 1,
-                      request_id => <<"leaf-request">>,
-                      upstream_instance_id => <<"leaf-route">>,
-                      attempt_id => <<"leaf-attempt">>,subject_token => nil,
-                      circuit_scope => broad,circuit_epoch => 1,
-                      routing_intent => <<"priority">>,
-                      workload_key => <<"read">>,request_budget_ms => 1000},
-                seen => #{},started_us => 0,deadline_us => 100,
-                dispatch_certainty => not_dispatched,terminal_at_us => nil,
-                terminal_event => nil,committed => false,observations => #{},
-                observation_keys => #{},late_observations => [],
-                protocol_violations => [],sticky_violations => []},
-              100],
-             {ok,false}}.
-{gate_observations,[[#{id => 2,kind => send_confirmed,event_us => 20},
-                     #{id => 5,kind => response,event_us => 50,
-                       response_kind => success,io_duration_us => 7}],
-                    #{certainty => dispatched,started_at_us => nil,
-                      confirmed_at_us => 4}],
-                   {ok,[#{id => 2,kind => send_confirmed,event_us => 20},
-                        #{id => 5,kind => response,event_us => 50,
-                          response_kind => success,io_duration_us => 7}]}}.
-{gate_observations,[[#{id => 1,kind => send_started,event_us => 10},
-                     #{id => 18,kind => send_started,event_us => 12,
-                       certainty => dispatched}],
-                    #{certainty => indeterminate,started_at_us => 3,
-                      confirmed_at_us => nil}],
-                   {ok,[#{id => 1,kind => send_started,event_us => 10},
-                        #{id => 18,kind => send_started,event_us => 12,
-                          certainty => dispatched}]}}.
 {deadline_elapsed_us,[#{started_us => 0,deadline_us => 100,
                         dispatch_certainty => dispatched}],
                      {ok,100}}.
@@ -6319,3 +6281,22 @@
 {owner_error,[timeout,5],{ok,{{unexpected_attempt_result,unknown},5}}}.
 {owner_error,[{error,refused},3],{ok,{refused,3}}}.
 {owner_error,[{error,refused,9},3],{ok,{refused,3}}}.
+%% The rows that follow were recorded for what a closed gate adds to an attempt's observations,
+%% and are called through terminal_observations/2, whose last clause adds it, on observations its
+%% other clauses do not take; each result is the recorded one, mapped as that function maps it.
+{terminal_observations,[[#{id => 2,kind => send_confirmed,event_us => 20},
+                         #{id => 5,kind => response,event_us => 50,
+                           response_kind => success,io_duration_us => 7}],
+                        #{certainty => dispatched,started_at_us => nil,
+                          confirmed_at_us => 4}],
+                       {ok,[#{id => 2,kind => send_confirmed,event_us => 20},
+                            #{id => 5,kind => response,event_us => 50,
+                              response_kind => success,io_duration_us => 7}]}}.
+{terminal_observations,[[#{id => 1,kind => send_started,event_us => 10},
+                         #{id => 18,kind => send_started,
+                           certainty => dispatched,event_us => 12}],
+                        #{certainty => indeterminate,started_at_us => 3,
+                          confirmed_at_us => nil}],
+                       {ok,[#{id => 1,kind => send_started,event_us => 10},
+                            #{id => 18,kind => send_started,
+                              certainty => dispatched,event_us => 12}]}}.

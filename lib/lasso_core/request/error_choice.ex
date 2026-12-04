@@ -130,19 +130,17 @@ defmodule LassoCore.Request.ErrorChoice do
 
   defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 
-  @doc """
-  Whether every upstream the request reached answered that the method is unsupported and the
-  latest rejection is still held whole, so that rejection is the answer.
-  """
+  # Whether every upstream the request reached answered that the method is unsupported and the
+  # latest rejection is still held whole, so that rejection is the answer.
   @spec rejection_is_answer?(errors()) :: boolean()
-  def rejection_is_answer?(%{
-        last_attempt_error: {:some, :method_not_found},
-        terminal_response?: true,
-        attempts: [%{category: :method_not_found} | rest]
-      }),
-      do: :lists.all(fn attempt -> match?(%{category: :method_not_found}, attempt) end, rest)
+  defp rejection_is_answer?(%{
+         last_attempt_error: {:some, :method_not_found},
+         terminal_response?: true,
+         attempts: [%{category: :method_not_found} | rest]
+       }),
+       do: :lists.all(fn attempt -> match?(%{category: :method_not_found}, attempt) end, rest)
 
-  def rejection_is_answer?(_errors), do: false
+  defp rejection_is_answer?(_errors), do: false
 
   @doc "Whether a method-not-found rejection sits among attempts that failed otherwise."
   @spec mixed_method_not_found?([map()], category()) :: boolean()

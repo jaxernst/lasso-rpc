@@ -166,7 +166,7 @@ defmodule Lasso.Core.Transport.AttemptProtocolTest do
     assert :ok = AttemptProtocol.send_started_at(context, deadline_us - 1)
     assert :ok = AttemptProtocol.observe_at(context, :send_confirmed, deadline_us + 1, %{})
 
-    observations = LassoCore.Attempt.gate_observations([], AttemptProtocol.close(context))
+    observations = LassoCore.Attempt.terminal_observations([], AttemptProtocol.close(context))
     assert Enum.any?(observations, &(&1.kind == :send_started and &1.event_us == deadline_us - 1))
     refute Enum.any?(observations, &(&1.kind == :send_confirmed))
   end

@@ -42,10 +42,6 @@ defmodule LassoCore.Head do
 
   def acquisition(_method, _params), do: :none
 
-  @doc "Whether a request acquires the latest block."
-  @spec acquisition?(term(), term()) :: boolean()
-  def acquisition?(method, params), do: acquires?(acquisition(method, params))
-
   @doc "What a request acquires under head policy: only client requests acquire."
   @spec protected(:client | :system, term(), term()) :: {:some, acquisition()} | :none
   def protected(:client, method, params), do: acquisition(method, params)
@@ -165,13 +161,11 @@ defmodule LassoCore.Head do
   def target(:first, _floor), do: :none
   def target(:retry, floor), do: floor
 
-  @doc """
-  Whether a header is eligible, checked in order: it is at the target height, not below the
-  floor, not more than fifteen seconds ahead of the clock, and no older than the maximum age.
-  """
+  # Whether a header is eligible, checked in order: it is at the target height, not below the
+  # floor, not more than fifteen seconds ahead of the clock, and no older than the maximum age.
   @spec check(non_neg_integer(), non_neg_integer(), integer(), height(), height(), pos_integer()) ::
           :ok | {:error, reason()}
-  def check(height, timestamp_s, now_ms, target, floor, max_age_ms) do
+  defp check(height, timestamp_s, now_ms, target, floor, max_age_ms) do
     timestamp_ms = timestamp_s * 1_000
 
     cond do
@@ -201,9 +195,6 @@ defmodule LassoCore.Head do
   def reason_text(:block_hash_changed), do: "block_hash_changed"
   def reason_text(:floor_unavailable), do: "floor_unavailable"
   def reason_text(_reason), do: "invalid_head_response"
-
-  defp acquires?({:some, _acquisition}), do: true
-  defp acquires?(:none), do: false
 
   defp published(:block_number), do: {:serve_published, :number}
   defp published({:latest_block, :header}), do: {:serve_published, :header}

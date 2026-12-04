@@ -124,10 +124,6 @@ defmodule LassoCore.Attempt do
   @spec commit(t()) :: t()
   def commit(state), do: %{state | committed: true}
 
-  @doc "Whether an observation stamped at `event_us` is before the deadline."
-  @spec eligible?(t(), integer()) :: boolean()
-  def eligible?(%{deadline_us: deadline_us}, event_us), do: event_us < deadline_us
-
   @doc "How long a deadline terminal says the attempt ran: nothing when it never left."
   @spec deadline_elapsed_us(window()) :: integer()
   def deadline_elapsed_us(%{dispatch_certainty: :not_dispatched}), do: 0
@@ -614,15 +610,10 @@ defmodule LassoCore.Attempt do
     ]
   end
 
-  def terminal_observations(observations, gate), do: gate_observations(observations, gate)
-
-  @doc """
-  Adds what the closed gate saw of the send to an attempt's observations: its start when the
-  send may have left, and its confirmation when it did, each when the gate stamped it and the
-  attempt has not already observed it.
-  """
-  @spec gate_observations([observation()], gate()) :: [observation()]
-  def gate_observations(observations, gate),
+  # Otherwise the closed gate adds what it saw of the send: its start when the send may have
+  # left, and its confirmation when it did, each when the gate stamped it and the attempt has
+  # not already observed it.
+  def terminal_observations(observations, gate),
     do: observations |> gate_started(gate) |> gate_confirmed(gate)
 
   defp gate_started(observations, %{certainty: certainty, started_at_us: started_us})

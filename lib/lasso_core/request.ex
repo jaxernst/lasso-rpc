@@ -283,30 +283,30 @@ defmodule LassoCore.Request do
   defp hedged?(:transaction), do: true
   defp hedged?(_family), do: false
 
-  @doc "Passes over a candidate, recording why the walk moved on when it says."
+  # Passes over a candidate, recording why the walk moved on when it says.
   @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
-  def skip_candidate(request, {:some, reason}),
+  defp skip_candidate(request, {:some, reason}),
     do: %{increment_retries(request) | terminal_reason: reason}
 
-  def skip_candidate(request, :none), do: increment_retries(request)
+  defp skip_candidate(request, :none), do: increment_retries(request)
 
-  @doc "Why the walk passes over a candidate whose circuit breaker refused it."
+  # Why the walk passes over a candidate whose circuit breaker refused it.
   @spec breaker_rejection(
           :circuit_open
           | :half_open_busy
           | :admission_timeout
           | :admission_unavailable
         ) :: atom()
-  def breaker_rejection(:circuit_open), do: :circuit_open
-  def breaker_rejection(:half_open_busy), do: :circuit_open
-  def breaker_rejection(:admission_timeout), do: :breaker_admission_timeout
-  def breaker_rejection(:admission_unavailable), do: :breaker_unavailable
+  defp breaker_rejection(:circuit_open), do: :circuit_open
+  defp breaker_rejection(:half_open_busy), do: :circuit_open
+  defp breaker_rejection(:admission_timeout), do: :breaker_admission_timeout
+  defp breaker_rejection(:admission_unavailable), do: :breaker_unavailable
 
-  @doc "What the walk does after the budget refused to reserve a send for `reason`."
+  # What the walk does after the budget refused to reserve a send for `reason`.
   @spec dispatch_rejection(atom()) :: dispatch_rejection()
-  def dispatch_rejection(:duplicate_dispatch), do: :next_candidate
-  def dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
-  def dispatch_rejection(reason), do: {:bounded, reason}
+  defp dispatch_rejection(:duplicate_dispatch), do: :next_candidate
+  defp dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
+  defp dispatch_rejection(reason), do: {:bounded, reason}
 
   @typedoc "Whether the request may go on, or who closed it."
   @type openness :: :ok | :caller_abandoned | :deadline_exhausted
@@ -1364,13 +1364,13 @@ defmodule LassoCore.Request do
 
   defp bounded(request, reason), do: {request, [{:bounded, reason}]}
 
-  @doc "Why a pinned provider the captured route cannot reach is refused."
+  # Why a pinned provider the captured route cannot reach is refused.
   @spec pin_refusal(pin_scope()) :: pin_refusal()
-  def pin_refusal({:only_route, :outside}), do: :outside_route
-  def pin_refusal({:only_route, :member}), do: :not_found
-  def pin_refusal({:shared_route, :reserved}), do: :reserved
-  def pin_refusal({:shared_route, :open}), do: :not_found
-  def pin_refusal(:uncaptured), do: :not_found
+  defp pin_refusal({:only_route, :outside}), do: :outside_route
+  defp pin_refusal({:only_route, :member}), do: :not_found
+  defp pin_refusal({:shared_route, :reserved}), do: :reserved
+  defp pin_refusal({:shared_route, :open}), do: :not_found
+  defp pin_refusal(:uncaptured), do: :not_found
 
   @typedoc """
   Where a request's channels come from: the channel a system request captured, a ranked

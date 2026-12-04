@@ -28,12 +28,6 @@ defmodule LassoCore.Request.Recovery do
           )
   @type head :: record(:head, observations: [observation()], band: integer())
 
-  @spec return_margin_ms() :: pos_integer()
-  def return_margin_ms, do: @return_margin_ms
-
-  @spec minimum_alternate_ms() :: pos_integer()
-  def minimum_alternate_ms, do: @minimum_alternate_ms
-
   @doc """
   The byte-level fact a successful answer to `method` must be checked for: a null result for
   the numeric block methods, an empty array for log reads.
@@ -73,12 +67,10 @@ defmodule LassoCore.Request.Recovery do
 
   def missing(_kind, _method, _height, _checked?, _head), do: false
 
-  @doc """
-  The peer routes whose evidence shows an empty log answer's propagation gap, and so the
-  only routes its recovery may use.
-  """
+  # The peer routes whose evidence shows an empty log answer's propagation gap, and so the
+  # only routes its recovery may use.
   @spec gap_routes(head(), route(), integer()) :: [route()]
-  def gap_routes(head(observations: observations, band: band), {instance_id, _} = route, height) do
+  defp gap_routes(head(observations: observations, band: band), {instance_id, _} = route, height) do
     peers = reached_peers(observations, instance_id, height)
 
     case :lists.search(&match?(observation(route: ^route), &1), observations) do
