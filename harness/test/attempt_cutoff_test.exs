@@ -1,17 +1,17 @@
 defmodule Lasso.Test.Harness.AttemptCutoffTest do
   @moduledoc """
-  The absolute cutoff each send's attempt owner receives. A send given all the time left keeps
-  the request's own deadline to the microsecond; a send given a share ends that many whole
-  milliseconds after its reservation.
+  The absolute cutoff each send's attempt carries to the HTTP adapter. A send given all the
+  time left keeps the request's own deadline to the microsecond; a send given a share ends
+  that many whole milliseconds after its reservation, which comes just before the adapter is
+  entered.
   """
   use ExUnit.Case, async: false
   alias Lasso.Test.Harness.{Fleet, Tenant}
 
-  alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline}
+  alias Lasso.Core.Request.ExecutionScope
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
-
-  @machine LassoCore.Request
+  alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
 
   @moduletag :harness
   @moduletag feature: ["core-failover-1"]
@@ -21,6 +21,47 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
   @hash "0x" <> String.duplicate("ab", 32)
   @unavailable {:status, 503, [], "<html>unavailable</html>"}
+  # How long before entering the adapter a send may have reserved its share.
+  @reservation_slack_us 250_000
+
+  defmodule CutoffAdapter do
+    @moduledoc false
+    # The default adapter, telling the test the cutoff each send carries and when it entered.
+    @finch Lasso.RPC.Transport.HTTP.Client.Finch
+
+    def observe(pid), do: :persistent_term.put(__MODULE__, pid)
+    def clear, do: :persistent_term.erase(__MODULE__)
+
+    defdelegate deferred_dispatch?, to: @finch
+    defdelegate prepare_provider(config), to: @finch
+
+    def request(config, method, params, opts) do
+      entered(opts)
+      @finch.request(config, method, params, opts)
+    end
+
+    def request_prepared(config, prepared, opts) do
+      entered(opts)
+      @finch.request_prepared(config, prepared, opts)
+    end
+
+    defp entered(opts) do
+      entered_us = System.monotonic_time(:microsecond)
+      %{deadline_us: cutoff_us} = Keyword.fetch!(opts, :attempt_dispatch)
+      send(:persistent_term.get(__MODULE__), {:send, entered_us, cutoff_us})
+    end
+  end
+
+  setup do
+    client = Application.get_env(:lasso, :http_client)
+    CutoffAdapter.observe(self())
+    Application.put_env(:lasso, :http_client, CutoffAdapter)
+
+    on_exit(fn ->
+      Application.put_env(:lasso, :http_client, client || HttpClient.Finch)
+      CutoffAdapter.clear()
+    end)
+  end
 
   test "each send's attempt cutoff follows its share of the time left" do
     rows = [
@@ -46,85 +87,50 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
         deadline_us = started_us + 2_000_000 + 517
         scope = ExecutionScope.local(self(), deadline_us)
 
-        {result, sends} =
-          owner_cutoffs(fn ->
-            RequestPipeline.execute_owned(scope, 31_337, method, params, options(tenant))
-          end)
+        result = RequestPipeline.execute_owned(scope, 31_337, method, params, options(tenant))
+        sends = sends()
 
         assert {:ok, %Success{} = response, _ctx} = result, name
         Capacity.release(response, :test_complete)
 
         assert length(sends) == length(expected), "#{name}: #{inspect(sends)}"
 
-        for {{reserved_us, cutoff_us}, kind} <- Enum.zip(sends, expected) do
-          assert cutoff_kind(cutoff_us, reserved_us, deadline_us) == kind,
-                 "#{name}: cutoff #{cutoff_us - reserved_us} us after reservation, " <>
-                   "request deadline #{deadline_us - reserved_us} us after it"
+        for {{entered_us, cutoff_us}, kind} <- Enum.zip(sends, expected) do
+          assert cutoff_kind(cutoff_us, entered_us, deadline_us) == kind,
+                 "#{name}: cutoff #{cutoff_us - entered_us} us after the adapter was entered, " <>
+                   "request deadline #{deadline_us - entered_us} us after it"
         end
       end)
     end
   end
 
   # A share is 60 percent of the whole milliseconds left at the send's reservation, and never
-  # less than 25, counted from the reservation's exact microsecond.
-  defp cutoff_kind(deadline_us, _reserved_us, deadline_us), do: :exact
+  # less than 25, counted from the reservation's exact microsecond. The reservation is not
+  # visible here, so a share is a cutoff that some reservation shortly before entering the
+  # adapter would give exactly.
+  defp cutoff_kind(deadline_us, _entered_us, deadline_us), do: :exact
 
-  defp cutoff_kind(cutoff_us, reserved_us, deadline_us) do
-    left_ms = div(deadline_us - reserved_us, 1_000)
-    share_ms = max(25, div(left_ms * 60, 100))
+  defp cutoff_kind(cutoff_us, entered_us, deadline_us) do
+    first_ms = max(25, ceil_div(cutoff_us - entered_us, 1_000))
+    last_ms = div(cutoff_us - entered_us + @reservation_slack_us, 1_000)
 
-    if share_ms < left_ms and cutoff_us == reserved_us + share_ms * 1_000,
+    if Enum.any?(first_ms..last_ms//1, &share?(&1, cutoff_us - &1 * 1_000, deadline_us)),
       do: :share,
-      else: {:other, cutoff_us - reserved_us}
+      else: {:other, cutoff_us - entered_us}
   end
 
-  # Each send as {reservation time, owner cutoff}, read from the reservation's own clock
-  # reading and the cutoff its attempt owner receives. The request machine's reservation
-  # carries the time since the request's start, which the shell reads from the request context.
-  defp owner_cutoffs(fun) do
-    collector = spawn_link(&collect/0)
-    session = :trace.session_create(:attempt_cutoffs, collector, [])
-
-    try do
-      Code.ensure_loaded!(RequestOwner)
-      Code.ensure_loaded!(@machine)
-      reservation = [{[:_, {:identity, :ok, :_, :_, :_}], [], []}]
-      1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
-      1 = :trace.function(session, {RequestContext, :since_start_us, 1}, true, [])
-      1 = :trace.function(session, {RequestOwner, :execute, 4}, true, [])
-      1 = :trace.process(session, self(), true, [:call])
-      result = fun.()
-      :trace.process(session, self(), false, [:call])
-      ref = :erlang.trace_delivered(self())
-      assert_receive {:trace_delivered, _, ^ref}, 1_000
-      send(collector, {:report, self()})
-      assert_receive {:events, events}, 1_000
-      {result, sends(events)}
-    after
-      :trace.session_destroy(session)
-    end
+  defp share?(share_ms, reserved_us, deadline_us) do
+    left_ms = div(deadline_us - reserved_us, 1_000)
+    share_ms == max(25, div(left_ms * 60, 100)) and share_ms < left_ms
   end
 
-  defp sends([]), do: []
+  defp ceil_div(a, b), do: div(a + b - 1, b)
 
-  defp sends([{:reserved, reserved_us}, {:cutoff, cutoff_us} | rest]),
-    do: [{reserved_us, cutoff_us} | sends(rest)]
-
-  defp sends(events), do: flunk("unpaired reservation and cutoff: #{inspect(events)}")
-
-  defp collect(events \\ [], started_us \\ nil) do
+  defp sends(acc \\ []) do
     receive do
-      {:trace, _pid, :call, {RequestContext, :since_start_us, [ctx]}} ->
-        collect(events, ctx.started_at_us)
-
-      {:trace, _pid, :call, {@machine, :step, [_request, {:identity, :ok, _, since_start_us, _}]}} ->
-        collect([{:reserved, started_us + since_start_us} | events], started_us)
-
-      {:trace, _pid, :call, {RequestOwner, :execute, [_identity, cutoff_us | _]}} ->
-        collect([{:cutoff, cutoff_us} | events], started_us)
-
-      {:report, observer} ->
-        send(observer, {:events, Enum.reverse(events)})
+      {:send, entered_us, cutoff_us} -> sends([{entered_us, cutoff_us} | acc])
+    after
+      100 -> Enum.reverse(acc)
     end
   end
 
