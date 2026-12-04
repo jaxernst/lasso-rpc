@@ -176,17 +176,9 @@ defmodule Lasso.RPC.RequestPipeline do
         ExecutionScope.deadline_us(execution_scope)
       )
 
-    preparation = %{
-      ctx: ctx,
-      guard: caller_guard,
-      rpc_request: rpc_request,
-      chain_id: chain_id,
-      opts: opts
-    }
-
     method
     |> observe_method()
-    |> walk(preparation)
+    |> walk(new_walk(ctx, caller_guard, opts, rpc_request))
     |> TransactionConfirmation.confirm(
       execution_scope,
       caller_guard,
@@ -254,7 +246,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp pin_scope(_capture, _provider_id), do: :uncaptured
 
-  defp pin_error(refusal, %{ctx: ctx, chain_id: chain_id, opts: opts}) do
+  defp pin_error(refusal, %{chain_id: chain_id} = ctx, opts) do
     provider_id = opts.provider_override
     data = %{provider_id: provider_id, chain_id: chain_id, profile: opts.profile}
 
@@ -304,9 +296,8 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @spec select(channel_source(), RequestContext.t(), ExecutionScope.CallerGuard.t() | nil) ::
-          result()
-  defp select(channel_source, ctx, caller_guard) do
+  @spec select(channel_source(), map()) :: result()
+  defp select(channel_source, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = if ctx.request_start_ms, do: ctx, else: RequestContext.mark_request_start(ctx)
 
     # Facts belong to one selection phase. Only this phase's cursor may supply
@@ -334,7 +325,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     walk(
       {:selected, found(selected, ending), request_openness(ctx, caller_guard)},
-      new_walk({selected, remaining}, ctx, caller_guard, source)
+      %{walk | ctx: ctx, source: {selected, remaining}, selection: source}
     )
   end
 
@@ -454,11 +445,17 @@ defmodule Lasso.RPC.RequestPipeline do
   defp found(nil, :done), do: :none
   defp found(nil, :stale), do: :stale
 
-  defp new_walk(source, ctx, caller_guard, selection) do
+  # The shell's one state for a request, from its method check to its answer: the context, the
+  # candidates the walk holds, the attempt in flight and what preparation set aside to answer
+  # with (`held`).
+  defp new_walk(ctx, caller_guard, opts, rpc_request) do
     %{
-      source: source,
-      selection: selection,
+      source: nil,
+      selection: nil,
       ctx: ctx,
+      opts: opts,
+      rpc_request: rpc_request,
+      held: nil,
       passed_over: [],
       guard: caller_guard,
       channel: nil,
@@ -591,61 +588,64 @@ defmodule Lasso.RPC.RequestPipeline do
     walk
   end
 
-  defp perform(:initialize_head, %{ctx: ctx} = preparation),
-    do: walk(:head_initialized, %{preparation | ctx: HeadPolicy.initialize(ctx)})
+  defp perform(:initialize_head, %{ctx: ctx} = walk),
+    do: walk(:head_initialized, %{walk | ctx: HeadPolicy.initialize(ctx)})
 
-  defp perform(:capture_route, %{ctx: ctx, guard: caller_guard} = preparation) do
+  defp perform(:capture_route, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = capture_routing(ctx)
-    walk({:route_captured, request_openness(ctx, caller_guard)}, %{preparation | ctx: ctx})
+    walk({:route_captured, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
   end
 
-  defp perform(:prepare_payload, %{ctx: ctx, guard: caller_guard} = preparation) do
-    case prepare_request(ctx.request, preparation.rpc_request) do
+  defp perform(:prepare_payload, %{ctx: ctx, guard: caller_guard} = walk) do
+    case prepare_request(ctx.request, walk.rpc_request) do
       {:ok, prepared_request} ->
         ctx = RequestContext.set_prepared_request(ctx, prepared_request)
-        walk({:payload, :ok, request_openness(ctx, caller_guard)}, %{preparation | ctx: ctx})
+        walk({:payload, :ok, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
 
       {:error, reason} ->
-        walk({:payload, :invalid}, Map.put(preparation, :invalid_payload, reason))
+        walk({:payload, :invalid}, %{walk | held: reason})
     end
   end
 
-  defp perform(:check_override, %{ctx: ctx, opts: opts} = preparation) do
+  defp perform(:check_override, %{ctx: ctx, opts: opts} = walk) do
     case provider_override(opts, ctx) do
       :ok ->
-        walk({:override, :ok, pin(opts)}, preparation)
+        walk({:override, :ok, pin(opts)}, walk)
 
       :missing ->
         scope = pin_scope(ctx.routing_capture, opts.provider_override)
-        walk({:override, :missing, scope}, preparation)
+        walk({:override, :missing, scope}, walk)
     end
   end
 
-  defp perform(:check_declared, %{ctx: ctx, opts: opts} = preparation) do
+  defp perform(:check_declared, %{ctx: ctx, opts: opts} = walk) do
     case declared_refusal(ctx, opts) do
-      :serves -> walk({:declared, :serves}, preparation)
-      {refusal, error} -> walk({:declared, refusal}, Map.put(preparation, :declared, error))
+      :serves -> walk({:declared, :serves}, walk)
+      {refusal, error} -> walk({:declared, refusal}, %{walk | held: error})
     end
   end
 
-  defp perform(:check_local, %{ctx: ctx, guard: caller_guard} = preparation) do
+  defp perform(:check_local, %{ctx: ctx, guard: caller_guard} = walk) do
     case Lasso.BlockPublication.Admission.choose(ctx, caller_guard) do
       {:continue, ctx} ->
-        walk({:local, :continue, request_openness(ctx, caller_guard)}, %{preparation | ctx: ctx})
+        walk({:local, :continue, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
 
       {:ok, result, ctx} ->
-        preparation = Map.put(%{preparation | ctx: ctx}, :local, result)
-        walk({:local, :served, request_openness(ctx, caller_guard)}, preparation)
+        walk({:local, :served, request_openness(ctx, caller_guard)}, %{
+          walk
+          | ctx: ctx,
+            held: result
+        })
 
       {:error, closed, ctx} when closed in [:caller_abandoned, :deadline_exhausted] ->
-        walk({:local, :closed, closed}, %{preparation | ctx: ctx})
+        walk({:local, :closed, closed}, %{walk | ctx: ctx})
 
       {:error, error, ctx} ->
-        walk({:local, :error}, Map.put(%{preparation | ctx: ctx}, :local, error))
+        walk({:local, :error}, %{walk | ctx: ctx, held: error})
     end
   end
 
-  defp perform(:serve_local, %{ctx: ctx, local: result}) do
+  defp perform(:serve_local, %{ctx: ctx, held: result}) do
     ctx =
       %{ctx | selection_reason: "served_locally"}
       |> RequestContext.add_upstream_latency(0)
@@ -654,21 +654,20 @@ defmodule Lasso.RPC.RequestPipeline do
     {:ok, result, ctx}
   end
 
-  defp perform(:return_local_error, %{ctx: ctx, local: error}), do: finalize_error(error, ctx)
+  defp perform(:return_local_error, %{ctx: ctx, held: error}), do: finalize_error(error, ctx)
 
-  defp perform(:select, %{ctx: ctx, opts: opts, guard: caller_guard}),
-    do: select(build_channel_source(opts), ctx, caller_guard)
+  defp perform(:select, %{opts: opts} = walk), do: select(build_channel_source(opts), walk)
 
   defp perform(:refuse_method, %{ctx: ctx}), do: finalize_error(product_policy_error(), ctx)
 
-  defp perform(:refuse_payload, %{ctx: ctx, invalid_payload: reason}),
+  defp perform(:refuse_payload, %{ctx: ctx, held: reason}),
     do: finalize_prepare_error(reason, ctx)
 
-  defp perform({:refuse_declared, _refusal}, %{ctx: ctx, declared: error}),
+  defp perform({:refuse_declared, _refusal}, %{ctx: ctx, held: error}),
     do: finalize_error(error, ctx)
 
-  defp perform({:refuse_pin, refusal}, %{ctx: ctx} = preparation),
-    do: finalize_error(pin_error(refusal, preparation), ctx)
+  defp perform({:refuse_pin, refusal}, %{ctx: ctx, opts: opts}),
+    do: finalize_error(pin_error(refusal, ctx, opts), ctx)
 
   defp perform(:start_upstream, %{source: {_channel, remaining}, ctx: ctx} = walk) do
     result = next(%{walk | ctx: RequestContext.mark_upstream_start(ctx)})
