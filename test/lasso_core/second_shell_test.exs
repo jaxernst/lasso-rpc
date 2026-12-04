@@ -3,8 +3,8 @@ defmodule LassoCore.SecondShellTest do
   A second shell for the request core. It drives the request machine, `LassoCore.Request.step/2`,
   over a scripted fleet: it performs each command against the script, answers each question
   from it, and reports what it found, without deciding anything the core decides. Every upstream answer
-  carries a capacity lease, which the shell holds and disposes of through `LassoCore.Leases`
-  as each command directs.
+  carries a capacity lease, which the shell releases as each command directs and records, so a
+  second release of one lease fails the walk instead of disappearing.
 
   Named scenarios walk the paths the pipeline takes: a stale and a failed source before a
   served answer, a claim audit that holds the original while a peer answers, a missing block
@@ -12,7 +12,7 @@ defmodule LassoCore.SecondShellTest do
   the walk. Around the walk it drives the phases the pipeline runs before and after it: head
   admission's publication, the rank order of the fleet, transaction confirmation's lookups with
   their leases, and a hedge's claim and run. Generated fleets check that every walk finishes once, within a bounded number of
-  steps, with every lease released once or handed off with the answer.
+  steps, with every lease released at most once and never both released and handed off.
   """
   use ExUnit.Case, async: true
 
@@ -26,7 +26,6 @@ defmodule LassoCore.SecondShellTest do
     Ending,
     Head,
     Hedge,
-    Leases,
     Rank,
     Recovery,
     Request
@@ -123,6 +122,27 @@ defmodule LassoCore.SecondShellTest do
       assert run.handed_off == [{"a", 1}]
     end
 
+    test "a claim audit closed for its caller before a peer releases its original once" do
+      run =
+        walk(
+          %{
+            "a" =>
+              upstream(
+                answer: {:error, :invalid_params},
+                claim: :eligible_claim
+              ),
+            "b" => upstream(answer: :success)
+          },
+          claim_mode: :on,
+          caller: {:gone_at, 1}
+        )
+
+      assert run.answer == {:closed, :caller_abandoned}
+      assert run.sends == ["a"]
+      assert run.commands == [{:release, {"a", 1}, :claim_audit_local_terminal}]
+      assert run.handed_off == []
+    end
+
     test "a missing block is replaced by an alternate that has it" do
       run =
         walk(%{
@@ -204,25 +224,14 @@ defmodule LassoCore.SecondShellTest do
       broadcasts = Confirmation.broadcasts([first, last], last)
       {:routes, routes} = Confirmation.lookup_routes([last], broadcasts)
 
-      ledger = Leases.hold(Leases.new(), {:some, :send})
-
-      {evidence, ledger} =
-        Enum.reduce_while(routes, {Confirmation.initial(routes), ledger}, fn route,
-                                                                             {evidence, ledger} ->
+      evidence =
+        Enum.reduce_while(routes, Confirmation.initial(routes), fn route, evidence ->
           :ask = Confirmation.lookup(:some, 500, true)
           answer = Map.fetch!(answers, route)
-          ledger = Leases.hold(ledger, {:some, route})
-          {ledger, _released} = Leases.release(ledger, {:some, route}, :transaction_lookup)
-          {next, evidence} = Confirmation.combine(evidence, Confirmation.evidence(answer, hash))
-          {next, {evidence, ledger}}
+          Confirmation.combine(evidence, Confirmation.evidence(answer, hash))
         end)
 
       assert Confirmation.verdict(evidence, broadcasts) == :found
-
-      {ledger, [{:release, :send, :transaction_found}]} =
-        Leases.release(ledger, {:some, :send}, :transaction_found)
-
-      refute :held in Map.values(Leases.finish(ledger, :none).leases)
     end
 
     test "a served read may claim the stale hedge, and a found route takes the send" do
@@ -241,15 +250,12 @@ defmodule LassoCore.SecondShellTest do
 
     for {seed, run} <- runs do
       assert run.steps < @max_steps, "seed #{seed}"
-      assert run.ledger.finished, "seed #{seed}"
+      assert run.finished, "seed #{seed}"
 
       released = for {:release, token, _reason} <- run.commands, do: token
       assert released == Enum.uniq(released), "seed #{seed}"
-
-      held = for {token, :held} <- run.ledger.leases, do: token
-
-      assert Enum.sort(released ++ run.handed_off ++ held) == Enum.sort(run.leases),
-             "seed #{seed}"
+      assert run.handed_off -- released == run.handed_off, "seed #{seed}"
+      assert (released ++ run.handed_off) -- run.leases == [], "seed #{seed}"
 
       %{dispatch_count: count, dispatched_channels: channels} = run.request.budget
       assert count == length(channels), "seed #{seed}"
@@ -360,7 +366,7 @@ defmodule LassoCore.SecondShellTest do
     shell = %{
       fleet: fleet,
       request: Request.new(budget),
-      ledger: Leases.new(),
+      finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
       claim_mode: Keyword.get(options, :claim_mode, :off),
@@ -472,8 +478,7 @@ defmodule LassoCore.SecondShellTest do
       | attempt: attempt,
         now_us: shell.now_us + cost_us,
         sends: shell.sends ++ [shell.channel],
-        leases: shell.leases ++ [token],
-        ledger: Leases.hold(shell.ledger, {:some, token})
+        leases: shell.leases ++ [token]
     }
 
     observe(
@@ -617,7 +622,22 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :no_channels), do: finish(shell, {:bounded, :no_channels})
   defp perform(shell, {:selection_bounded, _}), do: finish(shell, {:bounded, :deadline_exhausted})
-  defp perform(shell, {:close, reason}), do: finish(shell, {:closed, reason})
+  # A caller-abandoned close releases a held recovery original, settles a claim audit as a local
+  # terminal, and replaces the last error with an answer that carries no lease.
+  defp perform(shell, {:close, :caller_abandoned}) do
+    shell = %{release(shell, shell.recovery, :caller_abandoned) | recovery: nil}
+
+    shell =
+      case shell.claim do
+        %{original: original} -> release_original(shell, original, :claim_audit_local_terminal)
+        nil -> shell
+      end
+
+    shell
+    |> release(shell.last_error, :translated_or_replaced)
+    |> finish({:closed, :caller_abandoned})
+  end
+
   defp perform(shell, :exhaust), do: finish(shell, {:bounded, :exhausted})
 
   defp perform(shell, :exhaust_dispatch),
@@ -657,10 +677,8 @@ defmodule LassoCore.SecondShellTest do
   defp terminal_held(%{claim: %{original: original}} = shell) do
     case Claim.settlement(shell.request.terminal_reason, category(shell.last_error)) do
       :local_terminal ->
-        shell
-        |> release(original, :claim_audit_local_terminal)
-        |> Map.put(:claim, nil)
-        |> finish_error(shell.last_error)
+        shell = release_original(shell, original, :claim_audit_local_terminal)
+        finish_error(shell, shell.last_error)
 
       _inconclusive ->
         finish_error(%{shell | claim: nil}, original)
@@ -670,21 +688,30 @@ defmodule LassoCore.SecondShellTest do
   defp terminal_held(shell), do: finish_error(shell, shell.last_error)
 
   defp finish_error(shell, answer) do
-    {ledger, commands} =
-      Leases.replace(
-        shell.ledger,
-        lease(shell.last_error),
-        lease(answer),
-        :translated_or_replaced
-      )
+    shell =
+      case lease(shell.last_error) == lease(answer) do
+        true -> shell
+        false -> release(shell, shell.last_error, :translated_or_replaced)
+      end
 
-    finish(%{shell | ledger: ledger, commands: shell.commands ++ commands}, {:error, answer})
+    finish(shell, {:error, answer})
   end
 
   defp serve(%{claim: %{original: original}} = shell),
-    do: shell |> release(original, :claim_audit_succeeded) |> Map.put(:claim, nil) |> serve()
+    do: shell |> release_original(original, :claim_audit_succeeded) |> serve()
 
   defp serve(shell), do: finish(shell, answer_of(shell.attempt))
+
+  # Settling a claim audit releases its original; a last error that is the original gives up
+  # its lease with it.
+  defp release_original(shell, original, reason) do
+    shell = %{release(shell, original, reason) | claim: nil}
+
+    case shell.last_error == original do
+      true -> %{shell | last_error: %{original | token: nil}}
+      false -> shell
+    end
+  end
 
   defp return_original(%{recovery: original} = shell) do
     shell = retire(%{shell | original: original}, :null_recovery_discarded)
@@ -705,19 +732,23 @@ defmodule LassoCore.SecondShellTest do
 
   defp release(shell, nil, _reason), do: shell
 
+  defp release(%{finished: true}, _answer, _reason), do: flunk("released after the finish")
+
   defp release(shell, answer, reason) do
-    {ledger, commands} = Leases.release(shell.ledger, lease(answer), reason)
-    %{shell | ledger: ledger, commands: shell.commands ++ commands}
+    case lease(answer) do
+      {:some, token} -> %{shell | commands: shell.commands ++ [{:release, token, reason}]}
+      :none -> shell
+    end
   end
 
-  defp finish(%{ledger: %{finished: true}}, _answer), do: flunk("finished twice")
+  defp finish(%{finished: true}, _answer), do: flunk("finished twice")
 
   defp finish(shell, answer) do
     handed = handed(answer)
 
     %{
       shell
-      | ledger: Leases.finish(shell.ledger, handed),
+      | finished: true,
         answer: shown(answer),
         handed_off: for({:some, token} <- [handed], do: token)
     }

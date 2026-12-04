@@ -24,7 +24,7 @@ defmodule Lasso.RPC.RequestContext do
   }
 
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias LassoCore.{Budget, Leases, Request}
+  alias LassoCore.{Budget, Request}
 
   @type channel_identity :: %{
           profile: binary(),
@@ -122,47 +122,30 @@ defmodule Lasso.RPC.RequestContext do
           terminal_attempt_fact: struct() | nil,
           terminal_attempt_channel: channel_identity() | nil,
           terminal_attempt_projection: struct() | nil,
-          public_response_attempt: struct() | nil,
-          leases: Leases.t()
+          public_response_attempt: struct() | nil
         }
-
-  @doc "Holds the capacity lease of an answer that reached the request."
-  @spec hold_lease(t(), term()) :: t()
-  def hold_lease(%{leases: leases} = ctx, answer),
-    do: %{ctx | leases: Leases.hold(leases, lease(answer))}
 
   @doc "Discards an answer's capacity lease with the reason of the path that discarded it."
   @spec release_lease(t(), term(), atom()) :: t()
-  def release_lease(%{leases: leases} = ctx, answer, reason),
-    do: perform_leases(ctx, Leases.release(leases, lease(answer), reason))
+  def release_lease(ctx, answer, reason) do
+    release(Response.Capacity.lease(answer), reason)
+    ctx
+  end
 
   @doc "Discards a replaced answer's capacity lease unless the new answer carries it."
   @spec replace_lease(t(), term(), term(), atom()) :: t()
-  def replace_lease(%{leases: leases} = ctx, previous, answer, reason),
-    do: perform_leases(ctx, Leases.replace(leases, lease(previous), lease(answer), reason))
-
-  @doc """
-  Hands off the answer's capacity lease. Releases nothing: every other lease must already be
-  released or replaced on the request's own paths.
-  """
-  @spec finish_leases(t(), term()) :: t()
-  def finish_leases(%{leases: leases} = ctx, answer),
-    do: %{ctx | leases: Leases.finish(leases, lease(answer))}
-
-  defp perform_leases(ctx, {leases, commands}) do
-    Enum.each(commands, fn {:release, lease, reason} ->
-      UpstreamAdmission.release(lease, reason)
-    end)
-
-    %{ctx | leases: leases}
-  end
-
-  defp lease(answer) do
-    case Response.Capacity.lease(answer) do
-      nil -> :none
-      lease -> {:some, lease}
+  def replace_lease(ctx, previous, answer, reason) do
+    case {Response.Capacity.lease(previous), Response.Capacity.lease(answer)} do
+      {lease, lease} -> :ok
+      {lease, _answer} -> release(lease, reason)
     end
+
+    ctx
   end
+
+  defp release(nil, _reason), do: :ok
+
+  defp release(lease, reason), do: UpstreamAdmission.release(lease, reason)
 
   @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
   @spec send_route_metadata(t()) :: map() | nil
@@ -236,8 +219,7 @@ defmodule Lasso.RPC.RequestContext do
             terminal_attempt_fact: nil,
             terminal_attempt_channel: nil,
             terminal_attempt_projection: nil,
-            public_response_attempt: nil,
-            leases: Leases.new()
+            public_response_attempt: nil
 
   @doc """
   Creates a new request context with request_id and start_time.

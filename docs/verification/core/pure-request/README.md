@@ -9,11 +9,10 @@ LassoCore.Request.step(state, observation) :: {state, [command]}
 
 Observations say what the shell saw, commands say what it does next, and the shell performs
 the commands in order and feeds what it saw back as the next observation. The state is plain
-data, with each capacity lease held as a scalar token, and the shell never edits it between
-steps. The machine and the rules it calls live in `lib/lasso_core/`: request preparation,
-analysis and method kinds, eligibility and ranking, budgets and the breaker's transitions,
-an attempt's reply and report, error classification, missing-block recovery, the stale hedge
-and its claim, transaction confirmation, the ending and the lease ledger.
+data, and the shell never edits it between steps. The machine and the rules it calls live in
+`lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
+budgets and the breaker's transitions, an attempt's reply and report, error classification,
+missing-block recovery, the stale hedge and its claim, transaction confirmation and the ending.
 
 A core module reads no clock, process, table, configuration or randomness; every live value
 reaches it as an argument or an observation. `tools/core_purity.ex` enforces that at compile
@@ -37,8 +36,8 @@ results came from:
   calls the shell made into this core on generated inputs, kept only from cases whose outcome
   at Lasso's surfaces equals main's. Their results are this core's own, so they pin the core
   against regressions but are not results from main.
-- `classify_bounded_rule` and `leases_rules` are written from a documented rule where main
-  has no equivalent, and their headers say which.
+- `classify_bounded_rule` is written from a documented rule where main has no equivalent, and
+  its header says which.
 
 `test/lasso_core/vectors_test.exs` calls each function on each input and compares the result
 exactly. It runs with the ordinary suite:

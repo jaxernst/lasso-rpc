@@ -210,11 +210,8 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     end
   end
 
-  defp looked_up(ctx, answer) do
-    ctx
-    |> RequestContext.hold_lease(answer)
-    |> RequestContext.release_lease(answer, :transaction_lookup)
-  end
+  defp looked_up(ctx, answer),
+    do: RequestContext.release_lease(ctx, answer, :transaction_lookup)
 
   defp lookup_answer(raw_bytes) do
     case Jason.decode(raw_bytes) do
