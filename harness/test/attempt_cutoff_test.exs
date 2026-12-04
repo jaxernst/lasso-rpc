@@ -88,7 +88,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     try do
       Code.ensure_loaded!(RequestOwner)
       Code.ensure_loaded!(@machine)
-      reservation = [{[:_, {:dispatch, {:identity, :ok, :_, :_, :_}}], [], []}]
+      reservation = [{[:_, {:identity, :ok, :_, :_, :_}], [], []}]
       1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
       1 = :trace.function(session, {RequestContext, :since_start_us, 1}, true, [])
       1 = :trace.function(session, {RequestOwner, :execute, 4}, true, [])
@@ -117,8 +117,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
       {:trace, _pid, :call, {RequestContext, :since_start_us, [ctx]}} ->
         collect(events, ctx.started_at_us)
 
-      {:trace, _pid, :call,
-       {@machine, :step, [_request, {:dispatch, {:identity, :ok, _, since_start_us, _}}]}} ->
+      {:trace, _pid, :call, {@machine, :step, [_request, {:identity, :ok, _, since_start_us, _}]}} ->
         collect([{:reserved, started_us + since_start_us} | events], started_us)
 
       {:trace, _pid, :call, {RequestOwner, :execute, [_identity, cutoff_us | _]}} ->
