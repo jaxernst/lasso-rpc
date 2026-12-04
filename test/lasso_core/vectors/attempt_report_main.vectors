@@ -1,0 +1,99 @@
+%% LassoCore.Attempt.Report: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. Reported terminals across wire reasons, certainties
+%% and error categories, the observations they become, predispatch reasons, terminal pairing,
+%% send starts at the cutoff and gate signals, with results from main's AttemptProtocol at
+%% fe712f3f1: its helpers called directly and its inline decisions followed as written. Chosen
+%% to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Attempt.Report'}.
+{terminal,[transport_failure,
+           #{reason => connect_failure,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => connect_failure,
+                                     elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => connect_failure,certainty => indeterminate}],
+          {ok,{transport_failure,#{reason => unknown,
+                                   certainty => indeterminate}}}}.
+{terminal,[transport_failure,
+           #{reason => encode_error,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => encode,elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => request_build_error,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => request_build,
+                                     elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => deadline,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => local,elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => stale_connection,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => not_connected,
+                                     elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => network_error,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => not_connected,
+                                     elapsed_us => 0}}}}.
+{terminal,[transport_failure,
+           #{reason => network_error,certainty => indeterminate}],
+          {ok,{transport_failure,#{reason => connection,
+                                   certainty => indeterminate}}}}.
+{terminal,[transport_failure,#{reason => closed,certainty => indeterminate}],
+          {ok,{transport_failure,#{reason => closed,
+                                   certainty => indeterminate}}}}.
+{terminal,[transport_failure,
+           #{reason => local_capacity,certainty => not_dispatched,
+             elapsed_us => 7}],
+          {ok,{predispatch_failure,#{reason => pool_unavailable,
+                                     elapsed_us => 7}}}}.
+{terminal,[transport_failure,
+           #{reason => rate_limited,certainty => indeterminate}],
+          {ok,{transport_failure,#{reason => protocol,
+                                   certainty => indeterminate}}}}.
+{terminal,[response,#{error_code => -32000,response_kind => success}],
+          {ok,{response,#{error_code => -32000,response_kind => success}}}}.
+{terminal,[response,#{error_code => -32000,response_kind => error}],
+          {ok,{response,#{error_code => -32000,
+                          response_kind => application_error}}}}.
+{terminal,[response,
+           #{error_code => -32000,response_kind => error,
+             error_category => rate_limit}],
+          {ok,{response,#{error_code => -32000,
+                          response_kind => application_error,
+                          error_category => quota}}}}.
+{observation,[predispatch_failure,9,
+              #{extra => 1,id => 5,reason => connect_failure,elapsed_us => 0}],
+             {ok,#{id => -10,reason => connect_failure,
+                   kind => predispatch_failure,elapsed_us => 0,
+                   event_us => 9}}}.
+{observation,[transport_failure,9,
+              #{extra => 1,id => 5,reason => unknown,
+                certainty => indeterminate}],
+             {ok,#{id => -13,reason => unknown,kind => transport_failure,
+                   certainty => indeterminate,event_us => 9}}}.
+{observation,[response,9,
+              #{extra => 1,id => 5,error_code => -32000,
+                response_kind => success}],
+             {ok,#{id => -11,kind => response,error_code => -32000,
+                   response_kind => success,event_us => 9}}}.
+{observation,[invalid_response,9,
+              #{extra => 1,id => 5,reason => invalid_json,
+                io_duration_us => 4}],
+             {ok,#{id => -12,reason => invalid_json,kind => invalid_response,
+                   event_us => 9,io_duration_us => 4}}}.
+{pair,[none,#{id => -11,kind => response,event_us => 3}],
+      {ok,{candidate,#{id => -11,kind => response,event_us => 3}}}}.
+{pair,[{candidate,#{id => -11,kind => response,event_us => 3}},
+       #{id => -11,kind => response,event_us => 3}],
+      {ok,{candidate,#{id => -11,kind => response,event_us => 3}}}}.
+{pair,[{candidate,#{id => -11,kind => response,event_us => 3}},
+       #{id => -13,kind => transport_failure,event_us => 4}],
+      {ok,{conflict,#{id => -11,kind => response,event_us => 3}}}}.
+{pair,[{conflict,#{id => -11,kind => response,event_us => 3}},
+       #{id => -11,kind => response,event_us => 3}],
+      {ok,{conflict,#{id => -11,kind => response,event_us => 3}}}}.
+{send_start,[alive,9,10],{ok,ok}}.
+{send_start,[alive,10,10],{ok,{error,deadline_expired}}}.
+{send_start,[down,9,10],{ok,{error,owner_down}}}.
+{signal,[not_dispatched],{ok,not_dispatched}}.
+{signal,[indeterminate],{ok,ambiguous}}.
+{signal,[dispatched],{ok,dispatched}}.
+{late,[ambiguous],{ok,{error,deadline_expired}}}.
+{late,[dispatched],{ok,ok}}.
