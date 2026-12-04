@@ -7,15 +7,42 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.13.0] - 2026-12-04
+
 ### Changed
 
 - A request that operator-declared capabilities rule out on every candidate is now refused by Lasso itself, before admission and before any `request_budget` token is spent, and the error names the declared fact. A log range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"` and the largest declared cap in `data.max_block_range`; a block older than every `max_block_age` returns `data.reason: "archive_required"` with the largest declared age in `data.max_block_age`; a method every provider declares unsupported returns `-32601`. Before, Lasso sent such a request to the refusing providers anyway: a range read spent a budget token and failed upstream, or answered "budget exhausted" with a retry that could never succeed, and an unsupported method reached every provider before failing. A wrong declaration now refuses requests the provider could serve, so check `unsupported_methods`, `unsupported_categories`, `max_block_range` and `max_block_age` and correct any that understate a provider. Probe-observed and learned refusals and limits never refuse a request this way and keep their last resort, and a provider with no declaration against the request that is passed over for an open circuit breaker or an empty budget keeps the ordinary, retryable error. The decision runs before selection, so it also holds when every circuit is open, and a direct pin is refused the same way against its provider's declarations. A pin that allows failover goes on to the other providers instead of sending its own provider a request its declarations refuse. See [declared capabilities](docs/ROUTING.md#declared-capabilities).
 - Chain-identity probes skip an upstream that no profile references. An upstream is briefly in that state while a profile is published or retired, and it could take a probe then.
 - A provider with `role: reserved` gets no head polls, chain-identity probes or `newHeads` observation unless its own entry asks, the rule a provider with a budget below one request per second already follows, and the same entry settings bring that work back. A reserved provider serves only the routes that name it, so idle observation was most of its other traffic: in an 8 s idle run at `chain_identity_interval_ms: 5000`, it received three `eth_chainId` probes. HTTP head polls still reach it only when an `eth_blockNumber` route names it. See [routes and reserved providers](docs/CONFIGURATION.md#routes-and-reserved-providers).
+- The request path runs on a pure core: routing decisions are plain functions over data, and the server around them performs their effects (sends, timers, metrics, replies). Clients, upstreams and operators see the same behaviour as v0.12.0 except in three places. An upstream answer that arrived within the request deadline is now served even when Lasso's own work after it runs past the deadline; before, with `head_policy` set or when a `null` block read went to a second provider, that answer could be replaced by `-32000 Request deadline exhausted`, or the first provider's `null` returned in place of the second provider's block. An upstream error that negates quota wording with a curly apostrophe, such as `limit isn’t exceeded`, no longer marks the upstream as out of quota, as the straight apostrophe already did not. Lasso classifies the first 4,096 bytes of an upstream error message where it read the first 4,096 characters, so only an error longer than 4,096 bytes whose deciding phrase lies past that point in multi-byte text is read differently, and the message fingerprint in classification telemetry can change for such messages. The cost is about 3% more work per request: whole-VM reductions per request rose 2.8% on reads and 3.1% on failover, measured against loopback upstreams.
 
 ### Fixed
 
 - Every entry of a JSON-RPC batch now reports its own route evidence. With `include_meta=body`, each routed entry carries its own `lasso_meta`, where a batch used to carry none. With `include_meta=headers`, `X-Lasso-Meta` holds a JSON array with one item per response entry, in response order, where it used to describe only the first entry, and `X-Lasso-Request-ID` lists each routed entry's request ID. The array falls under the existing `max_meta_header_bytes` limit, which a batch of three or more entries usually exceeds; Lasso then omits `X-Lasso-Meta` and keeps the request IDs, so body mode is the way to see route evidence for larger batches. See [response metadata](docs/OBSERVABILITY.md#response-metadata).
+- An upstream that stays silent through an attempt's window always ends as a timeout at the attempt deadline. Before, the ending depended on which of two timers was handled first, so the same silence could answer differently from run to run. A replay-safe read whose last allowed send goes silent now answers `-32007 Request timeout`, where it usually answered `-32000 Unknown error`. A silent `eth_sendRawTransaction` answers `-32007 Request timeout`, with data saying the same signed transaction is safe to resend, and a silent `eth_sendRawTransactionSync` answers `-32000 Upstream dispatch outcome is indeterminate`. The silent provider's evidence is always a timeout at the deadline.
+- An `eth_getLogs` read whose range ends in a tag such as `finalized` or `safe`, or runs backwards, and a read whose upstream declares a `request_budget`, no longer hold a stale upstream's hedge window while they are answered. Before, the next read that could take the hedge found the window held and sent none, so a recovered upstream could miss its measurement. See [stale-route hedge](docs/ROUTING.md#stale-route-hedge).
+- An HTTP client adapter configured in place of the default one, which does not mark its own sends, now has each send marked started before Lasso hands it over. A signed once-only request whose attempt is cut off at its deadline counts as possibly sent and ends `-32000 Upstream dispatch outcome is indeterminate` after one submission. Before, the cutoff counted as unsent and the request could fail over and reach a second upstream. The default adapter is unchanged.
+
+### Security
+
+- Profile YAML is parsed with yaml_elixir 2.13.0, which fixes EEF-CVE-2026-140436: a profile whose YAML expands aliases exponentially could exhaust the node's memory at boot or on reload.
+
+### Compatibility
+
+- No configuration or storage format changes are required. A container deployment upgrades from v0.12.0 with the new image alone.
+- A declaration that understates a provider now refuses requests Lasso used to send it. Check `unsupported_methods`, `unsupported_categories`, `max_block_range` and `max_block_age` before upgrading.
+- For a batch with `include_meta=headers`, `X-Lasso-Meta` is a JSON array instead of one object, and is omitted when the array exceeds `max_meta_header_bytes`.
+- Expect traffic and answers to move: requests that every declaration refuses get a local error and reach no upstream, reserved providers get no idle observation traffic unless their entry asks, a silent last send of a replay-safe read answers `-32007`, and each request costs about 3% more work.
+
+### Known issues
+
+- A provider a few blocks behind can still go first for a fixed block it hasn't reached. Its empty log list reaches the client, and so does its `null` when the client learned that block somewhere other than Lasso's `eth_blockNumber` ([#460](https://github.com/jaxernst/lasso-rpc/issues/460)).
+- A `header not found` answer fails over to the next provider but doesn't get the extra send to a provider known to have the block. When that provider is half-open, the read can fail without trying it ([#458](https://github.com/jaxernst/lasso-rpc/issues/458)).
+- A route that answers `eth_blockNumber` far above the chain can win missing-block recovery's one extra send over an honest route that reported the block, so the read returns `null` ([#465](https://github.com/jaxernst/lasso-rpc/issues/465)).
+- With an even number of upstreams in a head round, a lagging one can become the mark ([#451](https://github.com/jaxernst/lasso-rpc/issues/451)).
+- A pooled HTTP connection can be reused just after the upstream's keep-alive closed it, failing that attempt over ([#450](https://github.com/jaxernst/lasso-rpc/issues/450)).
+- The `retry_after_ms` hint on a send that reached no upstream can cover only some of the providers it could have gone to ([#446](https://github.com/jaxernst/lasso-rpc/issues/446)).
+- Head polls, probes and hedges hold the node's upstream admission slots as client requests do. At the node's admission limit, a client read to a healthy upstream can be refused with `admission_unavailable` while system work to a hung upstream waits out its timeout ([#481](https://github.com/jaxernst/lasso-rpc/issues/481)).
 
 ## [0.12.0] - 2026-11-30
 
@@ -783,7 +810,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.12.0...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...HEAD
+[0.13.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.10.0...v0.11.0
 [0.10.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.9.0...v0.10.0
