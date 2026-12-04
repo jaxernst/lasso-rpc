@@ -68,12 +68,12 @@ defmodule LassoCore.Projection do
   def project(
         Ending.response(
           kind: :application_error,
-          error_category: category,
+          error_category: {:some, category},
           execution_safety: safety
         ),
         1
       ) do
-    application_error_projection(option_value(category), safety)
+    application_error_projection(category, safety)
   end
 
   def project(Ending.invalid_response(execution_safety: safety), 1),
@@ -124,10 +124,8 @@ defmodule LassoCore.Projection do
   def weighs_safety?(Ending.deadline()), do: true
   def weighs_safety?(_ending), do: false
 
-  @doc "Qualifies an upstream success's usability without changing the committed ending."
-  @spec qualify(t(), :accepted | :policy_rejected) :: t()
-  def qualify(projection() = projection, :accepted), do: projection
-
+  @doc "Qualifies an upstream success the policy rejected, without changing the committed ending."
+  @spec qualify(t(), :policy_rejected) :: t()
   def qualify(projection(diagnostic: :upstream_success), :policy_rejected),
     do: build(false, :finish_request, :none, :neutral, :policy_rejected)
 
@@ -161,9 +159,6 @@ defmodule LassoCore.Projection do
       diagnostic: diagnostic
     )
   end
-
-  defp option_value({:some, value}), do: value
-  defp option_value(:none), do: nil
 
   defp application_error_projection(:deterministic, _safety),
     do: build(false, :return_response, :none, :application_response, :deterministic_error)

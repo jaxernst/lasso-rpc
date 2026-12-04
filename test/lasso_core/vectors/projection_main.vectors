@@ -1,0 +1,103 @@
+%% LassoCore.Projection: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Every ending kind across admission reasons, error
+%% categories, dispatch certainties and execution safeties, and the policy rejection of a
+%% success, with results from main's ExecutionProjector at fe712f3f1 on the fact each ending
+%% reads. Chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Projection'}.
+{project,[{admission,circuit_open},1],
+         {ok,{projection,1,true,try_next_candidate,none,neutral,
+                         admission_rejected}}}.
+{project,[{admission,local_capacity},1],
+         {ok,{projection,1,true,try_next_candidate,none,capacity_signal,
+                         admission_rejected}}}.
+{project,[{admission,unsupported_transport},1],
+         {ok,{projection,1,true,try_next_candidate,none,capability_signal,
+                         admission_rejected}}}.
+{project,[{predispatch_failure,connect_failure,3},1],
+         {ok,{projection,1,true,try_next_candidate,failure,
+                         reliability_failure,predispatch_failure}}}.
+{project,[{predispatch_failure,tls_failure,3},1],
+         {ok,{projection,1,true,try_next_candidate,none,neutral,
+                         predispatch_failure}}}.
+{project,[{response,success,none,none,replay_safe,5},1],
+         {ok,{projection,1,false,return_response,success,usable_success,
+                         upstream_success}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,deterministic},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,false,return_response,none,application_response,
+                         deterministic_error}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,ambiguous},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,true,try_next_candidate,none,neutral,
+                         ambiguous_application_error}}}.
+{project,[{response,application_error,{some,-32000},{some,ambiguous},unsafe,5},
+          1],
+         {ok,{projection,1,false,return_response,none,neutral,
+                         ambiguous_application_error}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,quota},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,true,try_next_candidate,none,capacity_signal,
+                         upstream_quota}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,capability},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,true,try_next_candidate,none,capability_signal,
+                         capability_rejection}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,provider_failure},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,true,try_next_candidate,failure,
+                         reliability_failure,provider_application_failure}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,local_safety},
+                    replay_safe,5},
+          1],
+         {ok,{projection,1,false,return_response,none,neutral,
+                         local_safety_rejection}}}.
+{project,[{invalid_response,replay_safe,5},1],
+         {ok,{projection,1,true,try_next_candidate,failure,
+                         reliability_failure,invalid_response}}}.
+{project,[{transport_failure,not_dispatched,unsafe,none},1],
+         {ok,{projection,1,true,try_next_candidate,none,neutral,
+                         transport_failure}}}.
+{project,[{deadline,not_dispatched,replay_safe,0},1],
+         {ok,{projection,1,true,try_next_candidate,none,censored,deadline}}}.
+{project,[{cancelled,dispatched,0},1],
+         {ok,{projection,1,false,finish_request,none,censored,cancelled}}}.
+{project,[{request,upstream_response,none},1],
+         {ok,{projection,1,false,return_response,none,neutral,
+                         request_returned}}}.
+{project,[{request,local_failure,none},1],
+         {ok,{projection,1,false,return_local_error,none,neutral,
+                         local_failure}}}.
+{project,[{request,deadline,none},1],
+         {ok,{projection,1,false,return_deadline,none,neutral,
+                         request_deadline}}}.
+{project,[{request,caller_abandonment,none},1],
+         {ok,{projection,1,false,drop_response,none,neutral,
+                         caller_abandoned}}}.
+{project,[{request,unsafe_indeterminate_exhaustion,none},1],
+         {ok,{projection,1,false,return_indeterminate_error,none,neutral,
+                         unsafe_indeterminate}}}.
+{project,[{request,ordinary_exhaustion,none},1],
+         {ok,{projection,1,false,return_exhaustion_error,none,neutral,
+                         ordinary_exhaustion}}}.
+{qualify,[{projection,1,false,return_response,success,usable_success,
+                      upstream_success},
+          policy_rejected],
+         {ok,{projection,1,false,finish_request,none,neutral,
+                         policy_rejected}}}.
