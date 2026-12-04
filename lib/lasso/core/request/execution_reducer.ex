@@ -31,6 +31,7 @@ defmodule Lasso.RPC.ExecutionReducer do
                 committed: false,
                 seen: %{},
                 observations: %{},
+                observation_keys: %{},
                 late_observations: [],
                 protocol_violations: [],
                 sticky_violations: []
@@ -57,12 +58,12 @@ defmodule Lasso.RPC.ExecutionReducer do
   @spec observe_many(t(), [event()]) :: t()
   def observe_many(%__MODULE__{} = state, events) when is_list(events) do
     staged = Enum.map(events, &stage/1)
-    state |> core() |> Attempt.observe(staged) |> restore(state)
+    Attempt.observe(state, staged)
   end
 
   @spec close_deadline(t()) :: t()
   def close_deadline(%__MODULE__{} = state),
-    do: state |> core() |> Attempt.close_deadline() |> restore(state)
+    do: Attempt.close_deadline(state)
 
   @spec close_deadline(t(), :not_dispatched | :indeterminate | :dispatched) :: t()
   def close_deadline(%__MODULE__{terminal: nil}, certainty)
@@ -70,16 +71,16 @@ defmodule Lasso.RPC.ExecutionReducer do
       do: raise(ArgumentError, "invalid dispatch certainty: #{inspect(certainty)}")
 
   def close_deadline(%__MODULE__{} = state, certainty),
-    do: state |> core() |> Attempt.close_deadline(certainty) |> restore(state)
+    do: Attempt.close_deadline(state, certainty)
 
   @spec commit(t()) :: t()
   def commit(%__MODULE__{terminal: nil}),
     do: raise(ArgumentError, "cannot commit without a terminal")
 
-  def commit(%__MODULE__{} = state), do: state |> core() |> Attempt.commit() |> restore(state)
+  def commit(%__MODULE__{} = state), do: Attempt.commit(state)
 
   @spec eligible?(t(), integer()) :: boolean()
-  def eligible?(%__MODULE__{} = state, event_us), do: Attempt.eligible?(core(state), event_us)
+  def eligible?(%__MODULE__{} = state, event_us), do: Attempt.eligible?(state, event_us)
 
   @spec terminal_fact(t()) :: AttemptTerminal.t()
   def terminal_fact(%__MODULE__{terminal: :response, terminal_event: event, identity: identity}) do
@@ -160,18 +161,6 @@ defmodule Lasso.RPC.ExecutionReducer do
       :error -> options
     end
   end
-
-  defp core(%__MODULE__{observations: observations} = state) do
-    state
-    |> Map.from_struct()
-    |> Map.delete(:identity)
-    |> Map.put(
-      :observation_keys,
-      Map.new(observations, fn {kind, event} -> {kind, order_key(event)} end)
-    )
-  end
-
-  defp restore(core, state), do: struct(state, Map.delete(core, :observation_keys))
 
   defp order_key(event), do: :erlang.term_to_binary(event)
 
