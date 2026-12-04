@@ -12,8 +12,8 @@ defmodule Lasso.RPC.Providers.Capabilities do
   Unknown/non-standard methods are allowed through (fail-open).
   """
 
-  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.AdapterHelpers
+  alias LassoCore.MethodKind
 
   @default_unsupported_categories [:local_only]
   @max_error_rules 32

@@ -10,8 +10,8 @@ defmodule Lasso.Config.ChainConfig.Routing do
   `sends` when the request carries a signed transaction.
   """
 
-  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.MethodKind
 
   defstruct reserved: [], routes: %{}
 

@@ -71,40 +71,40 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
   # An alternate's answer that arrives in time is judged as any other, however long the writes
   # after it take: a block replaces the held null, and a null leaves it.
-  for {name, alternate, result, decision} <- [
-        {"block", :block, :block, :replaced},
-        {"null", :null, nil, :alternate_null}
-      ] do
-    test "an alternate's #{name} is judged though the writes after it cross the deadline" do
-      world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-        deferred!(tenant, fleets, laggard)
-        observed_by = System.monotonic_time(:millisecond)
-        credited!(tenant, fleets, laggard, @start + 2, observed_by)
-        height = advance(tenant, head, 2)
-        params = [hex(height), false]
+  test "an alternate's block is judged though the writes after it cross the deadline" do
+    assert_alternate_judged(:block, :replaced)
+  end
 
-        alternate(peer, head, unquote(alternate))
+  test "an alternate's null is judged though the writes after it cross the deadline" do
+    assert_alternate_judged(:null, :alternate_null)
+  end
 
-        decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
-        slowed = slow_second_census(tenant)
+  defp assert_alternate_judged(alternate, decision) do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      observed_by = System.monotonic_time(:millisecond)
+      credited!(tenant, fleets, laggard, @start + 2, observed_by)
+      height = advance(tenant, head, 2)
+      params = [hex(height), false]
 
-        {response, sent} =
-          Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
-            method: "eth_getBlockByNumber",
-            params: params
-          })
+      alternate(peer, head, alternate)
 
-        assert_receive {:census_slowed, ^slowed}, 200
-        assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+      decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+      slowed = slow_second_census(tenant)
 
-        assert number(response.body) == if(unquote(result) == :block, do: hex(height))
+      {response, sent} =
+        Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+          method: "eth_getBlockByNumber",
+          params: params
+        })
 
-        Settle.event(
-          decisions,
-          &(&1.profile == tenant.profile and &1.result == unquote(decision))
-        )
-      end)
-    end
+      assert_receive {:census_slowed, ^slowed}, 200
+      assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+
+      assert number(response.body) == if(alternate == :block, do: hex(height))
+
+      Settle.event(decisions, &(&1.profile == tenant.profile and &1.result == decision))
+    end)
   end
 
   defp number(%{"result" => nil}), do: nil

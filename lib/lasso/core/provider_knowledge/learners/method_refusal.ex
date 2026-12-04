@@ -3,10 +3,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   @behaviour Lasso.RPC.ProviderKnowledge.Learner
 
   alias Lasso.RPC.BoundedIdentifier
-  alias LassoCore.MethodKind
   alias Lasso.RPC.ProviderKnowledge.Evidence
   alias Lasso.RPC.ProviderKnowledge.Stats.DecayedCounter
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.MethodKind
 
   @version 2
   @methods MethodKind.all_methods()

@@ -5,6 +5,7 @@ defmodule LassoCore.Classify.RetryAfter do
   so callers keep their default cooldown.
   """
 
+  @spec from_body(term()) :: non_neg_integer() | nil
   def from_body(%{error_data: data, error_message: message}) do
     milliseconds = if is_map(data), do: Map.get(data, "retry_after_ms")
     seconds = if is_map(data), do: Map.get(data, "retry_after")
@@ -25,11 +26,13 @@ defmodule LassoCore.Classify.RetryAfter do
 
   defp body_retry_after_seconds(_value), do: nil
 
+  @spec bounded(term()) :: non_neg_integer() | nil
   def bounded(delay) when is_integer(delay) and delay >= 0,
     do: min(delay, 600_000)
 
   def bounded(_delay), do: nil
 
+  @spec from_payload(term()) :: non_neg_integer() | nil
   def from_payload(error_data) when is_map(error_data) do
     cond do
       is_integer(Map.get(error_data, :retry_after_ms)) and
@@ -59,6 +62,7 @@ defmodule LassoCore.Classify.RetryAfter do
   def from_payload(_), do: nil
 
   # Parse retry-after value from header (seconds → milliseconds)
+  @spec header_value(term()) :: non_neg_integer() | nil
   def header_value(value) when is_integer(value), do: seconds_to_ms(value)
 
   def header_value(value) when is_binary(value) do
@@ -70,6 +74,7 @@ defmodule LassoCore.Classify.RetryAfter do
 
   def header_value(_), do: nil
 
+  @spec websocket_data(term()) :: %{retry_after_ms: non_neg_integer()} | nil
   def websocket_data(headers) when is_list(headers) do
     retry_after = first_retry_after(headers)
     if is_integer(retry_after), do: %{retry_after_ms: retry_after}, else: nil
@@ -146,6 +151,7 @@ defmodule LassoCore.Classify.RetryAfter do
   defp parse_retry_from_message(_), do: nil
 
   # Add retry-after hint to data map if present
+  @spec put(term(), term()) :: term()
   def put(data, payload) do
     case from_payload(payload) do
       nil ->

@@ -1,6 +1,6 @@
 # core-failover-4
 
-- `core-failover-4` Open circuits are excluded and recovery admits suitable providers again. **unguarded**.
+- `core-failover-4` Open circuits are excluded and recovery admits suitable providers again.
 
 [Area and shared preconditions](README.md).
 

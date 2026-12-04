@@ -1,6 +1,6 @@
 # core-routing-5
 
-- `core-routing-5` Explicit provider routes never silently use a different provider. **unguarded**.
+- `core-routing-5` Explicit provider routes never silently use a different provider.
 
 [Area and shared preconditions](README.md).
 

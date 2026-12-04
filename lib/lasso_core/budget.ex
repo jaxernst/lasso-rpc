@@ -37,6 +37,7 @@ defmodule LassoCore.Budget do
         }
 
   @doc "Least time a request needs left to dispatch."
+  @spec minimum_attempt_ms() :: pos_integer()
   def minimum_attempt_ms, do: @minimum_attempt_ms
 
   @doc "Most candidates, and so most dispatches, one request may admit."

@@ -8,9 +8,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.AttemptTerminal
-  alias LassoCore.Analysis
   alias Lasso.RPC.ProviderKnowledge.Revalidation
   alias Lasso.RPC.Response.Success
+  alias LassoCore.Analysis
 
   @doc "Returns only bounded metadata needed by outcome learners."
   @spec evidence_options(map(), map(), map()) :: keyword()

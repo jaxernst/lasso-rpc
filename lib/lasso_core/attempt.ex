@@ -34,20 +34,29 @@ defmodule LassoCore.Attempt do
           optional(atom()) => term()
         }
 
+  # The shell's state may carry fields of its own beside these.
   @type t :: %{
-          started_us: integer(),
-          deadline_us: integer(),
-          dispatch_certainty: certainty(),
-          terminal: atom() | nil,
-          terminal_at_us: integer() | nil,
-          terminal_event: observation() | nil,
-          committed: boolean(),
-          seen: %{optional(integer() | binary()) => observation()},
-          observations: %{optional(atom()) => observation()},
-          observation_keys: %{optional(atom()) => binary()},
-          late_observations: [observation()],
-          protocol_violations: [map()],
-          sticky_violations: [map()]
+          required(:started_us) => integer(),
+          required(:deadline_us) => integer(),
+          required(:dispatch_certainty) => certainty(),
+          required(:terminal) => atom() | nil,
+          required(:terminal_at_us) => integer() | nil,
+          required(:terminal_event) => observation() | nil,
+          required(:committed) => boolean(),
+          required(:seen) => %{optional(integer() | binary()) => observation()},
+          required(:observations) => %{optional(atom()) => observation()},
+          required(:observation_keys) => %{optional(atom()) => binary()},
+          required(:late_observations) => [observation()],
+          required(:protocol_violations) => [map()],
+          required(:sticky_violations) => [map()],
+          optional(atom()) => term()
+        }
+
+  @type window :: %{
+          required(:started_us) => integer(),
+          required(:deadline_us) => integer(),
+          required(:dispatch_certainty) => certainty(),
+          optional(atom()) => term()
         }
 
   @doc "An attempt that has observed nothing."
@@ -120,7 +129,7 @@ defmodule LassoCore.Attempt do
   def eligible?(%{deadline_us: deadline_us}, event_us), do: event_us < deadline_us
 
   @doc "How long a deadline terminal says the attempt ran: nothing when it never left."
-  @spec deadline_elapsed_us(t()) :: non_neg_integer()
+  @spec deadline_elapsed_us(window()) :: integer()
   def deadline_elapsed_us(%{dispatch_certainty: :not_dispatched}), do: 0
 
   def deadline_elapsed_us(%{started_us: started_us, deadline_us: deadline_us}),

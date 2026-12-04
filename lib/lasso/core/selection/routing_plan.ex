@@ -13,8 +13,8 @@ defmodule Lasso.RPC.RoutingPlan do
   defstruct @enforce_keys ++ [routing: nil, route: nil]
 
   alias Lasso.Config.ChainConfig.Routing
-  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.MethodKind
 
   @type provider :: %{
           required(:id) => String.t(),

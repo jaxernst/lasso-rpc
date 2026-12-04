@@ -2,9 +2,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
   @moduledoc "Body-free, bounded facts about one dispatched provider attempt."
 
   alias Lasso.RPC.{AttemptTerminal, BoundedIdentifier, Channel, RequestAnalysis}
-  alias LassoCore.MethodKind
   alias Lasso.RPC.Learning.Subject
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.MethodKind
 
   @version 1
   @max_bytes 2_048

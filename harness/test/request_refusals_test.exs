@@ -4,6 +4,7 @@ defmodule Lasso.Test.Harness.RequestRefusalsTest do
 
   @moduletag :harness
 
+  @tag feature: ["core-failover-2"]
   test "a method Lasso never forwards is refused on a WebSocket before any send" do
     world(~w(own), fn tenant, fleets ->
       cursors = cursors(fleets)
@@ -22,6 +23,7 @@ defmodule Lasso.Test.Harness.RequestRefusalsTest do
     end)
   end
 
+  @tag feature: ["core-routing-5"]
   test "a pin the route's providers leave out is refused as not found" do
     world(~w(own paid), fn tenant, fleets ->
       Tenant.replace!(tenant, fleets.ordered,
@@ -40,6 +42,7 @@ defmodule Lasso.Test.Harness.RequestRefusalsTest do
     end)
   end
 
+  @tag feature: ["core-head-policy-1"]
   test "a block choice under a global head policy is refused while no publication is open" do
     prior = Application.get_env(:lasso, :block_publication)
 

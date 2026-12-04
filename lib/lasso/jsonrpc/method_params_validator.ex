@@ -67,7 +67,7 @@ defmodule Lasso.JSONRPC.MethodParamsValidator do
     end
   end
 
-  defp quantity?(value), do: is_binary(value) and Regex.match?(@quantity, value)
+  defp quantity?(value), do: Regex.match?(@quantity, value)
   defp hash32?(value), do: is_binary(value) and Regex.match?(@hash32, value)
 
   defp validate_eip234("eth_getLogs", [filter]) when is_map(filter) do

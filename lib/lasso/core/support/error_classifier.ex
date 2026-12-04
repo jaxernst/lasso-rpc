@@ -13,9 +13,9 @@ defmodule Lasso.Core.Support.ErrorClassifier do
   """
 
   alias Lasso.Core.Support.{ErrorClassification, ErrorResolution}
-  alias LassoCore.Classify
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.Classify
 
   require Logger
 

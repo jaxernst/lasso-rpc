@@ -90,10 +90,6 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
       mode ->
         emit_census(outcome, ctx, channel, mode)
-
-        if mode == :shadow and assess(outcome, ctx) == :eligible_claim,
-          do: decision(ctx, :shadow_eligible)
-
         observe_peer(outcome, ctx)
     end
   end

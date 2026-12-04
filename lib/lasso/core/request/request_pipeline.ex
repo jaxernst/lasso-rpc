@@ -341,7 +341,7 @@ defmodule Lasso.RPC.RequestPipeline do
     |> Request.source(
       presence(opts.captured_channel),
       presence(opts.provider_override),
-      opts.failover_on_override not in [nil, false]
+      opts.failover_on_override
     )
     |> channel_source(opts)
   end

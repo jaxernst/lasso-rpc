@@ -87,23 +87,29 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
   # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
   # before the claim audit mode is read, on a terminal failure as on a fallback.
-  for {label, second} <- [terminal: nil, fallback: {:answer, "0x42"}] do
-    test "a #{label} failure orders its siblings before it reads claim audit mode" do
-      names = ["sampling-order-first", "sampling-order-second"]
+  test "a terminal failure orders its siblings before it reads claim audit mode" do
+    assert_orders_siblings_first(:terminal, nil)
+  end
 
-      with_upstreams(names, [], fn [first, second], tenant ->
-        Fleet.script(first, @method, [], failure(unquote(label)))
-        if unquote(second), do: Fleet.script(second, @method, [], unquote(second))
+  test "a fallback failure orders its siblings before it reads claim audit mode" do
+    assert_orders_siblings_first(:fallback, {:answer, "0x42"})
+  end
 
-        {result, calls} =
-          traced_calls(fn ->
-            RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
-          end)
+  defp assert_orders_siblings_first(label, second_action) do
+    names = ["sampling-order-first", "sampling-order-second"]
 
-        with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
-        assert [:order_siblings, :mode | _] = Enum.uniq(calls)
-      end)
-    end
+    with_upstreams(names, [], fn [first, second], tenant ->
+      Fleet.script(first, @method, [], failure(label))
+      if second_action, do: Fleet.script(second, @method, [], second_action)
+
+      {result, calls} =
+        traced_calls(fn ->
+          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+        end)
+
+      with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
+      assert [:order_siblings, :mode | _] = Enum.uniq(calls)
+    end)
   end
 
   test "a budget refusal keeps declared limits from refusing the request" do

@@ -124,7 +124,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
       end)
       |> Rank.precedence()
 
-    deferred = MapSet.new(deferred, &Decision.route/1)
+    deferred = for descriptor <- deferred, into: MapSet.new(), do: Decision.route(descriptor)
     order = %{baseline: descriptors, applied: applied}
 
     if Enum.any?(learned, &is_map/1) do

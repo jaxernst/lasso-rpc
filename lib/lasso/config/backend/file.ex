@@ -42,8 +42,8 @@ defmodule Lasso.Config.Backend.File do
   require Logger
 
   alias Lasso.Config.{ChainConfig, FileSchema, ObservationConfig, ProfileId}
-  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.MethodKind
 
   @type state :: %{
           profiles_dir: String.t(),
