@@ -284,8 +284,10 @@ defmodule Lasso.RPC.ExecutionReducer do
               certainty in [:not_dispatched, :indeterminate, :dispatched],
        do: event
 
+  # A send's progress is its kind alone; a certainty on it would compete with the kind's own.
   defp validate_observation!(%{kind: kind} = event)
-       when kind in [:send_started, :send_confirmed, :not_dispatched, :task_exit],
+       when kind in [:send_started, :send_confirmed, :not_dispatched, :task_exit] and
+              not is_map_key(event, :certainty),
        do: event
 
   defp validate_observation!(event),

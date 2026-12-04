@@ -1,7 +1,7 @@
 %% LassoCore.Hedge: each term after the first is {Function, Args, Result}, read from main
 %% c37a86cfd lib/lasso/core/request/stale_hedge.ex. Claim: maybe_start/2 with
 %% @hedged_families, small_budget?/1, hedgeable_range?/1 and range_end/1 (53, 64-78, 140-158).
-%% Send: eligible?/3 and logs_span_within_limit?/2 (160-178).
+%% Span: logs_span_within_limit?/2 (168-179).
 {module,'Elixir.LassoCore.Hedge'}.
 {'claim?',[client,replay_safe,basic,false,false,any],{ok,true}}.
 {'claim?',[client,replay_safe,state,false,false,any],{ok,true}}.
@@ -18,14 +18,10 @@
 {'claim?',[client,replay_safe,logs,false,false,{latest,unbounded}],{ok,false}}.
 {'claim?',[client,replay_safe,logs,false,false,{unbounded,latest}],{ok,false}}.
 {'claim?',[client,replay_safe,logs,false,false,{5,unbounded}],{ok,false}}.
-{'send?',[true,any,true],{ok,true}}.
-{'send?',[true,any,false],{ok,false}}.
-{'send?',[false,any,true],{ok,false}}.
-{'send?',[true,{{some,10},{ok,5},{ok,15}},true],{ok,true}}.
-{'send?',[true,{{some,10},{ok,5},{ok,16}},true],{ok,false}}.
-{'send?',[true,{{some,10},{ok,5},{ok,5}},true],{ok,true}}.
-{'send?',[true,{{some,10},{ok,6},{ok,5}},true],{ok,false}}.
-{'send?',[true,{{some,10},{ok,5},{ok,6}},false],{ok,false}}.
-{'send?',[true,{none,{ok,5},{ok,6}},true],{ok,false}}.
-{'send?',[true,{{some,10},error,{ok,6}},true],{ok,false}}.
-{'send?',[false,{{some,10},{ok,5},{ok,6}},true],{ok,false}}.
+{'within_span?',[any],{ok,true}}.
+{'within_span?',[{{some,10},{ok,5},{ok,15}}],{ok,true}}.
+{'within_span?',[{{some,10},{ok,5},{ok,16}}],{ok,false}}.
+{'within_span?',[{{some,10},{ok,5},{ok,5}}],{ok,true}}.
+{'within_span?',[{{some,10},{ok,6},{ok,5}}],{ok,false}}.
+{'within_span?',[{none,{ok,5},{ok,6}}],{ok,false}}.
+{'within_span?',[{{some,10},error,{ok,6}}],{ok,false}}.

@@ -948,6 +948,19 @@ defmodule LassoCore.RequestStepTest do
       recorded(ordinary, @failed, %{attempt: %{ordinary.attempt | held: true, claim_peer: true}})
     )
 
+    # A later failure records its own channel, not the first attempt's.
+    later = %{
+      ordinary
+      | attempted_channels: [%{@failed | channel: %{@identity | provider_id: "q"}}]
+    }
+
+    transition(
+      later,
+      {:settled, true, true},
+      [{:follow, :peer_inconclusive}],
+      recorded(later, @failed, %{attempt: %{later.attempt | held: true, claim_peer: true}})
+    )
+
     transition(%{ordinary | recovering: true}, {:settled, false, false}, [:read_claim_mode])
     # Synthetic overlap. Base 1573-1606 checks recovery before claim peer.
     transition(%{ordinary | recovering: true}, {:settled, true, true}, [:read_claim_mode], %{

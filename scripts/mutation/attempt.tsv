@@ -6,7 +6,7 @@
 af6bbb788da5	survived	equivalent: patterns cannot overlap
 406897bf86fc	survived	equivalent: patterns cannot overlap
 e5b0b0d5dda3	survived	equivalent: both swapped take clauses return []
-f752b4c1ab23	survived	equivalent: patterns cannot overlap, since responses and send confirmations carry no certainty
+f752b4c1ab23	survived	equivalent: patterns cannot overlap, since the reducer refuses a send confirmation that carries a certainty and a response after a terminal takes the clause before
 428f5a61eb0a	survived	equivalent: patterns cannot overlap
 9f667fd56d0d	survived	equivalent: patterns cannot overlap
 328c16ac3c2a	survived	equivalent: patterns cannot overlap

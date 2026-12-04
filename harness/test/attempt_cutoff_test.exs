@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   alias Lasso.Test.Harness.{Fleet, Tenant}
 
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
-  alias Lasso.RPC.{ExecutionEnvelope, RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{ExecutionEnvelope, RequestContext, RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
 
   @machine LassoCore.Request
@@ -80,8 +80,8 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
 
   # Each send as {reservation time, owner cutoff}, read from the reservation's own clock
   # reading and the cutoff its attempt owner receives. A build whose request machine reserves
-  # the send reads the clock from the request's start; the attempt deadline the machine returns
-  # for that reservation, against the owner's absolute cutoff, places the start.
+  # the send passes it the time since the request's start, which the shell reads from the
+  # request context.
   defp owner_cutoffs(fun) do
     collector = spawn_link(&collect/0)
     session = :trace.session_create(:attempt_cutoffs, collector, [])
@@ -106,8 +106,9 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
 
   defp trace_reservations(session) do
     if Code.ensure_loaded?(@machine) do
-      reservation = [{[:_, {:reservation, :_, :_, :_}], [], [{:return_trace}]}]
+      reservation = [{[:_, {:reservation, :_, :_, :_}], [], []}]
       1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
+      1 = :trace.function(session, {RequestContext, :since_start_us, 1}, true, [])
     else
       1 = :trace.function(session, {ExecutionEnvelope, :reserve_dispatch, 5}, true, [])
     end
@@ -118,30 +119,22 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   defp sends([{:reserved, reserved_us}, {:cutoff, cutoff_us} | rest]),
     do: [{reserved_us, cutoff_us} | sends(rest)]
 
-  defp sends([{:reserved_since_start, reserved_us}, {:activated, deadline_us} | rest]) do
-    [{:cutoff, cutoff_us} | rest] = rest
-    [{cutoff_us - deadline_us + reserved_us, cutoff_us} | sends(rest)]
-  end
-
   defp sends(events), do: flunk("unpaired reservation and cutoff: #{inspect(events)}")
 
-  defp collect(events \\ []) do
+  defp collect(events \\ [], started_us \\ nil) do
     receive do
       {:trace, _pid, :call,
        {ExecutionEnvelope, :reserve_dispatch, [_envelope, _instance, _transport, reserved_us, _]}} ->
-        collect([{:reserved, reserved_us} | events])
+        collect([{:reserved, reserved_us} | events], started_us)
 
-      {:trace, _pid, :call, {@machine, :step, [_request, {:reservation, _, reserved_us, _}]}} ->
-        collect([{:reserved_since_start, reserved_us} | events])
+      {:trace, _pid, :call, {RequestContext, :since_start_us, [ctx]}} ->
+        collect(events, ctx.started_at_us)
 
-      {:trace, _pid, :return_from, {@machine, :step, 2}, {_request, [{:activate, deadline_us}]}} ->
-        collect([{:activated, deadline_us} | events])
-
-      {:trace, _pid, :return_from, {@machine, :step, 2}, _refused} ->
-        collect(events)
+      {:trace, _pid, :call, {@machine, :step, [_request, {:reservation, _, since_start_us, _}]}} ->
+        collect([{:reserved, started_us + since_start_us} | events], started_us)
 
       {:trace, _pid, :call, {RequestOwner, :execute, [_identity, cutoff_us | _]}} ->
-        collect([{:cutoff, cutoff_us} | events])
+        collect([{:cutoff, cutoff_us} | events], started_us)
 
       {:report, observer} ->
         send(observer, {:events, Enum.reverse(events)})

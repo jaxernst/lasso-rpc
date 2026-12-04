@@ -246,7 +246,10 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
                  []
       end
 
-      # A range one block wider than the declared span is never hedged.
+      # A range one block wider than the declared span is never hedged, and its parameters are
+      # never validated against the route.
+      param_rejects = Settle.listen([:lasso, :capabilities, :param_reject])
+
       assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x3ea")]).body[
                "result"
              ] == []
@@ -259,6 +262,12 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
              ] == []
 
       await_hedges(tenant, {stale.name, :http}, 1)
+
+      # The route's one window was handed back before this hedge took it, so the wider range's
+      # hedge has finished.
+      rejects = param_rejects.id
+      stale_name = stale.name
+      refute_received {:surface, ^rejects, _event, _measurements, %{provider_id: ^stale_name}}
 
       assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x3e9"}]}}] =
                Enum.filter(Fleet.drain(stale), &(&1.request["method"] == "eth_getLogs"))

@@ -1,9 +1,9 @@
 defmodule LassoCore.Hedge do
   @moduledoc """
   The stale hedge's two decisions. On the client path, a finished read decides whether it may
-  claim a hedge window for the stale route its ranking left. Detached, a hedge whose route is
-  found decides whether that route takes the send; a hedge that is not sent, or whose send never
-  reaches an upstream, hands the window back.
+  claim a hedge window for the stale route its ranking left. Detached, a logs hedge whose route
+  is found checks its range against that route's span; a hedge that is not sent, or whose send
+  never reaches an upstream, hands the window back.
   """
 
   @typedoc "A logs read's range ends, each a block number, `:latest` or `:unbounded`; `:any` for other reads."
@@ -30,16 +30,13 @@ defmodule LassoCore.Hedge do
   def claim?(_origin, _safety, _family, _attempted, _small_budget, _range), do: false
 
   @doc """
-  Whether a hedge's found route takes the send: the route supports the method, a logs read's
-  range runs forward within a known span, and the parameters are valid.
+  Whether a logs hedge's range runs forward within its route's known span; other reads have no
+  span to check.
   """
-  @spec send?(boolean(), span(), boolean()) :: boolean()
-  def send?(true, :any, params_valid), do: params_valid
-
-  def send?(true, {{:some, limit}, {:ok, from}, {:ok, to}}, params_valid),
-    do: to >= from and limit >= to - from and params_valid
-
-  def send?(_supported, _span, _params_valid), do: false
+  @spec within_span?(span()) :: boolean()
+  def within_span?(:any), do: true
+  def within_span?({{:some, limit}, {:ok, from}, {:ok, to}}), do: to >= from and limit >= to - from
+  def within_span?(_span), do: false
 
   # `latest` is resolved against the head once the hedge runs; a range of two block numbers
   # must run forward.

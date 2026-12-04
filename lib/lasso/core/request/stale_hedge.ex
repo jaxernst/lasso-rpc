@@ -142,11 +142,10 @@ defmodule Lasso.RPC.StaleHedge do
   defp hedge(cursor, {_chain_id, method, params} = request, timeout_ms) do
     case CandidateCursor.hedge_channel(cursor) do
       {:ok, target} ->
-        Hedge.send?(
-          AdapterFilter.method_supported?(target, method),
-          span(method, target, params),
-          AdapterFilter.validate_params(target, method, params) == :ok
-        ) and dispatched?(send_hedge(target, request, timeout_ms))
+        AdapterFilter.method_supported?(target, method) and
+          Hedge.within_span?(span(method, target, params)) and
+          AdapterFilter.validate_params(target, method, params) == :ok and
+          dispatched?(send_hedge(target, request, timeout_ms))
 
       _refused ->
         false

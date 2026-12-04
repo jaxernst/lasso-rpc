@@ -33,7 +33,7 @@ defmodule Lasso.Harness.RequestBudgetTest do
         assert data["reason"] == "upstream_request_budget_exhausted"
         assert data["retry_after_ms"] in 11_000..12_100
 
-        until(opened_ms + 11_500)
+        until(opened_ms + 11_900)
         {before_refill, _sends} = call(tenant, fleets)
 
         assert before_refill.body["error"]["data"]["reason"] ==
