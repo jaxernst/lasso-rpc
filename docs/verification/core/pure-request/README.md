@@ -920,7 +920,7 @@ trials, which must not rise against the previous phase. Base `cba13f54a` measure
 Phase 1 against the head before it in one run: reductions fell 0.4% on a read and 0.6% on a
 failover, and the traced heap the request path allocates moved by 24 bytes in the core and -187
 in the shell on a read, with minor collections unchanged; reclaimed words still rose 4.8% and
-8.8%, the failover's rise attributed to the projection lane and other background loops.
+8.8%.
 
 Phase 2 lowered reductions on both paths and reclaimed words on a failover; a read's reclaimed
 words rose 1.3% against phase 1.
