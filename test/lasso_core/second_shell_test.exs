@@ -42,7 +42,6 @@ defmodule LassoCore.SecondShellTest do
     :claim_peer,
     :fallback,
     :fallback_ended,
-    :assess_missing,
     :serve_success,
     :recover,
     :alternate_replaced,
@@ -184,7 +183,7 @@ defmodule LassoCore.SecondShellTest do
     end
 
     {request, [:initialize_head, :capture_route]} =
-      Request.step(request, {:method, :allowed})
+      Request.step(request, {:method, "eth_getBalance"})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
       Request.step(request, {:next, :ok})
@@ -374,7 +373,7 @@ defmodule LassoCore.SecondShellTest do
 
     shell = %{
       fleet: fleet,
-      request: Request.new(budget, "eth_getBalance", :unpinned),
+      request: Request.new(budget, "eth_getBlockByNumber", :unpinned),
       finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
@@ -388,7 +387,6 @@ defmodule LassoCore.SecondShellTest do
       last_error: nil,
       claim: nil,
       recovery: nil,
-      missing: [],
       original: nil,
       sends: [],
       leases: [],
@@ -399,7 +397,7 @@ defmodule LassoCore.SecondShellTest do
       handed_off: []
     }
 
-    observe(shell, {:method, :allowed})
+    observe(shell, {:method, "eth_getBlockByNumber"})
   end
 
   defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
@@ -530,6 +528,9 @@ defmodule LassoCore.SecondShellTest do
          rejection: rejection,
          refused_vendor_groups: [],
          historical: false,
+         details: error_details(shell),
+         answer: answer_shape(shell.attempt.answer),
+         claim: {:prepared, false},
          refusal: :answered
        }}
     )
@@ -537,7 +538,12 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :check_missing) do
     claim_peer = shell.claim != nil
-    observe(shell, {:settled, claim_peer or shell.recovery != nil, claim_peer})
+
+    evidence =
+      {"eth_getBlockByNumber", :client, false, {:some, @height},
+       {:some, {recovery_head(shell), {shell.attempt.channel, :http}}}}
+
+    observe(shell, {:settled, claim_peer or shell.recovery != nil, claim_peer, evidence})
   end
 
   defp perform(shell, :check_caller),
@@ -546,24 +552,8 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :read_claim_mode),
     do: observe(shell, {:claim_mode, shell.claim_mode})
 
-  defp perform(shell, :assess_claim),
-    do:
-      observe(
-        shell,
-        {:claim_assessment, upstream_of(shell, shell.attempt).claim}
-      )
-
-  defp perform(shell, :translate_range),
-    do: observe(shell, {:range, :not_range_limit})
-
-  defp perform(shell, :check_upstream_limit),
-    do: observe(shell, {:upstream_limit, false})
-
   defp perform(shell, {:read_clock, purpose}),
     do: observe(shell, {:clock, purpose, shell.now_us})
-
-  defp perform(shell, :check_null),
-    do: observe(shell, {:null_result, shell.attempt.answer == :null})
 
   defp perform(shell, {:follow, verdict}), do: follow(shell, verdict)
 
@@ -623,32 +613,10 @@ defmodule LassoCore.SecondShellTest do
     |> serve()
   end
 
-  defp perform(shell, :assess_missing) do
-    assessment =
-      Recovery.assess(
-        :client,
-        false,
-        shell.recovery != nil,
-        answer_kind(shell),
-        "eth_getBlockByNumber",
-        {:some, @height},
-        shell.attempt.answer == :null,
-        {:some, {recovery_head(shell), {shell.attempt.channel, :http}}}
-      )
-
-    case assessment do
-      {:recover, _height, routes} ->
-        observe(%{shell | missing: routes}, {:missing, :recover})
-
-      assessment ->
-        observe(shell, {:missing, assessment})
-    end
-  end
-
   defp perform(shell, :serve_success), do: serve(shell)
 
-  defp perform(shell, :recover) do
-    alternates = for {instance, :http} <- shell.missing, instance in shell.rest, do: instance
+  defp perform(shell, {:recover, _height, routes}) do
+    alternates = for {instance, :http} <- routes, instance in shell.rest, do: instance
 
     case alternates do
       [alternate | _] ->
@@ -862,8 +830,21 @@ defmodule LassoCore.SecondShellTest do
   defp certainty(:timeout), do: :indeterminate
   defp certainty(_answer), do: :dispatched
 
-  defp answer_kind(%{attempt: %{answer: answer}}) when answer in [:success, :null], do: :success
-  defp answer_kind(_shell), do: :other
+  defp error_details(%{attempt: %{answer: {:error, category}} = attempt} = shell) do
+    resolution =
+      case upstream_of(shell, attempt).claim do
+        :eligible_claim -> %{baseline_path: :message, category: :invalid_params}
+        :ineligible -> nil
+      end
+
+    %{category: category, resolution: resolution}
+  end
+
+  defp error_details(_shell), do: :none
+
+  defp answer_shape(:success), do: {:success, :other}
+  defp answer_shape(:null), do: {:success, :null}
+  defp answer_shape(_answer), do: :other
 
   defp recovery_head(shell) do
     observations =

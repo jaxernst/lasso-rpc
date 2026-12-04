@@ -413,3 +413,38 @@
           {ok,{raw_transaction_broadcast,registry}}}.
 {classify,[<<"lasso_custom">>,[<<"0x01">>]],{ok,{unknown,default}}}.
 {classify,[<<"lasso_custom">>],{ok,{unknown,default}}}.
+
+%% Values from the request shell's pure policy functions.
+{disallowed_methods,[],
+                    {ok,[<<"eth_accounts">>,<<"eth_sign">>,
+                         <<"eth_signTransaction">>,<<"eth_sendTransaction">>,
+                         <<"eth_coinbase">>,<<"eth_mining">>,
+                         <<"eth_hashrate">>,<<"eth_getWork">>,
+                         <<"eth_submitWork">>,<<"eth_submitHashrate">>,
+                         <<"personal_sign">>,<<"personal_sendTransaction">>,
+                         <<"eth_newFilter">>,<<"eth_newBlockFilter">>,
+                         <<"eth_newPendingTransactionFilter">>,
+                         <<"eth_getFilterChanges">>,<<"eth_getFilterLogs">>,
+                         <<"eth_uninstallFilter">>]}}.
+{'disallowed?',[<<"eth_accounts">>],{ok,true}}.
+{'disallowed?',[<<"eth_sign">>],{ok,true}}.
+{'disallowed?',[<<"eth_signTransaction">>],{ok,true}}.
+{'disallowed?',[<<"eth_sendTransaction">>],{ok,true}}.
+{'disallowed?',[<<"eth_coinbase">>],{ok,true}}.
+{'disallowed?',[<<"eth_mining">>],{ok,true}}.
+{'disallowed?',[<<"eth_hashrate">>],{ok,true}}.
+{'disallowed?',[<<"eth_getWork">>],{ok,true}}.
+{'disallowed?',[<<"eth_submitWork">>],{ok,true}}.
+{'disallowed?',[<<"eth_submitHashrate">>],{ok,true}}.
+{'disallowed?',[<<"personal_sign">>],{ok,true}}.
+{'disallowed?',[<<"personal_sendTransaction">>],{ok,true}}.
+{'disallowed?',[<<"eth_newFilter">>],{ok,true}}.
+{'disallowed?',[<<"eth_newBlockFilter">>],{ok,true}}.
+{'disallowed?',[<<"eth_newPendingTransactionFilter">>],{ok,true}}.
+{'disallowed?',[<<"eth_getFilterChanges">>],{ok,true}}.
+{'disallowed?',[<<"eth_getFilterLogs">>],{ok,true}}.
+{'disallowed?',[<<"eth_uninstallFilter">>],{ok,true}}.
+{'disallowed?',[<<"eth_getBalance">>],{ok,false}}.
+{'disallowed?',[<<"eth_subscribe">>],{ok,false}}.
+{'disallowed?',[<<"eth_sendRawTransaction">>],{ok,false}}.
+{'disallowed?',[<<"vendor_method">>],{ok,false}}.

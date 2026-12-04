@@ -1,9 +1,5 @@
-# Mutants of lib/lasso_core/request.ex whose result the phase gate expects, by id, status and
-# reason. Every other mutant must be killed. Ids hash the edit's place in the source, so a change
-# to the machine can retire or rename them, and the gate fails until this list is reviewed.
-8da58f37c1d0	survived	equivalent: both swapped error_openness clauses return {:close, :caller_abandoned} without reading facts
-4f7c6aa57f93	killed	control: a refused method marks the request as recovering
-ef2c2a4448b1	killed	control: candidate admission reads the clock one microsecond early
-91cb12a7b8c3	survived	equivalent: equal certainty ranks mean the same certainty, so keeping either on a tie is identical
-9948c6e89810	survived	equivalent: ranks -1, 1, 2 keep the strict order of 0, 1, 2 for every pair of certainties
-c489d6c6abdd	survived	equivalent: ranks 0, 1, 3 keep the strict order of 0, 1, 2 for every pair of certainties
+# Request mutants that survive the core tests and vectors.
+483db2ed5c43	survived	Both error openness clauses return the same caller abandonment.
+29a6d3295828	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
+a2aac537587a	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
+00eb56efc9d8	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.

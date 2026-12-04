@@ -12,3 +12,29 @@
 {classify,[-32005,
            <<"insufficient funds for gas * price + value (plan limit)">>],
           {ok,{failover,capacity}}}.
+
+%% Values from the request shell's pure policy functions.
+{reason,[#{code => -32000,message => <<"nonce too low">>,resolution => nil}],
+        {ok,nonce_low}}.
+{reason,[#{code => -32000,message => <<"unrecognized rejection">>,
+           resolution => nil}],
+        {ok,other}}.
+{reason,[#{code => -32000,message => <<"nonce too low">>,
+           resolution =>
+               #{code => nil,scope => nil,category => nil,
+                 constraint_claim => unknown,
+                 classification_path => transaction_outcome,
+                 baseline_path => insufficient_funds,'retriable?' => nil,
+                 'breaker_penalty?' => nil,'provider_health_failure?' => nil,
+                 baseline_category => nil,control_category => nil,
+                 'shared_control?' => nil}}],
+        {ok,insufficient_funds}}.
+{reason,[#{code => -32000,message => <<"nonce too low">>,
+           resolution =>
+               #{code => nil,scope => nil,category => nil,
+                 constraint_claim => unknown,classification_path => code,
+                 baseline_path => insufficient_funds,'retriable?' => nil,
+                 'breaker_penalty?' => nil,'provider_health_failure?' => nil,
+                 baseline_category => nil,control_category => nil,
+                 'shared_control?' => nil}}],
+        {ok,nonce_low}}.

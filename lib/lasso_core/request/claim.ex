@@ -72,6 +72,33 @@ defmodule LassoCore.Request.Claim do
   defp category_claim(category) when category in @claim_categories, do: :eligible_claim
   defp category_claim(_category), do: :ordinary_policy
 
+  @doc "Assesses the attempt's retained error and request inputs."
+  @spec assess(Ending.t(), map() | :none, {:prepared | :unprepared, boolean()}) :: atom()
+  def assess(
+        Ending.response(kind: :application_error, error_code: code, execution_safety: safety),
+        error,
+        {preparation, prohibited?}
+      ) do
+    assess(
+      :application_error,
+      resolution(error),
+      error_code(code),
+      safety,
+      preparation == :prepared,
+      prohibited?
+    )
+  end
+
+  def assess(_ending, _error, _inputs), do: :not_application_claim
+
+  defp error_code({:some, code}), do: code
+  defp error_code(:none), do: nil
+
+  defp resolution(%{resolution: %{baseline_path: path, category: category}}),
+    do: {:some, {path, category}}
+
+  defp resolution(_error), do: :none
+
   @doc "How a peer's vendor relates to the original's. Unknown vendors prove nothing."
   @spec vendor_relation({:some, atom()} | :none, {:some, atom()} | :none) ::
           :unknown | :same_known | :different_known

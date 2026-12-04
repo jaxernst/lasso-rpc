@@ -116,21 +116,11 @@ defmodule Lasso.RPC.MissingBlock do
     )
   end
 
-  @doc "Whether a client's answer starts a recovery, is declined, or stands."
-  @spec assess(map(), term(), HeadSuitability.t() | nil, map()) ::
-          :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), [tuple()]}
-  def assess(%{method: method} = ctx, answer, head, channel) do
-    Recovery.assess(
-      ctx.opts.request_origin,
-      not is_nil(ctx.head_policy),
-      not is_nil(ctx.null_recovery),
-      kind(answer),
-      method,
-      known_height(ctx),
-      checked?(method, answer),
-      core_head(head, channel)
-    )
-  end
+  @doc "The numeric selector and scoped evidence for the recovery decision."
+  @spec recovery_evidence(map(), HeadSuitability.t() | nil, map()) ::
+          {{:some, non_neg_integer()} | :none,
+           {:some, {Recovery.head(), Recovery.route()}} | :none}
+  def recovery_evidence(ctx, head, channel), do: {known_height(ctx), core_head(head, channel)}
 
   defp kind({:ok, %Success{}}), do: :success
   defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available

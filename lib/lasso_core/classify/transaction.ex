@@ -196,4 +196,11 @@ defmodule LassoCore.Classify.Transaction do
   # over here even though reads keep it terminal.
   defp provider_account_refusal?(message),
     do: Classify.provider_billing?(message) or message =~ ~r/\btop[- ]?up\b/
+
+  @doc "The matched rejection rule, reusing the retained transaction classification."
+  @spec reason(map()) :: atom()
+  def reason(%{resolution: %{classification_path: :transaction_outcome, baseline_path: reason}}),
+    do: reason
+
+  def reason(%{code: code, message: message}), do: elem(classify(code, message), 1)
 end

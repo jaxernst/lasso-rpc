@@ -548,41 +548,11 @@ defmodule LassoCore.Classify do
   - Invalid params (client error)
   """
   @spec retriable?(integer(), String.t() | nil) :: boolean()
-  def retriable?(code, message)
-
-  def retriable?(@invalid_request, message) when is_binary(message) do
-    @invalid_request
-    |> categorize(message)
-    |> retriable_for_category?()
-  end
-
-  def retriable?(code, _message) when code in @definitive_error_codes do
-    retriable_by_code?(code)
-  end
-
-  def retriable?(code, message) when is_binary(message) do
-    message
-    |> bounded_message()
-    |> String.downcase()
-    |> classify_by_message()
-    |> case do
-      nil -> retriable_by_code?(code)
-      category -> retriable_for_category?(category)
-    end
-  end
-
-  def retriable?(code, _message), do: retriable_by_code?(code)
+  def retriable?(code, message), do: code |> categorize(message) |> retriable_for_category?()
 
   @spec retriable?(integer(), String.t() | nil, binary() | map() | nil) :: boolean()
-  def retriable?(code, message, data) when is_binary(data) do
-    if revert_data?(data), do: false, else: retriable?(code, message)
-  end
-
-  def retriable?(code, message, %{"data" => inner}) when is_binary(inner) do
-    if revert_data?(inner), do: false, else: retriable?(code, message)
-  end
-
-  def retriable?(code, message, _data), do: retriable?(code, message)
+  def retriable?(code, message, data),
+    do: code |> categorize(message, data) |> retriable_for_category?()
 
   @doc """
   Determines if an error should count against circuit breaker failure threshold.
@@ -1007,5 +977,50 @@ defmodule LassoCore.Classify do
     end
   end
 
-  defp retriable_by_code?(code), do: code |> classify_by_code() |> retriable_for_category?()
+  @doc "The constraint claimed by a typed application error."
+  @spec constraint_kind(map()) ::
+          :block_range | :result_volume | :quota_exhaustion | :archival | nil
+  def constraint_kind(%{http_status: status, message: message} = error) do
+    if quota_exhausted?(status) or quota_exhausted?(message),
+      do: :quota_exhaustion,
+      else: request_constraint(error) || historical_kind(error)
+  end
+
+  defp request_constraint(%{resolution: %{constraint_claim: :block_span}}), do: :block_range
+  defp request_constraint(%{resolution: %{constraint_claim: :result_volume}}), do: :result_volume
+  defp request_constraint(_error), do: nil
+
+  defp historical_kind(%{category: category, message: message})
+       when category in [:capability_violation, :block_not_available] and is_binary(message) do
+    msg = message |> String.slice(0, 4_096) |> String.downcase()
+    if not String.contains?(msg, "header not found") and state_unavailable?(msg), do: :archival
+  end
+
+  defp historical_kind(_error), do: nil
+
+  @doc "Whether the error wording explicitly signals unavailable historical state."
+  @spec state_unavailable?(map() | String.t()) :: boolean()
+  def state_unavailable?(%{"message" => message}) when is_binary(message),
+    do: state_unavailable?(message)
+
+  def state_unavailable?(message) when is_binary(message) do
+    msg = String.downcase(message)
+
+    # Plan-gated archive access: the data exists but this endpoint won't serve
+    # it, which is the same outcome for routing.
+    String.contains?(msg, "missing trie node") or
+      String.contains?(msg, "header not found") or
+      String.contains?(msg, "state is not available") or
+      String.contains?(msg, "state not available") or
+      String.contains?(msg, "state unavailable") or
+      String.contains?(msg, "no state available") or
+      String.contains?(msg, "pruned") or
+      (String.contains?(msg, "archive") and
+         (String.contains?(msg, "not") or String.contains?(msg, "upgrade") or
+            String.contains?(msg, "plan") or String.contains?(msg, "require"))) or
+      (String.contains?(msg, "historical") and
+         (String.contains?(msg, "not") or String.contains?(msg, "unavailable")))
+  end
+
+  def state_unavailable?(_), do: false
 end

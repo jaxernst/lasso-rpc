@@ -260,32 +260,7 @@ defmodule Lasso.Discovery.ErrorClassifier do
   a verdict; a false match removes a working provider from historical routing,
   so the matcher errs toward missing.
   """
-  @spec state_unavailable?(map() | String.t()) :: boolean()
-  def state_unavailable?(%{"message" => message}) when is_binary(message),
-    do: state_unavailable?(message)
-
-  def state_unavailable?(message) when is_binary(message) do
-    msg = String.downcase(message)
-
-    # Geth and derivatives
-    # Erigon, Reth, Nethermind, and hosted rewrites
-    # Plan-gated archive access: the data exists but this endpoint won't serve
-    # it, which is the same outcome for routing.
-    String.contains?(msg, "missing trie node") or
-      String.contains?(msg, "header not found") or
-      String.contains?(msg, "state is not available") or
-      String.contains?(msg, "state not available") or
-      String.contains?(msg, "state unavailable") or
-      String.contains?(msg, "no state available") or
-      String.contains?(msg, "pruned") or
-      (String.contains?(msg, "archive") and
-         (String.contains?(msg, "not") or String.contains?(msg, "upgrade") or
-            String.contains?(msg, "plan") or String.contains?(msg, "require"))) or
-      (String.contains?(msg, "historical") and
-         (String.contains?(msg, "not") or String.contains?(msg, "unavailable")))
-  end
-
-  def state_unavailable?(_), do: false
+  defdelegate state_unavailable?(error), to: LassoCore.Classify
 
   @spec block_range_error?(map() | String.t()) :: boolean()
   def block_range_error?(%{"message" => message}) when is_binary(message),

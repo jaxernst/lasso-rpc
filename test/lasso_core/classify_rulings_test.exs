@@ -46,4 +46,18 @@ defmodule LassoCore.ClassifyRulingsTest do
     lead = String.duplicate("a", 4_095) <> <<0xE2, 0x82, 0xAC>>
     assert Classify.bounded_message(lead) == String.duplicate("a", 4_095)
   end
+
+  test "archival wording is read within the first 4,096 graphemes" do
+    error = %{category: :block_not_available, http_status: nil, resolution: nil}
+
+    assert Classify.constraint_kind(
+             Map.put(error, :message, String.duplicate(@accented, 4_000) <> " missing trie node")
+           ) == :archival
+
+    refute Classify.constraint_kind(
+             Map.put(error, :message, String.duplicate(@accented, 4_096) <> " missing trie node")
+           )
+
+    refute Classify.constraint_kind(Map.put(error, :message, "header not found"))
+  end
 end
