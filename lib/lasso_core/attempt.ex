@@ -488,6 +488,17 @@ defmodule LassoCore.Attempt do
   def result_kind({:error, _reason, _elapsed}), do: :error
   def result_kind(_result), do: :unknown
 
+  @doc """
+  The reason and latency of an attempt that did not succeed. A result of another shape is
+  reported as unexpected, with its kind.
+  """
+  @spec owner_error(term(), number()) :: {term(), number()}
+  def owner_error({:error, reason, _io_ms}, latency_ms), do: {reason, latency_ms}
+  def owner_error({:error, reason}, latency_ms), do: {reason, latency_ms}
+
+  def owner_error(other, latency_ms),
+    do: {{:unexpected_attempt_result, result_kind(other)}, latency_ms}
+
   defp agrees?(result, %{kind: :response, response_kind: :success}), do: result == :success
 
   defp agrees?(result, %{kind: :response, response_kind: :application_error}),

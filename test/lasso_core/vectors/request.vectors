@@ -2,7 +2,7 @@
 %% {ok, Value} or {raise, Class, Reason}. The rows are the fewest, chosen greedily, that still
 %% fail every mutant of this module that any candidate row fails, among them a machine that
 %% reports a signed, fallback-eligible send with the previous attempt's ending. They come from
-%% three sources, each under its own comment below.
+%% the sources each comment below names.
 {module,'Elixir.LassoCore.Request'}.
 %% Recorded from every call the shell made into this core while the branch build ab2e323be
 %% (content 3c71d5e57f25d1c0) ran the harness and the differential scenarios in the comparison
@@ -9143,3 +9143,6 @@
                     route_generation => 183}],
              repeated_error_categories => #{ambiguous => 1}},
            [{fallback_ended,unrecorded,terminal}]}}}.
+%% policy_dispatched_error?/3, recorded from the shell's calls at 448788654, kept only from cases
+%% whose outcome at Lasso's surfaces equals main's.
+{'policy_dispatched_error?',[true,replay_safe,true],{ok,false}}.

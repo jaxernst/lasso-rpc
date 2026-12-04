@@ -25,7 +25,6 @@ defmodule LassoCore.SecondShellTest do
     Confirmation,
     Ending,
     Head,
-    Hedge,
     Rank,
     Recovery,
     Request
@@ -248,9 +247,9 @@ defmodule LassoCore.SecondShellTest do
     end
 
     test "a served read may claim the stale hedge, and a found route takes the send" do
-      assert Hedge.claim?(:client, :replay_safe, :state, false, false, :any)
-      assert Hedge.within_span?(:any)
-      refute Hedge.within_span?({{:some, 10}, {:ok, 5}, {:ok, 16}})
+      assert Request.hedge_claim?(:client, :replay_safe, :state, false, false, :any)
+      assert Request.hedge_within_span?(:any)
+      refute Request.hedge_within_span?({{:some, 10}, {:ok, 5}, {:ok, 16}})
     end
   end
 

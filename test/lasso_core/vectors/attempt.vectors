@@ -2471,3 +2471,25 @@
                                   110,116,95,117,115,97,12>>},
                       late_observations => [],protocol_violations => [],
                       sticky_violations => []}}}.
+{owner_error,[{error,#{code => -32000,data => nil,
+                       message => <<"nonce too low">>,source => nil,
+                       category => client_error,
+                       '__struct__' => 'Elixir.Lasso.JSONRPC.Error',
+                       transport => nil,'retriable?' => false,
+                       http_status => nil,'breaker_penalty?' => false,
+                       resolution => nil,provider_id => nil,
+                       original_code => -32000,raw_response => nil,
+                       capacity_lease => nil}},
+              0.9],
+             {ok,{#{code => -32000,data => nil,message => <<"nonce too low">>,
+                    source => nil,category => client_error,
+                    '__struct__' => 'Elixir.Lasso.JSONRPC.Error',
+                    transport => nil,'retriable?' => false,http_status => nil,
+                    'breaker_penalty?' => false,resolution => nil,
+                    provider_id => nil,original_code => -32000,
+                    raw_response => nil,capacity_lease => nil},
+                  0.9}}}.
+{owner_error,[{ok,value,3},0.01],
+             {ok,{{unexpected_attempt_result,success},0.01}}}.
+{owner_error,[weird,0.7],{ok,{{unexpected_attempt_result,unknown},0.7}}}.
+{owner_error,[{error,timeout,12},2.5],{ok,{timeout,2.5}}}.

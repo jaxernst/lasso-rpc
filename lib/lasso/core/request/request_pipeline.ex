@@ -61,7 +61,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Analysis, Budget, Ending, ErrorChoice, Request}
+  alias LassoCore.{Analysis, Attempt, Budget, Ending, ErrorChoice, Request}
 
   require LassoCore.ErrorChoice
 
@@ -1687,7 +1687,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp record_public_response_attempt(ctx, _fact), do: ctx
 
   defp owner_error(%{result: result, fact: fact}),
-    do: Ending.owner_error(result, fact_latency_ms(fact))
+    do: Attempt.owner_error(result, fact_latency_ms(fact))
 
   defp owner_terminal_error(outcome, channel) do
     unsafe? =
@@ -1977,7 +1977,7 @@ defmodule Lasso.RPC.RequestPipeline do
          request: %{budget: %{execution_safety: safety}},
          last_attempt_error: error
        }) do
-    if Ending.policy_dispatched_error?(
+    if Request.policy_dispatched_error?(
          match?({:ok, _, %{route: %{}}}, capture),
          safety,
          match?(%JError{}, error)

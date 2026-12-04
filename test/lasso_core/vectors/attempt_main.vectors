@@ -6311,3 +6311,11 @@
                     #{reason => observation_id_reused,
                       event =>
                           #{id => 2,kind => send_started,event_us => 0}}]}}}.
+%% owner_error/2, written from main at c37a86cfd, lib/lasso/core/request/request_pipeline.ex:
+%% an attempt result that is not an error is reported as unexpected with its kind (1867-1873,
+%% 2000-2004).
+{owner_error,[{ok,1},5],{ok,{{unexpected_attempt_result,success},5}}}.
+{owner_error,[{ok,1,2},5],{ok,{{unexpected_attempt_result,success},5}}}.
+{owner_error,[timeout,5],{ok,{{unexpected_attempt_result,unknown},5}}}.
+{owner_error,[{error,refused},3],{ok,{refused,3}}}.
+{owner_error,[{error,refused,9},3],{ok,{refused,3}}}.

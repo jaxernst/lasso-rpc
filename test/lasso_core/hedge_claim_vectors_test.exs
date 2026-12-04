@@ -6,11 +6,11 @@ defmodule LassoCore.HedgeClaimVectorsTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.Hedge
+  alias LassoCore.Request
 
   test "a route that declares a request budget takes no claim" do
-    refute Hedge.claim?(:client, :replay_safe, :logs, false, true, :any)
-    refute Hedge.claim?(:client, :replay_safe, :logs, false, true, {1, 1})
+    refute Request.hedge_claim?(:client, :replay_safe, :logs, false, true, :any)
+    refute Request.hedge_claim?(:client, :replay_safe, :logs, false, true, {1, 1})
   end
 
   test "a logs read claims only a range that can be bounded" do
@@ -24,12 +24,12 @@ defmodule LassoCore.HedgeClaimVectorsTest do
           {{:unbounded, :latest}, false},
           {{1, :unbounded}, false}
         ] do
-      assert Hedge.claim?(:client, :replay_safe, :logs, false, false, ends) == claim?,
+      assert Request.hedge_claim?(:client, :replay_safe, :logs, false, false, ends) == claim?,
              inspect(ends)
     end
   end
 
   test "a read of another method claims without a range" do
-    assert Hedge.claim?(:client, :replay_safe, :logs, false, false, :any)
+    assert Request.hedge_claim?(:client, :replay_safe, :logs, false, false, :any)
   end
 end
