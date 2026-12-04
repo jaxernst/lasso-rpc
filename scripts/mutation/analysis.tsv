@@ -1,0 +1,24 @@
+# Mutants of lib/lasso_core/analysis.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+44ef9d48a345	survived	equivalent: patterns cannot overlap
+54263c7af511	survived	equivalent: patterns cannot overlap
+89c8bc36d40c	survived	equivalent: patterns cannot overlap
+83e4acb0ef73	survived	equivalent: patterns cannot overlap
+c13c5d69bceb	survived	equivalent: patterns cannot overlap
+697a38a29a18	survived	equivalent: an object with both keys is unusable before these clauses, so they cannot overlap
+b4fd6d0d064c	survived	equivalent: patterns cannot overlap
+7b0946d59af3	survived	equivalent: patterns cannot overlap
+15ba6b2b4639	survived	equivalent: patterns cannot overlap
+60c410029cd0	survived	equivalent: patterns cannot overlap
+441daa8f1ec3	survived	equivalent: patterns cannot overlap
+0be4cf82cc07	survived	equivalent: patterns cannot overlap
+6cfd82d5a60d	survived	equivalent: patterns cannot overlap
+65d19cae65cb	survived	equivalent: patterns cannot overlap
+c5f608cb770c	survived	equivalent: patterns cannot overlap
+d945795bbfc7	survived	equivalent: patterns cannot overlap
+83893024a8df	survived	equivalent: patterns cannot overlap
+014513fa8fe2	survived	equivalent: patterns cannot overlap
+8257c24e2364	survived	equivalent: both swapped range clauses return :unusable
+1b07a1b53cd9	survived	equivalent: patterns cannot overlap
+aa2351bcaaeb	survived	equivalent: a canonical seventeen-digit quantity is at least 2^64, above the largest block number, so it stays unusable

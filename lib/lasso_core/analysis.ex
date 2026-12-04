@@ -140,7 +140,6 @@ defmodule LassoCore.Analysis do
   defp block_class({:hash, :unknown}), do: :hash
   defp block_class(:omitted), do: :moving
   defp block_class(:unusable), do: :unusable
-  defp block_class(nil), do: :none
 
   @doc """
   Method-aware block facts, captured whether or not archival permission applies. An explicit
@@ -308,31 +307,16 @@ defmodule LassoCore.Analysis do
         true
 
       _other ->
-        archival_block?(bound_or_latest(filter, "fromBlock"), head, threshold) or
-          archival_block?(bound_or_latest(filter, "toBlock"), head, threshold)
+        archival_block?(Map.get(filter, "fromBlock"), head, threshold) or
+          archival_block?(Map.get(filter, "toBlock"), head, threshold)
     end
   end
-
-  defp requires_archival?("eth_getLogs", _params, _head, _threshold), do: false
 
   defp requires_archival?(method, params, head, threshold),
     do: archival_block?(extract(method, params), head, threshold)
 
-  # An absent, null or false filter bound reads as the latest block.
-  defp bound_or_latest(filter, key) do
-    case Map.get(filter, key) do
-      nil -> "latest"
-      false -> "latest"
-      bound -> bound
-    end
-  end
-
+  # A moving tag, an absent bound and anything unparseable establish no age.
   defp archival_block?("earliest", _head, _threshold), do: true
-  defp archival_block?("latest", _head, _threshold), do: false
-  defp archival_block?("pending", _head, _threshold), do: false
-  defp archival_block?("safe", _head, _threshold), do: false
-  defp archival_block?("finalized", _head, _threshold), do: false
-  defp archival_block?(nil, _head, _threshold), do: false
 
   defp archival_block?(%{"blockNumber" => number}, head, threshold),
     do: archival_block?(number, head, threshold)
@@ -350,9 +334,9 @@ defmodule LassoCore.Analysis do
   defp archival_block?(_other, _head, _threshold), do: false
 
   defp block_range("eth_getLogs", [filter]) when is_map(filter) do
-    with {:ok, from} when is_integer(from) <- block_number(Map.get(filter, "fromBlock")),
-         {:ok, to} when is_integer(to) <- block_number(Map.get(filter, "toBlock")) do
-      if to > from, do: to - from, else: from - to
+    with {:ok, from} <- block_number(Map.get(filter, "fromBlock")),
+         {:ok, to} <- block_number(Map.get(filter, "toBlock")) do
+      max(to - from, from - to)
     else
       _not_numeric -> nil
     end
@@ -368,16 +352,12 @@ defmodule LassoCore.Analysis do
 
   defp height(value) do
     case block_number(value) do
-      {:ok, height} when is_integer(height) -> height
-      _not_numeric -> nil
+      {:ok, height} -> height
+      :error -> nil
     end
   end
 
   defp block_number("earliest"), do: {:ok, 0}
-  defp block_number("latest"), do: {:ok, :latest}
-  defp block_number("pending"), do: {:ok, :pending}
-  defp block_number("safe"), do: {:ok, :safe}
-  defp block_number("finalized"), do: {:ok, :finalized}
   defp block_number("0x" <> hex), do: parse_hex(hex)
   defp block_number(_value), do: :error
 

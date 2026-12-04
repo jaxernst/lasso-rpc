@@ -1,0 +1,242 @@
+%% LassoCore.Analysis: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Every block method with selectors around each tag,
+%% digit, length, sign, EIP-1898 and age boundary, log filters across bound pairs, and the trace
+%% height range, with results from main's RequestAnalysis and BlockSelector at fe712f3f1. Chosen
+%% to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Analysis'}.
+{block_facts,[<<"trace_filter">>,#{}],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{selector_class,[<<"trace_filter">>,
+                 #{block => unusable,range => nil,resource => traces}],
+                {ok,unusable}}.
+{extract,[<<"trace_filter">>,#{}],{ok,nil}}.
+{extract,[<<"trace_filter">>,[#{},#{}]],{ok,nil}}.
+{analyze,[<<"trace_filter">>,[#{},#{}],none,128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => nil,
+               requires_archival => false}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"blockHash">> => <<"0x12">>,<<"toBlock">> => <<"latest">>}],
+          none,128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => logs,
+               requires_archival => true}}}.
+{block_facts,[<<"trace_filter">>,
+              [#{<<"blockHash">> =>
+                     <<"0xabababababababababababababababababababababababababababababababab">>,
+                 <<"toBlock">> => <<"latest">>}]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"trace_filter">>,[#{<<"blockHash">> => 5}]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{selector_class,[<<"trace_filter">>,
+                 #{block => {hash,unknown},range => nil,resource => traces}],
+                {ok,hash}}.
+{selector_class,[<<"trace_filter">>,
+                 #{block => nil,
+                   range => {unusable,omitted},
+                   resource => traces}],
+                {ok,unusable}}.
+{block_facts,[<<"trace_filter">>,
+              [#{<<"address">> => <<"0xa">>,
+                 <<"fromBlock">> => #{<<"blockNumber">> => <<"0x1">>},
+                 <<"toBlock">> => <<"0x9">>}]],
+             {ok,#{block => nil,
+                   range => {unusable,{number,9}},
+                   resource => traces}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"address">> => <<"0xa">>,
+             <<"fromBlock">> =>
+                 <<"0x0000000000000000000000000000000000000000000000000000000000000001">>,
+             <<"toBlock">> => 5}],
+          {some,1000},
+          128],
+         {ok,#{address_count => 1,block_range => nil,historical_height => nil,
+               historical_resource => nil,requires_archival => false}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"address">> => <<"0xa">>,
+             <<"fromBlock">> =>
+                 <<"0x0000000000000000000000000000000000000000000000000000000000000001">>,
+             <<"toBlock">> => <<"0x367">>}],
+          {some,1000},
+          128],
+         {ok,#{address_count => 1,block_range => 870,historical_height => 1,
+               historical_resource => logs,requires_archival => true}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"address">> => <<"0xa">>,
+             <<"fromBlock">> =>
+                 <<"0x0000000000000000000000000000000000000000000000000000000000000001">>,
+             <<"toBlock">> => <<"earliest">>}],
+          none,128],
+         {ok,#{address_count => 1,block_range => 1,historical_height => 1,
+               historical_resource => logs,requires_archival => true}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"address">> => [<<"0xa">>,<<"0xb">>],
+             <<"fromBlock">> =>
+                 <<"0xabababababababababababababababababababababababababababababababab">>,
+             <<"toBlock">> => <<"0x-1">>}],
+          {some,1000},
+          128],
+         {ok,#{address_count => 2,
+               block_range =>
+                   77648812782670860460512307594061302913369283834606025297048026922953510464428,
+               historical_height =>
+                   77648812782670860460512307594061302913369283834606025297048026922953510464427,
+               historical_resource => logs,requires_archival => true}}}.
+{selector_class,[<<"trace_filter">>,
+                 #{block => nil,
+                   range => {omitted,unusable},
+                   resource => traces}],
+                {ok,unusable}}.
+{selector_class,[<<"trace_filter">>,
+                 #{block => nil,
+                   range => {omitted,omitted},
+                   resource => traces}],
+                {ok,range}}.
+{block_facts,[<<"trace_filter">>,
+              [#{<<"address">> => <<"0xa">>,<<"fromBlock">> => <<"pending">>,
+                 <<"toBlock">> => <<"latest">>}]],
+             {ok,#{block => nil,
+                   range => {{tag,pending,nil},{tag,latest,nil}},
+                   resource => traces}}}.
+{analyze,[<<"eth_getLogs">>,
+          [#{<<"address">> => <<"0xa">>,<<"fromBlock">> => <<"0x">>,
+             <<"toBlock">> => <<"0x368">>}],
+          {some,1000},
+          128],
+         {ok,#{address_count => 1,block_range => nil,historical_height => nil,
+               historical_resource => nil,requires_archival => false}}}.
+{block_facts,[<<"trace_filter">>,
+              [#{<<"address">> => <<"0xa">>,<<"fromBlock">> => <<"0x-1">>,
+                 <<"toBlock">> => <<"earliest">>}]],
+             {ok,#{block => nil,
+                   range => {unusable,{tag,earliest,0}},
+                   resource => traces}}}.
+{block_facts,[<<"debug_getModifiedAccountsByNumber">>,[1,2,3]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_getModifiedAccountsByNumber">>,[9223372036854775807]],
+             {ok,#{block => {number,9223372036854775807},
+                   range => nil,resource => traces}}}.
+{selector_class,[<<"debug_getModifiedAccountsByNumber">>,
+                 #{block => {number,9223372036854775807},
+                   range => nil,resource => traces}],
+                {ok,number}}.
+{block_facts,[<<"debug_getModifiedAccountsByNumber">>,[0,-1]],
+             {ok,#{block => nil,
+                   range => {{number,0},unusable},
+                   resource => traces}}}.
+{block_facts,[<<"eth_getBlockByHash">>,<<"x">>],
+             {ok,#{block => unusable,range => nil,resource => blocks}}}.
+{block_facts,[<<"eth_getBlockByHash">>,[]],
+             {ok,#{block => omitted,range => nil,resource => blocks}}}.
+{selector_class,[<<"eth_getBlockByHash">>,
+                 #{block => omitted,range => nil,resource => blocks}],
+                {ok,moving}}.
+{extract,[<<"eth_getProof">>,[]],{ok,nil}}.
+{selector_class,[<<"trace_other">>,nil],{ok,none}}.
+{block_facts,[<<"trace_other">>,[#{}]],{ok,nil}}.
+{selector_class,[<<"eth_blockNumber">>,nil],{ok,moving}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0x`">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0xG">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0x@">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0x:">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0x/">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0xF">>,x,y]],
+             {ok,#{block => {number,15},range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0xA">>,x,y]],
+             {ok,#{block => {number,10},range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"0x01">>,x,y]],
+             {ok,#{block => unusable,range => nil,resource => traces}}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"finalized">>,x,y]],
+             {ok,#{block => {tag,finalized,nil},
+                   range => nil,resource => traces}}}.
+{selector_class,[<<"debug_storageRangeAt">>,
+                 #{block => {tag,finalized,nil},
+                   range => nil,resource => traces}],
+                {ok,moving}}.
+{block_facts,[<<"debug_storageRangeAt">>,[<<"safe">>,x,y]],
+             {ok,#{block => {tag,safe,nil},range => nil,resource => traces}}}.
+{selector_class,[<<"debug_storageRangeAt">>,
+                 #{block => {tag,earliest,0},range => nil,resource => traces}],
+                {ok,number}}.
+{block_facts,[<<"trace_call">>,[x,y,<<"0x7fffffffffffffff">>]],
+             {ok,#{block => {number,9223372036854775807},
+                   range => nil,resource => traces}}}.
+{block_facts,[<<"trace_callMany">>,[x,<<"0x0">>]],
+             {ok,#{block => {number,0},range => nil,resource => traces}}}.
+{block_facts,[<<"eth_getUncleCountByBlockHash">>,
+              [<<"0x0000000000000000000000000000000000000000000000000000000000000001">>,
+               x,y]],
+             {ok,#{block => {hash,unknown},range => nil,resource => blocks}}}.
+{block_facts,[<<"eth_getStorageAt">>,[x,y,#{}]],
+             {ok,#{block => unusable,range => nil,resource => state}}}.
+{block_facts,[<<"eth_getStorageAt">>,
+              [x,y,
+               #{<<"blockHash">> =>
+                     <<"0xabababababababababababababababababababababababababababababababab">>,
+                 <<"blockNumber">> => <<"0x1">>}]],
+             {ok,#{block => unusable,range => nil,resource => state}}}.
+{analyze,[<<"eth_getStorageAt">>,
+          [x,y,
+           #{<<"blockHash">> =>
+                 <<"0xabababababababababababababababababababababababababababababababab">>,
+             <<"blockNumber">> => <<"0x1">>}],
+          none,128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => nil,
+               requires_archival => false}}}.
+{analyze,[<<"eth_getStorageAt">>,
+          [x,y,
+           #{<<"blockHash">> =>
+                 <<"0xabababababababababababababababababababababababababababababababab">>,
+             <<"requireCanonical">> => <<"x">>}],
+          none,128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => state,
+               requires_archival => true}}}.
+{block_facts,[<<"eth_getStorageAt">>,
+              [x,y,
+               #{<<"blockHash">> =>
+                     <<"0xabababababababababababababababababababababababababababababababab">>,
+                 <<"requireCanonical">> => true}]],
+             {ok,#{block => {hash,unknown},range => nil,resource => state}}}.
+{block_facts,[<<"eth_getStorageAt">>,
+              [x,y,
+               #{<<"blockHash">> =>
+                     <<"0xabababababababababababababababababababababababababababababababab">>}]],
+             {ok,#{block => {hash,unknown},range => nil,resource => state}}}.
+{block_facts,[<<"eth_getStorageAt">>,[x,y,#{<<"blockNumber">> => <<"0x1">>}]],
+             {ok,#{block => {number,1},range => nil,resource => state}}}.
+{analyze,[<<"eth_getStorageAt">>,[x,y,<<"0x-">>],none,128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => nil,
+               requires_archival => false}}}.
+{analyze,[<<"eth_getStorageAt">>,[x,y,<<"0xg">>],{some,1000},128],
+         {ok,#{address_count => nil,block_range => nil,
+               historical_height => nil,historical_resource => nil,
+               requires_archival => false}}}.
+{block_facts,[<<"eth_getProof">>,
+              [x,y,
+               #{<<"blockHash">> =>
+                     <<"0xabababababababababababababababababababababababababababababababab">>,
+                 <<"requireCanonical">> => false}]],
+             {ok,#{block => {hash,unknown},range => nil,resource => proofs}}}.
+{analyze,[<<"eth_getStorageValues">>,[x,<<"0x+1">>],{some,1000},128],
+         {ok,#{address_count => nil,block_range => nil,historical_height => 1,
+               historical_resource => state,requires_archival => true}}}.
+{analyze,[<<"trace_replayBlockTransactions">>,
+          [#{<<"blockNumber">> => <<"0x1">>,<<"requireCanonical">> => true},
+           x,y],
+          {some,1000},
+          128],
+         {ok,#{address_count => nil,block_range => nil,historical_height => 1,
+               historical_resource => traces,requires_archival => true}}}.
+{block_facts,[<<"eth_getBlockReceipts">>,
+              [<<"0x0000000000000000000000000000000000000000000000000000000000000001">>,
+               x,y]],
+             {ok,#{block => {hash,unknown},
+                   range => nil,resource => receipts}}}.
