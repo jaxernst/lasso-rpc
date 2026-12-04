@@ -9,7 +9,7 @@ defmodule LassoCore.Request do
   and its transport. The shell measures, renders and stores everything else about the request.
   """
 
-  alias LassoCore.{Budget, Recovery}
+  alias LassoCore.{Budget, ErrorChoice, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -199,6 +199,15 @@ defmodule LassoCore.Request do
   def deadline_advice?(_terminal_reason, _category), do: false
 
   @doc """
+  How the head policy's disposition of an answer qualifies the attempt's projection: an answer
+  it rejects or retries is policy-rejected, any other is accepted.
+  """
+  @spec qualification(disposition()) :: :accepted | :policy_rejected
+  def qualification(:error), do: :policy_rejected
+  def qualification(:retry), do: :policy_rejected
+  def qualification(_disposition), do: :accepted
+
+  @doc """
   Whether an error the request is about to return still has its caller. Without a caller
   guard it renders as chosen. With one, a request that ended for its caller or an error that
   is a cancellation closes for the caller, and otherwise the request's openness decides.
@@ -250,51 +259,94 @@ defmodule LassoCore.Request do
   @type found :: :some | :none | :stale
 
   @typedoc """
-  What the shell observed performing the machine's last command. Observing a step that may
-  have taken time also reads whether the request is still open. An attempt that timed out in
-  its transport is indeterminate: a timeout never leaves a send unsent, and one past the
-  dispatch cutoff ends on the deadline instead. A settled claim peer's answer is always held.
+  What the shell observed performing the machine's last command, at one of the request's six
+  decision points: admitting it, taking a candidate, dispatching to it, the attempt's end, what
+  reporting the attempt found, and the reads that follow a verdict.
   """
   @type observation ::
+          {:admit, admission()}
+          | {:candidate, candidate()}
+          | {:dispatch, dispatch()}
+          | {:attempted, attempted()}
+          | {:reported, reported()}
+          | {:follow_up, follow_up()}
+
+  @typedoc """
+  Preparation and selection. `:prepared` reads, in order, whether the request is still open once
+  its route is captured, whether its payload encodes, whether it is still open after that, and
+  whether a pinned provider is reachable.
+  """
+  @type admission ::
           {:method, :allowed, String.t()}
           | {:method, :disallowed}
-          | :head_initialized
-          | {:route_captured, openness()}
-          | {:payload, :ok, openness()}
-          | {:payload, :invalid}
-          | {:override, :ok, pin()}
-          | {:override, :missing, pin_scope()}
+          | {:prepared, openness(), :ok | :invalid, openness(),
+             {:ok, pin()} | {:missing, pin_scope()}}
           | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
           | {:local, :closed, closed()}
           | {:local, :error}
           | {:selected, found(), openness()}
-          | {:next, openness()}
+
+  @typedoc "The walk over the candidates, up to admitting one."
+  @type candidate ::
+          {:next, openness()}
           | {:popped, :listed | :cursor}
           | {:popped_none, :some | :none, :done | :stale}
           | {:refused, boolean()}
           | {:rest_refused, boolean()}
           | {:admission_clock, integer()}
           | {:params, :ok | {:rejected, :declared | :observed}}
-          | {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
-          | {:identity, :ok | :rejected}
-          | {:reservation, route(), integer(), boolean()}
+
+  @typedoc """
+  The live gate before a send. `:identity` carries, with the chain identity check, the route a
+  send would reserve, the time, and whether another candidate could follow it.
+  """
+  @type dispatch ::
+          {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
+          | {:identity, :ok | :rejected, route(), integer(), boolean()}
           | {:activated, :ok | {:stale, route()}}
-          | {:attempted, Ending.t(), :indeterminate, boolean(), boolean(), boolean(),
-             route_identity(), {:some, route()} | :none, error_report()}
-          | {:attempted, Ending.t(), :not_dispatched | :dispatched, false, boolean(), boolean(),
-             route_identity(), {:some, route()} | :none, error_report()}
-          | {:qualified, :ok | :error | :continue}
-          | {:qualified, :retry, error_report()}
-          | {:projected, atom()}
-          | {:siblings_marked, [atom()]}
-          | {:commit_facts, boolean(), budget_refusal()}
+
+  @typedoc """
+  How an attempt ended. A timeout in its transport is indeterminate: a timeout never leaves a
+  send unsent, and one past the dispatch cutoff ends on the deadline instead. `breaker_effect`
+  is the attempt's effect on its circuit before the head policy qualifies it; `held_error` says
+  whether the request holds an error its routing policy kept from an earlier dispatch.
+  """
+  @type attempted :: %{
+          ending: Ending.t(),
+          certainty: :not_dispatched | :indeterminate | :dispatched,
+          timed_out: boolean(),
+          fallback_eligible: boolean(),
+          breaker_effect: atom(),
+          held_error: boolean(),
+          identity: route_identity(),
+          route: {:some, route()} | :none,
+          error: error_report()
+        }
+
+  @typedoc """
+  What reporting an attempt found: the head policy's disposition of its answer and the error a
+  retry rejects it with, the vendor groups its siblings refuse, whether it read historical
+  state, what it says of a budget refusal, and whether the request holds its answer for a check.
+  A settled claim peer's answer is always held. The machine asks about pruned state and a
+  transaction rejection only on the paths that need them.
+  """
+  @type reported ::
+          %{
+            disposition: disposition(),
+            rejection: error_report() | :none,
+            refused_vendor_groups: [atom()],
+            historical: boolean(),
+            refusal: budget_refusal(),
+            held: boolean(),
+            claim_peer: boolean()
+          }
           | {:pruned, boolean()}
           | {:rejection, {:some, atom()} | :none}
-          | {:settled, true, boolean()}
-          | {:settled, false, false}
-          | {:caller, boolean()}
-          | :rest_ordered
+
+  @typedoc "The reads that follow an attempt's verdict."
+  @type follow_up ::
+          {:caller, boolean()}
           | {:claim_mode, atom()}
           | {:claim_assessment, atom()}
           | {:range, {:capability_refusal, error_report()} | :range_limit | :not_range_limit}
@@ -306,23 +358,22 @@ defmodule LassoCore.Request do
           | {:missing_declined, openness()}
           | {:original_held, boolean()}
           | :fallback_none
-          | {:mixed_not_found, boolean()}
 
   @typedoc """
-  What the shell does next. `:check_declared` asks whether declarations rule out every
-  provider the request may reach; `:check_local` whether a locally published block answers
-  the request; `:select` ranks its candidates. `:pass_over`, `:drop_candidate` and `:walk_on`
-  all move to the rest of the candidates: the first keeps the current one among those passed
-  over for probe-observed limits, the second leaves it out of them, the third forgets every
-  candidate passed over so far. `:abandon_receipt` gives back the current candidate's breaker
-  admission. `{:activate, deadline_us}` carries the attempt's cutoff, counted from the
-  request's start.
+  What the shell does next. `:prepare` sets up the request's route, payload and pin;
+  `:check_declared` asks whether declarations rule out every provider the request may reach;
+  `:check_local` whether a locally published block answers the request; `:select` ranks its
+  candidates. `:pass_over`, `:drop_candidate` and `:walk_on` all move to the rest of the
+  candidates: the first keeps the current one among those passed over for probe-observed limits,
+  the second leaves it out of them, the third forgets every candidate passed over so far.
+  `:abandon_receipt` gives back the current candidate's breaker admission. `{:activate,
+  deadline_us}` carries the attempt's cutoff, counted from the request's start.
+  `{:report, probe, credential}` reports the attempt everywhere it is recorded, asking for a
+  probe and noting a credential that answered when they say so, and reads what it found.
   """
   @type command ::
           :initialize_head
-          | :capture_route
-          | :prepare_payload
-          | :check_override
+          | :prepare
           | :check_declared
           | :check_local
           | :refuse_method
@@ -348,29 +399,14 @@ defmodule LassoCore.Request do
           | :walk_on
           | :admit_breaker
           | :check_identity
-          | :reserve
           | :abandon_receipt
           | :log_identity_rejection
           | {:activate, integer()}
           | :send
           | :retire_dispatched_error
-          | :qualify
-          | {:qualify_projection, :accepted | :policy_rejected}
-          | :report_breaker
-          | :request_probe
-          | :project_attempt
-          | :gather_evidence
-          | :mark_siblings
-          | :record_knowledge
-          | :observe_shadow
-          | :observe_learning
-          | :read_commit_facts
+          | {:report, boolean(), boolean()}
           | :check_pruned
           | :read_rejection
-          | :commit_attempt
-          | :observe_credential_success
-          | :census
-          | :check_missing
           | :check_caller
           | :order_rest
           | :read_claim_mode
@@ -385,7 +421,6 @@ defmodule LassoCore.Request do
           | {:claim_denied,
              :dispatch_budget_denied | :deadline_denied | :no_peer | :extra_send_spent}
           | {:fallback, :plain | :range_limit | :capability_refusal}
-          | :check_mixed_not_found
           | {:fallback_ended, :recorded, :exhaust_dispatch | :walk_on}
           | {:fallback_ended, :unrecorded, :walk_on | :terminal}
           | {:alternate_failed, :explained | :unexplained}
@@ -453,7 +488,7 @@ defmodule LassoCore.Request do
   def step(%{awaiting: awaiting} = request, observation) do
     case answers?(awaiting, observation) do
       true ->
-        {request, commands} = advance(request, observation)
+        {request, commands} = decide(request, observation)
         {%{request | awaiting: awaited(commands)}, commands}
 
       false ->
@@ -461,105 +496,117 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp advance(request, {:method, :allowed, method}),
+  defp decide(request, {:admit, fact}), do: admit(request, fact)
+  defp decide(request, {:candidate, fact}), do: candidate(request, fact)
+  defp decide(request, {:dispatch, fact}), do: dispatch(request, fact)
+  defp decide(request, {:attempted, facts}), do: attempted(request, facts)
+  defp decide(request, {:reported, fact}), do: reported(request, fact)
+  defp decide(request, {:follow_up, fact}), do: follow_up(request, fact)
+
+  defp admit(request, {:method, :allowed, method}),
     do:
       {%{request | transaction: transaction(method), log_read: log_read(method)},
-       [:initialize_head]}
+       [:initialize_head, :prepare]}
 
-  defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
-  defp advance(request, :head_initialized), do: {request, [:capture_route]}
-  defp advance(request, {:route_captured, :ok}), do: {request, [:prepare_payload]}
-  defp advance(request, {:route_captured, closed}), do: {request, closed(closed)}
-  defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
-  defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
-  defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_declared]}
-  defp advance(request, {:declared, :serves}), do: {request, [:check_local]}
+  defp admit(request, {:method, :disallowed}), do: {request, [:refuse_method]}
 
-  defp advance(request, {:declared, refusal}),
-    do: {%{request | terminal_reason: :no_candidates}, [{:refuse_declared, refusal}]}
+  defp admit(request, {:prepared, :ok, :ok, :ok, {:ok, pin}}),
+    do: {%{request | pin: pin}, [:check_declared]}
 
-  defp advance(request, {:override, :missing, scope}),
+  defp admit(request, {:prepared, :ok, :ok, :ok, {:missing, scope}}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}
 
-  defp advance(request, {:local, :continue, :ok}), do: {request, [:select]}
-  defp advance(request, {:local, :served, :ok}), do: {request, [:serve_local]}
-  defp advance(request, {:local, :error}), do: {request, [:return_local_error]}
-  defp advance(request, {:local, _outcome, closed}), do: {request, closed(closed)}
+  defp admit(request, {:prepared, :ok, :invalid, _openness, _pin}),
+    do: {request, [:refuse_payload]}
 
-  defp advance(request, {:selected, :stale, openness}),
+  defp admit(request, {:prepared, :ok, :ok, closed, _pin}), do: {request, closed(closed)}
+
+  defp admit(request, {:prepared, closed, _payload, _openness, _pin}),
+    do: {request, closed(closed)}
+
+  defp admit(request, {:declared, :serves}), do: {request, [:check_local]}
+
+  defp admit(request, {:declared, refusal}),
+    do: {%{request | terminal_reason: :no_candidates}, [{:refuse_declared, refusal}]}
+
+  defp admit(request, {:local, :continue, :ok}), do: {request, [:select]}
+  defp admit(request, {:local, :served, :ok}), do: {request, [:serve_local]}
+  defp admit(request, {:local, :error}), do: {request, [:return_local_error]}
+  defp admit(request, {:local, _outcome, closed}), do: {request, closed(closed)}
+
+  defp admit(request, {:selected, :stale, openness}),
     do:
-      advance(
+      admit(
         %{request | terminal_reason: :routing_configuration_changed},
         {:selected, :none, openness}
       )
 
-  defp advance(request, {:selected, :some, :ok}), do: {request, [:start_upstream]}
-  defp advance(request, {:selected, :none, :ok}), do: {request, [:no_channels]}
+  defp admit(request, {:selected, :some, :ok}), do: {request, [:start_upstream]}
+  defp admit(request, {:selected, :none, :ok}), do: {request, [:no_channels]}
 
-  defp advance(request, {:selected, _found, :caller_abandoned}),
+  defp admit(request, {:selected, _found, :caller_abandoned}),
     do: {request, closed(:caller_abandoned)}
 
-  defp advance(request, {:selected, found, :deadline_exhausted}),
+  defp admit(request, {:selected, found, :deadline_exhausted}),
     do: {request, [{:selection_bounded, found}]}
 
-  defp advance(request, {:next, openness}), do: next(moved_on(request), openness)
+  defp candidate(request, {:next, openness}), do: next(moved_on(request), openness)
 
-  defp advance(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
-  defp advance(request, {:popped, _rest}), do: {request, [:admit_candidate]}
-  defp advance(request, {:refused, true}), do: {request, [:check_rest_refusal]}
-  defp advance(request, {:refused, false}), do: {request, [:admit_candidate]}
-  defp advance(request, {:rest_refused, true}), do: {request, [:admit_candidate]}
-  defp advance(request, {:rest_refused, false}), do: {request, [:demote]}
+  defp candidate(%{pin: :unpinned} = request, {:popped, :listed}),
+    do: {request, [:check_refusal]}
 
-  defp advance(request, {:popped_none, passed_over, :stale}),
+  defp candidate(request, {:popped, _rest}), do: {request, [:admit_candidate]}
+  defp candidate(request, {:refused, true}), do: {request, [:check_rest_refusal]}
+  defp candidate(request, {:refused, false}), do: {request, [:admit_candidate]}
+  defp candidate(request, {:rest_refused, true}), do: {request, [:admit_candidate]}
+  defp candidate(request, {:rest_refused, false}), do: {request, [:demote]}
+
+  defp candidate(request, {:popped_none, passed_over, :stale}),
     do:
-      advance(
+      candidate(
         %{request | terminal_reason: :routing_configuration_changed},
         {:popped_none, passed_over, :done}
       )
 
-  defp advance(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
+  defp candidate(%{phase_attempt_count: 0} = request, {:popped_none, :some, :done}),
     do: {%{request | bypass_observed_limits: true}, [:retry_passed_over]}
 
-  defp advance(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
+  defp candidate(%{recovering: true} = request, {:popped_none, _passed_over, :done}),
     do: {request, [{:return_original, :alternate_unavailable}]}
 
-  defp advance(request, {:popped_none, _passed_over, :done}), do: {request, [:exhaust]}
+  defp candidate(request, {:popped_none, _passed_over, :done}), do: {request, [:exhaust]}
 
-  defp advance(%{budget: budget} = request, {:admission_clock, now_us}) do
+  defp candidate(%{budget: budget} = request, {:admission_clock, now_us}) do
     case Budget.admit_candidate(budget, now_us) do
       {:ok, budget} -> {%{request | budget: budget}, [validation(request)]}
       {:error, reason} -> bounded(request, reason)
     end
   end
 
-  defp advance(request, {:params, :ok}), do: {request, [:admit_breaker]}
+  defp candidate(request, {:params, :ok}), do: {request, [:admit_breaker]}
 
-  defp advance(request, {:params, {:rejected, :observed}}),
+  defp candidate(request, {:params, {:rejected, :observed}}),
     do: {skip_candidate(request, :none), [:pass_over]}
 
-  defp advance(request, {:params, {:rejected, :declared}}),
+  defp candidate(request, {:params, {:rejected, :declared}}),
     do: {skip_candidate(request, :none), [:drop_candidate]}
 
-  defp advance(request, {:breaker, :admitted}), do: {request, [:check_identity]}
+  defp dispatch(request, {:breaker, :admitted}), do: {request, [:check_identity]}
 
-  defp advance(request, {:breaker, :unidentified}),
+  defp dispatch(request, {:breaker, :unidentified}),
     do: {skip_candidate(request, :none), [:walk_on]}
 
-  defp advance(request, {:breaker, {:rejected, reason}}),
+  defp dispatch(request, {:breaker, {:rejected, reason}}),
     do: {skip_candidate(request, {:some, breaker_rejection(reason)}), [:walk_on]}
 
-  defp advance(request, {:identity, :ok}), do: {request, [:reserve]}
-
-  defp advance(request, {:identity, :rejected}),
+  defp dispatch(request, {:identity, :rejected, _route, _now_us, _fallback_available?}),
     do:
       {skip_candidate(request, {:some, :chain_identity_rejected}),
        [:abandon_receipt, :log_identity_rejection, :walk_on]}
 
-  defp advance(
+  defp dispatch(
          %{budget: budget} = request,
-         {:reservation, {instance_id, transport}, now_us, fallback_available?}
+         {:identity, :ok, {instance_id, transport}, now_us, fallback_available?}
        ) do
     case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
       {:ok, budget, timeout_ms} ->
@@ -572,20 +619,26 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp advance(request, {:activated, :ok}), do: {request, [:send]}
+  defp dispatch(request, {:activated, :ok}), do: {request, [:send]}
 
-  defp advance(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
+  defp dispatch(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
     budget = Budget.release_dispatch(budget, instance_id, transport)
 
     {skip_candidate(%{request | budget: budget}, {:some, :breaker_receipt_stale}),
      [:abandon_receipt, :walk_on]}
   end
 
-  defp advance(
-         request,
-         {:attempted, ending, certainty, timed_out, fallback_eligible, held_error, identity,
-          route, error}
-       ) do
+  defp attempted(request, %{
+         ending: ending,
+         certainty: certainty,
+         timed_out: timed_out,
+         fallback_eligible: fallback_eligible,
+         breaker_effect: effect,
+         held_error: held_error,
+         identity: identity,
+         route: route,
+         error: error
+       }) do
     attempt = %{
       ending: ending,
       certainty: certainty,
@@ -604,31 +657,29 @@ defmodule LassoCore.Request do
       refusal: :answered
     }
 
-    {%{request | attempt: attempt}, retirement(held_error, ending)}
+    report = {:report, probe?(ending, effect, timed_out), credential?(ending)}
+    {%{request | attempt: attempt}, retirement(held_error, ending, report)}
   end
 
-  defp advance(%{attempt: attempt} = request, {:qualified, disposition}) do
-    {%{request | attempt: %{attempt | disposition: disposition}},
-     [{:qualify_projection, qualification(disposition)}]}
-  end
+  defp reported(%{attempt: attempt} = request, %{
+         disposition: disposition,
+         rejection: rejection,
+         refused_vendor_groups: groups,
+         historical: historical,
+         refusal: refusal,
+         held: held,
+         claim_peer: claim_peer
+       }) do
+    attempt = %{
+      attempt
+      | disposition: disposition,
+        rejection: rejection,
+        held: held,
+        claim_peer: claim_peer
+    }
 
-  defp advance(%{attempt: attempt} = request, {:qualified, :retry, rejection}) do
-    {%{request | attempt: %{attempt | disposition: :retry, rejection: rejection}},
-     [{:qualify_projection, :policy_rejected}]}
-  end
+    request = %{request | attempt: attempt, refused_vendor_groups: groups}
 
-  defp advance(
-         %{attempt: %{ending: ending, timed_out: timed_out}} = request,
-         {:projected, effect}
-       ),
-       do: {request, [:report_breaker | probe(ending, effect, timed_out)]}
-
-  defp advance(request, {:siblings_marked, groups}),
-    do:
-      {%{request | refused_vendor_groups: groups},
-       [:record_knowledge, :observe_shadow, :observe_learning, :read_commit_facts]}
-
-  defp advance(%{attempt: attempt} = request, {:commit_facts, historical, refusal}) do
     case budget_effect(request, historical) do
       :pruned ->
         {%{request | attempt: %{attempt | refusal: refusal}}, [:check_pruned]}
@@ -638,103 +689,105 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp advance(%{attempt: %{refusal: refusal} = attempt} = request, {:pruned, true}),
+  defp reported(%{attempt: %{refusal: refusal} = attempt} = request, {:pruned, true}),
     do: broadcast(%{request | attempt: %{attempt | budget_effect: :exclude}}, refusal)
 
-  defp advance(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
+  defp reported(%{attempt: %{refusal: refusal}} = request, {:pruned, false}),
     do: broadcast(request, refusal)
 
-  defp advance(%{attempt: %{ending: ending, refusal: refusal}} = request, {:rejection, rejection}) do
+  defp reported(
+         %{attempt: %{ending: ending, refusal: refusal}} = request,
+         {:rejection, rejection}
+       ) do
     case Ending.rejection_decides?(ending) and Ending.unrecognized_rejection?(rejection) do
       true -> commit(possible_broadcast(request), refusal)
       false -> commit(request, refusal)
     end
   end
 
-  defp advance(%{attempt: attempt} = request, {:settled, held, claim_peer}),
-    do: verdict(%{request | attempt: %{attempt | held: held, claim_peer: claim_peer}})
+  defp follow_up(request, {:caller, true}), do: follow(request, {:serve, :open})
+  defp follow_up(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
 
-  defp advance(request, {:caller, true}), do: follow(request, {:serve, :open})
-  defp advance(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
-  defp advance(request, :rest_ordered), do: {request, [:read_claim_mode]}
+  defp follow_up(%{recovering: true} = request, {:claim_mode, :on}),
+    do: {request, [:assess_claim]}
 
-  defp advance(%{recovering: true} = request, {:claim_mode, :on}), do: {request, [:assess_claim]}
-
-  defp advance(%{recovering: true} = request, {:claim_mode, _mode}),
+  defp follow_up(%{recovering: true} = request, {:claim_mode, _mode}),
     do: alternate_failed(request, :unexplained)
 
-  defp advance(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
+  defp follow_up(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
     do: alternate_failed(request, :explained)
 
-  defp advance(%{recovering: true} = request, {:claim_assessment, _assessment}),
+  defp follow_up(%{recovering: true} = request, {:claim_assessment, _assessment}),
     do: alternate_failed(request, :unexplained)
 
-  defp advance(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
-  defp advance(request, {:claim_mode, _mode}), do: translate(request, false)
+  defp follow_up(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
+  defp follow_up(request, {:claim_mode, _mode}), do: translate(request, false)
 
-  defp advance(request, {:claim_assessment, assessment}),
+  defp follow_up(request, {:claim_assessment, assessment}),
     do: translate(request, assessment == :eligible_claim)
 
-  defp advance(%{attempt: attempt} = request, {:range, {:capability_refusal, refusal}}),
+  defp follow_up(%{attempt: attempt} = request, {:range, {:capability_refusal, refusal}}),
     do: {%{request | attempt: %{attempt | error: refusal}}, [{:fallback, :capability_refusal}]}
 
-  defp advance(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
+  defp follow_up(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
     do: follow(request, :claim)
 
-  defp advance(request, {:range, :range_limit}), do: {request, [:check_upstream_limit]}
+  defp follow_up(request, {:range, :range_limit}), do: {request, [:check_upstream_limit]}
 
-  defp advance(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
+  defp follow_up(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
     do: {request, [{:fallback, :plain}]}
 
-  defp advance(request, {:range, :not_range_limit}), do: follow(request, :terminal)
+  defp follow_up(request, {:range, :not_range_limit}), do: follow(request, :terminal)
 
-  defp advance(%{attempt: attempt} = request, {:upstream_limit, true}),
+  defp follow_up(%{attempt: attempt} = request, {:upstream_limit, true}),
     do:
       {%{request | attempt: %{attempt | exhaustion: :log_range_limit}},
        [{:fallback, :range_limit}]}
 
-  defp advance(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
+  defp follow_up(request, {:upstream_limit, false}), do: follow(request, :range_terminal)
 
-  defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
+  defp follow_up(%{budget: budget} = request, {:clock, :claim, now_us}) do
     case Budget.remaining_ms(budget, now_us) < 25 do
       true -> claim_denied(request, :deadline_denied)
       false -> {request, [:find_peer]}
     end
   end
 
-  defp advance(request, {:peer, :none}), do: claim_denied(request, :no_peer)
+  defp follow_up(request, {:peer, :none}), do: claim_denied(request, :no_peer)
 
-  defp advance(%{budget: %{extra_send: :spent}} = request, {:peer, :some}),
+  defp follow_up(%{budget: %{extra_send: :spent}} = request, {:peer, :some}),
     do: claim_denied(request, :extra_send_spent)
 
-  defp advance(%{budget: budget} = request, {:peer, :some}) do
+  defp follow_up(%{budget: budget} = request, {:peer, :some}) do
     {:ok, budget} = Budget.spend_extra_send(budget)
     {increment_retries(%{record_failure(request, :default) | budget: budget}), [:claim_peer]}
   end
 
-  defp advance(request, {:null_result, true}), do: {record_success(request), [:alternate_null]}
+  defp follow_up(request, {:null_result, true}),
+    do: {record_success(request), [:alternate_null]}
 
-  defp advance(request, {:null_result, false}),
+  defp follow_up(request, {:null_result, false}),
     do: {record_success(request), [:alternate_replaced]}
 
-  defp advance(request, {:missing, :ordinary}), do: {record_success(request), [:serve_success]}
+  defp follow_up(request, {:missing, :ordinary}),
+    do: {record_success(request), [:serve_success]}
 
-  defp advance(request, {:missing, {:declined, reason}}),
+  defp follow_up(request, {:missing, {:declined, reason}}),
     do: {request, [{:decline_missing, reason}]}
 
-  defp advance(%{budget: %{extra_send: :spent}} = request, {:missing, :recover}),
+  defp follow_up(%{budget: %{extra_send: :spent}} = request, {:missing, :recover}),
     do: {request, [{:decline_missing, :extra_send_spent}]}
 
-  defp advance(
+  defp follow_up(
          %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
          {:missing, :recover}
        )
        when count >= limit,
        do: {request, [{:decline_missing, :dispatch_budget_denied}]}
 
-  defp advance(request, {:missing, :recover}), do: {request, [{:read_clock, :recovery}]}
+  defp follow_up(request, {:missing, :recover}), do: {request, [{:read_clock, :recovery}]}
 
-  defp advance(%{budget: budget} = request, {:clock, :recovery, now_us}) do
+  defp follow_up(%{budget: budget} = request, {:clock, :recovery, now_us}) do
     case Recovery.deadline_denied?(budget, now_us) do
       true ->
         {request, [{:decline_missing, :deadline_denied}]}
@@ -745,14 +798,16 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp advance(request, {:missing_declined, :ok}),
+  defp follow_up(request, {:missing_declined, :ok}),
     do: {record_success(request), [:finish_missing]}
 
-  defp advance(request, {:missing_declined, closed}), do: {request, [{:missing_closed, closed}]}
-  defp advance(request, {:original_held, true}), do: {request, [:serve_original]}
-  defp advance(request, {:original_held, false}), do: {request, [:abandon_original]}
+  defp follow_up(request, {:missing_declined, closed}),
+    do: {request, [{:missing_closed, closed}]}
 
-  defp advance(
+  defp follow_up(request, {:original_held, true}), do: {request, [:serve_original]}
+  defp follow_up(request, {:original_held, false}), do: {request, [:abandon_original]}
+
+  defp follow_up(
          %{
            budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit}
          } =
@@ -764,18 +819,25 @@ defmodule LassoCore.Request do
          {recorded(%{request | terminal_reason: :dispatch_budget_exhausted}),
           [{:fallback_ended, :recorded, :exhaust_dispatch}]}
 
-  defp advance(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
+  defp follow_up(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
     do: {request, [{:fallback_ended, :unrecorded, :walk_on}]}
 
-  defp advance(request, :fallback_none), do: {request, [:check_mixed_not_found]}
+  defp follow_up(request, :fallback_none) do
+    case mixed_method_not_found?(request) do
+      true ->
+        {recorded(request), [{:fallback_ended, :recorded, :walk_on}]}
 
-  defp advance(request, {:mixed_not_found, true}),
-    do: {recorded(request), [{:fallback_ended, :recorded, :walk_on}]}
+      false ->
+        {record_failure(%{request | terminal_reason: :providers_exhausted}, :default),
+         [{:fallback_ended, :unrecorded, :terminal}]}
+    end
+  end
 
-  defp advance(request, {:mixed_not_found, false}),
-    do:
-      {record_failure(%{request | terminal_reason: :providers_exhausted}, :default),
-       [{:fallback_ended, :unrecorded, :terminal}]}
+  defp mixed_method_not_found?(%{attempted_channels: attempts, attempt: %{error: error}}),
+    do: ErrorChoice.mixed_method_not_found?(attempts, typed_category(error))
+
+  defp typed_category({:typed, category, _code, _claim}), do: category
+  defp typed_category(_error), do: nil
 
   defp transaction("eth_sendRawTransaction"), do: :raw
   defp transaction("eth_sendRawTransactionSync"), do: :sync
@@ -783,20 +845,17 @@ defmodule LassoCore.Request do
 
   # An error a send's routing policy kept from an earlier dispatch is retired once a later
   # attempt may have reached its upstream.
-  defp retirement(true, ending) do
+  defp retirement(true, ending, report) do
     case Ending.authoritative_not_dispatched?(ending) do
-      true -> [:qualify]
-      false -> [:retire_dispatched_error, :qualify]
+      true -> [report]
+      false -> [:retire_dispatched_error, report]
     end
   end
 
-  defp retirement(false, _ending), do: [:qualify]
+  defp retirement(false, _ending, report), do: [report]
 
   defp log_read("eth_getLogs"), do: true
   defp log_read(_method), do: false
-
-  defp qualification(:error), do: :policy_rejected
-  defp qualification(_disposition), do: :accepted
 
   defp rejected(%{attempt: %{rejection: rejection}} = request),
     do: increment_retries(record_error(request, rejection, :default))
@@ -889,14 +948,12 @@ defmodule LassoCore.Request do
 
   defp exhausted(_request, _error, :default, category), do: category
 
-  @evidence [:project_attempt, :gather_evidence, :mark_siblings]
-
   # A shared circuit ignores request timeouts, because one says only that a provider was slower
   # than this attempt's share of one request's budget. A timed-out attempt whose projection
   # counts as a breaker failure asks for a probe instead.
-  defp probe(Ending.deadline(), :failure, _timed_out), do: [:request_probe | @evidence]
-  defp probe(Ending.transport_failure(), :failure, true), do: [:request_probe | @evidence]
-  defp probe(_ending, _effect, _timed_out), do: @evidence
+  defp probe?(Ending.deadline(), :failure, _timed_out), do: true
+  defp probe?(Ending.transport_failure(), :failure, true), do: true
+  defp probe?(_ending, _effect, _timed_out), do: false
 
   # What the attempt does to the dispatch budget: a send proven never dispatched returns its
   # reservation; a refusal that executed nothing is not counted against the limit. A replay-safe
@@ -956,20 +1013,17 @@ defmodule LassoCore.Request do
            attempt: %{
              identity: %{instance_id: instance_id, transport: transport},
              budget_effect: effect,
-             certainty: certainty,
-             ending: ending
+             certainty: certainty
            }
          } = request,
          refusal
        ) do
-    request = %{
+    verdict(%{
       budget_outcome(request, refusal)
       | budget: spend(effect, budget, instance_id, transport),
         request_dispatch_certainty: strongest(held, certainty),
         terminal_reason: nil
-    }
-
-    {request, [:commit_attempt | credential(ending, [:census, :check_missing])]}
+    })
   end
 
   defp spend(:release, budget, instance_id, transport),
@@ -980,10 +1034,8 @@ defmodule LassoCore.Request do
 
   defp spend(:keep, budget, _instance_id, _transport), do: budget
 
-  defp credential(Ending.response(kind: :success), commands),
-    do: [:observe_credential_success | commands]
-
-  defp credential(_ending, commands), do: commands
+  defp credential?(Ending.response(kind: :success)), do: true
+  defp credential?(_ending), do: false
 
   defp budget_outcome(request, :answered), do: request
 
@@ -1104,7 +1156,7 @@ defmodule LassoCore.Request do
   defp determinate(%{attempt: %{claim_peer: true}} = request),
     do: follow(request, :peer_inconclusive)
 
-  defp determinate(request), do: {request, [:order_rest]}
+  defp determinate(request), do: {request, [:order_rest, :read_claim_mode]}
 
   defp translate(%{attempt: attempt} = request, eligible),
     do: {%{request | attempt: %{attempt | claim_eligible: eligible}}, [:translate_range]}
@@ -1166,74 +1218,66 @@ defmodule LassoCore.Request do
   defp none?([]), do: true
   defp none?(_tags), do: false
 
-  defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
+  defp answers?({:read_clock, purpose}, {:follow_up, {:clock, purpose, _now_us}}), do: true
   defp answers?({:read_clock, _purpose}, _observation), do: false
-  # An observation's tag is the observation itself when it is a bare atom, else its first element.
-  defp answers?(awaiting, observation)
-       when observation in [:head_initialized, :rest_ordered, :fallback_none],
-       do: :lists.member(observation, expects(awaiting))
 
-  defp answers?(awaiting, observation), do: :lists.member(elem(observation, 0), expects(awaiting))
+  defp answers?(awaiting, {point, fact}),
+    do: :lists.member({point, tag(fact)}, expects(awaiting))
 
-  # The observations that answer each command, by tag. The first observation of a request, or
-  # of a fallback phase's selection, answers the start of that phase.
-  defp expects(:start), do: [:method]
-  defp expects(:select), do: [:selected]
-  defp expects(:initialize_head), do: [:head_initialized]
-  defp expects(:capture_route), do: [:route_captured]
-  defp expects(:prepare_payload), do: [:payload]
-  defp expects(:check_override), do: [:override]
-  defp expects(:check_declared), do: [:declared]
-  defp expects(:check_local), do: [:local]
-  defp expects(:pop), do: [:popped, :popped_none]
-  defp expects(:check_refusal), do: [:refused]
-  defp expects(:check_rest_refusal), do: [:rest_refused]
-  defp expects(:admit_candidate), do: [:admission_clock]
-  defp expects(:validate_params), do: [:params]
-  defp expects(:admit_breaker), do: [:breaker]
-  defp expects(:check_identity), do: [:identity]
-  defp expects(:reserve), do: [:reservation]
-  defp expects({:activate, _deadline_us}), do: [:activated]
-  defp expects(:send), do: [:attempted]
-  defp expects(:qualify), do: [:qualified]
-  defp expects({:qualify_projection, _qualification}), do: [:projected]
-  defp expects(:mark_siblings), do: [:siblings_marked]
-  defp expects(:read_commit_facts), do: [:commit_facts]
-  defp expects(:check_pruned), do: [:pruned]
-  defp expects(:read_rejection), do: [:rejection]
-  defp expects(:check_missing), do: [:settled]
-  defp expects(:check_caller), do: [:caller]
-  defp expects(:order_rest), do: [:rest_ordered]
-  defp expects(:read_claim_mode), do: [:claim_mode]
-  defp expects(:assess_claim), do: [:claim_assessment]
-  defp expects(:translate_range), do: [:range]
-  defp expects(:check_upstream_limit), do: [:upstream_limit]
-  defp expects({:read_clock, _purpose}), do: [:clock]
-  defp expects(:check_null), do: [:null_result]
-  defp expects(:check_mixed_not_found), do: [:mixed_not_found]
-  defp expects(:assess_missing), do: [:missing]
-  defp expects({:decline_missing, _reason}), do: [:missing_declined]
-  defp expects({:fallback, _kind}), do: [:fallback_none, :next]
-  defp expects(:recover), do: [:next, :original_held]
-  defp expects(:find_peer), do: [:peer]
+  # A fact's tag is its first element; an attempt's end and its report are maps.
+  defp tag(%{}), do: :facts
+  defp tag(:fallback_none), do: :fallback_none
+  defp tag(fact), do: elem(fact, 0)
+
+  # The observations that answer each command, by decision point and tag. The first observation
+  # of a request, or of a fallback phase's selection, answers the start of that phase.
+  defp expects(:start), do: [{:admit, :method}]
+  defp expects(:select), do: [{:admit, :selected}]
+  defp expects(:prepare), do: [{:admit, :prepared}]
+  defp expects(:check_declared), do: [{:admit, :declared}]
+  defp expects(:check_local), do: [{:admit, :local}]
+  defp expects(:pop), do: [{:candidate, :popped}, {:candidate, :popped_none}]
+  defp expects(:check_refusal), do: [{:candidate, :refused}]
+  defp expects(:check_rest_refusal), do: [{:candidate, :rest_refused}]
+  defp expects(:admit_candidate), do: [{:candidate, :admission_clock}]
+  defp expects(:validate_params), do: [{:candidate, :params}]
+  defp expects(:admit_breaker), do: [{:dispatch, :breaker}]
+  defp expects(:check_identity), do: [{:dispatch, :identity}]
+  defp expects({:activate, _deadline_us}), do: [{:dispatch, :activated}]
+  defp expects(:send), do: [{:attempted, :facts}]
+  defp expects({:report, _probe, _credential}), do: [{:reported, :facts}]
+  defp expects(:check_pruned), do: [{:reported, :pruned}]
+  defp expects(:read_rejection), do: [{:reported, :rejection}]
+  defp expects(:check_caller), do: [{:follow_up, :caller}]
+  defp expects(:read_claim_mode), do: [{:follow_up, :claim_mode}]
+  defp expects(:assess_claim), do: [{:follow_up, :claim_assessment}]
+  defp expects(:translate_range), do: [{:follow_up, :range}]
+  defp expects(:check_upstream_limit), do: [{:follow_up, :upstream_limit}]
+  defp expects({:read_clock, _purpose}), do: [{:follow_up, :clock}]
+  defp expects(:check_null), do: [{:follow_up, :null_result}]
+  defp expects(:assess_missing), do: [{:follow_up, :missing}]
+  defp expects({:decline_missing, _reason}), do: [{:follow_up, :missing_declined}]
+  defp expects({:fallback, _kind}), do: [{:follow_up, :fallback_none}, {:candidate, :next}]
+  defp expects(:recover), do: [{:candidate, :next}, {:follow_up, :original_held}]
+  defp expects(:find_peer), do: [{:follow_up, :peer}]
   defp expects(command), do: walks_on(command) ++ returns_original(command)
 
   # Commands after which the shell takes the next candidate.
-  defp walks_on(:start_upstream), do: [:next]
-  defp walks_on(:demote), do: [:next]
-  defp walks_on(:pass_over), do: [:next]
-  defp walks_on(:drop_candidate), do: [:next]
-  defp walks_on(:walk_on), do: [:next]
-  defp walks_on(:retry_passed_over), do: [:next]
-  defp walks_on(:claim_peer), do: [:next]
-  defp walks_on({:follow, :policy_retry}), do: [:next]
-  defp walks_on({:fallback_ended, _recorded, :walk_on}), do: [:next]
+  defp walks_on(:start_upstream), do: [{:candidate, :next}]
+  defp walks_on(:demote), do: [{:candidate, :next}]
+  defp walks_on(:pass_over), do: [{:candidate, :next}]
+  defp walks_on(:drop_candidate), do: [{:candidate, :next}]
+  defp walks_on(:walk_on), do: [{:candidate, :next}]
+  defp walks_on(:retry_passed_over), do: [{:candidate, :next}]
+  defp walks_on(:claim_peer), do: [{:candidate, :next}]
+  defp walks_on({:follow, :policy_retry}), do: [{:candidate, :next}]
+  defp walks_on({:fallback_ended, _recorded, :walk_on}), do: [{:candidate, :next}]
   defp walks_on(_command), do: []
 
   # Commands after which the shell returns a held original answer.
-  defp returns_original({:return_original, _reason}), do: [:original_held]
-  defp returns_original({:alternate_failed, _explained}), do: [:original_held]
-  defp returns_original(:alternate_null), do: [:original_held]
+  defp returns_original({:return_original, _reason}), do: [{:follow_up, :original_held}]
+  defp returns_original({:alternate_failed, _explained}), do: [{:follow_up, :original_held}]
+  defp returns_original(:alternate_null), do: [{:follow_up, :original_held}]
   defp returns_original(_command), do: []
 
   defp closed(:caller_abandoned), do: [{:close, :caller_abandoned}]
