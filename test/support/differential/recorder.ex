@@ -30,7 +30,8 @@ defmodule Lasso.Test.Differential.Recorder do
   @instance {Lasso.Providers.InstanceId, :derive, 3}
 
   # The writes an operator reads from the Prometheus exporter. A gauge is a periodic snapshot
-  # and a histogram observation a clock reading, so only their names and labels are kept.
+  # and a histogram observation a clock reading, so a counter keeps its name, labels and
+  # increment and a histogram its name and labels.
   @metrics [
     {Lasso.Observability.PrometheusMetrics, :counter, 3},
     {Lasso.Observability.PrometheusMetrics, :histogram, 3}
@@ -278,11 +279,26 @@ defmodule Lasso.Test.Differential.Recorder do
     {:noreply, %{s | derivations: derivations, names: Encode.instance(s.names, instance, config)}}
   end
 
+  # A counter is written only when its increment is positive.
   def handle_info(
-        {:trace, _pid, :call, {Lasso.Observability.PrometheusMetrics, kind, [name, labels | _]}},
+        {:trace, _pid, :call, {Lasso.Observability.PrometheusMetrics, :counter, [_, _, 0]}},
         s
       ),
-      do: {:noreply, operator(s, {kind, name, labels})}
+      do: {:noreply, s}
+
+  def handle_info(
+        {:trace, _pid, :call,
+         {Lasso.Observability.PrometheusMetrics, :counter, [name, labels, increment]}},
+        s
+      ),
+      do: {:noreply, operator(s, {:counter, name, labels, increment})}
+
+  def handle_info(
+        {:trace, _pid, :call,
+         {Lasso.Observability.PrometheusMetrics, :histogram, [name, labels, _ms]}},
+        s
+      ),
+      do: {:noreply, operator(s, {:histogram, name, labels})}
 
   def handle_info({:trace, _pid, :call, {Logger, :__do_log__, [level, message, _, _]}}, s),
     do: {:noreply, operator(s, {:log, level, message})}

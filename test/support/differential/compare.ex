@@ -32,13 +32,16 @@ defmodule Lasso.Test.Differential.Compare do
     "Lasso.Test.Harness.RequestSamplingTest test a claim peer's answer is served though the writes after it cross the deadline" =>
       {"ruling 1",
        [
-         {"eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"], [:received]}
+         {"eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"],
+          [:received]},
+         {nil, nil, [:operator]}
        ]},
     "Lasso.Test.Harness.RequestSamplingTest test a head-policy answer is served though the writes after it cross the deadline" =>
       {"ruling 1",
        [{"eth_getBlockByNumber", ["latest", false], [:received]}, {nil, nil, [:operator]}]},
     "Lasso.Harness.MissingBlockRecoveryTest test an alternate's block is judged though the writes after it cross the deadline" =>
-      {"ruling 1", [{"eth_getBlockByNumber", ["0x2712", false], [:received]}]}
+      {"ruling 1",
+       [{"eth_getBlockByNumber", ["0x2712", false], [:received]}, {nil, nil, [:operator]}]}
   }
 
   def main(args) do

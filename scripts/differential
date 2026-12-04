@@ -74,7 +74,8 @@ run() {
   mkdir -p "$(dirname "$trace")"
   trace="$(cd "$(dirname "$trace")" && pwd -P)/$(basename "$trace")"
   local scratch
-  scratch="$(pwd -P)/$root/run-$$"
+  # One fixed scratch path, so a log line naming a profile file reads the same in every run.
+  scratch="$(pwd -P)/$root/run"
   rm -rf "$scratch"
   mkdir -p "$scratch/profiles"
   cp test/support/profiles/*.yml "$scratch/profiles/"
