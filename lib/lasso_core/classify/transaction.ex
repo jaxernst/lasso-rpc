@@ -183,7 +183,7 @@ defmodule LassoCore.Classify.Transaction do
   defp matching_rule(message) do
     case :lists.search(&rule_matches?(message, &1), @rules) do
       {:value, rule} -> rule
-      false -> nil
+      false -> false
     end
   end
 
