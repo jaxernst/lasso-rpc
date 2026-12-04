@@ -5,8 +5,8 @@ defmodule Lasso.RPC.RequestOptions.BuilderTest do
   alias Lasso.RPC.RequestOptions.Builder
 
   test "an explicit null JSON-RPC id remains distinguishable from an omitted id" do
-    omitted = Builder.from_map(%{}, "eth_blockNumber")
-    explicit_null = Builder.from_map(%{}, "eth_blockNumber", jsonrpc_id: nil)
+    omitted = Builder.from_conn(conn(), "eth_blockNumber")
+    explicit_null = Builder.from_conn(conn(), "eth_blockNumber", jsonrpc_id: nil)
 
     refute omitted.jsonrpc_id_present?
     assert omitted.jsonrpc_id == nil
@@ -26,9 +26,9 @@ defmodule Lasso.RPC.RequestOptions.BuilderTest do
   end
 
   test "request origin defaults to client and accepts explicit system ownership" do
-    assert Builder.from_map(%{}, "eth_blockNumber").request_origin == :client
+    assert Builder.from_conn(conn(), "eth_blockNumber").request_origin == :client
 
-    assert Builder.from_map(%{}, "eth_blockNumber", request_origin: :system).request_origin ==
+    assert Builder.from_conn(conn(), "eth_blockNumber", request_origin: :system).request_origin ==
              :system
 
     assert {:error, _reason} =
@@ -70,5 +70,11 @@ defmodule Lasso.RPC.RequestOptions.BuilderTest do
 
     assert options.provider_override == "header-provider"
     assert options.transport == :ws
+  end
+
+  defp conn do
+    Plug.Test.conn(:post, "/rpc/profile/public/1", "")
+    |> Plug.Conn.assign(:profile_id, "public")
+    |> Map.put(:params, %{})
   end
 end

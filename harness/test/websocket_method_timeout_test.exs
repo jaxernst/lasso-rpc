@@ -1,7 +1,7 @@
 defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
   use ExUnit.Case, async: false
   alias Lasso.Config.MethodPolicy
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-websocket-7"]
 
@@ -76,6 +76,37 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
         Rpc.close!(wire)
       end
     end)
+  end
+
+  test "a request's terminal telemetry names the transport it arrived on" do
+    journey(fn tenant, fleet ->
+      Fleet.script(fleet, @short_method, [], {:answer, "0x10"})
+      requests = Settle.listen([:lasso, :rpc, :request, :terminal])
+      params = ["0x1", "latest"]
+
+      assert %{body: %{"result" => "0x10"}} = Rpc.call(tenant, @short_method, params)
+      assert ingress(requests, tenant) == :http
+
+      wire = ws_wire(tenant)
+
+      try do
+        Rpc.send!(wire, @short_method, params, 1)
+        assert %{"id" => 1, "result" => "0x10"} = frame(wire)
+        assert ingress(requests, tenant) == :ws
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  defp ingress(requests, tenant) do
+    {_, _, request} =
+      Settle.event(requests, fn meta ->
+        meta.profile == tenant.profile and meta.method == @short_method and
+          meta.request_origin == :client
+      end)
+
+    request.ingress_transport
   end
 
   defp journey(fun) do

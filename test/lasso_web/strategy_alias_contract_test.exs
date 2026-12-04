@@ -37,8 +37,11 @@ defmodule LassoWeb.StrategyAliasContractTest do
       assert Helpers.normalize_strategy_token(token) == :balanced_fast
     end
 
-    assert %{strategy: :balanced_fast} =
-             Builder.from_map(%{"strategy" => "latency_weighted"}, "eth_call")
+    conn =
+      Plug.Test.conn(:post, "/rpc/profile/public/1", "")
+      |> Map.put(:params, %{"strategy" => "latency_weighted"})
+
+    assert %{strategy: :balanced_fast} = Builder.from_conn(conn, "eth_call")
   end
 
   test "every source that names balanced-fast also accepts latency-weighted" do

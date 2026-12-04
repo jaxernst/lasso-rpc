@@ -1,6 +1,6 @@
 defmodule Lasso.RPC.RequestOptions.Builder do
   @moduledoc """
-  Builds %Lasso.RPC.RequestOptions{} from request context (Plug.Conn or overrides),
+  Builds %Lasso.RPC.RequestOptions{} for an HTTP request from its Plug.Conn and overrides,
   applying precedence and method-specific policies.
 
   Precedence (highest → lowest):
@@ -54,6 +54,7 @@ defmodule Lasso.RPC.RequestOptions.Builder do
         strategy: strategy,
         provider_override: provider_override,
         transport: transport,
+        ingress_transport: :http,
         failover_on_override: overrides[:failover_on_override] || false,
         timeout_ms: overrides[:timeout_ms] || MethodPolicy.timeout_for(method),
         request_id: overrides[:request_id] || Logger.metadata()[:request_id],
@@ -61,59 +62,6 @@ defmodule Lasso.RPC.RequestOptions.Builder do
         jsonrpc_id_present?: jsonrpc_id_present?(overrides),
         request_origin: overrides[:request_origin] || :client,
         plug_start_time: RequestTimingPlug.get_start_time(conn)
-      },
-      overrides[:request_context],
-      method
-    )
-  end
-
-  @doc """
-  Builds RequestOptions from a plain map for non-HTTP contexts.
-
-  Useful for CLI tools, internal services, or tests that don't have a Plug.Conn.
-
-  ## Options (precedence: overrides > params > defaults)
-  - `:strategy` - Strategy atom (:load_balanced, :fastest, :balanced_fast, :priority)
-  - `:provider_override` / `:provider_id` - Force specific provider
-  - `:transport` - Transport preference (:http, :ws, :both)
-  - `:failover_on_override` - Retry on other providers if override fails (default: false)
-  - `:timeout_ms` - Total request-envelope timeout (default: method-specific)
-  - `:request_id` - Request tracing ID
-  - `:request_context` - RequestContext for observability
-
-  Raises `ArgumentError` if constructed options are invalid for the given method.
-
-  ## Examples
-
-      iex> from_map(%{"strategy" => "fastest", "transport" => "ws"}, "eth_subscribe")
-      %RequestOptions{strategy: :fastest, transport: :ws, ...}
-
-      iex> from_map(%{}, "eth_blockNumber", strategy: :priority, timeout_ms: 5000)
-      %RequestOptions{strategy: :priority, timeout_ms: 5000, ...}
-
-  """
-  @spec from_map(map(), String.t(), override_opts) :: RequestOptions.t()
-  def from_map(params, method, overrides \\ [])
-      when is_map(params) and is_binary(method) do
-    profile = overrides[:profile] || params["profile"] || ProfileValidator.default_profile()
-    strategy = resolve_strategy_from_map(params, overrides)
-    provider_override = resolve_provider_from_map(params, overrides)
-
-    transport =
-      resolve_transport(method, resolve_transport_preference_from_map(params, overrides))
-
-    build_and_validate(
-      %RequestOptions{
-        profile: profile,
-        strategy: strategy,
-        provider_override: provider_override,
-        transport: transport,
-        failover_on_override: overrides[:failover_on_override] || false,
-        timeout_ms: overrides[:timeout_ms] || MethodPolicy.timeout_for(method),
-        request_id: overrides[:request_id],
-        jsonrpc_id: overrides[:jsonrpc_id],
-        jsonrpc_id_present?: jsonrpc_id_present?(overrides),
-        request_origin: overrides[:request_origin] || :client
       },
       overrides[:request_context],
       method
@@ -137,12 +85,6 @@ defmodule Lasso.RPC.RequestOptions.Builder do
       StrategyRegistry.default_strategy()
   end
 
-  defp resolve_strategy_from_map(params, overrides) do
-    overrides[:strategy] ||
-      parse_strategy(params["strategy"]) ||
-      StrategyRegistry.default_strategy()
-  end
-
   # Provider resolution
 
   defp resolve_provider_from_conn(conn, overrides) do
@@ -155,11 +97,6 @@ defmodule Lasso.RPC.RequestOptions.Builder do
     end
   end
 
-  defp resolve_provider_from_map(params, overrides) do
-    overrides[:provider_override] || params["provider_override"] || params["provider_id"] ||
-      params["provider"]
-  end
-
   # Transport resolution
 
   defp resolve_transport_preference_from_conn(conn, overrides) do
@@ -169,10 +106,6 @@ defmodule Lasso.RPC.RequestOptions.Builder do
       parse_transport(header(conn, "x-lasso-transport")) ||
         parse_transport(conn.params["transport"])
     end
-  end
-
-  defp resolve_transport_preference_from_map(params, overrides) do
-    overrides[:transport] || parse_transport(params["transport"])
   end
 
   defp resolve_transport(method, preference) do
