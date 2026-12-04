@@ -141,7 +141,10 @@ defmodule Lasso.RPC.RequestContext do
   def replace_lease(%{leases: leases} = ctx, previous, answer, reason),
     do: perform_leases(ctx, Leases.replace(leases, lease(previous), lease(answer), reason))
 
-  @doc "Hands off the answer's capacity lease and releases every lease the request still holds."
+  @doc """
+  Hands off the answer's capacity lease. Releases nothing: every other lease must already be
+  released or replaced on the request's own paths.
+  """
   @spec finish_leases(t(), term()) :: t()
   def finish_leases(%{leases: leases} = ctx, answer),
     do: %{ctx | leases: Leases.finish(leases, lease(answer))}
