@@ -390,7 +390,7 @@ defmodule LassoCore.Classify do
   @doc false
   @spec categorize_with_path(integer(), String.t() | nil, binary() | map() | nil) ::
           {atom(), atom()}
-  def categorize_with_path(code, message, data \\ nil) do
+  def categorize_with_path(code, message, data) do
     {category, path, _claim} = categorize_with_claim(code, message, data)
     {category, path}
   end
@@ -404,8 +404,6 @@ defmodule LassoCore.Classify do
   """
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
-  def categorize_with_claim(code, message, data \\ nil)
-
   def categorize_with_claim(code, message, data) when is_binary(data) do
     if revert_data?(data),
       do: {:execution_revert, :data_selector, :unknown},
@@ -670,13 +668,6 @@ defmodule LassoCore.Classify do
   def retriable_for_category?(:chain_error), do: true
   def retriable_for_category?(:timeout), do: true
   def retriable_for_category?(:provider_error), do: true
-  def retriable_for_category?(:invalid_request), do: false
-  def retriable_for_category?(:invalid_params), do: false
-  def retriable_for_category?(:parse_error), do: false
-  def retriable_for_category?(:user_error), do: false
-  def retriable_for_category?(:client_error), do: false
-  def retriable_for_category?(:execution_revert), do: false
-  def retriable_for_category?(:unclassified_server_error), do: false
   def retriable_for_category?(_category), do: false
 
   # ===========================================================================
