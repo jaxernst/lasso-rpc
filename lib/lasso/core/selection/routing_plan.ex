@@ -13,7 +13,7 @@ defmodule Lasso.RPC.RoutingPlan do
   defstruct @enforce_keys ++ [routing: nil, route: nil]
 
   alias Lasso.Config.ChainConfig.Routing
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.Capabilities
 
   @type provider :: %{
@@ -55,7 +55,7 @@ defmodule Lasso.RPC.RoutingPlan do
   def for_request(%__MODULE__{routing: nil} = plan, _method, _class), do: plan
 
   def for_request(%__MODULE__{} = plan, method, class) when is_binary(method) do
-    class = class || elem(MethodRegistry.classify(method), 0)
+    class = class || elem(MethodKind.classify(method), 0)
 
     case Routing.route(plan.routing, method, class) do
       nil ->

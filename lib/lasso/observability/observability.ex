@@ -13,7 +13,7 @@ defmodule Lasso.RPC.Observability do
     {{safety, source}, attempts, refusals, retries} =
       case ctx.request do
         nil ->
-          {Lasso.RPC.MethodRegistry.classify(ctx.method, ctx.params), [], [], 0}
+          {LassoCore.MethodKind.classify(ctx.method, ctx.params), [], [], 0}
 
         %{budget: budget} = request ->
           {{budget.execution_safety, budget.classified_by}, request.attempted_channels,

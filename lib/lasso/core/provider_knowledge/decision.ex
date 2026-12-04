@@ -387,7 +387,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Decision do
       resource in [:blocks, :state, :logs, :receipts, :proofs, :traces] and
       partition in Lasso.RPC.RoutingEvidence.Workload.partitions() and
       is_integer(omitted) and omitted >= 0 and
-      method in Lasso.RPC.MethodRegistry.all_methods() and
+      method in LassoCore.MethodKind.all_methods() and
       Enum.all?(hints, &valid_hint?/1) and is_map(Map.get(d, :orders))
   end
 

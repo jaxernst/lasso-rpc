@@ -12,7 +12,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
   Unknown/non-standard methods are allowed through (fail-open).
   """
 
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.AdapterHelpers
 
   @default_unsupported_categories [:local_only]
@@ -64,7 +64,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
   """
   @spec supports_method?(String.t(), map() | nil) :: :ok | {:error, :method_unsupported}
   def supports_method?(method, capabilities) when is_binary(method) do
-    supports_method?(method, MethodRegistry.method_category(method), capabilities)
+    supports_method?(method, MethodKind.method_category(method), capabilities)
   end
 
   @doc false
@@ -250,7 +250,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
       raise "Provider #{inspect(provider_id)}: unsupported_categories must be a list."
     end
 
-    valid_categories = Map.keys(MethodRegistry.categories())
+    valid_categories = Map.keys(MethodKind.categories())
 
     Enum.each(categories, fn cat ->
       if cat not in valid_categories do

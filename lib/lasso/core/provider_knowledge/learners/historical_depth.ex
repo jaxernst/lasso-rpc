@@ -395,7 +395,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     is_binary(subject) and byte_size(subject) in 1..128 and
       partition in Lasso.RPC.RoutingEvidence.Workload.partitions() and
       resource in Lasso.RPC.RequestAnalysis.resources() and
-      (is_nil(method) or method in Lasso.RPC.MethodRegistry.all_methods()) and
+      (is_nil(method) or method in LassoCore.MethodKind.all_methods()) and
       is_integer(state.epoch) and state.epoch >= 0 and
       (is_nil(state.observed_at_ms) or
          (is_integer(state.observed_at_ms) and state.observed_at_ms >= 0)) and

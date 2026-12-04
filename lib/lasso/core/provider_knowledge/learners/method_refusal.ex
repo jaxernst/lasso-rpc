@@ -2,13 +2,14 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   @moduledoc "Request-supported method refusal and bounded credential-wide exhaustion."
   @behaviour Lasso.RPC.ProviderKnowledge.Learner
 
-  alias Lasso.RPC.{BoundedIdentifier, MethodRegistry}
+  alias Lasso.RPC.BoundedIdentifier
+  alias LassoCore.MethodKind
   alias Lasso.RPC.ProviderKnowledge.Evidence
   alias Lasso.RPC.ProviderKnowledge.Stats.DecayedCounter
   alias Lasso.RPC.RoutingEvidence.Workload
 
   @version 2
-  @methods MethodRegistry.all_methods()
+  @methods MethodKind.all_methods()
   @quota_version 3
   @metered_methods @methods -- ["eth_chainId", "net_version", "web3_clientVersion"]
   @unregistered_limit 64

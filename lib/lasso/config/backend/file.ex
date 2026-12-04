@@ -42,7 +42,7 @@ defmodule Lasso.Config.Backend.File do
   require Logger
 
   alias Lasso.Config.{ChainConfig, FileSchema, ObservationConfig, ProfileId}
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
   alias Lasso.RPC.Providers.Capabilities
 
   @type state :: %{
@@ -431,7 +431,7 @@ defmodule Lasso.Config.Backend.File do
         Map.put(
           map,
           key,
-          Enum.map(list, &parse_category!(&1, Map.keys(MethodRegistry.categories())))
+          Enum.map(list, &parse_category!(&1, Map.keys(MethodKind.categories())))
         )
 
       _ ->

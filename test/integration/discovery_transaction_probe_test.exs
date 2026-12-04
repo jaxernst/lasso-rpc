@@ -4,7 +4,7 @@ defmodule Lasso.Discovery.TransactionProbeTest do
   @moduletag :integration
 
   alias Lasso.Discovery.{Formatter, Probes.MethodSupport}
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
 
   defmodule Upstream do
     import Plug.Conn
@@ -99,15 +99,15 @@ defmodule Lasso.Discovery.TransactionProbeTest do
     assert raw_tx.duration_ms == 0
 
     unverifiable_sends =
-      Enum.filter(MethodRegistry.category_methods(:mempool), &MethodRegistry.unverifiable?/1)
+      Enum.filter(MethodKind.category_methods(:mempool), &MethodKind.unverifiable?/1)
 
     assert MethodSupport.count_by_status(results).unverifiable == length(unverifiable_sends)
 
     assert %{status: :unverifiable} =
              MethodSupport.probe_http_method(url, "eth_sendTransaction", 2_000)
 
-    assert MethodRegistry.unverifiable?("eth_sendRawTransaction")
-    assert MethodRegistry.unverifiable?("eth_sendTransaction")
+    assert MethodKind.unverifiable?("eth_sendRawTransaction")
+    assert MethodKind.unverifiable?("eth_sendTransaction")
 
     received = drain_methods([])
     assert "eth_blockNumber" in received

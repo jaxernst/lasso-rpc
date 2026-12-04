@@ -10,8 +10,8 @@ defmodule Lasso.RPC.ExecutionEnvelope do
   the core sees as a list.
   """
 
-  alias Lasso.RPC.{BudgetView, MethodRegistry}
-  alias LassoCore.Budget
+  alias Lasso.RPC.BudgetView
+  alias LassoCore.{Budget, MethodKind}
 
   @type execution_safety :: Budget.execution_safety()
 
@@ -92,11 +92,11 @@ defmodule Lasso.RPC.ExecutionEnvelope do
       end
 
     nonce = Base.url_encode64(:erlang.term_to_binary(make_ref()), padding: false)
-    Budget.new(timeout_ms, MethodRegistry.classify(method, params), deadline, nonce)
+    Budget.new(timeout_ms, MethodKind.classify(method, params), deadline, nonce)
   end
 
   @spec classify(String.t()) :: execution_safety()
-  def classify(method), do: method |> MethodRegistry.classify() |> elem(0)
+  def classify(method), do: method |> MethodKind.classify() |> elem(0)
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
   def remaining_ms(%__MODULE__{} = envelope, now_us \\ System.monotonic_time(:microsecond)),

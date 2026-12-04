@@ -6,7 +6,7 @@ defmodule Lasso.RPC.RoutingEvidence.Workload do
   within the same family and never qualify client routing.
   """
 
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
 
   @families [:basic, :state, :logs, :trace, :transaction, :subscription]
   @client_partitions [
@@ -80,7 +80,7 @@ defmodule Lasso.RPC.RoutingEvidence.Workload do
   def family(method) when method in ["eth_getBalance", "eth_getCode"], do: :state
 
   def family(method) do
-    case MethodRegistry.method_category(method) do
+    case MethodKind.method_category(method) do
       category when category in [:core, :network, :node_admin, :eip1559, :eip4844] -> :basic
       category when category in [:state, :extended_reads] -> :state
       :filters -> :logs
