@@ -3,11 +3,13 @@
 The pure request core behaves exactly as the merge base with `main`, except where an entry
 below has been approved. Each entry says what the base does, what the branch does, who can
 see the difference, why, and the test that pins it. Until an entry is approved, the branch
-keeps the base behaviour at that place and the pin asserts the base behaviour. An approved
-entry that harness traffic reaches becomes one named expectation in the trace differential's
-comparator (`@ruled` and `@repeated_release` in `test/support/differential/compare.ex`), no
-wider than the entry: the difference it names must appear, and no other may; an entry that no
-harness path can reach needs none.
+keeps the base behaviour at that place and the pin asserts the base behaviour.
+
+The branch was compared with the base over the harness tests on what a client receives, what
+each upstream is sent and the metrics and logs an operator reads. An approved entry that
+changes any of those in harness traffic is listed there, no wider than the entry: the
+difference it names must appear. Every other difference also appears between two runs of the
+base.
 
 Line numbers refer to the merge base. Paths without a directory are under
 `lib/lasso/core/request/`.
@@ -18,7 +20,7 @@ Status: approved.
 
 **Scope.** One read in one place. `do_handle_owner_outcome` (`request_pipeline.ex:1518-1553`)
 reaches the `{:ok, result}` arm of the head-policy decision after head qualification
-(`HeadPolicy.accept`, writer 4 in the [outcome writer order](../pure-request/README.md#outcome-writer-order))
+(`HeadPolicy.accept`)
 and after every writer through the census at 1175 and the missing-block capture. When the
 request has a head policy (local or global), a missing-answer recovery in progress or a claim
 peer running (`require_open?`, 1534-1536), the arm calls `request_open`: the caller's liveness,
@@ -41,7 +43,7 @@ audit as `:local_terminal`.
 **Branch.** The accepted answer goes to `serve_success` exactly as an answer that arrived with
 time left: the recovery clauses at 1937-1958, then `handle_success`.
 
-Each row as the trace differential recorded it on its pin, base then branch. A served answer's
+Each row as recorded on its pin, base then branch. A served answer's
 lease is handed to the caller and released as `:sent` after the write.
 
 | Path | Answer | Terminal and credited route | Releases | Recorded decision |
@@ -59,7 +61,7 @@ alternate changes only how its answer is released and the decision it records.
 again. Every write before the arm, which has already run when the check is made: the breaker
 report, the probe request, the attempt projection, the knowledge, shadow and learning
 observations, the census at 1175 and the missing-block capture. Circuit and health state follow
-those writes, so they do not change either. The trace differential found no difference outside
+those writes, so they do not change either. The comparison found no visible difference outside
 each pin's own request.
 
 **Why.** The deadline bounds the caller's wait for an upstream. Time Lasso spends on its own
@@ -67,9 +69,10 @@ writes after the answer arrived is not the upstream's, and ordinary successes ar
 served this way.
 
 **Pins.** Each slows the census writer for the accepted answer past a 600 ms deadline and
-asserts the branch column. They fail on base, and the trace differential expects exactly that:
-`@ruled` in `test/support/differential/compare.ex` names each pin's request and the fields and
-ledger streams in which it differs from base, and every one of them must differ.
+asserts the branch column. They fail on base. In the comparison, the head policy, claim peer and
+recovery alternate pins differ from base in what the client receives and in the request's
+duration, outcome and failover metrics, and in nothing else; the null alternate's pin changes
+nothing a client, upstream or operator sees.
 
 | Path | Test |
 |---|---|
@@ -127,15 +130,14 @@ say what was sent; wording does not.
 their shared fact and asserts code, `reason/1`, kept route and `retriable?`:
 `{-32004, :other, true, true}` and `{-32005, :capacity, false, false}`.
 
-Numbers 3 and 4 are [laws of the core](../pure-request/README.md#laws-of-the-core): properties no
+Numbers 3 and 4 are laws of the core, checked by `test/lasso_core/laws_test.exs`: properties no
 client or upstream can see differ from base.
 
 ## 5. Silence through an attempt's allotted window is one ending
 
 Status: approved, on `main` as 549f3e034 and merged here, so the base itself answers the
 deadline whichever timer is handled first. Which of them stops the request task still decides
-whether that task releases its lease, so the differential keeps its silent-upstream order: a
-transport inside an attempt owner's worker waits for the owner's cutoff.
+whether that task releases its lease, which no client, upstream or operator sees.
 
 **Scope.** The stock HTTP adapter's own timer for an attempt, and the answer a replay-safe
 request gives when its last allowed send ends that way. Probes, config validation and
@@ -235,7 +237,7 @@ the branch does not.
 
 **Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that both spellings negate and
 that the same clause without the contraction is still quota exhaustion. No harness test sends
-such a message, so the trace differential needs no exception.
+such a message, so the comparison lists nothing for it.
 
 ## 7. The classified part of a message is its first 4,096 bytes
 
@@ -271,11 +273,10 @@ answer no longer depends on the runtime's Unicode version.
 **Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that the quota phrase after 1,400
 combining sequences is not read and one after 1,300 is, that the cut falls back to a whole code
 point, and that stray continuation bytes at the cut are kept while an unfinished sequence is
-dropped. In the trace differential, the second ambiguous failure of "signed envelope methods
-stay in the transaction set and ambiguous responses end indeterminate"
-(`harness/test/send_policy_test.exs`, 10,000 copies of `ambiguous λ `) differs from base in
-that fingerprint alone, in the stream of the process that classified it (`@ruled` in
-`test/support/differential/compare.ex`).
+dropped. The harness reaches the cut in "signed envelope methods stay in the transaction set
+and ambiguous responses end indeterminate" (`harness/test/send_policy_test.exs`, 10,000 copies
+of `ambiguous λ `), where only the classification's fingerprint differs, so the comparison
+lists nothing for it.
 
 ## 8. A locally settled claim's original is released once
 
@@ -305,16 +306,7 @@ request path that changes nothing.
 **Pins.** The scenario "a claim audit whose decision writer is slowed past the deadline"
 (`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
 the deadline, so the audit settles as a local terminal before any peer is tried and the last
-error is still the original. In that scenario only, the trace differential drops one
-replacement release of each lease base released as a local terminal (`@repeated_release` in
-`test/support/differential/compare.ex`) and requires base to have shown it there, so the branch
-must release the original exactly once and keep every other release; every other session is
-compared with base's releases as they are. `test/lasso_core/laws_test.exs` asserts that every
+error is still the original. The repeated release is not something a client, upstream or
+operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` asserts that every
 discard yields its release, a repeated one included, except a replacement through
 `replace_settled/4` of a lease first released as a local terminal.
-
-## Kept with a fresh sample
-
-These places read the clock, the caller's liveness or live configuration after effects. The
-branch keeps the base behaviour by giving the core an event after those effects. The
-[sampling table](../pure-request/README.md#sampling-table) lists every place.
