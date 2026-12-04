@@ -704,8 +704,6 @@ defmodule Lasso.RPC.RequestPipeline do
     walk({:breaker, :unidentified}, walk)
   end
 
-  # The identity check and the reservation's reads are free of effects, so the reservation's
-  # are read even for a channel the check rejects.
   defp perform(:check_identity, %{channel: channel, ctx: ctx} = walk) do
     case check_chain_identity(channel, ctx) do
       :ok -> walk({:identity, :ok}, walk)
