@@ -168,7 +168,12 @@ defmodule LassoCore.SecondShellTest do
   end
 
   test "an observation that does not answer the command the request waits on is refused" do
-    request = Request.new(Budget.new(@timeout_ms, {:replay_safe, :registry}, :none, "nonce"))
+    request =
+      Request.new(
+        Budget.new(@timeout_ms, {:replay_safe, :registry}, :none, "nonce"),
+        "eth_getBalance",
+        :unpinned
+      )
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
       Request.step(request, {:activated, :ok})
@@ -179,7 +184,7 @@ defmodule LassoCore.SecondShellTest do
     end
 
     {request, [:initialize_head, :capture_route]} =
-      Request.step(request, {:method, :allowed, "eth_getBalance"})
+      Request.step(request, {:method, :allowed})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
       Request.step(request, {:next, :ok})
@@ -369,7 +374,7 @@ defmodule LassoCore.SecondShellTest do
 
     shell = %{
       fleet: fleet,
-      request: Request.new(budget),
+      request: Request.new(budget, "eth_getBalance", :unpinned),
       finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
@@ -394,7 +399,7 @@ defmodule LassoCore.SecondShellTest do
       handed_off: []
     }
 
-    observe(shell, {:method, :allowed, "eth_getBalance"})
+    observe(shell, {:method, :allowed})
   end
 
   defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
@@ -414,7 +419,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :capture_route), do: observe(shell, {:route_captured, openness(shell)})
   defp perform(shell, :prepare_payload), do: observe(shell, {:payload, :ok, openness(shell)})
-  defp perform(shell, :check_override), do: observe(shell, {:override, :ok, :unpinned})
+  defp perform(shell, :check_override), do: observe(shell, {:override, :ok})
 
   defp perform(shell, :check_declared), do: observe(shell, {:declared, :serves})
 

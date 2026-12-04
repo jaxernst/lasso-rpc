@@ -111,9 +111,9 @@ defmodule LassoCore.Request do
   @typedoc "What the walk does after a reservation was refused."
   @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
 
-  @doc "A request that has attempted nothing yet."
-  @spec new(Budget.t()) :: t()
-  def new(budget) do
+  @doc "A request for `method` that has attempted nothing yet; `pin` says whether it names its provider."
+  @spec new(Budget.t(), String.t(), pin()) :: t()
+  def new(budget, method, pin) do
     %{
       budget: budget,
       attempted_instance_transports: %{},
@@ -129,10 +129,10 @@ defmodule LassoCore.Request do
       terminal_reason: nil,
       request_dispatch_certainty: :not_dispatched,
       bypass_observed_limits: false,
-      pin: :unpinned,
+      pin: pin,
       recovering: false,
-      transaction: :none,
-      log_read: false,
+      transaction: transaction(method),
+      log_read: log_read(method),
       attempt: :none,
       awaiting: :start
     }
@@ -340,12 +340,11 @@ defmodule LassoCore.Request do
   checked, each read only while the request is still open and the reads before it allow.
   """
   @type admission ::
-          {:method, :allowed, String.t()}
-          | {:method, :disallowed}
+          {:method, :allowed | :disallowed}
           | {:route_captured, openness()}
           | {:payload, :ok, openness()}
           | {:payload, :invalid}
-          | {:override, :ok, pin()}
+          | {:override, :ok}
           | {:override, :missing, pin_scope()}
           | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
@@ -573,10 +572,7 @@ defmodule LassoCore.Request do
   end
 
   # Admit: the method, preparation, declarations, a local answer and selection.
-  defp advance(request, {:method, :allowed, method}),
-    do:
-      {%{request | transaction: transaction(method), log_read: log_read(method)},
-       [:initialize_head, :capture_route]}
+  defp advance(request, {:method, :allowed}), do: {request, [:initialize_head, :capture_route]}
 
   defp advance(request, {:method, :disallowed}), do: {request, [:refuse_method]}
 
@@ -585,7 +581,7 @@ defmodule LassoCore.Request do
   defp advance(request, {:payload, :ok, :ok}), do: {request, [:check_override]}
   defp advance(request, {:payload, :ok, closed}), do: {request, closed(closed)}
   defp advance(request, {:payload, :invalid}), do: {request, [:refuse_payload]}
-  defp advance(request, {:override, :ok, pin}), do: {%{request | pin: pin}, [:check_declared]}
+  defp advance(request, {:override, :ok}), do: {request, [:check_declared]}
 
   defp advance(request, {:override, :missing, scope}),
     do: {request, [{:refuse_pin, pin_refusal(scope)}]}

@@ -211,14 +211,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp run([command | commands], walk), do: run(commands, effect(command, walk))
 
   defp observe_method(method),
-    do:
-      if(MethodConstraints.disallowed?(method),
-        do: {:method, :disallowed},
-        else: {:method, :allowed, method}
-      )
-
-  defp pin(%RequestOptions{provider_override: nil}), do: :unpinned
-  defp pin(%RequestOptions{}), do: :pinned
+    do: {:method, if(MethodConstraints.disallowed?(method), do: :disallowed, else: :allowed)}
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
@@ -530,7 +523,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp perform(:check_override, %{ctx: %{opts: opts} = ctx} = walk) do
     case provider_override(opts, ctx) do
       :ok ->
-        walk({:override, :ok, pin(opts)}, walk)
+        walk({:override, :ok}, walk)
 
       :missing ->
         scope = pin_scope(ctx.routing_capture, opts.provider_override)
