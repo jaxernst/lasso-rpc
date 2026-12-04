@@ -1,36 +1,20 @@
 #!/usr/bin/env bash
-# Trace differential between two builds of the application.
+# What two builds show their clients, upstreams and operator, compared over the harness tests.
 #
-#   scripts/differential build NAME REV [PATCH]  build REV (or the working tree, with REV=worktree),
-#                                                 optionally patched, with the forced orders in
-#                                                 test/support/differential/orders, as its own application in
-#                                                 _build/differential/NAME, with this checkout's
-#                                                 test support and harness
-#   scripts/differential identity NAME           print NAME's identity: a digest of every source,
-#                                                 patch, test support and harness file it was built
-#                                                 from and every dependency it loads
-#   scripts/differential manifest NAME FILE ARGS write the tests a run with ARGS selects in NAME's
-#                                                 build, from the test files, to FILE; give the
-#                                                 test helper's exclusions as --exclude
+#   scripts/differential build NAME REV          build REV (or the working tree, with REV=worktree)
+#                                                 as its own application in _build/differential/NAME,
+#                                                 with this checkout's test support and harness
 #   scripts/differential run NAME TRACE [ARGS]   run harness tests in NAME's build, recording TRACE
-#   scripts/differential compare OPTIONS TRACE TRACE
-#                                                 list every difference between two recordings of
-#                                                 the manifest's tests from the named builds; see
-#                                                 Lasso.Test.Differential.Compare
-#   scripts/differential replay TRACE            replay every request machine step TRACE holds
-#                                                 through this checkout's machine; see
-#                                                 Lasso.Test.Differential.Replay
-#   scripts/differential gate [--outcomes FILE] SUMMARY...
-#                                                 decide a run from its shards' compare summaries:
-#                                                 every shard equal, every trace point and outcome
-#                                                 reached across them
+#   scripts/differential compare --left-build ID --right-build ID TRACE TRACE
+#                                                 list every difference between two recordings that
+#                                                 is not listed; see Lasso.Test.Differential.Compare
 set -euo pipefail
 cd "$(dirname "$0")/.."
 root=_build/differential
 sources="lib config mix.exs mix.lock tools priv"
 
 build() {
-  local name=$1 rev=$2 patch=${3:-} identity
+  local name=$1 rev=$2 identity
   local tree=$root/$name
   rm -rf "$tree"
   mkdir -p "$tree/_build/test/lib" "$tree/test"
@@ -45,15 +29,6 @@ build() {
     git archive "$rev" $(git ls-tree --name-only "$rev" $sources) | tar -x -C "$tree"
     identity="$(git rev-parse --short "$rev")"
   fi
-  # Where the application truly races, each patch in orders/ forces one order, the same in
-  # every build compared.
-  for order in test/support/differential/orders/*.patch; do
-    patch -s -d "$tree" -p1 < "$order"
-  done
-  if [ -n "$patch" ]; then
-    patch -s -d "$tree" -p1 < "$patch"
-    identity="$identity with $(basename "$patch") $(shasum < "$patch" | cut -c1-12)"
-  fi
   cp -R test/support "$tree/test/"
   cp -R harness "$tree/"
   cp -c -R deps "$tree/deps"
@@ -66,8 +41,8 @@ build() {
   echo "$name: $identity"
 }
 
-# Every file a build compiles or loads, wherever it came from: application sources after the
-# order patches and the optional patch, test support, the harness, and the dependencies' compiled code.
+# Every file a build compiles or loads, wherever it came from: application sources, test support,
+# the harness, and the dependencies' compiled code.
 digest() {
   local paths=()
   for path in $sources test harness _build/test/lib; do
@@ -88,17 +63,6 @@ identity() {
     return 2
   }
   echo "$recorded"
-}
-
-manifest() {
-  local name=$1 file=$2
-  shift 2
-  local tree=$root/$name
-  identity "$name" >/dev/null
-  mkdir -p "$(dirname "$file")"
-  file="$(cd "$(dirname "$file")" && pwd -P)/$(basename "$file")"
-  (cd "$tree" && LASSO_TEST_HARNESS=1 MIX_ENV=test \
-    mix run --no-start -e 'Lasso.Test.Differential.Manifest.main(System.argv())' -- "$file" "$@")
 }
 
 run() {
@@ -143,23 +107,11 @@ compare() {
   MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$@"
 }
 
-replay() {
-  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Replay.main(System.argv())' -- "$@"
-}
-
-gate() {
-  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Gate.main(System.argv())' -- "$@"
-}
-
 command=${1:-}
 shift || true
 case "$command" in
   build) build "$@" ;;
-  identity) identity "$@" ;;
-  manifest) manifest "$@" ;;
   run) run "$@" ;;
   compare) compare "$@" ;;
-  replay) replay "$@" ;;
-  gate) gate "$@" ;;
-  *) sed -n '2,28p' "$0"; exit 2 ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
 esac

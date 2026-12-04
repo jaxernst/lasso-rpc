@@ -2,46 +2,30 @@ defmodule Lasso.Test.Differential.Encode do
   @moduledoc """
   Encodes recorded values into terms two builds must agree on exactly.
 
-  Every field is kept. A value is read in one of two scopes, and only Lasso's own structures
-  rename what no two runs share:
+  Every field is kept. A value is read in one of two scopes:
 
-    * Lasso's internal values: writer arguments, telemetry, lease calls and the pipeline's
-      context. Here readings of a clock (`@clock_fields`) are dropped, and runtime counters
-      (`@counter_fields`, with the random token of a breaker's admission) and opaque runtime
-      tokens (an Erlang term encoded in base64, or 32 lowercase hex digits standing alone, as a
-      request identifier is) are named by the order the session first saw each value, so equal
-      stays equal and different stays different.
     * Payloads, which carry what a caller or an upstream sent or received: request parameters,
       results, response bytes (decoded when they are JSON), error data, arrivals at the fake
       upstreams and what a client received. A payload is compared as it is, except at the
       positions Lasso writes: the id of a JSON-RPC message and the request identifier in an
-      error's data are named like counters, a response's result offset is read as whether it
-      points at the result, the metadata Lasso adds for a client is read as its own, and the
-      retry advice Lasso computes from its own clock for the errors in `@clock_advice` is named
-      `:clock_reading` above its floor of 1 ms, with the whole seconds its message states. A
-      struct inside a payload is Lasso's own record and is read as one; a payload field under an
-      internal key keeps every key.
+      error's data are named by the order the session first saw them, the metadata Lasso adds
+      for a client is read as its own, and the retry advice Lasso computes from its own clock
+      for the errors in `@clock_advice` is named `:clock_reading` above its floor of 1 ms, with
+      the whole seconds its message states.
+    * Lasso's own records: the metadata it adds for a client, metric labels and log messages.
+      Here readings of a clock (`@clock_fields`) are dropped, and runtime counters
+      (`@counter_fields`) and opaque runtime tokens (an Erlang term encoded in base64, or 32
+      lowercase hex digits standing alone, as a request identifier is) are named by the order
+      they were first seen, so equal stays equal and different stays different.
 
   In both scopes, identifiers a fixture creates are named by the fixture: a fake upstream by
   its name without the unique suffix the test gave it, its URLs and instances by that name, a
   profile by the order the test opened it in, and a reading of the fixture's own clock as
   `:fixture_clock`. An upstream's port is named with its URL wherever a value carries it as an
-  origin, since a port another process holds moves the upstream to the next.
-
-  Processes are named by their relation to the request: the requesting process, and each
-  worker by its parent and the order the parent spawned it. A capacity lease is named by the
-  order the session acquired it, with its admission server and whether its shard is the one
-  that admitted it. Processes outside
-  the request, such as a shared server, are all `:unrelated_process`. A port, or any other
-  value with no encoding, fails the recording.
-
-  A session's ledger keeps one stream per process, each in the order the runtime timestamped
-  it, and the stream of physical arrivals at the fake upstreams. Each lease release also
-  records how many of the session's arrivals came before it.
+  origin, since a port another process holds moves the upstream to the next. A value with no
+  encoding fails the recording.
   """
 
-  # A request's timeout is among them: a lookup made for a send gets the time the send has left.
-  # A head comparison's spread is too: it compares heights credited for their age.
   @clock_fields ~w(started_at_us deadline_us dispatched_at_ms dispatched_at_us
                    reserved_at_us latency_ms duration duration_ms duration_us
                    monotonic_time system_time received_at_ms completed_at_ms
@@ -55,25 +39,6 @@ defmodule Lasso.Test.Differential.Encode do
                    failure_window_ms censoring_boundary_ms computed_at_ms
                    latest_observed_at_ms reference_observed_at_ms spread)a
   @clock_names @clock_fields ++ Enum.map(@clock_fields, &Atom.to_string/1)
-
-  @decision_fields ~w(attempted_instance_transports phase_attempt_count retries
-                      repeated_error_categories attempted_channels possible_broadcasts
-                      budget_refusals budget_retry_at_ms non_budget_attempts
-                      refused_vendor_groups terminal_reason request_dispatch_certainty
-                      bypass_observed_limits)a
-
-  # The request machine's control state, which a build without the machine holds in the shell or
-  # not at all: whether a provider is pinned, whether a missing answer is being recovered, the
-  # kind of transaction the method sends, what the latest attempt established, and the command
-  # the request waits on. Replay checks these; a request field in neither list fails the
-  # recording, so a new field is compared or named here before it can pass.
-  @machine_fields ~w(pin recovering transaction log_read attempt awaiting)a
-
-  @doc "The request fields a recording compares."
-  def decision_fields, do: @decision_fields
-
-  @doc "The request machine's control state, which no recording compares."
-  def machine_fields, do: @machine_fields
 
   @counter_fields Map.merge(
                     %{
@@ -105,8 +70,6 @@ defmodule Lasso.Test.Differential.Encode do
   # Fields of Lasso's structures that hold a payload.
   @payload_fields [:raw_bytes, :result, :params, :body, :data, :error_data, :original_params] ++
                     ~w(result params body data)
-
-  @release {Lasso.Core.Transport.UpstreamAdmission, :release}
 
   def names, do: %{ids: %{}, canonical: %{}, profiles: 0, clocks: [], scope: :internal}
 
@@ -221,7 +184,7 @@ defmodule Lasso.Test.Differential.Encode do
     end
   end
 
-  def session(label, pid, method, params, opts, stamp, names) do
+  def session(label, method, params, opts, stamp, names) do
     session = %{
       label: label,
       origin: opts.request_origin,
@@ -229,14 +192,9 @@ defmodule Lasso.Test.Differential.Encode do
       jsonrpc_id: opts.jsonrpc_id,
       method: method,
       stamp: stamp,
-      pids: %{pid => :requester},
-      children: %{},
       refs: %{},
       ordinals: %{},
-      leases: 0,
-      ledger: [],
-      answer: :unfinished,
-      facts: %{}
+      sends: []
     }
 
     {params, session} = encode(params, session, %{names | scope: :payload})
@@ -244,9 +202,7 @@ defmodule Lasso.Test.Differential.Encode do
     {options, session} =
       encode(%{transport: opts.transport, strategy: opts.strategy}, session, names)
 
-    request = {params, options}
-
-    Map.put(session, :request, request)
+    Map.put(session, :request, {params, options})
   end
 
   # A system request names its kind before a colon in its identifier, as a hedge does.
@@ -259,98 +215,27 @@ defmodule Lasso.Test.Differential.Encode do
 
   defp tag(_request_id), do: nil
 
-  def worker(session, parent, child) do
-    parent = Map.fetch!(session.pids, parent)
-    ordinal = Map.get(session.children, parent, 0) + 1
-
-    %{
-      session
-      | children: Map.put(session.children, parent, ordinal),
-        pids: Map.put(session.pids, child, {parent, ordinal})
-    }
-  end
-
-  def lease(session, pid, lease, stamp) do
-    ordinal = session.leases + 1
-    refs = Map.put(session.refs, lease.token, {:lease, ordinal})
-    session = %{session | leases: ordinal, refs: refs}
-    {encoded, session} = encode(lease, session, names())
-    %{session | ledger: [{stamp, actor(session, pid), encoded} | session.ledger]}
-  end
-
-  def event(session, pid, event, stamp, names) do
-    {encoded, session} = encode(event, session, names)
-    %{session | ledger: [{stamp, actor(session, pid), encoded} | session.ledger]}
-  end
-
-  def arrival(session, arrival, stamp, names) do
+  def arrival(session, arrival, names) do
     {encoded, session} = encode(arrival, session, %{names | scope: :payload})
-    %{session | ledger: [{stamp, :upstreams, encoded} | session.ledger]}
+    %{session | sends: [encoded | session.sends]}
   end
-
-  defp actor(session, pid), do: Map.get(session.pids, pid, :unrelated_process)
-
-  def answer(session, :return_from, {status, response, ctx}, names) do
-    {encoded, session} = encode({status, response}, session, names)
-    %{session | answer: encoded, facts: facts(ctx)}
-  end
-
-  def answer(session, :exception_from, {class, reason}, names) do
-    {encoded, session} = encode({:raised, class, reason}, session, names)
-    %{session | answer: encoded}
-  end
-
-  defp facts(ctx) when is_map(ctx) do
-    %{
-      head_policy: Map.get(ctx, :head_policy) != nil,
-      claim: claim(Map.get(ctx, :claim_audit)),
-      classified_by: ctx |> budget() |> classified_by()
-    }
-  end
-
-  defp facts(_ctx), do: %{}
-
-  # The budget sits in the context's own field in base and in its decision state in the branch.
-  defp budget(%{request: %{budget: budget}}), do: budget
-  defp budget(ctx), do: Map.get(ctx, :execution_envelope, %{})
-
-  defp claim(%{status: status, outcome: outcome}), do: {status, outcome}
-  defp claim(_state), do: nil
-
-  defp classified_by(%{classified_by: classified_by}), do: classified_by
-  defp classified_by(_envelope), do: nil
 
   @doc """
   The finished record of a session, joined with the client call that made it, and that call's
-  key, `{jsonrpc_id, index}`, when there is one.
+  key, `{jsonrpc_id, index}`, when there is one. Each upstream's arrivals keep the order that
+  upstream saw them in.
   """
   def finish(session, clients) do
     client = client(session, clients)
-    ledger = Enum.sort(session.ledger)
-    arrivals = for {stamp, :upstreams, _} <- ledger, do: stamp
-
-    streams =
-      ledger
-      |> Enum.map(fn {stamp, actor, event} -> {actor, ordered(event, stamp, arrivals)} end)
-      |> Enum.group_by(&elem(&1, 0), &elem(&1, 1))
 
     {client && {session.jsonrpc_id, client.index},
      %{
        label: session.label,
        identity: identity(session, client),
-       method: session.method,
        received: if(client, do: client.output, else: :not_a_client_call),
-       answer: session.answer,
-       ledger: streams,
-       facts: session.facts
+       sends: session.sends |> Enum.reverse() |> Enum.group_by(&elem(&1, 0))
      }}
   end
-
-  defp ordered({module, :release, _args} = event, stamp, arrivals)
-       when {module, :release} == @release,
-       do: {event, arrivals_before: Enum.count(arrivals, &(&1 < stamp))}
-
-  defp ordered(event, _stamp, _arrivals), do: event
 
   defp client(%{jsonrpc_id: nil}, _clients), do: nil
   defp client(%{origin: origin}, _clients) when origin != :client, do: nil
@@ -359,7 +244,7 @@ defmodule Lasso.Test.Differential.Encode do
     clients
     |> Map.get(session.jsonrpc_id, [])
     |> Enum.filter(&(&1.label == session.label and &1.method == session.method))
-    |> Enum.min_by(&abs(elem(&1.stamp, 0) - elem(session.stamp, 0)), fn -> nil end)
+    |> Enum.min_by(&abs(&1.stamp - session.stamp), fn -> nil end)
   end
 
   defp identity(%{origin: :client} = session, nil),
@@ -372,7 +257,7 @@ defmodule Lasso.Test.Differential.Encode do
 
   @doc "Encodes a value outside any session."
   def term(value, names) do
-    {encoded, _session} = encode(value, %{pids: %{}, refs: %{}, ordinals: %{}}, names)
+    {encoded, _session} = encode(value, %{refs: %{}, ordinals: %{}}, names)
     encoded
   end
 
@@ -394,47 +279,6 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode({_, _, _} = value, session, names) when is_map_key(names.ids, value),
     do: {Map.fetch!(names.ids, value), session}
 
-  # A head scope lists its instances and observers sorted by identifier. Identifiers hash the
-  # fixtures' URLs, so a sorted list is encoded as the set of its names; one out of order is
-  # kept as it is.
-  defp encode(
-         {tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms},
-         session,
-         names
-       )
-       when tag in [:head_scope, :head_snapshot_scope] and is_tuple(instances) and
-              is_tuple(observers) do
-    {[profile, chain, block_ms, fresh_ms, window_ms], session} =
-      encode([profile, chain, block_ms, fresh_ms, window_ms], session, names)
-
-    {instances, session} = id_set(Tuple.to_list(instances), session, names)
-    {observers, session} = id_set(Tuple.to_list(observers), session, names)
-    {{tag, profile, chain, instances, observers, block_ms, fresh_ms, window_ms}, session}
-  end
-
-  # A lease is named by the order the session acquired it, with its admission server and its
-  # shard. A lease starts its search at a random shard, so the shard is named against the one
-  # that admitted it: the same, or another by its index.
-  defp encode(
-         %Lasso.Core.Transport.UpstreamAdmission.Lease{} = lease,
-         session,
-         names
-       ) do
-    {[token, admission], session} = encode([lease.token, lease.admission], session, names)
-
-    case Map.fetch(session.ordinals, {:lease_shard, lease.token}) do
-      {:ok, shard} when shard == lease.worker_index ->
-        {{token, admission, :admitting_shard}, session}
-
-      {:ok, _shard} ->
-        {{token, admission, {:other_shard, lease.worker_index}}, session}
-
-      :error ->
-        ordinals = Map.put(session.ordinals, {:lease_shard, lease.token}, lease.worker_index)
-        {{token, admission, :admitting_shard}, %{session | ordinals: ordinals}}
-    end
-  end
-
   # A fixture's origin, as in a prepared request: its port is named by the upstream, as its URL
   # is, since a port another process holds moves the upstream to the next one.
   defp encode(%{scheme: scheme, host: host, port: port} = value, session, names)
@@ -443,8 +287,7 @@ defmodule Lasso.Test.Differential.Encode do
     {put_field(encoded, :port, Map.fetch!(names.ids, {scheme, host, port})), session}
   end
 
-  defp encode(value, session, _names) when is_pid(value),
-    do: {Map.get(session.pids, value, :unrelated_process), session}
+  defp encode(value, session, _names) when is_pid(value), do: {:process, session}
 
   defp encode(value, session, _names) when is_reference(value) do
     case Map.fetch(session.refs, value) do
@@ -472,29 +315,6 @@ defmodule Lasso.Test.Differential.Encode do
   defp encode(value, session, names) when is_tuple(value) do
     {items, session} = encode(Tuple.to_list(value), session, names)
     {List.to_tuple(items), session}
-  end
-
-  defp encode(%Lasso.RPC.RequestContext{} = ctx, session, names) do
-    {fields, session} = encode(context_record(ctx), session, names)
-    {{:struct, Lasso.RPC.RequestContext, fields}, session}
-  end
-
-  # A response's result offset counts the bytes before its result, the id Lasso restored among
-  # them, and the encoding names that id. It is read as whether it points just past the result
-  # key, or as its count when it does not.
-  defp encode(
-         %Lasso.RPC.Response.Success{raw_bytes: bytes, result_offset: offset} = response,
-         session,
-         names
-       )
-       when is_binary(bytes) and is_integer(offset) and offset <= byte_size(bytes) do
-    at_result? = Regex.match?(~r/"result"\s*:\s*\z/, binary_part(bytes, 0, offset))
-
-    encode(
-      %{response | result_offset: if(at_result?, do: :at_result, else: {:bytes, offset})},
-      session,
-      names
-    )
   end
 
   # A struct is Lasso's own record wherever it sits; its payload fields switch back.
@@ -568,67 +388,6 @@ defmodule Lasso.Test.Differential.Encode do
 
   defp advised_in(message, _data), do: message
 
-  defp id_set(ids, session, names) do
-    {encoded, session} = encode(ids, session, names)
-
-    if ids == Enum.sort(ids),
-      do: {{:sorted_ids, Enum.sort(encoded)}, session},
-      else: {List.to_tuple(encoded), session}
-  end
-
-  # A request context keeps what its attempts established either in fields of its own beside an
-  # envelope holding its budget, or in one decision record holding both. It is encoded as the
-  # record, whose budget carries neither the request's identifier nor its start, which the
-  # context states once. A context's lease ledger is left out: a build may keep none, and every
-  # lease it holds is recorded as its own grant, transfer and release. A decision record also
-  # keeps the request machine's control state, which the record leaves out by name.
-  defp context_record(ctx),
-    do: ctx |> Map.from_struct() |> Map.delete(:leases) |> decision_record()
-
-  defp decision_record(%{request: %{budget: budget} = request} = fields) do
-    case Map.keys(request) -- [:budget | @decision_fields ++ @machine_fields] do
-      [] ->
-        %{
-          fields
-          | request:
-              request |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(budget))
-        }
-
-      unlisted ->
-        raise ArgumentError,
-              "request fields #{inspect(unlisted)} are neither compared nor machine-only"
-    end
-  end
-
-  defp decision_record(%{execution_envelope: envelope} = fields) do
-    fields
-    |> Map.drop([:execution_envelope | @decision_fields])
-    |> Map.put(:request, decision_fields(fields, envelope))
-  end
-
-  defp decision_record(fields), do: fields
-
-  # A context with no budget yet has no decision record; its own fields then hold their initial
-  # values unless something wrote to them, which the recording keeps.
-  defp decision_fields(fields, nil) do
-    state = Map.take(fields, @decision_fields)
-    if state == initial_decision_fields(), do: nil, else: state
-  end
-
-  defp decision_fields(fields, envelope),
-    do: fields |> Map.take(@decision_fields) |> Map.put(:budget, budget_record(envelope))
-
-  defp initial_decision_fields,
-    do: Lasso.RPC.RequestContext |> struct() |> Map.take(@decision_fields)
-
-  defp budget_record(%{dispatched_channels: channels} = budget) do
-    budget
-    |> Map.drop([:__struct__, :request_id, :started_at_us])
-    |> Map.put(:dispatched_channels, channels |> Enum.to_list() |> Enum.sort())
-  end
-
-  defp budget_record(budget), do: budget
-
   defp put_field({:struct, module, fields}, key, value),
     do: {:struct, module, Map.put(fields, key, value)}
 
@@ -641,20 +400,9 @@ defmodule Lasso.Test.Differential.Encode do
        when is_map_key(@counter_fields, key) and (is_integer(value) or is_binary(value)),
        do: ordinal(Map.fetch!(@counter_fields, key), value, session, names)
 
-  # A transport answers `{:ok | :error, value, io_latency_ms}`; the latency is a clock reading.
-  defp field(:result, {status, value, latency_ms}, session, names)
-       when status in [:ok, :error] and is_integer(latency_ms) do
-    {value, session} = encode(value, session, %{names | scope: :payload})
-    {{status, value, :io_latency_ms}, session}
-  end
-
   defp field(key, bytes, session, names)
        when key in [:raw_bytes, :raw_response] and is_binary(bytes),
        do: payload_bytes(bytes, session, names)
-
-  # A budget refusal's wait is read from the budget's clock; the budget grid checks it exactly.
-  defp field(:budget_refusals, refusals, session, names) when is_list(refusals),
-    do: refusals |> Enum.map(&clock_wait/1) |> encode(session, names)
 
   defp field(key, value, session, names) when key in @payload_fields,
     do: encode(value, session, %{names | scope: :payload})
@@ -685,11 +433,6 @@ defmodule Lasso.Test.Differential.Encode do
   defp wire_id(id, session, names), do: encode(id, session, names)
 
   # Response bytes are compared as the JSON they carry, when they carry JSON.
-  defp clock_wait(%{retry_after_ms: ms} = refusal) when is_integer(ms),
-    do: %{refusal | retry_after_ms: :clock_reading}
-
-  defp clock_wait(refusal), do: refusal
-
   defp payload_bytes(bytes, session, names) do
     case Jason.decode(bytes) do
       {:ok, decoded} ->

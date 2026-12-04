@@ -28,9 +28,26 @@ defmodule Lasso.Test.Harness.Rpc do
         {:error, _} -> response.body
       end
 
-    Recorder.received(id, {response.status, body})
+    Recorder.received(id, {response.status, visible_headers(response.headers), body})
     %{id: id, status: response.status, headers: response.headers, body: body}
   end
+
+  # The headers Lasso writes for a client, apart from the per-request identifier.
+  defp visible_headers(headers) do
+    for {name, value} <- headers,
+        name == "content-type" or String.starts_with?(name, "x-lasso-"),
+        name != "x-lasso-request-id",
+        do: {name, header_value(name, value)}
+  end
+
+  defp header_value("x-lasso-meta", value) do
+    with {:ok, json} <- Base.url_decode64(value, padding: false),
+         {:ok, meta} <- Jason.decode(json),
+         do: %{"lasso_meta" => meta},
+         else: (_ -> value)
+  end
+
+  defp header_value(_name, value), do: value
 
   defp target(url) do
     uri = URI.parse(url)

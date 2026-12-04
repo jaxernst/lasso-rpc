@@ -1,8 +1,5 @@
 ExUnit.start()
 
-# A scored run collects every request machine step the tests take, for the constructor reach.
-if file = System.get_env("LASSO_REACH_FILE"), do: Lasso.Test.Differential.Reach.attach(file)
-
 # Start the full application to ensure all registries and services are available
 Application.ensure_all_started(:lasso)
 

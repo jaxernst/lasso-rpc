@@ -349,10 +349,9 @@ defmodule Lasso.Test.Differential.Scenario do
   end
 
   @doc false
-  def slow_writer(event, _measurements, metadata, {profile, delay}) do
+  def slow_writer(_event, _measurements, metadata, {profile, delay}) do
     if Map.get(metadata, :profile) in [profile, nil] do
       Process.sleep(delay)
-      Recorder.note({:slowed, event})
     end
   end
 end
