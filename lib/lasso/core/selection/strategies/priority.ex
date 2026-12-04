@@ -16,10 +16,8 @@ defmodule Lasso.RPC.Strategies.Priority do
   def rank_channels(channels, _method, ctx, _profile, _chain_id) do
     priority_by_id = ctx.provider_priorities || %{}
 
-    Enum.sort_by(channels, fn ch ->
-      provider_priority = Map.get(priority_by_id, ch.provider_id, 1_000_000)
-      transport_priority = if ch.transport == :http, do: 0, else: 1
-      {provider_priority, transport_priority}
-    end)
+    channels
+    |> Enum.map(&{&1, Map.get(priority_by_id, &1.provider_id, 1_000_000), &1.transport})
+    |> LassoCore.Rank.by_priority()
   end
 end

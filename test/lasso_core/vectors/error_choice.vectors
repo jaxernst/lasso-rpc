@@ -1,0 +1,403 @@
+%% LassoCore.ErrorChoice: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.ErrorChoice'}.
+{method_rejection,[#{dispatch_count => 3,
+                     last_attempt => {some,{none,{some,provider_error}}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => true,'policy_dispatched?' => false,
+                     last_attempt_error => {some,provider_error},
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => nil,category => method_not_found,
+                            exhaustion_category => method_not_found,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error},
+                          #{code => nil,category => provider_error,
+                            exhaustion_category => provider_error,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => true,
+                     head_policy_error => {some,provider_error}},
+                   {some,capability_violation}],
+                  {ok,{keep,false}}}.
+{method_rejection,[#{dispatch_count => 0,
+                     last_attempt => {some,{none,{some,provider_error}}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => false,
+                     'policy_dispatched?' => false,last_attempt_error => none,
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => nil,category => method_not_found,
+                            exhaustion_category => method_not_found,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error},
+                          #{code => nil,category => provider_error,
+                            exhaustion_category => provider_error,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => false,head_policy_error => none},
+                   {some,method_not_found}],
+                  {ok,{answer,{no_upstream_completed,admission_unavailable},
+                              false}}}.
+{method_rejection,[#{dispatch_count => 3,
+                     last_attempt => {some,{none,{some,method_not_found}}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => false,'policy_dispatched?' => true,
+                     last_attempt_error => {some,method_not_found},
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => nil,category => method_not_found,
+                            exhaustion_category => method_not_found,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => true,
+                     head_policy_error => {some,provider_error}},
+                   {some,method_not_found}],
+                  {ok,{keep,true}}}.
+{method_rejection,[#{dispatch_count => 0,
+                     last_attempt => {some,{none,{some,provider_error}}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => false,
+                     'policy_dispatched?' => false,
+                     last_attempt_error => {some,provider_error},
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => nil,category => method_not_found,
+                            exhaustion_category => method_not_found,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error},
+                          #{code => nil,category => provider_error,
+                            exhaustion_category => provider_error,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => true,head_policy_error => none},
+                   {some,provider_error}],
+                  {ok,{keep,false}}}.
+{method_rejection,
+    [#{dispatch_count => 3,
+       last_attempt => {some,{none,{some,method_not_found}}},
+       'log_range_advice?' => false,'dispatch_spent?' => true,
+       'log_range_error?' => true,'policy_dispatched?' => false,
+       last_attempt_error => none,'terminal_response?' => true,
+       attempts =>
+           [#{code => nil,category => method_not_found,
+              exhaustion_category => method_not_found,
+              channel =>
+                  #{profile => <<"leaf">>,transport => http,
+                    route_generation => 1,instance_id => <<"leaf-route">>,
+                    provider_id => <<"leaf-provider">>},
+              outcome => error}],
+       'budget_only?' => false,head_policy_error => none},
+     {some,method_not_found}],
+    {ok,{answer,{last_attempt_summary,none,{some,method_not_found}},false}}}.
+{method_rejection,
+    [#{dispatch_count => 3,
+       last_attempt => {some,{none,none}},
+       'log_range_advice?' => false,'dispatch_spent?' => false,
+       'log_range_error?' => false,'policy_dispatched?' => true,
+       last_attempt_error => {some,method_not_found},
+       'terminal_response?' => true,
+       attempts =>
+           [#{code => false,category => false,exhaustion_category => false,
+              channel =>
+                  #{profile => <<"leaf">>,transport => http,
+                    route_generation => 1,instance_id => <<"leaf-route">>,
+                    provider_id => <<"leaf-provider">>},
+              outcome => error}],
+       'budget_only?' => false,head_policy_error => none},
+     {some,method_not_found}],
+    {ok,{answer,{no_upstream_completed,upstream_attempts_exhausted},false}}}.
+{method_rejection,[#{dispatch_count => 3,
+                     last_attempt => {some,{none,{some,method_not_found}}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => false,
+                     'policy_dispatched?' => false,
+                     last_attempt_error => {some,method_not_found},
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => nil,category => method_not_found,
+                            exhaustion_category => method_not_found,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => false,head_policy_error => none},
+                   {some,provider_error}],
+                  {ok,{answer,{held,last_attempt,as_is},true}}}.
+{method_rejection,[#{dispatch_count => 3,
+                     last_attempt => {some,{none,none}},
+                     'log_range_advice?' => false,'dispatch_spent?' => false,
+                     'log_range_error?' => false,
+                     'policy_dispatched?' => false,last_attempt_error => none,
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{code => false,category => false,
+                            exhaustion_category => false,
+                            channel =>
+                                #{profile => <<"leaf">>,transport => http,
+                                  route_generation => 1,
+                                  instance_id => <<"leaf-route">>,
+                                  provider_id => <<"leaf-provider">>},
+                            outcome => error}],
+                     'budget_only?' => false,
+                     head_policy_error => {some,provider_error}},
+                   {some,method_not_found}],
+                  {ok,{answer,{held,head_policy,as_is},false}}}.
+{recovery_wait,[0],{ok,invalid}}.
+{recovery_wait,[1999],{ok,{retry_after,1999,1}}}.
+{recovery_wait,[1000],{ok,{retry_after,1000,1}}}.
+{recovery_wait,[nil],{ok,unknown}}.
+{bounded,[candidate_budget_exhausted],{ok,{-32005,local_capacity_rejection}}}.
+{bounded,[dispatch_budget_exhausted],{ok,{-32000,provider_error}}}.
+{owner_terminal,[false,
+                 {response,application_error,
+                           {some,-32005},
+                           {some,provider_failure},
+                           replay_safe,2250}],
+                {ok,from_reason}}.
+{owner_terminal,[false,{deadline,indeterminate,replay_safe,2500}],
+                {ok,attempt_timeout}}.
+{owner_terminal,[false,{invalid_response,unknown,700}],{ok,invalid_response}}.
+{owner_terminal,[false,{cancelled,indeterminate,1200}],{ok,cancelled}}.
+{exhaustion,[#{dispatch_count => 3,
+               last_attempt => {some,{none,{some,method_not_found}}},
+               'log_range_advice?' => false,'dispatch_spent?' => true,
+               'log_range_error?' => true,'policy_dispatched?' => false,
+               last_attempt_error => {some,method_not_found},
+               'terminal_response?' => true,
+               attempts =>
+                   [#{code => nil,category => method_not_found,
+                      exhaustion_category => method_not_found,
+                      channel =>
+                          #{profile => <<"leaf">>,transport => http,
+                            route_generation => 1,
+                            instance_id => <<"leaf-route">>,
+                            provider_id => <<"leaf-provider">>},
+                      outcome => error}],
+               'budget_only?' => false,
+               head_policy_error => {some,provider_error}}],
+            {ok,{providers_exhausted,{held,head_policy,not_retriable}}}}.
+{exhaustion,
+    [#{dispatch_count => 3,last_attempt => none,'log_range_advice?' => true,
+       'dispatch_spent?' => true,'log_range_error?' => true,
+       'policy_dispatched?' => false,last_attempt_error => none,
+       'terminal_response?' => true,attempts => [],'budget_only?' => true,
+       head_policy_error => {some,provider_error}}],
+    {ok,{upstream_request_budget_exhausted,
+            {replaced,budget_exhausted,{held,log_range,as_is}}}}}.
+{exhaustion,[#{dispatch_count => 3,
+               last_attempt => {some,{none,none}},
+               'log_range_advice?' => false,'dispatch_spent?' => true,
+               'log_range_error?' => false,'policy_dispatched?' => false,
+               last_attempt_error => {some,provider_error},
+               'terminal_response?' => true,
+               attempts =>
+                   [#{code => false,category => false,
+                      exhaustion_category => false,
+                      channel =>
+                          #{profile => <<"leaf">>,transport => http,
+                            route_generation => 1,
+                            instance_id => <<"leaf-route">>,
+                            provider_id => <<"leaf-provider">>},
+                      outcome => error}],
+               'budget_only?' => false,head_policy_error => none}],
+            {ok,{providers_exhausted,{held,last_attempt,not_retriable}}}}.
+{exhaustion,[#{dispatch_count => 3,
+               last_attempt => {some,{none,{some,method_not_found}}},
+               'log_range_advice?' => false,'dispatch_spent?' => true,
+               'log_range_error?' => false,'policy_dispatched?' => false,
+               last_attempt_error => {some,method_not_found},
+               'terminal_response?' => true,
+               attempts =>
+                   [#{code => nil,category => method_not_found,
+                      exhaustion_category => method_not_found,
+                      channel =>
+                          #{profile => <<"leaf">>,transport => http,
+                            route_generation => 1,
+                            instance_id => <<"leaf-route">>,
+                            provider_id => <<"leaf-provider">>},
+                      outcome => error}],
+               'budget_only?' => false,head_policy_error => none}],
+            {ok,{providers_exhausted,{held,last_attempt,not_retriable}}}}.
+{exhaustion,[#{dispatch_count => 3,last_attempt => none,
+               'log_range_advice?' => false,'dispatch_spent?' => true,
+               'log_range_error?' => false,'policy_dispatched?' => false,
+               last_attempt_error => none,'terminal_response?' => true,
+               attempts => [],'budget_only?' => false,
+               head_policy_error => none}],
+            {ok,{providers_exhausted,{bounded,dispatch_budget_exhausted}}}}.
+{profile_exhaustion,[#{dispatch_count => 0,
+                       last_attempt => {some,{none,{some,provider_error}}},
+                       'log_range_advice?' => false,
+                       'dispatch_spent?' => false,'log_range_error?' => true,
+                       'policy_dispatched?' => true,
+                       last_attempt_error => {some,method_not_found},
+                       'terminal_response?' => true,
+                       attempts =>
+                           [#{code => nil,category => method_not_found,
+                              exhaustion_category => method_not_found,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error},
+                            #{code => nil,category => provider_error,
+                              exhaustion_category => provider_error,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error}],
+                       'budget_only?' => false,
+                       head_policy_error => {some,provider_error}}],
+                    {ok,{held,log_range,as_is}}}.
+{profile_exhaustion,[#{dispatch_count => 0,
+                       last_attempt => {some,{none,none}},
+                       'log_range_advice?' => false,
+                       'dispatch_spent?' => false,'log_range_error?' => false,
+                       'policy_dispatched?' => false,
+                       last_attempt_error => none,
+                       'terminal_response?' => true,
+                       attempts =>
+                           [#{code => false,category => false,
+                              exhaustion_category => false,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error}],
+                       'budget_only?' => false,head_policy_error => none}],
+                    {ok,{held,given,as_is}}}.
+{profile_exhaustion,[#{dispatch_count => 3,
+                       last_attempt => {some,{none,none}},
+                       'log_range_advice?' => false,
+                       'dispatch_spent?' => false,'log_range_error?' => false,
+                       'policy_dispatched?' => true,
+                       last_attempt_error => {some,method_not_found},
+                       'terminal_response?' => true,
+                       attempts =>
+                           [#{code => false,category => false,
+                              exhaustion_category => false,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error}],
+                       'budget_only?' => false,head_policy_error => none}],
+                    {ok,{held,last_attempt,as_is}}}.
+{profile_exhaustion,[#{dispatch_count => 3,
+                       last_attempt => {some,{none,{some,provider_error}}},
+                       'log_range_advice?' => true,'dispatch_spent?' => true,
+                       'log_range_error?' => true,
+                       'policy_dispatched?' => false,
+                       last_attempt_error => {some,method_not_found},
+                       'terminal_response?' => true,
+                       attempts =>
+                           [#{code => nil,category => method_not_found,
+                              exhaustion_category => method_not_found,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error},
+                            #{code => nil,category => provider_error,
+                              exhaustion_category => provider_error,
+                              channel =>
+                                  #{profile => <<"leaf">>,transport => http,
+                                    route_generation => 1,
+                                    instance_id => <<"leaf-route">>,
+                                    provider_id => <<"leaf-provider">>},
+                              outcome => error}],
+                       'budget_only?' => false,head_policy_error => none}],
+                    {ok,{replaced,{bounded,dispatch_budget_exhausted},
+                                  {held,log_range,as_is}}}}.
+{no_candidates,[circuit_open],{ok,{exhausted,false}}}.
+{no_candidates,[no_eligible_providers],{ok,{exhausted,true}}}.
+{no_candidates,[transport_unavailable],{ok,transport_unavailable}}.
+{no_candidates,[archive_required],{ok,archive_required}}.
+{request_ending,[error,false,none,false,false,none,true],
+                {ok,{local_failure,internal}}}.
+{request_ending,[ok,false,none,false,false,none,true],
+                {ok,{local_success,published_block}}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{block_not_available,false}},
+                 false],
+                {ok,ordinary_exhaustion}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{invalid_params,false}},
+                 true],
+                {ok,{local_failure,invalid_request}}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{local_capacity_rejection,false}},
+                 true],
+                {ok,{local_failure,capacity}}}.
+{request_ending,[error,false,none,false,false,{some,{timeout,false}},false],
+                {ok,deadline}}.
+{'mixed_method_not_found?',[[#{code => false,category => false,
+                               exhaustion_category => false,
+                               channel =>
+                                   #{profile => <<"leaf">>,transport => http,
+                                     route_generation => 1,
+                                     instance_id => <<"leaf-route">>,
+                                     provider_id => <<"leaf-provider">>},
+                               outcome => error}],
+                            nil],
+                           {ok,false}}.
+{'mixed_method_not_found?',[[#{code => nil,category => method_not_found,
+                               exhaustion_category => method_not_found,
+                               channel =>
+                                   #{profile => <<"leaf">>,transport => http,
+                                     route_generation => 1,
+                                     instance_id => <<"leaf-route">>,
+                                     provider_id => <<"leaf-provider">>},
+                               outcome => error}],
+                            method_not_found],
+                           {ok,false}}.
+{'mixed_method_not_found?',[[#{code => false,category => false,
+                               exhaustion_category => false,
+                               channel =>
+                                   #{profile => <<"leaf">>,transport => http,
+                                     route_generation => 1,
+                                     instance_id => <<"leaf-route">>,
+                                     provider_id => <<"leaf-provider">>},
+                               outcome => error}],
+                            method_not_found],
+                           {ok,true}}.

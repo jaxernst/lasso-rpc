@@ -69,8 +69,8 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
       assert {:ok, ^logs} = Response.Success.decode_result(response)
       assert_receive {:limit_attempt, "plan_limited", "eth_getLogs", [^filter]}
       assert_receive {:limit_attempt, "log_peer", "eth_getLogs", [^filter]}
-      assert ctx.retries == 1
-      assert [limited, peer] = ctx.attempted_channels
+      assert ctx.request.retries == 1
+      assert [limited, peer] = ctx.request.attempted_channels
       assert limited.category == :capability_violation
       assert limited.code == -32_600
       assert peer.outcome == :success
@@ -131,8 +131,8 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                  {code, message, data, category}
 
         assert error.retriable? == false
-        assert ctx.retries == 0
-        assert [attempt] = ctx.attempted_channels
+        assert ctx.request.retries == 0
+        assert [attempt] = ctx.request.attempted_channels
         assert attempt.channel.provider_id == provider_id
       end
     end
@@ -167,7 +167,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
         assert error.resolution.baseline_path == :message_pattern
         assert JError.to_map(error) == %{"code" => -32_600, "message" => message, "data" => data}
         refute Map.has_key?(Jason.decode!(Jason.encode!(error)), "resolution")
-        assert length(ctx.attempted_channels) == 1
+        assert length(ctx.request.attempted_channels) == 1
       end
     end
   end
@@ -205,7 +205,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
 
       assert error.resolution.constraint_claim == expected
       assert error.category == :capability_violation
-      assert length(ctx.attempted_channels) == 1
+      assert length(ctx.request.attempted_channels) == 1
       refute Map.has_key?(JError.to_map(error), "resolution")
       refute Map.has_key?(Jason.decode!(Jason.encode!(error)), "resolution")
     end
@@ -265,9 +265,9 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                )
 
       assert ctx.executed_channel.provider_id == "fallback"
-      assert ctx.retries == 1
-      assert length(ctx.attempted_channels) == 2
-      assert ctx.execution_envelope.dispatch_count == 2
+      assert ctx.request.retries == 1
+      assert length(ctx.request.attempted_channels) == 2
+      assert ctx.request.budget.dispatch_count == 2
     end
 
     test "still falls back for a provider-specific archival limit", %{chain: chain} do
@@ -291,8 +291,8 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                  %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
                )
 
-      assert ctx.retries == 1
-      assert length(ctx.attempted_channels) == 2
+      assert ctx.request.retries == 1
+      assert length(ctx.request.attempted_channels) == 2
     end
   end
 
@@ -325,7 +325,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
                  %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 5_000}
                )
 
-      assert ctx.retries == 1
+      assert ctx.request.retries == 1
     end
 
     Lasso.Test.Eventually.assert_eventually(fn ->
@@ -885,7 +885,11 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
       {:ok, block_number} = Response.Success.decode_result(result)
       assert String.starts_with?(block_number, "0x")
       assert ctx.executed_channel.provider_id == "backup"
-      assert Enum.map(ctx.attempted_channels, & &1.channel.provider_id) == ["primary", "backup"]
+
+      assert Enum.map(ctx.request.attempted_channels, & &1.channel.provider_id) == [
+               "primary",
+               "backup"
+             ]
     end
 
     test "fastest preserves ranked fallback and full candidate metadata", %{chain: chain} do
@@ -914,7 +918,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
 
       assert ctx.executed_channel.provider_id == "z_backup"
 
-      assert Enum.map(ctx.attempted_channels, & &1.channel.provider_id) == [
+      assert Enum.map(ctx.request.attempted_channels, & &1.channel.provider_id) == [
                "a_failing",
                "z_backup"
              ]

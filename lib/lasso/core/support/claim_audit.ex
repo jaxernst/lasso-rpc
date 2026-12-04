@@ -7,16 +7,17 @@ defmodule Lasso.Core.Support.ClaimAudit do
   Only canonical dispatched attempts enter the census. No customer body or
   provider identifier is retained by the census or exported as a metric label.
 
-  The execution envelope owns the extra-send allowance shared with numeric-null
+  The request machine spends the extra-send allowance shared with numeric-null
   recovery. Audit state retains the original response and peer attribution.
   """
 
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.ErrorResolution
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnvelope, RequestContext}
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding, RequestContext}
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.Response.Capacity
+  alias LassoCore.Claim
 
   defmodule State do
     @moduledoc false
@@ -34,7 +35,6 @@ defmodule Lasso.Core.Support.ClaimAudit do
   end
 
   @type mode :: :off | :shadow | :on
-  @claim_categories [:invalid_request, :parse_error, :invalid_params, :client_error]
   @revert_claim_version 1
   @exact_execution_messages [
     "execution reverted",
@@ -50,35 +50,33 @@ defmodule Lasso.Core.Support.ClaimAudit do
       Effects.profile_override(:claim_audit, profile) ||
         Application.get_env(:lasso, :claim_audit_mode, :off)
 
-    if value in [:off, :on], do: value, else: :off
+    Claim.mode(value)
   end
 
   @doc "Assesses a canonical upstream response without granting physical-send permission."
   @spec assess(map(), map()) :: atom()
-  def assess(
-        %{fact: %AttemptTerminal.Response{kind: :application_error} = fact} = outcome,
-        ctx
-      ) do
-    case error(outcome) do
-      %JError{resolution: %ErrorResolution{} = resolution} ->
-        cond do
-          resolution.baseline_path == :data_selector -> :structural_revert
-          fact.error_code == 3 -> :execution_code
-          resolution.category == :local_capacity_rejection -> :local_safety
-          fact.identity.execution_safety != :replay_safe -> :unsafe_execution
-          is_nil(ctx.prepared_request) -> :unproven_envelope
-          override_prohibits_failover?(ctx) -> :operator_policy
-          resolution.category == :execution_revert -> :message_revert_shadow_only
-          resolution.category in @claim_categories -> :eligible_claim
-          true -> :ordinary_policy
-        end
-
-      _ ->
-        :missing_resolution
-    end
+  def assess(%{fact: %AttemptTerminal.Response{kind: kind} = fact} = outcome, ctx) do
+    Claim.assess(
+      kind,
+      resolution(outcome),
+      fact.error_code,
+      fact.identity.execution_safety,
+      not is_nil(ctx.prepared_request),
+      override_prohibits_failover?(ctx)
+    )
   end
 
   def assess(_outcome, _ctx), do: :not_application_claim
+
+  defp resolution(outcome) do
+    case error(outcome) do
+      %JError{resolution: %ErrorResolution{} = resolution} ->
+        {:some, {resolution.baseline_path, resolution.category}}
+
+      _ ->
+        :none
+    end
+  end
 
   @doc "Records one canonical attempt, including denominators and shadow-only revert claims."
   @spec census(map(), map(), map()) :: :ok
@@ -92,63 +90,45 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
       mode ->
         emit_census(outcome, ctx, channel, mode)
-
-        if mode == :shadow and assess(outcome, ctx) == :eligible_claim,
-          do: decision(ctx, :shadow_eligible)
-
         observe_peer(outcome, ctx)
     end
   end
 
   defp observe_peer(outcome, %{claim_audit: %State{status: :peer}} = ctx) do
-    result =
-      case attempt_kind(outcome.fact) do
-        kind when kind in [:response, :dispatched_failure] -> :applied
-        :not_dispatched -> :peer_not_dispatched
-        :indeterminate -> :peer_dispatch_indeterminate
-      end
-
-    decision(ctx, result)
+    decision(ctx, outcome.fact |> ExecutionEnding.from_fact() |> Claim.peer_result())
   end
 
   defp observe_peer(_outcome, _ctx), do: :ok
 
-  @doc "Spends the shared extra-send allowance and retains the original claim for its peer."
-  @spec start(map(), map(), map(), ExecutionScope.CallerGuard.t() | nil) ::
-          {:ok, map()} | {:error, :extra_send_spent}
+  @doc """
+  Retains the original claim for its peer. The request machine spends the shared extra-send
+  allowance before the peer is sent.
+  """
+  @spec start(map(), map(), map(), ExecutionScope.CallerGuard.t() | nil) :: map()
   def start(ctx, outcome, channel, caller_guard) do
-    case ExecutionEnvelope.spend_extra_send(ctx.execution_envelope) do
-      {:ok, envelope} ->
-        {:ok,
-         %{
-           ctx
-           | execution_envelope: envelope,
-             claim_audit: %State{
-               original_error: error(outcome),
-               original_channel:
-                 RequestContext.set_executed_channel(ctx, channel).executed_channel,
-               original_vendor: vendor_group(channel),
-               original_fact: outcome.fact,
-               dispatch_limit: envelope.dispatch_limit,
-               caller_guard: caller_guard
-             }
-         }}
-
-      {:error, :extra_send_spent} = denial ->
-        :ok = decision(ctx, :extra_send_spent)
-        denial
-    end
+    %{
+      ctx
+      | claim_audit: %State{
+          original_error: error(outcome),
+          original_channel: RequestContext.set_executed_channel(ctx, channel).executed_channel,
+          original_vendor: vendor_group(channel),
+          original_fact: outcome.fact,
+          dispatch_limit: ctx.request.budget.dispatch_limit,
+          caller_guard: caller_guard
+        }
+    }
   end
 
   @doc "Caps fallback dispatches; the envelope alone tracks the shared extra-send allowance."
   @spec preserve_budget(map()) :: map()
   def preserve_budget(
-        %{claim_audit: %State{dispatch_limit: limit}, execution_envelope: envelope} = ctx
+        %{claim_audit: %State{dispatch_limit: limit}, request: %{budget: budget}} = ctx
       ),
-      do: %{
-        ctx
-        | execution_envelope: %{envelope | dispatch_limit: min(envelope.dispatch_limit, limit)}
-      }
+      do:
+        RequestContext.update_request(
+          ctx,
+          &%{&1 | budget: %{budget | dispatch_limit: min(budget.dispatch_limit, limit)}}
+        )
 
   def preserve_budget(ctx), do: ctx
 
@@ -195,12 +175,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   def record_peer(%{claim_audit: %State{status: :pending} = state} = ctx, channel) do
     peer_vendor = vendor_group(channel)
 
-    relation =
-      cond do
-        is_nil(state.original_vendor) or is_nil(peer_vendor) -> :unknown
-        state.original_vendor == peer_vendor -> :same_known
-        true -> :different_known
-      end
+    relation = Claim.vendor_relation(option(state.original_vendor), option(peer_vendor))
 
     %{ctx | claim_audit: %{state | status: :peer, vendor_relation: relation}}
   end
@@ -219,7 +194,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @doc "Releases retained claim bytes after an accepted peer success."
   @spec finish_success(map()) :: map()
   def finish_success(%{claim_audit: %State{original_error: %JError{}} = state} = ctx) do
-    Capacity.release(state.original_error, :claim_audit_succeeded)
+    ctx = RequestContext.release_lease(ctx, state.original_error, :claim_audit_succeeded)
 
     %{
       ctx
@@ -241,9 +216,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
   @spec finish_failure(map(), JError.t()) :: {map(), JError.t()}
   def finish_failure(%{claim_audit: %State{original_error: %JError{}} = state} = ctx, error) do
     {ctx, error} =
-      if ctx.terminal_reason != :caller_abandoned and error.category != :cancelled and
-           System.monotonic_time(:microsecond) >= ctx.execution_envelope.deadline_us do
-        {%{ctx | terminal_reason: :deadline_exhausted},
+      if RequestContext.terminal_reason(ctx) != :caller_abandoned and
+           error.category != :cancelled and
+           System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) do
+        {RequestContext.put_terminal_reason(ctx, :deadline_exhausted),
          JError.new(-32_000, "Request deadline exhausted",
            category: :timeout,
            retriable?: false,
@@ -253,13 +229,10 @@ defmodule Lasso.Core.Support.ClaimAudit do
         {ctx, error}
       end
 
-    authoritative? =
-      ctx.terminal_reason in [:caller_abandoned, :deadline_exhausted] or
-        error.category in [:cancelled, :local_capacity_rejection]
-
     {ctx, selected, outcome} =
-      if authoritative? do
-        Capacity.release(state.original_error, :claim_audit_local_terminal)
+      if Claim.settlement(RequestContext.terminal_reason(ctx), error.category) ==
+           :local_terminal do
+        ctx = RequestContext.release_lease(ctx, state.original_error, :claim_audit_local_terminal)
         {%{ctx | public_response_attempt: nil}, error, :local_terminal}
       else
         route = state.original_channel
@@ -307,7 +280,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
     :telemetry.execute(
       [:lasso, :rpc, :claim_audit, :census],
-      %{count: 1, remaining_ms: ExecutionEnvelope.remaining_ms(ctx.execution_envelope)},
+      %{count: 1, remaining_ms: RequestContext.remaining_ms(ctx)},
       %{
         mode: mode,
         profile: channel.profile,
@@ -321,7 +294,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
         eligibility: assess(outcome, ctx),
         revert_claim: revert_claim(error, resolution),
         revert_claim_version: @revert_claim_version,
-        attempt_kind: attempt_kind(outcome.fact),
+        attempt_kind: outcome.fact |> ExecutionEnding.from_fact() |> Claim.attempt_kind(),
         vendor_relation:
           if(ctx.claim_audit, do: ctx.claim_audit.vendor_relation, else: :not_audit),
         audit_role:
@@ -353,11 +326,8 @@ defmodule Lasso.Core.Support.ClaimAudit do
   defp override_prohibits_failover?(ctx),
     do: is_binary(ctx.opts.provider_override) and not ctx.opts.failover_on_override
 
-  defp attempt_kind(%AttemptTerminal.Response{}), do: :response
-  defp attempt_kind(%AttemptTerminal.PredispatchFailure{}), do: :not_dispatched
-  defp attempt_kind(%{dispatch_certainty: :not_dispatched}), do: :not_dispatched
-  defp attempt_kind(%{dispatch_certainty: :dispatched}), do: :dispatched_failure
-  defp attempt_kind(_fact), do: :indeterminate
+  defp option(nil), do: :none
+  defp option(value), do: {:some, value}
 
   defp consent_scope(%{sharing_scope: :curated}), do: :curated
   defp consent_scope(%{sharing_scope: {:account, _}}), do: :account

@@ -1,0 +1,34 @@
+%% LassoCore.Eligibility: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. The method capability fallback over declared and
+%% observed refusals, and when a ranked listing re-reads its gates, with results from main at
+%% fe712f3f1: CandidateListing's filter_by_method and gate re-read followed as written. Chosen
+%% to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Eligibility'}.
+{capable,[[{#{id => <<"a">>,
+              config => #{archival => true},
+              transports => [http,ws]},
+            [http,ws],
+            []}]],
+         {ok,[#{id => <<"a">>,
+                config => #{archival => true},
+                transports => [http,ws]}]}}.
+{capable,[[{#{id => <<"a">>,
+              config => #{archival => true},
+              transports => [http,ws]},
+            [],
+            [http]}]],
+         {ok,[#{id => <<"a">>,
+                config => #{archival => true},
+                transports => [http]}]}}.
+{'resolve_gates?',[full,[],[]],{ok,false}}.
+{'resolve_gates?',[ranked,
+                   [#{id => <<"x">>,
+                      config => #{archival => true},
+                      transports => [http]}],
+                   [#{id => <<"x">>,
+                      config => #{archival => true},
+                      transports => [http]},
+                    #{id => <<"y">>,
+                      config => #{archival => true},
+                      transports => [ws]}]],
+                  {ok,true}}.

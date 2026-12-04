@@ -10,7 +10,7 @@ defmodule Lasso.Config.TransportPolicy do
   @type method :: String.t()
   @type transport :: :http | :ws
 
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
 
   @ws_only_methods [
     "eth_subscribe",
@@ -29,7 +29,7 @@ defmodule Lasso.Config.TransportPolicy do
   @signing_and_keystore_methods ["personal_sign", "personal_sendTransaction"]
 
   @product_restricted_methods Enum.uniq(
-                                MethodRegistry.category_methods(:local_only) ++
+                                MethodKind.category_methods(:local_only) ++
                                   @signing_and_keystore_methods ++ @stateful_filter_methods
                               )
 

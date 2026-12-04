@@ -323,8 +323,7 @@ defmodule Lasso.Core.Support.GapFiller do
   end
 
   defp connection_admission?(plan, %{
-         terminal_reason: :circuit_open,
-         execution_envelope: %{dispatch_count: 0}
+         request: %{terminal_reason: :circuit_open, budget: %{dispatch_count: 0}}
        }) do
     case Snapshot.lookup({plan.channel.instance_id, :http}) do
       {:ok, %{opened_by_category: :connect_failure}} -> true

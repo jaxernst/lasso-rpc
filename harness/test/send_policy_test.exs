@@ -379,6 +379,9 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       after
         for token <- tokens, do: Fleet.release(public, token, {:answer, "released"})
 
+        # Every held request answers before its socket closes, so none is abandoned.
+        for _ <- tokens, do: assert_receive({:rpc_frame, _, {:text, _}}, 5_000)
+
         Enum.each(wires, &Rpc.close!/1)
       end
     end)
@@ -418,6 +421,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       Tenant.replace!(tenant, fleets, providers: overrides)
       Fleet.script(relay, @lookup, [], {:answer, %{"hash" => hash()}})
       lookup = %{rpc_url: tenant.rpc_url <> "?provider=" <> relay.name <> "&transport=ws"}
+      Tenant.connected!(tenant, relay)
 
       Settle.await("unset WebSocket lookup ready", fn ->
         if Rpc.call(lookup, @lookup, [hash()]).body["result"] == %{"hash" => hash()},
@@ -436,6 +440,10 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
 
   test "a send route bounds dispatch, pins, reads, recovery and pool fallback" do
     journey(fn tenant, [public, relay] = fleets ->
+      # The relay answers each head round after the public provider, so its head is the
+      # newest observation in every run.
+      Fleet.pace(relay, 20)
+
       # An unset chain retains priority routing to the public provider.
       assert submit(tenant, fleets).body["result"] == hash()
       assert sends(public) != []
@@ -724,7 +732,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       "number" => "0x" <> Integer.to_string(height, 16),
       "hash" => hex.(height),
       "parentHash" => hex.(height - 1),
-      "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      "timestamp" => Fleet.block_timestamp()
     }
   end
 

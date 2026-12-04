@@ -43,7 +43,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
       assert result(response) == "0x65"
       assert response.id == id
       assert ctx.executed_channel == nil
-      assert ctx.execution_envelope.dispatch_count == 0
+      assert ctx.request.budget.dispatch_count == 0
       assert ctx.head_policy.evidence.source == "published_block"
 
       assert %RequestTerminal.LocalSuccess{} =
@@ -76,7 +76,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     assert config.head_policy == "off"
     prepare_handoff(chain, s, 102)
     assert {:error, %Error{data: %{reason: "publication_changing"}} = error, ctx} = request(chain)
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
 
     assert %RequestTerminal.LocalFailure{reason: :block_publication, dispatch_count: 0} =
              RequestPipeline.build_request_terminal(:error, error, ctx)
@@ -103,7 +103,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
              request(chain, "eth_call", [%{"to" => "0x" <> String.duplicate("1", 40)}, selector])
 
     assert result(state) == "0x42"
-    assert state_ctx.execution_envelope.dispatch_count == 1
+    assert state_ctx.request.budget.dispatch_count == 1
 
     {:ok, committed} =
       Publication.apply(closing, {:closed, closing["epoch"], node_id(), Gate.boot()})
@@ -111,7 +111,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     Gate.install({"public", chain}, committed, node_id())
     assert {:ok, response, ctx} = Task.await(task)
     assert result(response) == "0x66"
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     assert Registry.lookup(Lasso.PubSub, topic) == []
   end
 
@@ -127,7 +127,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
                timeout_ms: 40
              })
 
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     assert Registry.lookup(Lasso.PubSub, Handoff.topic({"public", chain})) == []
   end
 
@@ -151,7 +151,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     Lasso.Test.Eventually.assert_eventually(fn -> Registry.lookup(Lasso.PubSub, topic) != [] end)
     Process.exit(caller, :kill)
     assert {:error, %Error{category: :cancelled}, ctx} = Task.await(task, 500)
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     assert Registry.lookup(Lasso.PubSub, topic) == []
   end
 
@@ -208,7 +208,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     assert {:error, %Error{data: %{reason: "published_block_unavailable"}} = error, ctx} =
              request(chain, "eth_getBlockByNumber", ["latest", true])
 
-    assert ctx.execution_envelope.dispatch_count > 0
+    assert ctx.request.budget.dispatch_count > 0
     assert %Lasso.RPC.AttemptTerminal.Response{kind: :success} = ctx.terminal_attempt_fact
     assert ctx.terminal_attempt_projection.evidence_qualification == :neutral
     assert ctx.terminal_attempt_projection.breaker_effect == :none
@@ -229,13 +229,13 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
              terminal =
              RequestPipeline.build_request_terminal(:error, error, ctx)
 
-    assert terminal.dispatch_count == ctx.execution_envelope.dispatch_count
+    assert terminal.dispatch_count == ctx.request.budget.dispatch_count
   end
 
   test "freshness expires from the block timestamp and requests cannot renew it", %{chain: chain} do
     publish(chain, 101, System.system_time(:second) - 120)
     assert {:error, %Error{data: %{reason: "block_stale"}} = error, ctx} = request(chain)
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
 
     assert %RequestTerminal.LocalFailure{reason: :block_publication, dispatch_count: 0} =
              RequestPipeline.build_request_terminal(:error, error, ctx)
@@ -346,7 +346,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
         assert {:error, %Error{data: %{reason: "publication_bootstrapping"}}, ctx} =
                  request(chain)
 
-        assert ctx.execution_envelope.dispatch_count == 0
+        assert ctx.request.budget.dispatch_count == 0
       after
         Gate.bootstrapped()
       end
@@ -398,7 +398,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     assert {:error, %Error{category: :invalid_params}, ctx} =
              request(chain, "eth_blockNumber", [], %{"bad" => "id"})
 
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
   end
 
   defp node_id, do: Lasso.Cluster.Topology.self_node_id()

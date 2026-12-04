@@ -1,0 +1,178 @@
+%% LassoCore.Classify: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Classify'}.
+{'provider_health_failure?',[provider_error],{ok,true}}.
+{'provider_health_failure?',[network_error],{ok,true}}.
+{'provider_health_failure?',[timeout],{ok,true}}.
+{'retriable?',[3.0,<<"already known">>,#{}],{ok,false}}.
+{'retriable?',[-32001,<<"the plan does not support this">>,
+               #{<<"data">> => <<"0x4e487b71">>}],
+              {ok,false}}.
+{'retriable?',[429,<<"retry in 1.237s">>,false],{ok,true}}.
+{'retriable?',[402,<<"ÿ">>,#{<<"retry_after">> => <<"3">>}],{ok,false}}.
+{'retriable?',[3.0,
+               <<"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé unauthorized"/utf8>>,
+               <<"0x08c379a0">>],
+              {ok,false}}.
+{'retriable?',[-32603,12,nil],{ok,true}}.
+{'retriable?',[nil,12,nil],{ok,false}}.
+{'retriable?',[-32099,<<"header not found">>,nil],{ok,true}}.
+{'retriable?',[-32600,nil,#{<<"retry_after">> => <<"3">>}],{ok,false}}.
+{'retriable?',[-32601,<<"already known">>,nil],{ok,true}}.
+{'definitive_baseline?',[client_error,code_based],{ok,false}}.
+{'definitive_baseline?',[block_not_available,http_status],{ok,true}}.
+{'definitive_baseline?',[execution_revert,message_pattern],{ok,true}}.
+{'definitive_baseline?',[method_not_found,definitive_code],{ok,true}}.
+{baseline,[-32700,
+           <<"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé unauthorized"/utf8>>,
+           <<"éééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééééé unauthorized"/utf8>>,
+           nil,nil],
+          {ok,{parse_error,definitive_code,unknown}}}.
+{baseline,[-32001,<<"retry in 1.237s">>,<<"retry in 1.237s">>,nil,nil],
+          {ok,{block_not_available,code_based,unknown}}}.
+{baseline,[-32005,<<"the plan does not support this">>,
+           <<"the plan does not support this">>,
+           #{<<"retry_after">> => <<"3">>},
+           nil],
+          {ok,{capability_violation,message_pattern,unknown}}}.
+{baseline,[-32603,<<>>,<<>>,<<"0x08c379a0">>,429],
+          {ok,{execution_revert,data_selector,unknown}}}.
+{baseline,[-32603,<<"too many requests">>,<<"too many requests">>,
+           #{<<"data">> => <<"0x4e487b71">>},
+           nil],
+          {ok,{execution_revert,data_selector,unknown}}}.
+{baseline,[-32001,<<"query returned more than 10000 results">>,
+           <<"query returned more than 10000 results">>,nil,nil],
+          {ok,{capability_violation,message_pattern,result_volume}}}.
+{baseline,[-32005,nil,nil,#{<<"retry_after">> => <<"3">>},nil],
+          {ok,{rate_limit,code_based,unknown}}}.
+{'breaker_penalty?',[unknown_error],{ok,false}}.
+{application_category,[block_not_available],{ok,capability}}.
+{application_category,[client_error],{ok,deterministic}}.
+{application_category,[quota],{ok,quota}}.
+{application_category,[invalid_params],{ok,deterministic}}.
+{application_category,[rate_limit],{ok,quota}}.
+{application_category,[execution_revert],{ok,deterministic}}.
+{application_category,[local_capacity_rejection],{ok,local_safety}}.
+{application_category,[method_not_found],{ok,capability}}.
+{resolution,[-32005,
+             {auth_error,message_pattern,unknown},
+             {auth_error,message_pattern},
+             false],
+            {ok,#{code => -32005,category => auth_error,
+                  'provider_health_failure?' => true,'retriable?' => true,
+                  'breaker_penalty?' => true,constraint_claim => unknown,
+                  baseline_category => auth_error,
+                  baseline_path => message_pattern,
+                  classification_path => message_pattern,
+                  'shared_control?' => false,control_category => auth_error}}}.
+{resolution,[-32602,
+             {rate_limit,message_pattern,unknown},
+             {rate_limit,message_pattern},
+             false],
+            {ok,#{code => -32602,category => rate_limit,
+                  'provider_health_failure?' => false,'retriable?' => true,
+                  'breaker_penalty?' => false,constraint_claim => unknown,
+                  baseline_category => rate_limit,
+                  baseline_path => message_pattern,
+                  classification_path => message_pattern,
+                  'shared_control?' => false,control_category => rate_limit}}}.
+{resolution,[nil,
+             {capability_violation,message_pattern,result_volume},
+             {capability_violation,message_pattern},
+             false],
+            {ok,#{code => nil,category => capability_violation,
+                  'provider_health_failure?' => false,'retriable?' => true,
+                  'breaker_penalty?' => false,
+                  constraint_claim => result_volume,
+                  baseline_category => capability_violation,
+                  baseline_path => message_pattern,
+                  classification_path => message_pattern,
+                  'shared_control?' => false,
+                  control_category => capability_violation}}}.
+{resolution,[-32600,
+             {invalid_request,definitive_code,unknown},
+             {invalid_request,definitive_code},
+             false],
+            {ok,#{code => -32600,category => invalid_request,
+                  'provider_health_failure?' => false,'retriable?' => false,
+                  'breaker_penalty?' => false,constraint_claim => unknown,
+                  baseline_category => invalid_request,
+                  baseline_path => definitive_code,
+                  classification_path => definitive_code,
+                  'shared_control?' => false,
+                  control_category => invalid_request}}}.
+{resolution,[-32000,
+             {server_error,message_pattern,unknown},
+             {server_error,message_pattern},
+             false],
+            {ok,#{code => -32000,category => server_error,
+                  'provider_health_failure?' => true,'retriable?' => true,
+                  'breaker_penalty?' => true,constraint_claim => unknown,
+                  baseline_category => server_error,
+                  baseline_path => message_pattern,
+                  classification_path => message_pattern,
+                  'shared_control?' => false,
+                  control_category => server_error}}}.
+{resolution,[-32700,
+             {parse_error,definitive_code,unknown},
+             {parse_error,definitive_code},
+             false],
+            {ok,#{code => -32700,category => parse_error,
+                  'provider_health_failure?' => false,'retriable?' => false,
+                  'breaker_penalty?' => false,constraint_claim => unknown,
+                  baseline_category => parse_error,
+                  baseline_path => definitive_code,
+                  classification_path => definitive_code,
+                  'shared_control?' => false,
+                  control_category => parse_error}}}.
+{resolution,[-32007,
+             {unclassified_server_error,code_based,unknown},
+             {unclassified_server_error,code_based},
+             false],
+            {ok,#{code => -32007,category => unclassified_server_error,
+                  'provider_health_failure?' => false,'retriable?' => false,
+                  'breaker_penalty?' => false,constraint_claim => unknown,
+                  baseline_category => unclassified_server_error,
+                  baseline_path => code_based,
+                  classification_path => code_based,
+                  'shared_control?' => false,
+                  control_category => unclassified_server_error}}}.
+{resolution,[-32603,
+             {internal_error,code_based,unknown},
+             {internal_error,code_based},
+             false],
+            {ok,#{code => -32603,category => internal_error,
+                  'provider_health_failure?' => true,'retriable?' => true,
+                  'breaker_penalty?' => true,constraint_claim => unknown,
+                  baseline_category => internal_error,
+                  baseline_path => code_based,
+                  classification_path => code_based,
+                  'shared_control?' => false,
+                  control_category => internal_error}}}.
+{categorize,[-32700,<<"try again in 2 seconds">>],{ok,parse_error}}.
+{categorize,[402,<<"already known">>],{ok,execution_revert}}.
+{categorize,[-32602,nil],{ok,invalid_params}}.
+{'quota_exhausted?',"È",{ok,false}}.
+{'quota_exhausted?',[<<"quota exhausted\n">>],{ok,true}}.
+{'quota_exhausted?',[<<"limit exceeded">>],{ok,false}}.
+{'quota_exhausted?',[402],{ok,true}}.
+{'retriable_for_category?',[provider_error],{ok,true}}.
+{'retriable_for_category?',[timeout],{ok,true}}.
+{categorize,[-32700,<<"payment required">>,<<"0x08c379a0">>],
+            {ok,execution_revert}}.
+{categorize,[-32001,<<"the plan does not support this">>,
+             #{<<"data">> => <<"0x4e487b71">>}],
+            {ok,execution_revert}}.
+{categorize,[-32099,<<"payment required">>,#{<<"status">> => 402}],
+            {ok,unclassified_server_error}}.
+{'invalid_request_plan_restriction?',[-32007,
+                                      <<"the plan does not support this">>,
+                                      #{<<"retry_after">> => <<"3">>}],
+                                     {ok,false}}.
+{'invalid_request_plan_restriction?',[-32600,<<"missing trie node">>,
+                                      #{<<"retry_after">> => <<"3">>}],
+                                     {ok,false}}.

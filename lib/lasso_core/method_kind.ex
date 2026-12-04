@@ -1,4 +1,4 @@
-defmodule Lasso.RPC.MethodRegistry do
+defmodule LassoCore.MethodKind do
   @moduledoc """
   Canonical registry of Ethereum JSON-RPC methods categorized by routing and
   capability concerns.
@@ -181,18 +181,17 @@ defmodule Lasso.RPC.MethodRegistry do
                          into: %{},
                          do: {method, category}
 
+  @all_methods :lists.uniq(
+                 for {_category, methods} <- @standard_methods, method <- methods, do: method
+               )
+
   @doc "Returns all standard method categories"
   @spec categories() :: %{atom() => [String.t()]}
   def categories, do: @standard_methods
 
   @doc "Returns flattened list of all standard methods"
   @spec all_methods() :: [String.t()]
-  def all_methods do
-    @standard_methods
-    |> Map.values()
-    |> List.flatten()
-    |> Enum.uniq()
-  end
+  def all_methods, do: @all_methods
 
   @doc "Returns methods in a specific category"
   @spec category_methods(atom()) :: [String.t()]
@@ -213,28 +212,28 @@ defmodule Lasso.RPC.MethodRegistry do
 
   @doc "Classify effects independently of provider support."
   @spec classify(String.t(), term()) ::
-          {Lasso.RPC.ExecutionEnvelope.execution_safety(), :registry | :signed_bytes | :default}
+          {LassoCore.Budget.execution_safety(), LassoCore.Budget.classified_by()}
   def classify(method, params \\ []) do
     cond do
-      method in @send_methods ->
-        {:raw_transaction_broadcast, :registry}
-
-      method_category(method) == :subscriptions ->
-        {:subscription, :registry}
-
-      method == "eth_getLogs" ->
-        {:replay_safe, :registry}
-
-      method_category(method) not in [:unknown, :filters, :local_only] ->
-        {:replay_safe, :registry}
-
-      method_category(method) == :unknown and signed_bytes?([params]) ->
-        {:raw_transaction_broadcast, :signed_bytes}
-
-      true ->
-        {:unknown, :default}
+      method in @send_methods -> {:raw_transaction_broadcast, :registry}
+      method == "eth_getLogs" -> {:replay_safe, :registry}
+      true -> classify_category(method_category(method), params)
     end
   end
+
+  defp classify_category(:subscriptions, _params), do: {:subscription, :registry}
+
+  defp classify_category(:unknown, params) do
+    case signed_bytes?([params]) do
+      true -> {:raw_transaction_broadcast, :signed_bytes}
+      false -> {:unknown, :default}
+    end
+  end
+
+  defp classify_category(category, _params) when category in [:filters, :local_only],
+    do: {:unknown, :default}
+
+  defp classify_category(_category, _params), do: {:replay_safe, :registry}
 
   # Tail-recursive work list visits every decoded value once, regardless of
   # parameter nesting. The request body limit already bounds the input.

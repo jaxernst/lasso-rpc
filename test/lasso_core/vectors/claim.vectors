@@ -1,0 +1,48 @@
+%% LassoCore.Claim: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Claim'}.
+{assess,[application_error,
+         {some,{code,provider_error}},
+         -32700,replay_safe,true,false],
+        {ok,ordinary_policy}}.
+{assess,[application_error,
+         {some,{code,client_error}},
+         -32700,replay_safe,true,false],
+        {ok,eligible_claim}}.
+{assess,[application_error,
+         {some,{code,provider_error}},
+         -32005,replay_safe,false,false],
+        {ok,unproven_envelope}}.
+{assess,[success,none,nil,raw_transaction_broadcast,true,false],
+        {ok,not_application_claim}}.
+{assess,[application_error,none,-32601,raw_transaction_broadcast,true,false],
+        {ok,missing_resolution}}.
+{assess,[application_error,
+         {some,{code,invalid_params}},
+         -32000,replay_safe,true,true],
+        {ok,operator_policy}}.
+{assess,[application_error,
+         {some,{message,execution_revert}},
+         -32700,replay_safe,true,false],
+        {ok,message_revert_shadow_only}}.
+{assess,[application_error,
+         {some,{code,local_capacity_rejection}},
+         -32000,raw_transaction_broadcast,true,false],
+        {ok,local_safety}}.
+{assess,[application_error,
+         {some,{data_selector,invalid_params}},
+         3,replay_safe,false,false],
+        {ok,structural_revert}}.
+{assess,[application_error,
+         {some,{code,invalid_params}},
+         -32602,raw_transaction_broadcast,false,false],
+        {ok,unsafe_execution}}.
+{assess,[application_error,
+         {some,{code,local_capacity_rejection}},
+         3.0,replay_safe,false,false],
+        {ok,execution_code}}.
+{settlement,[caller_abandoned,method_not_found],{ok,local_terminal}}.
+{vendor_relation,[{some,alpha},none],{ok,unknown}}.

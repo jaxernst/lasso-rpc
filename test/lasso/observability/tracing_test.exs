@@ -48,7 +48,7 @@ defmodule Lasso.Observability.TracingTest do
 
   defp attributes(record), do: :otel_attributes.map(span(record, :attributes))
   defp opts, do: %RequestOptions{profile: "public", timeout_ms: 1_000}
-  defp result, do: {:ok, :value, %{execution_envelope: %{dispatch_count: 2}}}
+  defp result, do: {:ok, :value, %{request: %{budget: %{dispatch_count: 2}}}}
 
   test "disabled tracing preserves results, headers, context and logger metadata", state do
     Lasso.Observability.Tracing.configure(false)

@@ -2,7 +2,6 @@ defmodule Lasso.Core.Request.ExecutionScopeTest do
   use ExUnit.Case, async: true
 
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.RPC.ExecutionEnvelope
 
   test "scope constructors validate ownership identities and absolute deadlines" do
     assert_raise ArgumentError, fn -> ExecutionScope.local(:not_a_pid) end
@@ -44,31 +43,6 @@ defmodule Lasso.Core.Request.ExecutionScopeTest do
     assert guard == nil
     assert Process.info(self(), :monitors) == before
     assert :ok = ExecutionScope.close(guard)
-  end
-
-  test "an explicit deadline can shorten but never extend the timeout deadline" do
-    started_at_us = 1_000_000
-
-    shortened =
-      ExecutionEnvelope.new("request", "eth_blockNumber", 100,
-        started_at_us: started_at_us,
-        deadline_us: started_at_us + 50_000
-      )
-
-    extended =
-      ExecutionEnvelope.new("request", "eth_blockNumber", 100,
-        started_at_us: started_at_us,
-        deadline_us: started_at_us + 500_000
-      )
-
-    assert shortened.deadline_us == started_at_us + 50_000
-    assert extended.deadline_us == started_at_us + 100_000
-
-    assert ExecutionEnvelope.cap_deadline(shortened, started_at_us + 75_000).deadline_us ==
-             shortened.deadline_us
-
-    assert ExecutionEnvelope.cap_deadline(extended, started_at_us + 25_000).deadline_us ==
-             started_at_us + 25_000
   end
 
   defp caller_monitors(owner, caller) do

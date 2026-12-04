@@ -1,6 +1,6 @@
 defmodule Lasso.Test.Harness.Fleet do
   @moduledoc """
-  Real port-0 HTTP/WS upstreams with per-method action queues and an owned ledger.
+  Real loopback HTTP/WS upstreams with per-method action queues and an owned ledger.
 
   `drain/1` acknowledges all requests recorded before its reply; it does not wait
   for held responses or predict future sends. Retire the tenant before `stop/1`.
@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.Fleet do
   """
   use GenServer
 
-  @doc "Starts one owned HTTP/WS upstream on loopback port 0."
+  @doc "Starts one owned HTTP/WS upstream on loopback."
   def start!(owner, name) do
     {:ok, pid} = GenServer.start(__MODULE__, {owner, name})
     GenServer.call(pid, :endpoint)
@@ -24,6 +24,13 @@ defmodule Lasso.Test.Harness.Fleet do
 
   def release(f, token, action), do: GenServer.call(f.pid, {:release, token, action})
 
+  @doc """
+  Delays every later answer by `delay_ms`. Upstreams a head round asks together then answer in
+  a fixed order, and their latencies stay apart, so neither which answer is newest nor which
+  upstream is fastest follows the scheduler.
+  """
+  def pace(f, delay_ms), do: GenServer.call(f.pid, {:pace, delay_ms})
+
   def notify(%{connection: pid, action: {:answer, subscription}}, result),
     do: send(pid, {:fixture_notification, subscription, result})
 
@@ -34,21 +41,36 @@ defmodule Lasso.Test.Harness.Fleet do
 
   def connection_event(fleet, method), do: GenServer.call(fleet, {:connection_event, method})
 
+  @doc "The current time as a block's timestamp quantity, named by a recording rather than compared."
+  def block_timestamp do
+    seconds = System.system_time(:second)
+    hex = Integer.to_string(seconds, 16)
+
+    Lasso.Test.Differential.Recorder.clock_reading([
+      seconds,
+      seconds * 1_000,
+      "0x" <> hex,
+      "0x" <> String.downcase(hex)
+    ])
+
+    "0x" <> hex
+  end
+
   @impl true
   def init({owner, name}) do
     ref = {__MODULE__, make_ref()}
 
-    {:ok, _} =
-      :cowboy.start_clear(ref, %{socket_opts: [ip: {127, 0, 0, 1}, port: 0]}, %{
-        env: %{dispatch: :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])}
-      })
+    {:ok, _, path} = listen(ref)
+    authority = "127.0.0.1:#{:ranch.get_port(ref)}#{path}"
 
     endpoint = %{
       pid: self(),
       name: name,
-      url: "http://127.0.0.1:#{:ranch.get_port(ref)}",
-      ws_url: "ws://127.0.0.1:#{:ranch.get_port(ref)}/ws"
+      url: "http://#{authority}",
+      ws_url: "ws://#{authority}/ws"
     }
+
+    Lasso.Test.Differential.Recorder.upstream(name, [endpoint.url, endpoint.ws_url])
 
     {:ok,
      %{
@@ -59,8 +81,49 @@ defmodule Lasso.Test.Harness.Fleet do
        name: name,
        scripts: %{},
        calls: [],
-       holds: %{}
+       holds: %{},
+       delay_ms: 0
      }}
+  end
+
+  defp listen(ref) do
+    {ports, path} = address()
+    dispatch = :cowboy_router.compile([{:_, [{:_, __MODULE__.Wire, self()}]}])
+
+    ports
+    |> Enum.reduce_while({:error, :eaddrinuse}, fn port, _ ->
+      options = %{socket_opts: [ip: {127, 0, 0, 1}, port: port]}
+
+      case :cowboy.start_clear(ref, options, %{env: %{dispatch: dispatch}}) do
+        {:error, :eaddrinuse} = busy -> {:cont, busy}
+        started -> {:halt, started}
+      end
+    end)
+    |> case do
+      {:ok, listener} -> {:ok, listener, path}
+      error -> error
+    end
+  end
+
+  # Under the trace differential every run must see the same URLs, so upstreams take ports in
+  # turn from the block the run was given instead of port 0. Each test starts at its own
+  # offset, so a test that starts more or fewer upstreams leaves the ports of the tests after
+  # it alone. A port another process holds is skipped for the next one; the path keeps the
+  # upstream's draw, and the recording names the port by the upstream, so a skip changes
+  # nothing two runs compare. Ports repeat across tests, so the path names the test and
+  # upstream: the node keys breaker and learned state by URL, and a later test must not
+  # inherit an earlier one's.
+  defp address do
+    case System.get_env("LASSO_DIFF_PORTS") do
+      nil ->
+        {[0], ""}
+
+      base ->
+        base = String.to_integer(base)
+        {test, count} = Lasso.Test.Harness.Unique.sequence(:port)
+        first = test * 16 + count
+        {Enum.map(0..498, &(base + rem(first + &1, 499))), "/u#{test}-#{count}"}
+    end
   end
 
   @impl true
@@ -94,6 +157,7 @@ defmodule Lasso.Test.Harness.Fleet do
     do: {:reply, :ok, put_in(s.scripts[method], {calls, fallback})}
 
   def handle_call(:drain, _, s), do: {:reply, Enum.reverse(s.calls), s}
+  def handle_call({:pace, delay_ms}, _, s), do: {:reply, :ok, %{s | delay_ms: delay_ms}}
 
   def handle_call({:release, token, action}, _, s) do
     case Map.pop(s.holds, token) do
@@ -133,6 +197,7 @@ defmodule Lasso.Test.Harness.Fleet do
         other -> other
       end
 
+    Lasso.Test.Differential.Recorder.arrival(s.name, transport, request, action)
     report = %{fleet: s.name, transport: transport, request: request, action: action}
     report = if transport == :ws, do: Map.put(report, :connection, pid), else: report
     send(s.owner, {:fleet, self(), report})
@@ -149,7 +214,9 @@ defmodule Lasso.Test.Harness.Fleet do
         _ -> s
       end
 
-    {:reply, action, s}
+    if s.delay_ms > 0,
+      do: {:reply, {:after, s.delay_ms, action}, s},
+      else: {:reply, action, s}
   end
 
   defp default("eth_chainId"), do: {:answer, "0x7a69"}
@@ -159,7 +226,7 @@ defmodule Lasso.Test.Harness.Fleet do
       {:answer,
        %{
          number: "0x3e8",
-         timestamp: "0x#{Integer.to_string(System.system_time(:second), 16)}",
+         timestamp: block_timestamp(),
          hash: "0x" <> String.duplicate("a", 64)
        }}
 
@@ -170,7 +237,7 @@ defmodule Lasso.Test.Harness.Fleet do
 
   defmodule Wire do
     def init(req, fleet) do
-      if :cowboy_req.path(req) == "/ws" do
+      if String.ends_with?(:cowboy_req.path(req), "/ws") do
         Lasso.Test.Harness.Fleet.connection_event(fleet, "fixture_upgrade")
         |> released()
 
@@ -240,6 +307,11 @@ defmodule Lasso.Test.Harness.Fleet do
       do: {:reply, {:close, 1011, "scripted disconnect"}, fleet}
 
     def websocket_info(_, fleet), do: {:ok, fleet}
+
+    defp released({:after, delay_ms, action}) do
+      Process.sleep(delay_ms)
+      released(action)
+    end
 
     defp released({:hold, token}) do
       receive do

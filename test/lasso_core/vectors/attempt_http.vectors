@@ -1,0 +1,87 @@
+%% LassoCore.Attempt.Http: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Attempt.Http'}.
+{status,[404],{ok,check_body}}.
+{status,[299],{ok,success}}.
+{status,[402],{ok,rate_limited}}.
+{status,[429],{ok,rate_limited}}.
+{status,"È",{ok,success}}.
+{certainty,[started,true],{ok,indeterminate}}.
+{certainty,[confirmed,false],{ok,dispatched}}.
+{certainty,[not_started,false],{ok,indeterminate}}.
+{certainty,[not_started,true],{ok,not_dispatched}}.
+{normalized_report,[-32000,ambiguous,0,none],
+                   {ok,{terminal,response,
+                                 #{response_kind => error,io_duration_us => 0,
+                                   error_code => -32000,
+                                   error_category => ambiguous}}}}.
+{normalized_report,[-32005,rate_limit,0,{some,600000}],
+                   {ok,{terminal,response,
+                                 #{response_kind => error,io_duration_us => 0,
+                                   error_code => -32005,
+                                   error_category => rate_limit,
+                                   retry_after_ms => 600000}}}}.
+{failed_status,[404],{ok,client_error}}.
+{failed_status,[408],{ok,server_error}}.
+{failed_status,[500],{ok,server_error}}.
+{crash_error,[raised,indeterminate],{ok,{network_error,<<"Request failed">>}}}.
+{crash_error,[raised,not_dispatched],
+             {ok,{local_capacity_rejection,pool_checkout_timeout}}}.
+{crash_error,[caught,not_dispatched],
+             {ok,{local_capacity_rejection,pool_unavailable}}}.
+{start_refusal,[{upstream_request_budget_exhausted,http}],
+               {ok,{local,{upstream_request_budget_exhausted,http}}}}.
+{start_refusal,[owner_down],
+               {ok,{local,{local_capacity_rejection,dispatch_cancelled}}}}.
+{start_refusal,[deadline_expired],
+               {ok,{deadline,{local_capacity_rejection,deadline}}}}.
+{connect_reason,[econnreset],{ok,connect_failure}}.
+{connect_reason,[ehostunreach],{ok,local}}.
+{failed_report,[{client_error,302},7],
+               {ok,{terminal,transport_failure,
+                             #{reason => client_error,
+                               certainty => dispatched}}}}.
+{failed_report,[{rate_limit,none},7],
+               {ok,{terminal,response,
+                             #{response_kind => error,io_duration_us => 7,
+                               error_code => -32005,
+                               error_category => rate_limit}}}}.
+{failed_report,[{rate_limit,{some,3000}},7],
+               {ok,{terminal,response,
+                             #{response_kind => error,io_duration_us => 7,
+                               error_code => -32005,
+                               error_category => rate_limit,
+                               retry_after_ms => 3000}}}}.
+{failed_report,[{client_error,406},7],
+               {ok,{terminal,response,
+                             #{response_kind => error,io_duration_us => 7,
+                               error_code => -32006,
+                               error_category => capability_violation}}}}.
+{answer_owner,[raw_transaction_broadcast],{ok,normalized}}.
+{answer_owner,[replay_safe],{ok,transport}}.
+{retention,[untracked,404],{ok,plain}}.
+{retention,[tracked,200],{ok,leased}}.
+{retention,[tracked,401],{ok,leased_with_status}}.
+{retention,[tracked,403],{ok,leased_with_status}}.
+{failure_report,[dispatched,{transport_error,closed}],
+                {ok,{terminal,transport_failure,
+                              #{reason => closed,certainty => dispatched}}}}.
+{failure_report,[dispatched,{transport_error,nxdomain}],
+                {ok,{terminal,transport_failure,
+                              #{reason => dns,certainty => dispatched}}}}.
+{failure_report,[indeterminate,{transport_error,ehostunreach}],
+                {ok,{terminal,transport_failure,
+                              #{reason => connection,
+                                certainty => indeterminate}}}}.
+{failure_report,[not_dispatched,{transport_error,ehostunreach}],
+                {ok,{predispatch,pool_unavailable}}}.
+{failure_report,[indeterminate,{transport_error,timeout}],
+                {ok,{terminal,transport_failure,
+                              #{reason => timeout,
+                                certainty => indeterminate}}}}.
+{failure_report,[dispatched,http_error],
+                {ok,{terminal,transport_failure,
+                              #{reason => protocol,certainty => dispatched}}}}.

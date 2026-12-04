@@ -16,7 +16,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   }
 
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Strategies.{BalancedFast, LoadBalanced}
+  alias Lasso.RPC.Strategies.LoadBalanced
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.RPC.Selection.CandidateCursor
 
@@ -97,16 +97,16 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
           :rand.seed(:exsss, {seed, seed + 1, seed + 2})
 
           # Fresh fixtures carry no failure evidence, so load-balanced weighs every route
-          # alike; this draws the same random numbers its weighted permutations do.
-          order =
+          # alike and draws the same random numbers this order does. It calls the core
+          # directly, since a call into the mocked module here breaks the passthrough below.
+          groups =
             channels
-            |> Enum.group_by(& &1.instance_id)
+            |> Enum.map(&{&1, :none})
+            |> Enum.group_by(fn {channel, _rate} -> channel.instance_id end)
             |> Map.values()
-            |> Enum.map(&{&1, 1.0})
-            |> BalancedFast.weighted_permutation()
-            |> Enum.flat_map(fn group ->
-              group |> Enum.map(&{&1, 1.0}) |> BalancedFast.weighted_permutation()
-            end)
+
+          draws = for _draw <- 1..(length(groups) + length(channels)), do: :rand.uniform()
+          order = LassoCore.Rank.by_instance(groups, draws)
 
           List.last(order).provider_id == "capable"
         end)
@@ -125,7 +125,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
              })
 
     assert context.executed_channel.provider_id == "capable"
-    assert context.execution_envelope.dispatch_count == 3
+    assert context.request.budget.dispatch_count == 3
     [first, second, {"capable", :http}] = dispatched(3)
     assert MapSet.new([elem(first, 0), elem(second, 0)]) == MapSet.new(["bad-a", "bad-b"])
   end
@@ -149,7 +149,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       for _ <- 1..1200, reduce: %{} do
         counts ->
           assert {:ok, _, context} = execute(chain, [], :both)
-          assert context.execution_envelope.dispatch_count == 1
+          assert context.request.budget.dispatch_count == 1
           [{provider, _}] = dispatched(1)
           assert context.executed_channel.provider_id == provider
           Map.update(counts, provider, 1, &(&1 + 1))
@@ -205,16 +205,16 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     assert {:ok, _, ctx} = execute(chain, params, :both)
     assert ctx.executed_channel.provider_id == "capable"
-    assert ctx.execution_envelope.dispatch_count == 3
-    assert ctx.execution_envelope.candidate_admission_count == 3
-    assert ctx.execution_envelope.dispatch_limit == 3
-    assert ctx.execution_envelope.deadline_us - ctx.execution_envelope.started_at_us == 2_000_000
+    assert ctx.request.budget.dispatch_count == 3
+    assert ctx.request.budget.candidate_admission_count == 3
+    assert ctx.request.budget.dispatch_limit == 3
+    assert ctx.request.budget.deadline_us == 2_000_000
     expected = Enum.uniq_by(order, &elem(&1, 0)) |> Enum.take(3)
     assert dispatched(3) == expected
 
     assert {:ok, _, recovered} = execute(chain, params, :http)
     assert recovered.executed_channel.provider_id == "capable"
-    assert recovered.execution_envelope.dispatch_count <= 3
+    assert recovered.request.budget.dispatch_count <= 3
   end
 
   test "hash state selectors preserve archive diversity within the HTTP dispatch budget" do
@@ -242,15 +242,15 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     assert {:ok, _, ctx} = execute(chain, params, :http)
     assert ctx.executed_channel.provider_id == "capable"
-    assert ctx.execution_envelope.dispatch_count == 3
-    assert ctx.execution_envelope.dispatch_limit == 3
-    assert ctx.execution_envelope.deadline_us - ctx.execution_envelope.started_at_us == 2_000_000
+    assert ctx.request.budget.dispatch_count == 3
+    assert ctx.request.budget.dispatch_limit == 3
+    assert ctx.request.budget.deadline_us == 2_000_000
     assert dispatched(3) == order
     refute_receive {:dispatched, "recent-a", _}, 10
     refute_receive {:dispatched, "recent-b", _}, 10
 
     assert {:ok, _, recovered} = execute(chain, params, :http, "capable")
-    assert recovered.execution_envelope.dispatch_count == 1
+    assert recovered.request.budget.dispatch_count == 1
   end
 
   test "block-hash log filters dispatch only to archive-capable providers" do
@@ -268,7 +268,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
              })
 
     assert ctx.executed_channel.provider_id == "capable"
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     assert_receive {:dispatched, "capable", :http}
     refute_receive {:dispatched, "recent-a", :http}, 10
   end
@@ -299,7 +299,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       ranked = LoadBalanced.rank_channels(input, method, context(method), "public", 1)
       assert MapSet.new(ranked) == MapSet.new(input)
       assert LoadBalanced.order_fallbacks(ranked, method) == ranked
-      assert ExecutionEnvelope.new("safety", method, 2_000).dispatch_limit == 1
+      assert ExecutionEnvelope.budget(method, [], 2_000, 0, nil).dispatch_limit == 1
     end
 
     # Ranking keeps each instance's routes together. Distinct-instance fallback order belongs
@@ -364,7 +364,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     {seed, _} = find_order(snapshot, plan, params, :both, &(hd(&1) == {"capable", :http}))
     :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     assert {:ok, _, ctx} = execute(chain, params, :both)
-    assert ctx.execution_envelope.dispatch_count == 2
+    assert ctx.request.budget.dispatch_count == 2
     assert dispatched(2) == [{"capable", :http}, {"capable", :ws}]
   end
 
@@ -419,7 +419,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     assert_receive :fallback_order_pinned
     assert ctx.executed_channel.provider_id == "capable"
     assert ctx.executed_channel.transport == :http
-    assert ctx.execution_envelope.dispatch_count <= 3
+    assert ctx.request.budget.dispatch_count <= 3
   end
 
   test "cursor deferral stays bounded and existing channel return limits hold" do
@@ -604,8 +604,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
 
     :rand.seed(:exsss, {seed, seed + 1, seed + 2})
     assert {:ok, _, ctx} = execute(chain, params, :both)
-    assert ctx.execution_envelope.dispatch_count == 3
-    assert ctx.execution_envelope.candidate_admission_count == 4
+    assert ctx.request.budget.dispatch_count == 3
+    assert ctx.request.budget.candidate_admission_count == 4
     assert dispatched(3) == [{"bad-a", :http}, {"bad-b", :http}, {"capable", :http}]
   end
 

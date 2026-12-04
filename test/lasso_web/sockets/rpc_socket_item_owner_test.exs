@@ -228,7 +228,7 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
 
     assert {:ok, state} = forward(state, 7)
     assert map_size(state.forwarded_items) == 1
-    assert_receive {:item_owner_started, item_ref, owner, work}
+    assert_receive {:item_owner_started, item_ref, owner, _work}
     assert_receive result = {:rpc_item_result, ^item_ref, ^owner, _result}
 
     assert {:push, {:text, json}, state} = RPCSocket.handle_info(result, state)

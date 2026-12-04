@@ -1,0 +1,54 @@
+%% LassoCore.Head: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Head'}.
+{'published?',[100,
+               {some,<<"0xabababababababababababababababababababababababababababababababab">>},
+               [#{},<<"0x1">>],
+               100,
+               <<"0xabababababababababababababababababababababababababababababababab">>],
+              {ok,false}}.
+{'published?',[100,
+               {some,<<"0xabababababababababababababababababababababababababababababababab">>},
+               [],100,nil],
+              {ok,false}}.
+{'published?',[100,
+               {some,<<"0xabababababababababababababababababababababababababababababababab">>},
+               [#{},#{}],
+               100,
+               <<"0xabababababababababababababababababababababababababababababababab">>],
+              {ok,true}}.
+{acquisition,[<<"eth_blockNumber">>,[]],{ok,{some,block_number}}}.
+{acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>,true]],
+             {ok,{some,{latest_block,full}}}}.
+{'acquisition?',[<<"eth_getBlockByNumber">>,[<<"latest">>,false]],{ok,true}}.
+{'acquisition?',[<<"eth_getBlockByNumber">>,[<<"latest">>]],{ok,false}}.
+{age_ms,[1001000,1000],{ok,1000}}.
+{age_ms,[999999,1000],{ok,0}}.
+{'full?',[block_number],{ok,false}}.
+{'full?',[{latest_block,full}],{ok,true}}.
+{'full?',[{latest_block,header}],{ok,false}}.
+{check,[99,1700000016,1700000000000,{some,100},none,60000],
+       {ok,{error,target_mismatch}}}.
+{check,[100,1700000015,1700000000000,{some,100},none,48000],{ok,ok}}.
+{check,[100,1699999940,1700000000000,none,{some,100},60000],{ok,ok}}.
+{max_age_ms,[none],{ok,60000}}.
+{max_age_ms,[{some,20000}],{ok,80000}}.
+{block_time,[0],{ok,none}}.
+{block_time,[1],{ok,{some,1}}}.
+{preferred_height,[{some,101},none],{ok,{some,101}}}.
+{preferred_height,[{some,101},{some,100}],{ok,{some,101}}}.
+{preferred_height,[{some,100},{some,100}],{ok,none}}.
+{reason_text,[head_in_future],{ok,<<"head_in_future">>}}.
+{reason_text,[invalid_quantity],{ok,<<"invalid_head_response">>}}.
+{reason_text,[target_mismatch],{ok,<<"target_mismatch">>}}.
+{reason_text,[head_regression],{ok,<<"head_regression">>}}.
+{reason_text,[head_too_old],{ok,<<"head_too_old">>}}.
+{reason_text,[floor_unavailable],{ok,<<"floor_unavailable">>}}.
+{reason_text,[block_hash_changed],{ok,<<"block_hash_changed">>}}.
+{target,[first,{some,100}],{ok,none}}.
+{target,[retry,none],{ok,none}}.
+{recovery_gap,[{some,99},100],{ok,{some,0}}}.
+{recovery_gap,[none,100],{ok,none}}.

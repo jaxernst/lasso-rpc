@@ -69,7 +69,7 @@ defmodule Lasso.Harness.HangingUpstreamTest do
   end
 
   defp journey(count, fun) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleets = for n <- 1..count, do: Fleet.start!(self(), "hang-#{n}-#{unique}")
 
     try do

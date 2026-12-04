@@ -48,9 +48,9 @@ defmodule Lasso.RPC.StaleHedge do
   alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.CandidateCursor
+  alias LassoCore.Hedge
 
   @table :lasso_stale_hedges
-  @hedged_families [:basic, :state, :logs, :transaction]
 
   @spec create_table!() :: atom()
   def create_table!, do: :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
@@ -67,15 +67,17 @@ defmodule Lasso.RPC.StaleHedge do
       ) do
     key = {ctx.chain_id, candidate.instance_id, transport, Workload.family(ctx.method)}
 
-    with true <- ctx.opts.request_origin == :client,
-         true <- ctx.execution_envelope.execution_safety == :replay_safe,
-         true <- elem(key, 3) in @hedged_families,
-         false <- RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
-         false <- small_budget?(candidate.config),
-         true <- hedgeable_range?(ctx),
-         true <- claim(key) do
-      start(cursor, key, ctx)
-    end
+    claimable? =
+      Hedge.claim?(
+        ctx.opts.request_origin,
+        ctx.request.budget.execution_safety,
+        elem(key, 3),
+        RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
+        small_budget?(candidate.config),
+        range_ends(ctx.method, ctx.params)
+      )
+
+    if claimable? and claim(key), do: start(cursor, key, ctx)
 
     :ok
   rescue
@@ -123,64 +125,93 @@ defmodule Lasso.RPC.StaleHedge do
       # Preparation gets its own cap. A lookup that runs out sends nothing, so it records no
       # evidence; one that finishes leaves the send its full timeout.
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
+      cursor = %{cursor | deadline_us: prepare_by_us}
 
-      with {:ok, target} <- CandidateCursor.hedge_channel(%{cursor | deadline_us: prepare_by_us}),
-           true <- eligible?(target, method, params),
-           true <- dispatched?(send_hedge(target, {chain_id, method, params}, timeout_ms)) do
-        :ets.update_counter(@table, key, {3, 1})
-        :ets.update_element(@table, key, {4, true})
-      else
-        _refused -> reopen(key)
+      case hedge(cursor, {chain_id, method, params}, timeout_ms) do
+        true ->
+          :ets.update_counter(@table, key, {3, 1})
+          :ets.update_element(@table, key, {4, true})
+
+        false ->
+          reopen(key)
       end
     end)
   end
+
+  # Sends the hedge when its route is found and takes it; whether the send reached an upstream.
+  defp hedge(cursor, {_chain_id, method, params} = request, timeout_ms) do
+    case CandidateCursor.hedge_channel(cursor) do
+      {:ok, target} ->
+        AdapterFilter.method_supported?(target, method) and
+          Hedge.within_span?(span(method, target, params)) and
+          AdapterFilter.validate_params(target, method, params) == :ok and
+          dispatched?(send_hedge(target, request, timeout_ms))
+
+      _refused ->
+        false
+    end
+  end
+
+  defp span("eth_getLogs", target, params) do
+    limit =
+      case AdapterFilter.logs_span_limit(target) do
+        limit when is_integer(limit) -> {:some, limit}
+        _unbounded -> :none
+      end
+
+    {limit, logs_bound(target, params, "fromBlock"), logs_bound(target, params, "toBlock")}
+  end
+
+  defp span(_method, _target, _params), do: :any
 
   # A declared request budget marks a provider whose sends are scarce, so it takes no hedges.
   # This is the one place that decides which budgets are small enough to skip.
   defp small_budget?(config), do: Map.get(config, :request_budget) != nil
 
-  # A logs read whose range can never be bounded takes no claim. This reads only the params, so
-  # the reply never waits on a head lookup; the task resolves `latest` against the head.
-  defp hedgeable_range?(%RequestContext{method: "eth_getLogs", params: params}) do
-    with [%{} = filter] <- List.wrap(params),
-         {:ok, from} <- range_end(Map.get(filter, "fromBlock", "latest")),
-         {:ok, to} <- range_end(Map.get(filter, "toBlock", "latest")) do
-      :latest in [from, to] or to >= from
-    else
-      _unbounded -> false
+  # The ends of a logs read's range from its params alone, so the reply never waits on a head
+  # lookup; the task resolves `latest` against the head.
+  defp range_ends("eth_getLogs", params), do: range_ends(params)
+  defp range_ends(_method, _params), do: :any
+
+  defp range_ends([%{} = filter]),
+    do:
+      {range_end(Map.get(filter, "fromBlock", "latest")),
+       range_end(Map.get(filter, "toBlock", "latest"))}
+
+  defp range_ends(%{} = filter), do: range_ends([filter])
+  defp range_ends(_params), do: {:unbounded, :unbounded}
+
+  defp range_end("latest"), do: :latest
+
+  defp range_end("0x" <> _ = bound) do
+    case AdapterHelpers.parse_block_number(bound, %{}) do
+      {:ok, number} -> number
+      _invalid -> :unbounded
     end
   end
 
-  defp hedgeable_range?(_ctx), do: true
-
-  defp range_end("latest"), do: {:ok, :latest}
-  defp range_end("0x" <> _ = bound), do: AdapterHelpers.parse_block_number(bound, %{})
-  defp range_end(_bound), do: :error
-
-  defp eligible?(target, method, params) do
-    AdapterFilter.method_supported?(target, method) and
-      (method != "eth_getLogs" or logs_span_within_limit?(target, params)) and
-      AdapterFilter.validate_params(target, method, params) == :ok
-  end
+  defp range_end(_bound), do: :unbounded
 
   # A logs hedge needs a known span and both ends of the range as block numbers within it, so
   # its cost is bounded. `latest` counts only against a qualified head; other tags never do.
-  defp logs_span_within_limit?(target, params) do
+  defp logs_bound(target, params, field) do
     head = %{profile: target.profile, chain_id: target.chain_id}
 
-    with limit when is_integer(limit) <- AdapterFilter.logs_span_limit(target),
-         [%{} = filter] <- List.wrap(params),
-         {:ok, from} <- logs_bound(Map.get(filter, "fromBlock", "latest"), head),
-         {:ok, to} <- logs_bound(Map.get(filter, "toBlock", "latest"), head) do
-      to >= from and to - from <= limit
-    else
-      _unbounded -> false
+    case List.wrap(params) do
+      [%{} = filter] -> block_bound(Map.get(filter, field, "latest"), head)
+      _unbounded -> :error
     end
   end
 
-  defp logs_bound("latest", head), do: AdapterHelpers.parse_block_number("latest", head)
-  defp logs_bound("0x" <> _ = bound, head), do: AdapterHelpers.parse_block_number(bound, head)
-  defp logs_bound(_bound, _head), do: :error
+  defp block_bound("latest", head), do: bound(AdapterHelpers.parse_block_number("latest", head))
+
+  defp block_bound("0x" <> _ = bound, head),
+    do: bound(AdapterHelpers.parse_block_number(bound, head))
+
+  defp block_bound(_bound, _head), do: :error
+
+  defp bound({:ok, height}), do: {:ok, height}
+  defp bound(_unknown), do: :error
 
   defp window_open?(key, now_ms) do
     case :ets.lookup(@table, key) do
@@ -234,8 +265,8 @@ defmodule Lasso.RPC.StaleHedge do
     result
   end
 
-  defp dispatched?({_status, _response, %RequestContext{execution_envelope: envelope}}),
-    do: envelope.dispatch_count > 0
+  defp dispatched?({_status, _response, %RequestContext{request: %{budget: budget}}}),
+    do: budget.dispatch_count > 0
 
   defp dispatched?(_result), do: false
 end

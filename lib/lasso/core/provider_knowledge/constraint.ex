@@ -7,9 +7,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.{AttemptTerminal, RequestAnalysis}
+  alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.ProviderKnowledge.Revalidation
   alias Lasso.RPC.Response.Success
+  alias LassoCore.Analysis
 
   @doc "Returns only bounded metadata needed by outcome learners."
   @spec evidence_options(map(), map(), map()) :: keyword()
@@ -39,7 +40,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
 
     historical? =
       (constraint == :archival or not is_nil(verification)) and
-        is_integer(RequestAnalysis.historical_height(ctx.method, ctx.params))
+        is_integer(Analysis.historical_height(ctx.method, ctx.params))
 
     cond do
       constraint == :archival and historical? ->

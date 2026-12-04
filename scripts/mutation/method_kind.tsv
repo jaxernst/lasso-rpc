@@ -1,0 +1,16 @@
+# Mutants of lib/lasso_core/method_kind.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+d47e278c4791	survived	equivalent: the swapped clauses' patterns cannot overlap
+2945d005e9c3	survived	equivalent: an empty list then falls to the clause that skips a non-binary value
+0d480f2f4b59	survived	equivalent: the swapped clauses' patterns cannot overlap
+21032d34da45	survived	equivalent: the swapped clauses' patterns cannot overlap
+6fdd69bf8265	survived	equivalent: the swapped clauses' patterns cannot overlap
+4a95590836ed	survived	equivalent: the swapped clauses' patterns cannot overlap
+c58b7079c497	survived	equivalent: the swapped clauses' patterns cannot overlap
+938b372e2d4d	survived	equivalent: the swapped clauses' patterns cannot overlap
+a833484d7868	survived	equivalent: the swapped clauses' patterns cannot overlap
+d9e8c8bc9bd6	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
+ffe9b5f0ffd2	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
+af07438876e5	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read
+679ad634864d	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read

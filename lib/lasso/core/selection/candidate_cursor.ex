@@ -749,9 +749,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     case strategy do
       :priority ->
-        Enum.sort_by(descriptors, fn {provider, protocol} ->
-          {provider.priority, if(protocol == :http, do: 0, else: 1)}
-        end)
+        LassoCore.Rank.by_priority(
+          for {provider, protocol} = descriptor <- descriptors,
+              do: {descriptor, provider.priority, protocol}
+        )
 
       :load_balanced ->
         now_us = System.monotonic_time(:microsecond)

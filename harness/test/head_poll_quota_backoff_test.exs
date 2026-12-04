@@ -12,12 +12,16 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
               %{error: %{code: 429, message: "Too many requests"}}}
 
   test "an HTTP 429 naming exhausted monthly capacity holds head polling for an hour" do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
 
     [quota, throttle, backup] =
       fleets =
       for name <- ["poll-quota-429", "poll-throttle-429", "poll-backup"],
           do: Fleet.start!(self(), "#{name}-#{unique}")
+
+    # The backup answers each round after the throttled route, so its head is the newest
+    # observation in every run.
+    Fleet.pace(backup, 20)
 
     try do
       tenant =
@@ -68,12 +72,13 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
         # With the quota route held, reads skip to the backup while the throttle is held
         # and return to the throttle once its cooldown ends; a late observer only
         # lengthens the measurement.
-        Settle.await("throttled route held", fn ->
+        Settle.at("throttled route held", sent_at + 200, fn ->
           if read(tenant, fleets) == [backup.name], do: {:ok, :held}
         end)
 
-        Settle.await(
+        Settle.at(
           "throttled route released",
+          sent_at + 1_300,
           fn -> if read(tenant, fleets) == [throttle.name], do: {:ok, :released} end,
           10_000
         )
@@ -114,7 +119,7 @@ defmodule Lasso.Harness.HeadPollQuotaBackoffTest do
   defp read(tenant, fleets) do
     params = [
       "0x" <>
-        (System.unique_integer([:positive])
+        (Lasso.Test.Harness.Unique.integer()
          |> Integer.to_string(16)
          |> String.pad_leading(40, "0")),
       "latest"

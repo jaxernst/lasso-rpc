@@ -1,0 +1,14 @@
+%% LassoCore.Classify.Transaction: each term after the first is {Function, Args, Result}, where
+%% Result is {ok, Value} or {raise, Class, Reason}. Rejection wording alone and with provider
+%% billing or top-up advice, with results from main's TransactionOutcome.classify at fe712f3f1,
+%% chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Classify.Transaction'}.
+{classify,[nil,<<"insufficient funds for gas * price + value">>],
+          {ok,{stop,insufficient_funds}}}.
+{classify,[nil,<<"insufficient funds for gas * price + value (plan limit)">>],
+          {ok,{failover,other}}}.
+{classify,[429,<<"insufficient funds for gas * price + value (plan limit)">>],
+          {ok,{failover,capacity}}}.
+{classify,[-32005,
+           <<"insufficient funds for gas * price + value (plan limit)">>],
+          {ok,{failover,capacity}}}.

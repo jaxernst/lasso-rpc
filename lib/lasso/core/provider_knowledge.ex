@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
   alias Lasso.Core.ProjectionDispatcher
   alias Lasso.RPC.AttemptTerminal
   alias Lasso.RPC.BoundedIdentifier
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
   alias Lasso.RPC.ProviderKnowledge.{Evidence, Persistence, ReadModel}
 
   alias Lasso.RPC.ProviderKnowledge.Learners.{
@@ -204,7 +204,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
   def capability_scope(channel, capabilities, method) do
     capabilities = if is_map(capabilities), do: capabilities, else: %{}
     observed = CapabilityObservation.active(capabilities)
-    category = MethodRegistry.method_category(method)
+    category = MethodKind.method_category(method)
     resource = Map.get(channel, :historical_resource, :state)
     declared_limits = capability_limits(capabilities)
     observed_limits = capability_limits(observed)

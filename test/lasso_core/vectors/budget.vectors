@@ -1,0 +1,299 @@
+%% LassoCore.Budget: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Budget'}.
+{minimum_attempt_ms,[],{ok,25}}.
+{cap_deadline,[#{execution_safety => replay_safe,classified_by => registry,
+                 dispatch_count => 0,candidate_admission_count => 0,
+                 deadline_us => 30000,original_timeout_ms => 30,
+                 execution_nonce =>
+                     <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAVd2g4AAAQYn6pE">>,
+                 dispatch_limit => 3,candidate_admission_limit => 16,
+                 dispatched_channels => [],extra_send => available},
+               -1],
+              {ok,#{execution_safety => replay_safe,classified_by => registry,
+                    dispatch_count => 0,candidate_admission_count => 0,
+                    deadline_us => -1,original_timeout_ms => 30,
+                    execution_nonce =>
+                        <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAVd2g4AAAQYn6pE">>,
+                    dispatch_limit => 3,candidate_admission_limit => 16,
+                    dispatched_channels => [],extra_send => available}}}.
+{spend_extra_send,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 1,
+                     candidate_admission_count => 0,deadline_us => 25000,
+                     original_timeout_ms => 25,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAANrKg4AAAQYn6pE">>,
+                     dispatch_limit => 5,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"z">>,http}],
+                     extra_send => spent}],
+                  {ok,{error,extra_send_spent}}}.
+{spend_extra_send,[#{execution_safety => raw_transaction_broadcast,
+                     classified_by => registry,dispatch_count => 0,
+                     candidate_admission_count => 0,deadline_us => 24000,
+                     original_timeout_ms => 24,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN2eg4AAAQYn6pE">>,
+                     dispatch_limit => 4,candidate_admission_limit => 16,
+                     dispatched_channels => [],extra_send => available}],
+                  {ok,{ok,#{execution_safety => raw_transaction_broadcast,
+                            classified_by => registry,dispatch_count => 0,
+                            candidate_admission_count => 0,
+                            deadline_us => 24000,original_timeout_ms => 24,
+                            execution_nonce =>
+                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN2eg4AAAQYn6pE">>,
+                            dispatch_limit => 4,
+                            candidate_admission_limit => 16,
+                            dispatched_channels => [],extra_send => spent}}}}.
+{enter_fallback_phase,[#{execution_safety => replay_safe,
+                         classified_by => registry,dispatch_count => 3,
+                         candidate_admission_count => 0,deadline_us => 100000,
+                         original_timeout_ms => 100,
+                         execution_nonce =>
+                             <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAZF1g3gABQYn6pE">>,
+                         dispatch_limit => 3,candidate_admission_limit => 16,
+                         dispatched_channels =>
+                             [{<<"a">>,http},{<<"a">>,ws},{<<"b">>,http}],
+                         extra_send => available}],
+                      {ok,#{execution_safety => replay_safe,
+                            classified_by => registry,dispatch_count => 3,
+                            candidate_admission_count => 0,
+                            deadline_us => 100000,original_timeout_ms => 100,
+                            execution_nonce =>
+                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAZF1g3gABQYn6pE">>,
+                            dispatch_limit => 6,
+                            candidate_admission_limit => 16,
+                            dispatched_channels =>
+                                [{<<"a">>,http},{<<"a">>,ws},{<<"b">>,http}],
+                            extra_send => available}}}.
+{enter_fallback_phase,[#{execution_safety => raw_transaction_broadcast,
+                         classified_by => registry,dispatch_count => 2,
+                         candidate_admission_count => 0,
+                         deadline_us => 1200000,original_timeout_ms => 1200,
+                         execution_nonce =>
+                             <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOgeg4AAAQYn6pE">>,
+                         dispatch_limit => 3,candidate_admission_limit => 16,
+                         dispatched_channels =>
+                             [{<<"a">>,http},{<<"b">>,http}],
+                         extra_send => available}],
+                      {ok,#{execution_safety => raw_transaction_broadcast,
+                            classified_by => registry,dispatch_count => 2,
+                            candidate_admission_count => 0,
+                            deadline_us => 1200000,
+                            original_timeout_ms => 1200,
+                            execution_nonce =>
+                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOgeg4AAAQYn6pE">>,
+                            dispatch_limit => 3,
+                            candidate_admission_limit => 16,
+                            dispatched_channels =>
+                                [{<<"a">>,http},{<<"b">>,http}],
+                            extra_send => available}}}.
+{new,[100,
+      {raw_transaction_broadcast,registry},
+      none,<<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN-eg4AAAQYn6pE">>],
+     {ok,#{execution_safety => raw_transaction_broadcast,
+           classified_by => registry,dispatch_count => 0,
+           candidate_admission_count => 0,deadline_us => 100000,
+           original_timeout_ms => 100,
+           execution_nonce =>
+               <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN-eg4AAAQYn6pE">>,
+           dispatch_limit => 3,candidate_admission_limit => 16,
+           dispatched_channels => [],extra_send => available}}}.
+{new,[1200,
+      {replay_safe,registry},
+      none,<<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAPZOg4AAAQYn6pE">>],
+     {ok,#{execution_safety => replay_safe,classified_by => registry,
+           dispatch_count => 0,candidate_admission_count => 0,
+           deadline_us => 1200000,original_timeout_ms => 1200,
+           execution_nonce =>
+               <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAPZOg4AAAQYn6pE">>,
+           dispatch_limit => 3,candidate_admission_limit => 16,
+           dispatched_channels => [],extra_send => available}}}.
+{new,[0,
+      {unknown,default},
+      {some,0},
+      <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcCVg3gAAwYn6pE">>],
+     {ok,#{execution_safety => unknown,classified_by => default,
+           dispatch_count => 0,candidate_admission_count => 0,
+           deadline_us => 0,original_timeout_ms => 0,
+           execution_nonce =>
+               <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcCVg3gAAwYn6pE">>,
+           dispatch_limit => 1,candidate_admission_limit => 16,
+           dispatched_channels => [],extra_send => available}}}.
+{attempt_deadline_us,[#{execution_safety => replay_safe,
+                        classified_by => registry,dispatch_count => 1,
+                        candidate_admission_count => 0,deadline_us => 26000,
+                        original_timeout_ms => 26,
+                        execution_nonce =>
+                            <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAQaOg4AAAQYn6pE">>,
+                        dispatch_limit => 3,candidate_admission_limit => 16,
+                        dispatched_channels => [{<<"a">>,http}],
+                        extra_send => available},
+                      0,25],
+                     {ok,25000}}.
+{attempt_deadline_us,[#{execution_safety => replay_safe,
+                        classified_by => registry,dispatch_count => 1,
+                        candidate_admission_count => 0,deadline_us => 1200000,
+                        original_timeout_ms => 1200,
+                        execution_nonce =>
+                            <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAPYeg4AAAQYn6pE">>,
+                        dispatch_limit => 3,candidate_admission_limit => 16,
+                        dispatched_channels => [{<<"a">>,http}],
+                        extra_send => available},
+                      999,1200],
+                     {ok,1200999}}.
+{remaining_ms,[#{execution_safety => replay_safe,classified_by => registry,
+                 dispatch_count => 1,candidate_admission_count => 0,
+                 deadline_us => 26000,original_timeout_ms => 26,
+                 execution_nonce =>
+                     <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcNdg3gAAwYn6pE">>,
+                 dispatch_limit => 4,candidate_admission_limit => 16,
+                 dispatched_channels => [{<<"z">>,http}],
+                 extra_send => available},
+               41999],
+              {ok,0}}.
+{exclude_refused_dispatch,[#{execution_safety => replay_safe,
+                             classified_by => registry,dispatch_count => 0,
+                             candidate_admission_count => 0,
+                             deadline_us => 42000,original_timeout_ms => 42,
+                             execution_nonce =>
+                                 <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAANlUg4AAAQYn6pE">>,
+                             dispatch_limit => 3,
+                             candidate_admission_limit => 16,
+                             dispatched_channels => [],
+                             extra_send => available}],
+                          {ok,#{execution_safety => replay_safe,
+                                classified_by => registry,dispatch_count => 0,
+                                candidate_admission_count => 0,
+                                deadline_us => 42000,
+                                original_timeout_ms => 42,
+                                execution_nonce =>
+                                    <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAANlUg4AAAQYn6pE">>,
+                                dispatch_limit => 4,
+                                candidate_admission_limit => 16,
+                                dispatched_channels => [],
+                                extra_send => available}}}.
+{release_dispatch,[#{execution_safety => raw_transaction_broadcast,
+                     classified_by => registry,dispatch_count => 3,
+                     candidate_admission_count => 0,deadline_us => 100000,
+                     original_timeout_ms => 100,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOPWg4AAAQYn6pE">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels =>
+                         [{<<"a">>,http},{<<"b">>,http},{<<"z">>,http}],
+                     extra_send => available},
+                   <<"a">>,http],
+                  {ok,#{execution_safety => raw_transaction_broadcast,
+                        classified_by => registry,dispatch_count => 2,
+                        candidate_admission_count => 0,deadline_us => 100000,
+                        original_timeout_ms => 100,
+                        execution_nonce =>
+                            <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOPWg4AAAQYn6pE">>,
+                        dispatch_limit => 3,candidate_admission_limit => 16,
+                        dispatched_channels => [{<<"b">>,http},{<<"z">>,http}],
+                        extra_send => available}}}.
+{admit_candidate,[#{execution_safety => replay_safe,classified_by => registry,
+                    dispatch_count => 5,candidate_admission_count => 0,
+                    deadline_us => 42000,original_timeout_ms => 42,
+                    execution_nonce =>
+                        <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcW9g3gAAwYn6pE">>,
+                    dispatch_limit => 7,candidate_admission_limit => 16,
+                    dispatched_channels =>
+                        [{<<"a">>,http},
+                         {<<"a">>,ws},
+                         {<<"c">>,http},
+                         {<<"d">>,ws},
+                         {<<"z">>,http}],
+                    extra_send => spent},
+                  0],
+                 {ok,{ok,#{execution_safety => replay_safe,
+                           classified_by => registry,dispatch_count => 5,
+                           candidate_admission_count => 1,
+                           deadline_us => 42000,original_timeout_ms => 42,
+                           execution_nonce =>
+                               <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcW9g3gAAwYn6pE">>,
+                           dispatch_limit => 7,
+                           candidate_admission_limit => 16,
+                           dispatched_channels =>
+                               [{<<"a">>,http},
+                                {<<"a">>,ws},
+                                {<<"c">>,http},
+                                {<<"d">>,ws},
+                                {<<"z">>,http}],
+                           extra_send => spent}}}}.
+{admit_candidate,[#{execution_safety => replay_safe,classified_by => registry,
+                    dispatch_count => 0,candidate_admission_count => 15,
+                    deadline_us => 0,original_timeout_ms => 0,
+                    execution_nonce =>
+                        <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAV1Wg4AAAQYn6pE">>,
+                    dispatch_limit => 3,candidate_admission_limit => 16,
+                    dispatched_channels => [],extra_send => available},
+                  0],
+                 {ok,{error,deadline_exhausted}}}.
+{admit_candidate,[#{execution_safety => replay_safe,classified_by => registry,
+                    dispatch_count => 0,candidate_admission_count => 16,
+                    deadline_us => 1000000,original_timeout_ms => 1000,
+                    execution_nonce =>
+                        <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAV2-g4AAAQYn6pE">>,
+                    dispatch_limit => 3,candidate_admission_limit => 16,
+                    dispatched_channels => [],extra_send => available},
+                  0],
+                 {ok,{error,candidate_budget_exhausted}}}.
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 2,
+                     candidate_admission_count => 0,deadline_us => 100000,
+                     original_timeout_ms => 100,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcZHg3gAAwYn6pE">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [{<<"a">>,http},{<<"z">>,http}],
+                     extra_send => available},
+                   <<"a">>,ws,75000,true],
+                  {ok,{ok,#{execution_safety => replay_safe,
+                            classified_by => registry,dispatch_count => 3,
+                            candidate_admission_count => 0,
+                            deadline_us => 100000,original_timeout_ms => 100,
+                            execution_nonce =>
+                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcZHg3gAAwYn6pE">>,
+                            dispatch_limit => 3,
+                            candidate_admission_limit => 16,
+                            dispatched_channels =>
+                                [{<<"a">>,ws},{<<"a">>,http},{<<"z">>,http}],
+                            extra_send => available},
+                          25}}}.
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 3,
+                     candidate_admission_count => 0,deadline_us => 25000,
+                     original_timeout_ms => 25,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAcSLg3gAAwYn6pE">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels =>
+                         [{<<"a">>,http},{<<"a">>,ws},{<<"z">>,http}],
+                     extra_send => available},
+                   <<"b">>,http,0,true],
+                  {ok,{error,dispatch_budget_exhausted}}}.
+{reserve_dispatch,[#{execution_safety => replay_safe,
+                     classified_by => registry,dispatch_count => 0,
+                     candidate_admission_count => 0,deadline_us => 1200000,
+                     original_timeout_ms => 1200,
+                     execution_nonce =>
+                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAY51g3gABQYn6pE">>,
+                     dispatch_limit => 3,candidate_admission_limit => 16,
+                     dispatched_channels => [],extra_send => available},
+                   <<"a">>,http,17001,true],
+                  {ok,{ok,#{execution_safety => replay_safe,
+                            classified_by => registry,dispatch_count => 1,
+                            candidate_admission_count => 0,
+                            deadline_us => 1200000,
+                            original_timeout_ms => 1200,
+                            execution_nonce =>
+                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAY51g3gABQYn6pE">>,
+                            dispatch_limit => 3,
+                            candidate_admission_limit => 16,
+                            dispatched_channels => [{<<"a">>,http}],
+                            extra_send => available},
+                          709}}}.

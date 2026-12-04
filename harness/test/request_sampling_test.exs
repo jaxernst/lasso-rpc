@@ -4,6 +4,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   the observation writes that follow each attempt.
   """
   use ExUnit.Case, async: false
+  alias Lasso.Core.Support.ClaimAudit
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
@@ -14,6 +15,8 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
   @census [:lasso, :rpc, :claim_audit, :census]
+  @block "eth_getBlockByNumber"
+  @latest ["latest", false]
 
   test "a census writer that turns claim audit off stops the claim before its peer is sent" do
     {names, report} = claim_with_census_writer(:mode_off)
@@ -22,11 +25,46 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     assert get_in(report, ["error", "code"]) == -32_602
   end
 
-  test "a claim peer's answer is withheld when the writes after it cross the deadline" do
+  # The deadline bounds the wait for an upstream, so an accepted answer is served however long
+  # the writes after it take.
+  test "a claim peer's answer is served though the writes after it cross the deadline" do
     {names, report} = claim_with_census_writer(:cross_deadline)
 
     assert names == ["sampling-first", "sampling-second"]
-    assert get_in(report, ["error", "data", "reason"]) == "deadline_exhausted"
+    assert report == %{"result" => "0x42"}
+  end
+
+  test "a head-policy answer is served though the writes after it cross the deadline" do
+    head_policy_read(fn fleets, tenant, terminals ->
+      {response, sends} =
+        Settle.closed(
+          fn -> Rpc.call(Tenant.credentials(tenant), @block, @latest) end,
+          fleets,
+          %{method: @block, params: @latest}
+        )
+
+      assert_receive {:census_writer, :slow_success}, 200
+      assert Enum.map(sends, & &1.fleet) == ["sampling-head"]
+      assert get_in(response.body, ["result", "number"]) == "0x2710"
+      assert {_, _, %{result: :success}} = terminal(terminals, tenant)
+    end)
+  end
+
+  test "a caller gone while the writes after a head-policy answer run abandons the request" do
+    head_policy_read(fn [fleet], tenant, terminals ->
+      wire =
+        tenant.rpc_url
+        |> String.replace("http://", "ws://")
+        |> String.replace("/rpc/", "/ws/rpc/")
+        |> Rpc.wire!()
+
+      Rpc.send!(wire, @block, @latest)
+      assert_receive {:census_writer, :slow_success}, 2_000
+      Rpc.close!(wire)
+
+      assert {_, _, %{result: :error}} = terminal(terminals, tenant)
+      assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @block))
+    end)
   end
 
   test "a settled claim audit drops the original error from the returned context" do
@@ -44,6 +82,33 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
       assert ctx.claim_audit.status == :done
       assert is_nil(ctx.claim_audit.original_error)
+    end)
+  end
+
+  # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
+  # before the claim audit mode is read, on a terminal failure as on a fallback.
+  test "a terminal failure orders its siblings before it reads claim audit mode" do
+    assert_orders_siblings_first(:terminal, nil)
+  end
+
+  test "a fallback failure orders its siblings before it reads claim audit mode" do
+    assert_orders_siblings_first(:fallback, {:answer, "0x42"})
+  end
+
+  defp assert_orders_siblings_first(label, second_action) do
+    names = ["sampling-order-first", "sampling-order-second"]
+
+    with_upstreams(names, [], fn [first, second], tenant ->
+      Fleet.script(first, @method, [], failure(label))
+      if second_action, do: Fleet.script(second, @method, [], second_action)
+
+      {result, calls} =
+        traced_calls(fn ->
+          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+        end)
+
+      with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
+      assert [:order_siblings, :mode | _] = Enum.uniq(calls)
     end)
   end
 
@@ -85,9 +150,77 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert {:error, error, ctx} = result
       assert error.data.reason == :upstream_request_budget_exhausted
       assert traffic == []
-      assert ctx.execution_envelope.dispatch_count == 0
+      assert dispatch_count(ctx) == 0
     end)
   end
+
+  defp failure(:terminal), do: {:error, -32_602, "invalid params"}
+  defp failure(:fallback), do: {:error, -32_000, "internal error"}
+
+  # The names of the sibling ordering and claim mode calls the request makes, in order.
+  defp traced_calls(fun) do
+    collector = spawn_link(&collect_calls/0)
+    session = :trace.session_create(:sibling_order, collector, [])
+
+    try do
+      Code.ensure_loaded!(RequestPipeline)
+      Code.ensure_loaded!(ClaimAudit)
+      1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
+      1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+      1 = :trace.process(session, self(), true, [:call])
+      result = fun.()
+      :trace.process(session, self(), false, [:call])
+      ref = :erlang.trace_delivered(self())
+      assert_receive {:trace_delivered, _, ^ref}, 1_000
+      send(collector, {:report, self()})
+      assert_receive {:calls, calls}, 1_000
+      {result, calls}
+    after
+      :trace.session_destroy(session)
+    end
+  end
+
+  defp collect_calls(calls \\ []) do
+    receive do
+      {:trace, _pid, :call, {_module, name, _args}} -> collect_calls([name | calls])
+      {:report, observer} -> send(observer, {:calls, Enum.reverse(calls)})
+    end
+  end
+
+  # The budget sits in the context's own field in base and in its decision state in the branch,
+  # and this file runs against both.
+  defp dispatch_count(%{request: %{budget: budget}}), do: budget.dispatch_count
+
+  defp head_policy_read(fun) do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    put_env(:method_timeouts, Map.put(timeouts, @block, 600))
+
+    with_upstreams(["sampling-head"], [chain: %{"head_policy" => "local"}], fn [fleet] = fleets,
+                                                                               tenant ->
+      header = %{
+        "number" => "0x2710",
+        "hash" => "0x" <> String.duplicate("a", 64),
+        "timestamp" => Fleet.block_timestamp()
+      }
+
+      Fleet.script(fleet, @block, [], {:answer, header})
+      Fleet.drain(fleet)
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+      handler = make_ref()
+      config = {self(), tenant.profile, :slow_success}
+      :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
+
+      try do
+        fun.(fleets, tenant, terminals)
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  defp terminal(terminals, tenant),
+    do: Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @block))
 
   defp claim_with_census_writer(writer) do
     put_env(:claim_audit_mode, :on)
@@ -137,6 +270,16 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         {observer, profile, :cross_deadline}
       ) do
     send(observer, {:census_writer, :cross_deadline})
+    Process.sleep(750)
+  end
+
+  def census(
+        _event,
+        _measurements,
+        %{profile: profile, method: @block, category: :none},
+        {observer, profile, :slow_success}
+      ) do
+    send(observer, {:census_writer, :slow_success})
     Process.sleep(750)
   end
 

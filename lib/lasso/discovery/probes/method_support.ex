@@ -9,7 +9,7 @@ defmodule Lasso.Discovery.Probes.MethodSupport do
   alias Lasso.Config.MethodConstraints
   alias Lasso.Discovery.{ErrorClassifier, MethodEvidence, ProbeEngine, TestParams}
   alias Lasso.Discovery.Response, as: HttpClient
-  alias Lasso.RPC.MethodRegistry
+  alias LassoCore.MethodKind
 
   @levels %{
     critical: [:core],
@@ -247,7 +247,7 @@ defmodule Lasso.Discovery.Probes.MethodSupport do
   defp quota_exhausted_result?(_), do: false
 
   defp to_method_result({method, probe_result}, timeout) do
-    category = MethodRegistry.method_category(method)
+    category = MethodKind.method_category(method)
 
     result =
       case probe_result do
@@ -272,7 +272,7 @@ defmodule Lasso.Discovery.Probes.MethodSupport do
 
   Returns a map with :status, :duration_ms, and error details if any.
   """
-  @unverifiable_methods MethodRegistry.unverifiable_methods()
+  @unverifiable_methods MethodKind.unverifiable_methods()
 
   @spec probe_http_method(String.t(), String.t(), non_neg_integer(), keyword()) :: map()
   def probe_http_method(url, method, timeout, opts \\ [])
@@ -338,7 +338,7 @@ defmodule Lasso.Discovery.Probes.MethodSupport do
     categories = Map.get(@levels, level, @levels.standard)
 
     categories
-    |> Enum.flat_map(&MethodRegistry.category_methods/1)
+    |> Enum.flat_map(&MethodKind.category_methods/1)
     |> Enum.reject(&MethodConstraints.disallowed?/1)
   end
 
@@ -408,11 +408,11 @@ defmodule Lasso.Discovery.Probes.MethodSupport do
       |> Enum.map(& &1.method)
 
     unsupported_methods
-    |> Enum.map(&MethodRegistry.method_category/1)
+    |> Enum.map(&MethodKind.method_category/1)
     |> Enum.uniq()
     |> Enum.filter(fn cat ->
       category_methods =
-        Enum.reject(MethodRegistry.category_methods(cat), &MethodConstraints.disallowed?/1)
+        Enum.reject(MethodKind.category_methods(cat), &MethodConstraints.disallowed?/1)
 
       if category_methods != [] do
         unsupported_in_cat = Enum.count(category_methods, &(&1 in unsupported_methods))

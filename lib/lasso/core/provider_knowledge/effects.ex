@@ -8,6 +8,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   alias Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth
   alias Lasso.RPC.Selection.HeadSuitability
   alias Lasso.RPC.TransportRegistry
+  alias LassoCore.Rank
 
   @kinds [:method_refusal, :span_limit, :historical_depth]
   @max_head_evidence 2
@@ -116,25 +117,17 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
       end
 
-    entries = Enum.zip([descriptors, classes, learned])
-
-    applied =
-      entries
-      |> Enum.sort_by(fn {_descriptor, class, learned?} ->
-        {class == 2 or is_map(learned?), class, is_map(learned?)}
+    {applied, deferred, head_only} =
+      [descriptors, classes, learned]
+      |> Enum.zip_with(fn [descriptor, class, learned?] ->
+        {descriptor, class, is_map(learned?)}
       end)
-      |> Enum.map(&elem(&1, 0))
+      |> Rank.precedence()
 
-    deferred =
-      for {descriptor, class, learned?} <- entries,
-          class == 2 or is_map(learned?),
-          into: MapSet.new(),
-          do: Decision.route(descriptor)
-
+    deferred = for descriptor <- deferred, into: MapSet.new(), do: Decision.route(descriptor)
     order = %{baseline: descriptors, applied: applied}
 
     if Enum.any?(learned, &is_map/1) do
-      head_only = entries |> Enum.sort_by(&elem(&1, 1)) |> Enum.map(&elem(&1, 0))
       Lasso.RPC.ProviderKnowledge.AppliedEffects.record(plan.profile, head_only, applied, learned)
     end
 

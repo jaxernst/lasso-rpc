@@ -64,8 +64,8 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
     send(owner, :resume_identity_selection)
     assert {:error, error, ctx} = Task.await(task)
-    assert ctx.execution_envelope.dispatch_count == 0
-    assert ctx.terminal_reason == :chain_identity_rejected
+    assert ctx.request.budget.dispatch_count == 0
+    assert ctx.request.terminal_reason == :chain_identity_rejected
 
     assert %RequestTerminal.OrdinaryExhaustion{reason: :admission_unavailable} =
              RequestPipeline.build_request_terminal(:error, error, ctx)
@@ -74,7 +74,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
   test "never-observed identity preserves admission", %{chain: chain} do
     setup_providers([%{id: "unknown", priority: 1, behavior: :healthy}])
     assert {:ok, _, ctx} = request(chain, "unknown")
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
   end
 
   test "a closed circuit cannot dispatch a rejected HTTP identity, and a matching probe restores it",
@@ -86,8 +86,8 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
 
     ChainIdentity.record(ChainIdentity.capture(id, snapshot), :rejected)
     assert {:error, error, ctx} = request(chain, "identity-provider")
-    assert ctx.execution_envelope.dispatch_count == 0
-    assert ctx.terminal_reason == :chain_identity_rejected
+    assert ctx.request.budget.dispatch_count == 0
+    assert ctx.request.terminal_reason == :chain_identity_rejected
 
     assert %RequestTerminal.OrdinaryExhaustion{reason: :admission_unavailable} =
              RequestPipeline.build_request_terminal(:error, error, ctx)
@@ -96,7 +96,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
 
     ChainIdentity.record(ChainIdentity.capture(id, snapshot), :verified)
     assert {:ok, _, ctx} = request(chain, "identity-provider")
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     assert ctx.executed_channel.provider_id == "identity-provider"
   end
 
@@ -111,7 +111,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
 
     assert {:ok, _, ctx} = request(chain, nil)
     assert ctx.executed_channel.provider_id == "matching-chain"
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
   end
 
   test "unrelated configuration publication cannot clear a physical endpoint rejection", %{
@@ -143,11 +143,11 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     assert Catalog.lookup_instance_id("public", chain, "persistent") == id
     ChainIdentity.record(stale_probe, :verified)
     assert {:error, _, ctx} = request(chain, "persistent")
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.dispatch_count == 0
 
     ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :verified)
     assert {:ok, _, ctx} = request(chain, "persistent")
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
   end
 
   test "identity rejection abandons an acquired half-open lease", %{chain: chain} do
@@ -161,8 +161,8 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
 
     ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
     assert {:error, _, ctx} = request(chain, "probation")
-    assert ctx.execution_envelope.dispatch_count == 0
-    assert ctx.execution_envelope.candidate_admission_count > 0
+    assert ctx.request.budget.dispatch_count == 0
+    assert ctx.request.budget.candidate_admission_count > 0
     assert %{state: :half_open, inflight_count: 0} = :sys.get_state(breaker_pid)
 
     deadline = System.monotonic_time(:microsecond) + 1_000_000

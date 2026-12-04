@@ -6,8 +6,9 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.TransactionOutcome
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{AttemptTerminal, ExecutionEnvelope, RequestContext, Selection}
-  alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.{AttemptTerminal, RequestContext, Selection}
+  alias Lasso.RPC.Response.Success
+  alias LassoCore.Confirmation
 
   @doc "Confirms the send outcome and attaches the send's route metadata to errors."
   @spec confirm(
@@ -40,70 +41,37 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   end
 
   # A send that reached no upstream has nothing to confirm.
-  defp confirm_raw_transaction(
-         {:error, %JError{category: :provider_error} = error,
-          %{
-            execution_envelope: %{execution_safety: :raw_transaction_broadcast, dispatch_count: 0},
-            routing_capture: {:ok, _, %{route: %{}}}
-          } = ctx},
-         _scope,
-         _guard,
-         _callbacks
-       ),
-       do: {:error, transaction_error_hint(error, ctx), ctx}
+  defp confirm_raw_transaction({:error, error, ctx} = result, scope, guard, callbacks) do
+    {:error, category(error)}
+    |> Confirmation.path(method(ctx), safety(ctx), dispatched(ctx), captured_route(ctx))
+    |> follow_path(result, scope, guard, callbacks)
+  end
 
-  defp confirm_raw_transaction(
-         {:error, %JError{category: :invalid_params} = error,
-          %{method: "eth_sendRawTransaction", execution_envelope: %{dispatch_count: 0}} = ctx},
-         _scope,
-         _guard,
-         _callbacks
-       ),
-       do: {:error, transaction_error_hint(error, ctx), ctx}
+  defp confirm_raw_transaction(result, _scope, _guard, _callbacks), do: result
 
-  defp confirm_raw_transaction(
-         {:error, error,
-          %{
-            method: "eth_sendRawTransaction",
-            routing_capture: {:ok, _, %{route: %{}}},
-            execution_envelope: %{dispatch_count: 0}
-          } = ctx},
-         _scope,
-         _guard,
-         _callbacks
-       ),
-       do: {:error, transaction_error_hint(error, ctx), ctx}
+  defp follow_path(:hint, {:error, error, ctx}, _scope, _guard, _callbacks),
+    do: {:error, transaction_error_hint(error, ctx), ctx}
+
+  defp follow_path(:pass, result, _scope, _guard, _callbacks), do: result
 
   # Once an earlier send may have broadcast the transaction, the final answer
   # stands only after every such send says it does not hold it, and a lookup
   # that cannot answer leaves the send indeterminate rather than rejected.
-  defp confirm_raw_transaction(
-         {:error, error, %{method: "eth_sendRawTransaction"} = ctx},
-         scope,
-         guard,
-         callbacks
-       ) do
+  defp follow_path(:confirm, {:error, error, ctx}, scope, guard, callbacks) do
     hash = TransactionOutcome.hash(ctx.params)
 
     broadcasts =
-      if Enum.any?(ctx.possible_broadcasts, &(&1 != ctx.terminal_attempt_channel)),
-        do: ctx.possible_broadcasts,
-        else: []
+      Confirmation.broadcasts(ctx.request.possible_broadcasts, ctx.terminal_attempt_channel)
 
-    evidence =
-      case transaction_lookup_channels(ctx, broadcasts, hash, callbacks) do
-        [] ->
-          :unknown
+    channels = transaction_lookup_channels(ctx, broadcasts, hash, callbacks)
 
-        channels ->
-          Enum.reduce_while(channels, :absent, fn channel, evidence ->
-            case lookup_transaction(channel, hash, ctx, scope, guard, callbacks.execute) do
-              :found -> {:halt, :found}
-              :absent -> {:cont, evidence}
-              :unknown -> {:cont, :unknown}
-            end
-          end)
-      end
+    {evidence, ctx} =
+      Enum.reduce_while(channels, {Confirmation.initial(channels), ctx}, fn channel,
+                                                                            {evidence, ctx} ->
+        {answer, ctx} = lookup_transaction(channel, hash, ctx, scope, guard, callbacks.execute)
+        {next, evidence} = Confirmation.combine(evidence, answer)
+        {next, {evidence, ctx}}
+      end)
 
     :telemetry.execute([:lasso, :rpc, :transaction_lookup], %{count: 1}, %{
       chain_id: ctx.chain_id,
@@ -111,35 +79,55 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
       result: if(evidence == :found, do: :found, else: :not_found)
     })
 
-    cond do
-      evidence == :found ->
-        Capacity.release(error, :transaction_found)
-
-        response = %Success{
-          id: ctx.opts.jsonrpc_id,
-          jsonrpc: "2.0",
-          raw_bytes: Jason.encode!(%{jsonrpc: "2.0", id: ctx.opts.jsonrpc_id, result: hash})
-        }
-
-        ctx = ctx |> RequestContext.record_success(response) |> Map.put(:error, nil)
-
-        {:ok, response,
-         %{ctx | terminal_reason: :transaction_found, public_response_attempt: nil}}
-
-      evidence == :unknown and broadcasts != [] ->
-        Capacity.release(error, :transaction_indeterminate)
-
-        {:error,
-         indeterminate_dispatch_error(error.provider_id, %{
-           upstream_message: JError.summary(error).message
-         }), ctx}
-
-      true ->
-        {:error, transaction_error_hint(error, ctx), ctx}
-    end
+    confirmed(Confirmation.verdict(evidence, broadcasts), hash, error, ctx)
   end
 
-  defp confirm_raw_transaction(result, _scope, _guard, _callbacks), do: result
+  defp confirmed(:found, hash, error, ctx) do
+    ctx = RequestContext.release_lease(ctx, error, :transaction_found)
+
+    response = %Success{
+      id: ctx.opts.jsonrpc_id,
+      jsonrpc: "2.0",
+      raw_bytes: Jason.encode!(%{jsonrpc: "2.0", id: ctx.opts.jsonrpc_id, result: hash})
+    }
+
+    ctx = ctx |> RequestContext.record_success(response) |> Map.put(:error, nil)
+
+    {:ok, response,
+     %{
+       RequestContext.put_terminal_reason(ctx, :transaction_found)
+       | public_response_attempt: nil
+     }}
+  end
+
+  defp confirmed(:indeterminate, _hash, error, ctx) do
+    ctx = RequestContext.release_lease(ctx, error, :transaction_indeterminate)
+
+    {:error,
+     indeterminate_dispatch_error(error.provider_id, %{
+       upstream_message: JError.summary(error).message
+     }), ctx}
+  end
+
+  defp confirmed(:rejected, _hash, error, ctx),
+    do: {:error, transaction_error_hint(error, ctx), ctx}
+
+  defp category(%JError{category: category}), do: category
+  defp category(_error), do: :untyped
+
+  defp method(%{method: "eth_sendRawTransaction"}), do: :send_raw
+  defp method(_ctx), do: :other
+
+  defp safety(%{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}}),
+    do: :broadcast
+
+  defp safety(_ctx), do: :other
+
+  defp dispatched(%{request: %{budget: %{dispatch_count: 0}}}), do: :none
+  defp dispatched(_ctx), do: :some
+
+  defp captured_route(%{routing_capture: {:ok, _, %{route: %{}}}}), do: :captured
+  defp captured_route(_ctx), do: :uncaptured
 
   defp decorate_send_error({:error, %JError{} = error, ctx} = result) do
     case RequestContext.send_route_metadata(ctx) do
@@ -168,8 +156,8 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
         _ -> []
       end
 
-    case Enum.uniq_by(answered ++ broadcasts, &{&1.profile, &1.provider_id}) do
-      [] ->
+    case Confirmation.lookup_routes(answered, broadcasts) do
+      :select ->
         Selection.select_channels(ctx.routing_profile, ctx.chain_id, "eth_getTransactionByHash",
           captured_selection: ctx.routing_capture,
           strategy: ctx.opts.strategy,
@@ -177,68 +165,80 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
           limit: 1,
           request_origin: :system,
           params: [hash],
-          deadline_us: ctx.execution_envelope.deadline_us
+          deadline_us: RequestContext.deadline_us(ctx)
         )
 
-      routes ->
+      {:routes, routes} ->
         Enum.map(routes, &callbacks.route_channel.(ctx, &1))
     end
   end
 
   # A matching hash is found and a null result is absent; anything else,
   # including no time left to ask, leaves the transaction unknown.
-  defp lookup_transaction(nil, _hash, _ctx, _scope, _guard, _execute), do: :unknown
-
   defp lookup_transaction(channel, hash, ctx, scope, guard, execute) do
-    remaining = ExecutionEnvelope.remaining_ms(ctx.execution_envelope)
+    remaining = RequestContext.remaining_ms(ctx)
 
-    if remaining > 0 and ExecutionScope.caller_alive?(guard) do
-      opts = %{
-        ctx.opts
-        | profile: channel.profile,
-          captured_channel: channel,
-          provider_override: nil,
-          transport: channel.transport,
-          request_origin: :system,
-          timeout_ms: remaining,
-          request_context: nil,
-          plug_start_time: nil
-      }
-
-      case execute.(scope, ctx.chain_id, "eth_getTransactionByHash", [hash], opts) do
-        {:ok, %Success{} = response, _lookup_ctx} ->
-          evidence =
-            case Jason.decode(response.raw_bytes) do
-              {:ok, %{"result" => %{"hash" => returned}}} when is_binary(returned) ->
-                if String.downcase(returned) == hash, do: :found, else: :unknown
-
-              {:ok, %{"result" => nil}} ->
-                :absent
-
-              _ ->
-                :unknown
-            end
-
-          Success.release_capacity(response, :transaction_lookup)
-          evidence
-
-        {:error, lookup_error, _lookup_ctx} ->
-          Capacity.release(lookup_error, :transaction_lookup)
-          :unknown
-
-        _ ->
-          :unknown
-      end
-    else
-      :unknown
+    case Confirmation.lookup(presence(channel), remaining, ExecutionScope.caller_alive?(guard)) do
+      :ask -> ask(channel, hash, remaining, ctx, scope, execute)
+      :unknown -> {:unknown, ctx}
     end
   end
 
+  defp ask(channel, hash, remaining, ctx, scope, execute) do
+    opts = %{
+      ctx.opts
+      | profile: channel.profile,
+        captured_channel: channel,
+        provider_override: nil,
+        transport: channel.transport,
+        request_origin: :system,
+        timeout_ms: remaining,
+        request_context: nil,
+        plug_start_time: nil
+    }
+
+    case execute.(scope, ctx.chain_id, "eth_getTransactionByHash", [hash], opts) do
+      {:ok, %Success{} = response, _lookup_ctx} ->
+        evidence = response.raw_bytes |> lookup_answer() |> Confirmation.evidence(hash)
+        {evidence, looked_up(ctx, response)}
+
+      {:error, lookup_error, _lookup_ctx} ->
+        {Confirmation.evidence(:failed, hash), looked_up(ctx, lookup_error)}
+
+      _ ->
+        {Confirmation.evidence(:failed, hash), ctx}
+    end
+  end
+
+  defp looked_up(ctx, answer) do
+    ctx
+    |> RequestContext.hold_lease(answer)
+    |> RequestContext.release_lease(answer, :transaction_lookup)
+  end
+
+  defp lookup_answer(raw_bytes) do
+    case Jason.decode(raw_bytes) do
+      {:ok, %{"result" => %{"hash" => returned}}} when is_binary(returned) ->
+        {:hash, String.downcase(returned)}
+
+      {:ok, %{"result" => nil}} ->
+        :null
+
+      _ ->
+        :other
+    end
+  end
+
+  defp presence(nil), do: :none
+  defp presence(_value), do: :some
+
   defp transaction_error_hint(error, ctx) do
     transaction_provider_unavailable? =
-      not is_nil(RequestContext.send_route_metadata(ctx)) and
-        ctx.execution_envelope.dispatch_count == 0 and
-        error.category == :provider_error
+      Confirmation.unavailable?(
+        presence(RequestContext.send_route_metadata(ctx)),
+        dispatched(ctx),
+        error.category
+      )
 
     error =
       if transaction_provider_unavailable? do
@@ -254,7 +254,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
         error
       end
 
-    retryable? = error.retriable? == true
+    retryable? = Confirmation.retryable?(transaction_provider_unavailable?, error.retriable?)
 
     next_action =
       if retryable? do
@@ -291,7 +291,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
 
   defp transaction_provider_unavailable_message(ctx, data) do
     retry_ms = data[:retry_after_ms] || data["retry_after_ms"]
-    retry = if retry_ms, do: " Retry after #{div(retry_ms + 999, 1000)}s.", else: ""
+    retry = if retry_ms, do: " Retry after #{Confirmation.retry_seconds(retry_ms)}s.", else: ""
 
     reach =
       case RequestContext.send_route_metadata(ctx) do

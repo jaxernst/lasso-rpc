@@ -6,7 +6,6 @@ defmodule Lasso.RPC.Providers.AdapterHelpers do
   reducing code duplication and ensuring consistent behavior.
   """
 
-  alias Lasso.JSONRPC.BlockSelector
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.HeadEvidence
   alias Lasso.RPC.ChainState
@@ -102,7 +101,7 @@ defmodule Lasso.RPC.Providers.AdapterHelpers do
   @doc "Validates archive depth using the method's positional block selector."
   @spec validate_block_age(String.t(), term(), map(), pos_integer()) :: :ok | {:error, term()}
   def validate_block_age(method, params, ctx, max_age) do
-    validate_block_age([BlockSelector.extract(method, params)], ctx, max_age)
+    validate_block_age([LassoCore.Analysis.extract(method, params)], ctx, max_age)
   end
 
   @doc """

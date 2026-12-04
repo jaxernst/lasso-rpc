@@ -1,0 +1,168 @@
+defmodule LassoCore.Recovery do
+  @moduledoc """
+  One extra send for a client's missing numeric block, authorized only by fresh evidence of
+  the block on another physical instance in the current phase scope.
+
+  Head evidence arrives as a list of route observations and the head band, with the answering
+  route; a route is `{instance_id, transport}`. Of an answer the rules see its kind
+  (`:success`, `:block_not_available` or `:other`) and whether it passed the one byte-level
+  check `answer_check/1` names.
+  """
+
+  require Record
+  alias LassoCore.Budget
+
+  @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
+  @return_margin_ms 25
+  @minimum_alternate_ms 25
+
+  Record.defrecord(:observation, [:route, :fresh?, :height])
+  Record.defrecord(:head, [:observations, :band])
+
+  @type route :: {binary(), atom()}
+  @type observation ::
+          record(:observation,
+            route: route(),
+            fresh?: boolean(),
+            height: {:some, integer()} | :none
+          )
+  @type head :: record(:head, observations: [observation()], band: integer())
+
+  @spec return_margin_ms() :: pos_integer()
+  def return_margin_ms, do: @return_margin_ms
+
+  @spec minimum_alternate_ms() :: pos_integer()
+  def minimum_alternate_ms, do: @minimum_alternate_ms
+
+  @doc """
+  The byte-level fact a successful answer to `method` must be checked for: a null result for
+  the numeric block methods, an empty array for log reads.
+  """
+  @spec answer_check(binary()) :: :null_result | :empty_array | :none
+  def answer_check(method) when method in @null_methods, do: :null_result
+  def answer_check("eth_getLogs"), do: :empty_array
+  def answer_check(_method), do: :none
+
+  @doc """
+  Whether an answer reports a missing block. A null result reports one for the numeric block
+  methods and a block-not-available error for any method. Empty logs are missing only with
+  fresh evidence of a propagation gap: the answering route is fresh below the range's upper
+  block while another instance has reached it, or the answering route has no fresh head and no
+  observation at that block while a fresh peer reached it within the head band of the peer's
+  own head. An unobserved route's empty answer for a range that ended further back stands, so
+  history reads keep one send.
+
+  `height` is the request's numeric height as an option, and `head` the captured head evidence
+  with the answering route, or `:none`.
+  """
+  @spec missing(
+          atom(),
+          binary(),
+          {:some, integer()} | :none,
+          boolean(),
+          {:some, {head(), route()}} | :none
+        ) ::
+          boolean()
+  def missing(:block_not_available, _method, _height, _checked?, _head), do: true
+
+  def missing(:success, "eth_getLogs", {:some, height}, true, {:some, {head, route}}),
+    do: gap_routes(head, route, height) != []
+
+  def missing(:success, method, _height, checked?, _head) when method in @null_methods,
+    do: checked?
+
+  def missing(_kind, _method, _height, _checked?, _head), do: false
+
+  @doc """
+  The peer routes whose evidence shows an empty log answer's propagation gap, and so the
+  only routes its recovery may use.
+  """
+  @spec gap_routes(head(), route(), integer()) :: [route()]
+  def gap_routes(head(observations: observations, band: band), {instance_id, _} = route, height) do
+    peers = reached_peers(observations, instance_id, height)
+
+    case :lists.search(&match?(observation(route: ^route), &1), observations) do
+      {:value, observation(fresh?: true, height: {:some, observed})} when observed < height ->
+        :lists.map(&elem(&1, 0), peers)
+
+      {:value, observation(height: {:some, observed})} when observed >= height ->
+        []
+
+      _no_head_evidence ->
+        :lists.flatmap(&in_band(&1, height, band), peers)
+    end
+  end
+
+  @doc """
+  Whether a client's answer starts a recovery, is declined for lack of evidence, or stands.
+  Recovery needs a client request with no head policy and no recovery already running, a
+  numeric height and a missing answer; it may use another instance whose fresh head reached
+  the height, or for empty logs only the peers that showed the gap. The answer and evidence
+  are as `missing/5` reads them.
+  """
+  @spec assess(
+          :client | :system,
+          boolean(),
+          boolean(),
+          atom(),
+          binary(),
+          {:some, integer()} | :none,
+          boolean(),
+          {:some, {head(), route()}} | :none
+        ) :: :ordinary | {:declined, :no_fresh_evidence} | {:recover, integer(), [route()]}
+  def assess(:client, false, false, kind, method, {:some, height} = known, checked?, head) do
+    case missing(kind, method, known, checked?, head) do
+      true -> recovery(height, alternates(kind, method, head, height))
+      false -> :ordinary
+    end
+  end
+
+  def assess(_origin, _head_policy?, _recovering?, _kind, _method, _height, _checked?, _head),
+    do: :ordinary
+
+  defp recovery(_height, []), do: {:declined, :no_fresh_evidence}
+  defp recovery(height, routes), do: {:recover, height, routes}
+
+  defp alternates(_kind, _method, :none, _height), do: []
+
+  defp alternates(:success, "eth_getLogs", {:some, {head, route}}, height),
+    do: gap_routes(head, route, height)
+
+  defp alternates(_kind, _method, {:some, {head, route}}, height),
+    do: fresh_peers(head, route, height)
+
+  defp fresh_peers(head(observations: observations), {instance_id, _transport}, height),
+    do: :lists.map(&elem(&1, 0), reached_peers(observations, instance_id, height))
+
+  # Each other instance's fresh route whose head reached the height, with that head.
+  defp reached_peers(observations, instance_id, height),
+    do: :lists.flatmap(&reached_peer(&1, instance_id, height), observations)
+
+  defp reached_peer(
+         observation(route: {instance, _} = peer, fresh?: true, height: {:some, observed}),
+         instance_id,
+         height
+       )
+       when instance != instance_id and observed >= height,
+       do: [{peer, observed}]
+
+  defp reached_peer(_observation, _instance_id, _height), do: []
+
+  defp in_band({peer, observed}, height, band),
+    do: if(observed - height <= band, do: [peer], else: [])
+
+  @doc """
+  Whether less than an alternate's minimum and the return margin is left at `now_us`, the time
+  since the request's start.
+  """
+  @spec deadline_denied?(Budget.t(), integer()) :: boolean()
+  def deadline_denied?(budget, now_us),
+    do: Budget.remaining_ms(budget, now_us) < @minimum_alternate_ms + @return_margin_ms
+
+  @doc "Spends the extra send and keeps the return margin inside the request's deadline."
+  @spec reserve(Budget.t()) :: Budget.t()
+  def reserve(budget) do
+    {:ok, %{deadline_us: deadline_us} = budget} = Budget.spend_extra_send(budget)
+    Budget.cap_deadline(budget, deadline_us - @return_margin_ms * 1_000)
+  end
+end

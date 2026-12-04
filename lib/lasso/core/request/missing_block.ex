@@ -8,8 +8,9 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.{RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
+  alias LassoCore.Recovery
 
-  @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
+  require LassoCore.Recovery
 
   @doc "Whether a validated numeric answer needs head evidence for its missing-block decision."
   @spec candidate?(term(), term()) :: boolean()
@@ -100,59 +101,80 @@ defmodule Lasso.RPC.MissingBlock do
 
   @doc "Whether a numeric-block answer reports a missing block."
   @spec missing?(String.t(), term()) :: boolean()
-  def missing?(method, {:ok, %Success{} = result}) when method in @null_methods,
-    do: Success.null_result?(result)
+  def missing?(method, answer),
+    do: Recovery.missing(kind(answer), method, :none, checked?(method, answer), :none)
 
-  def missing?(_method, {:error, %Error{category: :block_not_available}}), do: true
-  def missing?(_method, _answer), do: false
-
-  @doc """
-  Empty logs are missing only with fresh evidence of a propagation gap: the
-  answering route is fresh below the range's upper block while another instance
-  has reached it, or the answering route has no fresh head and no observation
-  at that block while a fresh peer reached it within the head band of the
-  peer's own head. An unobserved route's empty answer for a range that ended
-  further back stands, so history reads keep one send.
-  """
+  @doc "Whether an answer reports a missing block, with the phase's head evidence."
   @spec missing?(map(), term(), HeadSuitability.t() | nil, map()) :: boolean()
-  def missing?(
-        %{method: "eth_getLogs"} = ctx,
-        {:ok, %Success{} = result},
-        %HeadSuitability{} = head,
-        channel
-      ) do
-    with height when is_integer(height) <- height(ctx),
-         true <- Success.empty_array_result?(result) do
-      gap_routes(head, channel, height) != []
-    else
-      _legitimate_empty -> false
+  def missing?(%{method: method} = ctx, answer, head, channel) do
+    Recovery.missing(
+      kind(answer),
+      method,
+      known_height(ctx),
+      checked?(method, answer),
+      core_head(head, channel)
+    )
+  end
+
+  @doc "Whether a client's answer starts a recovery, is declined, or stands."
+  @spec assess(map(), term(), HeadSuitability.t() | nil, map()) ::
+          :ordinary | {:declined, atom()} | {:recover, non_neg_integer(), [tuple()]}
+  def assess(%{method: method} = ctx, answer, head, channel) do
+    Recovery.assess(
+      ctx.opts.request_origin,
+      not is_nil(ctx.head_policy),
+      not is_nil(ctx.null_recovery),
+      kind(answer),
+      method,
+      known_height(ctx),
+      checked?(method, answer),
+      core_head(head, channel)
+    )
+  end
+
+  defp kind({:ok, %Success{}}), do: :success
+  defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available
+  defp kind(_answer), do: :other
+
+  defp known_height(ctx) do
+    case height(ctx) do
+      nil -> :none
+      height -> {:some, height}
     end
   end
 
-  def missing?(ctx, answer, _head, _channel), do: missing?(ctx.method, answer)
-
-  @doc """
-  The peer routes whose evidence shows an empty log answer's propagation gap,
-  and so the only routes its recovery may use.
-  """
-  @spec gap_routes(HeadSuitability.t(), map(), non_neg_integer()) :: [tuple()]
-  def gap_routes(%HeadSuitability{evidence: evidence, band: band}, channel, height) do
-    peers =
-      for {{instance, _transport} = route, %{fresh?: true, height: observed}} <- evidence,
-          instance != channel.instance_id and is_integer(observed) and observed >= height,
-          do: {route, observed}
-
-    case Map.get(evidence, {channel.instance_id, channel.transport}) do
-      %{fresh?: true, height: observed} when is_integer(observed) and observed < height ->
-        Enum.map(peers, &elem(&1, 0))
-
-      %{height: observed} when is_integer(observed) and observed >= height ->
-        []
-
-      _no_head_evidence ->
-        for {route, observed} <- peers, observed - height <= band, do: route
+  defp checked?(method, {:ok, %Success{} = result}) do
+    case Recovery.answer_check(method) do
+      :null_result -> Success.null_result?(result)
+      :empty_array -> Success.empty_array_result?(result)
+      :none -> false
     end
   end
+
+  defp checked?(_method, _answer), do: false
+
+  defp core_head(%HeadSuitability{} = head, channel),
+    do: {:some, {core_head(head), {channel.instance_id, channel.transport}}}
+
+  defp core_head(_head, _channel), do: :none
+
+  defp core_head(%HeadSuitability{evidence: evidence, band: band}) do
+    observations = for {route, observed} <- evidence, do: observation(route, observed)
+    Recovery.head(observations: observations, band: band)
+  end
+
+  defp observation(route, %{} = observed) do
+    height = Map.get(observed, :height)
+
+    Recovery.observation(
+      route: route,
+      fresh?: Map.get(observed, :fresh?) == true,
+      height: if(is_integer(height), do: {:some, height}, else: :none)
+    )
+  end
+
+  defp observation(route, _unavailable),
+    do: Recovery.observation(route: route, fresh?: false, height: :none)
 
   defp empty_logs?("eth_getLogs", {:ok, %Success{} = result}),
     do: Success.empty_array_result?(result)
@@ -200,14 +222,12 @@ defmodule Lasso.RPC.MissingBlock do
         |> metadata(ctx.executed_channel)
         |> Map.merge(%{result: result, account_id: ctx.account_id})
 
-      envelope = ctx.execution_envelope
-
       :telemetry.execute(
         [:lasso, :rpc, :missing_block, :final],
         %{
           count: 1,
-          dispatch_count: envelope.dispatch_count,
-          elapsed_us: max(System.monotonic_time(:microsecond) - envelope.started_at_us, 0)
+          dispatch_count: ctx.request.budget.dispatch_count,
+          elapsed_us: max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
         },
         metadata
       )

@@ -1,0 +1,20 @@
+%% LassoCore.MethodKind: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.MethodKind'}.
+{classify,[<<"debug_traceTransaction">>],{ok,{replay_safe,registry}}}.
+{classify,[<<"eth_subscribe">>],{ok,{subscription,registry}}}.
+{classify,[5,[<<"0x02f8f8c0">>]],{ok,{unknown,default}}}.
+{classify,[<<>>,[<<"0x02ffffc0">>]],{ok,{unknown,default}}}.
+{classify,[nil,
+           [#{<<"data">> => <<"0x">>,
+              <<"to">> => <<"0x1111111111111111111111111111111111111111">>},
+            <<"latest">>]],
+          {ok,{unknown,default}}}.
+{classify,[<<>>,
+           [#{<<"txs">> =>
+                  [<<"0x02f86c827a6980843b9aca00843b9aca008252089411111111111111111111111111111111111111118080c001a01111111111111111111111111111111111111111111111111111111111111111a02222222222222222222222222222222222222222222222222222222222222222">>]}]],
+          {ok,{raw_transaction_broadcast,signed_bytes}}}.
+{classify,[<<"vendor_method">>,nil],{ok,{unknown,default}}}.

@@ -1,0 +1,30 @@
+%% LassoCore.Classify.Transaction: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Classify.Transaction'}.
+{classify,[429,false],{ok,{failover,capacity}}}.
+{resolution,[-32000,<<"fixture">>],
+            {ok,#{code => -32000,category => ambiguous,
+                  'provider_health_failure?' => false,'retriable?' => true,
+                  'breaker_penalty?' => false,baseline_category => ambiguous,
+                  baseline_path => other,
+                  classification_path => transaction_outcome,
+                  'shared_control?' => false,control_category => ambiguous}}}.
+{resolution,[402,<<"already known">>],
+            {ok,#{code => 402,category => deterministic,
+                  'provider_health_failure?' => false,'retriable?' => false,
+                  'breaker_penalty?' => false,
+                  baseline_category => deterministic,
+                  baseline_path => already_known,
+                  classification_path => transaction_outcome,
+                  'shared_control?' => false,
+                  control_category => deterministic}}}.
+{resolution,[-32005,<<"block range is too large">>],
+            {ok,#{code => -32005,category => quota,
+                  'provider_health_failure?' => true,'retriable?' => true,
+                  'breaker_penalty?' => false,baseline_category => quota,
+                  baseline_path => capacity,
+                  classification_path => transaction_outcome,
+                  'shared_control?' => false,control_category => quota}}}.

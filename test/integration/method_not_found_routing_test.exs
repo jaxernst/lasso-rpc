@@ -77,7 +77,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
       assert {:ok, %Response.Success{} = response, ctx} = read(chain)
       Response.Success.release_capacity(response, :test_complete)
 
-      assert ctx.execution_envelope.dispatch_count == 2
+      assert ctx.request.budget.dispatch_count == 2
       assert upstream_calls("unsupported", @read_method) == 1
       assert upstream_calls("healthy", @read_method) == 1
 
@@ -88,7 +88,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
                  channel: %{provider_id: "unsupported"}
                },
                %{outcome: :success, channel: %{provider_id: "healthy"}}
-             ] = ctx.attempted_channels
+             ] = ctx.request.attempted_channels
     end
 
     test "load-balanced picks that land on an unsupported provider reach the next one",
@@ -103,7 +103,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
                  read(chain, strategy: :load_balanced)
 
         Response.Success.release_capacity(response, :test_complete)
-        assert ctx.execution_envelope.dispatch_count in 1..2
+        assert ctx.request.budget.dispatch_count in 1..2
       end
 
       assert upstream_calls("unsupported", @read_method) > 0
@@ -124,7 +124,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
       assert error.category == :method_not_found
       assert error.message == "unsupported by unsupported-3"
       assert error.data == %{"provider" => "unsupported-3"}
-      assert ctx.execution_envelope.dispatch_count == 3
+      assert ctx.request.budget.dispatch_count == 3
     end
   end
 
@@ -140,7 +140,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
       assert error.code == @unsupported_code
       assert error.category == :method_not_found
       assert error.message == "unsupported by unsupported"
-      assert ctx.execution_envelope.dispatch_count == 1
+      assert ctx.request.budget.dispatch_count == 1
       assert upstream_calls("healthy", "vendor_futureMethod") == 0
     end
   end
@@ -162,7 +162,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
       assert %AttemptTerminal.PredispatchFailure{} = ctx.terminal_attempt_fact
       refute error.code == @unsupported_code
       assert error.category == :provider_error
-      assert ctx.execution_envelope.dispatch_count == 1
+      assert ctx.request.budget.dispatch_count == 1
       assert upstream_calls("unreachable", @read_method) == 0
     end
   end
@@ -180,7 +180,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
 
       assert {:error, %JError{category: :provider_error} = error, ctx} = read(chain)
       refute error.code == @unsupported_code
-      assert ctx.execution_envelope.dispatch_count == 3
+      assert ctx.request.budget.dispatch_count == 3
       assert upstream_calls("failed", @read_method) == 1
       assert upstream_calls("unsupported-2", @read_method) == 1
       assert upstream_calls("unsupported-3", @read_method) == 1
@@ -202,7 +202,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
       assert {:error, %JError{} = error, ctx} = read(chain)
 
       assert error.category == :provider_error
-      assert ctx.execution_envelope.dispatch_count == 0
+      assert ctx.request.budget.dispatch_count == 0
     end
   end
 
@@ -219,8 +219,8 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
 
     refute error.code == @unsupported_code
     refute error.category == :method_not_found
-    assert ctx.execution_envelope.dispatch_count == 2
-    assert Enum.any?(ctx.attempted_channels, &(&1.category == failure_category(kind)))
+    assert ctx.request.budget.dispatch_count == 2
+    assert Enum.any?(ctx.request.attempted_channels, &(&1.category == failure_category(kind)))
   end
 
   defp failure_category(:provider_failure), do: :server_error

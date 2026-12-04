@@ -24,6 +24,7 @@ RUN mix local.hex --force && \
 
 # Copy dependency files first (avoid copying host _build/deps)
 COPY mix.exs mix.lock ./
+COPY tools/ ./tools/
 COPY config/ ./config/
 
 # Install dependencies (prod only)

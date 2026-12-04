@@ -219,8 +219,14 @@ defmodule Lasso.RefusalVendorDiversityTest do
         }
 
         ctx = RequestContext.new(chain, "eth_getBalance", @params, opts)
-        envelope = Lasso.RPC.ExecutionEnvelope.new(ctx.request_id, "eth_getBalance", 2_000)
-        ctx = %{ctx | execution_envelope: %{envelope | dispatch_limit: budget}}
+        started_at_us = System.monotonic_time(:microsecond)
+
+        limited =
+          "eth_getBalance"
+          |> Lasso.RPC.ExecutionEnvelope.budget(@params, 2_000, started_at_us, nil)
+          |> Map.put(:dispatch_limit, budget)
+
+        ctx = %{ctx | started_at_us: started_at_us, request: LassoCore.Request.new(limited)}
 
         assert {:ok, _, completed} =
                  RequestPipeline.execute_via_channels(
@@ -231,8 +237,8 @@ defmodule Lasso.RefusalVendorDiversityTest do
                  )
 
         assert completed.executed_channel.provider_id == expected
-        assert completed.execution_envelope.dispatch_count == 2
-        assert completed.execution_envelope.dispatch_limit == budget
+        assert completed.request.budget.dispatch_count == 2
+        assert completed.request.budget.dispatch_limit == budget
       else
         port = LassoWeb.Endpoint.config(:http)[:port]
         request = %{jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: @params}

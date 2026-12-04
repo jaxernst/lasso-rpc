@@ -1,0 +1,80 @@
+%% LassoCore.Projection: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Every ending kind across admission reasons, error
+%% categories, dispatch certainties and execution safeties, and the policy rejection of a
+%% success, with results from main's ExecutionProjector at fe712f3f1 on the fact each ending
+%% reads. Chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Projection'}.
+{project,[{admission,circuit_open},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => neutral,diagnostic => admission_rejected}}}.
+{project,[{admission,local_capacity},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => capacity_signal,diagnostic => admission_rejected}}}.
+{project,[{admission,unsupported_transport},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => capability_signal,diagnostic => admission_rejected}}}.
+{project,[{predispatch_failure,connect_failure,3},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => failure,evidence_qualification => reliability_failure,diagnostic => predispatch_failure}}}.
+{project,[{predispatch_failure,tls_failure,3},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => neutral,diagnostic => predispatch_failure}}}.
+{project,[{response,success,none,none,replay_safe,5},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => success,evidence_qualification => usable_success,diagnostic => upstream_success}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,deterministic},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => none,evidence_qualification => application_response,diagnostic => deterministic_error}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,ambiguous},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => neutral,diagnostic => ambiguous_application_error}}}.
+{project,[{response,application_error,{some,-32000},{some,ambiguous},unsafe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => none,evidence_qualification => neutral,diagnostic => ambiguous_application_error}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,quota},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => capacity_signal,diagnostic => upstream_quota}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,capability},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => capability_signal,diagnostic => capability_rejection}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,provider_failure},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => failure,evidence_qualification => reliability_failure,diagnostic => provider_application_failure}}}.
+{project,[{response,application_error,
+                    {some,-32000},
+                    {some,local_safety},
+                    replay_safe,5},
+          1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => none,evidence_qualification => neutral,diagnostic => local_safety_rejection}}}.
+{project,[{invalid_response,replay_safe,5},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => failure,evidence_qualification => reliability_failure,diagnostic => invalid_response}}}.
+{project,[{transport_failure,not_dispatched,unsafe,none},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => neutral,diagnostic => transport_failure}}}.
+{project,[{deadline,not_dispatched,replay_safe,0},1],
+         {ok,#{version => 1,fallback_eligible => true,recommended_action => try_next_candidate,breaker_effect => none,evidence_qualification => censored,diagnostic => deadline}}}.
+{project,[{cancelled,dispatched,0},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => finish_request,breaker_effect => none,evidence_qualification => censored,diagnostic => cancelled}}}.
+{project,[{request,upstream_response,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => none,evidence_qualification => neutral,diagnostic => request_returned}}}.
+{project,[{request,local_failure,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_local_error,breaker_effect => none,evidence_qualification => neutral,diagnostic => local_failure}}}.
+{project,[{request,deadline,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_deadline,breaker_effect => none,evidence_qualification => neutral,diagnostic => request_deadline}}}.
+{project,[{request,caller_abandonment,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => drop_response,breaker_effect => none,evidence_qualification => neutral,diagnostic => caller_abandoned}}}.
+{project,[{request,unsafe_indeterminate_exhaustion,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_indeterminate_error,breaker_effect => none,evidence_qualification => neutral,diagnostic => unsafe_indeterminate}}}.
+{project,[{request,ordinary_exhaustion,none},1],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => return_exhaustion_error,breaker_effect => none,evidence_qualification => neutral,diagnostic => ordinary_exhaustion}}}.
+{qualify,[#{version => 1,fallback_eligible => false,recommended_action => return_response,breaker_effect => success,evidence_qualification => usable_success,diagnostic => upstream_success},
+          policy_rejected],
+         {ok,#{version => 1,fallback_eligible => false,recommended_action => finish_request,breaker_effect => none,evidence_qualification => neutral,diagnostic => policy_rejected}}}.

@@ -159,13 +159,13 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
       # a read can still find it held for a moment. A later read takes it well inside the
       # five-minute window a sent hedge would hold. Once that hedge measures the stale
       # upstream, client reads may go to it too, so the hedge count is what proves one send.
-      Settle.await("a later read hedges the stale upstream", fn ->
-        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+      # Under the trace differential the one read comes 100 ms after the refusal, long after the
+      # window is handed back.
+      handed_back_at = System.monotonic_time(:millisecond) + 100
 
-        case hedges!(tenant)[{stale.name, :http}] do
-          %{window: 1} -> {:ok, :hedged}
-          _ -> {:error, :waiting}
-        end
+      Settle.at("a later read hedges the stale upstream", handed_back_at, fn ->
+        assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+        hedged(tenant, {stale.name, :http}, System.monotonic_time(:millisecond) + 500)
       end)
 
       assert %{window: 1, total: 1} = hedges!(tenant)[{stale.name, :http}]
@@ -175,7 +175,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   @tag feature: ["core-routing-4"]
   test "an upstream's stale HTTP route is hedged beside its measured WebSocket route" do
     world(["dual"], [ws: ["dual"]], fn tenant, url, [dual] ->
-      await_websocket!(url, dual)
+      await_websocket!(tenant, url, dual)
       measure!([dual], url <> "?transport=ws&provider_override=" <> dual.name, dual)
       Fleet.drain(dual)
 
@@ -200,7 +200,7 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   @tag feature: ["core-routing-4"]
   test "an upstream's HTTP and WebSocket routes each take their own hedge in one window" do
     world(["a-measured", "z-dual"], [ws: ["z-dual"]], fn tenant, url, [measured, dual] ->
-      await_websocket!(url, dual)
+      await_websocket!(tenant, url, dual)
       measure!([measured, dual], url <> "?provider_override=" <> measured.name, measured)
       Fleet.script(dual, @method, [], {:error, -32_000, "internal server error"})
 
@@ -222,6 +222,11 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
     world(["a-measured", "z-stale"], [providers: overrides], fn tenant, url, [measured, stale] ->
       for fleet <- [measured, stale], do: Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
 
+      # A basic-family read proves the stale route can take a hedge without measuring its logs
+      # family, so the reads below never find it still starting.
+      pinned = %{rpc_url: url <> "?provider_override=" <> stale.name}
+      assert Rpc.call(pinned, "eth_gasPrice", []).body["result"] == "0x10"
+
       for _ <- 1..3 do
         response =
           Rpc.call(%{rpc_url: url <> "?provider_override=" <> measured.name}, "eth_getLogs", [
@@ -241,15 +246,49 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
                  []
       end
 
+      # A range one block wider than the declared span is never hedged, and its parameters are
+      # never validated against the route.
+      param_rejects = Settle.listen([:lasso, :capabilities, :param_reject])
+
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x3ea")]).body[
+               "result"
+             ] == []
+
       assert hedges!(tenant)[{stale.name, :http}] == %{window: 0, total: 0}
 
-      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x10")]).body["result"] ==
-               []
+      # A range spanning exactly the declared limit is.
+      assert Rpc.call(%{rpc_url: url}, "eth_getLogs", [logs_filter("0x1", "0x3e9")]).body[
+               "result"
+             ] == []
 
       await_hedges(tenant, {stale.name, :http}, 1)
 
-      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x10"}]}}] =
+      # The route's one window was handed back before this hedge took it, so the wider range's
+      # hedge has finished.
+      rejects = param_rejects.id
+      stale_name = stale.name
+      refute_received {:surface, ^rejects, _event, _measurements, %{provider_id: ^stale_name}}
+
+      assert [%{request: %{"params" => [%{"fromBlock" => "0x1", "toBlock" => "0x3e9"}]}}] =
                Enum.filter(Fleet.drain(stale), &(&1.request["method"] == "eth_getLogs"))
+    end)
+  end
+
+  @tag feature: ["core-routing-4"]
+  test "a stale route with a declared request budget takes no hedge" do
+    budget = %{"request_budget" => %{"requests_per_second" => 100, "burst" => 100}}
+
+    world(["a-best", "z-budgeted"], [providers: %{"z-budgeted" => budget}], fn tenant,
+                                                                               url,
+                                                                               [best, budgeted] ->
+      measure!([best, budgeted], url <> "?provider_override=" <> best.name, best)
+      assert Rpc.call(%{rpc_url: url}, @method, @params).body["result"] == "0x10"
+
+      # A hedge starts beside the read once it answers and sends within milliseconds; none
+      # comes for a route whose sends are scarce.
+      Process.sleep(300)
+      assert request_sends(budgeted) == 0
+      assert hedges!(tenant)[{budgeted.name, :http}] == %{window: 0, total: 0}
     end)
   end
 
@@ -285,7 +324,8 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   # A basic-family read proves the WebSocket connection without measuring the state family.
-  defp await_websocket!(url, fleet) do
+  defp await_websocket!(tenant, url, fleet) do
+    Tenant.connected!(tenant, fleet)
     url = url <> "?transport=ws&provider_override=" <> fleet.name
 
     Settle.await("#{fleet.name} WebSocket route answers", fn ->
@@ -297,6 +337,24 @@ defmodule Lasso.Harness.FastestUnprovenShareTest do
   end
 
   defp logs_filter(from, to), do: %{"fromBlock" => from, "toBlock" => to}
+
+  # The read's hedge is sent after the read answers, so its window is counted shortly after.
+  defp hedged(tenant, route, until_ms) do
+    case hedges!(tenant)[route] do
+      %{window: 1} ->
+        {:ok, :hedged}
+
+      other ->
+        if System.monotonic_time(:millisecond) < until_ms do
+          receive do
+          after
+            10 -> hedged(tenant, route, until_ms)
+          end
+        else
+          {:error, other}
+        end
+    end
+  end
 
   defp hedges!(tenant) do
     assert {:ok, hedges} = Lasso.Diagnostics.hedges(tenant.profile, 31_337)

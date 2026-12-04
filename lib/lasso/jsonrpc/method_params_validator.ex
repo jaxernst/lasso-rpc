@@ -46,18 +46,9 @@ defmodule Lasso.JSONRPC.MethodParamsValidator do
     end
   end
 
-  @doc "Methods whose block parameter accepts an EIP-1898 selector object."
-  @spec eip1898_methods() :: [String.t()]
-  def eip1898_methods, do: Map.keys(@eip1898_positions)
-
-  @doc """
-  Classifies an EIP-1898 selector object under the rules ingress validation
-  enforces: `blockNumber` is a quantity without `requireCanonical`, and
-  `blockHash` is 32-byte data with an optional boolean `requireCanonical`.
-  """
-  @spec eip1898_selector(map()) ::
-          {:number, String.t()} | {:hash, String.t()} | :ambiguous | :invalid
-  def eip1898_selector(selector) when is_map(selector) do
+  # `blockNumber` is a quantity without `requireCanonical`, and `blockHash` is 32-byte data
+  # with an optional boolean `requireCanonical`.
+  defp eip1898_selector(selector) when is_map(selector) do
     canonical = Map.get(selector, "requireCanonical", :absent)
 
     case selector do
@@ -76,13 +67,8 @@ defmodule Lasso.JSONRPC.MethodParamsValidator do
     end
   end
 
-  @doc "Whether a value is a canonical JSON-RPC quantity: hex without leading zeros."
-  @spec quantity?(term()) :: boolean()
-  def quantity?(value), do: is_binary(value) and Regex.match?(@quantity, value)
-
-  @doc "Whether a value is 32-byte hex data."
-  @spec hash32?(term()) :: boolean()
-  def hash32?(value), do: is_binary(value) and Regex.match?(@hash32, value)
+  defp quantity?(value), do: Regex.match?(@quantity, value)
+  defp hash32?(value), do: is_binary(value) and Regex.match?(@hash32, value)
 
   defp validate_eip234("eth_getLogs", [filter]) when is_map(filter) do
     case Map.fetch(filter, "blockHash") do

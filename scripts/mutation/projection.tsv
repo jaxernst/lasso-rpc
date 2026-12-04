@@ -1,0 +1,12 @@
+# Mutants of lib/lasso_core/projection.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+5053c609b33b	survived	equivalent: patterns cannot overlap
+b5dd3818f018	survived	equivalent: patterns cannot overlap
+eb7e9f1856ca	survived	equivalent: patterns cannot overlap
+bedbd2af4fd2	survived	equivalent: patterns cannot overlap
+322e86144777	survived	equivalent: patterns cannot overlap
+ec364e956e01	survived	equivalent: patterns cannot overlap
+82bc4b8c4452	survived	equivalent: patterns cannot overlap
+5ba232eb5e8b	survived	equivalent: patterns cannot overlap
+25aaefeeba2d	survived	equivalent: patterns cannot overlap

@@ -13,8 +13,8 @@ defmodule Lasso.RPC.RoutingPlan do
   defstruct @enforce_keys ++ [routing: nil, route: nil]
 
   alias Lasso.Config.ChainConfig.Routing
-  alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.MethodKind
 
   @type provider :: %{
           required(:id) => String.t(),
@@ -55,7 +55,7 @@ defmodule Lasso.RPC.RoutingPlan do
   def for_request(%__MODULE__{routing: nil} = plan, _method, _class), do: plan
 
   def for_request(%__MODULE__{} = plan, method, class) when is_binary(method) do
-    class = class || elem(MethodRegistry.classify(method), 0)
+    class = class || elem(MethodKind.classify(method), 0)
 
     case Routing.route(plan.routing, method, class) do
       nil ->
@@ -106,8 +106,15 @@ defmodule Lasso.RPC.RoutingPlan do
 
   def route_first(%__MODULE__{route: %{providers: ids}}, items, id) do
     positions = ids |> Enum.with_index() |> Map.new()
-    {listed, rest} = Enum.split_with(items, &Map.has_key?(positions, id.(&1)))
-    Enum.sort_by(listed, &Map.fetch!(positions, id.(&1))) ++ rest
+
+    items
+    |> Enum.map(fn item ->
+      case Map.fetch(positions, id.(item)) do
+        {:ok, position} -> {item, {:listed, position}}
+        :error -> {item, :unlisted}
+      end
+    end)
+    |> LassoCore.Rank.listed_first()
   end
 
   @doc "The route's metadata for responses and errors: its key, mode and listed providers."

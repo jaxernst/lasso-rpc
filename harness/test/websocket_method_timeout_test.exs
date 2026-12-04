@@ -79,7 +79,7 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
   end
 
   defp journey(fun) do
-    fleet = Fleet.start!(self(), "ws-timeout-#{System.unique_integer([:positive])}")
+    fleet = Fleet.start!(self(), "ws-timeout-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       tenant = Tenant.open!([fleet])

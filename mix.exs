@@ -1,3 +1,5 @@
+Code.require_file("tools/core_purity.ex", __DIR__)
+
 defmodule Lasso.MixProject do
   use Mix.Project
 
@@ -9,6 +11,8 @@ defmodule Lasso.MixProject do
       start_permanent: Mix.env() == :prod,
       listeners: [Phoenix.CodeReloader],
       elixirc_paths: elixirc_paths(Mix.env()),
+      elixirc_options: [tracers: [LassoCore.Purity]],
+      compilers: Mix.compilers() ++ [:core_purity],
       test_paths:
         if(System.get_env("LASSO_TEST_HARNESS") == "1", do: ["harness/test"], else: ["test"]),
       releases: releases(),

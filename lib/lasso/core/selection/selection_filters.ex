@@ -19,7 +19,7 @@ defmodule Lasso.RPC.SelectionFilters do
           include_half_open: boolean(),
           exclude_rate_limited: boolean(),
           requires_archival: boolean(),
-          historical_resource: Lasso.RPC.RequestAnalysis.resource(),
+          historical_resource: LassoCore.Analysis.resource(),
           historical_height: non_neg_integer() | nil,
           reference_height: non_neg_integer() | nil,
           request_facts: Lasso.RPC.RequestFacts.t() | nil,
@@ -111,7 +111,7 @@ defmodule Lasso.RPC.SelectionFilters do
 
     block_facts =
       Keyword.get_lazy(selection_opts, :block_facts, fn ->
-        RequestAnalysis.block_facts(method, params)
+        LassoCore.Analysis.block_facts(method, params)
       end)
 
     reference_height = HeadSnapshot.archive_reference_height(head_snapshot, now_ms)

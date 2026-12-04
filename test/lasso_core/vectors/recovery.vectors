@@ -1,0 +1,67 @@
+%% LassoCore.Recovery: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Recovery'}.
+{gap_routes,[{head,[{observation,{<<"peer">>,http},true,{some,11}}],2},
+             {<<"leaf-route">>,http},
+             8],
+            {ok,[]}}.
+{gap_routes,[{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
+                    {observation,{<<"peer">>,http},true,{some,10}}],
+                   2},
+             {<<"leaf-route">>,http},
+             8],
+            {ok,[]}}.
+{gap_routes,[{head,[{observation,{<<"leaf-route">>,http},false,none},
+                    {observation,{<<"peer">>,http},true,{some,10}}],
+                   2},
+             {<<"leaf-route">>,ws},
+             8],
+            {ok,[{<<"peer">>,http}]}}.
+{answer_check,[<<"eth_getBalance">>],{ok,none}}.
+{answer_check,[<<"eth_getLogs">>],{ok,empty_array}}.
+{answer_check,[<<"eth_getBlockByNumber">>],{ok,null_result}}.
+{missing,[success,<<"eth_getLogs">>,none,true,
+          {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30}},
+                        {observation,{<<"peer">>,http},true,{some,30}}],
+                       2},
+                 {<<"leaf-route">>,ws}}}],
+         {ok,false}}.
+{assess,[system,true,true,success,<<"eth_getLogs">>,
+         {some,10},
+         false,
+         {some,{{head,[{observation,{<<"leaf-route">>,http},false,{some,12}}],
+                      2},
+                {<<"leaf-route">>,http}}}],
+        {ok,ordinary}}.
+{assess,[client,false,false,success,<<"eth_getBlockByNumber">>,
+         {some,10},
+         true,
+         {some,{{head,[],2},{<<"leaf-route">>,http}}}],
+        {ok,{declined,no_fresh_evidence}}}.
+{assess,[client,false,false,block_not_available,<<"eth_getLogs">>,
+         {some,10},
+         false,
+         {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30}},
+                       {observation,{<<"peer">>,http},true,{some,30}}],
+                      2},
+                {<<"leaf-route">>,http}}}],
+        {ok,{recover,10,[{<<"peer">>,http}]}}}.
+{assess,[client,false,false,success,<<"eth_getBalance">>,
+         {some,10},
+         false,
+         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
+                       {observation,{<<"peer">>,http},true,{some,10}}],
+                      2},
+                {<<"leaf-route">>,http}}}],
+        {ok,ordinary}}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,
+         {some,10},
+         true,
+         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
+                       {observation,{<<"peer">>,http},true,{some,10}}],
+                      2},
+                {<<"leaf-route">>,http}}}],
+        {ok,{recover,10,[{<<"peer">>,http}]}}}.

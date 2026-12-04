@@ -145,7 +145,7 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
              "data" => %{"limit" => 10}
            }
 
-    assert length(terminal.attempted_channels) == 1
+    assert length(terminal.request.attempted_channels) == 1
     assert_receive {:wire_request, "/primary", "eth_getStorageAt"}
     refute_receive {:wire_request, "/backup", "eth_getStorageAt"}
     Response.Capacity.release(error, :test_terminal_consumed)
@@ -160,7 +160,7 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
 
     assert {:ok, "0x" <> storage_word} = Response.Success.decode_result(response)
     assert storage_word == String.duplicate("0", 64)
-    assert length(retried.attempted_channels) == 2
+    assert length(retried.request.attempted_channels) == 2
     assert_receive {:wire_request, "/primary", "eth_getStorageAt"}
     assert_receive {:wire_request, "/backup", "eth_getStorageAt"}
     Response.Capacity.release(response, :test_retry_consumed)
@@ -224,7 +224,7 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
 
     assert is_binary(error.raw_response)
     assert error.capacity_lease != nil
-    assert length(ctx.attempted_channels) == 1
+    assert length(ctx.request.attempted_channels) == 1
 
     heap_bytes = :erts_debug.flat_size(error) * :erlang.system_info(:wordsize)
 

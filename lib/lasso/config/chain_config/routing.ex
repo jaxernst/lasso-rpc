@@ -10,8 +10,8 @@ defmodule Lasso.Config.ChainConfig.Routing do
   `sends` when the request carries a signed transaction.
   """
 
-  alias Lasso.RPC.MethodRegistry
   alias Lasso.RPC.Providers.Capabilities
+  alias LassoCore.MethodKind
 
   defstruct reserved: [], routes: %{}
 
@@ -41,8 +41,8 @@ defmodule Lasso.Config.ChainConfig.Routing do
   @doc "Why a key cannot name a route, or nil when it is a JSON-RPC method Lasso knows or `sends`."
   @spec key_error(term()) :: String.t() | nil
   def key_error(key) do
-    unless key in @groups or key in MethodRegistry.all_methods() or
-             key in MethodRegistry.send_methods(),
+    unless key in @groups or key in MethodKind.all_methods() or
+             key in MethodKind.send_methods(),
            do:
              "is not a route key: use a JSON-RPC method name Lasso knows, or sends for transaction submission"
   end
@@ -195,7 +195,7 @@ defmodule Lasso.Config.ChainConfig.Routing do
   defp group(_method, :raw_transaction_broadcast), do: "sends"
 
   defp group(method, _class),
-    do: if(method in MethodRegistry.send_methods(), do: "sends")
+    do: if(method in MethodKind.send_methods(), do: "sends")
 
   defp nonempty(%__MODULE__{reserved: [], routes: routes}) when map_size(routes) == 0, do: nil
   defp nonempty(routing), do: routing

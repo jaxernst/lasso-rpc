@@ -1,0 +1,51 @@
+%% LassoCore.Recovery: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Missing answers and recovery decisions across head
+%% evidence on the answering route, a sibling transport and two peers, with results from main's
+%% NullRecovery and MissingBlock at fe712f3f1. Main holds routes in a set; the expected lists
+%% keep observation order. Chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Recovery'}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,{some,10},true,none],
+        {ok,ordinary}}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,none,true,none],
+        {ok,ordinary}}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,
+         {some,10},
+         true,
+         {some,{{head,[{observation,{<<"a">>,http},true,{some,9}},
+                       {observation,{<<"c">>,ws},true,{some,13}}],
+                      2},
+                {<<"a">>,http}}}],
+        {ok,{recover,10,[{<<"c">>,ws}]}}}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,
+         {some,10},
+         true,
+         {some,{{head,[{observation,{<<"a">>,http},true,{some,10}},
+                       {observation,{<<"c">>,ws},true,{some,10}}],
+                      2},
+                {<<"a">>,http}}}],
+        {ok,ordinary}}.
+{assess,[client,false,false,success,<<"eth_getLogs">>,
+         {some,10},
+         true,
+         {some,{{head,[{observation,{<<"a">>,http},false,{some,9}},
+                       {observation,{<<"a">>,ws},true,{some,11}},
+                       {observation,{<<"b">>,http},true,{some,10}},
+                       {observation,{<<"c">>,ws},true,{some,13}}],
+                      2},
+                {<<"a">>,http}}}],
+        {ok,{recover,10,[{<<"b">>,http}]}}}.
+{assess,[client,false,false,success,<<"eth_getBlockByNumber">>,
+         {some,10},
+         true,none],
+        {ok,{declined,no_fresh_evidence}}}.
+{assess,[client,false,false,success,<<"eth_getBlockByNumber">>,
+         {some,10},
+         true,
+         {some,{{head,[],2},{<<"a">>,http}}}],
+        {ok,{declined,no_fresh_evidence}}}.
+{assess,[client,false,false,block_not_available,<<"eth_call">>,
+         {some,10},
+         false,
+         {some,{{head,[{observation,{<<"c">>,ws},true,{some,10}}],2},
+                {<<"a">>,http}}}],
+        {ok,{recover,10,[{<<"c">>,ws}]}}}.

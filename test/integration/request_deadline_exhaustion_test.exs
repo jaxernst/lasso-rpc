@@ -24,7 +24,7 @@ defmodule Lasso.Integration.RequestDeadlineExhaustionTest do
              RequestPipeline.execute_via_channels(chain, "eth_blockNumber", [], options(700))
 
     assert ctx.executed_channel.provider_id == "only-slow-reader"
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     assert {:ok, _height} = Response.Success.decode_result(response)
   end
 
@@ -43,7 +43,7 @@ defmodule Lasso.Integration.RequestDeadlineExhaustionTest do
              )
 
     assert ctx.executed_channel.provider_id == "second-reader"
-    assert ctx.execution_envelope.dispatch_count == 2
+    assert ctx.request.budget.dispatch_count == 2
     assert {:ok, _result} = Response.Success.decode_result(response)
   end
 
@@ -66,7 +66,7 @@ defmodule Lasso.Integration.RequestDeadlineExhaustionTest do
 
     assert error.code == -32_077
     assert error.message == "provider refused this read"
-    assert ctx.execution_envelope.dispatch_count == 3
+    assert ctx.request.budget.dispatch_count == 3
   end
 
   defp options(timeout_ms) do

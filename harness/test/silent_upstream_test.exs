@@ -9,7 +9,6 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
   @budget_ms 600
-  @held_past_cutoff_us 20_000
   @samples 6
   @adapter_samples 40
   @raw_methods ["eth_sendRawTransaction", "eth_sendRawTransactionSync"]
@@ -80,7 +79,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   # an adapter expiry no earlier than the cutoff is a deadline whichever of the two the
   # owner handles first.
   test "the default HTTP adapter's own expiry on a silent upstream is never earlier than its deadline" do
-    fleet = Fleet.start!(self(), "silent-adapter-#{System.unique_integer([:positive])}")
+    fleet = Fleet.start!(self(), "silent-adapter-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       hang(fleet)
@@ -198,7 +197,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   end
 
   defp cap_sample(surface, third, sample) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleets = for n <- 1..3, do: Fleet.start!(self(), "cap-#{n}-#{sample}-#{unique}")
     [first, second, last] = fleets
 
@@ -254,15 +253,19 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
 
   defp answer({:error, error, ctx}, last) do
     route = if error.provider_id == last.name, do: :last_route, else: error.provider_id
+    {reason, dispatch_count} = ending(ctx)
 
     {{error.code, error.message, error.data, error.category, error.retriable?,
-      error.breaker_penalty?, route}, ctx.terminal_reason, ctx.execution_envelope.dispatch_count}
+      error.breaker_penalty?, route}, reason, dispatch_count}
   end
 
   defp answer(body, _last), do: body
 
+  defp ending(%{request: %{terminal_reason: reason, budget: budget}}),
+    do: {reason, budget.dispatch_count}
+
   defp raw_sample(method, sample) do
-    unique = System.unique_integer([:positive])
+    unique = Lasso.Test.Harness.Unique.integer()
     fleet = Fleet.start!(self(), "silent-raw-#{sample}-#{unique}")
 
     within({:http, HttpClient.Finch}, [fleet], fn tenant ->
@@ -295,7 +298,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   # Each sample starts fresh upstreams, so no earlier timeout reorders the routes.
   defp journey(path, routes) do
     for sample <- 1..@samples do
-      unique = System.unique_integer([:positive])
+      unique = Lasso.Test.Harness.Unique.integer()
       count = if routes == :spare, do: 2, else: 1
       fleets = for n <- 1..count, do: Fleet.start!(self(), "silent-#{n}-#{unique}")
       within(path, fleets, &sample(&1, path, routes, fleets, {path, routes, sample}))
@@ -380,44 +383,42 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
     ws_call(tenant)
   end
 
-  # The silent upstream's connection is held from before the send until past the
-  # attempt's cutoff, so the send is never acknowledged within the window.
+  # The silent upstream's connection is held from before the send until its attempt has ended
+  # at the cutoff, so the send is never acknowledged within the window and the owner has
+  # stopped the attempt's worker before the connection answers it.
   defp call({:ws, :unacknowledged}, tenant, [silent | _] = fleets) do
     [connection | _] = Enum.map(fleets, &connected!(tenant, &1))
+    silent_instance = instance(tenant, silent)
+    attempts = Settle.listen([:lasso, :rpc, :attempt, :terminal])
     :ok = :sys.suspend(connection)
 
     call =
       try do
         call = Task.async(fn -> ws_call(tenant) end)
-        until(authorization_deadline(connection, silent) + @held_past_cutoff_us)
+        Settle.event(attempts, &(&1.upstream_instance_id == silent_instance))
+
+        assert authorization_queued?(connection),
+               "the send never reached #{silent.name}'s WebSocket"
+
         call
       after
         :sys.resume(connection)
+        Settle.unlisten(attempts)
       end
 
     Task.await(call, 6_000)
+  end
+
+  # The suspended connection still holds the send's authorization call.
+  defp authorization_queued?(connection) do
+    {:messages, messages} = Process.info(connection, :messages)
+    Enum.any?(messages, &match?({:"$gen_call", _, {:authorize_transport, _, _, _, _}}, &1))
   end
 
   defp ws_call(tenant) do
     Rpc.call(%{rpc_url: tenant.rpc_url <> "?transport=ws"}, @method, @params,
       receive_timeout: 5_000
     ).body
-  end
-
-  defp until(target_us) do
-    remaining = target_us - System.monotonic_time(:microsecond)
-
-    cond do
-      remaining > 2_000 ->
-        Process.sleep(div(remaining - 1_000, 1_000))
-        until(target_us)
-
-      remaining > 0 ->
-        until(target_us)
-
-      true ->
-        :ok
-    end
   end
 
   defp hang(fleet),
@@ -461,29 +462,5 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   defp retry_connected(tenant, fleet, tries) do
     Process.sleep(50)
     connected!(tenant, fleet, tries - 1)
-  end
-
-  # The suspended connection holds the send's authorization call, which carries
-  # the attempt's cutoff.
-  defp authorization_deadline(connection, fleet, tries \\ 2_000) do
-    {:messages, messages} = Process.info(connection, :messages)
-
-    found =
-      Enum.find_value(messages, fn
-        {:"$gen_call", _, {:authorize_transport, _, _, deadline_us, _}} -> deadline_us
-        _ -> nil
-      end)
-
-    cond do
-      found ->
-        found
-
-      tries > 0 ->
-        Process.sleep(1)
-        authorization_deadline(connection, fleet, tries - 1)
-
-      true ->
-        flunk("the send never reached #{fleet.name}'s WebSocket")
-    end
   end
 end

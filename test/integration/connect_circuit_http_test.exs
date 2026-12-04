@@ -170,7 +170,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
 
       if match?(
            {:error, _,
-            %{terminal_reason: :circuit_open, execution_envelope: %{dispatch_count: 0}}},
+            %{request: %{terminal_reason: :circuit_open, budget: %{dispatch_count: 0}}}},
            result
          ) do
         send(held, :release)

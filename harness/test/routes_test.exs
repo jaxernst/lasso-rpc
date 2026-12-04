@@ -198,7 +198,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
                  call(tenant, fleets, "eth_getBalance", balance())
       end
 
-      chain_id = 900_000 + System.unique_integer([:positive])
+      chain_id = 900_000 + Lasso.Test.Harness.Unique.integer()
 
       relay = %{id: "relay", url: "http://127.0.0.1:9/relay", role: "reserved"}
       node = %{id: "node", url: "http://127.0.0.1:9/node"}
@@ -675,7 +675,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
       "number" => "0x" <> Integer.to_string(height, 16),
       "hash" => hex.(height),
       "parentHash" => hex.(height - 1),
-      "timestamp" => "0x" <> Integer.to_string(System.system_time(:second), 16)
+      "timestamp" => Fleet.block_timestamp()
     }
   end
 
@@ -742,6 +742,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
 
   defp address do
     "0x" <>
-      (System.unique_integer([:positive]) |> Integer.to_string(16) |> String.pad_leading(40, "0"))
+      (Lasso.Test.Harness.Unique.integer()
+       |> Integer.to_string(16)
+       |> String.pad_leading(40, "0"))
   end
 end

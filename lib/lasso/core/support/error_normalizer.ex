@@ -13,6 +13,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
   alias Lasso.Core.Support.ErrorClassifier
   alias Lasso.JSONRPC.Error, as: JError
+  alias LassoCore.Classify.RetryAfter
 
   @type context :: :health_check | :live_traffic | :transport | :jsonrpc
   @type transport :: :http | :ws | nil
@@ -64,7 +65,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     # Extract retry-after hint if this is a rate limit error
     data =
       if resolution.category == :rate_limit do
-        add_retry_after(raw_data, error)
+        retry_hint(raw_data, error)
       else
         raw_data
       end
@@ -84,7 +85,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
   def normalize({:rate_limit, %{status: status} = payload}, opts) when status in [402, 429] do
     JError.new(-32_005, Map.get(payload, :message, rate_limit_message(status)),
-      data: add_retry_after(nil, payload),
+      data: retry_hint(nil, payload),
       original_code: Map.get(payload, :code, -32_005),
       provider_id: Keyword.get(opts, :provider_id),
       source: Keyword.get(opts, :context, :transport),
@@ -107,7 +108,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
         normalized_json_rpc_error(code, message, data, payload, opts)
 
       {:raw, _code, _message} ->
-        data = payload |> public_transport_data() |> add_retry_after(payload)
+        data = payload |> public_transport_data() |> retry_hint(payload)
 
         JError.new(-32_005, "Rate limited by provider",
           data: data,
@@ -352,7 +353,7 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
     provider_id = Keyword.get(opts, :provider_id)
 
     JError.new(-32_005, "Rate limited",
-      data: websocket_retry_after_data(headers),
+      data: RetryAfter.websocket_data(headers),
       provider_id: provider_id,
       source: :transport,
       transport: :ws,
@@ -647,35 +648,28 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
           do: {String.downcase(name), value}
 
     case Lasso.Discovery.ErrorClassifier.parse_retry_after(headers, nil) do
-      delay when is_integer(delay) and delay > 0 -> bounded_retry_after(delay)
-      _ -> body_retry_after(error)
+      delay when is_integer(delay) and delay > 0 -> RetryAfter.bounded(delay)
+      _ -> error |> keyed_body!() |> RetryAfter.from_body()
     end
   end
 
-  defp body_retry_after(%{error_data: data, error_message: message}) do
-    milliseconds = if is_map(data), do: data["retry_after_ms"]
-    seconds = if is_map(data), do: data["retry_after"]
+  defp retry_hint(data, payload), do: RetryAfter.put(data, keyed!(payload, :retry_after_ms))
 
-    bounded_retry_after(milliseconds) ||
-      body_retry_after_seconds(seconds) ||
-      parse_retry_from_message(message)
+  defp keyed_body!(%{error_data: data, error_message: _message} = error) do
+    keyed!(data, "retry_after_ms")
+    error
   end
 
-  defp body_retry_after(_error), do: nil
+  defp keyed_body!(error), do: error
 
-  defp body_retry_after_seconds(seconds) when is_integer(seconds) and seconds >= 0,
-    do: seconds_to_ms(seconds)
-
-  defp body_retry_after_seconds(value) when is_binary(value) do
-    value |> bounded_digits(600) |> seconds_to_ms()
+  # Retry hints are read from error data and payloads by key, which a struct without the
+  # Access behaviour refuses.
+  defp keyed!(%_{} = value, key) do
+    Access.get(value, key)
+    value
   end
 
-  defp body_retry_after_seconds(_value), do: nil
-
-  defp bounded_retry_after(delay) when is_integer(delay) and delay >= 0,
-    do: min(delay, 600_000)
-
-  defp bounded_retry_after(_delay), do: nil
+  defp keyed!(value, _key), do: value
 
   # ===========================================================================
   # Private Helpers
@@ -683,124 +677,6 @@ defmodule Lasso.Core.Support.ErrorNormalizer do
 
   # Extract retry-after hint from provider error responses
   # This handles both standard Retry-After headers and provider-specific message formats
-  defp extract_retry_after(error_data) when is_map(error_data) do
-    cond do
-      is_integer(error_data[:retry_after_ms]) and error_data[:retry_after_ms] >= 0 ->
-        min(error_data[:retry_after_ms], 600_000)
-
-      # Standard Retry-After header (atom key)
-      Map.has_key?(error_data, :retry_after) ->
-        parse_retry_after_value(error_data[:retry_after])
-
-      # Standard Retry-After header (string key)
-      Map.has_key?(error_data, "retry_after") ->
-        parse_retry_after_value(error_data["retry_after"])
-
-      # Provider-specific message parsing (e.g., "Try again in 60 seconds")
-      is_binary(Map.get(error_data, :body)) ->
-        parse_retry_from_message(error_data[:body])
-
-      is_binary(Map.get(error_data, "body")) ->
-        parse_retry_from_message(error_data["body"])
-
-      true ->
-        nil
-    end
-  end
-
-  defp extract_retry_after(_), do: nil
-
-  # Parse retry-after value from header (seconds → milliseconds)
-  defp parse_retry_after_value(value) when is_integer(value), do: seconds_to_ms(value)
-
-  defp parse_retry_after_value(value) when is_binary(value) do
-    case Regex.run(~r/\A[+-]?\d+/, value) do
-      [digits] -> digits |> bounded_digits(600) |> seconds_to_ms()
-      nil -> nil
-    end
-  end
-
-  defp parse_retry_after_value(_), do: nil
-
-  defp websocket_retry_after_data(headers) when is_list(headers) do
-    retry_after =
-      Enum.find_value(headers, fn
-        {name, value} when is_binary(name) ->
-          if String.downcase(name) == "retry-after", do: parse_retry_after_value(value)
-
-        _other ->
-          nil
-      end)
-
-    if is_integer(retry_after), do: %{retry_after_ms: retry_after}, else: nil
-  end
-
-  defp websocket_retry_after_data(_headers), do: nil
-
-  defp seconds_to_ms(seconds) when is_number(seconds) and seconds >= 0,
-    do: trunc(min(seconds, 600) * 1_000)
-
-  defp seconds_to_ms(_seconds), do: nil
-
-  defp bounded_digits(value, cap) do
-    case Regex.run(~r/\A([+-]?)([0-9]+)\z/, value, capture: :all_but_first) do
-      [sign, digits] ->
-        significant = String.trim_leading(digits, "0")
-
-        cond do
-          significant == "" -> 0
-          sign == "-" -> nil
-          byte_size(significant) > byte_size(Integer.to_string(cap)) -> cap
-          true -> min(String.to_integer(significant), cap)
-        end
-
-      nil ->
-        nil
-    end
-  end
-
-  # Shared by decoded HTTP errors and legacy raw-body normalization.
-  defp parse_retry_from_message(message) when is_binary(message) do
-    cond do
-      match =
-          Regex.run(~r/try again in (\d+)(?:\.(\d+))? second/i, message, capture: :all_but_first) ->
-        [whole | fraction] = match
-        seconds = bounded_digits(whole, 600)
-
-        milliseconds =
-          case fraction do
-            [] ->
-              0
-
-            [digits] ->
-              digits |> String.slice(0, 3) |> String.pad_trailing(3, "0") |> bounded_digits(999)
-          end
-
-        min(seconds_to_ms(seconds) + milliseconds, 600_000)
-
-      match = Regex.run(~r/try again in (\d+) minute/i, message) ->
-        [_, value] = match
-        bounded_digits(value, 10) * 60_000
-
-      true ->
-        nil
-    end
-  end
-
-  defp parse_retry_from_message(_), do: nil
-
-  # Add retry-after hint to data map if present
-  defp add_retry_after(data, payload) do
-    case extract_retry_after(payload) do
-      nil ->
-        data
-
-      retry_ms ->
-        base = if is_map(data), do: data, else: %{}
-        Map.put(base, :retry_after_ms, retry_ms)
-    end
-  end
-
   defp rate_limit_message(402), do: "Provider plan allowance exhausted"
   defp rate_limit_message(_status), do: "Rate limited by provider"
 

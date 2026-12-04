@@ -1,0 +1,55 @@
+%% LassoCore.Confirmation: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. Send paths, possible broadcasts, lookup routes,
+%% lookup answers and verdicts, with results from main at fe712f3f1: the decisions in
+%% TransactionConfirmation followed as written. Chosen to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Confirmation'}.
+{path,[ok,send_raw,broadcast,none,captured],{ok,pass}}.
+{path,[{error,provider_error},send_raw,broadcast,none,uncaptured],
+      {ok,confirm}}.
+{path,[{error,provider_error},send_raw,other,none,captured],{ok,hint}}.
+{path,[{error,provider_error},other,broadcast,none,captured],{ok,hint}}.
+{path,[{error,invalid_params},send_raw,broadcast,none,uncaptured],{ok,hint}}.
+{broadcasts,[[#{profile => <<"p">>,provider_id => <<"a">>,transport => http}],
+             #{profile => <<"p">>,provider_id => <<"a">>,transport => http}],
+            {ok,[]}}.
+{broadcasts,[[#{profile => <<"p">>,provider_id => <<"a">>,transport => http},
+              #{profile => <<"p">>,provider_id => <<"b">>,transport => http}],
+             #{profile => <<"p">>,provider_id => <<"a">>,transport => http}],
+            {ok,[#{profile => <<"p">>,provider_id => <<"a">>,
+                   transport => http},
+                 #{profile => <<"p">>,provider_id => <<"b">>,
+                   transport => http}]}}.
+{lookup_routes,[[],[]],{ok,select}}.
+{lookup_routes,[[#{profile => <<"p">>,provider_id => <<"a">>,
+                   transport => http}],
+                [#{profile => <<"p">>,provider_id => <<"a">>,transport => ws},
+                 #{profile => <<"p">>,provider_id => <<"b">>,
+                   transport => http}]],
+               {ok,{routes,[#{profile => <<"p">>,provider_id => <<"a">>,
+                              transport => http},
+                            #{profile => <<"p">>,provider_id => <<"b">>,
+                              transport => http}]}}}.
+{lookup,[some,0,true],{ok,unknown}}.
+{lookup,[some,1,true],{ok,ask}}.
+{evidence,[{hash,<<"0xabc">>},<<"0xabc">>],{ok,found}}.
+{evidence,[{hash,<<"0xdef">>},<<"0xabc">>],{ok,unknown}}.
+{evidence,[null,<<"0xabc">>],{ok,absent}}.
+{evidence,[other,<<"0xabc">>],{ok,unknown}}.
+{evidence,[failed,<<"0xabc">>],{ok,unknown}}.
+{initial,[[]],{ok,unknown}}.
+{initial,[[#{profile => <<"p">>,provider_id => <<"a">>,transport => http}]],
+         {ok,absent}}.
+{combine,[found,found],{ok,{halt,found}}}.
+{combine,[found,absent],{ok,{cont,found}}}.
+{combine,[found,unknown],{ok,{cont,unknown}}}.
+{verdict,[found,[]],{ok,found}}.
+{verdict,[absent,[]],{ok,rejected}}.
+{verdict,[unknown,
+          [#{profile => <<"p">>,provider_id => <<"a">>,transport => http}]],
+         {ok,indeterminate}}.
+{'unavailable?',[some,none,provider_error],{ok,true}}.
+{'unavailable?',[some,none,invalid_params],{ok,false}}.
+{'retryable?',[true,true],{ok,true}}.
+{'retryable?',[false,false],{ok,false}}.
+{retry_seconds,[0],{ok,0}}.
+{retry_seconds,[1],{ok,1}}.

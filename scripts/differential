@@ -1,0 +1,118 @@
+#!/usr/bin/env bash
+# What two builds show their clients, upstreams and operator, compared over the harness tests.
+#
+#   scripts/differential build NAME REV          build REV (or the working tree, with REV=worktree)
+#                                                 as its own application in _build/differential/NAME,
+#                                                 with this checkout's test support and harness
+#   scripts/differential run NAME TRACE [ARGS]   run harness tests in NAME's build, recording TRACE
+#   scripts/differential compare --left-build ID --right-build ID TRACE TRACE
+#                                                 list every difference between two recordings that
+#                                                 is not listed; see Lasso.Test.Differential.Compare
+set -euo pipefail
+cd "$(dirname "$0")/.."
+root=_build/differential
+sources="lib config mix.exs mix.lock tools priv"
+
+build() {
+  local name=$1 rev=$2 identity
+  local tree=$root/$name
+  rm -rf "$tree"
+  mkdir -p "$tree/_build/test/lib" "$tree/test"
+  if [ "$rev" = worktree ]; then
+    # shellcheck disable=SC2086
+    cp -R $sources "$tree/"
+    # shellcheck disable=SC2086
+    identity="worktree at $(git rev-parse --short HEAD), changes $(git diff HEAD -- $sources | shasum | cut -c1-12)"
+  else
+    # Sources the branch added, such as its compile tools, are taken only where the rev has them.
+    # shellcheck disable=SC2046,SC2086
+    git archive "$rev" $(git ls-tree --name-only "$rev" $sources) | tar -x -C "$tree"
+    identity="$(git rev-parse --short "$rev")"
+  fi
+  cp -R test/support "$tree/test/"
+  cp -R harness "$tree/"
+  cp -c -R deps "$tree/deps"
+  for dep in _build/test/lib/*; do
+    [ "$(basename "$dep")" = lasso ] || cp -c -R "$dep" "$tree/_build/test/lib/"
+  done
+  (cd "$tree" && MIX_ENV=test mix compile >/dev/null)
+  identity="$identity, content $(digest "$tree")"
+  echo "$identity" > "$tree/BUILD"
+  echo "$name: $identity"
+}
+
+# Every file a build compiles or loads, wherever it came from: application sources, test support,
+# the harness, and the dependencies' compiled code.
+digest() {
+  local paths=()
+  for path in $sources test harness _build/test/lib; do
+    [ -e "$1/$path" ] && paths+=("$path")
+  done
+  (cd "$1" && find "${paths[@]}" -type f ! -path '_build/test/lib/lasso/*' ! -name '.*' -print0 |
+    LC_ALL=C sort -z | xargs -0 shasum | shasum | cut -c1-16)
+}
+
+identity() {
+  local tree=$root/$1
+  [ -f "$tree/BUILD" ] || { echo "no finished build named $1" >&2; return 2; }
+  local recorded content
+  recorded=$(cat "$tree/BUILD")
+  content=$(digest "$tree")
+  [ "${recorded##*content }" = "$content" ] || {
+    echo "build $1 changed since it was built: $recorded, now $content" >&2
+    return 2
+  }
+  echo "$recorded"
+}
+
+run() {
+  local name=$1 trace=$2
+  shift 2
+  local tree=$root/$name
+  local build
+  build=$(identity "$name")
+  mkdir -p "$(dirname "$trace")"
+  trace="$(cd "$(dirname "$trace")" && pwd -P)/$(basename "$trace")"
+  local scratch
+  # One fixed scratch path, so a log line naming a profile file reads the same in every run.
+  scratch="$(pwd -P)/$root/run"
+  rm -rf "$scratch"
+  mkdir -p "$scratch/profiles"
+  cp test/support/profiles/*.yml "$scratch/profiles/"
+  # Seed 0 runs modules in the order their files load, so the files load one at a time.
+  # The endpoint takes the first port of a block and the fake upstreams the 499 after it.
+  # Instance identifiers hash upstream URLs, so only runs on the same block compare;
+  # LASSO_DIFF_BLOCK picks one (57000 or 57500), otherwise the first free one is taken.
+  local port
+  port=$(python3 -c '
+import os, socket
+for start in [int(os.environ["LASSO_DIFF_BLOCK"])] if os.environ.get("LASSO_DIFF_BLOCK") else (57000, 57500):
+    s = socket.socket()
+    s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+    try:
+        s.bind(("127.0.0.1", start)); print(start); break
+    except OSError:
+        pass
+    finally:
+        s.close()')
+  [ -n "$port" ] || { echo "no free port block" >&2; return 2; }
+  (cd "$tree" && LASSO_DIFF_BUILD="$build" LASSO_DIFF_TRACE="$trace" \
+    LASSO_PROFILES_DIR="$scratch/profiles" LASSO_TEST_HARNESS=1 MIX_ENV=test PORT=$port \
+    LASSO_DIFF_PORTS=$((port + 1)) \
+    mix test --no-start --seed 0 --max-requires 1 "$@") || status=$?
+  rm -rf "$scratch"
+  return "${status:-0}"
+}
+
+compare() {
+  MIX_ENV=test mix run --no-start -e 'Lasso.Test.Differential.Compare.main(System.argv())' -- "$@"
+}
+
+command=${1:-}
+shift || true
+case "$command" in
+  build) build "$@" ;;
+  run) run "$@" ;;
+  compare) compare "$@" ;;
+  *) sed -n '2,10p' "$0"; exit 2 ;;
+esac

@@ -257,7 +257,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
 
     is_binary(subject) and byte_size(subject) in 1..128 and
       partition in Workload.partitions() and is_binary(profile) and byte_size(profile) in 1..128 and
-      method in [:other | Lasso.RPC.MethodRegistry.all_methods()] and
+      method in [:other | LassoCore.MethodKind.all_methods()] and
       valid_shape?(shape) and
       is_integer(epoch) and epoch >= 0 and
       is_integer(observed) and observed >= 0 and observed <= now and

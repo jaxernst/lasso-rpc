@@ -1,0 +1,9 @@
+%% LassoCore.Leases: each term after the first is {Function, Args, Result}. Main holds no lease
+%% ledger: its request owner releases each lease where the path ends, once. These pin the two
+%% rules that carry that over: a finished request finishes once, and a late :none lease yields
+%% no release.
+{module,'Elixir.LassoCore.Leases'}.
+{finish,[#{leases => #{a => held},finished => true},{some,a}],
+        {ok,#{leases => #{a => held},finished => true}}}.
+{late,[#{leases => #{},finished => true},none,done],
+      {ok,[]}}.

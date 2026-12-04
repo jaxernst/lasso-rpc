@@ -97,8 +97,8 @@ defmodule Lasso.RPC.RequestPipelineExecutionScopeTest do
                request_options(:execution_scope_probe)
              )
 
-    assert ctx.execution_envelope.candidate_admission_count == 0
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.candidate_admission_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     refute_receive {:selection_blocked, _owner, ^token}
     refute_receive :transport_started
   end
@@ -141,8 +141,8 @@ defmodule Lasso.RPC.RequestPipelineExecutionScopeTest do
     send(owner, {:continue_selection, token})
 
     assert_receive {:owned_result, ^owner, {:error, %JError{category: :cancelled}, ctx}}
-    assert ctx.execution_envelope.candidate_admission_count == 0
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.candidate_admission_count == 0
+    assert ctx.request.budget.dispatch_count == 0
     refute_receive :transport_started
     await_process_down(owner)
   end
@@ -171,8 +171,8 @@ defmodule Lasso.RPC.RequestPipelineExecutionScopeTest do
     assert :erlang.resume_process(owner)
 
     assert_receive {:owned_result, ^owner, {:error, %JError{category: :cancelled}, ctx}}
-    assert ctx.execution_envelope.candidate_admission_count == 1
-    assert ctx.execution_envelope.dispatch_count == 1
+    assert ctx.request.budget.candidate_admission_count == 1
+    assert ctx.request.budget.dispatch_count == 1
     refute_receive :second_transport_started
     await_process_down(owner)
   end
@@ -213,8 +213,8 @@ defmodule Lasso.RPC.RequestPipelineExecutionScopeTest do
     assert :ok = :sys.resume(breaker_pid)
 
     assert_receive {:owned_result, ^owner, {:error, %JError{category: :cancelled}, ctx}}
-    assert ctx.execution_envelope.candidate_admission_count == 1
-    assert ctx.execution_envelope.dispatch_count == 0
+    assert ctx.request.budget.candidate_admission_count == 1
+    assert ctx.request.budget.dispatch_count == 0
     refute_receive :transport_started
     await_process_down(owner)
   end

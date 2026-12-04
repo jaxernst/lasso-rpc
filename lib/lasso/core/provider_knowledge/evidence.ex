@@ -1,13 +1,14 @@
 defmodule Lasso.RPC.ProviderKnowledge.Evidence do
   @moduledoc "Body-free, bounded facts about one dispatched provider attempt."
 
-  alias Lasso.RPC.{AttemptTerminal, BoundedIdentifier, Channel, MethodRegistry, RequestAnalysis}
+  alias Lasso.RPC.{AttemptTerminal, BoundedIdentifier, Channel, RequestAnalysis}
   alias Lasso.RPC.Learning.Subject
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.MethodKind
 
   @version 1
   @max_bytes 2_048
-  @methods MethodRegistry.all_methods()
+  @methods MethodKind.all_methods()
   @outcomes [
     :success,
     :application_error,
@@ -82,7 +83,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
         shape = shape(ctx.method, ctx.params, analysis, head_height)
 
         facts =
-          captured_facts(ctx, identity) || RequestAnalysis.block_facts(ctx.method, ctx.params)
+          captured_facts(ctx, identity) || LassoCore.Analysis.block_facts(ctx.method, ctx.params)
 
         height = Lasso.RPC.RequestFacts.numeric_interval(facts)
 
@@ -127,7 +128,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
           dispatch_certainty: certainty(fact),
           execution_safety: identity.execution_safety,
           ordinal: identity.dispatch_count,
-          request_nonce: bounded(ctx.execution_envelope.execution_nonce),
+          request_nonce: bounded(ctx.request.budget.execution_nonce),
           epoch: Keyword.get(opts, :epoch, 0),
           dispatched_at_ms: Keyword.get(opts, :dispatched_at_ms),
           origin_node: bounded(Keyword.get(opts, :origin_node, Atom.to_string(Node.self()))),

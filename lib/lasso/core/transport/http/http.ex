@@ -15,6 +15,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.HTTP.Client, as: HttpClient
+  alias LassoCore.Attempt.{Http, Reply}
 
   @response_heap_tuning_key {__MODULE__, :response_heap_tuning_enabled}
   @response_validation_min_heap_size 4_185
@@ -214,32 +215,41 @@ defmodule Lasso.RPC.Transports.HTTP do
     })
   end
 
-  defp commit_rejection_response({kind, _payload}, error, %{method: method}, context, started)
-       when kind in [:rate_limit, :server_error, :client_error] do
-    if ExecutionEnvelope.classify(method) == :raw_transaction_broadcast,
-      do: commit_application_response(error, context, started)
+  defp commit_rejection_response({kind, _payload}, error, %{method: method}, context, started) do
+    if Http.upstream_answer?(kind) and
+         Http.answer_owner(ExecutionEnvelope.classify(method)) == :normalized,
+       do: commit_application_response(error, context, started),
+       else: :ok
   end
 
   defp commit_rejection_response(_, _, _, _, _), do: :ok
 
   defp commit_application_response(error, context, started) do
-    fields = %{
-      response_kind: :error,
-      error_code: error.code,
-      error_category: error.category,
-      io_duration_us: max(System.monotonic_time(:microsecond) - started, 0)
-    }
-
-    AttemptProtocol.terminal(context, :response, with_retry_after(fields, error))
+    report(
+      context,
+      Http.normalized_report(
+        error.code,
+        error.category,
+        max(System.monotonic_time(:microsecond) - started, 0),
+        retry_after(error)
+      )
+    )
   end
 
-  defp with_retry_after(fields, %JError{} = error),
-    do: with_retry_after(fields, TransactionOutcome.retry_after(error))
+  defp retry_after(%JError{} = error) do
+    case TransactionOutcome.retry_after(error) do
+      delay when is_integer(delay) and delay >= 0 -> {:some, delay}
+      _none -> :none
+    end
+  end
 
-  defp with_retry_after(fields, delay) when is_integer(delay) and delay >= 0,
-    do: Map.put(fields, :retry_after_ms, min(delay, 600_000))
+  defp retry_after(_error), do: :none
 
-  defp with_retry_after(fields, _delay), do: fields
+  defp report(context, {:terminal, kind, fields}),
+    do: AttemptProtocol.terminal(context, kind, fields)
+
+  defp report_at(context, {:terminal, kind, fields}, event_us),
+    do: AttemptProtocol.terminal_at(context, kind, fields, event_us)
 
   defp normalize_transport(reason, %{method: "eth_sendRawTransaction"}, opts),
     do: TransactionOutcome.transport_error(reason, opts)
@@ -294,22 +304,23 @@ defmodule Lasso.RPC.Transports.HTTP do
 
   defp request_deadline_us(started_at_us, timeout, decision_deadline_us)
        when is_integer(timeout) and timeout >= 0 and is_integer(decision_deadline_us),
-       do: min(decision_deadline_us, started_at_us + timeout * 1_000)
+       do: Reply.request_deadline(started_at_us, timeout, {:some, decision_deadline_us})
 
   defp request_deadline_us(started_at_us, timeout, nil)
        when is_integer(timeout) and timeout >= 0,
-       do: started_at_us + timeout * 1_000
+       do: Reply.request_deadline(started_at_us, timeout, :none)
 
-  defp settle_raw_response(%{validated_at_us: validated_at_us, deadline_us: deadline_us} = input)
-       when validated_at_us >= deadline_us do
-    release_response_lease(input, :deadline)
+  defp settle_raw_response(%{validated_at_us: validated_at_us, deadline_us: deadline_us} = input) do
+    case Reply.before_cutoff(validated_at_us, deadline_us) do
+      :expired -> settle_late_response(input)
+      :in_time -> settle_validated_response(input)
+    end
+  end
 
-    AttemptProtocol.terminal_at(
-      input.dispatch_context,
-      :transport_failure,
-      %{reason: :timeout, certainty: :dispatched},
-      validated_at_us
-    )
+  defp settle_late_response(input) do
+    {release, report} = Http.expired_answer()
+    release_response_lease(input, release)
+    report_at(input.dispatch_context, report, input.validated_at_us)
 
     {:error,
      ErrorNormalizer.normalize(:timeout,
@@ -319,32 +330,19 @@ defmodule Lasso.RPC.Transports.HTTP do
      )}
   end
 
-  defp settle_raw_response(%{validation: {:ok, response}} = input) do
+  defp settle_validated_response(%{validation: {:ok, response}} = input) do
     case retain_response_lease(response, input) do
       {:ok, response} ->
-        AttemptProtocol.terminal_at(
+        report_at(
           input.dispatch_context,
-          :response,
-          %{response_kind: :success, io_duration_us: input.io_duration_us},
+          Reply.retained_report(:success, input.io_duration_us),
           input.validated_at_us
         )
 
         {:ok, response}
 
       {:error, reason} ->
-        release_response_lease(input, :handoff_failed)
-
-        AttemptProtocol.terminal_at(
-          input.dispatch_context,
-          :response,
-          %{
-            response_kind: :error,
-            error_code: -32_005,
-            error_category: :local_capacity_rejection,
-            io_duration_us: input.io_duration_us
-          },
-          input.validated_at_us
-        )
+        refuse_retention(input, :success)
 
         {:error,
          ErrorNormalizer.normalize({:response_limit, reason},
@@ -355,7 +353,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     end
   end
 
-  defp settle_raw_response(%{validation: {:error, %JError{} = jerr}} = input) do
+  defp settle_validated_response(%{validation: {:error, %JError{} = jerr}} = input) do
     resolution =
       resolve_error(input, jerr.code, jerr.message,
         data: jerr.data,
@@ -383,34 +381,19 @@ defmodule Lasso.RPC.Transports.HTTP do
       {:ok, jerr} ->
         :ok = observe_error(resolution, jerr.message, jerr.data)
 
-        AttemptProtocol.terminal_at(
+        report_at(
           input.dispatch_context,
-          :response,
-          %{
-            response_kind: :error,
-            error_code: jerr.code,
-            error_category: resolution.control_category,
-            io_duration_us: input.io_duration_us
-          },
+          Reply.retained_report(
+            {:error, jerr.code, resolution.control_category},
+            input.io_duration_us
+          ),
           input.validated_at_us
         )
 
         {:error, jerr}
 
       {:error, reason} ->
-        release_response_lease(input, :retention_refused)
-
-        AttemptProtocol.terminal_at(
-          input.dispatch_context,
-          :response,
-          %{
-            response_kind: :error,
-            error_code: -32_005,
-            error_category: :local_capacity_rejection,
-            io_duration_us: input.io_duration_us
-          },
-          input.validated_at_us
-        )
+        refuse_retention(input, :error)
 
         {:error,
          ErrorNormalizer.normalize({:response_limit, reason},
@@ -421,15 +404,10 @@ defmodule Lasso.RPC.Transports.HTTP do
     end
   end
 
-  defp settle_raw_response(%{validation: {:invalid, parse_reason}} = input) do
-    release_response_lease(input, :invalid_response)
-
-    AttemptProtocol.terminal_at(
-      input.dispatch_context,
-      :invalid_response,
-      %{reason: parse_reason, io_duration_us: input.io_duration_us},
-      input.validated_at_us
-    )
+  defp settle_validated_response(%{validation: {:invalid, parse_reason}} = input) do
+    {release, report} = Http.invalid_answer(parse_reason, input.io_duration_us)
+    release_response_lease(input, release)
+    report_at(input.dispatch_context, report, input.validated_at_us)
 
     {:error,
      JError.new(-32_700, "Invalid JSON-RPC response format",
@@ -441,6 +419,12 @@ defmodule Lasso.RPC.Transports.HTTP do
        retriable?: true,
        breaker_penalty?: true
      )}
+  end
+
+  defp refuse_retention(input, answer) do
+    {release, report} = Http.refused_answer(answer, input.io_duration_us)
+    release_response_lease(input, release)
+    report_at(input.dispatch_context, report, input.validated_at_us)
   end
 
   defp resolve_error(%{method: "eth_sendRawTransaction"}, code, message, opts),

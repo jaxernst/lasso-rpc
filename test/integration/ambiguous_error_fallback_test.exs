@@ -42,7 +42,7 @@ defmodule Lasso.RPC.AmbiguousErrorFallbackTest do
                RequestPipeline.execute_via_channels(chain, "eth_blockNumber", [], options())
 
       assert ctx.executed_channel.provider_id == "proven"
-      assert ctx.execution_envelope.dispatch_count == 2
+      assert ctx.request.budget.dispatch_count == 2
       assert {:ok, after_snapshot} = Snapshot.lookup({instance, :http})
       assert after_snapshot.failure_count == before.failure_count
     end

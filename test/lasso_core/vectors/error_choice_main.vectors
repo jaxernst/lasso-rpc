@@ -1,0 +1,239 @@
+%% LassoCore.ErrorChoice: each term after the first is {Function, Args, Result}, where Result
+%% is {ok, Value} or {raise, Class, Reason}. Exhaustion, dispatch-limit and profile errors,
+%% method-not-found settlement, no-candidate answers, recovery waits and request endings, with
+%% results from main at fe712f3f1: the decisions in RequestPipeline followed as written. Chosen
+%% to kill every mutant those cases kill.
+{module,'Elixir.LassoCore.ErrorChoice'}.
+{dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                        head_policy_error => none,last_attempt_error => none,
+                        last_attempt => none,'budget_only?' => true,
+                        'dispatch_spent?' => true,'log_range_error?' => true,
+                        'policy_dispatched?' => true,
+                        'terminal_response?' => true,attempts => []}],
+                     {ok,{replaced,{bounded,dispatch_budget_exhausted},
+                                   {held,log_range,as_is}}}}.
+{method_rejection,[#{dispatch_count => 0,'log_range_advice?' => true,
+                     head_policy_error => none,last_attempt_error => none,
+                     last_attempt => none,'budget_only?' => true,
+                     'dispatch_spent?' => true,'log_range_error?' => true,
+                     'policy_dispatched?' => true,
+                     'terminal_response?' => true,attempts => []},
+                   {some,provider_error}],
+                  {ok,{keep,false}}}.
+{method_rejection,
+    [#{dispatch_count => 0,'log_range_advice?' => true,
+       head_policy_error => none,last_attempt_error => none,
+       last_attempt => none,'budget_only?' => true,'dispatch_spent?' => true,
+       'log_range_error?' => true,'policy_dispatched?' => true,
+       'terminal_response?' => true,attempts => []},
+     {some,method_not_found}],
+    {ok,{answer,{replaced,budget_exhausted,{held,log_range,as_is}},false}}}.
+{method_rejection,[#{dispatch_count => 0,'log_range_advice?' => true,
+                     head_policy_error => none,last_attempt_error => none,
+                     last_attempt => none,'budget_only?' => true,
+                     'dispatch_spent?' => true,'log_range_error?' => true,
+                     'policy_dispatched?' => true,
+                     'terminal_response?' => true,attempts => []},
+                   {some,rate_limit}],
+                  {ok,{keep,false}}}.
+{profile_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => false,
+                       head_policy_error => none,last_attempt_error => none,
+                       last_attempt => none,'budget_only?' => true,
+                       'dispatch_spent?' => true,'log_range_error?' => true,
+                       'policy_dispatched?' => true,
+                       'terminal_response?' => true,attempts => []}],
+                    {ok,budget_exhausted}}.
+{dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                        head_policy_error => none,
+                        last_attempt_error => {some,method_not_found},
+                        last_attempt =>
+                            {some,{{some,-32601},{some,method_not_found}}},
+                        'budget_only?' => true,'dispatch_spent?' => true,
+                        'log_range_error?' => true,
+                        'policy_dispatched?' => true,
+                        'terminal_response?' => true,
+                        attempts => [#{category => method_not_found}]}],
+                     {ok,{replaced,{held,last_attempt,not_retriable},
+                                   {held,log_range,as_is}}}}.
+{method_rejection,[#{dispatch_count => 0,'log_range_advice?' => true,
+                     head_policy_error => none,
+                     last_attempt_error => {some,method_not_found},
+                     last_attempt =>
+                         {some,{{some,-32601},{some,method_not_found}}},
+                     'budget_only?' => true,'dispatch_spent?' => true,
+                     'log_range_error?' => true,'policy_dispatched?' => true,
+                     'terminal_response?' => true,
+                     attempts => [#{category => method_not_found}]},
+                   {some,method_not_found}],
+                  {ok,{keep,true}}}.
+{method_rejection,[#{dispatch_count => 0,'log_range_advice?' => true,
+                     head_policy_error => none,
+                     last_attempt_error => {some,method_not_found},
+                     last_attempt =>
+                         {some,{{some,-32601},{some,method_not_found}}},
+                     'budget_only?' => true,'dispatch_spent?' => true,
+                     'log_range_error?' => true,'policy_dispatched?' => true,
+                     'terminal_response?' => true,
+                     attempts =>
+                         [#{category => method_not_found},
+                          #{category => method_not_found}]},
+                   {some,provider_error}],
+                  {ok,{answer,{held,last_attempt,as_is},true}}}.
+{dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                        head_policy_error => none,
+                        last_attempt_error => {some,method_not_found},
+                        last_attempt =>
+                            {some,{{some,-32601},{some,rate_limit}}},
+                        'budget_only?' => true,'dispatch_spent?' => true,
+                        'log_range_error?' => true,
+                        'policy_dispatched?' => true,
+                        'terminal_response?' => true,
+                        attempts =>
+                            [#{category => method_not_found},
+                             #{category => rate_limit}]}],
+                     {ok,{replaced,{bounded,dispatch_budget_exhausted},
+                                   {held,log_range,as_is}}}}.
+{dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                        head_policy_error => none,
+                        last_attempt_error => {some,rate_limit},
+                        last_attempt =>
+                            {some,{{some,-32601},{some,method_not_found}}},
+                        'budget_only?' => true,'dispatch_spent?' => true,
+                        'log_range_error?' => true,
+                        'policy_dispatched?' => true,
+                        'terminal_response?' => true,
+                        attempts => [#{category => method_not_found}]}],
+                     {ok,{replaced,{held,last_attempt,not_retriable},
+                                   {held,log_range,as_is}}}}.
+{dispatch_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                        head_policy_error => {some,header_stale},
+                        last_attempt_error => {some,method_not_found},
+                        last_attempt => none,'budget_only?' => true,
+                        'dispatch_spent?' => true,'log_range_error?' => true,
+                        'policy_dispatched?' => true,
+                        'terminal_response?' => true,attempts => []}],
+                     {ok,{replaced,{held,head_policy,not_retriable},
+                                   {held,log_range,as_is}}}}.
+{profile_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                       head_policy_error => none,last_attempt_error => none,
+                       last_attempt => none,'budget_only?' => true,
+                       'dispatch_spent?' => false,'log_range_error?' => true,
+                       'policy_dispatched?' => true,
+                       'terminal_response?' => true,attempts => []}],
+                    {ok,{held,log_range,as_is}}}.
+{profile_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                       head_policy_error => none,last_attempt_error => none,
+                       last_attempt => none,'budget_only?' => true,
+                       'dispatch_spent?' => false,'log_range_error?' => false,
+                       'policy_dispatched?' => true,
+                       'terminal_response?' => true,attempts => []}],
+                    {ok,{held,last_attempt,as_is}}}.
+{profile_exhaustion,[#{dispatch_count => 0,'log_range_advice?' => true,
+                       head_policy_error => none,last_attempt_error => none,
+                       last_attempt => none,'budget_only?' => true,
+                       'dispatch_spent?' => false,'log_range_error?' => false,
+                       'policy_dispatched?' => false,
+                       'terminal_response?' => true,attempts => []}],
+                    {ok,{held,given,as_is}}}.
+{exhaustion,
+    [#{dispatch_count => 0,'log_range_advice?' => true,
+       head_policy_error => none,last_attempt_error => none,
+       last_attempt => {some,{{some,-32601},{some,method_not_found}}},
+       'budget_only?' => false,'dispatch_spent?' => true,
+       'log_range_error?' => true,'policy_dispatched?' => true,
+       'terminal_response?' => true,
+       attempts => [#{category => method_not_found}]}],
+    {ok,{providers_exhausted,
+            {replaced,
+                {last_attempt_summary,{some,-32601},{some,method_not_found}},
+                {held,log_range,as_is}}}}}.
+{exhaustion,
+    [#{dispatch_count => 0,'log_range_advice?' => true,
+       head_policy_error => {some,header_stale},
+       last_attempt_error => none,last_attempt => none,
+       'budget_only?' => false,'dispatch_spent?' => true,
+       'log_range_error?' => true,'policy_dispatched?' => true,
+       'terminal_response?' => true,attempts => []}],
+    {ok,{providers_exhausted,
+            {replaced,
+                {held,head_policy,not_retriable},
+                {held,log_range,as_is}}}}}.
+{exhaustion,
+    [#{dispatch_count => 0,'log_range_advice?' => true,
+       head_policy_error => none,last_attempt_error => none,
+       last_attempt => none,'budget_only?' => false,
+       'dispatch_spent?' => false,'log_range_error?' => true,
+       'policy_dispatched?' => true,'terminal_response?' => true,
+       attempts => []}],
+    {ok,{providers_exhausted,
+            {replaced,
+                {no_upstream_completed,admission_unavailable},
+                {held,log_range,as_is}}}}}.
+{exhaustion,
+    [#{dispatch_count => 1,'log_range_advice?' => true,
+       head_policy_error => none,last_attempt_error => none,
+       last_attempt => none,'budget_only?' => false,
+       'dispatch_spent?' => false,'log_range_error?' => true,
+       'policy_dispatched?' => true,'terminal_response?' => true,
+       attempts => []}],
+    {ok,{providers_exhausted,
+            {replaced,
+                {no_upstream_completed,upstream_attempts_exhausted},
+                {held,log_range,as_is}}}}}.
+{exhaustion,
+    [#{dispatch_count => 1,'log_range_advice?' => true,
+       head_policy_error => {some,header_stale},
+       last_attempt_error => none,last_attempt => none,
+       'budget_only?' => false,'dispatch_spent?' => false,
+       'log_range_error?' => true,'policy_dispatched?' => true,
+       'terminal_response?' => true,attempts => []}],
+    {ok,{providers_exhausted,
+            {replaced,{held,head_policy,as_is},{held,log_range,as_is}}}}}.
+{'mixed_method_not_found?',[[],rate_limit],{ok,false}}.
+{'mixed_method_not_found?',[[#{category => method_not_found}],
+                            method_not_found],
+                           {ok,false}}.
+{'mixed_method_not_found?',[[#{category => rate_limit},
+                             #{category => method_not_found}],
+                            method_not_found],
+                           {ok,true}}.
+{'no_candidates_retriable?',[archive_required],{ok,false}}.
+{no_candidates,[archive_required],{ok,archive_required}}.
+{no_candidates,[transport_unavailable],{ok,transport_unavailable}}.
+{no_candidates,[no_providers_configured],{ok,{exhausted,false}}}.
+{no_candidates,[no_eligible_providers],{ok,{exhausted,true}}}.
+{recovery_wait,[nil],{ok,unknown}}.
+{recovery_wait,[0],{ok,invalid}}.
+{recovery_wait,[1],{ok,{retry_after,1,0}}}.
+{recovery_wait,[999],{ok,{retry_after,999,0}}}.
+{recovery_wait,[1000],{ok,{retry_after,1000,1}}}.
+{request_ending,[ok,false,none,false,false,none,true],
+                {ok,{local_success,published_block}}}.
+{request_ending,[ok,false,none,false,false,none,false],
+                {ok,{local_failure,internal}}}.
+{request_ending,[error,false,none,false,false,{some,{timeout,true}},true],
+                {ok,deadline}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{invalid_params,true}},
+                 true],
+                {ok,{local_failure,invalid_request}}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{local_capacity_rejection,true}},
+                 true],
+                {ok,{local_failure,capacity}}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{block_not_available,true}},
+                 true],
+                {ok,{local_failure,block_publication}}}.
+{request_ending,[error,false,none,false,false,
+                 {some,{block_not_available,false}},
+                 true],
+                {ok,ordinary_exhaustion}}.
+{owner_terminal,[true,{deadline,dispatched,replay_safe,none}],
+                {ok,indeterminate_dispatch}}.
+{owner_terminal,[false,{deadline,dispatched,replay_safe,none}],
+                {ok,attempt_timeout}}.
+{owner_terminal,[false,{cancelled,dispatched,none}],{ok,cancelled}}.
+{owner_terminal,[false,{invalid_response,replay_safe,10}],
+                {ok,invalid_response}}.
+{owner_terminal,[false,{admission,quota}],{ok,from_reason}}.

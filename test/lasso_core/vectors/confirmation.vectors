@@ -1,0 +1,90 @@
+%% LassoCore.Confirmation: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Branch regression vectors with outer parity to main:
+%% the calls the shell made into this core on generated inputs at 448788654, kept only from
+%% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
+%% every mutant the full recording kills. The results are this core's, not read from main.
+{module,'Elixir.LassoCore.Confirmation'}.
+{evidence,[null,
+           <<"0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2">>],
+          {ok,absent}}.
+{evidence,[other,
+           <<"0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2">>],
+          {ok,unknown}}.
+{evidence,[{hash,<<"0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2">>},
+           <<"0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2">>],
+          {ok,found}}.
+{evidence,[failed,
+           <<"0x5fe7f977e71dba2ea1a68e21057beebb9be2ac30c6410aa38d4f3fbe41dcffd2">>],
+          {ok,unknown}}.
+{retry_seconds,[0],{ok,0}}.
+{retry_seconds,[1001],{ok,2}}.
+{'retryable?',[false,false],{ok,false}}.
+{'retryable?',[true,true],{ok,true}}.
+{path,[{error,rate_limit},send_raw,broadcast,some,captured],{ok,confirm}}.
+{path,[{error,provider_error},other,other,some,uncaptured],{ok,pass}}.
+{path,[{error,provider_error},other,broadcast,none,captured],{ok,hint}}.
+{path,[{error,invalid_params},send_raw,broadcast,none,uncaptured],{ok,hint}}.
+{path,[{error,rate_limit},send_raw,broadcast,none,captured],{ok,hint}}.
+{lookup_routes,[[],
+                [#{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"a1">>,
+                   provider_id => <<"a">>},
+                 #{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"a2">>,
+                   provider_id => <<"a">>},
+                 #{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"g1">>,
+                   provider_id => <<"gone">>}]],
+               {ok,{routes,[#{profile => <<"leaf">>,transport => http,
+                              route_generation => 1,instance_id => <<"a1">>,
+                              provider_id => <<"a">>},
+                            #{profile => <<"leaf">>,transport => http,
+                              route_generation => 1,instance_id => <<"g1">>,
+                              provider_id => <<"gone">>}]}}}.
+{lookup_routes,[[],[]],{ok,select}}.
+{combine,[absent,found],{ok,{halt,found}}}.
+{combine,[absent,absent],{ok,{cont,absent}}}.
+{combine,[absent,unknown],{ok,{cont,unknown}}}.
+{lookup,[none,1576460745249,true],{ok,unknown}}.
+{lookup,[some,1576460745249,true],{ok,ask}}.
+{verdict,[found,[]],{ok,found}}.
+{verdict,[unknown,
+          [#{profile => <<"leaf">>,transport => http,route_generation => 1,
+             instance_id => <<"a1">>,provider_id => <<"a">>},
+           #{profile => <<"leaf">>,transport => http,route_generation => 1,
+             instance_id => <<"b1">>,provider_id => <<"b">>}]],
+         {ok,indeterminate}}.
+{verdict,[absent,
+          [#{profile => <<"leaf">>,transport => http,route_generation => 1,
+             instance_id => <<"a1">>,provider_id => <<"a">>},
+           #{profile => <<"leaf">>,transport => http,route_generation => 1,
+             instance_id => <<"b1">>,provider_id => <<"b">>}]],
+         {ok,rejected}}.
+{broadcasts,[[#{profile => <<"leaf">>,transport => http,route_generation => 1,
+                instance_id => <<"a1">>,provider_id => <<"a">>},
+              #{profile => <<"leaf">>,transport => http,route_generation => 1,
+                instance_id => <<"a2">>,provider_id => <<"a">>},
+              #{profile => <<"leaf">>,transport => http,route_generation => 1,
+                instance_id => <<"g1">>,provider_id => <<"gone">>}],
+             #{profile => <<"leaf">>,transport => http,route_generation => 1,
+               instance_id => <<"b1">>,provider_id => <<"b">>}],
+            {ok,[#{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"a1">>,
+                   provider_id => <<"a">>},
+                 #{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"a2">>,
+                   provider_id => <<"a">>},
+                 #{profile => <<"leaf">>,transport => http,
+                   route_generation => 1,instance_id => <<"g1">>,
+                   provider_id => <<"gone">>}]}}.
+{broadcasts,[[#{profile => <<"leaf">>,transport => http,route_generation => 1,
+                instance_id => <<"a1">>,provider_id => <<"a">>}],
+             #{profile => <<"leaf">>,transport => http,route_generation => 1,
+               instance_id => <<"a1">>,provider_id => <<"a">>}],
+            {ok,[]}}.
+{'unavailable?',[none,none,rate_limit],{ok,false}}.
+{'unavailable?',[some,none,provider_error],{ok,true}}.
+{initial,[[#{profile => <<"leaf">>,transport => http,route_generation => 1,
+             chain_id => 1,instance_id => <<"b1">>,provider_id => <<"b">>}]],
+         {ok,absent}}.
+{initial,[[]],{ok,unknown}}.

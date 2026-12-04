@@ -1,0 +1,13 @@
+# Mutants of lib/lasso_core/ending.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+e83220414032	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+642ed705fd36	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+c54c27b38bbb	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+f5ea60349105	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+7abffa9cf369	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+f7fff2271c10	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+ebbd2a18e327	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+91e00faa0e02	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+53cf7324b972	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+11a4014a6411	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag

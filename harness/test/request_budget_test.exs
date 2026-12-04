@@ -33,9 +33,15 @@ defmodule Lasso.Harness.RequestBudgetTest do
         assert data["reason"] == "upstream_request_budget_exhausted"
         assert data["retry_after_ms"] in 11_000..12_100
 
-        refill_ms = wait_for_admission(tenant, fleets, opened_ms)
-        IO.puts("fractional request_budget refill interval: #{refill_ms} ms")
-        assert refill_ms in 11_900..12_600
+        until(opened_ms + 11_900)
+        {before_refill, _sends} = call(tenant, fleets)
+
+        assert before_refill.body["error"]["data"]["reason"] ==
+                 "upstream_request_budget_exhausted"
+
+        until(opened_ms + 12_500)
+        {after_refill, _sends} = call(tenant, fleets)
+        assert after_refill.body["result"] == "0x1"
       after
         Tenant.close!(tenant)
       end
@@ -83,19 +89,7 @@ defmodule Lasso.Harness.RequestBudgetTest do
 
   defp budgeted(fleet, budget), do: [providers: %{fleet.name => %{"request_budget" => budget}}]
 
-  defp wait_for_admission(tenant, fleets, opened_ms) do
-    Settle.await(
-      "fractional budget refill",
-      fn ->
-        {response, _sends} = call(tenant, fleets)
-
-        if Map.has_key?(response.body, "result"),
-          do: {:ok, System.monotonic_time(:millisecond) - opened_ms},
-          else: :refused
-      end,
-      15_000
-    )
-  end
+  defp until(at_ms), do: Process.sleep(max(0, at_ms - System.monotonic_time(:millisecond)))
 
   defp call(tenant, fleets) do
     params = [unique_address(), "latest"]
@@ -109,13 +103,13 @@ defmodule Lasso.Harness.RequestBudgetTest do
 
   defp unique_address do
     "0x" <>
-      (System.unique_integer([:positive])
+      (Lasso.Test.Harness.Unique.integer()
        |> Integer.to_string(16)
        |> String.pad_leading(40, "0"))
   end
 
   defp with_tenant(scenario) do
-    fleet = Fleet.start!(self(), "budget-#{System.unique_integer([:positive])}")
+    fleet = Fleet.start!(self(), "budget-#{Lasso.Test.Harness.Unique.integer()}")
 
     try do
       scenario.([fleet])

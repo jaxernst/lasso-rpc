@@ -21,7 +21,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   require Logger
 
-  alias Lasso.Config.{ChainConfig, MethodConstraints, ProfileValidator}
+  alias Lasso.Config.{ChainConfig, MethodConstraints}
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
@@ -35,14 +35,13 @@ defmodule Lasso.RPC.RequestPipeline do
     AttemptTerminal,
     BoundedIdentifier,
     Channel,
-    ExecutionEnvelope,
+    ExecutionEnding,
     ExecutionProjector,
     HeadPolicy,
     MissingBlock,
     NullRecovery,
     PreparedRequest,
     ProviderKnowledge,
-    RequestAnalysis,
     RequestContext,
     RequestProjection,
     RequestTerminal,
@@ -60,8 +59,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RequestOptions
-  alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
+  alias LassoCore.{Analysis, Budget, Ending, ErrorChoice, Request}
+
+  require LassoCore.ErrorChoice
 
   # Type definitions
   @type chain_id :: pos_integer()
@@ -159,7 +161,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts) do
     ctx = initialize_context(chain_id, method, params, opts)
-    ctx = %{ctx | block_facts: RequestAnalysis.block_facts(method, params)}
+    ctx = %{ctx | block_facts: Analysis.block_facts(method, params)}
 
     rpc_request = build_rpc_request(method, params, ctx, opts)
 
@@ -172,20 +174,9 @@ defmodule Lasso.RPC.RequestPipeline do
         ExecutionScope.deadline_us(execution_scope)
       )
 
-    result =
-      if MethodConstraints.disallowed?(method) do
-        finalize_error(product_policy_error(), ctx)
-      else
-        execute_open_request(
-          HeadPolicy.initialize(ctx),
-          rpc_request,
-          chain_id,
-          opts,
-          caller_guard
-        )
-      end
-
-    result
+    method
+    |> observe_method()
+    |> walk(new_walk(ctx, caller_guard, opts, rpc_request))
     |> TransactionConfirmation.confirm(
       execution_scope,
       caller_guard,
@@ -200,90 +191,38 @@ defmodule Lasso.RPC.RequestPipeline do
     get_provider_channels(
       route.provider_id,
       route.transport,
-      ctx.execution_envelope.deadline_us,
+      RequestContext.deadline_us(ctx),
       ctx.routing_capture
     )
     |> List.first()
   end
 
-  defp execute_admitted_request(ctx, opts, caller_guard) do
-    case Lasso.BlockPublication.Admission.choose(ctx, caller_guard) do
-      {:continue, ctx} ->
-        execute_pipeline(build_channel_source(opts), ctx, caller_guard)
-
-      {:ok, result, ctx} ->
-        case request_open(ctx, caller_guard) do
-          :ok ->
-            ctx =
-              %{ctx | selection_reason: "served_locally"}
-              |> RequestContext.add_upstream_latency(0)
-              |> RequestContext.record_success(result)
-
-            {:ok, result, ctx}
-
-          {:error, :caller_abandoned} ->
-            finalize_caller_abandoned(ctx)
-
-          {:error, :deadline_exhausted} ->
-            finalize_bounded_error(ctx, :deadline_exhausted)
-        end
-
-      {:error, :caller_abandoned, ctx} ->
-        finalize_caller_abandoned(ctx)
-
-      {:error, :deadline_exhausted, ctx} ->
-        finalize_bounded_error(ctx, :deadline_exhausted)
-
-      {:error, error, ctx} ->
-        finalize_error(error, ctx)
-    end
+  # The request machine decides each step; the shell performs its commands in order and answers
+  # with what it observed. Preparation and the walk differ only in what the shell holds.
+  defp walk(observation, %{ctx: ctx} = walk) do
+    {request, commands} = Request.step(ctx.request, observation)
+    run(commands, %{walk | ctx: %{ctx | request: request}})
   end
 
-  defp execute_open_request(ctx, rpc_request, chain_id, opts, caller_guard) do
-    ctx = capture_routing(ctx)
+  # Every command before the last is an effect; the last one answers with an observation or
+  # ends the request.
+  defp run([command], walk), do: perform(command, walk)
+  defp run([command | commands], walk), do: run(commands, effect(command, walk))
 
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case prepare_request(ctx, rpc_request) do
-          {:ok, prepared_request} ->
-            ctx = RequestContext.set_prepared_request(ctx, prepared_request)
+  defp observe_method(method),
+    do:
+      if(MethodConstraints.disallowed?(method),
+        do: {:method, :disallowed},
+        else: {:method, :allowed, method}
+      )
 
-            case request_open(ctx, caller_guard) do
-              :ok ->
-                with :ok <- validate_provider_override(chain_id, opts, ctx),
-                     :ok <- declared_refusal(ctx) do
-                  execute_admitted_request(ctx, opts, caller_guard)
-                else
-                  {:error, jerr} ->
-                    finalize_error(jerr, ctx)
-
-                  {:refuse, jerr} ->
-                    finalize_error(jerr, %{ctx | terminal_reason: :no_candidates})
-                end
-
-              {:error, :caller_abandoned} ->
-                finalize_caller_abandoned(ctx)
-
-              {:error, :deadline_exhausted} ->
-                finalize_bounded_error(ctx, :deadline_exhausted)
-            end
-
-          {:error, reason} ->
-            finalize_prepare_error(reason, ctx)
-        end
-
-      {:error, :caller_abandoned} ->
-        finalize_caller_abandoned(ctx)
-
-      {:error, :deadline_exhausted} ->
-        finalize_bounded_error(ctx, :deadline_exhausted)
-    end
-  end
+  defp pin(%RequestOptions{provider_override: nil}), do: :unpinned
+  defp pin(%RequestOptions{}), do: :pinned
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
   defp capture_routing(
-         %{routing_capture: nil, execution_envelope: %{execution_safety: class}} = ctx
+         %{routing_capture: nil, request: %{budget: %{execution_safety: class}}} = ctx
        ) do
     capture =
       ctx.routing_profile
@@ -295,40 +234,38 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp capture_routing(ctx), do: ctx
 
-  defp pin_error_message(ctx, provider_id, chain_id, profile) do
-    case pin_error_data(ctx, provider_id, chain_id, profile) do
-      %{reason: "pin_outside_route", route: %{key: key}} ->
-        "Provider '#{provider_id}' is outside the #{key} route on chain #{chain_id}"
+  defp pin_scope({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
+    do: {:only_route, if(provider_id in route.providers, do: :member, else: :outside)}
 
-      %{reason: "provider_reserved"} ->
-        "Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}"
+  defp pin_scope({:ok, _snapshot, %{routing: routing}}, provider_id),
+    do:
+      {:shared_route,
+       if(ChainConfig.Routing.reserved?(routing, provider_id), do: :reserved, else: :open)}
 
-      _ ->
-        "Provider '#{provider_id}' not found"
-    end
-  end
+  defp pin_scope(_capture, _provider_id), do: :uncaptured
 
-  defp pin_error_data(ctx, provider_id, chain_id, profile) do
-    data = %{provider_id: provider_id, chain_id: chain_id, profile: profile}
+  defp pin_error(refusal, %{chain_id: chain_id} = ctx, opts) do
+    provider_id = opts.provider_override
+    data = %{provider_id: provider_id, chain_id: chain_id, profile: opts.profile}
 
-    case ctx.routing_capture do
-      {:ok, _snapshot, %{route: %{mode: :only} = route} = plan} ->
-        if provider_id in route.providers,
-          do: data,
-          else:
-            Map.merge(data, %{
-              reason: "pin_outside_route",
-              route: RoutingPlan.route_metadata(plan)
-            })
+    {message, data} =
+      case refusal do
+        :outside_route ->
+          {:ok, _snapshot, plan} = ctx.routing_capture
+          route = RoutingPlan.route_metadata(plan)
 
-      {:ok, _snapshot, %{routing: routing}} ->
-        if ChainConfig.Routing.reserved?(routing, provider_id),
-          do: Map.put(data, :reason, "provider_reserved"),
-          else: data
+          {"Provider '#{provider_id}' is outside the #{route.key} route on chain #{chain_id}",
+           Map.merge(data, %{reason: "pin_outside_route", route: route})}
 
-      _ ->
-        data
-    end
+        :reserved ->
+          {"Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}",
+           Map.put(data, :reason, "provider_reserved")}
+
+        :not_found ->
+          {"Provider '#{provider_id}' not found", data}
+      end
+
+    JError.new(-32_602, message, category: :invalid_params, retriable?: false, data: data)
   end
 
   defp routing_selection_options(ctx), do: [captured_selection: ctx.routing_capture]
@@ -341,59 +278,24 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  @spec validate_provider_override(chain_id(), RequestOptions.t(), RequestContext.t()) ::
-          :ok | {:error, JError.t()}
-  defp validate_provider_override(
-         _chain_id,
-         %RequestOptions{
-           captured_channel: channel,
-           request_origin: :system
-         },
+  defp provider_override(
+         %RequestOptions{captured_channel: channel, request_origin: :system},
          _ctx
        )
        when not is_nil(channel),
        do: :ok
 
-  defp validate_provider_override(_chain_id, %RequestOptions{provider_override: nil}, _ctx),
-    do: :ok
+  defp provider_override(%RequestOptions{provider_override: nil}, _ctx), do: :ok
 
-  defp validate_provider_override(
-         chain_id,
-         %RequestOptions{
-           provider_override: provider_id,
-           profile: profile
-         },
-         ctx
-       ) do
+  defp provider_override(%RequestOptions{provider_override: provider_id}, ctx) do
     case Selection.provider(ctx.routing_capture, provider_id) do
-      {:ok, _snapshot, _provider, _instance} ->
-        :ok
-
-      {:error, _} ->
-        {:error,
-         JError.new(-32_602, pin_error_message(ctx, provider_id, chain_id, profile),
-           category: :invalid_params,
-           retriable?: false,
-           data: pin_error_data(ctx, provider_id, chain_id, profile)
-         )}
+      {:ok, _snapshot, _provider, _instance} -> :ok
+      {:error, _} -> :missing
     end
   end
 
-  @spec execute_pipeline(
-          channel_source(),
-          RequestContext.t(),
-          ExecutionScope.CallerGuard.t() | nil
-        ) ::
-          result()
-  defp execute_pipeline(channel_source, ctx, caller_guard) do
-    case request_open(ctx, caller_guard) do
-      :ok -> do_execute_pipeline(channel_source, ctx, caller_guard)
-      {:error, :caller_abandoned} -> finalize_caller_abandoned(ctx)
-      {:error, :deadline_exhausted} -> finalize_bounded_error(ctx, :deadline_exhausted)
-    end
-  end
-
-  defp do_execute_pipeline(channel_source, ctx, caller_guard) do
+  @spec select(channel_source(), map()) :: result()
+  defp select(channel_source, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = if ctx.request_start_ms, do: ctx, else: RequestContext.mark_request_start(ctx)
 
     # Facts belong to one selection phase. Only this phase's cursor may supply
@@ -411,7 +313,7 @@ defmodule Lasso.RPC.RequestPipeline do
         candidates -> candidates
       end
 
-    {selected, remaining, candidate_labels, ctx} = prepare_candidates(candidates, ctx)
+    {selected, remaining, candidate_labels, ctx, ending} = prepare_candidates(candidates, ctx)
 
     ctx =
       RequestContext.mark_selection_end(ctx,
@@ -419,47 +321,10 @@ defmodule Lasso.RPC.RequestPipeline do
         selected: selected
       )
 
-    execute_selected(selected, remaining, ctx, caller_guard, source)
-  end
-
-  defp execute_selected(selected, remaining, ctx, caller_guard, candidates) do
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case selected do
-          nil ->
-            handle_no_channels(
-              ctx,
-              selection_exhaustion_reason(candidates),
-              if(match?(%CandidateCursor{}, remaining), do: remaining, else: candidates)
-            )
-
-          %Channel{} = channel ->
-            ctx = RequestContext.mark_upstream_start(ctx)
-            result = attempt_channels({channel, remaining}, ctx, [], caller_guard)
-            StaleHedge.maybe_start(remaining, result)
-            result
-        end
-
-      {:error, :caller_abandoned} ->
-        finalize_caller_abandoned(ctx)
-
-      {:error, :deadline_exhausted} ->
-        result = finalize_bounded_error(ctx, :deadline_exhausted)
-
-        case result do
-          {:error, _, %{selected_provider: nil}} when is_nil(selected) ->
-            Exhaustion.log_failure(
-              ctx,
-              if(match?(%CandidateCursor{}, remaining), do: remaining, else: candidates),
-              :deadline_exhausted
-            )
-
-          _ ->
-            :ok
-        end
-
-        result
-    end
+    walk(
+      {:selected, found(selected, ending), request_openness(ctx, caller_guard)},
+      %{walk | ctx: ctx, source: {selected, remaining}, selection: source}
+    )
   end
 
   @spec get_channels_from_source(channel_source(), RequestContext.t()) :: selection_source()
@@ -468,11 +333,20 @@ defmodule Lasso.RPC.RequestPipeline do
   defp retain_learning_decision(existing, decision),
     do: LearningDecision.retain(existing, decision)
 
-  # Builds a function that returns channels to try, unifying override vs normal selection
-  # Params are extracted from RequestContext - no need to pass separately (prevents closure footgun)
+  # Builds a function that returns channels to try. Params are read from the RequestContext the
+  # function receives rather than captured here.
   @spec build_channel_source(RequestOptions.t()) :: channel_source()
-  defp build_channel_source(%RequestOptions{captured_channel: channel, request_origin: :system})
-       when not is_nil(channel) do
+  defp build_channel_source(%RequestOptions{} = opts) do
+    opts.request_origin
+    |> Request.source(
+      presence(opts.captured_channel),
+      presence(opts.provider_override),
+      opts.failover_on_override
+    )
+    |> channel_source(opts)
+  end
+
+  defp channel_source(:captured, %RequestOptions{captured_channel: channel}) do
     fn _ctx ->
       case channel do
         %Channel{} -> [channel]
@@ -481,7 +355,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp build_channel_source(%RequestOptions{provider_override: nil, profile: profile} = opts) do
+  defp channel_source(:selection, %RequestOptions{profile: profile} = opts) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
       {method, params} = HeadPolicy.selection_request(ctx)
 
@@ -497,21 +371,22 @@ defmodule Lasso.RPC.RequestPipeline do
             transport: opts.transport || :both,
             limit: @max_channel_candidates,
             attempted_instances:
-              Enum.map(Map.keys(ctx.attempted_instance_transports), &elem(&1, 0)),
+              Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
             params: params,
             request_origin: opts.request_origin,
-            deadline_us: ctx.execution_envelope.deadline_us
+            deadline_us: RequestContext.deadline_us(ctx)
           ]
       )
     end
   end
 
-  defp build_channel_source(
+  defp channel_source(
+         {:pinned, failover},
          %RequestOptions{provider_override: provider_id, profile: profile} = opts
        ) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
       {method, params} = HeadPolicy.selection_request(ctx)
-      deadline_us = ctx.execution_envelope.deadline_us
+      deadline_us = RequestContext.deadline_us(ctx)
 
       primary_channels =
         get_provider_channels(
@@ -521,30 +396,32 @@ defmodule Lasso.RPC.RequestPipeline do
           ctx.routing_capture
         )
 
-      if opts.failover_on_override do
-        failover_channels =
-          Selection.select_channels(
-            profile,
-            chain_id,
-            method,
-            routing_selection_options(ctx) ++
-              captured_block_options(ctx) ++
-              [
-                strategy: opts.strategy,
-                transport: :both,
-                exclude: [provider_id],
-                request_origin: opts.request_origin,
-                limit: @max_channel_candidates,
-                attempted_instances:
-                  Enum.map(Map.keys(ctx.attempted_instance_transports), &elem(&1, 0)),
-                deadline_us: deadline_us,
-                params: params
-              ]
-          )
+      case failover do
+        :with_failover ->
+          failover_channels =
+            Selection.select_channels(
+              profile,
+              chain_id,
+              method,
+              routing_selection_options(ctx) ++
+                captured_block_options(ctx) ++
+                [
+                  strategy: opts.strategy,
+                  transport: :both,
+                  exclude: [provider_id],
+                  request_origin: opts.request_origin,
+                  limit: @max_channel_candidates,
+                  attempted_instances:
+                    Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
+                  deadline_us: deadline_us,
+                  params: params
+                ]
+            )
 
-        declared_serving(primary_channels, method) ++ failover_channels
-      else
-        primary_channels
+          declared_serving(primary_channels, method) ++ failover_channels
+
+        :alone ->
+          primary_channels
       end
     end
   end
@@ -559,78 +436,694 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp captured_block_options(_ctx), do: []
 
-  @spec attempt_channels(
-          candidates() | {Channel.t(), candidates()},
-          RequestContext.t(),
-          [Channel.t()],
-          ExecutionScope.CallerGuard.t() | nil
-        ) :: result()
-  defp attempt_channels(channels, ctx, param_rejected, caller_guard) do
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        do_attempt_channels(channels, ctx, param_rejected, caller_guard)
+  defp presence(nil), do: :none
+  defp presence(_value), do: :some
 
-      {:error, :caller_abandoned} ->
-        finalize_caller_abandoned(ctx)
+  defp found(%Channel{}, _ending), do: :some
+  defp found(nil, :done), do: :none
+  defp found(nil, :stale), do: :stale
 
-      {:error, :deadline_exhausted} ->
-        finalize_bounded_error(ctx, :deadline_exhausted)
+  # The shell's one state for a request, from its method check to its answer: the context, the
+  # candidates the walk holds, the attempt in flight and what preparation set aside to answer
+  # with (`held`).
+  defp new_walk(ctx, caller_guard, opts, rpc_request) do
+    %{
+      source: nil,
+      selection: nil,
+      ctx: ctx,
+      opts: opts,
+      rpc_request: rpc_request,
+      held: nil,
+      passed_over: [],
+      guard: caller_guard,
+      channel: nil,
+      rest: nil,
+      receipt: nil,
+      identity: nil,
+      attempt_deadline_us: nil,
+      attempt: nil,
+      original: nil
+    }
+  end
+
+  defp new_attempt(outcome, channel, knowledge_dispatch),
+    do: %{
+      outcome: outcome,
+      channel: channel,
+      knowledge_dispatch: knowledge_dispatch,
+      decision: nil,
+      projection: nil,
+      qualification: nil,
+      knowledge_options: nil,
+      head: nil,
+      translation: nil,
+      missing: nil
+    }
+
+  defp next(%{ctx: ctx, guard: caller_guard} = walk),
+    do: walk({:next, request_openness(ctx, caller_guard)}, walk)
+
+  defp effect(:abandon_receipt, walk) do
+    abandon_unclaimed(walk.receipt)
+    walk
+  end
+
+  defp effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
+    Logger.warning("HTTP provider chain identity rejected, skipping",
+      instance_id: channel.instance_id,
+      request_id: ctx.request_id
+    )
+
+    walk
+  end
+
+  defp effect(:retire_dispatched_error, %{ctx: ctx} = walk),
+    do: %{walk | ctx: retire_last_error(ctx, :retry_dispatched)}
+
+  defp effect(:report_breaker, %{attempt: attempt} = walk) do
+    _control_result =
+      CircuitBreaker.report_canonical(walk.receipt, attempt.outcome.fact, attempt.projection)
+
+    walk
+  end
+
+  defp effect(:request_probe, %{channel: channel} = walk) do
+    :ok = ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
+    walk
+  end
+
+  defp effect(:project_attempt, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    _projection_result =
+      AttemptProjection.process(
+        AttemptProjection.new(
+          attempt.outcome.fact,
+          channel.provider_id,
+          ctx.method,
+          attempt.qualification
+        ),
+        Lasso.ExecutionProjectionDispatcher,
+        channel.instance_id
+      )
+
+    walk
+  end
+
+  defp effect(:gather_evidence, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    options =
+      evidence_options(attempt.knowledge_dispatch) ++
+        transaction_evidence_options(channel, ctx, attempt.outcome)
+
+    %{walk | attempt: %{attempt | knowledge_options: options}}
+  end
+
+  defp effect(:record_knowledge, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    _knowledge_result =
+      ProviderKnowledge.record_attempt(
+        channel,
+        ctx,
+        attempt.outcome.fact,
+        attempt.qualification,
+        attempt.knowledge_options
+      )
+
+    walk
+  end
+
+  defp effect(:observe_shadow, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    ctx =
+      ShadowAgreement.observe(
+        ctx,
+        channel,
+        attempt.outcome,
+        attempt.qualification,
+        attempt.knowledge_options
+      )
+
+    %{walk | ctx: ctx}
+  end
+
+  defp effect(:observe_learning, %{attempt: attempt, ctx: ctx} = walk) do
+    observation =
+      LearningDecision.observe(
+        ctx.attempt_observation,
+        attempt.outcome.fact,
+        attempt.qualification
+      )
+
+    %{walk | ctx: %{ctx | attempt_observation: observation}}
+  end
+
+  defp effect(:commit_attempt, %{attempt: attempt, channel: channel, ctx: ctx} = walk),
+    do: %{walk | ctx: commit_attempt_context(ctx, channel, attempt.outcome, attempt.projection)}
+
+  defp effect(:observe_credential_success, %{identity: identity} = walk) do
+    CredentialHealth.observe_success(identity.upstream_instance_id)
+    walk
+  end
+
+  defp effect(:census, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    :ok = ClaimAudit.census(attempt.outcome, ctx, channel)
+    walk
+  end
+
+  defp perform(:initialize_head, %{ctx: ctx} = walk),
+    do: walk(:head_initialized, %{walk | ctx: HeadPolicy.initialize(ctx)})
+
+  defp perform(:capture_route, %{ctx: ctx, guard: caller_guard} = walk) do
+    ctx = capture_routing(ctx)
+    walk({:route_captured, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+  end
+
+  defp perform(:prepare_payload, %{ctx: ctx, guard: caller_guard} = walk) do
+    case prepare_request(ctx.request, walk.rpc_request) do
+      {:ok, prepared_request} ->
+        ctx = RequestContext.set_prepared_request(ctx, prepared_request)
+        walk({:payload, :ok, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+
+      {:error, reason} ->
+        walk({:payload, :invalid}, %{walk | held: reason})
     end
   end
 
-  defp do_attempt_channels({%Channel{} = channel, rest}, ctx, param_rejected, caller_guard) do
-    do_attempt_channels(
-      [channel],
-      track_materialized_candidate(ctx, channel),
-      param_rejected,
-      caller_guard,
-      rest
+  defp perform(:check_override, %{ctx: ctx, opts: opts} = walk) do
+    case provider_override(opts, ctx) do
+      :ok ->
+        walk({:override, :ok, pin(opts)}, walk)
+
+      :missing ->
+        scope = pin_scope(ctx.routing_capture, opts.provider_override)
+        walk({:override, :missing, scope}, walk)
+    end
+  end
+
+  defp perform(:check_declared, %{ctx: ctx, opts: opts} = walk) do
+    case declared_refusal(ctx, opts) do
+      :serves -> walk({:declared, :serves}, walk)
+      {refusal, error} -> walk({:declared, refusal}, %{walk | held: error})
+    end
+  end
+
+  defp perform(:check_local, %{ctx: ctx, guard: caller_guard} = walk) do
+    case Lasso.BlockPublication.Admission.choose(ctx, caller_guard) do
+      {:continue, ctx} ->
+        walk({:local, :continue, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+
+      {:ok, result, ctx} ->
+        walk({:local, :served, request_openness(ctx, caller_guard)}, %{
+          walk
+          | ctx: ctx,
+            held: result
+        })
+
+      {:error, closed, ctx} when closed in [:caller_abandoned, :deadline_exhausted] ->
+        walk({:local, :closed, closed}, %{walk | ctx: ctx})
+
+      {:error, error, ctx} ->
+        walk({:local, :error}, %{walk | ctx: ctx, held: error})
+    end
+  end
+
+  defp perform(:serve_local, %{ctx: ctx, held: result}) do
+    ctx =
+      %{ctx | selection_reason: "served_locally"}
+      |> RequestContext.add_upstream_latency(0)
+      |> RequestContext.record_success(result)
+
+    {:ok, result, ctx}
+  end
+
+  defp perform(:return_local_error, %{ctx: ctx, held: error}), do: finalize_error(error, ctx)
+
+  defp perform(:select, %{opts: opts} = walk), do: select(build_channel_source(opts), walk)
+
+  defp perform(:refuse_method, %{ctx: ctx}), do: finalize_error(product_policy_error(), ctx)
+
+  defp perform(:refuse_payload, %{ctx: ctx, held: reason}),
+    do: finalize_prepare_error(reason, ctx)
+
+  defp perform({:refuse_declared, _refusal}, %{ctx: ctx, held: error}),
+    do: finalize_error(error, ctx)
+
+  defp perform({:refuse_pin, refusal}, %{ctx: ctx, opts: opts}),
+    do: finalize_error(pin_error(refusal, ctx, opts), ctx)
+
+  defp perform(:start_upstream, %{source: {_channel, remaining}, ctx: ctx} = walk) do
+    result = next(%{walk | ctx: RequestContext.mark_upstream_start(ctx)})
+    StaleHedge.maybe_start(remaining, result)
+    result
+  end
+
+  defp perform(:no_channels, %{selection: candidates, source: {nil, remaining}} = walk) do
+    handle_no_channels(
+      walk.ctx,
+      selection_exhaustion_reason(candidates),
+      exhausted_selection(remaining, candidates)
     )
   end
 
-  defp do_attempt_channels(%CandidateCursor{} = cursor, ctx, param_rejected, caller_guard) do
-    case pop_candidate(cursor, ctx) do
-      {%Channel{} = channel, rest, ctx} ->
-        do_attempt_channels(
-          [channel],
-          track_materialized_candidate(ctx, channel),
-          param_rejected,
-          caller_guard,
-          rest
+  defp perform({:selection_bounded, picked}, %{selection: candidates} = walk) do
+    %{source: {_selected, remaining}, ctx: ctx} = walk
+    result = finalize_bounded_error(ctx, :deadline_exhausted)
+    log_selection_deadline(picked, result, ctx, exhausted_selection(remaining, candidates))
+    result
+  end
+
+  defp perform(:pop, walk), do: pop(walk)
+
+  defp perform({:close, :caller_abandoned}, %{ctx: ctx}),
+    do: finalize_caller_abandoned(ctx)
+
+  defp perform(:retry_passed_over, %{ctx: ctx, passed_over: passed_over} = walk) do
+    Logger.warning("Only probe-observed parameter limits refused the remaining channels",
+      chain_id: ctx.chain_id,
+      method: ctx.method,
+      request_id: ctx.request_id,
+      candidates: length(passed_over)
+    )
+
+    next(%{walk | source: passed_over, passed_over: []})
+  end
+
+  defp perform(:exhaust, %{ctx: ctx}), do: exhausted(ctx)
+
+  defp perform(:check_refusal, %{ctx: ctx, channel: channel} = walk),
+    do: walk({:refused, learned_method_refused?(ctx, channel)}, walk)
+
+  defp perform(:check_rest_refusal, %{ctx: ctx, rest: rest} = walk),
+    do: walk({:rest_refused, Enum.all?(rest, &learned_method_refused?(ctx, &1))}, walk)
+
+  defp perform(:admit_candidate, %{ctx: ctx} = walk),
+    do: walk({:admission_clock, RequestContext.since_start_us(ctx)}, walk)
+
+  # A learned-refused channel moves behind the rest as their last resort, and is
+  # tried in its turn once only learned-refused channels remain.
+  defp perform(:demote, %{ctx: ctx, channel: channel, rest: rest} = walk) do
+    Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
+      route: {channel.instance_id, channel.transport},
+      kind: :method_refusal,
+      dimension: Lasso.RPC.BoundedIdentifier.encode(ctx.method)
+    })
+
+    next(%{walk | source: rest ++ [channel]})
+  end
+
+  defp perform(:validate_params, %{ctx: ctx, channel: channel} = walk) do
+    %{"method" => method, "params" => params} = ctx.rpc_request
+
+    case AdapterFilter.validate_params(channel, method, params) do
+      :ok ->
+        walk({:params, :ok}, walk)
+
+      {:error, reason} ->
+        Logger.debug("Parameters invalid for channel, skipping",
+          channel: Channel.to_string(channel),
+          method: method,
+          reason: inspect(reason)
         )
 
-      {nil, _remaining, ctx} ->
-        do_attempt_channels([], ctx, param_rejected, caller_guard)
+        walk({:params, {:rejected, params_rejection(reason)}}, walk)
     end
   end
 
-  defp do_attempt_channels([], %{phase_attempt_count: 0} = ctx, [_ | _] = observed, caller_guard),
-    do: retry_observed_limits(observed, ctx, caller_guard)
+  defp perform(:pass_over, %{channel: channel, rest: rest} = walk),
+    do: next(%{walk | source: rest, passed_over: walk.passed_over ++ [channel]})
 
-  defp do_attempt_channels([], ctx, _observed, caller_guard), do: exhausted(ctx, caller_guard)
+  defp perform(:drop_candidate, %{rest: rest} = walk), do: next(%{walk | source: rest})
 
-  defp do_attempt_channels([%Channel{} = channel | rest], ctx, param_rejected, caller_guard)
-       when is_list(rest) do
-    do_attempt_channels([channel], ctx, param_rejected, caller_guard, rest)
+  defp perform(:walk_on, %{rest: rest} = walk),
+    do: next(%{walk | source: rest, passed_over: []})
+
+  defp perform(:admit_breaker, %{channel: %Channel{instance_id: instance_id}} = walk)
+       when is_binary(instance_id) do
+    %{channel: channel, ctx: ctx} = walk
+
+    case CircuitBreaker.admit({instance_id, channel.transport}, RequestContext.deadline_us(ctx)) do
+      {:ok, receipt} ->
+        walk({:breaker, :admitted}, %{walk | receipt: receipt})
+
+      {:error, reason} ->
+        report_breaker_rejection(channel, ctx, reason)
+        walk({:breaker, {:rejected, reason}}, walk)
+    end
   end
 
-  defp do_attempt_channels([%Channel{} = channel], ctx, param_rejected, caller_guard, rest) do
-    # A learned-refused channel moves behind the rest as their last resort, and is
-    # tried in its turn once only learned-refused channels remain.
-    if is_list(rest) and is_nil(ctx.opts.provider_override) and
-         learned_method_refused?(ctx, channel) and
-         not Enum.all?(rest, &learned_method_refused?(ctx, &1)) do
-      Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
-        route: {channel.instance_id, channel.transport},
-        kind: :method_refusal,
-        dimension: Lasso.RPC.BoundedIdentifier.encode(ctx.method)
+  defp perform(:admit_breaker, %{channel: channel, ctx: ctx} = walk) do
+    Logger.error("Channel has no stable upstream instance identity",
+      channel: Channel.to_string(channel),
+      request_id: ctx.request_id
+    )
+
+    walk({:breaker, :unidentified}, walk)
+  end
+
+  defp perform(:check_identity, %{channel: channel, ctx: ctx} = walk) do
+    case check_chain_identity(channel, ctx) do
+      :ok ->
+        walk({:identity, :ok}, walk)
+
+      {:error, :chain_identity_rejected} ->
+        walk({:identity, :rejected}, walk)
+    end
+  end
+
+  defp perform(:reserve, %{channel: channel, ctx: ctx, rest: rest} = walk) do
+    reserved_at_us = RequestContext.since_start_us(ctx)
+    route = {channel.instance_id, channel.transport}
+    walk({:reservation, route, reserved_at_us, fallback_channel_available?(rest, ctx)}, walk)
+  end
+
+  defp perform({:activate, deadline_us}, %{channel: channel, ctx: ctx} = walk) do
+    receipt = walk.receipt
+    cb_state = if receipt.kind == :half_open, do: :half_open, else: :closed
+
+    ctx =
+      HeadPolicy.prepare_attempt(%{
+        ctx
+        | selected_provider: %{id: channel.provider_id, protocol: channel.transport},
+          circuit_breaker_state: cb_state
       })
 
-      attempt_channels(rest ++ [channel], ctx, param_rejected, caller_guard)
-    else
-      admit_channel(channel, rest, ctx, param_rejected, caller_guard)
+    walk = %{
+      walk
+      | ctx: ctx,
+        identity: attempt_identity(channel, channel.instance_id, ctx, receipt),
+        attempt_deadline_us: ctx.started_at_us + deadline_us
+    }
+
+    case CircuitBreaker.activate_attempt(receipt, self()) do
+      :ok ->
+        walk({:activated, :ok}, walk)
+
+      {:error, :stale} ->
+        walk({:activated, {:stale, {channel.instance_id, channel.transport}}}, walk)
     end
   end
+
+  defp perform(:send, %{channel: channel, ctx: ctx} = walk) do
+    {ctx, outcome, knowledge_dispatch} =
+      run_owned_attempt(
+        channel,
+        ctx,
+        walk.identity,
+        ctx.prepared_request,
+        walk.attempt_deadline_us,
+        walk.guard
+      )
+
+    walk = %{walk | ctx: ctx, attempt: new_attempt(outcome, channel, knowledge_dispatch)}
+    walk(observe_attempt(outcome, channel, ctx), walk)
+  end
+
+  defp perform(:qualify, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    {decision, ctx} = qualify_response(attempt.outcome, ctx, channel)
+    walk(qualified(decision), %{walk | ctx: ctx, attempt: %{attempt | decision: decision}})
+  end
+
+  defp perform({:qualify_projection, qualification}, %{attempt: attempt} = walk) do
+    projection = ExecutionProjector.qualify(attempt.outcome.projection, qualification)
+    attempt = %{attempt | projection: projection, qualification: qualification}
+    walk({:projected, projection.breaker_effect}, %{walk | attempt: attempt})
+  end
+
+  defp perform(:mark_siblings, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    marked = SiblingLast.mark(ctx, attempt.outcome, channel, attempt.knowledge_options)
+    walk({:siblings_marked, marked.request.refused_vendor_groups}, walk)
+  end
+
+  defp perform(:read_commit_facts, %{attempt: attempt, ctx: ctx} = walk),
+    do:
+      walk(
+        {:commit_facts, historical_state_read?(ctx), observe_refusal(attempt.outcome, ctx)},
+        walk
+      )
+
+  defp perform(:check_pruned, %{attempt: attempt} = walk),
+    do:
+      walk(
+        {:pruned, Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(attempt.outcome)},
+        walk
+      )
+
+  defp perform(:read_rejection, %{attempt: attempt} = walk),
+    do: walk({:rejection, rejection(attempt.outcome)}, walk)
+
+  defp perform(:check_missing, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    %{outcome: outcome} = attempt
+
+    head =
+      if MissingBlock.candidate?(ctx, outcome),
+        do: MissingBlock.capture(ctx, channel, walk.rest)
+
+    ctx = MissingBlock.observe(ctx, channel, outcome, head)
+    held = ctx.head_policy || ctx.null_recovery || claim_peer?(ctx)
+
+    walk(
+      {:settled, held not in [nil, false], claim_peer?(ctx)},
+      %{walk | ctx: ctx, attempt: %{attempt | head: head}}
+    )
+  end
+
+  defp perform(:check_caller, %{guard: caller_guard} = walk),
+    do: walk({:caller, caller_open?(caller_guard)}, walk)
+
+  defp perform(:order_rest, %{rest: rest, ctx: ctx} = walk),
+    do: walk(:rest_ordered, %{walk | rest: order_siblings(rest, ctx)})
+
+  defp perform(:read_claim_mode, %{channel: channel} = walk),
+    do: walk({:claim_mode, ClaimAudit.mode(channel.profile)}, walk)
+
+  defp perform(:assess_claim, %{attempt: attempt, ctx: ctx} = walk),
+    do: walk({:claim_assessment, ClaimAudit.assess(attempt.outcome, ctx)}, walk)
+
+  defp perform(:translate_range, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
+    {reason, _latency_ms} = owner_error(attempt.outcome)
+
+    translation =
+      LogRangeLimit.translate(ctx.method, reason,
+        params: ctx.params,
+        context: %{profile: channel.profile, chain_id: ctx.chain_id},
+        capabilities: channel.provider_capabilities,
+        provider_id: channel.provider_id,
+        transport: channel.transport
+      )
+
+    walk(
+      {:range, observe_translation(translation)},
+      %{walk | attempt: %{attempt | translation: translation}}
+    )
+  end
+
+  defp perform(:check_upstream_limit, %{attempt: attempt} = walk) do
+    {reason, _latency_ms} = owner_error(attempt.outcome)
+    walk({:upstream_limit, LogRangeLimit.upstream_limit?(reason)}, walk)
+  end
+
+  defp perform({:read_clock, purpose}, %{ctx: ctx} = walk),
+    do: walk({:clock, purpose, RequestContext.since_start_us(ctx)}, walk)
+
+  defp perform(:check_null, %{attempt: %{decision: {:ok, result}}} = walk),
+    do: walk({:null_result, Success.null_result?(result)}, walk)
+
+  defp perform(:check_mixed_not_found, %{attempt: attempt, ctx: ctx} = walk) do
+    {reason, _latency_ms} = owner_error(attempt.outcome)
+    walk({:mixed_not_found, mixed_method_not_found?(ctx, reason)}, walk)
+  end
+
+  defp perform({:follow, verdict}, walk), do: follow_attempt(verdict, walk)
+
+  defp perform(:find_peer, %{ctx: ctx} = walk) do
+    case pop_candidate(walk.rest, ctx) do
+      {%Channel{} = peer, remaining, ctx} ->
+        walk({:peer, :some}, %{walk | ctx: ctx, source: {peer, remaining}, passed_over: []})
+
+      {nil, _remaining, ctx} ->
+        walk({:peer, :none}, %{walk | ctx: ctx})
+    end
+  end
+
+  defp perform(:claim_peer, %{attempt: attempt, ctx: ctx, guard: caller_guard} = walk) do
+    ctx = ClaimAudit.start(ctx, attempt.outcome, attempt.channel, caller_guard)
+    {reason, _latency_ms} = owner_error(attempt.outcome)
+    ctx = note_failure(ctx, attempt.channel, attempt.outcome.fact, reason)
+    :ok = ClaimAudit.decision(ctx, :proposed)
+    next(%{walk | ctx: ctx})
+  end
+
+  defp perform({:claim_denied, denied}, %{attempt: attempt, ctx: ctx} = walk) do
+    :ok = ClaimAudit.decision(ctx, denied)
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, nil, walk.guard)
+  end
+
+  defp perform({:fallback, kind}, walk), do: fall_back(kind, walk)
+
+  # Recovery keeps its original-null terminal. An explained failure says why the alternate's
+  # request-fault claim cannot spend a second exploratory send.
+  defp perform({:alternate_failed, explained}, %{attempt: attempt, ctx: ctx} = walk) do
+    %{outcome: outcome, channel: channel} = attempt
+    {reason, _latency_ms} = owner_error(outcome)
+    explain_alternate_failure(explained, ctx)
+    ctx = note_failure(ctx, channel, outcome.fact, reason)
+    return_original(:alternate_failed, %{walk | ctx: ctx})
+  end
+
+  defp perform({:return_original, decision}, walk), do: return_original(decision, walk)
+
+  defp perform(:serve_original, %{original: original, ctx: ctx}) do
+    ctx =
+      ctx
+      |> RequestContext.set_executed_channel(original.original_channel)
+      |> Map.put(:effective_profile, original.original_channel.profile)
+      |> RequestContext.mark_upstream_end()
+      |> Map.put(:public_response_attempt, original.original_fact)
+
+    case original.original do
+      %Success{} = response -> {:ok, response, RequestContext.record_success(ctx, response)}
+      %JError{} = error -> finalize_error(error, ctx)
+    end
+  end
+
+  defp perform(:abandon_original, %{original: original, ctx: ctx}) do
+    ctx
+    |> RequestContext.release_lease(original.original, :caller_abandoned)
+    |> finalize_caller_abandoned()
+  end
+
+  defp perform(:alternate_null, %{attempt: attempt, ctx: ctx} = walk) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}} = attempt
+
+    ctx =
+      ctx
+      |> RequestContext.release_lease(result, :null_recovery_alternate_null)
+      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
+
+    return_original(:alternate_null, %{walk | ctx: ctx})
+  end
+
+  defp perform(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    ctx = RequestContext.release_lease(ctx, ctx.null_recovery.original, :null_recovery_replaced)
+    :ok = NullRecovery.decision(ctx, :replaced)
+    handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
+  end
+
+  defp perform(:assess_missing, %{attempt: attempt, ctx: ctx} = walk) do
+    %{decision: {:ok, result}, channel: channel, head: head} = attempt
+
+    case NullRecovery.assess(ctx, channel, result, head) do
+      {:recover, height, routes} ->
+        walk({:missing, :recover}, %{walk | attempt: %{attempt | missing: {height, routes}}})
+
+      assessment ->
+        walk({:missing, assessment}, walk)
+    end
+  end
+
+  defp perform(:serve_success, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    handle_success(result, fact_latency_ms(fact), channel, ctx)
+  end
+
+  defp perform(:recover, %{attempt: attempt, ctx: ctx} = walk) do
+    %{
+      outcome: %{fact: fact},
+      decision: {:ok, result},
+      channel: channel,
+      missing: {height, routes}
+    } = attempt
+
+    ctx = %{
+      ctx
+      | null_recovery: %NullRecovery.State{
+          height: height,
+          original: result,
+          original_channel: channel,
+          original_fact: ctx.terminal_attempt_fact,
+          caller_guard: walk.guard
+        }
+    }
+
+    cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
+    ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
+
+    case alternate(cursor, ctx, routes) do
+      {%Channel{} = alternate, _rest, ctx} ->
+        :ok = NullRecovery.decision(ctx, :proposed)
+        next(%{walk | ctx: ctx, source: {alternate, []}, passed_over: []})
+
+      {nil, _rest, ctx} ->
+        return_original(:alternate_unavailable, %{walk | ctx: ctx})
+    end
+  end
+
+  defp perform({:decline_missing, reason}, %{ctx: ctx, guard: caller_guard} = walk) do
+    :ok = NullRecovery.decision(ctx, reason)
+    walk({:missing_declined, request_openness(ctx, caller_guard)}, walk)
+  end
+
+  defp perform(:finish_missing, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
+    handle_success(result, fact_latency_ms(fact), channel, ctx)
+  end
+
+  defp perform({:missing_closed, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
+    %{decision: {:ok, result}} = attempt
+
+    ctx
+    |> RequestContext.release_lease(result, :caller_abandoned)
+    |> finalize_caller_abandoned()
+  end
+
+  defp perform({:missing_closed, :deadline_exhausted}, %{attempt: attempt, ctx: ctx}) do
+    %{decision: {:ok, result}} = attempt
+
+    ctx
+    |> RequestContext.release_lease(result, :deadline_exhausted)
+    |> finalize_bounded_error(:deadline_exhausted)
+  end
+
+  defp perform({:fallback_ended, recorded, next}, %{attempt: attempt, ctx: ctx} = walk),
+    do: fallback_ended(next, %{walk | ctx: fallback_recorded(recorded, ctx, attempt)})
+
+  defp perform(:exhaust_dispatch, %{ctx: ctx}),
+    do: finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+
+  defp perform({:bounded, reason}, %{ctx: ctx}), do: finalize_bounded_error(ctx, reason)
+
+  defp exhausted_selection(%CandidateCursor{} = cursor, _candidates), do: cursor
+  defp exhausted_selection(_remaining, candidates), do: candidates
+
+  defp log_selection_deadline(:none, {:error, _, %{selected_provider: nil}}, ctx, source),
+    do: Exhaustion.log_failure(ctx, source, :deadline_exhausted)
+
+  defp log_selection_deadline(_picked, _result, _ctx, _source), do: :ok
+
+  defp pop(%{source: {%Channel{} = channel, rest}, ctx: ctx} = walk),
+    do: popped(channel, rest, track_materialized_candidate(ctx, channel), walk)
+
+  defp pop(%{source: %CandidateCursor{} = cursor, ctx: ctx} = walk) do
+    case next_candidate(cursor, ctx) do
+      {%Channel{} = channel, rest, ctx, _ending} ->
+        popped(channel, rest, track_materialized_candidate(ctx, channel), walk)
+
+      {nil, _remaining, ctx, ending} ->
+        walk({:popped_none, passed_over(walk.passed_over), ending}, %{walk | ctx: ctx})
+    end
+  end
+
+  defp pop(%{source: [], passed_over: passed_over} = walk),
+    do: walk({:popped_none, passed_over(passed_over), :done}, walk)
+
+  defp pop(%{source: [%Channel{} = channel | rest], ctx: ctx} = walk),
+    do: popped(channel, rest, ctx, walk)
+
+  defp popped(channel, rest, ctx, walk),
+    do: walk({:popped, listing(rest)}, %{walk | channel: channel, rest: rest, ctx: ctx})
+
+  defp listing(rest) when is_list(rest), do: :listed
+  defp listing(_rest), do: :cursor
+
+  defp passed_over([]), do: :none
+  defp passed_over([_ | _]), do: :some
 
   defp learned_method_refused?(ctx, channel) do
     Lasso.RPC.ProviderKnowledge.Effects.method_refusal(
@@ -640,62 +1133,30 @@ defmodule Lasso.RPC.RequestPipeline do
     ) != nil
   end
 
-  defp admit_channel(channel, rest, ctx, param_rejected, caller_guard) do
-    case ExecutionEnvelope.admit_candidate(ctx.execution_envelope) do
-      {:ok, envelope} ->
-        ctx = %{ctx | execution_envelope: envelope}
-        %{"method" => method, "params" => params} = ctx.rpc_request
+  defp order_siblings(source, %{request: %{refused_vendor_groups: []}}), do: source
 
-        case validate_params(channel, method, params, ctx) do
-          :ok ->
-            execute_on_channel(channel, rest, ctx, caller_guard)
-
-          {:error, reason} ->
-            Logger.debug("Parameters invalid for channel, skipping",
-              channel: Channel.to_string(channel),
-              method: method,
-              reason: inspect(reason)
-            )
-
-            ctx = RequestContext.increment_retries(ctx)
-
-            attempt_channels(
-              rest,
-              ctx,
-              defer_rejected(reason, channel, param_rejected),
-              caller_guard
-            )
-        end
-
-      {:error, reason} ->
-        finalize_bounded_error(ctx, reason)
-    end
-  end
-
-  defp order_siblings(source, %{refused_vendor_groups: []}), do: source
-
-  defp order_siblings(source, %{execution_envelope: envelope})
-       when envelope.dispatch_limit - envelope.dispatch_count < 2,
+  defp order_siblings(source, %{request: %{budget: budget}})
+       when budget.dispatch_limit - budget.dispatch_count < 2,
        do: source
 
-  defp order_siblings(%CandidateCursor{} = cursor, %{refused_vendor_groups: groups}),
+  defp order_siblings(%CandidateCursor{} = cursor, %{request: %{refused_vendor_groups: groups}}),
     do: CandidateCursor.sibling_last(cursor, groups)
 
   defp order_siblings(source, _groups), do: source
 
   defp prepare_candidates(channels, ctx) when is_list(channels) do
     channels = deduplicate_attempted_instances(channels, ctx)
-    {selected, remaining, ctx} = pop_candidate(channels, ctx)
+    {selected, remaining, ctx, ending} = next_candidate(channels, ctx)
 
     labels =
       Enum.map(channels, &"#{&1.provider_id}:#{&1.transport}")
 
-    {selected, remaining, labels, ctx}
+    {selected, remaining, labels, ctx, ending}
   end
 
   defp prepare_candidates(%CandidateCursor{} = cursor, ctx) do
     cursor = order_siblings(cursor, ctx)
-    {selected, remaining, ctx} = pop_candidate(cursor, ctx)
+    {selected, remaining, ctx, ending} = next_candidate(cursor, ctx)
 
     labels =
       case {cursor.candidate_labels, selected} do
@@ -709,13 +1170,24 @@ defmodule Lasso.RPC.RequestPipeline do
           []
       end
 
-    {selected, remaining, labels, ctx}
+    {selected, remaining, labels, ctx, ending}
   end
 
-  defp pop_candidate([%Channel{} = channel | rest], ctx), do: {channel, rest, ctx}
-  defp pop_candidate([], ctx), do: {nil, [], ctx}
+  defp pop_candidate(source, ctx) do
+    case next_candidate(source, ctx) do
+      {nil, remaining, ctx, :stale} ->
+        {nil, remaining, RequestContext.put_terminal_reason(ctx, :routing_configuration_changed)}
 
-  defp pop_candidate(%CandidateCursor{} = cursor, ctx) do
+      {selected, remaining, ctx, _ending} ->
+        {selected, remaining, ctx}
+    end
+  end
+
+  # A cursor ends `:stale` when the routing configuration it was built from changed.
+  defp next_candidate([%Channel{} = channel | rest], ctx), do: {channel, rest, ctx, :done}
+  defp next_candidate([], ctx), do: {nil, [], ctx, :done}
+
+  defp next_candidate(%CandidateCursor{} = cursor, ctx) do
     {cursor, ctx} = capture_cursor_decisions(cursor, ctx)
 
     case CandidateCursor.next_with_evidence(cursor) do
@@ -723,20 +1195,14 @@ defmodule Lasso.RPC.RequestPipeline do
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
 
         if RequestContext.attempted_instance?(ctx, channel.instance_id, channel.transport) do
-          pop_candidate(remaining, ctx)
+          next_candidate(remaining, ctx)
         else
-          {channel, remaining, ctx}
+          {channel, remaining, ctx, :done}
         end
 
-      {terminal, remaining} when terminal in [:done, :stale] ->
+      {ending, remaining} when ending in [:done, :stale] ->
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
-
-        ctx =
-          if terminal == :stale,
-            do: %{ctx | terminal_reason: :routing_configuration_changed},
-            else: ctx
-
-        {nil, remaining, ctx}
+        {nil, remaining, ctx, ending}
     end
   end
 
@@ -767,40 +1233,24 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp validate_params(_channel, _method, _params, %{bypass_observed_limits: true}), do: :ok
-
-  defp validate_params(channel, method, params, _ctx),
-    do: AdapterFilter.validate_params(channel, method, params)
-
   # A declared refusal is final. Any other rejection keeps the channel as a last resort.
-  defp defer_rejected({:declared, _reason}, _channel, deferred), do: deferred
-  defp defer_rejected(_reason, channel, deferred), do: deferred ++ [channel]
-
-  defp retry_observed_limits(channels, ctx, caller_guard) do
-    Logger.warning("Only probe-observed parameter limits refused the remaining channels",
-      chain_id: ctx.chain_id,
-      method: ctx.method,
-      request_id: ctx.request_id,
-      candidates: length(channels)
-    )
-
-    attempt_channels(channels, %{ctx | bypass_observed_limits: true}, [], caller_guard)
-  end
+  defp params_rejection({:declared, _reason}), do: :declared
+  defp params_rejection(_reason), do: :observed
 
   # Declarations are facts about a provider, so when they rule out every provider the request
   # may reach, Lasso answers it before selection: a provider passed over for its breaker or
   # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
   # provider that serves the request. A limit refusal names the widest declared limit.
-  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx) do
-    case declared_refusal_providers(ctx) do
-      [] -> :ok
-      providers -> declared_refusal(providers, method, params, ctx)
+  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts) do
+    case declared_refusal_providers(ctx, opts) do
+      [] -> :serves
+      providers -> declared_refusal(providers, method, params, ctx, opts)
     end
   end
 
-  defp declared_refusal(_ctx), do: :ok
+  defp declared_refusal(_ctx, _opts), do: :serves
 
-  defp declared_refusal(providers, method, params, ctx) do
+  defp declared_refusal(providers, method, params, ctx, opts) do
     providers
     |> Enum.reduce_while([], fn provider, limits ->
       with :ok <- Capabilities.supports_method?(method, provider.capabilities),
@@ -809,7 +1259,7 @@ defmodule Lasso.RPC.RequestPipeline do
                method,
                params,
                provider.capabilities,
-               provider_ctx(ctx, provider)
+               provider_ctx(ctx, opts, provider)
              ) do
         {:cont, [limit | limits]}
       else
@@ -819,26 +1269,24 @@ defmodule Lasso.RPC.RequestPipeline do
     end)
     |> case do
       :serves ->
-        :ok
+        :serves
 
       [] ->
-        {:refuse, %{product_policy_error() | data: %{reason: :unsupported_method}}}
+        {:unsupported_method, %{product_policy_error() | data: %{reason: :unsupported_method}}}
 
       limits ->
-        {:refuse, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
+        {:declared_limit, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
     end
   end
 
-  defp declared_refusal_providers(
-         %{opts: %{provider_override: id, failover_on_override: false}} = ctx
-       )
+  defp declared_refusal_providers(ctx, %{provider_override: id, failover_on_override: false})
        when is_binary(id),
        do: ctx.routing_capture |> Selection.providers() |> Enum.filter(&(&1.id == id))
 
-  defp declared_refusal_providers(ctx), do: Selection.providers(ctx.routing_capture)
+  defp declared_refusal_providers(ctx, _opts), do: Selection.providers(ctx.routing_capture)
 
-  defp provider_ctx(ctx, provider),
-    do: %{provider_id: provider.id, profile: ctx.opts.profile, chain_id: ctx.chain_id}
+  defp provider_ctx(ctx, opts, provider),
+    do: %{provider_id: provider.id, profile: opts.profile, chain_id: ctx.chain_id}
 
   defp declared_limit_error({:max_block_range, cap}, _method),
     do: LogRangeLimit.declared_refusal(cap)
@@ -854,139 +1302,17 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp exhausted(%{null_recovery: %NullRecovery.State{}} = ctx, caller_guard),
-    do: return_original_null(ctx, :alternate_unavailable, caller_guard)
-
-  defp exhausted(ctx, _caller_guard) do
+  defp exhausted(ctx) do
     log_exhaustion(ctx)
 
     {reason, jerr} = exhaustion_error(ctx)
 
-    finalize_profile_exhaustion(%{ctx | terminal_reason: ctx.terminal_reason || reason}, jerr)
+    finalize_profile_exhaustion(end_with(ctx, reason), jerr)
   end
 
   defp exhaustion_error(ctx) do
-    {reason, error} = ordinary_exhaustion_error(ctx)
-    {reason, exhaustion_advice(ctx, error)}
-  end
-
-  defp ordinary_exhaustion_error(%{budget_refusals: [_ | _], non_budget_attempts: 0} = ctx) do
-    {:upstream_request_budget_exhausted,
-     JError.new(-32_005, "Upstream request budget exhausted",
-       category: :local_capacity_rejection,
-       retriable?: true,
-       breaker_penalty?: false,
-       data: %{
-         reason: :upstream_request_budget_exhausted,
-         retry_after_ms: max(1, ctx.budget_retry_at_ms - System.monotonic_time(:millisecond))
-       }
-     )}
-  end
-
-  defp ordinary_exhaustion_error(
-         %{
-           execution_envelope: %{
-             execution_safety: :replay_safe,
-             dispatch_count: count,
-             dispatch_limit: limit
-           }
-         } = ctx
-       )
-       when count >= limit,
-       do: {:providers_exhausted, dispatch_exhaustion_error(ctx)}
-
-  defp ordinary_exhaustion_error(%{head_policy: %{last_error: %JError{} = error}}),
-    do: {:providers_exhausted, error}
-
-  defp ordinary_exhaustion_error(ctx) do
-    {
-      :providers_exhausted,
-      JError.new(-32_000, "No available upstream completed the request within the routing policy",
-        category: :provider_error,
-        retriable?: true,
-        breaker_penalty?: false,
-        data: %{
-          reason:
-            if(ctx.execution_envelope.dispatch_count > 0,
-              do: :upstream_attempts_exhausted,
-              else: :admission_unavailable
-            ),
-          upstream_attempts: ctx.execution_envelope.dispatch_count
-        }
-      )
-    }
-  end
-
-  @spec execute_on_channel(
-          Channel.t(),
-          candidates(),
-          RequestContext.t(),
-          ExecutionScope.CallerGuard.t() | nil
-        ) :: result()
-  defp execute_on_channel(
-         %Channel{instance_id: instance_id} = channel,
-         rest_channels,
-         ctx,
-         caller_guard
-       )
-       when is_binary(instance_id) do
-    breaker_id = {instance_id, channel.transport}
-
-    case CircuitBreaker.admit(breaker_id, ctx.execution_envelope.deadline_us) do
-      {:ok, receipt} ->
-        admit_chain_identity(
-          channel,
-          instance_id,
-          rest_channels,
-          ctx,
-          receipt,
-          caller_guard
-        )
-
-      {:error, reason} ->
-        handle_breaker_rejection(channel, rest_channels, ctx, reason, caller_guard)
-    end
-  end
-
-  defp execute_on_channel(channel, rest_channels, ctx, caller_guard) do
-    Logger.error("Channel has no stable upstream instance identity",
-      channel: Channel.to_string(channel),
-      request_id: ctx.request_id
-    )
-
-    ctx = RequestContext.increment_retries(ctx)
-    attempt_channels(rest_channels, ctx, [], caller_guard)
-  end
-
-  defp admit_chain_identity(channel, instance_id, rest_channels, ctx, receipt, caller_guard) do
-    case check_chain_identity(channel, ctx) do
-      :ok ->
-        admit_identity_checked_capacity(
-          channel,
-          instance_id,
-          rest_channels,
-          ctx,
-          receipt,
-          caller_guard
-        )
-
-      {:error, :chain_identity_rejected} ->
-        abandon_unclaimed(receipt)
-
-        Logger.warning("HTTP provider chain identity rejected, skipping",
-          instance_id: instance_id,
-          request_id: ctx.request_id
-        )
-
-        ctx = RequestContext.increment_retries(ctx)
-
-        attempt_channels(
-          rest_channels,
-          %{ctx | terminal_reason: :chain_identity_rejected},
-          [],
-          caller_guard
-        )
-    end
+    {reason, choice} = ErrorChoice.exhaustion(errors(ctx))
+    {reason, render_error(choice, ctx, nil)}
   end
 
   defp check_chain_identity(%Channel{transport: :http}, %{
@@ -1001,76 +1327,6 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
-  defp admit_identity_checked_capacity(
-         channel,
-         instance_id,
-         rest_channels,
-         ctx,
-         receipt,
-         caller_guard
-       ) do
-    reserve_admitted_channel(channel, instance_id, rest_channels, ctx, receipt, caller_guard)
-  end
-
-  defp reserve_admitted_channel(
-         channel,
-         instance_id,
-         rest_channels,
-         ctx,
-         receipt,
-         caller_guard
-       ) do
-    reserve_current_channel(
-      channel,
-      instance_id,
-      rest_channels,
-      ctx,
-      receipt,
-      caller_guard,
-      System.monotonic_time(:microsecond)
-    )
-  end
-
-  defp reserve_current_channel(
-         channel,
-         instance_id,
-         rest_channels,
-         ctx,
-         receipt,
-         caller_guard,
-         reserved_at_us
-       ) do
-    case ExecutionEnvelope.reserve_dispatch(
-           ctx.execution_envelope,
-           instance_id,
-           channel.transport,
-           reserved_at_us,
-           fallback_channel_available?(rest_channels, ctx)
-         ) do
-      {:ok, envelope, attempt_timeout_ms} ->
-        # A full remaining-time allocation keeps the exact absolute cutoff.
-        # Shorter attempt allocations preserve their reserved fallback share.
-        allocated_deadline_us =
-          if attempt_timeout_ms == ExecutionEnvelope.remaining_ms(envelope, reserved_at_us),
-            do: envelope.deadline_us,
-            else: reserved_at_us + attempt_timeout_ms * 1_000
-
-        execute_owned_channel(
-          channel,
-          instance_id,
-          rest_channels,
-          %{ctx | execution_envelope: envelope},
-          receipt,
-          allocated_deadline_us,
-          caller_guard
-        )
-
-      {:error, reason} ->
-        abandon_unclaimed(receipt)
-        handle_dispatch_rejection(rest_channels, ctx, reason, caller_guard)
-    end
-  end
-
   defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
     do: CandidateCursor.pending?(cursor)
 
@@ -1083,58 +1339,16 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp fallback_channel_available?(_candidates, _ctx), do: true
 
-  defp execute_owned_channel(
-         channel,
-         instance_id,
-         rest_channels,
-         ctx,
-         receipt,
-         attempt_deadline_us,
-         caller_guard
-       ) do
-    cb_state = if receipt.kind == :half_open, do: :half_open, else: :closed
-
-    ctx = %{
-      ctx
-      | selected_provider: %{id: channel.provider_id, protocol: channel.transport},
-        circuit_breaker_state: cb_state
-    }
-
-    ctx = HeadPolicy.prepare_attempt(ctx)
-    identity = attempt_identity(channel, instance_id, ctx, receipt)
-    prepared_request = ctx.prepared_request
-
-    case CircuitBreaker.activate_attempt(receipt, self()) do
-      :ok ->
-        run_owned_attempt(
-          channel,
-          rest_channels,
-          ctx,
-          receipt,
-          identity,
-          prepared_request,
-          attempt_deadline_us,
-          caller_guard
-        )
-
-      {:error, :stale} ->
-        abandon_unclaimed(receipt)
-        handle_activation_failure(channel, instance_id, rest_channels, ctx, caller_guard)
-    end
-  end
-
   defp run_owned_attempt(
          channel,
-         rest_channels,
          ctx,
-         receipt,
          identity,
          prepared_request,
          attempt_deadline_us,
          caller_guard
        ) do
-    remaining_us = attempt_deadline_us - System.monotonic_time(:microsecond)
-    timeout_ms = max(-Integer.floor_div(-remaining_us, 1_000), 1)
+    timeout_ms =
+      Budget.wait_ms(attempt_deadline_us - ctx.started_at_us, RequestContext.since_start_us(ctx))
 
     knowledge_dispatch =
       case channel.learning_subject do
@@ -1165,85 +1379,46 @@ defmodule Lasso.RPC.RequestPipeline do
         )
       end)
 
-    ctx =
-      if policy_dispatched_error(ctx) && not authoritative_not_dispatched?(outcome.fact),
-        do: retire_last_error(ctx, :retry_dispatched),
-        else: ctx
-
-    {decision, ctx} = qualify_response(outcome, ctx, channel)
-
-    qualification =
-      if elem(decision, 0) in [:error, :retry], do: :policy_rejected, else: :accepted
-
-    projection = ExecutionProjector.qualify(outcome.projection, qualification)
-
-    _control_result = CircuitBreaker.report_canonical(receipt, outcome.fact, projection)
-    :ok = request_probe(outcome.fact, projection, channel)
-
-    _projection_result =
-      AttemptProjection.process(
-        AttemptProjection.new(outcome.fact, channel.provider_id, ctx.method, qualification),
-        Lasso.ExecutionProjectionDispatcher,
-        channel.instance_id
-      )
-
-    knowledge_options = transaction_evidence_options(channel, ctx, outcome)
-
-    knowledge_options =
-      case knowledge_dispatch do
-        {epoch, dispatched_at_ms} ->
-          [epoch: epoch, dispatched_at_ms: dispatched_at_ms] ++ knowledge_options
-
-        nil ->
-          knowledge_options
-      end
-
-    ctx = SiblingLast.mark(ctx, outcome, channel, knowledge_options)
-
-    _knowledge_result =
-      ProviderKnowledge.record_attempt(
-        channel,
-        ctx,
-        outcome.fact,
-        qualification,
-        knowledge_options
-      )
-
-    ctx =
-      ShadowAgreement.observe(
-        ctx,
-        channel,
-        outcome,
-        qualification,
-        knowledge_options
-      )
-
-    ctx = %{
-      ctx
-      | attempt_observation:
-          LearningDecision.observe(
-            ctx.attempt_observation,
-            outcome.fact,
-            qualification
-          )
-    }
-
-    ctx = commit_attempt_context(ctx, channel, identity.upstream_instance_id, outcome)
-    ctx = %{ctx | terminal_attempt_projection: projection}
-    :ok = ClaimAudit.census(outcome, ctx, channel)
-
-    handle_owner_outcome(outcome, channel, rest_channels, ctx, caller_guard, decision)
+    {RequestContext.hold_lease(ctx, outcome.result), outcome, knowledge_dispatch}
   end
 
-  # A shared circuit ignores request timeouts, because one says only that a provider was slower
-  # than this attempt's share of one request's budget. A timed-out attempt asks for a probe
-  # instead, whose own fixed budget decides whether the provider answers.
-  defp request_probe(fact, %{breaker_effect: :failure}, channel)
-       when is_struct(fact, AttemptTerminal.Deadline) or
-              (is_struct(fact, AttemptTerminal.TransportFailure) and fact.reason == :timeout),
-       do: ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
+  defp observe_attempt(outcome, channel, ctx) do
+    ending = ExecutionEnding.from_fact(outcome.fact)
+    {reason, _latency_ms} = owner_error(outcome)
 
-  defp request_probe(_fact, _projection, _channel), do: :ok
+    {:attempted, ending, fact_certainty(outcome.fact),
+     match?(%AttemptTerminal.TransportFailure{reason: :timeout}, outcome.fact),
+     outcome.projection.fallback_eligible not in [nil, false],
+     policy_dispatched_error(ctx) != nil, RequestContext.channel_identity(channel),
+     attempt_route(channel), error_report(reason)}
+  end
+
+  defp attempt_route(%Channel{instance_id: id, transport: transport}) when is_binary(id),
+    do: {:some, {id, transport}}
+
+  defp attempt_route(%Channel{}), do: :none
+
+  defp qualified({:retry, error}), do: {:qualified, :retry, error_report(error)}
+  defp qualified({disposition, _value}), do: {:qualified, disposition}
+
+  # An error as the machine classifies it: a typed error's category, integer code and the
+  # constraint its resolution claims, or a bare reason.
+  defp error_report(%JError{category: category, code: code, resolution: resolution}),
+    do: {:typed, category, error_code(code), constraint_claim(resolution)}
+
+  defp error_report(reason) when is_atom(reason), do: {:untyped, reason}
+  defp error_report(_reason), do: :opaque
+
+  defp error_code(code) when is_integer(code), do: {:some, code}
+  defp error_code(_code), do: :none
+
+  defp constraint_claim(%{constraint_claim: claim}), do: {:some, claim}
+  defp constraint_claim(_resolution), do: :none
+
+  defp evidence_options({epoch, dispatched_at_ms}),
+    do: [epoch: epoch, dispatched_at_ms: dispatched_at_ms]
+
+  defp evidence_options(nil), do: []
 
   defp transaction_evidence_options(_channel, %{method: "eth_sendRawTransaction"}, _outcome),
     do: []
@@ -1277,75 +1452,23 @@ defmodule Lasso.RPC.RequestPipeline do
   defp build_transport_task(channel, prepared_request, timeout_ms, _opts),
     do: build_transport_task(channel, prepared_request, timeout_ms)
 
-  defp handle_activation_failure(channel, instance_id, rest_channels, ctx, caller_guard) do
-    envelope =
-      ExecutionEnvelope.release_dispatch(ctx.execution_envelope, instance_id, channel.transport)
-
-    ctx =
-      ctx
-      |> Map.put(:execution_envelope, envelope)
-      |> Map.put(:terminal_reason, :breaker_receipt_stale)
-      |> RequestContext.increment_retries()
-
-    attempt_channels(rest_channels, ctx, [], caller_guard)
-  end
-
   defp abandon_unclaimed(%AdmissionReceipt{kind: :half_open} = receipt),
     do: CircuitBreaker.abandon_unclaimed(receipt, self())
 
   defp abandon_unclaimed(%AdmissionReceipt{}), do: :ok
 
-  defp handle_dispatch_rejection(rest_channels, ctx, :duplicate_dispatch, caller_guard),
-    do: attempt_channels(rest_channels, ctx, [], caller_guard)
+  defp report_breaker_rejection(channel, ctx, reason)
+       when reason in [:circuit_open, :half_open_busy],
+       do: log_circuit_open(channel, ctx)
 
-  defp handle_dispatch_rejection(
-         _rest_channels,
-         ctx,
-         :dispatch_budget_exhausted,
-         _caller_guard
-       ) do
-    ctx = %{ctx | terminal_reason: :dispatch_budget_exhausted}
-
-    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
-  end
-
-  defp handle_dispatch_rejection(_rest_channels, ctx, reason, _caller_guard),
-    do: finalize_bounded_error(%{ctx | terminal_reason: reason}, reason)
-
-  defp handle_breaker_rejection(channel, rest_channels, ctx, reason, caller_guard)
-       when reason in [:circuit_open, :half_open_busy] do
-    handle_circuit_open(channel, rest_channels, ctx, caller_guard)
-  end
-
-  defp handle_breaker_rejection(
-         channel,
-         rest_channels,
-         ctx,
-         :admission_timeout,
-         caller_guard
-       ) do
+  defp report_breaker_rejection(channel, ctx, :admission_timeout) do
     Logger.warning("Circuit breaker admission timeout",
       channel: Channel.to_string(channel),
       request_id: ctx.request_id
     )
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      %{ctx | terminal_reason: :breaker_admission_timeout},
-      [],
-      caller_guard
-    )
   end
 
-  defp handle_breaker_rejection(
-         channel,
-         rest_channels,
-         ctx,
-         :admission_unavailable,
-         caller_guard
-       ) do
+  defp report_breaker_rejection(channel, ctx, :admission_unavailable) do
     Logger.warning("Circuit breaker admission unavailable",
       channel: Channel.to_string(channel),
       request_id: ctx.request_id
@@ -1356,19 +1479,10 @@ defmodule Lasso.RPC.RequestPipeline do
       provider_id: channel.provider_id,
       transport: channel.transport
     })
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      %{ctx | terminal_reason: :breaker_unavailable},
-      [],
-      caller_guard
-    )
   end
 
   defp attempt_identity(channel, instance_id, ctx, receipt) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     AttemptIdentity.new_runtime(%{
       request_id: ctx.request_id,
@@ -1391,108 +1505,29 @@ defmodule Lasso.RPC.RequestPipeline do
     })
   end
 
-  defp commit_attempt_context(ctx, channel, instance_id, outcome) do
-    if match?(%AttemptTerminal.Response{kind: :success}, outcome.fact),
-      do: CredentialHealth.observe_success(instance_id)
-
-    certainty = strongest_certainty(ctx.request_dispatch_certainty, fact_certainty(outcome.fact))
-
-    envelope =
-      cond do
-        authoritative_not_dispatched?(outcome.fact) ->
-          ExecutionEnvelope.release_dispatch(
-            ctx.execution_envelope,
-            instance_id,
-            channel.transport
-          )
-
-        ctx.method == "eth_sendRawTransaction" and
-            match?(
-              %AttemptTerminal.Response{kind: :application_error, error_code: -32_601},
-              outcome.fact
-            ) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
-
-        ctx.execution_envelope.execution_safety == :raw_transaction_broadcast and
-          ctx.execution_envelope.classified_by == :registry and
-            match?(
-              %AttemptTerminal.Response{kind: :application_error, error_category: :quota},
-              outcome.fact
-            ) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
-
-        pruned_state_refusal?(ctx, outcome) ->
-          ExecutionEnvelope.exclude_refused_dispatch(ctx.execution_envelope)
-
-        true ->
-          ctx.execution_envelope
-      end
-
+  # The attempt that answers for the request if it ends now, with its qualified projection.
+  defp commit_attempt_context(ctx, channel, outcome, projection) do
     ctx = RequestContext.record_terminal_attempt(ctx, channel, outcome.fact)
-
-    ctx =
-      if possible_broadcast?(ctx, outcome),
-        do: RequestContext.record_possible_broadcast(ctx, channel),
-        else: ctx
-
-    ctx = record_budget_outcome(ctx, channel, outcome)
-
-    %{
-      ctx
-      | execution_envelope: envelope,
-        terminal_attempt_projection: outcome.projection,
-        request_dispatch_certainty: certainty,
-        terminal_reason: nil
-    }
+    %{ctx | terminal_attempt_projection: projection}
   end
 
-  # A signed-transaction send with no recognized answer may have broadcast the
-  # transaction: an unclassified rejection, an invalid response, a timeout or a
-  # dispatched transport failure. A refusal or a recognized rejection did not.
-  defp possible_broadcast?(%{method: "eth_sendRawTransaction"}, %{fact: fact} = outcome) do
-    not authoritative_not_dispatched?(fact) and
-      not match?(%AttemptTerminal.Response{kind: :success}, fact) and
-      not match?(%AttemptTerminal.Response{error_code: -32_601}, fact) and
-      case owner_error(outcome) do
-        {%JError{} = error, _latency_ms} -> TransactionOutcome.reason(error) == :other
-        _ -> true
-      end
-  end
-
-  defp possible_broadcast?(_ctx, _outcome), do: false
-
-  defp record_budget_outcome(ctx, _channel, %{result: {:ok, _result, _latency}}), do: ctx
-
-  defp record_budget_outcome(ctx, channel, outcome) do
+  defp rejection(outcome) do
     case owner_error(outcome) do
-      {%JError{data: %{reason: :upstream_request_budget_exhausted, retry_after_ms: delay}}, _} ->
-        refusal = %{
-          provider_id: channel.provider_id,
-          transport: channel.transport,
-          reason: :upstream_request_budget_exhausted,
-          retry_after_ms: delay
-        }
-
-        retry_at = System.monotonic_time(:millisecond) + delay
-
-        %{
-          ctx
-          | budget_refusals: ctx.budget_refusals ++ [refusal],
-            budget_retry_at_ms: min(ctx.budget_retry_at_ms || retry_at, retry_at)
-        }
-
-      _ ->
-        %{ctx | non_budget_attempts: ctx.non_budget_attempts + 1}
+      {%JError{} = error, _latency_ms} -> {:some, TransactionOutcome.reason(error)}
+      _ -> :none
     end
   end
 
-  # A recognized pruned-state answer to a read of a past block executed nothing
-  # and names why, so the read walks past full nodes to an archive within the
-  # admission cap. History reads keep spending the budget.
-  defp pruned_state_refusal?(ctx, outcome) do
-    ctx.execution_envelope.execution_safety == :replay_safe and
-      historical_state_read?(ctx) and
-      Lasso.RPC.ProviderKnowledge.Constraint.pruned_state?(outcome)
+  defp observe_refusal(%{result: {:ok, _result, _latency}}, _ctx), do: :answered
+
+  defp observe_refusal(outcome, ctx) do
+    case owner_error(outcome) do
+      {%JError{data: %{reason: :upstream_request_budget_exhausted, retry_after_ms: delay}}, _} ->
+        {:refused, delay, RequestContext.elapsed_ms(ctx)}
+
+      _ ->
+        :other
+    end
   end
 
   # A block hash names a block that already exists. Any other selector counts
@@ -1516,38 +1551,23 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp qualify_response(_outcome, ctx, _channel), do: {{:continue, nil}, ctx}
 
-  defp handle_owner_outcome(outcome, channel, rest_channels, ctx, caller_guard, decision) do
-    head =
-      if MissingBlock.candidate?(ctx, outcome),
-        do: MissingBlock.capture(ctx, channel, rest_channels)
+  defp claim_peer?(ctx), do: match?(%ClaimAudit.State{status: :peer}, ctx.claim_audit)
 
-    ctx = MissingBlock.observe(ctx, channel, outcome, head)
-    do_handle_owner_outcome(outcome, channel, rest_channels, ctx, caller_guard, decision, head)
-  end
+  defp caller_open?(caller_guard),
+    do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
+
+  defp observe_translation({:capability_refusal, error}),
+    do: {:capability_refusal, error_report(error)}
+
+  defp observe_translation({:ok, _range_error}), do: :range_limit
+  defp observe_translation(:not_range_limit), do: :not_range_limit
 
   # A send that may not run again ends indeterminate once its attempt may have
   # reached the upstream: a sync send that timed out, or any ambiguous failure of
   # a send classified only by its signed bytes.
-  defp do_handle_owner_outcome(
-         %{fact: fact} = outcome,
-         channel,
-         _rest,
-         ctx,
-         _guard,
-         _decision,
-         _head
-       )
-       when (ctx.execution_envelope.classified_by == :signed_bytes and
-               (is_struct(fact, AttemptTerminal.InvalidResponse) or
-                  (is_struct(fact, AttemptTerminal.Response) and
-                     fact.kind == :application_error and fact.error_category == :ambiguous) or
-                  ((is_struct(fact, AttemptTerminal.Deadline) or
-                      is_struct(fact, AttemptTerminal.TransportFailure)) and
-                     fact.dispatch_certainty != :not_dispatched))) or
-              (ctx.method == "eth_sendRawTransactionSync" and
-                 (is_struct(fact, AttemptTerminal.Deadline) or
-                    (is_struct(fact, AttemptTerminal.TransportFailure) and fact.reason == :timeout)) and
-                 fact.dispatch_certainty != :not_dispatched) do
+  defp follow_attempt(:indeterminate_send, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: outcome, channel: channel} = attempt
+
     error =
       TransactionConfirmation.indeterminate_dispatch_error(
         channel.provider_id,
@@ -1560,282 +1580,104 @@ defmodule Lasso.RPC.RequestPipeline do
     handle_owner_terminal(outcome, channel, ctx, error)
   end
 
-  defp do_handle_owner_outcome(
-         %{fact: %AttemptTerminal.Response{kind: :application_error, error_code: -32_601}} =
-           outcome,
-         channel,
-         _rest,
-         %{execution_envelope: %{classified_by: source}} = ctx,
-         caller_guard,
-         _decision,
-         _head
-       )
-       when source == :default do
-    handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
+  defp follow_attempt(:method_unavailable, %{attempt: attempt, ctx: ctx, guard: caller_guard}),
+    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, nil, caller_guard)
+
+  defp follow_attempt(:success_rejected, %{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{result: {:ok, result, _io_ms}}, decision: {:error, error}} = attempt
+
+    ctx = RequestContext.release_lease(ctx, result, :head_policy_rejected)
+    finalize_error(error, ctx)
   end
 
-  defp do_handle_owner_outcome(
-         %{fact: %AttemptTerminal.Response{kind: :success} = fact, result: {:ok, result, _io_ms}},
-         channel,
-         rest_channels,
-         ctx,
-         caller_guard,
-         decision,
-         head
-       ) do
-    case decision do
-      {:error, error} ->
-        Success.release_capacity(result, :head_policy_rejected)
-        finalize_error(error, RequestContext.record_channel_success(ctx, channel))
-
-      {:ok, result} ->
-        require_open? =
-          ctx.head_policy || ctx.null_recovery ||
-            match?(%ClaimAudit.State{status: :peer}, ctx.claim_audit)
-
-        case if(require_open?, do: request_open(ctx, caller_guard), else: :ok) do
-          :ok ->
-            serve_success(result, fact, channel, rest_channels, ctx, caller_guard, head)
-
-          {:error, :caller_abandoned} ->
-            Success.release_capacity(result, :caller_abandoned)
-            finalize_caller_abandoned(RequestContext.record_channel_success(ctx, channel))
-
-          {:error, :deadline_exhausted} ->
-            Success.release_capacity(result, :deadline_exhausted)
-
-            finalize_bounded_error(
-              RequestContext.record_channel_success(ctx, channel),
-              :deadline_exhausted
-            )
-        end
-
-      {:retry, error} ->
-        Success.release_capacity(result, :head_policy_rejected)
-
-        ctx =
-          ctx
-          |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-          |> RequestContext.record_channel_attempt(channel, error)
-          |> RequestContext.increment_retries()
-
-        if match?(%ClaimAudit.State{status: :peer}, ctx.claim_audit) do
-          :ok = ClaimAudit.decision(ctx, :peer_policy_rejected)
-          finalize_error(error, ctx)
-        else
-          attempt_channels(rest_channels, ctx, [], caller_guard)
-        end
-    end
-  end
-
-  defp do_handle_owner_outcome(
-         outcome,
-         channel,
-         _rest_channels,
-         %{null_recovery: %NullRecovery.State{}} = ctx,
-         caller_guard,
-         {:continue, nil},
-         _head
-       ) do
-    {reason, _latency_ms} = owner_error(outcome)
-
-    # Recovery keeps its original-null terminal. Explain why the alternate's
-    # request-fault claim cannot spend a second exploratory send.
-    if ClaimAudit.mode(channel.profile) == :on and
-         ClaimAudit.assess(outcome, ctx) == :eligible_claim do
-      :ok = ClaimAudit.decision(ctx, :extra_send_spent)
-    end
+  defp follow_attempt({:serve, :caller_abandoned}, %{attempt: attempt, ctx: ctx}) do
+    %{decision: {:ok, result}} = attempt
 
     ctx
-    |> record_owner_failure(channel, outcome.fact, reason)
-    |> return_original_null(:alternate_failed, caller_guard)
+    |> RequestContext.release_lease(result, :caller_abandoned)
+    |> finalize_caller_abandoned()
   end
 
-  defp do_handle_owner_outcome(
-         outcome,
-         channel,
-         _rest_channels,
-         %{claim_audit: %ClaimAudit.State{status: :peer}} = ctx,
-         _caller_guard,
-         {:continue, nil},
-         _head
-       ) do
+  defp follow_attempt(:peer_policy_rejected, walk) do
+    {error, ctx} = policy_rejected(walk)
+    :ok = ClaimAudit.decision(ctx, :peer_policy_rejected)
+    finalize_error(error, ctx)
+  end
+
+  defp follow_attempt(:policy_retry, walk) do
+    {_error, ctx} = policy_rejected(walk)
+    next(%{walk | ctx: ctx, source: walk.rest, passed_over: []})
+  end
+
+  defp follow_attempt(:peer_inconclusive, %{attempt: attempt, ctx: ctx}) do
     :ok = ClaimAudit.decision(ctx, :peer_inconclusive)
-    handle_owner_terminal(outcome, channel, ctx)
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
   end
 
-  defp do_handle_owner_outcome(
-         outcome,
-         channel,
-         rest_channels,
-         ctx,
-         caller_guard,
-         {:continue, nil},
-         _head
-       ),
-       do: ordinary_owner_error(outcome, channel, rest_channels, ctx, caller_guard)
-
-  defp ordinary_owner_error(outcome, channel, rest_channels, ctx, caller_guard) do
-    rest_channels = order_siblings(rest_channels, ctx)
-    {reason, _latency_ms} = owner_error(outcome)
-    profile = channel.profile
-    mode = ClaimAudit.mode(profile)
-    eligibility = if mode == :on, do: ClaimAudit.assess(outcome, ctx), else: :disabled
-
-    translation =
-      LogRangeLimit.translate(ctx.method, reason,
-        params: ctx.params,
-        context: %{profile: channel.profile, chain_id: ctx.chain_id},
-        capabilities: channel.provider_capabilities,
-        provider_id: channel.provider_id,
-        transport: channel.transport
-      )
-
-    case {translation, eligibility} do
-      {{:capability_refusal, error}, _eligibility} ->
-        handle_owner_fallback(
-          %{outcome | result: {:error, error}},
-          channel,
-          rest_channels,
-          ctx,
-          caller_guard
-        )
-
-      {_translation, :eligible_claim} ->
-        begin_claim_audit(outcome, channel, rest_channels, ctx, caller_guard)
-
-      {{:ok, range_error}, _eligibility} ->
-        if LogRangeLimit.upstream_limit?(reason) do
-          ctx = %{
-            ctx
-            | log_range_error: LogRangeLimit.keep_advice(ctx.log_range_error, range_error)
-          }
-
-          handle_owner_fallback(
-            outcome,
-            channel,
-            rest_channels,
-            ctx,
-            caller_guard,
-            :log_range_limit
-          )
-        else
-          handle_owner_terminal(outcome, channel, ctx, range_error)
-        end
-
-      {:not_range_limit, _eligibility} ->
-        if outcome.projection.fallback_eligible do
-          handle_owner_fallback(outcome, channel, rest_channels, ctx, caller_guard)
-        else
-          handle_owner_terminal(outcome, channel, ctx)
-        end
-    end
+  defp follow_attempt(:range_terminal, %{attempt: attempt, ctx: ctx}) do
+    {:ok, range_error} = attempt.translation
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, range_error)
   end
 
-  defp begin_claim_audit(outcome, channel, rest_channels, ctx, caller_guard) do
-    {reason, _latency_ms} = owner_error(outcome)
+  defp follow_attempt(:terminal, %{attempt: attempt, ctx: ctx}),
+    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
 
-    cond do
-      ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
-        :ok = ClaimAudit.decision(ctx, :dispatch_budget_denied)
-        handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
+  defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact, result: {:ok, result, _io_ms}}, decision: {:retry, error}} = attempt
 
-      ExecutionEnvelope.remaining_ms(ctx.execution_envelope) < 25 ->
-        :ok = ClaimAudit.decision(ctx, :deadline_denied)
-        handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
-
-      true ->
-        case pop_candidate(rest_channels, ctx) do
-          {%Channel{} = peer, remaining, ctx} ->
-            case ClaimAudit.start(ctx, outcome, channel, caller_guard) do
-              {:ok, ctx} ->
-                ctx =
-                  ctx
-                  |> record_owner_failure(channel, outcome.fact, reason)
-                  |> RequestContext.increment_retries()
-
-                :ok = ClaimAudit.decision(ctx, :proposed)
-                attempt_channels({peer, remaining}, ctx, [], caller_guard)
-
-              {:error, :extra_send_spent} ->
-                handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
-            end
-
-          {nil, _remaining, ctx} ->
-            :ok = ClaimAudit.decision(ctx, :no_peer)
-            handle_owner_terminal(outcome, channel, ctx, nil, caller_guard)
-        end
-    end
+    {error,
+     ctx
+     |> RequestContext.release_lease(result, :head_policy_rejected)
+     |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
+     |> last_attempt_error(attempt.channel, error)}
   end
 
-  defp handle_owner_fallback(
-         outcome,
-         channel,
-         rest_channels,
-         ctx,
-         caller_guard,
-         exhaustion_category \\ nil
-       ) do
+  defp fall_back(kind, %{attempt: attempt, ctx: ctx} = walk) do
+    rest = walk.rest
+    {%{outcome: outcome, channel: channel} = attempt, ctx} = fallback_attempt(kind, attempt, ctx)
     {reason, _latency_ms} = owner_error(outcome)
-    next_channels = maybe_exclude_provider_for_method_not_found(rest_channels, channel, reason)
+    next_channels = maybe_exclude_provider_for_method_not_found(rest, channel, reason)
 
     case pop_candidate(next_channels, ctx) do
       {%Channel{} = next_channel, remaining, ctx} ->
-        ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
-
-        ctx =
-          ctx
-          |> RequestContext.increment_retries()
-          |> RequestContext.track_error_category(extract_error_category(reason))
-
-        attempt_channels({next_channel, remaining}, ctx, [], caller_guard)
+        ctx = note_failure(ctx, channel, outcome.fact, reason)
+        next(%{walk | ctx: ctx, source: {next_channel, remaining}, passed_over: []})
 
       {nil, _remaining, ctx} ->
-        handle_exhausted_owner_fallback(
-          outcome,
-          channel,
-          ctx,
-          caller_guard,
-          reason,
-          exhaustion_category
-        )
+        walk(:fallback_none, %{walk | ctx: ctx, attempt: attempt})
     end
   end
 
-  defp handle_exhausted_owner_fallback(
-         outcome,
-         channel,
-         ctx,
-         caller_guard,
-         reason,
-         exhaustion_category
-       ) do
-    cond do
-      ctx.execution_envelope.execution_safety == :replay_safe and
-          ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit ->
-        ctx =
-          ctx
-          |> record_owner_failure(channel, outcome.fact, reason, exhaustion_category)
-          |> last_deadline_as_timeout(outcome, channel)
+  defp fallback_attempt(
+         :capability_refusal,
+         %{outcome: outcome, translation: {:capability_refusal, error}} = attempt,
+         ctx
+       ),
+       do: {%{attempt | outcome: %{outcome | result: {:error, error}}}, ctx}
 
-        handle_dispatch_rejection([], ctx, :dispatch_budget_exhausted, caller_guard)
+  defp fallback_attempt(:range_limit, %{translation: {:ok, range_error}} = attempt, ctx),
+    do:
+      {attempt,
+       %{ctx | log_range_error: LogRangeLimit.keep_advice(ctx.log_range_error, range_error)}}
 
-      match?(%AttemptTerminal.PredispatchFailure{}, outcome.fact) ->
-        attempt_channels([], ctx, [], caller_guard)
+  defp fallback_attempt(:plain, attempt, ctx), do: {attempt, ctx}
 
-      mixed_method_not_found?(ctx, reason) ->
-        ctx = record_owner_failure(ctx, channel, outcome.fact, reason, exhaustion_category)
-        attempt_channels([], ctx, [], caller_guard)
-
-      true ->
-        handle_owner_terminal(
-          outcome,
-          channel,
-          %{ctx | terminal_reason: :providers_exhausted},
-          ctx.log_range_error
-        )
-    end
+  defp fallback_recorded(:recorded, ctx, %{outcome: outcome} = attempt) do
+    {reason, _latency_ms} = owner_error(outcome)
+    note_failure(ctx, attempt.channel, outcome.fact, reason)
   end
+
+  defp fallback_recorded(:unrecorded, ctx, _attempt), do: ctx
+
+  defp fallback_ended(:exhaust_dispatch, %{attempt: attempt, ctx: ctx}) do
+    ctx = last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
+    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+  end
+
+  defp fallback_ended(:walk_on, walk), do: next(%{walk | source: [], passed_over: []})
+
+  defp fallback_ended(:terminal, %{attempt: attempt, ctx: ctx}),
+    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, ctx.log_range_error)
 
   # The owner reports an attempt's cutoff as an atom. At the dispatch limit the last attempt's
   # error becomes the answer, so it is the timeout error a lone route answers with. An attempt
@@ -1853,7 +1695,7 @@ defmodule Lasso.RPC.RequestPipeline do
          caller_guard \\ :unchecked
        ) do
     {reason, _latency_ms} = owner_error(outcome)
-    ctx = record_owner_failure(ctx, channel, outcome.fact, reason)
+    ctx = note_failure(ctx, channel, outcome.fact, reason)
     ctx = record_public_response_attempt(ctx, outcome.fact)
     ctx = RequestContext.set_executed_channel(ctx, channel)
     finalize_error(terminal_error || owner_terminal_error(outcome, channel), ctx, caller_guard)
@@ -1864,53 +1706,52 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp record_public_response_attempt(ctx, _fact), do: ctx
 
-  defp owner_error(%{result: {:error, reason, _io_ms}, fact: fact}),
-    do: {reason, fact_latency_ms(fact)}
-
-  defp owner_error(%{result: {:error, reason}, fact: fact}), do: {reason, fact_latency_ms(fact)}
-
-  defp owner_error(%{result: other, fact: fact}),
-    do: {{:unexpected_attempt_result, result_kind(other)}, fact_latency_ms(fact)}
-
-  defp owner_terminal_error(
-         %{projection: %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate}},
-         channel
-       ),
-       do: TransactionConfirmation.indeterminate_dispatch_error(channel.provider_id)
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.Deadline{}}, channel) do
-    JError.new(-32_007, "Request timeout",
-      provider_id: channel.provider_id,
-      category: :timeout,
-      retriable?: true,
-      breaker_penalty?: true
-    )
-  end
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.Cancelled{}}, channel) do
-    JError.new(-32_000, "Request cancelled",
-      provider_id: channel.provider_id,
-      category: :cancelled,
-      retriable?: false,
-      breaker_penalty?: false
-    )
-  end
-
-  defp owner_terminal_error(%{fact: %AttemptTerminal.InvalidResponse{}}, channel) do
-    JError.new(-32_000, "Invalid upstream response",
-      provider_id: channel.provider_id,
-      category: :provider_error,
-      retriable?: true,
-      breaker_penalty?: true
-    )
-  end
+  defp owner_error(%{result: result, fact: fact}),
+    do: Ending.owner_error(result, fact_latency_ms(fact))
 
   defp owner_terminal_error(outcome, channel) do
-    {reason, _latency_ms} = owner_error(outcome)
-    JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
+    unsafe? =
+      match?(
+        %{recommended_action: :finish_unsafe_indeterminate},
+        Map.get(outcome, :projection)
+      )
+
+    case ErrorChoice.owner_terminal(unsafe?, ExecutionEnding.from_fact(Map.get(outcome, :fact))) do
+      :indeterminate_dispatch ->
+        TransactionConfirmation.indeterminate_dispatch_error(channel.provider_id)
+
+      :attempt_timeout ->
+        JError.new(-32_007, "Request timeout",
+          provider_id: channel.provider_id,
+          category: :timeout,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      :cancelled ->
+        JError.new(-32_000, "Request cancelled",
+          provider_id: channel.provider_id,
+          category: :cancelled,
+          retriable?: false,
+          breaker_penalty?: false
+        )
+
+      :invalid_response ->
+        JError.new(-32_000, "Invalid upstream response",
+          provider_id: channel.provider_id,
+          category: :provider_error,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      :from_reason ->
+        {reason, _latency_ms} = owner_error(outcome)
+        JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
+    end
   end
 
-  defp record_owner_failure(ctx, channel, fact, reason, exhaustion_category \\ nil) do
+  # The machine records the failed attempt; the shell observes it and keeps its error.
+  defp note_failure(ctx, channel, fact, reason) do
     observe_upstream_capacity(channel, fact, reason)
 
     if authoritative_not_dispatched?(fact) do
@@ -1920,9 +1761,16 @@ defmodule Lasso.RPC.RequestPipeline do
 
       ctx
       |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-      |> RequestContext.record_channel_attempt(channel, reason, exhaustion_category)
+      |> last_attempt_error(channel, reason)
     end
   end
+
+  defp last_attempt_error(ctx, channel, reason),
+    do: %{
+      ctx
+      | last_attempt_error:
+          JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
+    }
 
   defp maybe_observe_credential_failure(ctx, channel, %JError{
          category: category,
@@ -1968,170 +1816,25 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp observe_upstream_capacity(_channel, _fact, _error), do: :ok
 
-  defp fact_latency_ms(%AttemptTerminal.Response{io_duration_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.InvalidResponse{io_duration_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.PredispatchFailure{elapsed_us: us}), do: us / 1_000
+  defp fact_latency_ms(fact), do: fact |> ExecutionEnding.from_fact() |> Ending.latency_ms()
 
-  defp fact_latency_ms(%AttemptTerminal.TransportFailure{io_duration_us: us})
-       when is_integer(us),
-       do: us / 1_000
-
-  defp fact_latency_ms(%AttemptTerminal.Deadline{censoring_boundary_us: us}), do: us / 1_000
-  defp fact_latency_ms(%AttemptTerminal.Cancelled{censoring_boundary_us: us}), do: us / 1_000
-  defp fact_latency_ms(_fact), do: 0
-
-  defp authoritative_not_dispatched?(%AttemptTerminal.PredispatchFailure{}), do: true
-
-  defp authoritative_not_dispatched?(%{dispatch_certainty: :not_dispatched}),
-    do: true
-
-  defp authoritative_not_dispatched?(_fact), do: false
+  defp authoritative_not_dispatched?(fact),
+    do: fact |> ExecutionEnding.from_fact() |> Ending.authoritative_not_dispatched?()
 
   defp fact_certainty(%AttemptTerminal.PredispatchFailure{}), do: :not_dispatched
   defp fact_certainty(%AttemptTerminal.Response{}), do: :dispatched
   defp fact_certainty(%AttemptTerminal.InvalidResponse{}), do: :dispatched
   defp fact_certainty(%{dispatch_certainty: certainty}), do: certainty
 
-  defp strongest_certainty(left, right) do
-    rank = %{not_dispatched: 0, indeterminate: 1, dispatched: 2}
-    if rank[right] > rank[left], do: right, else: left
-  end
-
-  defp result_kind({:ok, _value}), do: :success
-  defp result_kind({:ok, _value, _latency}), do: :success
-  defp result_kind({:error, _reason}), do: :error
-  defp result_kind({:error, _reason, _latency}), do: :error
-  defp result_kind(_other), do: :unknown
-
   @spec handle_success(any(), number(), Channel.t(), RequestContext.t()) :: result()
-  defp serve_success(
-         result,
-         fact,
-         channel,
-         _rest_channels,
-         %{null_recovery: %NullRecovery.State{} = state} = ctx,
-         caller_guard,
-         _head
-       ) do
-    if Success.null_result?(result) do
-      Success.release_capacity(result, :null_recovery_alternate_null)
+  defp cap_recovery_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
+       when is_integer(cap),
+       do: %{cursor | deadline_us: min(cap, deadline_us)}
 
-      ctx
-      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-      |> RequestContext.record_channel_success(channel)
-      |> return_original_null(:alternate_null, caller_guard)
-    else
-      Capacity.release(state.original, :null_recovery_replaced)
-      :ok = NullRecovery.decision(ctx, :replaced)
-      handle_success(result, fact_latency_ms(fact), channel, %{ctx | null_recovery: nil})
-    end
-  end
+  defp cap_recovery_cursor(%CandidateCursor{} = cursor, deadline_us),
+    do: %{cursor | deadline_us: deadline_us}
 
-  defp serve_success(result, fact, channel, rest_channels, ctx, caller_guard, head) do
-    case NullRecovery.assess(ctx, channel, result, head) do
-      :ordinary ->
-        handle_success(result, fact_latency_ms(fact), channel, ctx)
-
-      {:declined, reason} ->
-        decline_missing(result, fact, channel, ctx, caller_guard, reason)
-
-      {:recover, _, _} = assessment ->
-        recover_missing(result, fact, channel, rest_channels, ctx, caller_guard, assessment)
-    end
-  end
-
-  defp recover_missing(
-         result,
-         fact,
-         channel,
-         cursor,
-         ctx,
-         caller_guard,
-         {:recover, height, routes}
-       ) do
-    case NullRecovery.denial(ctx.execution_envelope) do
-      nil ->
-        ctx = %{
-          ctx
-          | execution_envelope: NullRecovery.reserve(ctx.execution_envelope),
-            null_recovery: %NullRecovery.State{
-              height: height,
-              original: result,
-              original_channel: channel,
-              original_fact: ctx.terminal_attempt_fact,
-              caller_guard: caller_guard
-            }
-        }
-
-        cursor = cap_recovery_cursor(cursor, ctx.execution_envelope)
-        ctx = record_missing_attempt(ctx, channel, fact, result)
-
-        case alternate(cursor, ctx, routes) do
-          {%Channel{} = alternate, _rest, ctx} ->
-            :ok = NullRecovery.decision(ctx, :proposed)
-
-            attempt_channels(
-              {alternate, []},
-              RequestContext.increment_retries(ctx),
-              [],
-              caller_guard
-            )
-
-          {nil, _rest, ctx} ->
-            return_original_null(ctx, :alternate_unavailable, caller_guard)
-        end
-
-      reason ->
-        decline_missing(result, fact, channel, ctx, caller_guard, reason)
-    end
-  end
-
-  defp cap_recovery_cursor(%CandidateCursor{} = cursor, envelope) do
-    envelope = ExecutionEnvelope.cap_deadline(envelope, cursor.deadline_us)
-    %{cursor | deadline_us: envelope.deadline_us}
-  end
-
-  defp cap_recovery_cursor(cursor, _envelope), do: cursor
-
-  defp decline_missing(result, fact, channel, ctx, caller_guard, reason) do
-    :ok = NullRecovery.decision(ctx, reason)
-    finish_missing_response(result, fact, channel, ctx, caller_guard)
-  end
-
-  defp record_missing_attempt(ctx, channel, fact, %JError{} = error),
-    do: record_owner_failure(ctx, channel, fact, error)
-
-  defp record_missing_attempt(ctx, channel, fact, %Success{}),
-    do:
-      ctx
-      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-      |> RequestContext.record_channel_success(channel)
-
-  defp finish_missing_response(result, fact, channel, ctx, caller_guard) do
-    case request_open(ctx, caller_guard) do
-      :ok ->
-        case result do
-          %JError{} = error ->
-            ctx =
-              ctx
-              |> record_owner_failure(channel, fact, error)
-              |> record_public_response_attempt(fact)
-              |> RequestContext.set_executed_channel(channel)
-
-            finalize_error(error, ctx, caller_guard)
-
-          %Success{} ->
-            handle_success(result, fact_latency_ms(fact), channel, ctx)
-        end
-
-      {:error, reason} ->
-        Capacity.release(result, reason)
-
-        if reason == :caller_abandoned,
-          do: finalize_caller_abandoned(ctx),
-          else: finalize_bounded_error(ctx, reason)
-    end
-  end
+  defp cap_recovery_cursor(cursor, _deadline_us), do: cursor
 
   defp alternate(cursor, ctx, routes) do
     case pop_candidate(cursor, ctx) do
@@ -2145,27 +1848,16 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp return_original_null(%{null_recovery: state} = ctx, decision, caller_guard) do
+  defp return_original(decision, %{ctx: %{null_recovery: original} = ctx} = walk) do
     :ok = NullRecovery.decision(ctx, decision)
     ctx = ctx |> retire_last_error(:null_recovery_discarded) |> Map.put(:null_recovery, nil)
-
-    if ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?() do
-      ctx =
-        ctx
-        |> RequestContext.set_executed_channel(state.original_channel)
-        |> Map.put(:effective_profile, state.original_channel.profile)
-        |> RequestContext.mark_upstream_end()
-        |> Map.put(:public_response_attempt, state.original_fact)
-
-      case state.original do
-        %Success{} = original -> {:ok, original, RequestContext.record_success(ctx, original)}
-        %JError{} = original -> finalize_error(original, ctx)
-      end
-    else
-      Capacity.release(state.original, :caller_abandoned)
-      finalize_caller_abandoned(ctx)
-    end
+    walk({:original_held, caller_open?(walk.guard)}, %{walk | ctx: ctx, original: original})
   end
+
+  defp explain_alternate_failure(:explained, ctx),
+    do: :ok = ClaimAudit.decision(ctx, :extra_send_spent)
+
+  defp explain_alternate_failure(:unexplained, _ctx), do: :ok
 
   defp handle_success(result, io_ms, channel, ctx) do
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
@@ -2176,32 +1868,12 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx =
       ctx
       |> RequestContext.add_upstream_latency(io_ms)
-      |> RequestContext.record_channel_success(channel)
       |> RequestContext.set_executed_channel(channel)
       |> RequestContext.mark_upstream_end()
       |> RequestContext.record_success(result)
       |> Map.put(:public_response_attempt, ctx.terminal_attempt_fact)
 
     {:ok, result, ctx}
-  end
-
-  @spec handle_circuit_open(
-          Channel.t(),
-          candidates(),
-          RequestContext.t(),
-          ExecutionScope.CallerGuard.t() | nil
-        ) :: result()
-  defp handle_circuit_open(channel, rest_channels, ctx, caller_guard) do
-    log_circuit_open(channel, ctx)
-
-    ctx = RequestContext.increment_retries(ctx)
-
-    attempt_channels(
-      rest_channels,
-      %{ctx | terminal_reason: :circuit_open},
-      [],
-      caller_guard
-    )
   end
 
   defp log_circuit_open(channel, %{request_id: request_id}) do
@@ -2220,8 +1892,8 @@ defmodule Lasso.RPC.RequestPipeline do
       chain_id: ctx.chain_id,
       method: ctx.method,
       request_id: ctx.request_id,
-      attempts: length(ctx.attempted_channels),
-      terminal_reason: ctx.terminal_reason
+      attempts: length(ctx.request.attempted_channels),
+      terminal_reason: RequestContext.terminal_reason(ctx)
     )
   end
 
@@ -2242,189 +1914,181 @@ defmodule Lasso.RPC.RequestPipeline do
         ) ::
           result()
   defp handle_no_channels(ctx, reason, candidates) do
-    profile =
-      ctx.routing_profile ||
-        if(ctx.opts, do: ctx.opts.profile, else: ProfileValidator.default_profile())
-
-    retry_after_ms =
-      if reason == :no_eligible_providers,
-        do:
-          calculate_min_recovery_time(profile, ctx.chain_id, ctx.opts && ctx.opts.transport, ctx)
-
-    {message, data} = build_exhaustion_error_message(ctx.method, retry_after_ms, ctx.chain_id)
-
-    message =
-      case reason do
-        :archive_required ->
-          "No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it."
-
-        :transport_unavailable ->
-          "No eligible upstream for #{ctx.method}: no remaining provider supports the requested transport."
-
-        _ ->
-          message
-      end
+    {message, data} =
+      reason
+      |> ErrorChoice.no_candidates()
+      |> no_candidates_message(ctx, fn ->
+        min_recovery_time(ctx.opts && ctx.opts.transport, ctx)
+      end)
 
     data =
-      Map.merge(data, %{reason: reason, upstream_attempts: ctx.execution_envelope.dispatch_count})
+      Map.merge(data, %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count})
 
     jerr =
       JError.new(-32_000, message,
         category: :provider_error,
-        retriable?:
-          reason not in [
-            :archive_required,
-            :transport_unavailable,
-            :no_providers_configured,
-            :providers_excluded
-          ],
+        retriable?: ErrorChoice.no_candidates_retriable?(reason),
         breaker_penalty?: false,
         data: data
       )
 
     Exhaustion.record(ctx, candidates, reason)
 
-    finalize_profile_exhaustion(%{ctx | terminal_reason: :no_candidates}, jerr)
+    finalize_profile_exhaustion(RequestContext.put_terminal_reason(ctx, :no_candidates), jerr)
   end
 
+  defp no_candidates_message(:archive_required, ctx, _wait),
+    do:
+      {"No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it.",
+       %{}}
+
+  defp no_candidates_message(:transport_unavailable, ctx, _wait),
+    do:
+      {"No eligible upstream for #{ctx.method}: no remaining provider supports the requested transport.",
+       %{}}
+
+  defp no_candidates_message({:exhausted, wait?}, ctx, wait) do
+    wait_ms = if wait?, do: wait.()
+    exhaustion_message(ErrorChoice.recovery_wait(wait_ms), wait_ms, ctx)
+  end
+
+  defp exhaustion_message({:retry_after, wait_ms, seconds}, _wait_ms, ctx) do
+    message =
+      "No available channels for method: #{ctx.method}. All circuits open, retry after #{seconds}s"
+
+    {message, %{retry_after_ms: wait_ms}}
+  end
+
+  defp exhaustion_message(:invalid, wait_ms, ctx) do
+    Logger.warning("Invalid recovery time: #{inspect(wait_ms)}", chain_id: ctx.chain_id)
+    exhaustion_message(:unknown, wait_ms, ctx)
+  end
+
+  defp exhaustion_message(:unknown, _wait_ms, ctx),
+    do: {"No available channels for method: #{ctx.method}. All circuit breakers are open.", %{}}
+
+  defp end_with(ctx, reason),
+    do: RequestContext.update_request(ctx, &Request.end_with(&1, reason))
+
   defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
-    ctx = %{ctx | terminal_reason: ctx.terminal_reason || :providers_exhausted}
+    ctx = end_with(ctx, :providers_exhausted)
 
     terminal_error =
-      if ctx.execution_envelope.dispatch_count >= ctx.execution_envelope.dispatch_limit and
-           ctx.execution_envelope.execution_safety == :replay_safe,
-         do: elem(exhaustion_error(ctx), 1),
-         else: ctx.log_range_error || policy_dispatched_error(ctx) || terminal_error
+      render_error(ErrorChoice.profile_exhaustion(errors(ctx)), ctx, terminal_error)
 
-    {terminal_error, ctx} = method_not_found_terminal(terminal_error, ctx)
+    {terminal_error, adopt?} =
+      case ErrorChoice.method_rejection(errors(ctx), held_category(terminal_error)) do
+        {:keep, adopt?} -> {terminal_error, adopt?}
+        {:answer, choice, adopt?} -> {render_error(choice, ctx, terminal_error), adopt?}
+      end
+
+    ctx = if adopt?, do: RequestContext.adopt_terminal_response(ctx), else: ctx
 
     finalize_error(terminal_error, ctx)
   end
 
   defp policy_dispatched_error(%{
-         routing_capture: {:ok, _, %{route: %{}}},
-         execution_envelope: %{execution_safety: :raw_transaction_broadcast},
-         last_attempt_error: %JError{} = error
-       }),
+         routing_capture: capture,
+         request: %{budget: %{execution_safety: safety}},
+         last_attempt_error: error
+       }) do
+    if Ending.policy_dispatched_error?(
+         match?({:ok, _, %{route: %{}}}, capture),
+         safety,
+         match?(%JError{}, error)
+       ),
        do: error
+  end
 
   defp policy_dispatched_error(_ctx), do: nil
 
-  # The caller learns the method is unsupported only when every upstream the request reached
-  # said so and the context still holds the latest rejection whole. That rejection is then
-  # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
-  # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
-  # diagnostic summary, never becomes the answer.
-  defp method_not_found_terminal(%JError{category: :provider_error} = generic, ctx) do
-    if rejection_is_answer?(ctx),
-      do: {ctx.last_attempt_error, RequestContext.adopt_terminal_response(ctx)},
-      else: {generic, ctx}
+  defp retire_last_error(%{last_attempt_error: error} = ctx, reason) do
+    held? = ClaimAudit.holds_original?(ctx, error) or NullRecovery.holds_original?(ctx, error)
+
+    case Request.retirement(
+           captured_route(ctx),
+           broadcast_safety(ctx),
+           typed(error),
+           reason,
+           held?
+         ) do
+      :keep ->
+        ctx
+
+      :summarize ->
+        %{ctx | last_attempt_error: JError.summary(error)}
+
+      :discard ->
+        %{
+          RequestContext.release_lease(ctx, error, reason)
+          | last_attempt_error: JError.summary(error)
+        }
+    end
   end
 
-  defp method_not_found_terminal(%JError{category: :method_not_found} = rejection, ctx) do
-    if rejection_is_answer?(ctx),
-      do: {rejection, RequestContext.adopt_terminal_response(ctx)},
-      else: {elem(exhaustion_error(ctx), 1), ctx}
-  end
+  defp captured_route(%{routing_capture: {:ok, _, %{route: %{}}}}), do: :captured
+  defp captured_route(_ctx), do: :uncaptured
 
-  defp method_not_found_terminal(terminal_error, ctx), do: {terminal_error, ctx}
+  defp broadcast_safety(%{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}}),
+    do: :broadcast
 
-  defp rejection_is_answer?(%RequestContext{
-         last_attempt_error: %JError{category: :method_not_found},
-         terminal_attempt_fact: %AttemptTerminal.Response{},
-         attempted_channels: [_ | _] = attempts
-       }),
-       do: Enum.all?(attempts, &(&1.category == :method_not_found))
+  defp broadcast_safety(_ctx), do: :other
 
-  defp rejection_is_answer?(_ctx), do: false
-
-  defp mixed_method_not_found?(%RequestContext{attempted_channels: attempts}, %JError{
-         category: :method_not_found
-       }),
-       do: Enum.any?(attempts, &(&1.category != :method_not_found))
-
-  defp mixed_method_not_found?(_ctx, _reason), do: false
-
-  defp retire_last_error(
-         %{
-           routing_capture: {:ok, _, %{route: %{}}},
-           execution_envelope: %{execution_safety: :raw_transaction_broadcast},
-           last_attempt_error: %JError{}
-         } = ctx,
-         :retry_started
-       ),
-       do: ctx
-
-  defp retire_last_error(%{last_attempt_error: %JError{} = error} = ctx, reason) do
-    retired =
-      if ClaimAudit.holds_original?(ctx, error) or NullRecovery.holds_original?(ctx, error),
-        do: JError.summary(error),
-        else: Capacity.discard(error, reason)
-
-    %{ctx | last_attempt_error: retired}
-  end
-
-  defp retire_last_error(ctx, _reason), do: ctx
+  defp typed(%JError{}), do: :typed
+  defp typed(_error), do: :untyped
 
   @spec finalize_error(JError.t(), RequestContext.t()) :: result()
   defp finalize_error(jerr, ctx, caller_guard \\ :unchecked) do
     caller_guard =
-      case {caller_guard, ctx.claim_audit} do
-        {:unchecked, %ClaimAudit.State{status: status, caller_guard: guard}}
-        when status in [:pending, :peer] ->
-          guard
-
-        _ ->
-          caller_guard
+      case Request.finish_guard(given_guard(caller_guard), audit_status(ctx.claim_audit)) do
+        :audit -> ctx.claim_audit.caller_guard
+        :given -> caller_guard
       end
 
+    guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
+
     openness =
-      cond do
-        caller_guard == :unchecked ->
-          :ok
-
-        ctx.terminal_reason == :caller_abandoned or jerr.category == :cancelled ->
-          {:error, :caller_abandoned}
-
-        true ->
-          request_open(ctx, caller_guard)
+      case Request.error_openness(guard_state, RequestContext.terminal_reason(ctx), jerr.category) do
+        :ask -> close(request_openness(ctx, caller_guard))
+        openness -> openness
       end
 
     case openness do
-      :ok ->
+      :render ->
         finalize_selected_error(jerr, ctx)
 
-      {:error, :caller_abandoned} ->
+      {:close, :caller_abandoned} ->
         finalize_selected_error(caller_abandoned_error(), %{
-          ctx
-          | terminal_reason: :caller_abandoned,
-            public_response_attempt: nil
+          RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+          | public_response_attempt: nil
         })
 
-      {:error, :deadline_exhausted} ->
-        finalize_selected_error(exhaustion_advice(ctx, bounded_error(:deadline_exhausted)), %{
-          ctx
-          | terminal_reason: :deadline_exhausted,
-            public_response_attempt: nil
+      {:close, :deadline_exhausted} ->
+        finalize_selected_error(advised_error(ctx, {:bounded, :deadline_exhausted}, nil), %{
+          RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
+          | public_response_attempt: nil
         })
     end
   end
+
+  defp given_guard(:unchecked), do: :unchecked
+  defp given_guard(_guard), do: :given
+
+  defp audit_status(%ClaimAudit.State{status: status}), do: status
+  defp audit_status(_audit), do: :none
 
   defp finalize_selected_error(jerr, ctx) do
     {ctx, jerr} = ClaimAudit.finish_failure(ctx, jerr)
 
     jerr =
-      if ctx.terminal_reason == :deadline_exhausted and jerr.category != :cancelled,
-        do: exhaustion_advice(ctx, jerr),
+      if Request.deadline_advice?(RequestContext.terminal_reason(ctx), jerr.category),
+        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
         else: jerr
 
     previous = ctx.last_attempt_error
 
-    if Capacity.lease(previous) != Capacity.lease(jerr),
-      do: Capacity.release(previous, :translated_or_replaced)
-
     ctx = %{
-      ctx
+      RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
       | last_attempt_error:
           if(match?(%JError{}, previous), do: JError.summary(previous), else: previous)
     }
@@ -2438,12 +2102,15 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp finalize_caller_abandoned(%{null_recovery: %NullRecovery.State{} = state} = ctx) do
-    Capacity.release(state.original, :caller_abandoned)
+    ctx = RequestContext.release_lease(ctx, state.original, :caller_abandoned)
     finalize_caller_abandoned(%{ctx | null_recovery: nil})
   end
 
   defp finalize_caller_abandoned(ctx) do
-    finalize_error(caller_abandoned_error(), %{ctx | terminal_reason: :caller_abandoned})
+    finalize_error(
+      caller_abandoned_error(),
+      RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+    )
   end
 
   defp caller_abandoned_error do
@@ -2454,12 +2121,22 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
+  defp close(:ok), do: :render
+  defp close(closed), do: {:close, closed}
+
+  defp request_openness(ctx, caller_guard) do
+    case request_open(ctx, caller_guard) do
+      :ok -> :ok
+      {:error, closed} -> closed
+    end
+  end
+
   defp request_open(ctx, caller_guard) do
     cond do
       not ExecutionScope.caller_alive?(caller_guard) or RequestOwner.shutdown_requested?() ->
         {:error, :caller_abandoned}
 
-      System.monotonic_time(:microsecond) >= ctx.execution_envelope.deadline_us ->
+      System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) ->
         {:error, :deadline_exhausted}
 
       true ->
@@ -2472,32 +2149,132 @@ defmodule Lasso.RPC.RequestPipeline do
   defp caller_guard_options(%ExecutionScope.CallerGuard{} = caller_guard),
     do: [caller_guard: caller_guard]
 
-  # The alternate's deadline sits inside the request's, so the original null is
-  # still returned on time.
-  defp finalize_bounded_error(%{null_recovery: %NullRecovery.State{} = state} = ctx, _reason),
-    do: return_original_null(ctx, :alternate_failed, state.caller_guard)
-
   defp finalize_bounded_error(ctx, reason) do
     if is_nil(ctx.selected_provider) and is_nil(ctx.selection_start) do
       Exhaustion.log_failure(ctx, [], reason)
     end
 
-    finalize_error(exhaustion_advice(ctx, bounded_error(reason)), %{ctx | terminal_reason: reason})
+    finalize_error(
+      advised_error(ctx, {:bounded, reason}, nil),
+      RequestContext.put_terminal_reason(ctx, reason)
+    )
   end
 
-  defp bounded_error(reason) do
-    bounded_errors = %{
-      deadline_exhausted: {"Request deadline exhausted", :timeout},
-      dispatch_budget_exhausted: {"Request dispatch budget exhausted", :provider_error},
-      candidate_budget_exhausted: {
-        "Candidate admission budget exhausted",
-        :local_capacity_rejection
-      }
+  # The caller learns the method is unsupported only when every upstream the request reached
+  # said so and the context still holds the latest rejection whole. That rejection is then
+  # delivered as the upstream's own response, replacing Lasso's generic exhaustion error. A
+  # rejection mixed with any other outcome, or one a later pre-dispatch failure reduced to a
+  # diagnostic summary, never becomes the answer. The choice is `LassoCore.ErrorChoice`'s.
+  defp errors(%RequestContext{request: %{budget: budget, attempted_channels: attempts}} = ctx) do
+    %{
+      budget_only?: match?(%{request: %{budget_refusals: [_ | _], non_budget_attempts: 0}}, ctx),
+      dispatch_spent?:
+        budget.execution_safety == :replay_safe and budget.dispatch_count >= budget.dispatch_limit,
+      dispatch_count: budget.dispatch_count,
+      head_policy_error: held_category(head_policy_error(ctx)),
+      last_attempt_error: held_category(ctx.last_attempt_error),
+      last_attempt: last_attempt(attempts),
+      log_range_advice?: match?(%{method: "eth_getLogs", log_range_error: %JError{}}, ctx),
+      log_range_error?: present(ctx.log_range_error) != :none,
+      policy_dispatched?: not is_nil(policy_dispatched_error(ctx)),
+      terminal_response?: match?(%{terminal_attempt_fact: %AttemptTerminal.Response{}}, ctx),
+      attempts: attempts
     }
+  end
 
-    {message, category} = Map.fetch!(bounded_errors, reason)
+  defp last_attempt([]), do: :none
 
-    code = if category == :local_capacity_rejection, do: -32_005, else: -32_000
+  defp last_attempt(attempts) do
+    %{category: category, code: code} = List.last(attempts)
+    {:some, {present(code), present(category)}}
+  end
+
+  defp mixed_method_not_found?(%RequestContext{request: %{attempted_channels: attempts}}, reason),
+    do: ErrorChoice.mixed_method_not_found?(attempts, error_category(reason))
+
+  defp mixed_method_not_found?(_ctx, _reason), do: false
+
+  defp head_policy_error(%{head_policy: %{last_error: %JError{} = error}}), do: error
+  defp head_policy_error(_ctx), do: nil
+
+  defp held_category(%JError{category: category}), do: {:some, category}
+  defp held_category(_error), do: :none
+
+  defp error_category(%JError{category: category}), do: category
+  defp error_category(_reason), do: nil
+
+  # An attempt that recorded no code or category, as nil or false, takes the default.
+  defp present(value) when value in [nil, false], do: :none
+  defp present(value), do: {:some, value}
+
+  defp advised_error(ctx, choice, given),
+    do: render_error(ErrorChoice.advice(errors(ctx), choice), ctx, given)
+
+  defp dispatch_exhaustion_error(ctx),
+    do: render_error(ErrorChoice.dispatch_exhaustion(errors(ctx)), ctx, nil)
+
+  defp render_error({:replaced, made, answer}, ctx, given) do
+    render_error(made, ctx, given)
+    render_error(answer, ctx, given)
+  end
+
+  defp render_error({:held, :head_policy, retry}, ctx, _given),
+    do: retry_flag(head_policy_error(ctx), retry)
+
+  defp render_error({:held, :last_attempt, retry}, ctx, _given),
+    do: retry_flag(ctx.last_attempt_error, retry)
+
+  defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
+  defp render_error({:held, :given, _retry}, _ctx, given), do: given
+  defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
+
+  defp render_error(:budget_exhausted, ctx, _given) do
+    JError.new(-32_005, "Upstream request budget exhausted",
+      category: :local_capacity_rejection,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{
+        reason: :upstream_request_budget_exhausted,
+        retry_after_ms: max(1, ctx.request.budget_retry_at_ms - RequestContext.elapsed_ms(ctx))
+      }
+    )
+  end
+
+  defp render_error({:last_attempt_summary, code, category}, ctx, _given) do
+    %{channel: channel} = List.last(ctx.request.attempted_channels)
+
+    JError.new(option_value(code, -32_000), "Request dispatch budget exhausted",
+      provider_id: channel.provider_id,
+      transport: channel.transport,
+      category: option_value(category, :provider_error),
+      retriable?: false
+    )
+  end
+
+  defp render_error({:no_upstream_completed, reason}, ctx, _given) do
+    JError.new(-32_000, "No available upstream completed the request within the routing policy",
+      category: :provider_error,
+      retriable?: true,
+      breaker_penalty?: false,
+      data: %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count}
+    )
+  end
+
+  defp retry_flag(error, :as_is), do: error
+  defp retry_flag(error, :not_retriable), do: %{error | retriable?: false}
+
+  defp option_value({:some, value}, _default), do: value
+  defp option_value(:none, default), do: default
+
+  defp bounded_error(reason) do
+    {code, category} = ErrorChoice.bounded(reason)
+
+    message =
+      case reason do
+        :deadline_exhausted -> "Request deadline exhausted"
+        :dispatch_budget_exhausted -> "Request dispatch budget exhausted"
+        :candidate_budget_exhausted -> "Candidate admission budget exhausted"
+      end
 
     JError.new(code, message,
       category: category,
@@ -2506,43 +2283,9 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp exhaustion_advice(
-         %RequestContext{method: "eth_getLogs", log_range_error: %JError{} = error},
-         _fallback
-       ),
-       do: error
-
-  defp exhaustion_advice(_ctx, fallback), do: fallback
-
-  defp dispatch_exhaustion_error(ctx),
-    do: exhaustion_advice(ctx, ordinary_dispatch_exhaustion_error(ctx))
-
-  defp ordinary_dispatch_exhaustion_error(%{head_policy: %{last_error: %JError{} = error}}),
-    do: %{error | retriable?: false}
-
-  defp ordinary_dispatch_exhaustion_error(
-         %RequestContext{last_attempt_error: %JError{} = error} = ctx
-       ) do
-    if error.category == :method_not_found and not rejection_is_answer?(ctx),
-      do: bounded_error(:dispatch_budget_exhausted),
-      else: %{error | retriable?: false}
-  end
-
-  defp ordinary_dispatch_exhaustion_error(%RequestContext{attempted_channels: [_ | _] = attempts}) do
-    %{channel: channel, category: category, code: code} = List.last(attempts)
-
-    JError.new(code || -32_000, "Request dispatch budget exhausted",
-      provider_id: channel.provider_id,
-      transport: channel.transport,
-      category: category || :provider_error,
-      retriable?: false
-    )
-  end
-
-  defp ordinary_dispatch_exhaustion_error(_ctx), do: bounded_error(:dispatch_budget_exhausted)
-
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
+    ctx = RequestContext.finish_leases(ctx, value)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
     request_terminal = build_request_terminal(status, value, ctx)
@@ -2561,7 +2304,7 @@ defmodule Lasso.RPC.RequestPipeline do
         request_terminal,
         ctx.method,
         request_projection_route(ctx),
-        ctx.retries,
+        ctx.request.retries,
         ctx.opts.request_origin,
         ctx.account_id,
         %{
@@ -2582,14 +2325,16 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp selector_cell(%RequestContext{opts: %{request_origin: :client} = opts} = ctx) do
     strategy = if is_binary(opts.provider_override), do: :override, else: opts.strategy
-    {RequestAnalysis.selector_class(ctx.method, ctx.block_facts), strategy}
+    {Analysis.selector_class(ctx.method, ctx.block_facts), strategy}
   end
 
   defp selector_cell(_ctx), do: nil
 
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 
-  defp request_projection_route(%RequestContext{attempted_channels: attempted_channels}) do
+  defp request_projection_route(%RequestContext{
+         request: %{attempted_channels: attempted_channels}
+       }) do
     case List.last(attempted_channels) do
       %{channel: %{} = route} -> route
       _other -> nil
@@ -2598,106 +2343,83 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc "Materializes the single request terminal from the final public outcome."
   @spec build_request_terminal(:ok | :error, term(), RequestContext.t()) :: RequestTerminal.t()
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{
-          terminal_attempt_projection: %ExecutionProjector{
-            recommended_action: :finish_unsafe_indeterminate
-          }
-        } = ctx
-      ) do
-    RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx))
-  end
-
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{terminal_attempt_fact: %AttemptTerminal.Cancelled{reason: reason}} = ctx
+  def build_request_terminal(status, value, ctx) do
+    ending =
+      ErrorChoice.request_ending(
+        status,
+        match?(
+          %RequestContext{
+            terminal_attempt_projection: %{
+              recommended_action: :finish_unsafe_indeterminate
+            }
+          },
+          ctx
+        ),
+        cancelled_reason(ctx),
+        match?(%RequestContext{request: %{terminal_reason: :caller_abandoned}}, ctx),
+        match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),
+        terminal_value(value, ctx),
+        match?(%{head_policy: %{mode: "global"}}, ctx)
       )
-      when reason in [:caller_abandoned, :owner_shutdown] do
-    RequestTerminal.CallerAbandonment.new(
-      request_terminal_attrs(ctx),
-      ctx.request_dispatch_certainty
-    )
+
+    case ending do
+      :unsafe_indeterminate_exhaustion ->
+        RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx))
+
+      :caller_abandonment ->
+        RequestTerminal.CallerAbandonment.new(
+          request_terminal_attrs(ctx),
+          ctx.request.request_dispatch_certainty
+        )
+
+      :upstream_response ->
+        build_upstream_request_terminal(ctx, ctx.public_response_attempt)
+
+      :deadline ->
+        RequestTerminal.Deadline.new(
+          request_terminal_attrs(ctx),
+          ctx.request.request_dispatch_certainty
+        )
+
+      {:local_failure, reason} ->
+        RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), reason)
+
+      {:local_success, reason} ->
+        RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), reason)
+
+      :ordinary_exhaustion ->
+        RequestTerminal.OrdinaryExhaustion.new(
+          request_terminal_attrs(ctx),
+          final_exhaustion_reason(ctx)
+        )
+    end
   end
 
-  def build_request_terminal(
-        _status,
-        _value,
-        %RequestContext{terminal_reason: :caller_abandoned} = ctx
-      ) do
-    RequestTerminal.CallerAbandonment.new(
-      request_terminal_attrs(ctx),
-      ctx.request_dispatch_certainty
-    )
-  end
+  defp cancelled_reason(%RequestContext{
+         terminal_attempt_fact: %AttemptTerminal.Cancelled{} = fact
+       }),
+       do: {:some, fact.reason}
 
-  def build_request_terminal(
-        :ok,
-        _value,
-        %RequestContext{
-          public_response_attempt: %AttemptTerminal.Response{} = attempt
-        } = ctx
-      ) do
-    build_upstream_request_terminal(ctx, attempt)
-  end
+  defp cancelled_reason(_ctx), do: :none
 
-  def build_request_terminal(
-        :error,
-        _value,
-        %RequestContext{
-          public_response_attempt: %AttemptTerminal.Response{} = attempt
-        } = ctx
-      ) do
-    build_upstream_request_terminal(ctx, attempt)
-  end
+  # A timeout ends the request as a deadline only when the context is a request context; any
+  # other error value ends as exhaustion.
+  defp terminal_value(%JError{category: :timeout}, %RequestContext{}),
+    do: {:some, {:timeout, false}}
 
-  def build_request_terminal(
-        :error,
-        %JError{category: :timeout},
-        %RequestContext{} = ctx
-      ) do
-    RequestTerminal.Deadline.new(request_terminal_attrs(ctx), ctx.request_dispatch_certainty)
-  end
+  defp terminal_value(%JError{category: :timeout}, _ctx), do: {:some, {:error, false}}
 
-  def build_request_terminal(:error, %JError{category: :invalid_params}, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :invalid_request)
-  end
+  defp terminal_value(%JError{category: category, data: data}, _ctx),
+    do: {:some, {category, match?(%{policy: "global"}, data)}}
 
-  def build_request_terminal(:error, %JError{category: :local_capacity_rejection}, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :capacity)
-  end
-
-  def build_request_terminal(
-        :error,
-        %JError{category: :block_not_available, data: %{policy: "global"}},
-        ctx
-      ) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :block_publication)
-  end
-
-  def build_request_terminal(:ok, _value, %{head_policy: %{mode: "global"}} = ctx) do
-    RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), :published_block)
-  end
-
-  def build_request_terminal(:error, %JError{}, ctx) do
-    RequestTerminal.OrdinaryExhaustion.new(
-      request_terminal_attrs(ctx),
-      final_exhaustion_reason(ctx)
-    )
-  end
-
-  def build_request_terminal(_status, _value, ctx) do
-    RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), :internal)
-  end
+  defp terminal_value(_value, _ctx), do: :none
 
   defp build_upstream_request_terminal(ctx, attempt) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     RequestTerminal.UpstreamResponse.new_runtime(
       attempt,
-      request_elapsed_us(envelope),
+      request_elapsed_us(ctx),
       envelope.candidate_admission_count,
       envelope.dispatch_count,
       nil
@@ -2705,7 +2427,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp request_terminal_attrs(ctx) do
-    envelope = ctx.execution_envelope
+    envelope = ctx.request.budget
 
     [
       request_id: ctx.request_id,
@@ -2716,22 +2438,22 @@ defmodule Lasso.RPC.RequestPipeline do
       classified_by: envelope.classified_by,
       routing_intent: Atom.to_string(ctx.opts.strategy),
       workload_key: request_workload_key(ctx),
-      elapsed_us: request_elapsed_us(envelope),
+      elapsed_us: request_elapsed_us(ctx),
       candidate_admission_count: envelope.candidate_admission_count,
       dispatch_count: envelope.dispatch_count,
       observed_at: nil
     ]
   end
 
-  defp request_elapsed_us(envelope) do
-    max(System.monotonic_time(:microsecond) - envelope.started_at_us, 0)
+  defp request_elapsed_us(ctx) do
+    max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
   end
 
-  defp final_exhaustion_reason(%RequestContext{terminal_reason: reason})
+  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
        when reason in [:candidate_budget_exhausted, :dispatch_budget_exhausted],
        do: reason
 
-  defp final_exhaustion_reason(%RequestContext{terminal_reason: reason})
+  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
        when reason in [:admission_unavailable | @admission_causes],
        do: :admission_unavailable
 
@@ -2740,7 +2462,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # The precise reason no upstream attempt completed, for telemetry and routing decisions; the
   # request terminal keeps its coarse class.
   defp exhaustion_cause(%RequestTerminal.OrdinaryExhaustion{}, %RequestContext{} = ctx),
-    do: ctx.terminal_reason || :providers_exhausted
+    do: RequestContext.terminal_reason(ctx) || :providers_exhausted
 
   defp exhaustion_cause(_request_terminal, _ctx), do: nil
 
@@ -2829,8 +2551,8 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  defp prepare_request(%RequestContext{execution_envelope: envelope}, rpc_request) do
-    PreparedRequest.new(rpc_request, "lasso-" <> envelope.execution_nonce)
+  defp prepare_request(%{budget: budget}, rpc_request) do
+    PreparedRequest.new(rpc_request, "lasso-" <> budget.execution_nonce)
   end
 
   defp finalize_prepare_error(reason, ctx) do
@@ -2841,7 +2563,7 @@ defmodule Lasso.RPC.RequestPipeline do
         data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
       )
 
-    finalize_error(error, %{ctx | terminal_reason: :invalid_request})
+    finalize_error(error, RequestContext.put_terminal_reason(ctx, :invalid_request))
   end
 
   @spec get_provider_channels(String.t(), atom() | nil, integer(), term()) :: [Channel.t()]
@@ -2857,29 +2579,8 @@ defmodule Lasso.RPC.RequestPipeline do
     :exit, reason -> {:error, reason}
   end
 
-  @spec build_exhaustion_error_message(method(), non_neg_integer() | nil, chain_id()) ::
-          {String.t(), map()}
-  defp build_exhaustion_error_message(method, nil, _chain_id) do
-    {"No available channels for method: #{method}. All circuit breakers are open.", %{}}
-  end
-
-  defp build_exhaustion_error_message(method, ms, _chain_id) when is_integer(ms) and ms > 0 do
-    seconds = div(ms, 1000)
-
-    message =
-      "No available channels for method: #{method}. All circuits open, retry after #{seconds}s"
-
-    {message, %{retry_after_ms: ms}}
-  end
-
-  defp build_exhaustion_error_message(method, retry_after_ms, chain_id) do
-    Logger.warning("Invalid recovery time: #{inspect(retry_after_ms)}", chain_id: chain_id)
-    {"No available channels for method: #{method}. All circuit breakers are open.", %{}}
-  end
-
-  @spec calculate_min_recovery_time(String.t(), chain_id(), atom() | nil, RequestContext.t()) ::
-          non_neg_integer() | nil
-  defp calculate_min_recovery_time(_profile, _chain_id, transport_filter, ctx) do
+  @spec min_recovery_time(atom() | nil, RequestContext.t()) :: non_neg_integer() | nil
+  defp min_recovery_time(transport_filter, ctx) do
     transport = transport_filter || :both
 
     {:ok, min_time} =
@@ -2890,11 +2591,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
     min_time
   end
-
-  @spec extract_error_category(any()) :: atom()
-  defp extract_error_category(%JError{category: category}), do: category || :unknown
-  defp extract_error_category(:circuit_open), do: :circuit_open
-  defp extract_error_category(_), do: :unknown
 
   @spec maybe_exclude_provider_for_method_not_found(candidates(), Channel.t(), any()) ::
           candidates()

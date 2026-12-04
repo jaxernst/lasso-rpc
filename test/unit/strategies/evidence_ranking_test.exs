@@ -126,33 +126,6 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
              )
   end
 
-  test "relative latency weights are scale invariant and have no absolute floor" do
-    weights_ms = BalancedFast.relative_weights([10.0, 20.0, 40.0], 2.0)
-    weights_scaled = BalancedFast.relative_weights([100.0, 200.0, 400.0], 2.0)
-
-    Enum.zip(weights_ms, weights_scaled)
-    |> Enum.each(fn {left, right} -> assert_in_delta left, right, 1.0e-12 end)
-
-    assert weights_ms == [1.0, 0.25, 0.0625]
-  end
-
-  test "exponential-race permutation follows the requested relative weights" do
-    :rand.seed(:exsss, {41, 42, 43})
-
-    first_counts =
-      Enum.reduce(1..30_000, %{fast: 0, slow: 0}, fn _, counts ->
-        first =
-          BalancedFast.weighted_permutation(fast: 1.0, slow: 0.5)
-          |> hd()
-
-        Map.update!(counts, first, &(&1 + 1))
-      end)
-
-    fast_share = first_counts.fast / 30_000
-    assert fast_share > 0.65
-    assert fast_share < 0.685
-  end
-
   test "balanced fast ranks a faster unreliable route behind a reliable one" do
     channels = channels(["unreliable", "reliable"])
 

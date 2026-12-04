@@ -14,7 +14,7 @@ defmodule Lasso.Harness.HistoricalRetentionTest do
   test "a 300-block-old state read reaches the archive behind three pruned full nodes, then tries it first; block and log reads stay on the full nodes" do
     fleets =
       for name <- ["full-a", "full-b", "full-c", "archive"],
-          do: Fleet.start!(self(), "#{name}-#{System.unique_integer([:positive])}")
+          do: Fleet.start!(self(), "#{name}-#{Lasso.Test.Harness.Unique.integer()}")
 
     [full_a | _] = fleets
     {full_nodes, [archive]} = Enum.split(fleets, 3)

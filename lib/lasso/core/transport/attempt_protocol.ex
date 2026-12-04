@@ -1,7 +1,7 @@
 defmodule Lasso.Core.Transport.AttemptProtocol do
   @moduledoc false
 
-  alias Lasso.Core.Support.ErrorResolution
+  alias LassoCore.Attempt.Report
 
   @dispatch_context_key :lasso_attempt_dispatch_context
   @deadline_key :lasso_attempt_deadline_us
@@ -101,26 +101,6 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
     end
   end
 
-  @doc "Projects the gate snapshot into canonical dispatch observations."
-  @spec gate_observations([map()], map()) :: [map()]
-  def gate_observations(observations, snapshot) do
-    observations =
-      if snapshot.certainty in [:indeterminate, :dispatched] and
-           is_integer(snapshot.started_at_us) and
-           not Enum.any?(observations, &(&1.kind == :send_started)) do
-        [%{id: -1, kind: :send_started, event_us: snapshot.started_at_us} | observations]
-      else
-        observations
-      end
-
-    if snapshot.certainty == :dispatched and is_integer(snapshot.confirmed_at_us) and
-         not Enum.any?(observations, &(&1.kind == :send_confirmed)) do
-      [%{id: -2, kind: :send_confirmed, event_us: snapshot.confirmed_at_us} | observations]
-    else
-      observations
-    end
-  end
-
   @spec context() :: context() | nil
   def context, do: Process.get(@dispatch_context_key)
 
@@ -152,7 +132,10 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
 
   @spec predispatch_failure(context() | nil, atom()) :: :ok
   def predispatch_failure(context, reason) when is_atom(reason) do
-    observe(context, :predispatch_failure, %{reason: predispatch_reason(reason), elapsed_us: 0})
+    observe(context, :predispatch_failure, %{
+      reason: Report.predispatch_reason(reason),
+      elapsed_us: 0
+    })
   end
 
   @spec terminal(context() | nil, atom(), map()) :: :ok
@@ -161,23 +144,15 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   end
 
   @spec terminal_at(context() | nil, atom(), map(), integer()) :: :ok
-  def terminal_at(
-        context,
-        :transport_failure,
-        %{certainty: :not_dispatched, reason: reason} = fields,
-        event_us
-      )
-      when is_integer(event_us) do
-    observe_at(context, :predispatch_failure, event_us, %{
-      reason: transport_predispatch_reason(reason),
-      elapsed_us: Map.get(fields, :elapsed_us, 0)
-    })
-  end
-
   def terminal_at(context, kind, fields, event_us)
       when kind in @terminal_kinds and is_map(fields) and is_integer(event_us) do
-    observe_at(context, kind, event_us, normalize_terminal(kind, fields))
+    {kind, fields} = Report.terminal(kind, reported(kind, fields))
+    observe_at(context, kind, event_us, fields)
   end
+
+  # A transport failure names its reason; one without raises, as the reporter always has.
+  defp reported(:transport_failure, fields), do: Map.update!(fields, :reason, & &1)
+  defp reported(_kind, fields), do: fields
 
   @spec observe(context() | nil, atom(), map()) :: :ok | {:error, send_start_error()}
   def observe(context, kind, fields),
@@ -206,14 +181,7 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   end
 
   def observe_at(context, :transport_failure, event_us, %{certainty: certainty} = fields) do
-    shared_certainty =
-      case certainty do
-        :not_dispatched -> :not_dispatched
-        :dispatched -> :dispatched
-        :indeterminate -> :ambiguous
-      end
-
-    _result = record_dispatch_state(context, shared_certainty, event_us)
+    _result = record_dispatch_state(context, Report.signal(certainty), event_us)
     deliver_terminal(context, :transport_failure, event_us, fields)
   end
 
@@ -221,15 +189,9 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
     do: deliver_observation(context, kind, event_us, fields)
 
   defp deliver_terminal(%Context{}, kind, event_us, fields) do
-    candidate = build_context_observation(kind, event_us, fields)
-
-    case Process.get(@terminal_candidate_key) do
-      nil -> Process.put(@terminal_candidate_key, {:candidate, candidate})
-      {:candidate, ^candidate} -> :ok
-      {:candidate, first} -> Process.put(@terminal_candidate_key, {:conflict, first})
-      {:conflict, _first} -> :ok
-    end
-
+    candidate = Report.observation(kind, event_us, fields)
+    held = Process.get(@terminal_candidate_key, :none)
+    Process.put(@terminal_candidate_key, Report.pair(held, candidate))
     :ok
   end
 
@@ -239,43 +201,11 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
 
   defp deliver_observation(%Context{}, _kind, _event_us, _fields), do: :ok
 
-  defp build_context_observation(kind, event_us, fields) do
-    build_observation(context_observation_id(kind), kind, event_us, fields)
-  end
-
-  defp build_observation(id, kind, event_us, fields) do
-    fields
-    |> Map.take([
-      :certainty,
-      :reason,
-      :response_kind,
-      :error_code,
-      :error_category,
-      :retry_after_ms,
-      :io_duration_us,
-      :elapsed_us,
-      :censoring_boundary_us
-    ])
-    |> Map.merge(%{
-      id: id,
-      kind: kind,
-      event_us: event_us
-    })
-  end
-
-  defp context_observation_id(:predispatch_failure), do: -10
-  defp context_observation_id(:response), do: -11
-  defp context_observation_id(:invalid_response), do: -12
-  defp context_observation_id(:transport_failure), do: -13
-
   defp validate_send_start(nil, _event_us), do: :ok
 
   defp validate_send_start(%Context{owner: owner, deadline_us: deadline_us}, event_us) do
-    cond do
-      not Process.alive?(owner) -> {:error, :owner_down}
-      event_us >= deadline_us -> {:error, :deadline_expired}
-      true -> :ok
-    end
+    owner_status = if Process.alive?(owner), do: :alive, else: :down
+    Report.send_start(owner_status, event_us, deadline_us)
   end
 
   defp record_dispatch_state(%Context{gate: gate, deadline_us: deadline_us}, certainty, event_us)
@@ -283,16 +213,13 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
     if System.monotonic_time(:microsecond) < deadline_us do
       transition_gate(gate, certainty, event_us)
     else
-      late_dispatch_state_result(certainty)
+      Report.late(certainty)
     end
   end
 
   defp record_dispatch_state(%Context{}, _certainty, _event_us), do: :ok
 
   defp record_dispatch_state(nil, _certainty, _event_us), do: :ok
-
-  defp late_dispatch_state_result(:ambiguous), do: {:error, :deadline_expired}
-  defp late_dispatch_state_result(_certainty), do: :ok
 
   defp transition_gate(gate, :ambiguous, event_us) do
     case :atomics.get(gate, 1) do
@@ -405,73 +332,6 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   end
 
   defp context_deadline(%Context{deadline_us: deadline_us}), do: deadline_us
-
-  defp normalize_terminal(:response, %{response_kind: :error} = fields) do
-    fields
-    |> Map.put(:response_kind, :application_error)
-    |> maybe_normalize_application_error_category()
-  end
-
-  defp normalize_terminal(:transport_failure, fields) do
-    Map.update!(fields, :reason, &transport_reason/1)
-  end
-
-  defp normalize_terminal(_kind, fields), do: fields
-
-  defp maybe_normalize_application_error_category(fields) do
-    case Map.fetch(fields, :error_category) do
-      {:ok, category} ->
-        Map.put(fields, :error_category, canonical_application_error_category(category))
-
-      :error ->
-        fields
-    end
-  end
-
-  defp canonical_application_error_category(category),
-    do: ErrorResolution.application_category(category)
-
-  defp predispatch_reason(reason)
-       when reason in [:connect_failure, :pool_unavailable, :not_connected, :invalid_frame],
-       do: reason
-
-  defp predispatch_reason(:encode_error), do: :encode
-  defp predispatch_reason(:request_build_error), do: :request_build
-
-  defp predispatch_reason(reason)
-       when reason in [:deadline, :registration_failed, :registration_exit],
-       do: :local
-
-  defp predispatch_reason(:stale_connection), do: :not_connected
-  defp predispatch_reason(_reason), do: :local
-
-  defp transport_predispatch_reason(reason)
-       when reason in [
-              :network_error,
-              :connection_error,
-              :not_connected,
-              :closed,
-              :tls,
-              :dns
-            ],
-       do: :not_connected
-
-  defp transport_predispatch_reason(reason)
-       when reason in [:local_capacity, :pool_unavailable],
-       do: :pool_unavailable
-
-  defp transport_predispatch_reason(reason), do: predispatch_reason(reason)
-
-  defp transport_reason(reason) when reason in [:timeout, :closed, :tls, :dns, :protocol],
-    do: reason
-
-  defp transport_reason(reason) when reason in [:network_error, :connection_error],
-    do: :connection
-
-  defp transport_reason(reason) when reason in [:rate_limited, :server_error, :client_error],
-    do: :protocol
-
-  defp transport_reason(_reason), do: :unknown
 
   defp before_deadline?(nil), do: true
   defp before_deadline?(deadline_us), do: System.monotonic_time(:microsecond) < deadline_us
