@@ -1,6 +1,6 @@
 %% LassoCore.Classify: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
-%% core while the leaf-parity cases ran at 448788654, kept only from cases whose result equals
+%% core on generated inputs at 448788654, kept only from cases whose result equals
 %% main's, and chosen as the fewest that kill every mutant the full recording kills.
 {module,'Elixir.LassoCore.Classify'}.
 {'provider_health_failure?',[provider_error],{ok,true}}.

@@ -1,6 +1,6 @@
 %% LassoCore.Projection: each term after the first is {Function, Args, Result}, where Result is
 %% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
-%% core while the leaf-parity cases ran at 448788654, kept only from cases whose result equals
+%% core on generated inputs at 448788654, kept only from cases whose result equals
 %% main's, and chosen as the fewest that kill every mutant the full recording kills.
 {module,'Elixir.LassoCore.Projection'}.
 {qualify,[{projection,1,false,return_response,success,usable_success,
