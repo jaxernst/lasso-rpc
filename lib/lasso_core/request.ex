@@ -453,9 +453,8 @@ defmodule LassoCore.Request do
   def step(%{awaiting: awaiting} = request, observation) do
     case answers?(awaiting, observation) do
       true ->
-        {request, commands} = advance(answered(request, awaiting, observation), observation)
-        command = awaited(commands)
-        {%{issued(request, command) | awaiting: command}, commands}
+        {request, commands} = advance(request, observation)
+        {%{request | awaiting: awaited(commands)}, commands}
 
       false ->
         :erlang.error({:unanswered, awaiting, observation})
@@ -504,9 +503,7 @@ defmodule LassoCore.Request do
   defp advance(request, {:selected, found, :deadline_exhausted}),
     do: {request, [{:selection_bounded, found}]}
 
-  defp advance(request, {:next, :ok}), do: {request, [:pop]}
-  defp advance(request, {:next, :caller_abandoned}), do: {request, closed(:caller_abandoned)}
-  defp advance(request, {:next, :deadline_exhausted}), do: bounded(request, :deadline_exhausted)
+  defp advance(request, {:next, openness}), do: next(moved_on(request), openness)
 
   defp advance(%{pin: :unpinned} = request, {:popped, :listed}), do: {request, [:check_refusal]}
   defp advance(request, {:popped, _rest}), do: {request, [:admit_candidate]}
@@ -664,13 +661,13 @@ defmodule LassoCore.Request do
   defp advance(%{recovering: true} = request, {:claim_mode, :on}), do: {request, [:assess_claim]}
 
   defp advance(%{recovering: true} = request, {:claim_mode, _mode}),
-    do: {request, [{:alternate_failed, :unexplained}]}
+    do: alternate_failed(request, :unexplained)
 
   defp advance(%{recovering: true} = request, {:claim_assessment, :eligible_claim}),
-    do: {request, [{:alternate_failed, :explained}]}
+    do: alternate_failed(request, :explained)
 
   defp advance(%{recovering: true} = request, {:claim_assessment, _assessment}),
-    do: {request, [{:alternate_failed, :unexplained}]}
+    do: alternate_failed(request, :unexplained)
 
   defp advance(request, {:claim_mode, :on}), do: {request, [:assess_claim]}
   defp advance(request, {:claim_mode, _mode}), do: translate(request, false)
@@ -700,21 +697,27 @@ defmodule LassoCore.Request do
 
   defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
     case Budget.remaining_ms(budget, now_us) < 25 do
-      true -> {request, [{:claim_denied, :deadline_denied}]}
+      true -> claim_denied(request, :deadline_denied)
       false -> {request, [:find_peer]}
     end
   end
 
-  defp advance(request, {:peer, :none}), do: {request, [{:claim_denied, :no_peer}]}
+  defp advance(request, {:peer, :none}), do: claim_denied(request, :no_peer)
 
   defp advance(%{budget: %{extra_send: :spent}} = request, {:peer, :some}),
-    do: {request, [{:claim_denied, :extra_send_spent}]}
+    do: claim_denied(request, :extra_send_spent)
 
-  defp advance(request, {:peer, :some}), do: {request, [:claim_peer]}
+  defp advance(%{budget: budget} = request, {:peer, :some}) do
+    {:ok, budget} = Budget.spend_extra_send(budget)
+    {increment_retries(%{record_failure(request, :default) | budget: budget}), [:claim_peer]}
+  end
 
-  defp advance(request, {:null_result, true}), do: {request, [:alternate_null]}
-  defp advance(request, {:null_result, false}), do: {request, [:alternate_replaced]}
-  defp advance(request, {:missing, :ordinary}), do: {request, [:serve_success]}
+  defp advance(request, {:null_result, true}), do: {record_success(request), [:alternate_null]}
+
+  defp advance(request, {:null_result, false}),
+    do: {record_success(request), [:alternate_replaced]}
+
+  defp advance(request, {:missing, :ordinary}), do: {record_success(request), [:serve_success]}
 
   defp advance(request, {:missing, {:declined, reason}}),
     do: {request, [{:decline_missing, reason}]}
@@ -733,12 +736,18 @@ defmodule LassoCore.Request do
 
   defp advance(%{budget: budget} = request, {:clock, :recovery, now_us}) do
     case Recovery.deadline_denied?(budget, now_us) do
-      true -> {request, [{:decline_missing, :deadline_denied}]}
-      false -> {%{request | budget: Recovery.reserve(budget), recovering: true}, [:recover]}
+      true ->
+        {request, [{:decline_missing, :deadline_denied}]}
+
+      false ->
+        {record_success(%{request | budget: Recovery.reserve(budget), recovering: true}),
+         [:recover]}
     end
   end
 
-  defp advance(request, {:missing_declined, :ok}), do: {request, [:finish_missing]}
+  defp advance(request, {:missing_declined, :ok}),
+    do: {record_success(request), [:finish_missing]}
+
   defp advance(request, {:missing_declined, closed}), do: {request, [{:missing_closed, closed}]}
   defp advance(request, {:original_held, true}), do: {request, [:serve_original]}
   defp advance(request, {:original_held, false}), do: {request, [:abandon_original]}
@@ -752,7 +761,7 @@ defmodule LassoCore.Request do
        )
        when count >= limit,
        do:
-         {%{request | terminal_reason: :dispatch_budget_exhausted},
+         {recorded(%{request | terminal_reason: :dispatch_budget_exhausted}),
           [{:fallback_ended, :recorded, :exhaust_dispatch}]}
 
   defp advance(%{attempt: %{ending: Ending.predispatch_failure()}} = request, :fallback_none),
@@ -761,11 +770,11 @@ defmodule LassoCore.Request do
   defp advance(request, :fallback_none), do: {request, [:check_mixed_not_found]}
 
   defp advance(request, {:mixed_not_found, true}),
-    do: {request, [{:fallback_ended, :recorded, :walk_on}]}
+    do: {recorded(request), [{:fallback_ended, :recorded, :walk_on}]}
 
   defp advance(request, {:mixed_not_found, false}),
     do:
-      {%{request | terminal_reason: :providers_exhausted},
+      {record_failure(%{request | terminal_reason: :providers_exhausted}, :default),
        [{:fallback_ended, :unrecorded, :terminal}]}
 
   defp transaction("eth_sendRawTransaction"), do: :raw
@@ -788,52 +797,6 @@ defmodule LassoCore.Request do
 
   defp qualification(:error), do: :policy_rejected
   defp qualification(_disposition), do: :accepted
-
-  # What an answer adds to the request's record of its attempts once the shell took the next
-  # candidate: a fallback counts the failure it moves past, and a recovery its alternate.
-  defp answered(
-         %{attempt: %{exhaustion: exhaustion, error: error}} = request,
-         {:fallback, _kind},
-         {:next, _openness}
-       ),
-       do:
-         request
-         |> record_failure(exhaustion)
-         |> increment_retries()
-         |> track_error_category(tracked(error))
-
-  defp answered(request, :recover, {:next, _openness}), do: increment_retries(request)
-  defp answered(request, _awaiting, _observation), do: request
-
-  # What a command records of the attempt it acts on before the shell performs it.
-  defp issued(request, {:follow, :success_rejected}), do: record_success(request)
-  defp issued(request, {:follow, {:serve, :caller_abandoned}}), do: record_success(request)
-  defp issued(request, {:follow, :policy_retry}), do: rejected(request)
-  defp issued(request, {:follow, :peer_policy_rejected}), do: rejected(request)
-  defp issued(request, {:follow, _verdict}), do: record_failure(request, :default)
-  defp issued(request, {:claim_denied, _reason}), do: record_failure(request, :default)
-
-  defp issued(%{budget: budget} = request, :claim_peer) do
-    {:ok, budget} = Budget.spend_extra_send(budget)
-    increment_retries(%{record_failure(request, :default) | budget: budget})
-  end
-
-  defp issued(
-         %{attempt: %{exhaustion: exhaustion}} = request,
-         {:fallback_ended, :recorded, _next}
-       ),
-       do: record_failure(request, exhaustion)
-
-  defp issued(request, {:fallback_ended, :unrecorded, :terminal}),
-    do: record_failure(request, :default)
-
-  defp issued(request, {:alternate_failed, _explained}), do: record_failure(request, :default)
-  defp issued(request, :alternate_null), do: record_success(request)
-  defp issued(request, :alternate_replaced), do: record_success(request)
-  defp issued(request, :serve_success), do: record_success(request)
-  defp issued(request, :finish_missing), do: record_success(request)
-  defp issued(request, :recover), do: record_success(request)
-  defp issued(request, _command), do: request
 
   defp rejected(%{attempt: %{rejection: rejection}} = request),
     do: increment_retries(record_error(request, rejection, :default))
@@ -1151,10 +1114,45 @@ defmodule LassoCore.Request do
 
   defp follow(%{budget: %{dispatch_count: count, dispatch_limit: limit}} = request, :claim)
        when count >= limit,
-       do: {request, [{:claim_denied, :dispatch_budget_denied}]}
+       do: claim_denied(request, :dispatch_budget_denied)
 
   defp follow(request, :claim), do: {request, [{:read_clock, :claim}]}
-  defp follow(request, verdict), do: {request, [{:follow, verdict}]}
+  defp follow(request, verdict), do: {followed(request, verdict), [{:follow, verdict}]}
+
+  # What following a verdict records of the attempt it ends.
+  defp followed(request, :success_rejected), do: record_success(request)
+  defp followed(request, {:serve, :caller_abandoned}), do: record_success(request)
+  defp followed(request, :policy_retry), do: rejected(request)
+  defp followed(request, :peer_policy_rejected), do: rejected(request)
+  defp followed(request, _verdict), do: record_failure(request, :default)
+
+  defp claim_denied(request, reason),
+    do: {record_failure(request, :default), [{:claim_denied, reason}]}
+
+  defp alternate_failed(request, explained),
+    do: {record_failure(request, :default), [{:alternate_failed, explained}]}
+
+  defp recorded(%{attempt: %{exhaustion: exhaustion}} = request),
+    do: record_failure(request, exhaustion)
+
+  # The shell took the next candidate: a fallback counts the failure it moves past, and a
+  # recovery its alternate.
+  defp moved_on(
+         %{awaiting: {:fallback, _kind}, attempt: %{exhaustion: exhaustion, error: error}} =
+           request
+       ),
+       do:
+         request
+         |> record_failure(exhaustion)
+         |> increment_retries()
+         |> track_error_category(tracked(error))
+
+  defp moved_on(%{awaiting: :recover} = request), do: increment_retries(request)
+  defp moved_on(request), do: request
+
+  defp next(request, :ok), do: {request, [:pop]}
+  defp next(request, :caller_abandoned), do: {request, closed(:caller_abandoned)}
+  defp next(request, :deadline_exhausted), do: bounded(request, :deadline_exhausted)
 
   # The command a request waits on is the last one it returned; a command that ends the request
   # waits on nothing.
