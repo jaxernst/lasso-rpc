@@ -136,7 +136,8 @@ defmodule LassoCore.Head do
   @spec published?(integer(), {:some, String.t()} | :none, term(), term(), term()) :: boolean()
   def published?(height, hash, transactions, published_height, published_hash) do
     same_height?(height, published_height) and same_hash?(hash, published_hash) and
-      objects?(transactions)
+      is_list(transactions) and
+      :lists.all(fn transaction -> is_map(transaction) end, transactions)
   end
 
   @doc """
@@ -213,10 +214,6 @@ defmodule LassoCore.Head do
 
   defp same_hash?({:some, hash}, hash), do: true
   defp same_hash?(_hash, _published_hash), do: false
-
-  defp objects?([]), do: true
-  defp objects?([transaction | rest]) when is_map(transaction), do: objects?(rest)
-  defp objects?(_transactions), do: false
 
   defp at_target?(_height, :none), do: true
   defp at_target?(height, {:some, height}), do: true

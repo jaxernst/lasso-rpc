@@ -56,7 +56,7 @@ defmodule LassoCore.LawsTest do
     end
   end
 
-  test "each lease the request disposes of has one effective disposal, and the finish releases none" do
+  test "each lease the request disposes of is released once, and the finish releases none" do
     for seed <- 1..@runs do
       {ops, draw} = lease_ops(draws(seed))
       {answer, _draw} = lease(draw)
@@ -68,30 +68,26 @@ defmodule LassoCore.LawsTest do
         end)
 
       finished = Leases.finish(ledger, answer)
-      {discards, _released} = Enum.flat_map_reduce(ops, %{}, &discard/2)
-      discarded = for {:release, token, _reason} <- discards, do: token
+      {discards, released} = Enum.flat_map_reduce(ops, %{}, &discard/2)
 
       kept =
         for {:hold, {:some, token}} <- ops,
-            token not in discarded and {:some, token} != answer,
+            not Map.has_key?(released, token) and {:some, token} != answer,
             uniq: true,
             do: token
 
       assert commands == discards, "seed #{seed}"
-      assert finished.held == kept, "seed #{seed}"
-      assert finished.released == Enum.uniq(finished.released), "seed #{seed}"
-      assert effective(finished.released, discards) == first_reasons(discards), "seed #{seed}"
+      assert Enum.sort(tokens(finished, :held)) == Enum.sort(kept), "seed #{seed}"
 
-      assert MapSet.disjoint?(MapSet.new(finished.released), MapSet.new(finished.handed_off)),
+      assert Enum.sort(tokens(finished, :released)) == Enum.sort(Map.keys(released)),
              "seed #{seed}"
 
-      assert Enum.sort(finished.released ++ finished.handed_off ++ finished.held) ==
-               Enum.sort(touched(ops, answer)),
+      assert Enum.sort(Map.keys(finished.leases)) == Enum.sort(touched(ops, answer)),
              "seed #{seed}"
     end
   end
 
-  test "a finished request changes no more and releases only what it did not hand off" do
+  test "a finished request changes no more and releases only what it did not dispose of" do
     for seed <- 1..@runs do
       {ops, draw} = lease_ops(draws(seed))
       {answer, draw} = lease(draw)
@@ -116,38 +112,20 @@ defmodule LassoCore.LawsTest do
   defp lease_op(ledger, {:replace, lease, answer, reason}),
     do: Leases.replace(ledger, lease, answer, reason)
 
-  defp lease_op(ledger, {:replace_settled, lease, answer, reason}),
-    do: Leases.replace_settled(ledger, lease, answer, reason)
-
   defp lease_op(ledger, {:finish, answer}), do: {Leases.finish(ledger, answer), []}
 
-  # Each released lease's effective disposal: the reason of the first release naming it.
-  defp effective(released, discards) do
-    reasons = first_reasons(discards)
-    Map.new(released, &{&1, Map.fetch!(reasons, &1)})
-  end
+  defp tokens(%{leases: leases}, disposition),
+    do: for({token, ^disposition} <- leases, do: token)
 
-  defp first_reasons(discards) do
-    Enum.reduce(discards, %{}, fn {:release, token, reason}, reasons ->
-      Map.put_new(reasons, token, reason)
-    end)
-  end
-
-  # What a finished request emits for a later event: one release for a discarded lease it did
-  # not hand off, nothing otherwise.
-  defp late(%{handed_off: handed_off}, {:release, {:some, token}, reason}),
-    do: if(token in handed_off, do: [], else: [{:release, token, reason}])
+  # What a finished request emits for a later event: one release for a discarded lease it
+  # neither released nor handed off, nothing otherwise.
+  defp late(%{leases: leases}, {:release, {:some, token}, reason}),
+    do: if(Map.get(leases, token, :held) == :held, do: [{:release, token, reason}], else: [])
 
   defp late(finished, {:replace, lease, lease, _reason}), do: late(finished, :none)
 
   defp late(finished, {:replace, lease, _answer, reason}),
     do: late(finished, {:release, lease, reason})
-
-  defp late(finished, {:replace_settled, {:some, token} = lease, answer, reason}) do
-    if token in finished.settled,
-      do: [],
-      else: late(finished, {:replace, lease, answer, reason})
-  end
 
   defp late(_finished, _op), do: []
 
@@ -163,32 +141,20 @@ defmodule LassoCore.LawsTest do
 
   defp discarded({:hold, lease}), do: lease
   defp discarded({:release, lease, _reason}), do: lease
+  defp discarded({:replace, lease, lease, _reason}), do: :none
+  defp discarded({:replace, lease, _answer, _reason}), do: lease
 
-  defp discarded({kind, lease, lease, _reason}) when kind in [:replace, :replace_settled],
-    do: :none
-
-  defp discarded({kind, lease, _answer, _reason}) when kind in [:replace, :replace_settled],
-    do: lease
-
-  # Each discard yields its release, a repeated one included, except a replacement that leaves
-  # a lease a claim audit first released as a local terminal. The model keeps each released
-  # lease's first reason.
-  defp discard({:replace_settled, {:some, token} = lease, answer, reason}, released) do
-    if Map.get(released, token) == :claim_audit_local_terminal,
-      do: {[], released},
-      else: discard({:replace, lease, answer, reason}, released)
-  end
-
-  defp discard({:replace_settled, lease, answer, reason}, released),
-    do: discard({:replace, lease, answer, reason}, released)
-
-  defp discard({:release, {:some, token}, reason}, released),
-    do: {[{:release, token, reason}], Map.put_new(released, token, reason)}
-
+  # A discard yields a release only for a lease not yet released.
   defp discard({:replace, lease, lease, _reason}, released), do: {[], released}
 
-  defp discard({:replace, {:some, token}, _answer, reason}, released),
-    do: {[{:release, token, reason}], Map.put_new(released, token, reason)}
+  defp discard({:replace, lease, _answer, reason}, released),
+    do: discard({:release, lease, reason}, released)
+
+  defp discard({:release, {:some, token}, reason}, released) do
+    if Map.has_key?(released, token),
+      do: {[], released},
+      else: {[{:release, token, reason}], Map.put(released, token, reason)}
+  end
 
   defp discard(_op, released), do: {[], released}
 
@@ -197,7 +163,7 @@ defmodule LassoCore.LawsTest do
     {count, draw} = int(draw, 0..20)
 
     Enum.map_reduce(1..count//1, draw, fn _step, draw ->
-      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace, :replace_settled])
+      {kind, draw} = pick(draw, [:hold, :hold, :release, :replace])
       {lease, draw} = lease(draw)
 
       {reason, draw} =

@@ -4,7 +4,7 @@ defmodule Lasso.Core.Request.RequestOwner do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission}
   alias Lasso.RPC.{AttemptIdentity, ExecutionProjector, ExecutionReducer, Response}
-  alias LassoCore.Attempt
+  alias LassoCore.{Attempt, Projection}
 
   defmodule AttemptCompletion do
     @moduledoc false
@@ -22,7 +22,7 @@ defmodule Lasso.Core.Request.RequestOwner do
     @type t :: %__MODULE__{
             result: term(),
             fact: struct(),
-            projection: ExecutionProjector.t(),
+            projection: Projection.t(),
             committed?: true
           }
   end

@@ -1712,7 +1712,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp owner_terminal_error(outcome, channel) do
     unsafe? =
       match?(
-        %ExecutionProjector{recommended_action: :finish_unsafe_indeterminate},
+        %{recommended_action: :finish_unsafe_indeterminate},
         Map.get(outcome, :projection)
       )
 
@@ -2088,7 +2088,7 @@ defmodule Lasso.RPC.RequestPipeline do
     previous = ctx.last_attempt_error
 
     ctx = %{
-      replace_last_error(ctx, previous, jerr)
+      RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
       | last_attempt_error:
           if(match?(%JError{}, previous), do: JError.summary(previous), else: previous)
     }
@@ -2100,18 +2100,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, jerr, ctx}
   end
-
-  # A claim audit settled as a local terminal has released the original it held, which can be
-  # the last error too; that lease is released once.
-  defp replace_last_error(
-         %{claim_audit: %ClaimAudit.State{outcome: :local_terminal}} = ctx,
-         previous,
-         jerr
-       ),
-       do: RequestContext.replace_settled_lease(ctx, previous, jerr, :translated_or_replaced)
-
-  defp replace_last_error(ctx, previous, jerr),
-    do: RequestContext.replace_lease(ctx, previous, jerr, :translated_or_replaced)
 
   defp finalize_caller_abandoned(%{null_recovery: %NullRecovery.State{} = state} = ctx) do
     ctx = RequestContext.release_lease(ctx, state.original, :caller_abandoned)
@@ -2361,7 +2349,7 @@ defmodule Lasso.RPC.RequestPipeline do
         status,
         match?(
           %RequestContext{
-            terminal_attempt_projection: %ExecutionProjector{
+            terminal_attempt_projection: %{
               recommended_action: :finish_unsafe_indeterminate
             }
           },

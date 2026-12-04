@@ -176,6 +176,14 @@ defmodule LassoCore.PurityTest do
     end
   end
 
+  test "a core file holds one module definition and nothing at file scope" do
+    module = "defmodule LassoCore.Planted do\ndef f, do: 1\nend"
+
+    assert LassoCore.Purity.source_violations(module) == []
+    assert [_] = LassoCore.Purity.source_violations("_ = System.monotonic_time()\n" <> module)
+    assert [_] = LassoCore.Purity.source_violations(module <> "\n" <> module)
+  end
+
   test "a module outside the core is not checked" do
     assert [{Lasso.PlantedShell, _}] =
              Code.compile_string("defmodule Lasso.PlantedShell do\ndef f, do: self()\nend")

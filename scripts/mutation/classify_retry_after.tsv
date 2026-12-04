@@ -1,13 +1,13 @@
 # Mutants of lib/lasso_core/classify/retry_after.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-e693e1030bf3	survived	equivalent: the swapped clauses' patterns cannot overlap
-093152eb2a05	survived	equivalent: the swapped clauses' patterns cannot overlap
-4e8055501607	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
-7c1f34ed4638	survived	equivalent: false and nil both fall through the || chain to the message hint
-2fead12290ff	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
-d324fcbce57b	survived	equivalent: websocket_data reads only an integer, and false is not one
-67c52fce3f41	survived	equivalent: every caller passes the result to seconds_to_ms, which reads only a number; the message hint's digits carry no sign
-2dc3d284538e	survived	equivalent: every caller passes the result to seconds_to_ms, which reads only a number; the message hint's digits always match
-144da2e35d54	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
-954a9c8b6310	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
+2e5924dbfe8d	survived	equivalent: the swapped clauses' patterns cannot overlap
+495d80f60570	survived	equivalent: the swapped clauses' patterns cannot overlap
+d102cd2557e5	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
+00d7d32c084c	survived	equivalent: false and nil both fall through the || chain to the message hint
+399ab4d99e4b	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
+d668aee6ea52	survived	equivalent: websocket_data reads only an integer, and false is not one
+69283692cd95	survived	equivalent: every caller passes the result to seconds_to_ms, which reads only a number; the message hint's digits carry no sign
+881a37a8d9a8	survived	equivalent: every caller passes the result to seconds_to_ms, which reads only a number; the message hint's digits always match
+40378162334c	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same
+64664bdefbe1	survived	equivalent: seconds_to_ms caps at 600 seconds and the fraction is cut to three digits, so a cap one higher returns the same

@@ -222,7 +222,7 @@ defmodule LassoCore.SecondShellTest do
       {ledger, [{:release, :send, :transaction_found}]} =
         Leases.release(ledger, {:some, :send}, :transaction_found)
 
-      assert %{held: []} = Leases.finish(ledger, :none)
+      refute :held in Map.values(Leases.finish(ledger, :none).leases)
     end
 
     test "a served read may claim the stale hedge, and a found route takes the send" do
@@ -246,7 +246,9 @@ defmodule LassoCore.SecondShellTest do
       released = for {:release, token, _reason} <- run.commands, do: token
       assert released == Enum.uniq(released), "seed #{seed}"
 
-      assert Enum.sort(released ++ run.handed_off ++ run.ledger.held) == Enum.sort(run.leases),
+      held = for {token, :held} <- run.ledger.leases, do: token
+
+      assert Enum.sort(released ++ run.handed_off ++ held) == Enum.sort(run.leases),
              "seed #{seed}"
 
       %{dispatch_count: count, dispatched_channels: channels} = run.request.budget

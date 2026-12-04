@@ -3,7 +3,7 @@
 %% rules that carry that over: a finished request finishes once, and a late :none lease yields
 %% no release.
 {module,'Elixir.LassoCore.Leases'}.
-{finish,[#{held => [a],released => [],settled => [],handed_off => [],finished => true},{some,a}],
-        {ok,#{held => [a],released => [],settled => [],handed_off => [],finished => true}}}.
-{late,[#{held => [],released => [],settled => [],handed_off => [],finished => true},none,done],
+{finish,[#{leases => #{a => held},finished => true},{some,a}],
+        {ok,#{leases => #{a => held},finished => true}}}.
+{late,[#{leases => #{},finished => true},none,done],
       {ok,[]}}.

@@ -83,11 +83,8 @@ defmodule LassoCore.Rank do
   defp pop_independent([{item, group, _band} | rest], groups, before) do
     if :lists.member(group, groups),
       do: pop_independent(rest, groups, [item | before]),
-      else: {:some, item, restore(before, :lists.map(&item/1, rest))}
+      else: {:some, item, :lists.reverse(before, :lists.map(&item/1, rest))}
   end
-
-  defp restore([], rest), do: rest
-  defp restore([item | before], rest), do: restore(before, [item | rest])
 
   defp refill([], _band, []), do: []
 
@@ -235,7 +232,7 @@ defmodule LassoCore.Rank do
     measured = :lists.flatmap(&measured/1, entries)
     items = :lists.map(fn {item, _mean} -> item end, measured)
     weights = relative_weights(:lists.map(fn {_item, mean} -> mean end, measured), beta)
-    {permuted, uniforms} = permute(pair(items, weights), uniforms)
+    {permuted, uniforms} = permute(:lists.zip(items, weights), uniforms)
     {shuffled, uniforms} = shuffle(:lists.flatmap(&stale/1, entries), uniforms)
     {permuted ++ shuffled, uniforms}
   end
@@ -253,8 +250,8 @@ defmodule LassoCore.Rank do
   @spec relative_weights([number()], number()) :: [float()]
   def relative_weights([], _beta), do: []
 
-  def relative_weights([first | rest] = latencies, beta) do
-    best = minimum(rest, first)
+  def relative_weights(latencies, beta) do
+    best = :lists.min(latencies)
     :lists.map(fn latency -> :math.pow(best / latency, beta) end, latencies)
   end
 
@@ -286,7 +283,7 @@ defmodule LassoCore.Rank do
   defp best_rate(group) do
     case :lists.flatmap(&known_rate/1, group) do
       [] -> []
-      [first | rest] -> [minimum(rest, first)]
+      rates -> [:lists.min(rates)]
     end
   end
 
@@ -297,7 +294,7 @@ defmodule LassoCore.Rank do
 
   defp reference(rates) do
     known = :lists.map(&unkey/1, sort(:lists.map(&rate_key/1, rates)))
-    {:some, max(2 * nth(known, div(count(known, 0) - 1, 2)), @failure_rate_floor)}
+    {:some, max(2 * :lists.nth(div(length(known) - 1, 2) + 1, known), @failure_rate_floor)}
   end
 
   defp rate_key(rate), do: {[rate], rate}
@@ -320,7 +317,7 @@ defmodule LassoCore.Rank do
   defp measured_weight(_route), do: []
 
   defp instance_weight([]), do: 1.0
-  defp instance_weight(weights), do: sum(weights, 0) / count(weights, 0)
+  defp instance_weight(weights), do: :lists.sum(weights) / length(weights)
 
   @doc """
   Places the first route of each physical instance not yet seen before the other routes, each
@@ -330,7 +327,7 @@ defmodule LassoCore.Rank do
   def distinct_first(entries), do: distinct(entries, %{}, [], [])
 
   defp distinct([], _placed, first, alternates),
-    do: reverse(first, reverse(alternates, []))
+    do: :lists.reverse(first, :lists.reverse(alternates, []))
 
   defp distinct([{item, _instance, :seen} | entries], placed, first, alternates),
     do: distinct(entries, placed, first, [item | alternates])
@@ -374,26 +371,10 @@ defmodule LassoCore.Rank do
   defp shuffle([item | items], [uniform | uniforms], keyed),
     do: shuffle(items, uniforms, [{[uniform], item} | keyed])
 
-  # A stable merge sort of `{key, item}` pairs by `precedes?/2`.
-  defp sort(keyed), do: merge_runs(:lists.map(&run/1, keyed))
-
-  defp run(pair), do: [pair]
-
-  defp merge_runs([]), do: []
-  defp merge_runs([run]), do: run
-  defp merge_runs(runs), do: merge_runs(merge_pairs(runs))
-
-  defp merge_pairs([left, right | runs]), do: [merge(left, right) | merge_pairs(runs)]
-  defp merge_pairs(runs), do: runs
-
-  defp merge([], right), do: right
-  defp merge(left, []), do: left
-
-  defp merge([{left_key, _} = first | lefts] = left, [{right_key, _} = second | rights] = right) do
-    if precedes?(right_key, left_key),
-      do: [second | merge(left, rights)],
-      else: [first | merge(lefts, right)]
-  end
+  # Sorts `{key, item}` pairs by `precedes?/2`. The comparator holds for equal keys, so they
+  # keep their order.
+  defp sort(keyed),
+    do: :lists.sort(fn {left, _}, {right, _} -> not precedes?(right, left) end, keyed)
 
   # Keys are lists compared element by element, numbers by value and names byte by byte; each
   # position holds one kind.
@@ -406,25 +387,6 @@ defmodule LassoCore.Rank do
   end
 
   defp precedes?([], []), do: false
-
-  defp minimum([], least), do: least
-  defp minimum([value | values], least) when value < least, do: minimum(values, value)
-  defp minimum([_value | values], least), do: minimum(values, least)
-
-  defp sum([], total), do: total
-  defp sum([value | values], total), do: sum(values, total + value)
-
-  defp count([], total), do: total
-  defp count([_value | values], total), do: count(values, total + 1)
-
-  defp nth([value | _values], 0), do: value
-  defp nth([_value | values], index), do: nth(values, index - 1)
-
-  defp reverse([], tail), do: tail
-  defp reverse([value | values], tail), do: reverse(values, [value | tail])
-
-  defp pair([], []), do: []
-  defp pair([item | items], [weight | weights]), do: [{item, weight} | pair(items, weights)]
 
   defp unkey({_key, item}), do: item
 end

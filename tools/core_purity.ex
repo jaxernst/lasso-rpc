@@ -21,7 +21,9 @@ defmodule LassoCore.Purity do
   `lib/lasso_core/`, every module compiled from there is named under it, and a core module's
   compiled code calls only the functions allowed here and the Erlang functions they compile
   to. A module created at compile time from a shell file, or a comprehension's enumeration
-  that expansion leaves for later passes, reaches only this check.
+  that expansion leaves for later passes, reaches only this check. The same task requires each
+  file in `lib/lasso_core/` to hold one `defmodule` and nothing beside it, since code at file
+  scope runs outside any module the tracer checks.
   """
 
   @namespace "Elixir.LassoCore."
@@ -70,6 +72,7 @@ defmodule LassoCore.Purity do
     {Kernel, :is_list, 1},
     {Kernel, :is_map, 1},
     {Kernel, :is_number, 1},
+    {Kernel, :length, 1},
     {:erlang, :"=:=", 2},
     {:erlang, :andalso, 2},
     {:erlang, :orelse, 2},
@@ -80,18 +83,28 @@ defmodule LassoCore.Purity do
   # Higher-order list functions, which take their function first. The function must be a
   # literal `fn`, a capture of a local function or a capture of an allowed function.
   @callbacks [
+    {:lists, :all, 2},
     {:lists, :any, 2},
     {:lists, :filter, 2},
     {:lists, :flatmap, 2},
+    {:lists, :foldl, 3},
     {:lists, :map, 2},
-    {:lists, :search, 2}
+    {:lists, :search, 2},
+    {:lists, :sort, 2},
+    {:lists, :uniq, 2}
   ]
 
   @values @callbacks ++
             [
               {List, :delete, 2},
               {:lists, :member, 2},
+              {:lists, :min, 1},
+              {:lists, :nth, 2},
+              {:lists, :reverse, 2},
+              {:lists, :sublist, 2},
+              {:lists, :sum, 1},
               {:lists, :uniq, 1},
+              {:lists, :zip, 2},
               {Map, :fetch!, 2},
               {Map, :get, 2},
               {Map, :get, 3},
@@ -151,7 +164,9 @@ defmodule LassoCore.Purity do
     {:erlang, :max, 2},
     {:erlang, :min, 2},
     {:erlang, :is_binary, 1},
+    {:erlang, :is_map, 1},
     {:erlang, :is_tuple, 1},
+    {:erlang, :length, 1},
     {:erlang, :byte_size, 1},
     {:erlang, :binary_part, 3},
     {:erlang, :binary_to_integer, 1},
@@ -216,6 +231,14 @@ defmodule LassoCore.Purity do
     for {module, name, arity} = import <- imports,
         not core?(module) and not MapSet.member?(@imports, import),
         do: "compiles to a call to #{inspect(module)}.#{name}/#{arity}"
+  end
+
+  @doc "Each way a core source file's text holds more than one module definition."
+  def source_violations(text) do
+    case Code.string_to_quoted!(text) do
+      {:defmodule, _meta, [_name, [do: _body]]} -> []
+      _forms -> ["holds code beside its one defmodule"]
+    end
   end
 
   @doc "Whether a module belongs to the request core."
@@ -341,12 +364,21 @@ defmodule Mix.Tasks.Compile.CorePurity do
 
   @impl true
   def run(_args) do
-    diagnostics =
+    compiled =
       for beam <- Path.wildcard(Path.join(Mix.Project.compile_path(), "*.beam")),
-          message <- LassoCore.Purity.compiled_violations(String.to_charlist(beam)) do
+          message <- LassoCore.Purity.compiled_violations(String.to_charlist(beam)),
+          do: {beam, message}
+
+    sources =
+      for source <- Path.wildcard("lib/lasso_core/**/*.ex"),
+          message <- LassoCore.Purity.source_violations(File.read!(source)),
+          do: {source, "#{source} #{message}"}
+
+    diagnostics =
+      for {file, message} <- compiled ++ sources do
         %Mix.Task.Compiler.Diagnostic{
           compiler_name: "core_purity",
-          file: beam,
+          file: file,
           message: "the request core must stay pure: " <> message,
           position: nil,
           severity: :error

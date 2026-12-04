@@ -1,4 +1,4 @@
 # Mutants of lib/lasso_core/confirmation.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-23f204d28bde	survived	equivalent: both clauses answer a hint
+827d9ae818a2	survived	equivalent: both clauses answer a hint

@@ -5,30 +5,19 @@ defmodule LassoCore.Projection do
   diagnostic name.
   """
 
-  require Record
   require LassoCore.Ending
   alias LassoCore.Ending
 
   @version 1
 
-  Record.defrecord(:projection, [
-    :version,
-    :fallback_eligible,
-    :recommended_action,
-    :breaker_effect,
-    :evidence_qualification,
-    :diagnostic
-  ])
-
-  @type t ::
-          record(:projection,
-            version: pos_integer(),
-            fallback_eligible: boolean(),
-            recommended_action: atom(),
-            breaker_effect: atom(),
-            evidence_qualification: atom(),
-            diagnostic: atom()
-          )
+  @type t :: %{
+          version: pos_integer(),
+          fallback_eligible: boolean(),
+          recommended_action: atom(),
+          breaker_effect: atom(),
+          evidence_qualification: atom(),
+          diagnostic: atom()
+        }
 
   @spec version() :: pos_integer()
   def version, do: @version
@@ -126,7 +115,7 @@ defmodule LassoCore.Projection do
 
   @doc "Qualifies an upstream success the policy rejected, without changing the committed ending."
   @spec qualify(t(), :policy_rejected) :: t()
-  def qualify(projection(diagnostic: :upstream_success), :policy_rejected),
+  def qualify(%{diagnostic: :upstream_success}, :policy_rejected),
     do: build(false, :finish_request, :none, :neutral, :policy_rejected)
 
   defp retryable_projection(safety, breaker, evidence, diagnostic),
@@ -150,14 +139,14 @@ defmodule LassoCore.Projection do
   defp admission_evidence(_reason), do: :neutral
 
   defp build(fallback?, action, breaker, evidence, diagnostic) do
-    projection(
+    %{
       version: @version,
       fallback_eligible: fallback?,
       recommended_action: action,
       breaker_effect: breaker,
       evidence_qualification: evidence,
       diagnostic: diagnostic
-    )
+    }
   end
 
   defp application_error_projection(:deterministic, _safety),

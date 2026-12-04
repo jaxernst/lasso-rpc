@@ -127,25 +127,15 @@ defmodule LassoCore.ErrorChoice do
         terminal_response?: true,
         attempts: [%{category: :method_not_found} | rest]
       }),
-      do: all_method_not_found?(rest)
+      do: :lists.all(fn attempt -> match?(%{category: :method_not_found}, attempt) end, rest)
 
   def rejection_is_answer?(_errors), do: false
 
-  defp all_method_not_found?([]), do: true
-
-  defp all_method_not_found?([%{category: :method_not_found} | rest]),
-    do: all_method_not_found?(rest)
-
-  defp all_method_not_found?(_attempts), do: false
-
   @doc "Whether a method-not-found rejection sits among attempts that failed otherwise."
   @spec mixed_method_not_found?([map()], category()) :: boolean()
-  def mixed_method_not_found?(attempts, :method_not_found), do: any_other_category?(attempts)
+  def mixed_method_not_found?(attempts, :method_not_found),
+    do: :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
   def mixed_method_not_found?(_attempts, _category), do: false
-
-  defp any_other_category?([]), do: false
-  defp any_other_category?([%{category: :method_not_found} | rest]), do: any_other_category?(rest)
-  defp any_other_category?(_attempts), do: true
 
   @doc """
   The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of

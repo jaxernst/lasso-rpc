@@ -52,8 +52,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.{AttemptTerminal, ExecutionProjector}
-  alias LassoCore.Breaker
+  alias Lasso.RPC.AttemptTerminal
+  alias LassoCore.{Breaker, Projection}
 
   defstruct [
     :instance_id,
@@ -265,12 +265,12 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @doc false
-  @spec report_canonical(AdmissionReceipt.t(), AttemptTerminal.t(), ExecutionProjector.t()) ::
+  @spec report_canonical(AdmissionReceipt.t(), AttemptTerminal.t(), Projection.t()) ::
           :ok | {:error, :saturated | :stale}
   def report_canonical(
         %AdmissionReceipt{kind: :closed} = receipt,
         fact,
-        %ExecutionProjector{} = projection
+        %{breaker_effect: _} = projection
       ) do
     with {:ok, route_generation} <- current_fact_generation(fact),
          signal when signal != :neutral <- canonical_control_signal(fact, projection) do
@@ -283,7 +283,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   def report_canonical(
         %AdmissionReceipt{kind: :half_open} = receipt,
         fact,
-        %ExecutionProjector{} = projection
+        %{breaker_effect: _} = projection
       ) do
     case {current_fact_generation(fact), canonical_control_signal(fact, projection)} do
       {{:ok, _route_generation}, :neutral} ->
@@ -1294,13 +1294,13 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  defp canonical_control_signal(_fact, %ExecutionProjector{breaker_effect: :none}),
+  defp canonical_control_signal(_fact, %{breaker_effect: :none}),
     do: :neutral
 
-  defp canonical_control_signal(_fact, %ExecutionProjector{breaker_effect: :success}),
+  defp canonical_control_signal(_fact, %{breaker_effect: :success}),
     do: :success
 
-  defp canonical_control_signal(fact, %ExecutionProjector{breaker_effect: :failure}),
+  defp canonical_control_signal(fact, %{breaker_effect: :failure}),
     do: {:failure, canonical_breaker_category(fact), true}
 
   defp canonical_breaker_category(%AttemptTerminal.Response{error_category: :provider_failure}),

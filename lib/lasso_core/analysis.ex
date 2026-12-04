@@ -345,7 +345,7 @@ defmodule LassoCore.Analysis do
   defp block_range(_method, _params), do: nil
 
   defp address_count("eth_getLogs", [%{"address" => addresses}]) when is_list(addresses),
-    do: count(addresses, 0)
+    do: length(addresses)
 
   defp address_count("eth_getLogs", [%{"address" => address}]) when is_binary(address), do: 1
   defp address_count(_method, _params), do: nil
@@ -399,7 +399,4 @@ defmodule LassoCore.Analysis do
   defp fetch([value | _rest], 0, _absent), do: {:value, value}
   defp fetch([_value | rest], position, absent), do: fetch(rest, position - 1, absent)
   defp fetch([], _position, absent), do: absent
-
-  defp count([], total), do: total
-  defp count([_item | rest], total), do: count(rest, total + 1)
 end

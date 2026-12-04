@@ -49,7 +49,8 @@ defmodule LassoCore.Confirmation do
   """
   @spec broadcasts([route], term()) :: [route] when route: term()
   def broadcasts(possible, terminal) do
-    case any_differs?(possible, terminal) do
+    # Routes compare by value, as base's `!=` did.
+    case :lists.any(fn send -> send != terminal end, possible) do
       true -> possible
       false -> []
     end
@@ -61,7 +62,7 @@ defmodule LassoCore.Confirmation do
   """
   @spec lookup_routes([map()], [map()]) :: lookup_routes(map())
   def lookup_routes(answered, broadcasts) do
-    case distinct_providers(answered ++ broadcasts, []) do
+    case :lists.uniq(&provider_key/1, answered ++ broadcasts) do
       [] -> :select
       routes -> {:routes, routes}
     end
@@ -119,30 +120,6 @@ defmodule LassoCore.Confirmation do
   @doc "Whole seconds to wait for a retry delay in milliseconds, rounded up."
   @spec retry_seconds(non_neg_integer()) :: non_neg_integer()
   def retry_seconds(retry_ms), do: div(retry_ms + 999, 1_000)
-
-  defp any_differs?([], _terminal), do: false
-
-  defp any_differs?([send | rest], terminal),
-    do: differs?(send, terminal) or any_differs?(rest, terminal)
-
-  # Routes compare by value, as base's `!=` did.
-  defp differs?(send, terminal), do: send != terminal
-
-  defp distinct_providers([], seen), do: kept(seen, [])
-
-  defp distinct_providers([route | rest], seen) do
-    case seen?(provider_key(route), seen) do
-      true -> distinct_providers(rest, seen)
-      false -> distinct_providers(rest, [{provider_key(route), route} | seen])
-    end
-  end
-
-  defp kept([], routes), do: routes
-  defp kept([{_key, route} | rest], routes), do: kept(rest, [route | routes])
-
-  defp seen?(_key, []), do: false
-  defp seen?(key, [{key, _route} | _rest]), do: true
-  defp seen?(key, [_entry | rest]), do: seen?(key, rest)
 
   defp provider_key(route), do: {Map.fetch!(route, :profile), Map.fetch!(route, :provider_id)}
 end

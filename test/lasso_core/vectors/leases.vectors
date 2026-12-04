@@ -4,14 +4,10 @@
 %% cases whose outcome at Lasso's surfaces equals main's, and chosen as the fewest that kill
 %% every mutant the full recording kills. The results are this core's, not read from main.
 {module,'Elixir.LassoCore.Leases'}.
-{hold,[#{finished => false,held => [],released => [],settled => [],
-         handed_off => []},
+{hold,[#{leases => #{},finished => false},
        none],
-      {ok,#{finished => false,held => [],released => [],settled => [],
-            handed_off => []}}}.
-{release,[#{finished => false,held => [],released => [],settled => [],
-            handed_off => []},
+      {ok,#{leases => #{},finished => false}}}.
+{release,[#{leases => #{},finished => false},
           none,transaction_lookup],
-         {ok,{#{finished => false,held => [],released => [],settled => [],
-                handed_off => []},
+         {ok,{#{leases => #{},finished => false},
               []}}}.

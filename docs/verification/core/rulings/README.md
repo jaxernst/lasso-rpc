@@ -278,27 +278,29 @@ and ambiguous responses end indeterminate" (`harness/test/send_policy_test.exs`,
 of `ambiguous λ `), where only the classification's fingerprint differs, so the comparison
 lists nothing for it.
 
-## 8. A locally settled claim's original is released once
+## 8. A lease is released once
 
 Status: approved.
 
-**Base.** When a claim audit settles as a local terminal, `ClaimAudit.finish_failure` releases
-the held original as `:claim_audit_local_terminal`
+**Base.** Each path that discards an answer releases its lease, and nothing stops a second
+path from releasing the same lease again. When a claim audit settles as a local terminal,
+`ClaimAudit.finish_failure` releases the held original as `:claim_audit_local_terminal`
 (`lib/lasso/core/support/claim_audit.ex:242-262`). The terminal error that answers instead
 carries no lease, so `finalize_selected_error` (`request_pipeline.ex:2343-2354`) then releases
 the last error as `:translated_or_replaced`, and when the last error is that same original the
-lease is released twice.
+lease is released twice. A replacement on another path, or a lease reaching a finished request,
+repeats a release the same way.
 
-**Branch.** In that case only, the last error's replacement emits no release for a lease the
-claim audit first released as `:claim_audit_local_terminal` (`LassoCore.Leases.replace_settled/4`,
-called from `finalize_selected_error` when the claim audit settled as `:local_terminal`). A
-lease the request released for any other reason is released again, as base does. Every other
-discard keeps base's commands, a repeated release included: a release, a replacement on any
-other path, and a lease reaching a finished request.
+**Branch.** `LassoCore.Leases` keeps one disposition per lease: held, released or handed off.
+A lease's first discard releases it with that path's reason; a later discard of a lease already
+released or handed off emits no release, whatever the path.
 
-**Who can see it.** No client or upstream. The lease table ignores a token it no longer holds
-(`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-799`), so the repeat costs one
-call to an admission worker.
+**Who can see it.** No client, upstream or operator. The admission worker removes a lease on its
+first release and emits the `[:lasso, :upstream_admission, :released]` event and the released
+count then; a later release of the same token finds nothing, emits nothing and counts nothing
+(`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-826`). Lease tokens are unique
+references, so a repeat can never reach another request's lease. The repeat costs one call to an
+admission worker.
 
 **Why.** One release per lease is the ledger's law, and the repeat is a round trip on the
 request path that changes nothing.
@@ -307,6 +309,6 @@ request path that changes nothing.
 (`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
 the deadline, so the audit settles as a local terminal before any peer is tried and the last
 error is still the original. The repeated release is not something a client, upstream or
-operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` asserts that every
-discard yields its release, a repeated one included, except a replacement through
-`replace_settled/4` of a lease first released as a local terminal.
+operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` asserts
+that a discard yields a release only for a lease not yet released, and that a finished request
+releases only a lease it neither released nor handed off.

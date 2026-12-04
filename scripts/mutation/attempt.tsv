@@ -1,17 +1,16 @@
 # Mutants of lib/lasso_core/attempt.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-9373110ed2d7	survived	equivalent: patterns cannot overlap
-6d4183f91e6b	survived	equivalent: patterns cannot overlap
-af6bbb788da5	survived	equivalent: patterns cannot overlap
-406897bf86fc	survived	equivalent: patterns cannot overlap
-e5b0b0d5dda3	survived	equivalent: both swapped take clauses return []
-f752b4c1ab23	survived	equivalent: patterns cannot overlap, since the reducer refuses a send confirmation that carries a certainty and a response after a terminal takes the clause before
-428f5a61eb0a	survived	equivalent: patterns cannot overlap
-9f667fd56d0d	survived	equivalent: patterns cannot overlap
-328c16ac3c2a	survived	equivalent: patterns cannot overlap
-bf5af9962731	survived	equivalent: patterns cannot overlap
-b9da4a45b9fc	survived	equivalent: equal ordering bytes mean the same observation, id included, and an id seen before never reaches this comparison
-dd6d56a632d8	survived	equivalent: equal certainty ranks mean the same certainty, so promoting to it changes nothing
-1a2f030c2580	survived	equivalent: ranks -1, 1, 2 keep the strict order of 0, 1, 2 for every pair of certainties
-7044ccd2372f	survived	equivalent: ranks 0, 1, 3 keep the strict order of 0, 1, 2 for every pair of certainties
+dc746edcc90d	survived	equivalent: patterns cannot overlap
+7dcbf020a237	survived	equivalent: patterns cannot overlap
+7030cd93ab9e	survived	equivalent: patterns cannot overlap
+f20c92c7f3f6	survived	equivalent: patterns cannot overlap
+f827fa70d793	survived	equivalent: patterns cannot overlap, since the reducer refuses a send confirmation that carries a certainty and a response after a terminal takes the clause before
+60177d5605b8	survived	equivalent: patterns cannot overlap
+9fa8e591cb2a	survived	equivalent: patterns cannot overlap
+bb68b11eaaed	survived	equivalent: patterns cannot overlap
+f4fb4077c1ab	survived	equivalent: patterns cannot overlap
+52c96605568f	survived	equivalent: equal ordering bytes mean the same observation, id included, and an id seen before never reaches this comparison
+fbba8d61fc8b	survived	equivalent: equal certainty ranks mean the same certainty, so promoting to it changes nothing
+11dd2c3df459	survived	equivalent: ranks -1, 1, 2 keep the strict order of 0, 1, 2 for every pair of certainties
+0931e6465f6a	survived	equivalent: ranks 0, 1, 3 keep the strict order of 0, 1, 2 for every pair of certainties

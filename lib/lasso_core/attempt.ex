@@ -239,38 +239,22 @@ defmodule LassoCore.Attempt do
         protocol_violations: sticky
     }
 
-    @kinds
-    |> in_kind_order(observations)
-    |> by_stamp([])
-    |> fold_all(start)
-  end
+    in_kind_order =
+      :lists.flatmap(
+        fn kind ->
+          case observations do
+            %{^kind => observation} -> [observation]
+            _absent -> []
+          end
+        end,
+        @kinds
+      )
 
-  defp fold_all([], state), do: state
-  defp fold_all([observation | rest], state), do: fold_all(rest, fold(state, observation))
+    # A stable sort by stamp, so observations at one stamp keep their order of kinds.
+    by_stamp =
+      :lists.sort(fn %{event_us: left}, %{event_us: right} -> left <= right end, in_kind_order)
 
-  defp in_kind_order([], _observations), do: []
-
-  defp in_kind_order([kind | kinds], observations) do
-    case observations do
-      %{^kind => observation} -> [observation | in_kind_order(kinds, observations)]
-      _absent -> in_kind_order(kinds, observations)
-    end
-  end
-
-  # A stable sort by stamp, so observations at one stamp keep their order of kinds.
-  defp by_stamp([], sorted), do: sorted
-  defp by_stamp([observation | rest], sorted), do: by_stamp(rest, insert(observation, sorted))
-
-  defp insert(observation, []), do: [observation]
-
-  defp insert(
-         %{event_us: event_us} = observation,
-         [%{event_us: first_us} = first | rest] = sorted
-       ) do
-    case first_us <= event_us do
-      true -> [first | insert(observation, rest)]
-      false -> [observation | sorted]
-    end
+    :lists.foldl(fn observation, state -> fold(state, observation) end, start, by_stamp)
   end
 
   defp fold(%{terminal: nil} = state, observation), do: fold_open(state, observation)
@@ -362,7 +346,7 @@ defmodule LassoCore.Attempt do
     %{
       state
       | sticky_violations: sticky,
-        protocol_violations: take(sticky ++ violations, @max_observations)
+        protocol_violations: :lists.sublist(sticky ++ violations, @max_observations)
     }
   end
 
@@ -373,14 +357,7 @@ defmodule LassoCore.Attempt do
     end
   end
 
-  defp room?(items), do: count(items, 0) < @max_observations
-
-  defp count([], counted), do: counted
-  defp count([_item | rest], counted), do: count(rest, counted + 1)
-
-  defp take(_items, 0), do: []
-  defp take([], _left), do: []
-  defp take([item | rest], left), do: [item | take(rest, left - 1)]
+  defp room?(items), do: length(items) < @max_observations
 
   defp observed_certainty(%{kind: kind})
        when kind in [:response, :invalid_response, :send_confirmed],

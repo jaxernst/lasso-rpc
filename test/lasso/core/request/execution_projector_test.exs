@@ -54,7 +54,7 @@ defmodule Lasso.RPC.ExecutionProjectorTest do
     ]
 
     for fact <- facts do
-      assert %ExecutionProjector{version: 1} = ExecutionProjector.project(fact)
+      assert %{version: 1} = ExecutionProjector.project(fact)
       refute Map.has_key?(fact, :failover)
       refute Map.has_key?(fact, :exhausted)
     end
@@ -162,7 +162,7 @@ defmodule Lasso.RPC.ExecutionProjectorTest do
 
     assert Enum.all?(
              facts,
-             &match?(%ExecutionProjector{version: 1}, ExecutionProjector.project(&1))
+             &match?(%{version: 1}, ExecutionProjector.project(&1))
            )
   end
 
