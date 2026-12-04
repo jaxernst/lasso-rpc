@@ -26,7 +26,7 @@ This runs the default set (S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m) three tim
 |---|---|
 | `default` | S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m |
 | `backfill` | B1 |
-| `midrun` | S4m, S4r, S4n, S11 |
+| `midrun` | S2r, S4m, S4r, S4n, S11 |
 | `degraded` | S12 |
 | `learning` | L1, L2, S5, S12, B1, with `lasso-learned` and `lasso-unlearned` unless `CANDIDATES` is set |
 | `idle` | S8, S10 (Lasso candidates only) |
@@ -94,6 +94,7 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | S1 | up1, up2 refuse connections; up3 50 ms | reads |
 | S2 | up1, up2 accept connections and never answer; up3 50 ms | reads |
 | S2m | 20, 30, 50 ms; at 60 s up1 and up2 start accepting and never answering | reads |
+| S2r | up1 20 ms and up2 30 ms accept connections and never answer until 60 s, then answer again; up3 50 ms. Always 480 s, since a route's hang-time evidence lasts five minutes | reads |
 | S3 | up1 20 ms with HTTP 429 on 60% of calls; up2 60 ms; up3 120 ms | reads |
 | S4 | up1 10 ms but 5 blocks behind; up2, up3 60 ms | reads |
 | S4m | 10, 60, 60 ms; at 60 s up1's head stops and stays stopped | reads |
@@ -148,6 +149,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `stale_rate` | share of reads with a block that are stale |
 | `sent_to_hang_after_30s` | share of tagged reads after the first 30 s that went to an upstream that held them |
 | `sends_delivered` | share of client sends that returned the transaction hash |
+| `switched_share_last_120s` | share of upstream calls for tagged reads sent in the run's last 120 s that went to the upstreams the switch changed |
 
 `analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. `analyze.mjs` exits 2 when a bar fails, and `run.sh` then exits nonzero.
 
@@ -156,6 +158,7 @@ The current bars:
 | scenario | candidates | bar |
 |---|---|---|
 | S2 | `lasso`, `lasso-fastest` | success after 30 s at least 99% |
+| S2r | `lasso`, `lasso-fastest` | calls to the recovered upstreams in the last 120 s at least 50% |
 | S4 | `lasso-fastest`, `lasso-bf` | stale reads at most 2% |
 | S9b, S9m | every Lasso candidate | every send delivered |
 | S12 | `lasso-fastest`, `lasso-lb` | sent to a hung upstream after 30 s at most 2% |
@@ -204,7 +207,7 @@ curl -X POST localhost:43229/config/up1 -d '{"hang": true}'
 curl -X POST localhost:43229/config/up1 -d '{"hang": false, "behind": 5, "rate_429": 0.3}'
 ```
 
-Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth read), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S4m, S9m and S11 use the same endpoint.
+Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth read), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
 
 ## Real endpoints
 
