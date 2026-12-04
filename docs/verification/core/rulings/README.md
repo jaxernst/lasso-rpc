@@ -256,8 +256,8 @@ UTF-8 or not, is kept as it is, so invalid bytes are read as base reads them, as
 detector's own 4,096-grapheme cut (`lib/lasso/core/support/log_range_limit.ex:164`) is shell
 code and is unchanged.
 
-**Who can see it.** An upstream whose error is longer than 4,096 bytes and shorter than 4,096
-graphemes with a classifying phrase past the byte cut. The `message_fingerprint` the
+**Who can see it.** It differs from main only for an upstream error over 4,096 bytes with
+multi-byte text where the deciding phrase sits past byte 4,096. The `message_fingerprint` the
 classification telemetry reports is taken over the bounded message, so it changes wherever the
 byte cut and base's grapheme cut keep different text: a message longer than 4,096 bytes whose
 first 4,096 graphemes run past its first 4,096 bytes, less any trimmed tail. A message whose
@@ -265,7 +265,8 @@ first 4,096 bytes are ASCII keeps the same text under both cuts. On one runtime,
 classification: a quota phrase after 1,400 copies of `é` written as `e` and a combining mark
 (4,200 bytes, 1,400 graphemes) is quota exhaustion on base and is not read on the branch.
 
-**Why.** The core's answer should not depend on the runtime's Unicode version.
+**Why.** A constant-time size check replaces walking graphemes on every error, and the core's
+answer no longer depends on the runtime's Unicode version.
 
 **Pin.** `test/lasso_core/classify_rulings_test.exs` asserts that the quota phrase after 1,400
 combining sequences is not read and one after 1,300 is, that the cut falls back to a whole code
