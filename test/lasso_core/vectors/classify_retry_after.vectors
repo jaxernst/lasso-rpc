@@ -1,0 +1,30 @@
+%% LassoCore.Classify.RetryAfter: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
+%% core while the leaf-parity cases ran at 448788654, kept only from cases whose result equals
+%% main's, and chosen as the fewest that kill every mutant the full recording kills.
+{module,'Elixir.LassoCore.Classify.RetryAfter'}.
+{from_body,[#{error_data => nil,
+              error_message => <<"Try again in 60 seconds">>}],
+           {ok,60000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"30">>},
+              error_message => <<"retry in 2s">>}],
+           {ok,30000}}.
+{from_body,[#{<<"retry_after">> => 5}],{ok,nil}}.
+{from_body,[#{id => 1,
+              '__struct__' =>
+                  'Elixir.Lasso.Core.Transport.UpstreamResponse.Validated',
+              kind => error,error_code => -32000,error_data => nil,
+              error_message => <<"slow down">>,result_shape => other,
+              result_offset => nil,
+              id_span => {22,1}}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 1500},
+              error_message => nil}],
+           {ok,1500}}.
+{bounded,[nil],{ok,nil}}.
+{from_payload,[<<"slow down">>],{ok,nil}}.
+{websocket_data,[[{<<"retry-after">>,<<"4">>}]],
+                {ok,#{retry_after_ms => 4000}}}.
+{put,[nil,#{status => 429,retry_after_ms => 900000}],
+     {ok,#{retry_after_ms => 600000}}}.
+{put,[nil,#{<<"code">> => -32005,<<"message">> => <<"limit">>}],{ok,nil}}.

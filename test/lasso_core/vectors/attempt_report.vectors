@@ -1,0 +1,82 @@
+%% LassoCore.Attempt.Report: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
+%% core while the leaf-parity cases ran at 448788654, kept only from cases whose result equals
+%% main's, and chosen as the fewest that kill every mutant the full recording kills.
+{module,'Elixir.LassoCore.Attempt.Report'}.
+{terminal,[transport_failure,#{reason => connection,certainty => dispatched}],
+          {ok,{transport_failure,#{reason => unknown,
+                                   certainty => dispatched}}}}.
+{terminal,[invalid_response,#{reason => missing_result,io_duration_us => 3}],
+          {ok,{invalid_response,#{reason => missing_result,
+                                  io_duration_us => 3}}}}.
+{terminal,[transport_failure,
+           #{reason => rate_limited,certainty => dispatched}],
+          {ok,{transport_failure,#{reason => protocol,
+                                   certainty => dispatched}}}}.
+{terminal,[transport_failure,
+           #{reason => connection_error,certainty => dispatched}],
+          {ok,{transport_failure,#{reason => connection,
+                                   certainty => dispatched}}}}.
+{terminal,[response,
+           #{response_kind => error,io_duration_us => 3,error_code => -32000,
+             error_category => execution_revert}],
+          {ok,{response,#{response_kind => application_error,
+                          io_duration_us => 3,error_code => -32000,
+                          error_category => deterministic}}}}.
+{terminal,[transport_failure,#{reason => closed,certainty => dispatched}],
+          {ok,{transport_failure,#{reason => closed,
+                                   certainty => dispatched}}}}.
+{terminal,[response,#{response_kind => error,io_duration_us => 3}],
+          {ok,{response,#{response_kind => application_error,
+                          io_duration_us => 3}}}}.
+{terminal,[transport_failure,
+           #{reason => closed,certainty => not_dispatched,elapsed_us => 4}],
+          {ok,{predispatch_failure,#{reason => not_connected,
+                                     elapsed_us => 4}}}}.
+{terminal,[transport_failure,
+           #{reason => local_capacity,certainty => not_dispatched}],
+          {ok,{predispatch_failure,#{reason => pool_unavailable,
+                                     elapsed_us => 0}}}}.
+{pair,[none,
+       #{id => -10,reason => encode,kind => predispatch_failure,
+         event_us => -576460746223138,elapsed_us => 0}],
+      {ok,{candidate,#{id => -10,reason => encode,kind => predispatch_failure,
+                       event_us => -576460746223138,elapsed_us => 0}}}}.
+{pair,[{candidate,#{id => -11,kind => response,event_us => -576460746161607,
+                    response_kind => success,io_duration_us => 1}},
+       #{id => -11,kind => response,event_us => 7,response_kind => success}],
+      {ok,{conflict,#{id => -11,kind => response,event_us => -576460746161607,
+                      response_kind => success,io_duration_us => 1}}}}.
+{pair,[{candidate,#{id => -10,reason => local,kind => predispatch_failure,
+                    event_us => 9,elapsed_us => 0}},
+       #{id => -10,reason => local,kind => predispatch_failure,event_us => 9,
+         elapsed_us => 0}],
+      {ok,{candidate,#{id => -10,reason => local,kind => predispatch_failure,
+                       event_us => 9,elapsed_us => 0}}}}.
+{send_start,[down,-576460746259194,-1000000000000000000],
+            {ok,{error,owner_down}}}.
+{send_start,[alive,-576460746214275,1000000000000000000],{ok,ok}}.
+{send_start,[alive,-576460746233769,-1000000000000000000],
+            {ok,{error,deadline_expired}}}.
+{signal,[indeterminate],{ok,ambiguous}}.
+{signal,[dispatched],{ok,dispatched}}.
+{observation,[response,-576460746149473,
+              #{response_kind => success,io_duration_us => 1}],
+             {ok,#{id => -11,kind => response,event_us => -576460746149473,
+                   response_kind => success,io_duration_us => 1}}}.
+{observation,[predispatch_failure,-576460746215975,
+              #{reason => local,elapsed_us => 0}],
+             {ok,#{id => -10,reason => local,kind => predispatch_failure,
+                   event_us => -576460746215975,elapsed_us => 0}}}.
+{observation,[transport_failure,-576460746082716,
+              #{reason => protocol,certainty => indeterminate}],
+             {ok,#{id => -13,reason => protocol,kind => transport_failure,
+                   event_us => -576460746082716,certainty => indeterminate}}}.
+{observation,[invalid_response,5,
+              #{reason => invalid_json,io_duration_us => 3}],
+             {ok,#{id => -12,reason => invalid_json,kind => invalid_response,
+                   event_us => 5,io_duration_us => 3}}}.
+{predispatch_reason,[connect_failure],{ok,connect_failure}}.
+{predispatch_reason,[encode_error],{ok,encode}}.
+{predispatch_reason,[local],{ok,local}}.
+{predispatch_reason,[stale_connection],{ok,not_connected}}.

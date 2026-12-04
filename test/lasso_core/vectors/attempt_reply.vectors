@@ -1,0 +1,23 @@
+%% LassoCore.Attempt.Reply: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Recorded from the calls the shell made into the
+%% core while the leaf-parity cases ran at 448788654, kept only from cases whose result equals
+%% main's, and chosen as the fewest that kill every mutant the full recording kills.
+{module,'Elixir.LassoCore.Attempt.Reply'}.
+{before_cutoff,"\n\n",{ok,expired}}.
+{before_cutoff,[5,10],{ok,in_time}}.
+{retained_report,[{error,-32000,execution_revert},3],
+                 {ok,{terminal,response,
+                               #{response_kind => error,io_duration_us => 3,
+                                 error_code => -32000,
+                                 error_category => execution_revert}}}}.
+{retained_report,[success,3],
+                 {ok,{terminal,response,
+                               #{response_kind => success,
+                                 io_duration_us => 3}}}}.
+{request_deadline,[-50,30000,none],{ok,29999950}}.
+{request_deadline,[-50,30000,{some,100000000}],{ok,29999950}}.
+{limit_report,[7],
+              {ok,{terminal,response,
+                            #{response_kind => error,io_duration_us => 7,
+                              error_code => -32005,
+                              error_category => local_capacity_rejection}}}}.
