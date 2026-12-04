@@ -1,0 +1,30 @@
+%% LassoCore.Head: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Header checks at the target, floor, future and age
+%% boundaries, how a head answer is taken under each mode, and how a publication's grant admits
+%% each acquisition, with results from main at fe712f3f1: its HeadPolicy checks called directly
+%% and the decisions in HeadPolicy.accept and Admission.choose followed as written. Chosen to
+%% kill every mutant those cases kill.
+{module,'Elixir.LassoCore.Head'}.
+{check,[5,115,99999,none,none,60000],{ok,{error,head_in_future}}}.
+{check,[5,115,100000,none,none,60000],{ok,ok}}.
+{check,[5,39,99999,{some,6},none,60000],{ok,{error,target_mismatch}}}.
+{header,[100001,{ok,6,40,#{}},{none,{some,6},60000}],
+        {ok,{reject,head_too_old}}}.
+{header,[100000,{ok,6,40,#{}},{{some,6},none,60000}],{ok,advance}}.
+{header,[99999,invalid,{none,none,60000}],{ok,{reject,invalid_head_response}}}.
+{accept,[off,true],{ok,{refuse,publication_changing}}}.
+{accept,[off,false],{ok,pass}}.
+{accept,[local,false],{ok,check_header}}.
+{accept,[global,true],{ok,check_published}}.
+{admit,[block_number,{granted,grant},global],{ok,{serve_published,number}}}.
+{admit,[block_number,{refused,caller_abandoned},global],
+       {ok,{close,caller_abandoned}}}.
+{admit,[block_number,{refused,deadline_exhausted},global],
+       {ok,{close,deadline_exhausted}}}.
+{admit,[block_number,{refused,publication_changing},global],
+       {ok,{refuse,publication_changing}}}.
+{admit,[block_number,unmanaged,global],{ok,{refuse,publication_pending}}}.
+{admit,[block_number,unmanaged,other],{ok,continue}}.
+{admit,[{latest_block,full},{granted,grant},global],{ok,fetch_published}}.
+{admit,[{latest_block,header},{granted,grant},global],
+       {ok,{serve_published,header}}}.
