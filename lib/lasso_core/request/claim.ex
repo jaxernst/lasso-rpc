@@ -92,7 +92,7 @@ defmodule LassoCore.Request.Claim do
   def assess(_ending, _error, _inputs), do: :not_application_claim
 
   defp error_code({:some, code}), do: code
-  defp error_code(:none), do: nil
+  defp error_code(:none), do: :none
 
   defp resolution(%{resolution: %{baseline_path: path, category: category}}),
     do: {:some, {path, category}}

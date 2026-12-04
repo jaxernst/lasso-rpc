@@ -1,16 +1,14 @@
-# Mutants of lib/lasso_core/method_kind.ex that survive the core tests and vectors, by id, status and reason.
-# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
-# module can retire or rename them, and the check fails until this list is reviewed.
-efc13e35ec09	survived	equivalent: the swapped clauses' patterns cannot overlap
-6cc60fb36380	survived	equivalent: an empty list then falls to the clause that skips a non-binary value
-18ce1599b0db	survived	equivalent: the swapped clauses' patterns cannot overlap
-605224beae2d	survived	equivalent: the swapped clauses' patterns cannot overlap
-924cf2ee5348	survived	equivalent: the swapped clauses' patterns cannot overlap
-15b570555d76	survived	equivalent: the swapped clauses' patterns cannot overlap
-b222931e92e6	survived	equivalent: the swapped clauses' patterns cannot overlap
-aa09b3809ecf	survived	equivalent: the swapped clauses' patterns cannot overlap
-c9b4c860649d	survived	equivalent: the swapped clauses' patterns cannot overlap
-ac993d5af6b7	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
-0c764717f182	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
-1ecaba8e23a4	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read
-0bcc7fe172be	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read
+# Mutants that survive the core tests and vectors.
+0fb1cecf9702	survived	equivalent: the swapped clauses' patterns cannot overlap
+774edcaa115f	survived	equivalent: an empty list then falls to the clause that skips a non-binary value
+6065c8de0c48	survived	equivalent: the swapped clauses' patterns cannot overlap
+a43556b4377d	survived	equivalent: the swapped clauses' patterns cannot overlap
+0bbb8b8ef8a5	survived	equivalent: the swapped clauses' patterns cannot overlap
+7a3af82f17c8	survived	equivalent: the swapped clauses' patterns cannot overlap
+bd4b51ae4df0	survived	equivalent: the swapped clauses' patterns cannot overlap
+4087bce6c3d6	survived	equivalent: the swapped clauses' patterns cannot overlap
+818be54d5913	survived	equivalent: the swapped clauses' patterns cannot overlap
+57f26e9ac5b4	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
+4ef58d02a9ed	survived	equivalent: a sidecar with lists left over at zero recurses to -1, which every clause refuses
+0b3cbc7b7ada	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read
+d4400e4c5070	survived	equivalent: 0x80 read as a one-byte string consumes the same byte, and a string's payload is never read

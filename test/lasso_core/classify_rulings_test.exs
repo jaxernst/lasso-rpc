@@ -58,6 +58,14 @@ defmodule LassoCore.ClassifyRulingsTest do
              Map.put(error, :message, String.duplicate(@accented, 4_096) <> " missing trie node")
            )
 
+    assert Classify.constraint_kind(
+             Map.put(error, :message, String.duplicate("a", 4_090) <> "pruned")
+           ) == :archival
+
+    assert Classify.constraint_kind(
+             Map.put(error, :message, String.duplicate("a", 4_091) <> "pruned")
+           ) == nil
+
     refute Classify.constraint_kind(Map.put(error, :message, "header not found"))
   end
 end

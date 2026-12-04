@@ -1,8 +1,6 @@
-# Mutants of lib/lasso_core/request/claim.ex that survive the core tests and vectors, by id, status and reason.
-# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
-# module can retire or rename them, and the check fails until this list is reviewed.
-af7e9c26e823	survived	equivalent: execution_revert is not among the claim categories, so the clauses cannot overlap
-76fa0fff5213	survived	equivalent: the swapped clauses' patterns cannot overlap
-11b685246ecd	survived	equivalent: the swapped clauses' patterns cannot overlap
-37b9d51afc7c	survived	equivalent: the swapped clauses' patterns cannot overlap
-cdaad9e0ab2b	survived	equivalent: the swapped clauses' patterns cannot overlap
+# Mutants that survive the core tests and vectors.
+d5443ba6b9ae	survived	equivalent: execution_revert is not among the claim categories, so the clauses cannot overlap
+5ce465d99b1e	survived	equivalent: the swapped clauses' patterns cannot overlap
+fbcef408e559	survived	equivalent: the swapped clauses' patterns cannot overlap
+6cb617fef6ba	survived	equivalent: the swapped clauses' patterns cannot overlap
+2ef69253aafb	survived	equivalent: the swapped clauses' patterns cannot overlap

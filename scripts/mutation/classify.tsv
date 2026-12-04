@@ -1,38 +1,35 @@
-# Mutants of lib/lasso_core/classify.ex that survive the core tests and vectors, by id, status and reason.
-# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
-# module can retire or rename them, and the check fails until this list is reviewed.
-aa60c9a82165	survived	equivalent: a bodiless head without defaults defines nothing
-1276372f3cb2	survived	equivalent: a bodiless head without defaults defines nothing
-3c9d7ef375a6	survived	equivalent: the swapped clauses' patterns cannot overlap
-10d99459c741	survived	equivalent: the swapped clauses' patterns cannot overlap
-23960a1d9f25	survived	equivalent: the swapped clauses' patterns cannot overlap
-d7e9a71c7f84	survived	equivalent: the swapped clauses' patterns cannot overlap
-ca5054d7e4c2	survived	equivalent: a bodiless head without defaults defines nothing
-47f9d12f2ea6	survived	equivalent: a bodiless head without defaults defines nothing
-782575bd9c80	survived	equivalent: the swapped clauses' patterns cannot overlap
-ed659b0bde3b	survived	equivalent: one more byte back can only be a lead whose length is at most 4, never more than the 4 held, or another continuation that also ends at 0
-a3e50e3480ee	survived	equivalent: the swapped clauses' patterns cannot overlap
-cc4b0c1fb2fd	survived	equivalent: the swapped clauses' patterns cannot overlap
-fba4f78bbb36	survived	equivalent: a four-byte lead is read only with at most three bytes held, so 5 and 4 both exceed it
-3f1757c6da2a	survived	equivalent: at least one byte is held, so a single-byte length of 0 or 1 never exceeds it
-e06c0d88313f	survived	equivalent: the swapped clauses' patterns cannot overlap
-8ac9edce7f0f	survived	equivalent: execution_revert with definitive_code is true under either clause
-8c0b90363ba2	survived	equivalent: the swapped clauses' patterns cannot overlap
-0f2cbcc699b6	survived	equivalent: the swapped clauses' patterns cannot overlap
-19742a06e68c	survived	equivalent: -31999 and -32000 differ only as unknown_error against unclassified_server_error, both of which become auth_error
-f0c69ab47bf0	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
-ee38dffec6b5	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
-1edc26a57904	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
-7b72eac0c9c7	survived	equivalent: the swapped clauses' patterns cannot overlap
-c035345d3c25	survived	equivalent: the swapped clauses' patterns cannot overlap
-a965865e15bd	survived	equivalent: the swapped clauses' patterns cannot overlap
-53688412c518	survived	equivalent: the swapped clauses' patterns cannot overlap
-ad4f73755eb4	survived	equivalent: the swapped clauses' patterns cannot overlap
-308316e196af	survived	equivalent: the swapped clauses' patterns cannot overlap
-595d1d121fba	survived	equivalent: the swapped clauses' patterns cannot overlap
-d72ec5d725d2	survived	equivalent: the swapped clauses' patterns cannot overlap
-3fb115658bd6	survived	equivalent: the swapped clauses' patterns cannot overlap
-60c7591ac340	survived	equivalent: the swapped clauses' patterns cannot overlap
-05f2d680906f	survived	equivalent: the swapped clauses' patterns cannot overlap
-9b25d6ef46ec	survived	equivalent: the swapped clauses' patterns cannot overlap
-6cc0f6402c2d	survived	equivalent: the swapped clauses' patterns cannot overlap
+# Mutants that survive the core tests and vectors.
+a476a2fba3d6	survived	equivalent: a bodiless head without defaults defines nothing
+7b029f77ddea	survived	equivalent: a bodiless head without defaults defines nothing
+bf35ed896339	survived	equivalent: the swapped clauses' patterns cannot overlap
+1b822db13d8c	survived	equivalent: the swapped clauses' patterns cannot overlap
+1e68fbc49aff	survived	equivalent: the swapped clauses' patterns cannot overlap
+ebedc52eaf60	survived	equivalent: the swapped clauses' patterns cannot overlap
+8c59acc2ef7f	survived	equivalent: the swapped clauses' patterns cannot overlap
+cf89b8cdc83e	survived	equivalent: the swapped clauses' patterns cannot overlap
+85e3847ba7b8	survived	equivalent: the swapped clauses' patterns cannot overlap
+98ca4d5ba355	survived	equivalent: execution_revert with definitive_code is true under either clause
+3c44f2784573	survived	equivalent: the swapped clauses' patterns cannot overlap
+da6514d9ae7b	survived	equivalent: the swapped clauses' patterns cannot overlap
+067849de4704	survived	The map and binary clauses are disjoint.
+c620e8d5b23a	survived	A fourth trailing byte can only finish a sequence of at most four bytes or extend a continuation run. Either way the result is zero.
+2494ea6c3af1	survived	A four-byte lead is checked only when at most three bytes are held, so a length of four or five gives the same result.
+e8f3f466b437	survived	equivalent: at least one byte is held, so a single-byte length of 0 or 1 never exceeds it
+6e5f00f56f6e	survived	equivalent: -31999 and -32000 differ only as unknown_error against unclassified_server_error, both of which become auth_error
+eeed892ded0e	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+94fa465fbac2	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+60923b6e5fc8	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+18d757b30dbb	survived	equivalent: the swapped clauses' patterns cannot overlap
+37b8b75a48bc	survived	equivalent: the swapped clauses' patterns cannot overlap
+559b8f6dfd01	survived	equivalent: the swapped clauses' patterns cannot overlap
+fe23468d0862	survived	equivalent: the swapped clauses' patterns cannot overlap
+be1f26bbee44	survived	equivalent: the swapped clauses' patterns cannot overlap
+2a8aa2b6b862	survived	equivalent: the swapped clauses' patterns cannot overlap
+46b9dea2b5e7	survived	equivalent: the swapped clauses' patterns cannot overlap
+8de4a63de283	survived	equivalent: the swapped clauses' patterns cannot overlap
+b6fdfe86b581	survived	equivalent: the swapped clauses' patterns cannot overlap
+e8d30f90deca	survived	equivalent: the swapped clauses' patterns cannot overlap
+b33d8eb34b48	survived	equivalent: the swapped clauses' patterns cannot overlap
+9108f67dc152	survived	equivalent: the swapped clauses' patterns cannot overlap
+a0074e15e8e5	survived	equivalent: the swapped clauses' patterns cannot overlap
+7997fe67cc4b	survived	The only caller uses this value as the left operand of ||, where nil and false both select the historical check.
