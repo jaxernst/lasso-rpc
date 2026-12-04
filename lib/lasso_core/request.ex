@@ -1230,7 +1230,6 @@ defmodule LassoCore.Request do
   defp awaited([_effect | commands]), do: awaited(commands)
 
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
-  defp answers?({:read_clock, _purpose}, _observation), do: false
   defp answers?(awaiting, :fallback_none), do: :lists.member(:fallback_none, expects(awaiting))
   defp answers?(awaiting, observation), do: :lists.member(elem(observation, 0), expects(awaiting))
 
