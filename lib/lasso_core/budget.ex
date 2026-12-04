@@ -77,7 +77,7 @@ defmodule LassoCore.Budget do
 
   @spec remaining_ms(t(), integer()) :: non_neg_integer()
   def remaining_ms(%{deadline_us: deadline_us}, now_us),
-    do: whole_ms(max(0, deadline_us - now_us))
+    do: max(div(deadline_us - now_us, 1_000), 0)
 
   @spec cap_deadline(t(), integer()) :: t()
   def cap_deadline(%{deadline_us: current} = budget, deadline_us) when is_integer(deadline_us) do
@@ -155,8 +155,7 @@ defmodule LassoCore.Budget do
   least 1.
   """
   @spec wait_ms(integer(), integer()) :: pos_integer()
-  def wait_ms(deadline_us, now_us) when deadline_us - now_us <= 1_000, do: 1
-  def wait_ms(deadline_us, now_us), do: whole_ms_up(deadline_us - now_us)
+  def wait_ms(deadline_us, now_us), do: max(div(deadline_us - now_us + 999, 1_000), 1)
 
   @doc """
   The cutoff for an attempt reserved at `reserved_at_us` with `attempt_timeout_ms`.
@@ -222,12 +221,5 @@ defmodule LassoCore.Budget do
 
   defp attempt_timeout_ms(_budget, remaining_ms, _fallback_available?), do: remaining_ms
 
-  # Whole units of a non-negative amount, rounded down. Every divisor is a positive constant,
-  # and `div` rounds toward zero, which for these amounts is down.
-  defp whole_ms(us) when us >= 0, do: div(us, 1_000)
-
-  defp share(ms, percent) when ms >= 0, do: div(ms * percent, 100)
-
-  # Whole milliseconds of a positive amount, rounded up.
-  defp whole_ms_up(us) when us > 0, do: div(us + 999, 1_000)
+  defp share(ms, percent), do: div(ms * percent, 100)
 end

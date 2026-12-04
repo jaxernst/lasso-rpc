@@ -1,0 +1,7 @@
+# Mutants of lib/lasso_core/hedge.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+c25c37aceff4	survived	equivalent: a range unbounded at both ends is refused by either clause
+cb41c2bd2abb	survived	equivalent: a range with latest at either end is bounded under either clause
+d9b736791a56	survived	equivalent: with a block number before latest, to >= from holds because an atom compares greater than any integer
+75bef7905867	survived	equivalent: with a block number before latest, to >= from holds because an atom compares greater than any integer

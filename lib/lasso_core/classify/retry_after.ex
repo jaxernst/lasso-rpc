@@ -16,7 +16,7 @@ defmodule LassoCore.Classify.RetryAfter do
 
   def from_body(_error), do: nil
 
-  defp body_retry_after_seconds(seconds) when is_integer(seconds) and seconds >= 0,
+  defp body_retry_after_seconds(seconds) when is_integer(seconds),
     do: seconds_to_ms(seconds)
 
   defp body_retry_after_seconds(value) when is_binary(value) do

@@ -1,0 +1,38 @@
+# Mutants of lib/lasso_core/classify.ex that survive the core tests and vectors, by id, status and reason.
+# Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
+# module can retire or rename them, and the check fails until this list is reviewed.
+1414f4efc73c	survived	equivalent: a bodiless head without defaults defines nothing
+f4a04a35acd2	survived	equivalent: a bodiless head without defaults defines nothing
+4da911c01e8d	survived	equivalent: the swapped clauses' patterns cannot overlap
+8de82d9c8fed	survived	equivalent: the swapped clauses' patterns cannot overlap
+07b770277e5a	survived	equivalent: the swapped clauses' patterns cannot overlap
+74b32310d02d	survived	equivalent: the swapped clauses' patterns cannot overlap
+5be2d999173d	survived	equivalent: a bodiless head without defaults defines nothing
+b2bc99a7ec85	survived	equivalent: a bodiless head without defaults defines nothing
+4f1f5059cc0e	survived	equivalent: the swapped clauses' patterns cannot overlap
+9f4423d8490f	survived	equivalent: the swapped clauses' patterns cannot overlap
+7aedcb553323	survived	equivalent: the swapped clauses' patterns cannot overlap
+1c14e9c5538a	survived	equivalent: the swapped clauses' patterns cannot overlap
+04eab117acc6	survived	equivalent: execution_revert with definitive_code is true under either clause
+4fd779867939	survived	equivalent: the swapped clauses' patterns cannot overlap
+344283acbaa5	survived	equivalent: the swapped clauses' patterns cannot overlap
+6e55f4ee0d69	survived	equivalent: one more byte back can only be a lead whose length is at most 4, never more than the 4 held, or another continuation that also ends at 0
+26a3d2dcdb2f	survived	equivalent: a four-byte lead is read only with at most three bytes held, so 5 and 4 both exceed it
+2edd1c9c88a7	survived	equivalent: at least one byte is held, so a single-byte length of 0 or 1 never exceeds it
+bf241941b44b	survived	equivalent: -31999 and -32000 differ only as unknown_error against unclassified_server_error, both of which become auth_error
+8411c60961fa	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+cf26be33031c	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+92c062551a97	survived	equivalent: -32000 is decided earlier as the generic server error, so the range's upper bound is only reached below it
+3928013ed25c	survived	equivalent: the swapped clauses' patterns cannot overlap
+d17d19120b55	survived	equivalent: the swapped clauses' patterns cannot overlap
+98221758aceb	survived	equivalent: the swapped clauses' patterns cannot overlap
+3a0addbbdb6c	survived	equivalent: the swapped clauses' patterns cannot overlap
+1e301c4a670b	survived	equivalent: the swapped clauses' patterns cannot overlap
+e1501250d1cf	survived	equivalent: the swapped clauses' patterns cannot overlap
+34979a2f9aba	survived	equivalent: the swapped clauses' patterns cannot overlap
+a52b48e05851	survived	equivalent: the swapped clauses' patterns cannot overlap
+4324bb9532cb	survived	equivalent: the swapped clauses' patterns cannot overlap
+29257aa843b8	survived	equivalent: the swapped clauses' patterns cannot overlap
+ece4989acff1	survived	equivalent: the swapped clauses' patterns cannot overlap
+6480c80473dc	survived	equivalent: the swapped clauses' patterns cannot overlap
+3d3541bc2771	survived	equivalent: the swapped clauses' patterns cannot overlap
