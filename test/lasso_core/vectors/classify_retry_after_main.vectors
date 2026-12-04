@@ -1,0 +1,488 @@
+%% LassoCore.Classify.RetryAfter: each term after the first is {Function, Args, Result}, where
+%% Result is {ok, Value} or {raise, Class, Reason}. Hints in error data, payloads, headers and
+%% wording at the bounds that matter, each with the result main's private helpers in
+%% Lasso.Core.Support.ErrorNormalizer return at c37a86cfd (lib/lasso/core/support/error_normalizer.ex
+%% 655-802): body_retry_after as from_body, bounded_retry_after as bounded, extract_retry_after as
+%% from_payload, parse_retry_after_value as header_value, websocket_retry_after_data as
+%% websocket_data and add_retry_after as put.
+{module,'Elixir.LassoCore.Classify.RetryAfter'}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => -1},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 0},
+              error_message => nil}],
+           {ok,0}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 1},
+              error_message => nil}],
+           {ok,1}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 600000},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 600001},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => 1.0},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => <<"5">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after_ms">> => nil},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => -1},error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 0},error_message => nil}],
+           {ok,0}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 1},error_message => nil}],
+           {ok,1000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 599},error_message => nil}],
+           {ok,599000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 600},error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 601},error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 1.5},error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => 600.5},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => -0.5},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"0">>},
+              error_message => nil}],
+           {ok,0}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"00">>},
+              error_message => nil}],
+           {ok,0}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"-0">>},
+              error_message => nil}],
+           {ok,0}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"-5">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"+5">>},
+              error_message => nil}],
+           {ok,5000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"5">>},
+              error_message => nil}],
+           {ok,5000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"0600">>},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"599">>},
+              error_message => nil}],
+           {ok,599000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"600">>},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"601">>},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"99999999999999999999">>},
+              error_message => nil}],
+           {ok,600000}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"1.5">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"abc">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"5abc">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<" 5">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<>>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"-">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"+">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => <<"0x10">>},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => nil},error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => atom},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => #{<<"retry_after">> => [1]},error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 5 seconds">>}],
+           {ok,5000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"Try Again In 1.5 Seconds">>}],
+           {ok,1500}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 1.25 seconds">>}],
+           {ok,1250}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 1.2345 seconds">>}],
+           {ok,1234}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 0.0001 seconds">>}],
+           {ok,0}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 0.999 seconds">>}],
+           {ok,999}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 599.9999 seconds">>}],
+           {ok,599999}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 600.5 seconds">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 601 seconds">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 0 seconds">>}],
+           {ok,0}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 000 seconds">>}],
+           {ok,0}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 9999999 seconds">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 2 minutes">>}],
+           {ok,120000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 9 minutes">>}],
+           {ok,540000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 10 minutes">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 11 minutes">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 0 minutes">>}],
+           {ok,0}}.
+{from_body,[#{error_data => nil,
+              error_message => <<"try again in 0010 minutes">>}],
+           {ok,600000}}.
+{from_body,[#{error_data => nil,error_message => <<"please wait">>}],{ok,nil}}.
+{from_body,[#{error_data => nil,error_message => <<>>}],{ok,nil}}.
+{from_body,[#{error_data => nil,error_message => nil}],{ok,nil}}.
+{from_body,[#{error_data => nil,error_message => 5}],{ok,nil}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => -1},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,9000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => -1},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => -1},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,3000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => -1},
+              error_message => nil}],
+           {ok,3000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => -1},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,4000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => -1},
+              error_message => nil}],
+           {ok,4000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => -1},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,9000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => -1},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => 7},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => 7},
+              error_message => nil}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => 7},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => 7},
+              error_message => nil}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => 7},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => 7},
+              error_message => nil}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => 7},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => 7},
+              error_message => nil}],
+           {ok,7}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => nil},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,9000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => -1,<<"retry_after_ms">> => nil},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => nil},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,3000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => 3,<<"retry_after_ms">> => nil},
+              error_message => nil}],
+           {ok,3000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => nil},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,4000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => <<"4">>,<<"retry_after_ms">> => nil},
+              error_message => nil}],
+           {ok,4000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => nil},
+              error_message => <<"try again in 9 seconds">>}],
+           {ok,9000}}.
+{from_body,[#{error_data =>
+                  #{<<"retry_after">> => nil,<<"retry_after_ms">> => nil},
+              error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{error_data => [{retry_after,5}],
+              error_message => <<"try again in 2 seconds">>}],
+           {ok,2000}}.
+{from_body,[#{error_data => #{retry_after_ms => 5},error_message => nil}],
+           {ok,nil}}.
+{from_body,[#{}],{ok,nil}}.
+{from_body,[nil],{ok,nil}}.
+{from_body,[<<"try again in 5 seconds">>],{ok,nil}}.
+{bounded,[-1],{ok,nil}}.
+{bounded,[0],{ok,0}}.
+{bounded,[1],{ok,1}}.
+{bounded,[600000],{ok,600000}}.
+{bounded,[600001],{ok,600000}}.
+{bounded,[1.0],{ok,nil}}.
+{bounded,[<<"5">>],{ok,nil}}.
+{bounded,[nil],{ok,nil}}.
+{bounded,[x],{ok,nil}}.
+{from_payload,[#{retry_after_ms => -1}],{ok,nil}}.
+{from_payload,[#{retry_after_ms => 0}],{ok,0}}.
+{from_payload,[#{retry_after_ms => 1}],{ok,1}}.
+{from_payload,[#{retry_after_ms => 600000}],{ok,600000}}.
+{from_payload,[#{retry_after_ms => 600001}],{ok,600000}}.
+{from_payload,[#{retry_after_ms => 1.0}],{ok,nil}}.
+{from_payload,[#{retry_after_ms => <<"5">>}],{ok,nil}}.
+{from_payload,[#{retry_after_ms => nil}],{ok,nil}}.
+{from_payload,[#{retry_after => -1}],{ok,nil}}.
+{from_payload,[#{retry_after => 0}],{ok,0}}.
+{from_payload,[#{retry_after => 1}],{ok,1000}}.
+{from_payload,[#{retry_after => 599}],{ok,599000}}.
+{from_payload,[#{retry_after => 600}],{ok,600000}}.
+{from_payload,[#{retry_after => 601}],{ok,600000}}.
+{from_payload,[#{retry_after => 1.5}],{ok,nil}}.
+{from_payload,[#{retry_after => 600.5}],{ok,nil}}.
+{from_payload,[#{retry_after => -0.5}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"0">>}],{ok,0}}.
+{from_payload,[#{retry_after => <<"00">>}],{ok,0}}.
+{from_payload,[#{retry_after => <<"-0">>}],{ok,0}}.
+{from_payload,[#{retry_after => <<"-5">>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"+5">>}],{ok,5000}}.
+{from_payload,[#{retry_after => <<"5">>}],{ok,5000}}.
+{from_payload,[#{retry_after => <<"0600">>}],{ok,600000}}.
+{from_payload,[#{retry_after => <<"599">>}],{ok,599000}}.
+{from_payload,[#{retry_after => <<"600">>}],{ok,600000}}.
+{from_payload,[#{retry_after => <<"601">>}],{ok,600000}}.
+{from_payload,[#{retry_after => <<"99999999999999999999">>}],{ok,600000}}.
+{from_payload,[#{retry_after => <<"1.5">>}],{ok,1000}}.
+{from_payload,[#{retry_after => <<"abc">>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"5abc">>}],{ok,5000}}.
+{from_payload,[#{retry_after => <<" 5">>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<>>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"-">>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"+">>}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"0x10">>}],{ok,0}}.
+{from_payload,[#{retry_after => nil}],{ok,nil}}.
+{from_payload,[#{retry_after => atom}],{ok,nil}}.
+{from_payload,[#{retry_after => [1]}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => -1}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => 0}],{ok,0}}.
+{from_payload,[#{<<"retry_after">> => 1}],{ok,1000}}.
+{from_payload,[#{<<"retry_after">> => 599}],{ok,599000}}.
+{from_payload,[#{<<"retry_after">> => 600}],{ok,600000}}.
+{from_payload,[#{<<"retry_after">> => 601}],{ok,600000}}.
+{from_payload,[#{<<"retry_after">> => 1.5}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => 600.5}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => -0.5}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"0">>}],{ok,0}}.
+{from_payload,[#{<<"retry_after">> => <<"00">>}],{ok,0}}.
+{from_payload,[#{<<"retry_after">> => <<"-0">>}],{ok,0}}.
+{from_payload,[#{<<"retry_after">> => <<"-5">>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"+5">>}],{ok,5000}}.
+{from_payload,[#{<<"retry_after">> => <<"5">>}],{ok,5000}}.
+{from_payload,[#{<<"retry_after">> => <<"0600">>}],{ok,600000}}.
+{from_payload,[#{<<"retry_after">> => <<"599">>}],{ok,599000}}.
+{from_payload,[#{<<"retry_after">> => <<"600">>}],{ok,600000}}.
+{from_payload,[#{<<"retry_after">> => <<"601">>}],{ok,600000}}.
+{from_payload,[#{<<"retry_after">> => <<"99999999999999999999">>}],
+              {ok,600000}}.
+{from_payload,[#{<<"retry_after">> => <<"1.5">>}],{ok,1000}}.
+{from_payload,[#{<<"retry_after">> => <<"abc">>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"5abc">>}],{ok,5000}}.
+{from_payload,[#{<<"retry_after">> => <<" 5">>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<>>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"-">>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"+">>}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => <<"0x10">>}],{ok,0}}.
+{from_payload,[#{<<"retry_after">> => nil}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => atom}],{ok,nil}}.
+{from_payload,[#{<<"retry_after">> => [1]}],{ok,nil}}.
+{from_payload,[#{body => <<"try again in 5 seconds">>}],{ok,5000}}.
+{from_payload,[#{body => <<"Try Again In 1.5 Seconds">>}],{ok,1500}}.
+{from_payload,[#{body => <<"try again in 1.25 seconds">>}],{ok,1250}}.
+{from_payload,[#{body => <<"try again in 1.2345 seconds">>}],{ok,1234}}.
+{from_payload,[#{body => <<"try again in 0.0001 seconds">>}],{ok,0}}.
+{from_payload,[#{body => <<"try again in 0.999 seconds">>}],{ok,999}}.
+{from_payload,[#{body => <<"try again in 599.9999 seconds">>}],{ok,599999}}.
+{from_payload,[#{body => <<"try again in 600.5 seconds">>}],{ok,600000}}.
+{from_payload,[#{body => <<"try again in 601 seconds">>}],{ok,600000}}.
+{from_payload,[#{body => <<"try again in 0 seconds">>}],{ok,0}}.
+{from_payload,[#{body => <<"try again in 000 seconds">>}],{ok,0}}.
+{from_payload,[#{body => <<"try again in 9999999 seconds">>}],{ok,600000}}.
+{from_payload,[#{body => <<"try again in 2 minutes">>}],{ok,120000}}.
+{from_payload,[#{body => <<"try again in 9 minutes">>}],{ok,540000}}.
+{from_payload,[#{body => <<"try again in 10 minutes">>}],{ok,600000}}.
+{from_payload,[#{body => <<"try again in 11 minutes">>}],{ok,600000}}.
+{from_payload,[#{body => <<"try again in 0 minutes">>}],{ok,0}}.
+{from_payload,[#{body => <<"try again in 0010 minutes">>}],{ok,600000}}.
+{from_payload,[#{body => <<"please wait">>}],{ok,nil}}.
+{from_payload,[#{body => <<>>}],{ok,nil}}.
+{from_payload,[#{body => nil}],{ok,nil}}.
+{from_payload,[#{body => 5}],{ok,nil}}.
+{from_payload,[#{<<"body">> => <<"try again in 5 seconds">>}],{ok,5000}}.
+{from_payload,[#{<<"body">> => <<"Try Again In 1.5 Seconds">>}],{ok,1500}}.
+{from_payload,[#{<<"body">> => <<"try again in 1.25 seconds">>}],{ok,1250}}.
+{from_payload,[#{<<"body">> => <<"try again in 1.2345 seconds">>}],{ok,1234}}.
+{from_payload,[#{<<"body">> => <<"try again in 0.0001 seconds">>}],{ok,0}}.
+{from_payload,[#{<<"body">> => <<"try again in 0.999 seconds">>}],{ok,999}}.
+{from_payload,[#{<<"body">> => <<"try again in 599.9999 seconds">>}],
+              {ok,599999}}.
+{from_payload,[#{<<"body">> => <<"try again in 600.5 seconds">>}],{ok,600000}}.
+{from_payload,[#{<<"body">> => <<"try again in 601 seconds">>}],{ok,600000}}.
+{from_payload,[#{<<"body">> => <<"try again in 0 seconds">>}],{ok,0}}.
+{from_payload,[#{<<"body">> => <<"try again in 000 seconds">>}],{ok,0}}.
+{from_payload,[#{<<"body">> => <<"try again in 9999999 seconds">>}],
+              {ok,600000}}.
+{from_payload,[#{<<"body">> => <<"try again in 2 minutes">>}],{ok,120000}}.
+{from_payload,[#{<<"body">> => <<"try again in 9 minutes">>}],{ok,540000}}.
+{from_payload,[#{<<"body">> => <<"try again in 10 minutes">>}],{ok,600000}}.
+{from_payload,[#{<<"body">> => <<"try again in 11 minutes">>}],{ok,600000}}.
+{from_payload,[#{<<"body">> => <<"try again in 0 minutes">>}],{ok,0}}.
+{from_payload,[#{<<"body">> => <<"try again in 0010 minutes">>}],{ok,600000}}.
+{from_payload,[#{<<"body">> => <<"please wait">>}],{ok,nil}}.
+{from_payload,[#{<<"body">> => <<>>}],{ok,nil}}.
+{from_payload,[#{<<"body">> => nil}],{ok,nil}}.
+{from_payload,[#{<<"body">> => 5}],{ok,nil}}.
+{from_payload,[#{retry_after => <<"9">>,retry_after_ms => -1}],{ok,9000}}.
+{from_payload,[#{retry_after => <<"9">>,retry_after_ms => 4}],{ok,4}}.
+{from_payload,[#{retry_after => <<"bad">>,<<"retry_after">> => <<"9">>}],
+              {ok,nil}}.
+{from_payload,[#{body => <<"try again in 2 seconds">>,
+                 <<"retry_after">> => <<"8">>}],
+              {ok,8000}}.
+{from_payload,[#{body => 5,<<"body">> => <<"try again in 3 seconds">>}],
+              {ok,3000}}.
+{from_payload,[#{body => <<"nothing">>,
+                 <<"body">> => <<"try again in 3 seconds">>}],
+              {ok,nil}}.
+{from_payload,[#{<<"retry_after_ms">> => 5}],{ok,nil}}.
+{from_payload,[#{}],{ok,nil}}.
+{from_payload,[nil],{ok,nil}}.
+{from_payload,[[{retry_after,5}]],{ok,nil}}.
+{header_value,[-1],{ok,nil}}.
+{header_value,[0],{ok,0}}.
+{header_value,[1],{ok,1000}}.
+{header_value,[599],{ok,599000}}.
+{header_value,[600],{ok,600000}}.
+{header_value,[601],{ok,600000}}.
+{header_value,[1.5],{ok,nil}}.
+{header_value,[600.5],{ok,nil}}.
+{header_value,[-0.5],{ok,nil}}.
+{header_value,[<<"0">>],{ok,0}}.
+{header_value,[<<"00">>],{ok,0}}.
+{header_value,[<<"-0">>],{ok,0}}.
+{header_value,[<<"-5">>],{ok,nil}}.
+{header_value,[<<"+5">>],{ok,5000}}.
+{header_value,[<<"5">>],{ok,5000}}.
+{header_value,[<<"0600">>],{ok,600000}}.
+{header_value,[<<"599">>],{ok,599000}}.
+{header_value,[<<"600">>],{ok,600000}}.
+{header_value,[<<"601">>],{ok,600000}}.
+{header_value,[<<"99999999999999999999">>],{ok,600000}}.
+{header_value,[<<"1.5">>],{ok,1000}}.
+{header_value,[<<"abc">>],{ok,nil}}.
+{header_value,[<<"5abc">>],{ok,5000}}.
+{header_value,[<<" 5">>],{ok,nil}}.
+{header_value,[<<>>],{ok,nil}}.
+{header_value,[<<"-">>],{ok,nil}}.
+{header_value,[<<"+">>],{ok,nil}}.
+{header_value,[<<"0x10">>],{ok,0}}.
+{header_value,[nil],{ok,nil}}.
+{header_value,[atom],{ok,nil}}.
+{header_value,[[1]],{ok,nil}}.
+{websocket_data,[[]],{ok,nil}}.
+{websocket_data,[[{<<"Retry-After">>,<<"5">>}]],
+                {ok,#{retry_after_ms => 5000}}}.
+{websocket_data,[[{<<"retry-after">>,<<"bad">>},{<<"RETRY-AFTER">>,<<"7">>}]],
+                {ok,#{retry_after_ms => 7000}}}.
+{websocket_data,[[{retry_after,<<"5">>},{<<"retry-after">>,<<"3">>}]],
+                {ok,#{retry_after_ms => 3000}}}.
+{websocket_data,[[{<<"x-other">>,<<"1">>}]],{ok,nil}}.
+{websocket_data,[[{<<"retry-after">>,2}]],{ok,#{retry_after_ms => 2000}}}.
+{websocket_data,[[{<<"retry-after">>,-1},{<<"retry-after">>,4}]],
+                {ok,#{retry_after_ms => 4000}}}.
+{websocket_data,[[{<<"retry-after">>,<<"-1">>}]],{ok,nil}}.
+{websocket_data,[[{<<"retry-after">>,<<"0">>}]],{ok,#{retry_after_ms => 0}}}.
+{websocket_data,[[{<<"retry-after">>,<<"601">>}]],
+                {ok,#{retry_after_ms => 600000}}}.
+{websocket_data,[[<<"junk">>,{<<"retry-after">>,<<"1">>}]],
+                {ok,#{retry_after_ms => 1000}}}.
+{websocket_data,[[{<<"retry-after">>,nil}]],{ok,nil}}.
+{websocket_data,[nil],{ok,nil}}.
+{websocket_data,[#{<<"retry-after">> => <<"5">>}],{ok,nil}}.
+{put,[nil,#{retry_after => <<"5">>}],{ok,#{retry_after_ms => 5000}}}.
+{put,[nil,#{retry_after => <<"bad">>}],{ok,nil}}.
+{put,[nil,#{}],{ok,nil}}.
+{put,[nil,nil],{ok,nil}}.
+{put,[#{a => 1},#{retry_after => <<"5">>}],
+     {ok,#{a => 1,retry_after_ms => 5000}}}.
+{put,[#{a => 1},#{retry_after => <<"bad">>}],{ok,#{a => 1}}}.
+{put,[#{a => 1},#{}],{ok,#{a => 1}}}.
+{put,[#{a => 1},nil],{ok,#{a => 1}}}.
+{put,[<<"x">>,#{retry_after => <<"5">>}],{ok,#{retry_after_ms => 5000}}}.
+{put,[<<"x">>,#{retry_after => <<"bad">>}],{ok,<<"x">>}}.
+{put,[<<"x">>,#{}],{ok,<<"x">>}}.
+{put,[<<"x">>,nil],{ok,<<"x">>}}.
+{put,[[],#{retry_after => <<"5">>}],{ok,#{retry_after_ms => 5000}}}.
+{put,[[],#{retry_after => <<"bad">>}],{ok,[]}}.
+{put,[[],#{}],{ok,[]}}.
+{put,[[],nil],{ok,[]}}.
