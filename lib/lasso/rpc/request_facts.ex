@@ -13,7 +13,7 @@ defmodule Lasso.RPC.RequestFacts do
   """
 
   alias Lasso.Observations.{HeadReference, HeadSnapshot}
-  alias Lasso.RPC.{RequestAnalysis, RoutingPlan}
+  alias Lasso.RPC.RoutingPlan
 
   @enforce_keys [
     :profile,
@@ -57,7 +57,7 @@ defmodule Lasso.RPC.RequestFacts do
           chain_id: pos_integer(),
           scope_id: tuple(),
           method: String.t(),
-          block_facts: RequestAnalysis.block_facts(),
+          block_facts: LassoCore.Analysis.block_facts(),
           reference: head_reference(),
           captured_at_ms: integer()
         }
@@ -78,7 +78,7 @@ defmodule Lasso.RPC.RequestFacts do
   @spec capture(
           RoutingPlan.t(),
           String.t(),
-          RequestAnalysis.block_facts(),
+          LassoCore.Analysis.block_facts(),
           HeadSnapshot.t() | :unavailable,
           integer()
         ) :: t()
@@ -163,7 +163,7 @@ defmodule Lasso.RPC.RequestFacts do
   defp range_end?(_unusable_or_hash, _lo), do: false
 
   @doc "Numeric requested point or full logs interval, without inferring an unavailable height from a head."
-  @spec numeric_interval(RequestAnalysis.block_facts() | nil) ::
+  @spec numeric_interval(LassoCore.Analysis.block_facts() | nil) ::
           {non_neg_integer(), non_neg_integer()} | nil
   def numeric_interval(%{range: {from, to}}) do
     with {:ok, lo} <- fixed_height(%{block: from}),

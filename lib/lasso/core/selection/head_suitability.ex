@@ -32,7 +32,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   alias Lasso.BlockSync.{Observation, Registry}
   alias Lasso.Observations.{HeadCadence, HeadComparison, HeadSnapshot}
-  alias Lasso.RPC.{ExecutionEnvelope, RequestAnalysis, RoutingPlan}
+  alias Lasso.RPC.{ExecutionEnvelope, RoutingPlan}
 
   # Methods whose omitted block parameter clients resolve to the moving head.
   # Required-selector omissions keep no requirement. Client sources:
@@ -99,7 +99,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   carry none. A replay-safe read with no block parameter, such as a lookup by
   transaction hash, needs the moving head; writes and subscriptions carry none.
   """
-  @spec requirement(String.t(), RequestAnalysis.block_facts(), non_neg_integer() | nil) ::
+  @spec requirement(String.t(), LassoCore.Analysis.block_facts(), non_neg_integer() | nil) ::
           requirement() | nil
   def requirement(_method, _facts, recovery_height) when is_integer(recovery_height),
     do: {:recovery_height, recovery_height}
@@ -128,7 +128,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   @spec capture(
           RoutingPlan.t(),
           String.t(),
-          RequestAnalysis.block_facts(),
+          LassoCore.Analysis.block_facts(),
           non_neg_integer() | nil,
           HeadSnapshot.t() | :unavailable,
           integer()

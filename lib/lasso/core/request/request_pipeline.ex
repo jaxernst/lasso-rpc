@@ -42,7 +42,6 @@ defmodule Lasso.RPC.RequestPipeline do
     NullRecovery,
     PreparedRequest,
     ProviderKnowledge,
-    RequestAnalysis,
     RequestContext,
     RequestProjection,
     RequestTerminal,
@@ -62,7 +61,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias LassoCore.{Budget, Ending, ErrorChoice, Request}
+  alias LassoCore.{Analysis, Budget, Ending, ErrorChoice, Request}
 
   require LassoCore.ErrorChoice
 
@@ -162,7 +161,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts) do
     ctx = initialize_context(chain_id, method, params, opts)
-    ctx = %{ctx | block_facts: RequestAnalysis.block_facts(method, params)}
+    ctx = %{ctx | block_facts: Analysis.block_facts(method, params)}
 
     rpc_request = build_rpc_request(method, params, ctx, opts)
 
@@ -2338,7 +2337,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp selector_cell(%RequestContext{opts: %{request_origin: :client} = opts} = ctx) do
     strategy = if is_binary(opts.provider_override), do: :override, else: opts.strategy
-    {RequestAnalysis.selector_class(ctx.method, ctx.block_facts), strategy}
+    {Analysis.selector_class(ctx.method, ctx.block_facts), strategy}
   end
 
   defp selector_cell(_ctx), do: nil

@@ -83,7 +83,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Evidence do
         shape = shape(ctx.method, ctx.params, analysis, head_height)
 
         facts =
-          captured_facts(ctx, identity) || RequestAnalysis.block_facts(ctx.method, ctx.params)
+          captured_facts(ctx, identity) || LassoCore.Analysis.block_facts(ctx.method, ctx.params)
 
         height = Lasso.RPC.RequestFacts.numeric_interval(facts)
 

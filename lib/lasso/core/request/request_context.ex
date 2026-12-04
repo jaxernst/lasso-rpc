@@ -78,7 +78,7 @@ defmodule Lasso.RPC.RequestContext do
           claim_audit: Lasso.Core.Support.ClaimAudit.State.t() | nil,
           shadow_predictions: map(),
           learning_decision: map() | nil,
-          block_facts: Lasso.RPC.RequestAnalysis.block_facts(),
+          block_facts: LassoCore.Analysis.block_facts(),
           request_facts: Lasso.RPC.RequestFacts.t() | nil,
           null_recovery: Lasso.RPC.NullRecovery.State.t() | nil,
           missing_block: %{original?: boolean(), missing: map() | nil},

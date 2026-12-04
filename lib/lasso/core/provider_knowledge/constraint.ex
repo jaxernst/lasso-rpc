@@ -7,7 +7,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.{AttemptTerminal, RequestAnalysis}
+  alias Lasso.RPC.AttemptTerminal
+  alias LassoCore.Analysis
   alias Lasso.RPC.ProviderKnowledge.Revalidation
   alias Lasso.RPC.Response.Success
 
@@ -39,7 +40,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
 
     historical? =
       (constraint == :archival or not is_nil(verification)) and
-        is_integer(RequestAnalysis.historical_height(ctx.method, ctx.params))
+        is_integer(Analysis.historical_height(ctx.method, ctx.params))
 
     cond do
       constraint == :archival and historical? ->

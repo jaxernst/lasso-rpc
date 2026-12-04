@@ -29,7 +29,20 @@ defmodule LassoCore.Analysis do
   @resources [:blocks, :state, :logs, :receipts, :proofs, :traces]
   @max_height 9_223_372_036_854_775_807
 
+  @typedoc """
+  The resource class a historical read needs. Clients retain each separately:
+  state (geth-family 128 layers, Nethermind 64, reth full 10,064, Erigon
+  262,144), proofs, traces, and blocks, receipts and logs, which full nodes
+  usually keep. Learned and declared depth attach to the class, not the method.
+  """
   @type resource :: :blocks | :state | :logs | :receipts | :proofs | :traces | nil
+
+  @typedoc """
+  A block selector as the request states it. `earliest` keeps its tag with
+  height zero, and a block hash keeps an unknown height. `:omitted` is an
+  absent parameter. `:unusable` is malformed or ambiguous input, which supplies
+  no historical fact; request validation and responses are unaffected.
+  """
   @type selector ::
           {:number, non_neg_integer()}
           | {:tag, :earliest, 0}
@@ -37,9 +50,23 @@ defmodule LassoCore.Analysis do
           | {:hash, :unknown}
           | :omitted
           | :unusable
+  @typedoc """
+  Block facts independent of archival permission. `block` is the method's
+  positional selector, the block hash of a block-hash-only method, or an
+  `eth_getLogs` block hash; `range` holds both `eth_getLogs` endpoints. `nil`
+  means no recognized block selector: transaction-hash reads and block-hash
+  methods outside `hash_position/1` carry none.
+  """
   @type block_facts ::
           %{resource: resource(), block: selector() | nil, range: {selector(), selector()} | nil}
           | nil
+  @typedoc """
+  The shape of the block a request names, for workload census: `moving`
+  (`latest`, `pending`, `safe`, `finalized`, an omitted selector, and
+  `eth_blockNumber`), `number` (a numeric block or `earliest`), `hash`, `range`
+  (an `eth_getLogs` block range), `unusable` (malformed or ambiguous), or
+  `none` (no block selector).
+  """
   @type selector_class :: :moving | :number | :hash | :range | :unusable | :none
 
   @doc "Every historical resource class."
