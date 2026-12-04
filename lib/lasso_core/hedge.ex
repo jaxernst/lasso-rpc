@@ -35,7 +35,10 @@ defmodule LassoCore.Hedge do
   """
   @spec within_span?(span()) :: boolean()
   def within_span?(:any), do: true
-  def within_span?({{:some, limit}, {:ok, from}, {:ok, to}}), do: to >= from and limit >= to - from
+
+  def within_span?({{:some, limit}, {:ok, from}, {:ok, to}}),
+    do: to >= from and limit >= to - from
+
   def within_span?(_span), do: false
 
   # `latest` is resolved against the head once the hedge runs; a range of two block numbers

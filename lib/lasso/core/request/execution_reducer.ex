@@ -79,9 +79,6 @@ defmodule Lasso.RPC.ExecutionReducer do
 
   def commit(%__MODULE__{} = state), do: Attempt.commit(state)
 
-  @spec eligible?(t(), integer()) :: boolean()
-  def eligible?(%__MODULE__{} = state, event_us), do: Attempt.eligible?(state, event_us)
-
   @spec terminal_fact(t()) :: AttemptTerminal.t()
   def terminal_fact(%__MODULE__{terminal: :response, terminal_event: event, identity: identity}) do
     opts =

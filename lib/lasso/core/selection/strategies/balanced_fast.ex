@@ -93,27 +93,4 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
   defp summary(summaries, channel), do: RoutingEvidence.summary_for_channel(summaries, channel)
 
   defp uniforms(count), do: for(_draw <- 1..count//1, do: :rand.uniform())
-
-  @doc "Converts latency samples into bounded relative selection weights."
-  @spec relative_weights([number()], number()) :: [float()]
-  def relative_weights(latencies, beta \\ @default_beta)
-
-  def relative_weights([], _beta), do: []
-
-  def relative_weights(latencies, beta)
-      when is_list(latencies) and is_number(beta) and beta > 0,
-      do: Rank.relative_weights(latencies, beta)
-
-  @doc "Returns a weighted permutation using the supplied uniform sampler."
-  @spec weighted_permutation([{term(), number()}], (-> float())) :: [term()]
-  def weighted_permutation(weighted_items, uniform_fn \\ &:rand.uniform/0) do
-    {items, uniforms} =
-      weighted_items
-      |> Enum.map(fn {_item, weight} = weighted when is_number(weight) and weight > 0 ->
-        {weighted, uniform_fn.()}
-      end)
-      |> Enum.unzip()
-
-    Rank.weighted_permutation(items, uniforms)
-  end
 end

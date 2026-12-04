@@ -16,7 +16,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   }
 
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Strategies.{BalancedFast, LoadBalanced}
+  alias Lasso.RPC.Strategies.LoadBalanced
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.RPC.Selection.CandidateCursor
 
@@ -97,16 +97,16 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
           :rand.seed(:exsss, {seed, seed + 1, seed + 2})
 
           # Fresh fixtures carry no failure evidence, so load-balanced weighs every route
-          # alike; this draws the same random numbers its weighted permutations do.
-          order =
+          # alike and draws the same random numbers this order does. It calls the core
+          # directly, since a call into the mocked module here breaks the passthrough below.
+          groups =
             channels
-            |> Enum.group_by(& &1.instance_id)
+            |> Enum.map(&{&1, :none})
+            |> Enum.group_by(fn {channel, _rate} -> channel.instance_id end)
             |> Map.values()
-            |> Enum.map(&{&1, 1.0})
-            |> BalancedFast.weighted_permutation()
-            |> Enum.flat_map(fn group ->
-              group |> Enum.map(&{&1, 1.0}) |> BalancedFast.weighted_permutation()
-            end)
+
+          draws = for _draw <- 1..(length(groups) + length(channels)), do: :rand.uniform()
+          order = LassoCore.Rank.by_instance(groups, draws)
 
           List.last(order).provider_id == "capable"
         end)
@@ -299,7 +299,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       ranked = LoadBalanced.rank_channels(input, method, context(method), "public", 1)
       assert MapSet.new(ranked) == MapSet.new(input)
       assert LoadBalanced.order_fallbacks(ranked, method) == ranked
-      assert ExecutionEnvelope.new("safety", method, 2_000).dispatch_limit == 1
+      assert ExecutionEnvelope.budget(method, [], 2_000, 0, nil).dispatch_limit == 1
     end
 
     # Ranking keeps each instance's routes together. Distinct-instance fallback order belongs

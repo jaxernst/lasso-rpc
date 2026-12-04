@@ -132,14 +132,6 @@ defmodule Lasso.RPC.MissingBlock do
     )
   end
 
-  @doc """
-  The peer routes whose evidence shows an empty log answer's propagation gap,
-  and so the only routes its recovery may use.
-  """
-  @spec gap_routes(HeadSuitability.t(), map(), non_neg_integer()) :: [tuple()]
-  def gap_routes(%HeadSuitability{} = head, channel, height),
-    do: Recovery.gap_routes(core_head(head), {channel.instance_id, channel.transport}, height)
-
   defp kind({:ok, %Success{}}), do: :success
   defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available
   defp kind(_answer), do: :other

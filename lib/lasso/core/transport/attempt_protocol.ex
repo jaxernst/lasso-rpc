@@ -1,7 +1,6 @@
 defmodule Lasso.Core.Transport.AttemptProtocol do
   @moduledoc false
 
-  alias LassoCore.Attempt
   alias LassoCore.Attempt.Report
 
   @dispatch_context_key :lasso_attempt_dispatch_context
@@ -101,11 +100,6 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
       _state -> :not_started
     end
   end
-
-  @doc "Projects the gate snapshot into canonical dispatch observations."
-  @spec gate_observations([map()], map()) :: [map()]
-  def gate_observations(observations, snapshot),
-    do: Attempt.gate_observations(observations, snapshot)
 
   @spec context() :: context() | nil
   def context, do: Process.get(@dispatch_context_key)

@@ -11,10 +11,8 @@ defmodule Lasso.Core.Support.ErrorClassification do
   defdelegate categorize(code, message, data), to: Classify
   @doc false
   defdelegate categorize_with_path(code, message, data \\ nil), to: Classify
-  defdelegate categorize_with_claim(code, message, data \\ nil), to: Classify
   defdelegate invalid_request_plan_restriction?(code, message, data), to: Classify
   defdelegate quota_exhausted?(value), to: Classify
-  defdelegate provider_billing?(message), to: Classify
   defdelegate retriable?(code, message), to: Classify
   defdelegate retriable?(code, message, data), to: Classify
   defdelegate breaker_penalty?(category), to: Classify

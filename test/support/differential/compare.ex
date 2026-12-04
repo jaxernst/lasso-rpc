@@ -25,24 +25,10 @@ defmodule Lasso.Test.Differential.Compare do
   parameters, and what of it differs. A listed difference that does not appear fails too.
   """
 
-  # The visible differences each approved ruling makes: the test, the request it names by
-  # method and parameters, and the parts that differ, each `:received` or `{:sent, upstream}`;
-  # `{nil, nil, [:operator]}` names the test's metric writes and logs.
-  @listed %{
-    "Lasso.Test.Harness.RequestSamplingTest test a claim peer's answer is served though the writes after it cross the deadline" =>
-      {"ruling 1",
-       [
-         {"eth_getBalance", ["0x1111111111111111111111111111111111111111", "latest"],
-          [:received]},
-         {nil, nil, [:operator]}
-       ]},
-    "Lasso.Test.Harness.RequestSamplingTest test a head-policy answer is served though the writes after it cross the deadline" =>
-      {"ruling 1",
-       [{"eth_getBlockByNumber", ["latest", false], [:received]}, {nil, nil, [:operator]}]},
-    "Lasso.Harness.MissingBlockRecoveryTest test an alternate's block is judged though the writes after it cross the deadline" =>
-      {"ruling 1",
-       [{"eth_getBlockByNumber", ["0x2712", false], [:received]}, {nil, nil, [:operator]}]}
-  }
+  # The visible differences a change is approved to make, by test: the ruling, and the requests
+  # it names by method and parameters with the parts that differ, each `:received` or
+  # `{:sent, upstream}`; `{nil, nil, [:operator]}` names the test's metric writes and logs.
+  @listed %{}
 
   def main(args) do
     {opts, files} =

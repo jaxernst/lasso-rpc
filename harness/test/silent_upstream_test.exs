@@ -264,8 +264,6 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   defp ending(%{request: %{terminal_reason: reason, budget: budget}}),
     do: {reason, budget.dispatch_count}
 
-  defp ending(ctx), do: {ctx.terminal_reason, ctx.execution_envelope.dispatch_count}
-
   defp raw_sample(method, sample) do
     unique = Lasso.Test.Harness.Unique.integer()
     fleet = Fleet.start!(self(), "silent-raw-#{sample}-#{unique}")

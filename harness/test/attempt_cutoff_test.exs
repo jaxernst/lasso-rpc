@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   alias Lasso.Test.Harness.{Fleet, Tenant}
 
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner}
-  alias Lasso.RPC.{ExecutionEnvelope, RequestContext, RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
 
   @machine LassoCore.Request
@@ -79,17 +79,18 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
   end
 
   # Each send as {reservation time, owner cutoff}, read from the reservation's own clock
-  # reading and the cutoff its attempt owner receives. A build whose request machine reserves
-  # the send passes it the time since the request's start, which the shell reads from the
-  # request context.
+  # reading and the cutoff its attempt owner receives. The request machine's reservation
+  # carries the time since the request's start, which the shell reads from the request context.
   defp owner_cutoffs(fun) do
     collector = spawn_link(&collect/0)
     session = :trace.session_create(:attempt_cutoffs, collector, [])
 
     try do
       Code.ensure_loaded!(RequestOwner)
-      Code.ensure_loaded!(ExecutionEnvelope)
-      trace_reservations(session)
+      Code.ensure_loaded!(@machine)
+      reservation = [{[:_, {:reservation, :_, :_, :_}], [], []}]
+      1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
+      1 = :trace.function(session, {RequestContext, :since_start_us, 1}, true, [])
       1 = :trace.function(session, {RequestOwner, :execute, 4}, true, [])
       1 = :trace.process(session, self(), true, [:call])
       result = fun.()
@@ -104,16 +105,6 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
     end
   end
 
-  defp trace_reservations(session) do
-    if Code.ensure_loaded?(@machine) do
-      reservation = [{[:_, {:reservation, :_, :_, :_}], [], []}]
-      1 = :trace.function(session, {@machine, :step, 2}, reservation, [])
-      1 = :trace.function(session, {RequestContext, :since_start_us, 1}, true, [])
-    else
-      1 = :trace.function(session, {ExecutionEnvelope, :reserve_dispatch, 5}, true, [])
-    end
-  end
-
   defp sends([]), do: []
 
   defp sends([{:reserved, reserved_us}, {:cutoff, cutoff_us} | rest]),
@@ -123,10 +114,6 @@ defmodule Lasso.Test.Harness.AttemptCutoffTest do
 
   defp collect(events \\ [], started_us \\ nil) do
     receive do
-      {:trace, _pid, :call,
-       {ExecutionEnvelope, :reserve_dispatch, [_envelope, _instance, _transport, reserved_us, _]}} ->
-        collect([{:reserved, reserved_us} | events], started_us)
-
       {:trace, _pid, :call, {RequestContext, :since_start_us, [ctx]}} ->
         collect(events, ctx.started_at_us)
 

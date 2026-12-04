@@ -134,7 +134,9 @@ defmodule LassoCore.ErrorChoice do
   @doc "Whether a method-not-found rejection sits among attempts that failed otherwise."
   @spec mixed_method_not_found?([map()], category()) :: boolean()
   def mixed_method_not_found?(attempts, :method_not_found),
-    do: :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
+    do:
+      :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
+
   def mixed_method_not_found?(_attempts, _category), do: false
 
   @doc """

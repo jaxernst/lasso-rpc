@@ -41,9 +41,6 @@ defmodule Lasso.RPC.HeadPolicy do
   @spec valid_mode?(term()) :: boolean()
   def valid_mode?(mode), do: mode in ["off", "local", "global"]
 
-  @spec acquisition?(String.t(), term()) :: boolean()
-  def acquisition?(method, params), do: Head.acquisition?(method, params)
-
   @spec initialize(RequestContext.t()) :: RequestContext.t()
   def initialize(ctx) do
     case Head.protected(ctx.opts.request_origin, ctx.method, ctx.params) do
