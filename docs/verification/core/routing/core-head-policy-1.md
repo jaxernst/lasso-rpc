@@ -17,3 +17,5 @@ The oracle is the returned block, canonical state response, and attributed RPC f
 During a block burst, pin a protected read to one upstream before an independent report supports the new height. Require a refusal, then wait for that report and require a pinned read to a second upstream at the same height to succeed. A third upstream far ahead of both is refused even after its own report arrives.
 
 With a slow configured block time, a syncing upstream's cadence window alone cannot widen the response band. After three independent upstreams report agreeing fast windows, a local answer inside the wider band is served. The catch-up journey uses `harness/test/head_band_catchup_test.exs`.
+
+The expiry journey in `harness/test/head_policy_expiry_test.exs` holds a protected reply across reference expiry, holds another across corroborator expiry while the reference stays fresh, and starts a request after reference expiry. The JSON-RPC result, refusal reason and provider send distinguish policy decisions from timeouts.
