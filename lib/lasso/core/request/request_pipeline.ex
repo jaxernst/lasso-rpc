@@ -944,7 +944,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp query({:decline_missing, reason}, %{ctx: ctx, guard: caller_guard} = walk) do
     :ok = NullRecovery.decision(ctx, reason)
-    walk({:missing_declined, caller_and_deadline(ctx, caller_guard)}, walk)
+    walk({:missing_declined, caller_status(caller_guard)}, walk)
   end
 
   @compile {:inline, finish: 3}

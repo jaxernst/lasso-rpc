@@ -195,6 +195,57 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     end)
   end
 
+  test "a missing-block decline serves the held empty logs after its writer crosses the deadline" do
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, "eth_getLogs", 600))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
+
+    budget = LassoCore.Budget
+    :ok = :meck.new(budget, [:passthrough, :no_link])
+
+    :ok =
+      :meck.expect(budget, :new, fn timeout, safety, deadline, nonce ->
+        Map.put(:meck.passthrough([timeout, safety, deadline, nonce]), :dispatch_limit, 1)
+      end)
+
+    on_exit(fn -> :meck.unload(budget) end)
+
+    with_logs_world(fn tenant, [primary, _peer] = fleets ->
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(
+          handler,
+          [:lasso, :rpc, :null_recovery, :decision],
+          &__MODULE__.slow_dispatch_decline/4,
+          {self(), tenant.profile}
+        )
+
+      try do
+        tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
+        {reply, sends} = log_read(tenant, fleets, tip)
+        assert_received :dispatch_decline_entered
+        assert Enum.map(sends, & &1.fleet) == [primary.name]
+        assert %{"result" => []} = reply.body
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  @doc false
+  def slow_dispatch_decline(
+        _,
+        _,
+        %{profile: profile, result: :dispatch_budget_denied},
+        {observer, profile}
+      ) do
+    send(observer, :dispatch_decline_entered)
+    Process.sleep(750)
+  end
+
+  def slow_dispatch_decline(_, _, _, _), do: :ok
+
   test "an empty tip answer recovers through the in-band peer, past every further peer that pruned the block" do
     # Eight further peers fill the request's ten candidates with the primary and the in-band
     # peer, so recovery has to reach the last candidate.
