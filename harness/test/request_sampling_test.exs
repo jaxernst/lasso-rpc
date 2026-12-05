@@ -15,6 +15,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   @moduletag feature: ["core-failover-3"]
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
+  @unavailable "vendor_method_unavailable"
   @census [:lasso, :rpc, :claim_audit, :census]
   @block "eth_getBlockByNumber"
   @latest ["latest", false]
@@ -67,6 +68,53 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @block))
     end)
   end
+
+  test "a guarded method rejection checks whether its caller closed during the census" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-census-guard"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(handler, @census, &__MODULE__.pause_census/4, {self(), tenant.profile})
+
+      try do
+        wire =
+          tenant.rpc_url
+          |> String.replace("http://", "ws://")
+          |> String.replace("/rpc/", "/ws/rpc/")
+          |> Rpc.wire!()
+
+        Rpc.send!(wire, @unavailable)
+        assert_receive {:census_paused, request}, 2_000
+        Rpc.close!(wire)
+        Process.sleep(100)
+        send(request, :resume_census)
+
+        {_, _, terminal} =
+          Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @unavailable))
+
+        assert terminal.diagnostic == :caller_abandoned
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  @doc false
+  def pause_census(_, _, %{profile: profile, method: @unavailable}, {observer, profile}) do
+    send(observer, {:census_paused, self()})
+
+    receive do
+      :resume_census -> :ok
+    after
+      2_000 -> :ok
+    end
+  end
+
+  def pause_census(_, _, _, _), do: :ok
 
   test "a settled claim audit drops the original error from the returned context" do
     put_env(:claim_audit_mode, :on)
@@ -198,8 +246,11 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
   defp collect_calls(calls \\ []) do
     receive do
-      {:trace, _pid, :call, {_module, name, _args}} -> collect_calls([name | calls])
-      {:report, observer} -> send(observer, {:calls, Enum.reverse(calls)})
+      {:trace, _pid, :call, {_module, name, _args}} ->
+        collect_calls([name | calls])
+
+      {:report, observer} ->
+        send(observer, {:calls, Enum.reverse(calls)})
     end
   end
 
