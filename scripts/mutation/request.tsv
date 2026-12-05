@@ -1,5 +1,9 @@
 # Request mutants that survive the core tests and vectors.
-adcf1e8ad4b0	survived	Both error openness clauses return the same caller abandonment.
-2802581ad3ca	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
-fe5862d2f68f	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
-c5320edc57c9	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
+e562b2d8f09e	survived	Both error openness clauses return the same caller abandonment.
+8e6279534cde	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
+718961ffa235	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
+7485a8948aeb	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
+b755f6f46be9	survived	Only a null recovery can replace its original answer; it cannot hold a claim at settlement.
+9aa7371329f7	survived	The guarded rejection outcomes exclude policy retry, so the clauses are disjoint.
+1dc49df455e8	survived	A clock observation is a tuple; the adjacent clause accepts only two atoms.
+367fd3fec3c2	survived	Summarizing preserves the held lease, so the adapter never uses the release reason.

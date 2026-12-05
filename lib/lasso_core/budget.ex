@@ -90,12 +90,6 @@ defmodule LassoCore.Budget do
     %{budget | deadline_us: min(current, deadline_us)}
   end
 
-  @doc """
-  Spends the request's one exploratory extra send, shared by the interventions
-  that replace an answer already received: the claim audit's peer and the
-  numeric-null recovery's alternate. Fallback phases never renew it, and the
-  send still reserves within the deadline and dispatch limit.
-  """
   @spec spend_extra_send(t()) :: {:ok, t()} | {:error, :extra_send_spent}
   def spend_extra_send(%{extra_send: :available} = budget),
     do: {:ok, %{budget | extra_send: :spent}}

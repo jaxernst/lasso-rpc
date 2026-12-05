@@ -5,6 +5,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   """
   use ExUnit.Case, async: false
   alias Lasso.Core.Support.ClaimAudit
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
@@ -74,11 +75,16 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
       Fleet.script(second, @method, [], {:answer, "0x42"})
 
-      assert {:ok, %Success{} = response, ctx} =
-               RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+      {result, calls} =
+        traced_calls(fn ->
+          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+        end)
 
+      assert {:ok, %Success{} = response, ctx} = result
       assert {:ok, "0x42"} = Success.decode_result(response)
       Capacity.release(response, :test_complete)
+
+      assert Enum.count(calls, &(&1 == :release)) == 1
 
       assert ctx.claim_audit.status == :done
       assert is_nil(ctx.claim_audit.original_error)
@@ -108,7 +114,9 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         end)
 
       with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
-      assert [:order_siblings, :mode | _] = Enum.uniq(calls)
+
+      assert [:effect, :order_siblings, :mode | _] =
+               Enum.drop_while(calls, &(&1 != :effect))
     end)
   end
 
@@ -157,16 +165,24 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   defp failure(:terminal), do: {:error, -32_602, "invalid params"}
   defp failure(:fallback), do: {:error, -32_000, "internal error"}
 
-  # The names of the sibling ordering and claim mode calls the request makes, in order.
+  # Trace request calls through the returned answer, before the test releases it.
   defp traced_calls(fun) do
     collector = spawn_link(&collect_calls/0)
-    session = :trace.session_create(:sibling_order, collector, [])
+    session = :trace.session_create(:request_calls, collector, [])
 
     try do
       Code.ensure_loaded!(RequestPipeline)
       Code.ensure_loaded!(ClaimAudit)
+      Code.ensure_loaded!(UpstreamAdmission)
+      1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
       1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+
+      1 =
+        :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_rest, :_], [], []}], [
+          :local
+        ])
+
       1 = :trace.process(session, self(), true, [:call])
       result = fun.()
       :trace.process(session, self(), false, [:call])

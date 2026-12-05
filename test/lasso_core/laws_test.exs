@@ -5,7 +5,7 @@ defmodule LassoCore.LawsTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Attempt, Budget, Request}
+  alias LassoCore.{Attempt, Budget}
 
   @runs 500
   @deadline_us 100
@@ -54,99 +54,6 @@ defmodule LassoCore.LawsTest do
       assert budget.dispatch_count == length(budget.dispatched_channels), "seed #{seed}"
       assert Enum.sort(budget.dispatched_channels) == Enum.sort(held), "seed #{seed}"
     end
-  end
-
-  test "the core's retirements and settlements release each lease at most once" do
-    for seed <- 1..@runs do
-      draw = draws(seed)
-      {route, draw} = pick(draw, [:captured, :uncaptured])
-      {safety, draw} = pick(draw, [:broadcast, :other])
-      {events, draw} = lease_events(draw)
-      {settlement, _draw} = pick(draw, [:served, :local_terminal, :inconclusive])
-
-      run =
-        Enum.reduce(events, %{last: nil, original: nil, released: [], next: 1}, fn event, run ->
-          lease_event(event, run, route, safety)
-        end)
-
-      {run, answer} = settle(run, settlement)
-
-      assert run.released == Enum.uniq(run.released), "seed #{seed}"
-      refute answer != nil and answer in run.released, "seed #{seed}"
-    end
-  end
-
-  # An attempt starting retires the last error as the core decides; a failed attempt's error
-  # becomes the last; an audit holds the last typed error as its original.
-  defp lease_event({:fail, typed}, run, route, safety) do
-    run = retire(run, route, safety, :retry_started)
-    %{run | last: %{token: run.next, typed: typed}, next: run.next + 1}
-  end
-
-  defp lease_event(
-         :audit,
-         %{original: nil, last: %{typed: :typed} = last} = run,
-         _route,
-         _safety
-       ),
-       do: %{run | original: last}
-
-  defp lease_event({:retire, reason}, run, route, safety), do: retire(run, route, safety, reason)
-  defp lease_event(_event, run, _route, _safety), do: run
-
-  defp retire(%{last: nil} = run, _route, _safety, _reason), do: run
-
-  defp retire(%{last: last} = run, route, safety, reason) do
-    case Request.retirement(route, safety, last.typed, reason, last == run.original) do
-      :keep -> run
-      :summarize -> %{run | last: %{last | token: nil}}
-      :discard -> %{release(run, last) | last: %{last | token: nil}}
-    end
-  end
-
-  # The finish: an audit settles first, releasing its original and the last error's hold on it;
-  # then the answer replaces the last error, which leaves unless the answer carries its lease.
-  defp settle(%{original: nil} = run, _settlement), do: replace(run, nil)
-
-  defp settle(%{original: original} = run, :inconclusive),
-    do: replace(%{run | original: nil}, original.token)
-
-  defp settle(%{original: original} = run, settlement) do
-    run = %{release(run, original) | original: nil}
-    run = if run.last == original, do: %{run | last: %{original | token: nil}}, else: run
-
-    case settlement do
-      :served -> {run, run.next}
-      :local_terminal -> replace(run, nil)
-    end
-  end
-
-  defp replace(%{last: %{token: token}} = run, token), do: {run, token}
-  defp replace(%{last: nil} = run, answer), do: {run, answer}
-  defp replace(%{last: last} = run, answer), do: {release(run, last), answer}
-
-  defp release(run, %{token: nil}), do: run
-  defp release(run, %{token: token}), do: %{run | released: [token | run.released]}
-
-  defp lease_events(draw) do
-    {count, draw} = int(draw, 0..12)
-
-    Enum.map_reduce(1..count//1, draw, fn _step, draw ->
-      {kind, draw} = pick(draw, [:fail, :fail, :audit, :retire])
-
-      case kind do
-        :fail ->
-          {typed, draw} = pick(draw, [:typed, :typed, :untyped])
-          {{:fail, typed}, draw}
-
-        :audit ->
-          {:audit, draw}
-
-        :retire ->
-          {reason, draw} = pick(draw, [:retry_dispatched, :null_recovery_discarded])
-          {{:retire, reason}, draw}
-      end
-    end)
   end
 
   defp dispatch_step(:reserve, {instance, transport} = channel, budget, held, draw) do

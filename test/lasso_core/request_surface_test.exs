@@ -1,12 +1,13 @@
 defmodule LassoCore.RequestSurfaceTest do
   @moduledoc """
-  Exact results of the request functions the shell calls outside `step/2`. Each expected value
-  comes from the base request path at `cba13f54a` named above its test, not from the
-  machine.
+  Exact results of request transitions and the helpers the shell calls outside `step/2`.
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Budget, Request}
+  alias LassoCore.{Budget, Ending, Request}
+  alias LassoCore.Request.Recovery
+  require Ending
+  require Recovery
 
   defp request,
     do:
@@ -37,7 +38,7 @@ defmodule LassoCore.RequestSurfaceTest do
              request_dispatch_certainty: :not_dispatched,
              bypass_observed_limits: false,
              pin: :pinned,
-             recovering: false,
+             hold: :none,
              transaction: :none,
              log_read: true,
              attempt: :none,
@@ -76,28 +77,174 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.end_with(ended, :providers_exhausted) === ended
   end
 
-  # request_pipeline.ex:2300-2311: an unchecked finish takes the claim audit's guard while the
-  # audit is pending or checking a peer.
-  test "an unchecked finish borrows a pending or peer audit's guard" do
-    assert Request.finish_guard(:unchecked, :pending) == :audit
-    assert Request.finish_guard(:unchecked, :peer) == :audit
-    assert Request.finish_guard(:unchecked, :none) == :given
-    assert Request.finish_guard(:unchecked, :settled) == :given
-    assert Request.finish_guard(:given, :pending) == :given
-    assert Request.finish_guard(:given, :peer) == :given
+  test "the extra-send allowance preserves the claim minimum and recovery return margin" do
+    state = request()
+
+    attempt = %{
+      ending: Ending.predispatch_failure(reason: :unavailable, elapsed_us: 0),
+      error: :opaque,
+      identity: :none,
+      route: :none,
+      disposition: :ok,
+      claim_eligible: true,
+      answer: {:success, :null},
+      recovery: :none,
+      missing: :none
+    }
+
+    state = %{state | attempt: attempt}
+    exhausted = %{state.budget | dispatch_count: state.budget.dispatch_limit, extra_send: :spent}
+    denied = %{state | budget: exhausted, awaiting: :translate_range}
+
+    assert {:done, [], {_, {:claim_denied, :dispatch_budget_denied}}} =
+             Request.step(denied, {:range, :not_range_limit})
+
+    routes = [{"alternate", :http}]
+    [peer] = routes
+
+    head =
+      Recovery.head(
+        observations: [Recovery.observation(route: peer, fresh?: true, height: {:some, 100})],
+        band: 0
+      )
+
+    evidence =
+      {"eth_getBlockByNumber", :client, false, {:some, 100}, {:some, {head, {"original", :http}}}}
+
+    assert {:await, _, [], {:decline_missing, :extra_send_spent}} =
+             Request.step(%{denied | awaiting: :check_missing}, {:settled, :ordinary, evidence})
+
+    claim = %{state | awaiting: {:read_clock, :claim}}
+
+    assert {:await, _, [], :find_peer} = Request.step(claim, {:clock, :claim, 75_000})
+
+    assert {:done, [], {_, {:claim_denied, :deadline_denied}}} =
+             Request.step(claim, {:clock, :claim, 76_000})
+
+    recovery = %{
+      state
+      | awaiting: {:read_clock, :recovery},
+        hold: :missing_block,
+        attempt: %{attempt | missing: {100, routes}}
+    }
+
+    assert {:await, %{budget: %{deadline_us: 75_000, extra_send: :spent}}, [],
+            {:recover, 100, ^routes}} =
+             Request.step(recovery, {:clock, :recovery, 50_000})
+
+    assert {:await, _, [], {:decline_missing, :deadline_denied}} =
+             Request.step(recovery, {:clock, :recovery, 51_000})
   end
 
-  # request_pipeline.ex:2278-2297: a raw broadcast through a captured route keeps its error when
-  # a retry starts; otherwise a held original is summarized and any other error discarded.
-  test "a retired error is kept, summarized or discarded as base retires it" do
-    assert Request.retirement(:captured, :broadcast, :untyped, :retry_started, false) == :keep
-    assert Request.retirement(:uncaptured, :other, :untyped, :exhausted, true) == :keep
-    assert Request.retirement(:captured, :broadcast, :typed, :retry_started, true) == :keep
-    assert Request.retirement(:captured, :broadcast, :typed, :exhausted, false) == :discard
-    assert Request.retirement(:uncaptured, :broadcast, :typed, :retry_started, false) == :discard
-    assert Request.retirement(:captured, :other, :typed, :retry_started, true) == :summarize
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, true) == :summarize
-    assert Request.retirement(:uncaptured, :other, :typed, :exhausted, false) == :discard
+  test "dispatch applies the request's retirement to the previous error" do
+    state = %{request() | awaiting: {:activate, 1_000}}
+    signed = %{state | budget: %{state.budget | execution_safety: :raw_transaction_broadcast}}
+
+    assert {:await, _, [], :send} = Request.step(signed, {:activated, :ok, {:captured, :held}})
+    assert {:await, _, [], :send} = Request.step(state, {:activated, :ok, :none})
+
+    assert {:await, _, [{:retire_error, :discard, :retry_started}], :send} =
+             Request.step(signed, {:activated, :ok, {:uncaptured, :unheld}})
+
+    assert {:await, _, [{:retire_error, :summarize, :retry_started}], :send} =
+             Request.step(state, {:activated, :ok, {:captured, :held}})
+  end
+
+  test "a stale claim activation returns its ordinary reservation and keeps the extra send spent" do
+    budget = Budget.new(100, {:replay_safe, :registry}, :none, "stale")
+    {:ok, budget} = Budget.spend_extra_send(budget)
+    {:ok, budget, _} = Budget.reserve_dispatch(budget, "peer", :http, 1_000, :no_fallback)
+
+    request = %{
+      Request.new(budget, "eth_getBalance", :unpinned)
+      | awaiting: {:activate, 50_000},
+        hold: {:claim_audit, :pending}
+    }
+
+    assert {:await, request, [:abandon_receipt], :walk_on} =
+             Request.step(request, {:activated, {:stale, {"peer", :http}}})
+
+    assert request.budget.dispatch_count == 0
+    assert request.budget.dispatched_channels == []
+    assert request.budget.extra_send == :spent
+    assert request.hold == {:claim_audit, :pending}
+  end
+
+  test "activating a claim peer keeps its original lease and marks the peer in flight" do
+    state = %{request() | hold: {:claim_audit, :pending}, awaiting: {:activate, 1_000}}
+
+    assert {:await, %{hold: {:claim_audit, :peer}},
+            [{:retire_error, :summarize, :retry_started}, :record_claim_peer],
+            :send} =
+             Request.step(state, {:activated, :ok, {:uncaptured, :held}})
+  end
+
+  test "a recorded peer attempt carries its census role to the shell" do
+    attempt = %{
+      identity: %{instance_id: "peer", transport: :http},
+      ending: Ending.response(kind: :success),
+      certainty: :dispatched,
+      disposition: :continue,
+      rejection: :none,
+      details: :none,
+      answer: :other,
+      claim: {:unprepared, false},
+      budget_effect: :keep
+    }
+
+    state = %{request() | awaiting: {:report, :no_probe}, attempt: attempt}
+
+    report =
+      {:reported,
+       %{
+         disposition: :ok,
+         rejection: :none,
+         refused_vendor_groups: [],
+         historical: false,
+         details: :none,
+         answer: {:success, :other},
+         claim: {:unprepared, false},
+         refusal: :answered
+       }}
+
+    assert {:await, _, [{:commit_peer, :credential_answered}], :check_missing} =
+             Request.step(%{state | hold: {:claim_audit, :peer}}, report)
+
+    assert {:await, _, [{:commit, :credential_answered}], :check_missing} =
+             Request.step(state, report)
+  end
+
+  test "claim settlement serves the peer, restores the original or serves a local error" do
+    state = %{
+      request()
+      | hold: {:claim_audit, :peer},
+        awaiting: {:finish_claim, :fallback_failed}
+    }
+
+    assert {:done,
+            [
+              {:release_answer, :held, :claim_audit_succeeded},
+              {:settle_claim, :served}
+            ], {%{hold: :none}, :claim_success}} = Request.step(state, {:finish, :success})
+
+    assert {:done, [{:settle_claim, :inconclusive}], {%{hold: :none}, :claim_error}} =
+             Request.step(state, {:finish, {:error, :server_error, nil}})
+
+    assert {:done,
+            [
+              {:release_answer, :held, :claim_audit_local_terminal},
+              {:settle_claim, :local_terminal}
+            ],
+            {%{hold: :none}, :claim_error}} =
+             Request.step(state, {:finish, {:error, :timeout, :deadline_exhausted}})
+  end
+
+  test "a declined missing-block check releases the answer if its writer crosses the deadline" do
+    state = %{request() | hold: :missing_block, awaiting: {:decline_missing, :no_fresh_evidence}}
+
+    assert {:done, [{:release_answer, :qualified, :deadline_exhausted}],
+            {%{hold: :none}, {:stop, :deadline_exhausted}}} =
+             Request.step(state, {:missing_declined, :deadline_exhausted})
   end
 
   # request_pipeline.ex:2346-2349: past the deadline every error but a cancellation becomes
