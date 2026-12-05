@@ -863,16 +863,15 @@ defmodule LassoCore.Request do
   defp advance(request, {:range, {:range_limit, :local}}), do: follow(request, :range_terminal)
 
   defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
-    case Budget.extra_send(budget, :claim, {:clock, now_us}) do
-      :ok -> ask(request, :find_peer)
-      {:error, reason} -> claim_denied(request, reason)
-    end
+    if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms(),
+      do: claim_denied(request, :deadline_denied),
+      else: ask(request, :find_peer)
   end
 
   defp advance(request, {:peer, :none}), do: claim_denied(request, :no_peer)
 
   defp advance(%{budget: budget} = request, {:peer, :some}) do
-    case Budget.extra_send(budget, :claim, :reserve) do
+    case Budget.spend_extra_send(budget) do
       {:ok, budget} ->
         request = %{
           record_failure(request, :default)
@@ -888,16 +887,19 @@ defmodule LassoCore.Request do
   end
 
   defp advance(
-         %{budget: budget, attempt: %{missing: {height, routes}}} = request,
+         %{budget: %{deadline_us: deadline_us} = budget, attempt: %{missing: {height, routes}}} =
+           request,
          {:clock, :recovery, now_us}
        ) do
-    case Budget.extra_send(budget, :recovery, {:clock, now_us}) do
-      {:ok, budget} ->
-        request = record_success(%{request | budget: budget, hold: :null_recovery})
-        ask(request, {:recover, height, routes})
+    return_margin_ms = 25
 
-      {:error, reason} ->
-        decline_missing(request, reason)
+    if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms() + return_margin_ms do
+      decline_missing(request, :deadline_denied)
+    else
+      {:ok, budget} = Budget.spend_extra_send(budget)
+      budget = Budget.cap_deadline(budget, deadline_us - return_margin_ms * 1_000)
+      request = record_success(%{request | budget: budget, hold: :null_recovery})
+      ask(request, {:recover, height, routes})
     end
   end
 
@@ -1357,12 +1359,11 @@ defmodule LassoCore.Request do
   defp follow(%{attempt: %{answer: answer, recovery: evidence}} = request, {:serve, :open}),
     do: missing(request, Recovery.assess_answer(answer, evidence))
 
-  defp follow(%{budget: budget} = request, :claim) do
-    case Budget.extra_send(budget, :claim, :before_clock) do
-      :ok -> ask(request, {:read_clock, :claim})
-      {:error, reason} -> claim_denied(request, reason)
-    end
-  end
+  defp follow(%{budget: %{dispatch_count: count, dispatch_limit: limit}} = request, :claim)
+       when count >= limit,
+       do: claim_denied(request, :dispatch_budget_denied)
+
+  defp follow(request, :claim), do: ask(request, {:read_clock, :claim})
 
   defp follow(request, :policy_retry),
     do:
@@ -1380,20 +1381,24 @@ defmodule LassoCore.Request do
 
   defp missing(request, {:declined, reason}), do: decline_missing(request, reason)
 
-  defp missing(%{attempt: attempt, budget: budget} = request, {:recover, height, routes}) do
-    case Budget.extra_send(budget, :recovery, :before_clock) do
-      :ok ->
-        request = %{
-          request
-          | hold: :missing_block,
-            attempt: %{attempt | missing: {height, routes}}
-        }
+  defp missing(%{budget: %{extra_send: :spent}} = request, {:recover, _height, _routes}),
+    do: decline_missing(request, :extra_send_spent)
 
-        ask(request, {:read_clock, :recovery})
+  defp missing(
+         %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
+         {:recover, _height, _routes}
+       )
+       when count >= limit,
+       do: decline_missing(request, :dispatch_budget_denied)
 
-      {:error, reason} ->
-        decline_missing(request, reason)
-    end
+  defp missing(%{attempt: attempt} = request, {:recover, height, routes}) do
+    request = %{
+      request
+      | hold: :missing_block,
+        attempt: %{attempt | missing: {height, routes}}
+    }
+
+    ask(request, {:read_clock, :recovery})
   end
 
   defp decline_missing(%{hold: {:claim_audit, _}} = request, reason),

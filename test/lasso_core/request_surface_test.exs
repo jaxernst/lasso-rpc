@@ -4,7 +4,10 @@ defmodule LassoCore.RequestSurfaceTest do
   """
   use ExUnit.Case, async: true
 
-  alias LassoCore.{Budget, Request}
+  alias LassoCore.{Budget, Ending, Request}
+  alias LassoCore.Request.Recovery
+  require Ending
+  require Recovery
 
   defp request,
     do:
@@ -75,22 +78,62 @@ defmodule LassoCore.RequestSurfaceTest do
   end
 
   test "the extra-send allowance preserves the claim minimum and recovery return margin" do
-    budget = Budget.new(100, {:replay_safe, :registry}, :none, "n")
-    exhausted = %{budget | dispatch_count: budget.dispatch_limit, extra_send: :spent}
+    state = request()
 
-    assert Budget.extra_send(exhausted, :claim, :before_clock) ==
-             {:error, :dispatch_budget_denied}
+    attempt = %{
+      ending: Ending.predispatch_failure(reason: :unavailable, elapsed_us: 0),
+      error: :opaque,
+      identity: :none,
+      route: :none,
+      disposition: :ok,
+      claim_eligible: true,
+      answer: {:success, :null},
+      recovery: :none,
+      missing: :none
+    }
 
-    assert Budget.extra_send(exhausted, :recovery, :before_clock) == {:error, :extra_send_spent}
+    state = %{state | attempt: attempt}
+    exhausted = %{state.budget | dispatch_count: state.budget.dispatch_limit, extra_send: :spent}
+    denied = %{state | budget: exhausted, awaiting: :translate_range}
 
-    assert Budget.extra_send(budget, :claim, {:clock, 75_000}) == :ok
-    assert Budget.extra_send(budget, :claim, {:clock, 76_000}) == {:error, :deadline_denied}
+    assert {:done, [], {_, {:claim_denied, :dispatch_budget_denied}}} =
+             Request.step(denied, {:range, :not_range_limit})
 
-    assert {:ok, %{deadline_us: 75_000, extra_send: :spent} = recovery} =
-             Budget.extra_send(budget, :recovery, {:clock, 50_000})
+    routes = [{"alternate", :http}]
+    [peer] = routes
 
-    assert Budget.extra_send(budget, :recovery, {:clock, 51_000}) == {:error, :deadline_denied}
-    assert Budget.extra_send(recovery, :claim, :reserve) == {:error, :extra_send_spent}
+    head =
+      Recovery.head(
+        observations: [Recovery.observation(route: peer, fresh?: true, height: {:some, 100})],
+        band: 0
+      )
+
+    evidence =
+      {"eth_getBlockByNumber", :client, false, {:some, 100}, {:some, {head, {"original", :http}}}}
+
+    assert {:await, _, [], {:decline_missing, :extra_send_spent}} =
+             Request.step(%{denied | awaiting: :check_missing}, {:settled, :ordinary, evidence})
+
+    claim = %{state | awaiting: {:read_clock, :claim}}
+
+    assert {:await, _, [], :find_peer} = Request.step(claim, {:clock, :claim, 75_000})
+
+    assert {:done, [], {_, {:claim_denied, :deadline_denied}}} =
+             Request.step(claim, {:clock, :claim, 76_000})
+
+    recovery = %{
+      state
+      | awaiting: {:read_clock, :recovery},
+        hold: :missing_block,
+        attempt: %{attempt | missing: {100, routes}}
+    }
+
+    assert {:await, %{budget: %{deadline_us: 75_000, extra_send: :spent}}, [],
+            {:recover, 100, ^routes}} =
+             Request.step(recovery, {:clock, :recovery, 50_000})
+
+    assert {:await, _, [], {:decline_missing, :deadline_denied}} =
+             Request.step(recovery, {:clock, :recovery, 51_000})
   end
 
   test "dispatch applies the request's retirement to the previous error" do
