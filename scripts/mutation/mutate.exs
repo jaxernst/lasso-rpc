@@ -478,7 +478,7 @@ defmodule Mutation do
       formatters: [Mutation.Formatter],
       seed: 0,
       max_cases: 1,
-      timeout: options[:timeout] || 60_000
+      timeout: options[:timeout] || 1_000
     )
 
     Process.register(self(), :mutation_results)
