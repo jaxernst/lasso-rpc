@@ -150,6 +150,11 @@ defmodule LassoCore.Request.ErrorChoice do
 
   def mixed_method_not_found?(_attempts, _category), do: false
 
+  @doc "Chooses a supplied error or the error from the owner's ending."
+  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
+  def owner_terminal(true, _unsafe, _ending), do: :given
+  def owner_terminal(false, unsafe, ending), do: owner_terminal(unsafe, ending)
+
   @doc """
   The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of
   unknown outcome, an attempt cutoff, a cancellation, an invalid response, or the attempt's

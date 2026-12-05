@@ -1,6 +1,6 @@
 # Mutants of lib/lasso_core/request/error_choice.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-a945b5be4cd2	survived	equivalent: patterns cannot overlap
-f199c1288694	survived	equivalent: patterns cannot overlap
-c89c68b9616d	survived	equivalent: patterns cannot overlap
+88d678769d8a	survived	equivalent: patterns cannot overlap
+40a446c7d3d1	survived	equivalent: patterns cannot overlap
+c3e0f408efa6	survived	equivalent: patterns cannot overlap

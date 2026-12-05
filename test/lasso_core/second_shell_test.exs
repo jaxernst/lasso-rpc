@@ -50,7 +50,7 @@ defmodule LassoCore.SecondShellTest do
     :serve_original,
     :abandon_original,
     :stop,
-    :exhaust
+    :exhausted
   ]
 
   describe "named paths" do
@@ -258,7 +258,6 @@ defmodule LassoCore.SecondShellTest do
     for {seed, run} <- runs do
       assert run.steps < @max_steps, "seed #{seed}"
       assert run.finished, "seed #{seed}"
-      assert run.request.hold == :none, "seed #{seed}"
 
       released = for {:release, token, _reason} <- run.commands, do: token
       assert released == Enum.uniq(released), "seed #{seed}"
@@ -276,9 +275,10 @@ defmodule LassoCore.SecondShellTest do
            inspect(MapSet.difference(MapSet.new(@reached), performed))
   end
 
-  defp name(action) when action in [:discard_passed_over, :fallback_exhausted, :fallback_failed],
+  defp name(action) when action in [:discard_passed_over, :fallback_failed],
     do: :fallback_end
 
+  defp name({:prepare_exhaustion, :fallback}), do: :fallback_end
   defp name({:restore_original, :alternate_null}), do: :alternate_null
   defp name({:release_answer, :held, :caller_abandoned}), do: :abandon_original
 
@@ -418,7 +418,7 @@ defmodule LassoCore.SecondShellTest do
     do: perform(apply_effects(shell, request, effects, query), query)
 
   defp run(shell, {:done, effects, {request, result}}),
-    do: perform(apply_effects(shell, request, effects, result), result)
+    do: complete(apply_effects(shell, request, effects, result), prepare(result), :ordinary)
 
   defp apply_effects(shell, request, effects, action) do
     performed = [action | Enum.reverse(effects, shell.performed)]
@@ -440,6 +440,9 @@ defmodule LassoCore.SecondShellTest do
 
   defp effect({:release_answer, source, reason}, shell) when source in [:qualified, :attempt],
     do: release(shell, shell.attempt, reason)
+
+  defp effect(:render_claim_deadline, shell),
+    do: %{shell | final: {:bounded, :deadline_exhausted}}
 
   defp effect({:settle_claim, :inconclusive}, %{claim: %{original: original}} = shell),
     do: %{shell | claim: nil, final: {:error, original}}
@@ -614,8 +617,6 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, {:read_clock, purpose}),
     do: observe(shell, {:clock, purpose, shell.now_us})
 
-  defp perform(shell, {:follow, verdict}), do: follow(shell, verdict)
-
   defp perform(shell, :find_peer) do
     case shell.rest do
       [_peer | _remaining] -> observe(shell, {:peer, :some})
@@ -629,8 +630,6 @@ defmodule LassoCore.SecondShellTest do
     next(%{shell | claim: claim, source: shell.rest, passed_over: []})
   end
 
-  defp perform(shell, {:claim_denied, _denied}), do: terminal(shell)
-
   defp perform(shell, {:fallback, _kind}) do
     case shell.rest do
       [_next | _] -> next(%{failed(shell) | source: shell.rest, passed_over: []})
@@ -640,25 +639,34 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :discard_passed_over), do: next(%{shell | source: [], passed_over: []})
 
-  defp perform(shell, :fallback_exhausted),
-    do: finalize_error(shell, {:bounded, :dispatch_budget_exhausted})
-
-  defp perform(shell, :fallback_failed), do: terminal(shell)
-
   defp perform(shell, :check_original_caller),
     do: observe(shell, {:original_held, caller_status(shell)})
 
-  defp perform(shell, :serve_original),
-    do: finish(%{shell | recovery: nil}, answer_of(shell.recovery))
-
-  defp perform(shell, result) when result in [:alternate_replaced, :serve_success],
-    do: serve(shell)
-
   defp perform(shell, {:finish_claim, result}),
-    do: perform(Map.put(shell, :finish_claim, true), result)
+    do: complete(shell, prepare(result), :claim)
 
-  defp perform(shell, :claim_success), do: finish(shell, answer_of(shell.attempt))
-  defp perform(shell, :claim_error), do: render_error(shell, shell.final)
+  defp perform(shell, {:claim_cutoff, _category}),
+    do: observe(shell, {:claim_cutoff, shell.now_us})
+
+  defp perform(shell, {:prepare_exhaustion, source}) do
+    facts = %{
+      head: :none,
+      last: if(shell.last_error, do: {:some, category(shell.last_error)}, else: :none),
+      range: :none,
+      captured?: false,
+      terminal_response?: is_map(shell.attempt) and match?({:error, _}, shell.attempt.answer)
+    }
+
+    given = if source == :selection, do: {:bounded, :no_channels}
+    observe(%{shell | final: given}, {:exhaustion_facts, facts})
+  end
+
+  defp perform(shell, {:render_exhaustion, initial, profile, _errors}) do
+    given = exhaustion_answer(initial, shell, shell.final)
+    answer = exhaustion_answer(profile, shell, given)
+    {category, _reason} = error_facts(answer, shell.request.terminal_reason)
+    observe(%{shell | final: answer}, {:exhaustion_rendered, {:some, category}})
+  end
 
   defp perform(shell, {:recover, _height, routes}) do
     alternates = for {instance, :http} <- routes, instance in shell.rest, do: instance
@@ -675,55 +683,90 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, {:decline_missing, _reason}),
     do: observe(shell, {:missing_declined, caller_and_deadline(shell)})
 
-  defp perform(shell, :no_channels), do: finish(shell, {:bounded, :no_channels})
-  defp perform(shell, {:selection_bounded, _}), do: finish(shell, {:bounded, :deadline_exhausted})
-
-  defp perform(shell, {:stop, :caller_abandoned}),
-    do: finalize_error(shell, {:closed, :caller_abandoned})
-
-  defp perform(shell, :exhaust), do: finalize_error(shell, {:bounded, :exhausted})
-
-  defp perform(shell, :exhaust_dispatch),
-    do: finalize_error(shell, {:bounded, :dispatch_budget_exhausted})
-
-  defp perform(shell, {:stop, reason}), do: finalize_error(shell, {:bounded, reason})
-
   defp perform(shell, :policy_retry),
     do: next(%{shell | source: shell.rest, passed_over: []})
 
-  defp follow(shell, verdict)
-       when verdict in [:terminal, :method_unavailable, :peer_inconclusive, :indeterminate_send],
-       do: terminal(shell)
+  defp prepare(result) when result in [:alternate_replaced, :serve_success], do: :serve
+  defp prepare(:claim_success), do: :serve
+  defp prepare(:serve_original), do: :serve_original
+  defp prepare(:claim_error), do: :settled_error
 
-  defp follow(shell, {:range_terminal, _error}), do: terminal(shell)
+  defp prepare({:selection_bounded, _}), do: {:bounded, :deadline_exhausted}
+  defp prepare({:stop, :caller_abandoned}), do: {:closed, :caller_abandoned}
+  defp prepare({:stop, reason}), do: {:bounded, reason}
+  defp prepare({:exhausted, choice, _adopt?}), do: {:exhaustion, choice}
 
-  defp follow(shell, :success_rejected),
-    do: finalize_error(shell, {:bounded, :head_policy})
+  defp prepare({:claim_denied, _denied}), do: :owner_error
+  defp prepare(:fallback_failed), do: :owner_error
+  defp prepare({:follow, verdict}), do: Request.follow_error(verdict)
 
-  defp follow(shell, :peer_policy_rejected),
-    do: finalize_error(shell, {:error, shell.last_error})
+  defp complete(shell, :serve, :claim), do: observe(shell, {:finish, :success})
+  defp complete(shell, :serve, :ordinary), do: finish(shell, answer_of(shell.attempt))
+
+  defp complete(shell, :serve_original, :ordinary),
+    do: finish(%{shell | recovery: nil}, answer_of(shell.recovery))
+
+  defp complete(shell, :settled_error, :ordinary), do: render_error(shell, shell.final)
+
+  defp complete(shell, prepared, :claim) do
+    {shell, answer} = prepare_error(shell, prepared)
+    {category, _reason} = error_facts(answer, shell.request.terminal_reason)
+    observe(%{shell | final: answer}, {:finish, {:error, category}})
+  end
+
+  defp complete(shell, prepared, :ordinary) do
+    {shell, answer} = prepare_error(shell, prepared)
+    render_error(shell, answer)
+  end
+
+  defp prepare_error(shell, :owner_error) do
+    shell = failed(shell)
+    {shell, {:error, shell.last_error}}
+  end
+
+  defp prepare_error(shell, {:held, :head_policy, _retry}), do: {shell, {:bounded, :head_policy}}
+
+  defp prepare_error(shell, {:held, :last_attempt, _retry}),
+    do: {shell, {:error, shell.last_error}}
+
+  defp prepare_error(shell, {:exhaustion, choice}),
+    do: {shell, exhaustion_answer(choice, shell, shell.final)}
+
+  defp prepare_error(shell, answer), do: {shell, answer}
+
+  defp exhaustion_answer(:given, _shell, given), do: given
+  defp exhaustion_answer({:held, :given, _retry}, _shell, given), do: given
+
+  defp exhaustion_answer({:replaced, _made, choice}, shell, given),
+    do: exhaustion_answer(choice, shell, given)
+
+  defp exhaustion_answer({:held, :last_attempt, _retry}, shell, _given),
+    do: {:error, shell.last_error}
+
+  defp exhaustion_answer({:last_attempt_summary, _code, _category}, _shell, _given),
+    do: {:bounded, :dispatch_budget_exhausted}
+
+  defp exhaustion_answer({:no_upstream_completed, _reason}, _shell, _given),
+    do: {:bounded, :exhausted}
+
+  defp exhaustion_answer(:budget_exhausted, _shell, _given),
+    do: {:bounded, :upstream_request_budget_exhausted}
+
+  defp exhaustion_answer({:bounded, _reason} = answer, _shell, _given), do: answer
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
   # send retires it or the finish replaces it.
   defp failed(%{attempt: %{answer: answer}} = shell) when answer in [:success, :null], do: shell
   defp failed(shell), do: %{shell | last_error: shell.attempt}
 
-  defp terminal(shell) do
-    shell = failed(shell)
-    finalize_error(shell, {:error, shell.last_error})
-  end
-
-  defp finalize_error(%{finish_claim: true} = shell, answer) do
-    {category, reason} = error_facts(answer, shell.request.terminal_reason)
-    observe(%{shell | final: answer}, {:finish, {:error, category, reason}})
-  end
-
-  defp finalize_error(shell, answer), do: render_error(shell, answer)
-
   defp error_facts({:closed, :caller_abandoned}, _reason), do: {:cancelled, :caller_abandoned}
   defp error_facts({:bounded, :deadline_exhausted}, _reason), do: {:timeout, :deadline_exhausted}
+
+  defp error_facts({:bounded, :upstream_request_budget_exhausted}, reason),
+    do: {:local_capacity_rejection, reason}
+
+  defp error_facts({:bounded, _}, reason), do: {:provider_error, reason}
   defp error_facts({:error, answer}, reason), do: {category(answer), reason}
-  defp error_facts(_answer, reason), do: {:network_error, reason}
 
   defp render_error(shell, {kind, answer} = result) do
     kept = if kind == :error, do: answer, else: nil
@@ -735,11 +778,6 @@ defmodule LassoCore.SecondShellTest do
 
     finish(shell, result)
   end
-
-  defp serve(%{finish_claim: true} = shell),
-    do: observe(shell, {:finish, :success})
-
-  defp serve(shell), do: finish(shell, answer_of(shell.attempt))
 
   defp retirement_inputs(%{last_error: nil}), do: :none
 

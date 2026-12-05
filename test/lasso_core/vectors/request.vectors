@@ -2474,7 +2474,7 @@
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,hold => none},
        {selected,stale,ok}],
-      {ok,{done,[],{#{awaiting => done,attempt => none,log_read => false,
+      {ok,{await,#{awaiting => {prepare_exhaustion,selection},attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
                  #{deadline_us => 1000000,execution_safety => replay_safe,
@@ -2491,7 +2491,7 @@
              terminal_reason => routing_configuration_changed,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,hold => none},
-           no_channels}}}}.
+           [],{prepare_exhaustion,selection}}}}.
 {step,[#{awaiting => check_override,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -4373,7 +4373,7 @@
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,hold => none},
        {reservation,{<<"p">>,http},0,fallback_available}],
-      {ok,{done,[abandon_receipt],{#{awaiting => done,attempt => none,log_read => false,
+      {ok,{await,#{awaiting => {prepare_exhaustion,dispatch},attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
                  #{deadline_us => 100000,execution_safety => replay_safe,
@@ -4391,7 +4391,7 @@
              terminal_reason => dispatch_budget_exhausted,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,hold => none},
-           exhaust_dispatch}}}}.
+           [abandon_receipt],{prepare_exhaustion,dispatch}}}}.
 {step,[#{awaiting => admit_breaker,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -4983,7 +4983,7 @@
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,hold => none},
        fallback_none],
-      {ok,{done,[note_failure],{#{awaiting => done,
+      {ok,{await,#{awaiting => {prepare_exhaustion,fallback},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
                    missing => none,
@@ -5017,7 +5017,7 @@
              terminal_reason => dispatch_budget_exhausted,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,hold => none},
-           fallback_exhausted}}}}.
+           [note_failure],{prepare_exhaustion,fallback}}}}.
 {step,[#{awaiting => {fallback,plain},
          attempt =>
              #{error => {typed,server_error,{some,-32000},none},
@@ -7240,7 +7240,7 @@
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => true,hold => none},
        {popped_none,none,done}],
-      {ok,{done,[],{#{awaiting => done,attempt => none,log_read => false,
+      {ok,{await,#{awaiting => {prepare_exhaustion,candidates},attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
                  #{deadline_us => 30000,execution_safety => replay_safe,
@@ -7256,7 +7256,7 @@
              non_budget_attempts => 0,terminal_reason => circuit_open,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => true,hold => none},
-           exhaust}}}}.
+           [],{prepare_exhaustion,candidates}}}}.
 {step,[#{awaiting => check_refusal,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>

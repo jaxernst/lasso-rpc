@@ -5,7 +5,7 @@ defmodule LassoCore.RequestSurfaceTest do
   use ExUnit.Case, async: true
 
   alias LassoCore.{Budget, Ending, Request}
-  alias LassoCore.Request.Recovery
+  alias LassoCore.Request.{ErrorChoice, Recovery}
   require Ending
   require Recovery
 
@@ -145,23 +145,23 @@ defmodule LassoCore.RequestSurfaceTest do
     facts = error_facts()
     summary = {:last_attempt_summary, :none, :none}
 
-    assert Request.choose_error(spent, facts, :profile) == summary
-    assert Request.choose_error(spent, facts, :exhaustion) == {:providers_exhausted, summary}
+    assert {%{terminal_reason: :providers_exhausted}, ^summary, ^summary} =
+             exhaustion(spent, facts, :candidates)
 
     advice = %{facts | range: :typed}
     log_read = %{spent | log_read: true}
     replaced = {:replaced, summary, {:held, :log_range, :as_is}}
-    assert Request.choose_error(log_read, advice, :dispatch) == replaced
-    assert Request.choose_error(spent, advice, :dispatch) == summary
-    assert Request.choose_error(log_read, facts, :dispatch) == summary
+    assert {_, ^replaced, _} = exhaustion(log_read, advice, :dispatch)
+    assert {_, ^summary, _} = exhaustion(spent, advice, :dispatch)
+    assert {_, ^summary, _} = exhaustion(log_read, facts, :dispatch)
 
-    assert Request.choose_error(%{spent | attempted_channels: [prior]}, facts, :dispatch) ==
-             {:last_attempt_summary, {:some, -32_007}, {:some, :timeout}}
+    assert {_, {:last_attempt_summary, {:some, -32_007}, {:some, :timeout}}, _} =
+             exhaustion(%{spent | attempted_channels: [prior]}, facts, :dispatch)
 
     assert Request.error_advice(log_read, :typed, summary) == replaced
     assert Request.error_advice(state, :typed, summary) == summary
-    assert Request.choose_error(state, facts, :profile) == {:held, :given, :as_is}
-    assert Request.choose_error(state, advice, :profile) == {:held, :log_range, :as_is}
+    assert {_, _, {:held, :given, :as_is}} = exhaustion(state, facts, :candidates)
+    assert {_, _, {:held, :log_range, :as_is}} = exhaustion(state, advice, :candidates)
   end
 
   test "the final error can adopt an upstream rejection only with a public response" do
@@ -170,15 +170,32 @@ defmodule LassoCore.RequestSurfaceTest do
     state = %{state | attempted_channels: [attempt]}
     facts = %{error_facts() | last: {:some, :method_not_found}, terminal_response?: true}
 
-    assert Request.choose_error(state, facts, {:method, {:some, :provider_error}}) ==
-             {:answer, {:held, :last_attempt, :as_is}, true}
+    state = %{state | terminal_reason: :routing_configuration_changed}
+    {%{terminal_reason: :no_candidates} = rendering, _, _} = exhaustion(state, facts, :selection)
+    {local, _, _} = exhaustion(state, %{facts | terminal_response?: false}, :selection)
 
-    assert Request.choose_error(
-             state,
-             %{facts | terminal_response?: false},
-             {:method, {:some, :provider_error}}
-           ) ==
-             {:keep, false}
+    assert {:done, [], {_, {:exhausted, {:held, :last_attempt, :as_is}, true}}} =
+             Request.step(rendering, {:exhaustion_rendered, {:some, :provider_error}})
+
+    assert {:done, [], {_, {:exhausted, {:held, :given, :as_is}, false}}} =
+             Request.step(local, {:exhaustion_rendered, {:some, :provider_error}})
+  end
+
+  test "range precedence applies before considering a whole upstream method rejection" do
+    attempt = %{category: :method_not_found, code: -32_601}
+    state = %{request() | attempted_channels: [attempt]}
+
+    facts = %{
+      error_facts()
+      | last: {:some, :method_not_found},
+        terminal_response?: true,
+        range: :typed
+    }
+
+    assert {rendering, :given, {:held, :log_range, :as_is}} = exhaustion(state, facts, :selection)
+
+    assert {:done, [], {_, {:exhausted, {:held, :given, :as_is}, false}}} =
+             Request.step(rendering, {:exhaustion_rendered, {:some, :invalid_params}})
   end
 
   test "profile exhaustion preserves a captured transaction's dispatched error" do
@@ -192,16 +209,68 @@ defmodule LassoCore.RequestSurfaceTest do
         terminal_response?: true
     }
 
-    assert Request.choose_error(signed, facts, :profile) == {:held, :last_attempt, :as_is}
-    assert Request.choose_error(state, facts, :profile) == {:held, :given, :as_is}
+    assert {_, _, {:held, :last_attempt, :as_is}} = exhaustion(signed, facts, :candidates)
+    assert {_, _, {:held, :given, :as_is}} = exhaustion(state, facts, :candidates)
 
     refused = %{state | budget_refusals: [%{}]}
 
-    assert Request.choose_error(refused, facts, :exhaustion) ==
-             {:upstream_request_budget_exhausted, :budget_exhausted}
+    assert {%{terminal_reason: :upstream_request_budget_exhausted}, :budget_exhausted, _} =
+             exhaustion(refused, facts, :candidates)
 
-    assert Request.choose_error(%{refused | non_budget_attempts: 1}, facts, :exhaustion) ==
-             {:providers_exhausted, {:no_upstream_completed, :admission_unavailable}}
+    assert {%{terminal_reason: :providers_exhausted},
+            {:no_upstream_completed, :admission_unavailable},
+            _} =
+             exhaustion(%{refused | non_budget_attempts: 1}, facts, :candidates)
+  end
+
+  test "terminal policy verdicts name the error the adapter should render" do
+    assert Request.follow_error(:success_rejected) == {:held, :head_policy, :as_is}
+    assert Request.follow_error(:peer_policy_rejected) == {:held, :last_attempt, :as_is}
+    assert Request.follow_error(:terminal) == :owner_error
+  end
+
+  test "an owner ending uses a supplied error before its own failure reason" do
+    assert ErrorChoice.owner_terminal(
+             true,
+             true,
+             Ending.deadline(
+               dispatch_certainty: :dispatched,
+               execution_safety: :replay_safe,
+               censoring_boundary_us: 1
+             )
+           ) == :given
+
+    assert ErrorChoice.owner_terminal(
+             false,
+             true,
+             Ending.deadline(
+               dispatch_certainty: :dispatched,
+               execution_safety: :replay_safe,
+               censoring_boundary_us: 1
+             )
+           ) ==
+             :indeterminate_dispatch
+
+    assert ErrorChoice.owner_terminal(
+             false,
+             false,
+             Ending.deadline(
+               dispatch_certainty: :dispatched,
+               execution_safety: :replay_safe,
+               censoring_boundary_us: 1
+             )
+           ) ==
+             :attempt_timeout
+  end
+
+  test "dispatch exhaustion disposes of a held recovery answer before it asks for error facts" do
+    state = %{request() | awaiting: :reserve, hold: :null_recovery}
+    state = %{state | budget: %{state.budget | dispatch_count: state.budget.dispatch_limit}}
+
+    assert {:await, %{hold: :none},
+            [:abandon_receipt, {:release_answer, :held, :null_recovery_discarded}],
+            {:prepare_exhaustion, :dispatch}} =
+             Request.step(state, {:reservation, {"p", :http}, 0, :fallback_available})
   end
 
   test "dispatch applies the request's retirement to the previous error" do
@@ -295,16 +364,42 @@ defmodule LassoCore.RequestSurfaceTest do
               {:settle_claim, :served}
             ], {%{hold: :none}, :claim_success}} = Request.step(state, {:finish, :success})
 
+    assert {:await, settling, [], {:claim_cutoff, :server_error}} =
+             Request.step(state, {:finish, {:error, :server_error}})
+
     assert {:done, [{:settle_claim, :inconclusive}], {%{hold: :none}, :claim_error}} =
-             Request.step(state, {:finish, {:error, :server_error, nil}})
+             Request.step(settling, {:claim_cutoff, state.budget.deadline_us - 1})
 
     assert {:done,
             [
+              :render_claim_deadline,
               {:release_answer, :held, :claim_audit_local_terminal},
               {:settle_claim, :local_terminal}
             ],
-            {%{hold: :none}, :claim_error}} =
-             Request.step(state, {:finish, {:error, :timeout, :deadline_exhausted}})
+            {%{hold: :none, terminal_reason: :deadline_exhausted}, :claim_error}} =
+             Request.step(settling, {:claim_cutoff, state.budget.deadline_us})
+  end
+
+  test "a claim skips the cutoff read when its caller left or the answer is a cancellation" do
+    state = %{
+      request()
+      | hold: {:claim_audit, :peer},
+        awaiting: {:finish_claim, :fallback_failed}
+    }
+
+    effects = [
+      {:release_answer, :held, :claim_audit_local_terminal},
+      {:settle_claim, :local_terminal}
+    ]
+
+    assert {:done, ^effects, {_, :claim_error}} =
+             Request.step(state, {:finish, {:error, :cancelled}})
+
+    assert {:done, ^effects, {_, :claim_error}} =
+             Request.step(
+               %{state | terminal_reason: :caller_abandoned},
+               {:finish, {:error, :server_error}}
+             )
   end
 
   test "a declined missing-block check releases the answer if its writer crosses the deadline" do
@@ -350,6 +445,16 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.source(:client, :some, :some, true) == {:pinned, :with_failover}
     assert Request.source(:system, :none, :some, true) == {:pinned, :with_failover}
     assert Request.source(:client, :none, :some, false) == {:pinned, :alone}
+  end
+
+  defp exhaustion(request, facts, source) do
+    assert {:await, rendering, [], {:render_exhaustion, initial, profile, _errors}} =
+             Request.step(
+               %{request | awaiting: {:prepare_exhaustion, source}},
+               {:exhaustion_facts, facts}
+             )
+
+    {rendering, initial, profile}
   end
 
   defp error_facts do
