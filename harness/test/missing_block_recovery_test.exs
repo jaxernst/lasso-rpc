@@ -1,8 +1,11 @@
 defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
+  alias Lasso.BlockSync.{ClientObservation, Registry, Worker}
+  alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Transport.UpstreamAdmission
-  alias Lasso.RPC.AttemptProjection
+  alias Lasso.Providers.Catalog
+  alias Lasso.RPC.{AttemptProjection, PreparedRequest, Response.Success}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-9"]
@@ -23,20 +26,193 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
       for round <- 1..@rounds do
         credited!(tenant, fleets, laggard, @start + 2 * round, observed_by)
-        # A client polls the head faster than once per 250 ms, then reads the block it saw.
-        height = advance(tenant, head, 2)
-        params = [hex(height), false]
 
-        {response, sent} =
-          Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
-            method: "eth_getBlockByNumber",
-            params: params
-          })
-
-        assert {round, get_in(response.body, ["result", "number"])} == {round, hex(height)}
-        assert {round, Enum.map(sent, & &1.fleet)} == {round, [laggard.name, peer.name]}
+        with_projection_held(fn ->
+          height = advance(tenant, head, 2)
+          assert_recovered(tenant, fleets, laggard, peer, height, round)
+        end)
       end
     end)
+  end
+
+  test "a held poll at the same millisecond cannot erase the height served to a client" do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
+      instance = Catalog.lookup_instance_id(tenant.profile, 31_337, peer.name)
+
+      with_projection_held(fn ->
+        height =
+          with_poll_held(instance, fn poll ->
+            assert poll.height == @start
+            height = advance(tenant, head, 2)
+            assert {:ok, client} = Registry.get_observation(31_337, instance, :http)
+            assert client.height == height
+            {height, client.observed_at_ms}
+          end)
+
+        assert_recovered(tenant, fleets, laggard, peer, height, 1)
+      end)
+    end)
+  end
+
+  test "an invalid latest header cannot publish its height before validation" do
+    world([:peer], fn tenant, [peer], _head ->
+      instance = Catalog.lookup_instance_id(tenant.profile, 31_337, peer.name)
+      header = %{"number" => hex(@start + 10), "hash" => "invalid", "timestamp" => "invalid"}
+      Fleet.script(peer, "eth_getBlockByNumber", [], {:answer, header})
+
+      with_projection_held(fn ->
+        {_reply, sends} =
+          Settle.closed(
+            fn -> Rpc.call(tenant, "eth_getBlockByNumber", ["latest", false]) end,
+            [peer],
+            %{method: "eth_getBlockByNumber", params: ["latest", false]}
+          )
+
+        assert Enum.map(sends, & &1.fleet) == [peer.name]
+
+        refute match?(
+                 {:ok, %{height: height}} when height == @start + 10,
+                 Registry.get_observation(31_337, instance, :http)
+               )
+      end)
+    end)
+  end
+
+  test "a retired profile cannot publish a client head for an instance it no longer references" do
+    world([:peer], fn tenant, [peer], _head ->
+      instance = Catalog.lookup_instance_id(tenant.profile, 31_337, peer.name)
+
+      identity = %{
+        profile: tenant.profile <> "-retired",
+        chain_id: 31_337,
+        upstream_instance_id: instance,
+        transport: :http
+      }
+
+      {:ok, request} =
+        PreparedRequest.new(
+          %{"method" => "eth_blockNumber", "params" => [], "id" => 1},
+          "lasso-gate-test"
+        )
+
+      height = @start + 10
+
+      answer =
+        {:ok, %Success{id: 1, jsonrpc: "2.0", raw_bytes: Jason.encode!(%{result: hex(height)})},
+         1}
+
+      with_projection_held(fn ->
+        assert ClientObservation.wrap(fn -> answer end, request, identity, :client).() == answer
+
+        refute match?(
+                 {:ok, %{height: ^height}},
+                 Registry.get_observation(31_337, instance, :http)
+               )
+      end)
+    end)
+  end
+
+  defp with_projection_held(run) do
+    {:ok, lane} =
+      ProjectionDispatcher.lane(Lasso.ExecutionProjectionDispatcher, :head_observations)
+
+    workers = for {_shard, {pid, _generation}} <- ProjectionLane.workers(lane), do: pid
+    Enum.each(workers, &:erlang.suspend_process/1)
+
+    try do
+      run.()
+    after
+      Enum.each(workers, &:erlang.resume_process/1)
+    end
+  end
+
+  defp with_poll_held(instance, run) do
+    observer = self()
+    :ok = :meck.new(Registry, [:passthrough, :no_link])
+
+    try do
+      :ok =
+        :meck.expect(Registry, :put_observation, fn
+          %{instance_id: ^instance, transport: :http} = poll ->
+            send(observer, {:head_poll_held, self(), poll})
+
+            receive do
+              {:release_head_poll, received_at} ->
+                result = :meck.passthrough([%{poll | observed_at_ms: received_at}])
+                send(observer, {:head_poll_published, self()})
+                result
+            after
+              5_000 -> :meck.passthrough([poll])
+            end
+
+          observation ->
+            :meck.passthrough([observation])
+        end)
+
+      ref = make_ref()
+
+      send(
+        Worker.via(31_337, instance) |> GenServer.whereis(),
+        {:block_sync_round, observer, ref, 1_200_000}
+      )
+
+      assert_receive {:head_poll_held, worker, poll}, 2_000
+
+      try do
+        {height, received_at} = run.(poll)
+        # Give the held poll the same receipt-time reading as the client answer.
+        send(worker, {:release_head_poll, received_at})
+        assert_receive {:head_poll_published, ^worker}, 2_000
+        height
+      after
+        send(worker, {:release_head_poll, poll.observed_at_ms})
+        Worker.get_status(31_337, instance)
+      end
+    after
+      :meck.unload(Registry)
+    end
+  end
+
+  defp assert_recovered(tenant, fleets, laggard, peer, height, round) do
+    params = [hex(height), false]
+
+    signals =
+      Enum.map(
+        [
+          [:lasso, :rpc, :null_recovery, :decision],
+          [:lasso, :rpc, :missing_block, :original],
+          [:lasso, :rpc, :missing_block, :missing],
+          [:lasso, :rpc, :missing_block, :final]
+        ],
+        &Settle.listen/1
+      )
+
+    {response, sent} =
+      Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+        method: "eth_getBlockByNumber",
+        params: params
+      })
+
+    actual = {get_in(response.body, ["result", "number"]), Enum.map(sent, & &1.fleet)}
+    expected = {hex(height), [laggard.name, peer.name]}
+
+    for signal <- signals, do: Settle.unlisten(signal)
+    events = Enum.flat_map(signals, &drain_events(&1.id, tenant.profile))
+
+    assert {round, actual} == {round, expected},
+           "round #{round}: expected #{inspect(expected)}, got #{inspect(actual)}; " <>
+             "recovery events: #{inspect(events)}"
+  end
+
+  defp drain_events(ref, profile) do
+    receive do
+      {:surface, ^ref, event, measurements, %{profile: ^profile} = metadata} ->
+        [{event, measurements, metadata} | drain_events(ref, profile)]
+    after
+      0 -> []
+    end
   end
 
   @tag feature: ["core-failover-9"]
