@@ -21,7 +21,7 @@ defmodule Lasso.Observations.HeadCadence do
   @stall_intervals 4
   @stall_floor_ms 2_000
 
-  @type route :: {String.t(), :http | :ws}
+  @type route :: LassoCore.Budget.endpoint_key()
   @type sample :: %{
           elapsed_ms: pos_integer(),
           blocks: pos_integer(),

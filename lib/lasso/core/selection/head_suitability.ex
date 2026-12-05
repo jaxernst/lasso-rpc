@@ -68,7 +68,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
           | :observation_stale
           | :no_observation
 
-  @type route :: {String.t(), :http | :ws}
+  @type route :: LassoCore.Budget.endpoint_key()
 
   @typedoc "Ordering class within an availability tier: 0 precedes 1, and 2 is deferred."
   @type class :: 0 | 1 | 2
