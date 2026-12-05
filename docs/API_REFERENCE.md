@@ -278,7 +278,7 @@ curl -X POST http://localhost:4000/rpc/ethereum \
 
 Response preserves request order as a JSON array.
 
-Each item is validated and routed independently with bounded concurrency and its own execution deadline. A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
+Each item is validated and routed independently with its own execution deadline. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. A batch holds at most `max_batch_requests` items (50 by default). A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
 ---
 

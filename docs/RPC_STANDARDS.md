@@ -188,8 +188,10 @@ See [Configuration](CONFIGURATION.md) and [Deployment](DEPLOYMENT.md).
 ## HTTP batches
 
 HTTP endpoints accept arrays with up to 50 items by default (`max_batch_requests`).
-Items are validated and routed independently with bounded concurrency. A batch
-is not an atomic state snapshot and does not pin every item to one provider.
+Items are validated and routed independently. At most four items run inside
+their deadlines at once. An item past its deadline frees its slot and still
+returns an answer that arrived in time. A batch is not an atomic state snapshot
+and does not pin every item to one provider.
 Response items retain request order. Valid notifications produce no response;
 an all-notification batch returns HTTP 204. Use unique IDs for correlation.
 
