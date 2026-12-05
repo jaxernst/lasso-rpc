@@ -213,6 +213,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec pending?(t()) :: boolean()
   def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
 
+  def pending?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
+
   def pending?(%__MODULE__{} = cursor) do
     cursor.descriptors != [] or
       deferred_pending?(cursor.supported_deferred) or
@@ -276,6 +278,27 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   def next_cached(%__MODULE__{} = cursor),
     do: next_with_evidence(%{cursor | channel_lookup: :cached})
 
+  @doc "Looks ahead without opening a channel or going around an uncached candidate."
+  @spec next_for_steer(t()) :: {:ok, Channel.t(), t()} | :unavailable
+  def next_for_steer(%__MODULE__{returned: returned, limit: limit} = cursor)
+      when returned < limit do
+    with true <- current?(cursor),
+         {:ok, channel, rest} <- scan(%{cursor | channel_lookup: :steer}) do
+      {:ok, channel, %{rest | channel_lookup: cursor.channel_lookup}}
+    else
+      _unavailable -> :unavailable
+    end
+  end
+
+  def next_for_steer(%__MODULE__{}), do: :unavailable
+
+  @doc "Puts the reordered lookahead back on the same catalog-checked cursor."
+  @spec prepend_preview(t(), [Channel.t()]) :: t()
+  def prepend_preview(%__MODULE__{} = cursor, channels) do
+    context = Map.update(cursor.effect_context, :steer_preview, channels, &(channels ++ &1))
+    %{cursor | effect_context: context, returned: cursor.returned - length(channels)}
+  end
+
   defp current?(cursor), do: Catalog.snapshot() == cursor.snapshot
 
   @spec exclude_provider(t(), String.t()) :: t()
@@ -286,6 +309,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
           if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
             do: cursor.excluded_fallback
           ),
+        effect_context: exclude_preview(cursor.effect_context, provider_id),
         descriptors:
           Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
         supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
@@ -293,6 +317,14 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
     }
   end
+
+  defp exclude_preview(%{steer_preview: channels} = context, provider_id),
+    do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}
+
+  defp exclude_preview(context, _provider_id), do: context
+
+  defp scan(%__MODULE__{effect_context: %{steer_preview: [channel | rest]} = context} = cursor),
+    do: return(channel, %{cursor | effect_context: %{context | steer_preview: rest}})
 
   defp scan(%__MODULE__{descriptors: [descriptor | rest]} = cursor) do
     cursor = %{cursor | descriptors: rest}
@@ -319,6 +351,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         cursor
         |> defer(:unsupported_deferred, {tier, bucket(cursor, descriptor)}, channel)
         |> scan()
+
+      {:skip, :channel_uncached} when cursor.channel_lookup == :steer ->
+        {:uncached, cursor}
 
       {:skip, reason} ->
         case scan(cursor) do
@@ -665,12 +700,18 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp gate_failure(_filters, _state, _), do: :candidate_filtered
 
   defp channel_failure(reason)
-       when reason in [:registry_unavailable, :registry_timeout, :provider_not_found],
+       when reason in [
+              :registry_unavailable,
+              :registry_timeout,
+              :provider_not_found,
+              :channel_uncached
+            ],
        do: reason
 
   defp channel_failure(_), do: :channel_lookup_failed
 
-  defp channel(%{channel_lookup: :cached} = cursor, candidate, transport) do
+  defp channel(%{channel_lookup: lookup} = cursor, candidate, transport)
+       when lookup in [:cached, :steer] do
     TransportRegistry.get_cached_channel_from_plan(
       cursor.plan,
       candidate,

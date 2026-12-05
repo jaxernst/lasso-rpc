@@ -43,6 +43,17 @@ to collect and display its VM metrics. Prometheus BEAM totals are available
 without this flag or a dashboard session. Protect dashboard and operational endpoints
 at your ingress if the deployment is reachable by untrusted clients.
 
+## Missing-block decisions
+
+The `lasso.rpc.missing_block.decision.count` telemetry counter uses
+`[:lasso, :rpc, :null_recovery, :decision]` for numeric-block failover and
+held-answer recovery. Decisions are attributed to the first missing answer.
+On an error's `proposed` decision, `steered_next` is `true` when the next
+candidate is the same as in ordinary failover and `false` when it had a
+known laggard ahead of it in the original source order.
+Other decisions, including the recovery of a held null or empty answer,
+carry `none` for `steered_next`.
+
 ## Response metadata
 
 HTTP clients can opt in with `?include_meta=headers`, `?include_meta=body`, or

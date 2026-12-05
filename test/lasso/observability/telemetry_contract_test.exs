@@ -184,6 +184,8 @@ defmodule Lasso.Observability.TelemetryContractTest do
           [:lasso, :http, :request, :io],
           [:lasso, :ws, :request, :io],
           [:lasso, :rpc, :request, :stop],
+          # Lasso.RPC.MissingBlock.decision/3
+          [:lasso, :rpc, :null_recovery, :decision],
           [:lasso, :rpc, :routing_decision, :sampled_out],
           [:lasso, :websocket, :connected],
           [:lasso, :websocket, :disconnected],

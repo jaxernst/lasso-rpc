@@ -1,7 +1,7 @@
 defmodule LassoCore.Request.Recovery do
   @moduledoc """
-  One extra send for a client's missing numeric block, authorized only by fresh evidence of
-  the block on another physical instance in the current phase scope.
+  A missing numeric answer can use one extra send. A missing-block error can reorder
+  ordinary failover. Both use fresh head evidence from the current phase.
 
   Head evidence arrives as a list of route observations and the head band, with the answering
   route; a route is `{instance_id, transport}`. Of an answer the rules see its kind
@@ -13,6 +13,8 @@ defmodule LassoCore.Request.Recovery do
   alias LassoCore.Budget
 
   @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
+  @fixed_state_methods ~w(eth_getBalance eth_getCode eth_getStorageAt eth_getTransactionCount
+    eth_getProof eth_call)
 
   Record.defrecord(:observation, [:route, :fresh?, :height])
   Record.defrecord(:head, [:observations, :band])
@@ -24,6 +26,31 @@ defmodule LassoCore.Request.Recovery do
             height: {:some, integer()} | :none
           )
   @type head :: record(:head, observations: [observation()], band: integer())
+
+  @type steer_evidence :: :below_height | :reached_height | :unknown
+  @type steer_decision :: {:proposed, boolean()} | {:no_fresh_evidence, :none}
+
+  @doc """
+  On a fixed-height state read, moves only candidates known to be below the block, keeping
+  both groups in source order. A method that can answer without the block keeps its order.
+  If no candidate is known to have reached the block, the original order stands.
+  """
+  @spec steer(binary(), [{steer_evidence(), non_neg_integer()}]) ::
+          {[non_neg_integer()], steer_decision()}
+  def steer(method, evidence) do
+    if :lists.any(fn {head, _index} -> head == :reached_height end, evidence) do
+      may_defer? = method in @fixed_state_methods
+      ready = :lists.filter(fn {head, _index} -> not defer?(may_defer?, head) end, evidence)
+      lagging = :lists.filter(fn {head, _index} -> defer?(may_defer?, head) end, evidence)
+      [{_, first} | _] = ready
+      {:lists.map(&elem(&1, 1), ready ++ lagging), {:proposed, first == 0}}
+    else
+      {[], {:no_fresh_evidence, :none}}
+    end
+  end
+
+  defp defer?(true, :below_height), do: true
+  defp defer?(_may_defer, _head), do: false
 
   @doc """
   The byte-level fact a successful answer to `method` must be checked for: a null result for
