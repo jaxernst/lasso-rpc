@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
-  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.{Capacity, Success}
 
   @moduletag :harness
@@ -115,6 +115,37 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   end
 
   def pause_census(_, _, _, _), do: :ok
+
+  test "an owner failure checks the deadline after failed-attempt accounting" do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+    put_env(:method_timeouts, Map.put(timeouts, @unavailable, 600))
+
+    with_upstreams(["sampling-owner-guard"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      profile = tenant.profile
+      observer = self()
+      :ok = :meck.new(RequestContext, [:passthrough, :no_link])
+
+      :ok =
+        :meck.expect(RequestContext, :set_executed_channel, fn ctx, channel ->
+          if ctx.method == @unavailable and channel.profile == profile do
+            send(observer, :accounting_writer_entered)
+            Process.sleep(750)
+          end
+
+          :meck.passthrough([ctx, channel])
+        end)
+
+      try do
+        reply = Rpc.call(tenant, @unavailable, [])
+        assert_received :accounting_writer_entered
+        assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = reply.body
+      after
+        :meck.unload(RequestContext)
+      end
+    end)
+  end
 
   test "a settled claim audit drops the original error from the returned context" do
     put_env(:claim_audit_mode, :on)
