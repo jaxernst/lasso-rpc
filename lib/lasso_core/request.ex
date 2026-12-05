@@ -478,7 +478,7 @@ defmodule LassoCore.Request do
           | {:claim_cutoff, atom() | nil}
           | {:prepare_exhaustion, exhaustion_source()}
           | {:render_exhaustion, ErrorChoice.choice() | :given, ErrorChoice.choice(),
-             error_facts()}
+             ErrorChoice.errors()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
           | {:decline_missing,
              :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
