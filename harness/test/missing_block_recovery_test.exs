@@ -1,5 +1,6 @@
 defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-9"]
@@ -69,7 +70,61 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
-  test "a missing-block decline still checks the deadline after its decision writer" do
+  test "a missing-block decline serves the held null after its writer crosses the deadline" do
+    with_declined_null(fn tenant ->
+      with_decline_writer(tenant, :slow, fn ->
+        reply = Rpc.call(tenant, "eth_getBlockByNumber", ["0x2710", false])
+        assert_received :decline_writer_entered
+        assert %{"result" => nil} = reply.body
+      end)
+    end)
+  end
+
+  test "a caller that closes during the decline writer releases the held null once" do
+    with_declined_null(fn tenant ->
+      with_decline_writer(tenant, :pause, fn ->
+        terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+
+        wire =
+          tenant.rpc_url
+          |> String.replace("http://", "ws://")
+          |> String.replace("/rpc/", "/ws/rpc/")
+          |> Rpc.wire!()
+
+        Rpc.send!(wire, "eth_getBlockByNumber", ["0x2710", false])
+        assert_receive {:decline_writer_paused, request}, 2_000
+
+        session = :trace.session_create(:decline_release, self(), [])
+
+        try do
+          Code.ensure_loaded!(UpstreamAdmission)
+          1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
+          1 = :trace.process(session, request, true, [:call])
+
+          Rpc.close!(wire)
+          Process.sleep(100)
+          send(request, :resume_decline)
+
+          {_, _, terminal} = Settle.event(terminals, &(&1.profile == tenant.profile))
+          assert terminal.diagnostic == :caller_abandoned
+
+          ref = :erlang.trace_delivered(request)
+          assert_receive {:trace_delivered, ^request, ^ref}, 1_000
+
+          assert_received {:trace, ^request, :call,
+                           {UpstreamAdmission, :release,
+                            [%UpstreamAdmission.Lease{}, :caller_abandoned]}}
+
+          refute_received {:trace, ^request, :call, {UpstreamAdmission, :release, _}}
+        after
+          :trace.session_destroy(session)
+          Settle.unlisten(terminals)
+        end
+      end)
+    end)
+  end
+
+  defp with_declined_null(fun) do
     method = "eth_getBlockByNumber"
 
     put_env(
@@ -84,25 +139,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
       try do
         Fleet.script(fleet, method, [], {:answer, nil})
-        handler = make_ref()
-
-        :ok =
-          :telemetry.attach(
-            handler,
-            [:lasso, :rpc, :null_recovery, :decision],
-            &__MODULE__.slow_decline/4,
-            {self(), tenant.profile}
-          )
-
-        try do
-          reply = Rpc.call(tenant, method, ["0x2710", false])
-          assert_received :decline_writer_entered
-
-          assert %{"error" => %{"code" => -32_000, "data" => %{"reason" => "deadline_exhausted"}}} =
-                   reply.body
-        after
-          :telemetry.detach(handler)
-        end
+        fun.(tenant)
       after
         Tenant.close!(tenant)
       end
@@ -111,13 +148,51 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end
   end
 
+  defp with_decline_writer(tenant, mode, fun) do
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :null_recovery, :decision],
+        &__MODULE__.decline_writer/4,
+        {self(), tenant.profile, mode}
+      )
+
+    try do
+      fun.()
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
   @doc false
-  def slow_decline(_, _, %{profile: profile, result: :no_fresh_evidence}, {observer, profile}) do
+  def decline_writer(
+        _,
+        _,
+        %{profile: profile, result: :no_fresh_evidence},
+        {observer, profile, :slow}
+      ) do
     send(observer, :decline_writer_entered)
     Process.sleep(750)
   end
 
-  def slow_decline(_, _, _, _), do: :ok
+  def decline_writer(
+        _,
+        _,
+        %{profile: profile, result: :no_fresh_evidence},
+        {observer, profile, :pause}
+      ) do
+    send(observer, {:decline_writer_paused, self()})
+
+    receive do
+      :resume_decline -> :ok
+    after
+      2_000 -> :ok
+    end
+  end
+
+  def decline_writer(_, _, _, _), do: :ok
 
   # An alternate's answer that arrives in time is judged as any other, however long the writes
   # after it take: a block replaces the held null, and a null leaves it.

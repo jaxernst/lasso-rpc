@@ -681,7 +681,7 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp perform(shell, {:decline_missing, _reason}),
-    do: observe(shell, {:missing_declined, caller_and_deadline(shell)})
+    do: observe(shell, {:missing_declined, caller_status(shell)})
 
   defp perform(shell, :policy_retry),
     do: next(%{shell | source: shell.rest, passed_over: []})

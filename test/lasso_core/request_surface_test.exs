@@ -422,12 +422,20 @@ defmodule LassoCore.RequestSurfaceTest do
              Request.step(claim, {:completion_guard, :gone})
   end
 
-  test "a declined missing-block check releases the answer if its writer crosses the deadline" do
-    state = %{request() | hold: :missing_block, awaiting: {:decline_missing, :no_fresh_evidence}}
+  test "a declined missing-block check serves a waiting caller or releases the answer once" do
+    state = %{
+      request()
+      | hold: :missing_block,
+        awaiting: {:decline_missing, :no_fresh_evidence},
+        attempt: %{identity: :none, route: :none}
+    }
 
-    assert {:done, [{:release_answer, :qualified, :deadline_exhausted}],
-            {%{hold: :none}, {:stop, :deadline_exhausted}}} =
-             Request.step(state, {:missing_declined, :deadline_exhausted})
+    assert {:done, [], {%{hold: :none}, :serve_success}} =
+             Request.step(state, {:missing_declined, :waiting})
+
+    assert {:done, [{:release_answer, :qualified, :caller_abandoned}],
+            {%{hold: :none}, {:stop, :caller_abandoned}}} =
+             Request.step(state, {:missing_declined, :gone})
   end
 
   # request_pipeline.ex:2346-2349: past the deadline every error but a cancellation becomes

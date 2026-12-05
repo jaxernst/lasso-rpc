@@ -787,7 +787,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,hold => missing_block},
-       {missing_declined,ok}],
+       {missing_declined,waiting}],
       {ok,{done,[],{#{awaiting => done,
              attempt =>
                  #{error => opaque,missing => none,
@@ -8052,7 +8052,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,hold => missing_block},
-       {missing_declined,caller_abandoned}],
+       {missing_declined,gone}],
       {ok,{done,[{release_answer,qualified,caller_abandoned}],{#{awaiting => done,
              attempt =>
                  #{error => opaque,missing => none,

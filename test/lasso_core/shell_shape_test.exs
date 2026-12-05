@@ -99,6 +99,24 @@ defmodule LassoCore.ShellShapeTest do
     assert variable(prepared_shell) == variable(shell)
   end
 
+  test "the missing-block decline reads only caller liveness after the decision writer" do
+    assert [{:function, _, :query, 2, clauses}] =
+             for({:function, _, :query, 2, _} = form <- forms(@shell), do: form)
+
+    assert [body] =
+             for(
+               {:clause, _, [{:tuple, _, [{:atom, _, :decline_missing}, _]}, _], [], body} <-
+                 clauses,
+               do: body
+             )
+
+    assert calls(body) == [
+             {Lasso.RPC.NullRecovery, :decision, 2},
+             {:local, :walk, 2},
+             {:local, :caller_status, 1}
+           ]
+  end
+
   defp action_variables(body) do
     for {:local, callee, _, [argument | _]} <- calls_with_args(body),
         callee in [:effects, :finish, :query],

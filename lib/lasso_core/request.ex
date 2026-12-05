@@ -410,7 +410,7 @@ defmodule LassoCore.Request do
              | :not_range_limit}
           | {:clock, :claim | :recovery, integer()}
           | {:peer, :some | :none}
-          | {:missing_declined, :ok | Ending.stop_reason()}
+          | {:missing_declined, caller_status()}
           | {:original_held, caller_status()}
           | :fallback_none
           | :alternate_unavailable
@@ -934,11 +934,12 @@ defmodule LassoCore.Request do
   defp advance(request, :alternate_unavailable),
     do: restore_original(request, :alternate_unavailable, [])
 
-  defp advance(request, {:missing_declined, :ok}),
+  defp advance(request, {:missing_declined, :waiting}),
     do: done(record_success(request), :serve_success)
 
-  defp advance(request, {:missing_declined, closed}),
-    do: done(request, {:stop, closed}, [{:release_answer, :qualified, closed}])
+  defp advance(request, {:missing_declined, :gone}),
+    do:
+      done(request, {:stop, :caller_abandoned}, [{:release_answer, :qualified, :caller_abandoned}])
 
   defp advance(request, {:completion_guard, :gone}),
     do: guard_closed(request, :caller_abandoned)
