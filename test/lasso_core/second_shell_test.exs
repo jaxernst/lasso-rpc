@@ -761,7 +761,8 @@ defmodule LassoCore.SecondShellTest do
 
   defp prepare_error(shell, :owner_error) do
     shell = failed(shell)
-    {shell, {:error, shell.last_error}}
+    choice = Request.owner_terminal(false, false, ending(shell.attempt.answer))
+    {shell, owner_answer(choice, shell.last_error)}
   end
 
   defp prepare_error(shell, {:held, :head_policy, _retry}), do: {shell, {:bounded, :head_policy}}
@@ -773,6 +774,8 @@ defmodule LassoCore.SecondShellTest do
     do: {shell, exhaustion_answer(choice, shell, shell.final)}
 
   defp prepare_error(shell, answer), do: {shell, answer}
+
+  defp owner_answer(:from_reason, answer), do: {:error, answer}
 
   defp exhaustion_answer(:given, _shell, given), do: given
   defp exhaustion_answer({:held, :given, _retry}, _shell, given), do: given

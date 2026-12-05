@@ -1723,7 +1723,7 @@ defmodule Lasso.RPC.RequestPipeline do
         Map.get(outcome, :projection)
       )
 
-    case ErrorChoice.owner_terminal(
+    case Request.owner_terminal(
            not is_nil(supplied),
            unsafe?,
            ExecutionEnding.from_fact(Map.get(outcome, :fact))

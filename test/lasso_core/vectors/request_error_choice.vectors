@@ -182,16 +182,6 @@
 {recovery_wait,[nil],{ok,unknown}}.
 {bounded,[candidate_budget_exhausted],{ok,{-32005,local_capacity_rejection}}}.
 {bounded,[dispatch_budget_exhausted],{ok,{-32000,provider_error}}}.
-{owner_terminal,[false,
-                 {response,application_error,
-                           {some,-32005},
-                           {some,provider_failure},
-                           replay_safe,2250}],
-                {ok,from_reason}}.
-{owner_terminal,[false,{deadline,indeterminate,replay_safe,2500}],
-                {ok,attempt_timeout}}.
-{owner_terminal,[false,{invalid_response,unknown,700}],{ok,invalid_response}}.
-{owner_terminal,[false,{cancelled,indeterminate,1200}],{ok,cancelled}}.
 {exhaustion,[#{dispatch_count => 3,
                last_attempt => {some,{none,{some,method_not_found}}},
                'log_range_advice?' => false,'dispatch_spent?' => true,

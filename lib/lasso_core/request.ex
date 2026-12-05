@@ -1669,6 +1669,15 @@ defmodule LassoCore.Request do
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 
+  @doc "Chooses a supplied error or the error from the owner's ending."
+  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
+  def owner_terminal(true, _unsafe, _ending), do: :given
+  def owner_terminal(false, true, _ending), do: :indeterminate_dispatch
+  def owner_terminal(false, false, Ending.deadline()), do: :attempt_timeout
+  def owner_terminal(false, false, Ending.cancelled()), do: :cancelled
+  def owner_terminal(false, false, Ending.invalid_response()), do: :invalid_response
+  def owner_terminal(false, false, _ending), do: :from_reason
+
   @doc "Chooses what a terminal verdict answers with."
   @spec follow_error(verdict()) :: :owner_error | ErrorChoice.choice()
   def follow_error(:success_rejected), do: {:held, :head_policy, :as_is}

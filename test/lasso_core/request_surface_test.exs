@@ -5,7 +5,7 @@ defmodule LassoCore.RequestSurfaceTest do
   use ExUnit.Case, async: true
 
   alias LassoCore.{Budget, Ending, Request}
-  alias LassoCore.Request.{ErrorChoice, Recovery}
+  alias LassoCore.Request.Recovery
   require Ending
   require Recovery
 
@@ -230,7 +230,7 @@ defmodule LassoCore.RequestSurfaceTest do
   end
 
   test "an owner ending uses a supplied error before its own failure reason" do
-    assert ErrorChoice.owner_terminal(
+    assert Request.owner_terminal(
              true,
              true,
              Ending.deadline(
@@ -240,7 +240,7 @@ defmodule LassoCore.RequestSurfaceTest do
              )
            ) == :given
 
-    assert ErrorChoice.owner_terminal(
+    assert Request.owner_terminal(
              false,
              true,
              Ending.deadline(
@@ -251,7 +251,7 @@ defmodule LassoCore.RequestSurfaceTest do
            ) ==
              :indeterminate_dispatch
 
-    assert ErrorChoice.owner_terminal(
+    assert Request.owner_terminal(
              false,
              false,
              Ending.deadline(

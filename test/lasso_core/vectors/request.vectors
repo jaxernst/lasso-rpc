@@ -9783,3 +9783,21 @@
              attempted_channels => [],possible_broadcasts => [],
              repeated_error_categories => #{}},
            [],{fallback,plain}}}}.
+{owner_terminal,[false,false,
+                 {response,application_error,
+                           {some,-32005},
+                           {some,provider_failure},
+                           replay_safe,2250}],
+                {ok,from_reason}}.
+{owner_terminal,[false,false,{deadline,indeterminate,replay_safe,2500}],
+                {ok,attempt_timeout}}.
+{owner_terminal,[false,false,{invalid_response,unknown,700}],{ok,invalid_response}}.
+{owner_terminal,[false,false,{cancelled,indeterminate,1200}],{ok,cancelled}}.
+{owner_terminal,[false,true,{deadline,dispatched,replay_safe,none}],
+                {ok,indeterminate_dispatch}}.
+{owner_terminal,[false,false,{deadline,dispatched,replay_safe,none}],
+                {ok,attempt_timeout}}.
+{owner_terminal,[false,false,{cancelled,dispatched,none}],{ok,cancelled}}.
+{owner_terminal,[false,false,{invalid_response,replay_safe,10}],
+                {ok,invalid_response}}.
+{owner_terminal,[false,false,{admission,quota}],{ok,from_reason}}.

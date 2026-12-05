@@ -30,9 +30,6 @@ defmodule LassoCore.Request.ErrorChoice do
   - `:attempts`: the request's attempts in order, each with its `:category`.
   """
 
-  require LassoCore.Ending
-  alias LassoCore.Ending
-
   @type category :: atom()
   @type held_source :: :head_policy | :last_attempt | :log_range | :given
   @type choice ::
@@ -149,28 +146,6 @@ defmodule LassoCore.Request.ErrorChoice do
       :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
 
   def mixed_method_not_found?(_attempts, _category), do: false
-
-  @doc "Chooses a supplied error or the error from the owner's ending."
-  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
-  def owner_terminal(true, _unsafe, _ending), do: :given
-  def owner_terminal(false, unsafe, ending), do: owner_terminal(unsafe, ending)
-
-  @doc """
-  The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of
-  unknown outcome, an attempt cutoff, a cancellation, an invalid response, or the attempt's
-  own reason.
-  """
-  @spec owner_terminal(boolean(), Ending.t()) ::
-          :indeterminate_dispatch
-          | :attempt_timeout
-          | :cancelled
-          | :invalid_response
-          | :from_reason
-  def owner_terminal(true, _ending), do: :indeterminate_dispatch
-  def owner_terminal(false, Ending.deadline()), do: :attempt_timeout
-  def owner_terminal(false, Ending.cancelled()), do: :cancelled
-  def owner_terminal(false, Ending.invalid_response()), do: :invalid_response
-  def owner_terminal(false, _ending), do: :from_reason
 
   @doc "Whether a request that found no candidate may be retried as it is."
   @spec no_candidates_retriable?(atom()) :: boolean()

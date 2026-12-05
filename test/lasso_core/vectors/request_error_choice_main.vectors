@@ -229,11 +229,3 @@
                  {some,{block_not_available,false}},
                  true],
                 {ok,ordinary_exhaustion}}.
-{owner_terminal,[true,{deadline,dispatched,replay_safe,none}],
-                {ok,indeterminate_dispatch}}.
-{owner_terminal,[false,{deadline,dispatched,replay_safe,none}],
-                {ok,attempt_timeout}}.
-{owner_terminal,[false,{cancelled,dispatched,none}],{ok,cancelled}}.
-{owner_terminal,[false,{invalid_response,replay_safe,10}],
-                {ok,invalid_response}}.
-{owner_terminal,[false,{admission,quota}],{ok,from_reason}}.
