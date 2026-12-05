@@ -123,28 +123,32 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
     with_upstreams(["sampling-owner-guard"], [], fn [fleet], tenant ->
       Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
-      profile = tenant.profile
-      observer = self()
-      :ok = :meck.new(RequestContext, [:passthrough, :no_link])
-
-      :ok =
-        :meck.expect(RequestContext, :set_executed_channel, fn ctx, channel ->
-          if ctx.method == @unavailable and channel.profile == profile do
-            send(observer, :accounting_writer_entered)
-            Process.sleep(750)
-          end
-
-          :meck.passthrough([ctx, channel])
-        end)
-
-      try do
-        reply = Rpc.call(tenant, @unavailable, [])
-        assert_received :accounting_writer_entered
-        assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = reply.body
-      after
-        :meck.unload(RequestContext)
-      end
+      reply = with_delayed_accounting(tenant, fn -> Rpc.call(tenant, @unavailable, []) end)
+      assert_received :accounting_writer_entered
+      assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = reply.body
     end)
+  end
+
+  defp with_delayed_accounting(tenant, fun) do
+    profile = tenant.profile
+    observer = self()
+    :ok = :meck.new(RequestContext, [:passthrough, :no_link])
+
+    :ok =
+      :meck.expect(RequestContext, :set_executed_channel, fn ctx, channel ->
+        if ctx.method == @unavailable and channel.profile == profile do
+          send(observer, :accounting_writer_entered)
+          Process.sleep(750)
+        end
+
+        :meck.passthrough([ctx, channel])
+      end)
+
+    try do
+      fun.()
+    after
+      :meck.unload(RequestContext)
+    end
   end
 
   test "a settled claim audit drops the original error from the returned context" do
@@ -168,6 +172,50 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
       assert ctx.claim_audit.status == :done
       assert is_nil(ctx.claim_audit.original_error)
+    end)
+  end
+
+  test "the adapter hands off the terminal error with its live lease" do
+    put_env(:claim_audit_mode, :off)
+
+    with_upstreams(["sampling-error-lease"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @method, [], {:error, -32_602, "invalid params"})
+
+      {result, calls} =
+        traced_calls(fn ->
+          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+        end)
+
+      assert {:error, %{code: -32_602} = error, _ctx} = result
+      assert %UpstreamAdmission.Lease{} = token = Capacity.lease(error)
+
+      released = for {:release, lease, _reason} <- calls, do: lease
+      assert released == Enum.uniq(released)
+      refute token in released
+      Capacity.release(error, :test_complete)
+    end)
+  end
+
+  test "the adapter releases a deadline-replaced upstream error once" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-replaced-error"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      opts = %{options(tenant) | timeout_ms: 600}
+
+      {result, calls} =
+        with_delayed_accounting(tenant, fn ->
+          traced_calls(fn ->
+            RequestPipeline.execute_via_channels(31_337, @unavailable, [], opts)
+          end)
+        end)
+
+      assert_received :accounting_writer_entered
+      assert {:error, %{data: %{reason: :deadline_exhausted}} = error, _ctx} = result
+      assert is_nil(Capacity.lease(error))
+
+      assert [{:release, %UpstreamAdmission.Lease{}, :translated_or_replaced}] =
+               Enum.filter(calls, &match?({:release, _, _}, &1))
     end)
   end
 
