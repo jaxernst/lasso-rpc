@@ -312,7 +312,7 @@ defmodule Lasso.RPC.RequestPipeline do
       )
 
     walk(
-      {:selected, found(selected, ending), request_openness(ctx, caller_guard)},
+      {:selected, found(selected, ending), caller_and_deadline(ctx, caller_guard)},
       %{walk | ctx: ctx, source: {selected, remaining}, selection: source}
     )
   end
@@ -465,7 +465,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
 
   defp next(%{ctx: ctx, guard: caller_guard} = walk),
-    do: walk({:next, request_openness(ctx, caller_guard)}, walk)
+    do: walk({:next, caller_and_deadline(ctx, caller_guard)}, walk)
 
   defp effect(:abandon_receipt, walk) do
     abandon_unclaimed(walk.receipt)
@@ -500,14 +500,14 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp perform(:capture_route, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = capture_routing(ctx)
-    walk({:route_captured, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+    walk({:route_captured, caller_and_deadline(ctx, caller_guard)}, %{walk | ctx: ctx})
   end
 
   defp perform(:prepare_payload, %{ctx: ctx, guard: caller_guard} = walk) do
     case prepare_request(ctx.request, ctx.rpc_request) do
       {:ok, prepared_request} ->
         ctx = RequestContext.set_prepared_request(ctx, prepared_request)
-        walk({:payload, :ok, request_openness(ctx, caller_guard)}, %{walk | ctx: ctx})
+        walk({:payload, :ok, caller_and_deadline(ctx, caller_guard)}, %{walk | ctx: ctx})
 
       {:error, reason} ->
         walk({:payload, :invalid}, %{walk | held: reason})
@@ -535,13 +535,13 @@ defmodule Lasso.RPC.RequestPipeline do
   defp perform(:check_local, %{ctx: ctx, guard: caller_guard} = walk) do
     case Lasso.BlockPublication.Admission.choose(ctx, caller_guard) do
       {:continue, ctx} ->
-        walk({:local, :continue, request_openness(ctx, caller_guard)}, %{
+        walk({:local, :continue, caller_and_deadline(ctx, caller_guard)}, %{
           walk
           | ctx: ctx
         })
 
       {:ok, result, ctx} ->
-        walk({:local, :served, request_openness(ctx, caller_guard)}, %{
+        walk({:local, :served, caller_and_deadline(ctx, caller_guard)}, %{
           walk
           | ctx: ctx,
             held: result
@@ -702,7 +702,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp perform(:reserve, %{channel: channel, ctx: ctx, rest: rest} = walk) do
     reserved_at_us = RequestContext.since_start_us(ctx)
     route = {channel.instance_id, channel.transport}
-    walk({:reservation, route, reserved_at_us, fallback_channel_available?(rest, ctx)}, walk)
+    walk({:reservation, route, reserved_at_us, fallback_availability(rest, ctx)}, walk)
   end
 
   defp perform({:activate, deadline_us}, %{channel: channel, ctx: ctx} = walk) do
@@ -809,14 +809,13 @@ defmodule Lasso.RPC.RequestPipeline do
         do: MissingBlock.capture(ctx, channel, walk.rest)
 
     ctx = MissingBlock.observe(ctx, channel, outcome, head)
-    held = ctx.head_policy || ctx.null_recovery || claim_peer?(ctx)
-
+    answer = settled_answer(ctx)
     recovery = recovery_evidence(attempt.decision, ctx, head, channel)
-    walk({:settled, held not in [nil, false], claim_peer?(ctx), recovery}, %{walk | ctx: ctx})
+    walk({:settled, answer, recovery}, %{walk | ctx: ctx})
   end
 
   defp perform(:check_caller, %{guard: caller_guard} = walk),
-    do: walk({:caller, caller_open?(caller_guard)}, walk)
+    do: walk({:caller, caller_status(caller_guard)}, walk)
 
   defp perform(:read_claim_mode, %{channel: channel} = walk),
     do: walk({:claim_mode, ClaimAudit.mode(channel.profile)}, walk)
@@ -962,7 +961,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp perform({:decline_missing, reason}, %{ctx: ctx, guard: caller_guard} = walk) do
     :ok = NullRecovery.decision(ctx, reason)
-    walk({:missing_declined, request_openness(ctx, caller_guard)}, walk)
+    walk({:missing_declined, caller_and_deadline(ctx, caller_guard)}, walk)
   end
 
   defp perform(:finish_missing, %{attempt: attempt, ctx: ctx}) do
@@ -1241,6 +1240,10 @@ defmodule Lasso.RPC.RequestPipeline do
   defp check_chain_identity(channel, _ctx),
     do: ChainIdentity.check(channel.instance_id, channel.transport)
 
+  defp fallback_availability(rest, ctx) do
+    if fallback_channel_available?(rest, ctx), do: :fallback_available, else: :no_fallback
+  end
+
   defp fallback_channel_available?(%CandidateCursor{} = cursor, _ctx),
     do: CandidateCursor.pending?(cursor)
 
@@ -1321,17 +1324,17 @@ defmodule Lasso.RPC.RequestPipeline do
   defp disposition({:retry, error}), do: {:retry, error_report(error)}
   defp disposition({disposition, _value}), do: {disposition, :none}
 
-  defp request_probe(true, channel),
+  defp request_probe(:probe, channel),
     do: ProbeCoordinator.probe_soon(channel.chain_id, channel.instance_id)
 
-  defp request_probe(false, _channel), do: :ok
+  defp request_probe(:no_probe, _channel), do: :ok
 
-  defp observe_credential_success(true, identity) do
+  defp observe_credential_success(:credential_answered, identity) do
     CredentialHealth.observe_success(identity.upstream_instance_id)
     :ok
   end
 
-  defp observe_credential_success(false, _identity), do: :ok
+  defp observe_credential_success(:no_credential_answer, _identity), do: :ok
 
   # An error as the machine classifies it: a typed error's category, integer code and the
   # constraint its resolution claims, or a bare reason.
@@ -1501,9 +1504,21 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp qualify_response(_outcome, ctx, _channel), do: {{:continue, nil}, ctx}
 
+  defp settled_answer(ctx) do
+    cond do
+      claim_peer?(ctx) -> :claim_peer
+      ctx.head_policy || ctx.null_recovery -> :held
+      true -> :unheld
+    end
+  end
+
   defp claim_peer?(ctx), do: match?(%ClaimAudit.State{status: :peer}, ctx.claim_audit)
 
-  defp caller_open?(caller_guard),
+  defp caller_status(caller_guard) do
+    if caller_waiting?(caller_guard), do: :waiting, else: :gone
+  end
+
+  defp caller_waiting?(caller_guard),
     do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
 
   defp observe_translation({:capability_refusal, error}),
@@ -1806,7 +1821,7 @@ defmodule Lasso.RPC.RequestPipeline do
     :ok = NullRecovery.decision(ctx, decision)
     ctx = ctx |> retire_last_error(:null_recovery_discarded) |> Map.put(:null_recovery, nil)
 
-    walk({:original_held, caller_open?(walk.guard)}, %{
+    walk({:original_held, caller_status(walk.guard)}, %{
       walk
       | ctx: ctx,
         original: original
@@ -2008,7 +2023,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     openness =
       case Request.error_openness(guard_state, RequestContext.terminal_reason(ctx), jerr.category) do
-        :ask -> close(request_openness(ctx, caller_guard))
+        :ask -> close(caller_and_deadline(ctx, caller_guard))
         openness -> openness
       end
 
@@ -2083,20 +2098,13 @@ defmodule Lasso.RPC.RequestPipeline do
   defp close(:ok), do: :render
   defp close(closed), do: {:close, closed}
 
-  defp request_openness(ctx, caller_guard) do
-    case request_open(ctx, caller_guard) do
-      :ok -> :ok
-      {:error, closed} -> closed
-    end
-  end
-
-  defp request_open(ctx, caller_guard) do
+  defp caller_and_deadline(ctx, caller_guard) do
     cond do
-      not ExecutionScope.caller_alive?(caller_guard) or RequestOwner.shutdown_requested?() ->
-        {:error, :caller_abandoned}
+      not caller_waiting?(caller_guard) ->
+        :caller_abandoned
 
       System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) ->
-        {:error, :deadline_exhausted}
+        :deadline_exhausted
 
       true ->
         :ok

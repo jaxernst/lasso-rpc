@@ -150,7 +150,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => serve_success,
              attempt =>
                  #{error => opaque,missing => none,
@@ -200,7 +200,7 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
            [serve_success]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,rate_limit,{some,-32005},{some,unknown}},
                missing => none,
@@ -292,7 +292,7 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {step,[#{awaiting => capture_route,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -411,7 +411,7 @@
                 terminal_reason => providers_exhausted,
                 request_dispatch_certainty => not_dispatched,
                 bypass_observed_limits => false,recovering => false}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -486,7 +486,7 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => true,recovering => false},
-           [{commit,true},check_missing]}}}.
+           [{commit,credential_answered},check_missing]}}}.
 {source,[client,none,some,true],{ok,{pinned,with_failover}}}.
 {source,[system,some,none,false],{ok,captured}}.
 {step,[#{awaiting => {fallback,plain},
@@ -565,7 +565,7 @@
              bypass_observed_limits => false,recovering => false},
            [{fallback_ended,unrecorded,walk_on}]}}}.
 {'deadline_advice?',[providers_exhausted,timeout],{ok,false}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error =>
                    {typed,capability_violation,{some,-32000},{some,unknown}},
@@ -655,7 +655,7 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {qualification,[retry],{ok,policy_rejected}}.
 {step,[#{awaiting => check_caller,
          attempt =>
@@ -706,7 +706,7 @@
          budget_retry_at_ms => nil,non_budget_attempts => 0,
          terminal_reason => nil,request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => true},
-       {caller,true}],
+       {caller,waiting}],
       {ok,{#{awaiting => alternate_replaced,
              attempt =>
                  #{error => opaque,missing => none,
@@ -852,7 +852,7 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
            [finish_missing]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,ambiguous,{some,-32601},{some,unknown}},
                missing => none,
@@ -939,8 +939,8 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
-{step,[#{awaiting => {report,false},
+           [{commit,no_credential_answer},check_missing]}}}.
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,deterministic,{some,-32000},{some,unknown}},
                missing => none,
@@ -1041,8 +1041,8 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
-{step,[#{awaiting => {report,false},
+           [{commit,no_credential_answer},check_missing]}}}.
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,local_capacity_rejection,{some,-32005},none},
                missing => none,
@@ -1125,7 +1125,7 @@
              terminal_reason => nil,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {step,[#{awaiting => check_local,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -1386,7 +1386,7 @@
        budget_retry_at_ms => nil,non_budget_attempts => 1,
        terminal_reason => nil,request_dispatch_certainty => dispatched,
        bypass_observed_limits => false,recovering => false},
-     {settled,false,false,none}],
+     {settled,unheld,none}],
     {ok,{#{awaiting => read_claim_mode,
            attempt =>
                #{error => {typed,network_error,{some,-32004},none},
@@ -1571,7 +1571,7 @@
                     timed_out => false,fallback_eligible => false,
                     certainty => dispatched,held_error => true,
                     breaker_effect => success}}],
-      {ok,{#{awaiting => {report,false},
+      {ok,{#{awaiting => {report,no_probe},
              attempt =>
                  #{error => opaque,missing => none,
                    identity =>
@@ -1621,7 +1621,7 @@
              budget_retry_at_ms => nil,non_budget_attempts => 1,
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [retire_dispatched_error,{report,false}]}}}.
+           [retire_dispatched_error,{report,no_probe}]}}}.
 {step,[#{awaiting => send,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -1653,7 +1653,7 @@
                     timed_out => false,fallback_eligible => true,
                     certainty => dispatched,held_error => false,
                     breaker_effect => failure}}],
-      {ok,{#{awaiting => {report,true},
+      {ok,{#{awaiting => {report,probe},
              attempt =>
                  #{error => {untyped,deadline_expired},
                    missing => none,
@@ -1692,7 +1692,7 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{report,true}]}}}.
+           [{report,probe}]}}}.
 {step,[#{awaiting => translate_range,
          attempt =>
              #{error => {typed,invalid_params,{some,-32602},{some,unknown}},
@@ -2165,7 +2165,7 @@
          non_budget_attempts => 1,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => false},
-       {reservation,{<<"31337:0:4972f3be1a9a">>,ws},906162,true}],
+       {reservation,{<<"31337:0:4972f3be1a9a">>,ws},906162,fallback_available}],
       {ok,{#{awaiting => walk_on,
              attempt =>
                  #{error => {untyped,deadline_expired},
@@ -2776,7 +2776,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => serve_success,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -2852,7 +2852,7 @@
        budget_retry_at_ms => nil,non_budget_attempts => 0,
        terminal_reason => nil,request_dispatch_certainty => not_dispatched,
        bypass_observed_limits => false,recovering => false},
-     {settled,false,false,
+     {settled,unheld,
          {<<"eth_getBlockByNumber">>,client,false,
           {some,100},
           {some,
@@ -2939,7 +2939,7 @@
        budget_retry_at_ms => nil,non_budget_attempts => 0,
        terminal_reason => nil,request_dispatch_certainty => not_dispatched,
        bypass_observed_limits => false,recovering => false},
-     {settled,false,false,
+     {settled,unheld,
          {<<"eth_getBlockByNumber">>,client,false,
           {some,100},
           {some,
@@ -3170,7 +3170,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {caller,true}],
+       {caller,waiting}],
       {ok,{#{awaiting => alternate_null,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -3247,7 +3247,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {original_held,false}],
+       {original_held,gone}],
       {ok,{#{awaiting => abandon_original,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -3548,7 +3548,7 @@
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => true},
            [{alternate_failed,explained}]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,server_error,{some,-32000},none},
                missing => none,
@@ -3634,7 +3634,7 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {step,
     [#{awaiting => translate_range,
        attempt =>
@@ -4278,7 +4278,7 @@
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
            [{claim_denied,extra_send_spent}]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => {typed,server_error,{some,-32000},none},
                missing => none,
@@ -4354,7 +4354,7 @@
              non_budget_attempts => 1,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {step,[#{awaiting => reserve,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -4371,7 +4371,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {reservation,{<<"p">>,http},1000,true}],
+       {reservation,{<<"p">>,http},1000,fallback_available}],
       {ok,{#{awaiting => {activate,60000},
              attempt => none,log_read => false,refused_vendor_groups => [],
              transaction => none,pin => unpinned,
@@ -4406,7 +4406,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {reservation,{<<"p">>,http},75001,false}],
+       {reservation,{<<"p">>,http},75001,no_fallback}],
       {ok,{#{awaiting => {bounded,deadline_exhausted},
              attempt => none,log_read => false,refused_vendor_groups => [],
              transaction => none,pin => unpinned,
@@ -4442,7 +4442,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {reservation,{<<"p">>,http},0,true}],
+       {reservation,{<<"p">>,http},0,fallback_available}],
       {ok,{#{awaiting => exhaust_dispatch,attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
@@ -5549,7 +5549,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {original_held,true}],
+       {original_held,waiting}],
       {ok,{#{awaiting => serve_original,attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
@@ -5584,7 +5584,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {original_held,true}],
+       {original_held,waiting}],
       {ok,{#{awaiting => serve_original,attempt => none,log_read => false,
              refused_vendor_groups => [],transaction => none,pin => unpinned,
              budget =>
@@ -5635,7 +5635,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,true,false,none}],
+       {settled,held,none}],
       {ok,{#{awaiting => check_caller,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -5703,7 +5703,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {caller,false}],
+       {caller,gone}],
       {ok,{#{awaiting => {follow,{serve,caller_abandoned}},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -5779,7 +5779,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {caller,true}],
+       {caller,waiting}],
       {ok,{#{awaiting => alternate_replaced,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -5857,7 +5857,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,policy_retry},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -5937,7 +5937,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,true,true,none}],
+       {settled,claim_peer,none}],
       {ok,{#{awaiting => {follow,peer_policy_rejected},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6019,7 +6019,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,true,true,none}],
+       {settled,claim_peer,none}],
       {ok,{#{awaiting => {follow,peer_inconclusive},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6103,7 +6103,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => true},
-       {settled,true,true,none}],
+       {settled,claim_peer,none}],
       {ok,{#{awaiting => read_claim_mode,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6179,7 +6179,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,method_unavailable},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6263,7 +6263,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => read_claim_mode,
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6335,7 +6335,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,indeterminate_send},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6415,7 +6415,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,indeterminate_send},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6495,7 +6495,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,indeterminate_send},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6571,7 +6571,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,indeterminate_send},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6647,7 +6647,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,indeterminate_send},
              attempt =>
                  #{error => {typed,server_error,{some,-32000},none},
@@ -6723,7 +6723,7 @@
        budget_retry_at_ms => nil,non_budget_attempts => 0,
        terminal_reason => nil,request_dispatch_certainty => not_dispatched,
        bypass_observed_limits => false,recovering => false},
-     {settled,false,false,none}],
+     {settled,unheld,none}],
     {ok,{#{awaiting => {follow,indeterminate_send},
            attempt =>
                #{error => {typed,server_error,{some,-32000},none},
@@ -6941,7 +6941,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,success_rejected},
              attempt =>
                  #{error => opaque,missing => none,
@@ -6980,7 +6980,7 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
            [{follow,success_rejected}]}}}.
-{step,[#{awaiting => {report,true},
+{step,[#{awaiting => {report,probe},
          attempt =>
              #{error => {untyped,timeout},
                missing => none,
@@ -7049,7 +7049,7 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => indeterminate,
              bypass_observed_limits => false,recovering => false},
-           [{commit,false},check_missing]}}}.
+           [{commit,no_credential_answer},check_missing]}}}.
 {step,[#{awaiting => validate_params,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -7480,7 +7480,7 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
            [send]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -7559,7 +7559,7 @@
              budget_retry_at_ms => nil,non_budget_attempts => 0,
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,true},check_missing]}}}.
+           [{commit,credential_answered},check_missing]}}}.
 {step,
     [#{awaiting => check_missing,
        attempt =>
@@ -7591,7 +7591,7 @@
        budget_retry_at_ms => nil,non_budget_attempts => 0,
        terminal_reason => nil,request_dispatch_certainty => dispatched,
        bypass_observed_limits => false,recovering => false},
-     {settled,false,false,
+     {settled,unheld,
          {<<"eth_getBlockByNumber">>,client,false,
           {some,100},
           {some,
@@ -7777,7 +7777,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,
+       {settled,unheld,
                 {<<"eth_getBlockByNumber">>,client,false,{some,100},none}}],
       {ok,{#{awaiting => {decline_missing,no_fresh_evidence},
              attempt =>
@@ -8306,7 +8306,7 @@
                     timed_out => true,fallback_eligible => false,
                     certainty => indeterminate,held_error => false,
                     breaker_effect => failure}}],
-      {ok,{#{awaiting => {report,true},
+      {ok,{#{awaiting => {report,probe},
              attempt =>
                  #{error => {untyped,timeout},
                    missing => none,
@@ -8341,7 +8341,7 @@
              terminal_reason => chain_identity_rejected,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{report,true}]}}}.
+           [{report,probe}]}}}.
 {step,[#{awaiting => check_identity,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -8637,7 +8637,7 @@
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
            [refuse_payload]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -8712,7 +8712,7 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,true},check_missing]}}}.
+           [{commit,credential_answered},check_missing]}}}.
 {step,[#{awaiting => check_missing,
          attempt =>
              #{error => opaque,missing => none,
@@ -8748,7 +8748,7 @@
          non_budget_attempts => 0,terminal_reason => nil,
          request_dispatch_certainty => dispatched,
          bypass_observed_limits => false,recovering => false},
-       {settled,false,false,none}],
+       {settled,unheld,none}],
       {ok,{#{awaiting => {follow,success_rejected},
              attempt =>
                  #{error => opaque,missing => none,
@@ -8795,7 +8795,7 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
            [{follow,success_rejected}]}}}.
-{step,[#{awaiting => {report,false},
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -8872,8 +8872,8 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,true},check_missing]}}}.
-{step,[#{awaiting => {report,false},
+           [{commit,credential_answered},check_missing]}}}.
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -8948,8 +8948,8 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,true},check_missing]}}}.
-{step,[#{awaiting => {report,false},
+           [{commit,credential_answered},check_missing]}}}.
+{step,[#{awaiting => {report,no_probe},
          attempt =>
              #{error => opaque,missing => none,
                identity =>
@@ -9033,7 +9033,7 @@
              budget_retry_at_ms => 100,non_budget_attempts => 0,
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{commit,true},check_missing]}}}.
+           [{commit,credential_answered},check_missing]}}}.
 {qualification,[error],{ok,policy_rejected}}.
 {step,[#{awaiting => send,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
@@ -9065,7 +9065,7 @@
                     timed_out => false,fallback_eligible => true,
                     certainty => not_dispatched,held_error => true,
                     breaker_effect => none}}],
-      {ok,{#{awaiting => {report,false},
+      {ok,{#{awaiting => {report,no_probe},
              attempt =>
                  #{error => {untyped,deadline_expired},
                    missing => none,
@@ -9102,7 +9102,7 @@
              non_budget_attempts => 0,terminal_reason => nil,
              request_dispatch_certainty => not_dispatched,
              bypass_observed_limits => false,recovering => false},
-           [{report,false}]}}}.
+           [{report,no_probe}]}}}.
 {step,[#{awaiting => {read_clock,claim},
          attempt =>
              #{error => {typed,invalid_params,{some,-32602},{some,unknown}},

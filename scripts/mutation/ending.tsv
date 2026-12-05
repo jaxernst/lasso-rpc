@@ -1,13 +1,13 @@
 # Mutants of lib/lasso_core/ending.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-09604af22359	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-3ca1c5904600	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-9dd1e74175b6	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-ee6c97768501	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-c6a8940b6284	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-2ce42176ddfd	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-d4c5334b4208	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-9dd03ed35705	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-842c546cffc8	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
-33162f9a003b	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+e27229145d47	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+b946eac2c43e	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+a4e572d9f30a	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+052a7ee5ddad	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+a824a9f4413f	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+0615bf248518	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+4a1d2182d39e	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+a34c3506fce6	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+2ae55365fb9c	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag
+20c9ca7011d6	survived	equivalent: the swapped clauses' patterns cannot overlap: each matches a different record tag

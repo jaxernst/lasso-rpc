@@ -150,7 +150,7 @@ defmodule LassoCore.LawsTest do
   end
 
   defp dispatch_step(:reserve, {instance, transport} = channel, budget, held, draw) do
-    case Budget.reserve_dispatch(budget, instance, transport, 0, false) do
+    case Budget.reserve_dispatch(budget, instance, transport, 0, :no_fallback) do
       {:ok, budget, _timeout_ms} -> {budget, [channel | held], draw}
       {:error, _reason} -> {budget, held, draw}
     end

@@ -7,7 +7,6 @@ defmodule LassoCore.Attempt.Http do
 
   alias LassoCore.Attempt.Reply
 
-  @type certainty :: :not_dispatched | :indeterminate | :dispatched
   @type report :: Reply.report()
 
   @doc """
@@ -78,7 +77,8 @@ defmodule LassoCore.Attempt.Http do
   The certainty a failed send proves: a confirmation proves it left, a start may have, and
   no start proves nothing left only while the dispatch tracker is healthy.
   """
-  @spec certainty(:confirmed | :started | :not_started, boolean()) :: certainty()
+  @spec certainty(:confirmed | :started | :not_started, boolean()) ::
+          LassoCore.Ending.dispatch_certainty()
   def certainty(:confirmed, _tracker_healthy), do: :dispatched
   def certainty(:started, _tracker_healthy), do: :indeterminate
   def certainty(:not_started, true), do: :not_dispatched
@@ -99,7 +99,10 @@ defmodule LassoCore.Attempt.Http do
   What a failed send reports: a pool failure when nothing left, otherwise a transport
   failure at the proven certainty with the reason the wire error gives.
   """
-  @spec failure_report(certainty(), {:transport_error, term()} | :http_error | :other) :: report()
+  @spec failure_report(
+          LassoCore.Ending.dispatch_certainty(),
+          {:transport_error, term()} | :http_error | :other
+        ) :: report()
   def failure_report(:not_dispatched, _error), do: {:predispatch, :pool_unavailable}
 
   def failure_report(certainty, error),
@@ -115,7 +118,7 @@ defmodule LassoCore.Attempt.Http do
   The error a send that raised or threw returns: a local pool refusal when nothing left,
   otherwise a network error.
   """
-  @spec crash_error(:raised | :caught, certainty()) :: tuple()
+  @spec crash_error(:raised | :caught, LassoCore.Ending.dispatch_certainty()) :: tuple()
   def crash_error(:raised, :not_dispatched),
     do: {:local_capacity_rejection, :pool_checkout_timeout}
 

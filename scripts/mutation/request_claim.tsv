@@ -1,6 +1,6 @@
 # Mutants that survive the core tests and vectors.
-50b19bef924d	survived	equivalent: execution_revert is not among the claim categories, so the clauses cannot overlap
-2aa5bfe84f72	survived	equivalent: the swapped clauses' patterns cannot overlap
-5e83035ddc73	survived	equivalent: the swapped clauses' patterns cannot overlap
-e3fdf42d4a85	survived	equivalent: the swapped clauses' patterns cannot overlap
+3389586771c9	survived	equivalent: execution_revert is not among the claim categories, so the clauses cannot overlap
+e6a8728a767d	survived	equivalent: the swapped clauses' patterns cannot overlap
+edf9619eba0b	survived	equivalent: the swapped clauses' patterns cannot overlap
+6c0fad0186a5	survived	equivalent: the swapped clauses' patterns cannot overlap
 2ef69253aafb	survived	equivalent: the swapped clauses' patterns cannot overlap

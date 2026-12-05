@@ -142,6 +142,7 @@ defmodule LassoCore.Request.Claim do
   defp certainty_kind(_ending, {:some, :dispatched}), do: :dispatched_failure
   defp certainty_kind(_ending, _certainty), do: :indeterminate
 
+  @spec certainty(Ending.t()) :: {:some, Ending.dispatch_certainty()} | :none
   defp certainty(Ending.transport_failure(dispatch_certainty: certainty)), do: {:some, certainty}
   defp certainty(Ending.deadline(dispatch_certainty: certainty)), do: {:some, certainty}
   defp certainty(Ending.cancelled(dispatch_certainty: certainty)), do: {:some, certainty}

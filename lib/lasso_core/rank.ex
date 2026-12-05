@@ -106,7 +106,6 @@ defmodule LassoCore.Rank do
   # Bands and items compare structurally, numbers equal by value.
   defp equal?(left, right), do: left == right
 
-  @type transport :: :http | :ws
   @type latency :: {:measured, number()} | :stale
   @type latency_entry :: {term(), :reliable | :unreliable, latency()}
   @type failure_rate :: {:some, number()} | :none
@@ -123,7 +122,7 @@ defmodule LassoCore.Rank do
   Orders routes by configured priority, lower first, and HTTP before WebSocket at equal
   priority.
   """
-  @spec by_priority([{term(), number(), transport()}]) :: [term()]
+  @spec by_priority([{term(), number(), LassoCore.Budget.transport()}]) :: [term()]
   def by_priority(entries), do: :lists.map(&unkey/1, sort(:lists.map(&priority_key/1, entries)))
 
   defp priority_key({item, priority, transport}),
@@ -135,7 +134,7 @@ defmodule LassoCore.Rank do
   @doc """
   Orders routes by provider name, byte by byte, then HTTP before WebSocket.
   """
-  @spec by_name([{term(), binary(), transport()}]) :: [term()]
+  @spec by_name([{term(), binary(), LassoCore.Budget.transport()}]) :: [term()]
   def by_name(entries), do: :lists.map(&unkey/1, sort(:lists.map(&name_key/1, entries)))
 
   defp name_key({item, name, transport}), do: {[name, transport_rank(transport)], item}

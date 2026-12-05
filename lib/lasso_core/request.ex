@@ -15,13 +15,11 @@ defmodule LassoCore.Request do
   require LassoCore.Ending
   alias LassoCore.Ending
 
-  @type route :: {String.t(), :http | :ws}
-
   @type route_identity :: %{
           profile: String.t(),
           provider_id: String.t(),
           instance_id: String.t() | nil,
-          transport: :http | :ws,
+          transport: Budget.transport(),
           route_generation: non_neg_integer()
         }
 
@@ -35,14 +33,14 @@ defmodule LassoCore.Request do
 
   @type refusal :: %{
           provider_id: String.t(),
-          transport: :http | :ws,
+          transport: Budget.transport(),
           reason: :upstream_request_budget_exhausted,
           retry_after_ms: non_neg_integer()
         }
 
   @type t :: %{
           budget: Budget.t(),
-          attempted_instance_transports: %{optional(route()) => true},
+          attempted_instance_transports: %{optional(Budget.endpoint_key()) => true},
           phase_attempt_count: non_neg_integer(),
           retries: non_neg_integer(),
           repeated_error_categories: %{optional(atom()) => pos_integer()},
@@ -52,8 +50,8 @@ defmodule LassoCore.Request do
           budget_retry_at_ms: integer() | nil,
           non_budget_attempts: non_neg_integer(),
           refused_vendor_groups: [atom()],
-          terminal_reason: atom() | nil,
-          request_dispatch_certainty: :not_dispatched | :indeterminate | :dispatched,
+          terminal_reason: Ending.stop_reason() | nil,
+          request_dispatch_certainty: Ending.dispatch_certainty(),
           bypass_observed_limits: boolean(),
           pin: pin(),
           recovering: boolean(),
@@ -72,11 +70,11 @@ defmodule LassoCore.Request do
   """
   @type attempt_state :: %{
           ending: Ending.t(),
-          certainty: :not_dispatched | :indeterminate | :dispatched,
+          certainty: Ending.dispatch_certainty(),
           timed_out: boolean(),
           fallback_eligible: boolean(),
           identity: route_identity(),
-          route: {:some, route()} | :none,
+          route: {:some, Budget.endpoint_key()} | :none,
           error: error_report(),
           rejection: error_report() | :none,
           exhaustion: :default | :log_range_limit,
@@ -85,11 +83,11 @@ defmodule LassoCore.Request do
           claim_peer: boolean(),
           claim_eligible: boolean(),
           budget_effect: :keep | :release | :exclude,
-          details: map() | :none,
+          details: error_details() | :none,
           answer: {:success, :null | :empty_array | :other | nil} | :other,
           claim: {:prepared | :unprepared, boolean()},
           recovery: Recovery.evidence() | :none,
-          missing: {non_neg_integer(), [route()]} | :none
+          missing: {non_neg_integer(), [Budget.endpoint_key()]} | :none
         }
 
   @typedoc """
@@ -104,6 +102,23 @@ defmodule LassoCore.Request do
   @typedoc "The head policy's disposition of an attempt's answer."
   @type disposition :: :ok | :error | :retry | :continue
 
+  @type error_details :: %{
+          required(:code) => integer(),
+          required(:message) => binary(),
+          required(:category) => atom() | nil,
+          required(:http_status) => integer() | nil,
+          required(:resolution) =>
+            %{
+              optional(:classification_path) => atom(),
+              optional(:baseline_path) => atom(),
+              optional(:category) => atom(),
+              optional(:constraint_claim) => :block_span | :result_volume | :unknown,
+              optional(atom()) => term()
+            }
+            | nil,
+          optional(atom()) => term()
+        }
+
   @typedoc """
   What the commit learns of a budget refusal: an answered attempt, a refusal with the delay
   it advised and the request's elapsed milliseconds when read, or another error.
@@ -114,7 +129,8 @@ defmodule LassoCore.Request do
   @type pin :: :pinned | :unpinned
 
   @typedoc "What the walk does after a reservation was refused."
-  @type dispatch_rejection :: :next_candidate | :profile_exhausted | {:bounded, atom()}
+  @type dispatch_rejection ::
+          :next_candidate | :profile_exhausted | {:bounded, Ending.stop_reason()}
 
   @doc "A request for `method` that has attempted nothing yet; `pin` says whether it names its provider."
   @spec new(Budget.t(), String.t(), pin()) :: t()
@@ -166,12 +182,12 @@ defmodule LassoCore.Request do
   end
 
   @doc "Whether the request already attempted the route."
-  @spec attempted?(t(), route()) :: boolean()
+  @spec attempted?(t(), Budget.endpoint_key()) :: boolean()
   def attempted?(%{attempted_instance_transports: attempted}, route),
     do: Map.has_key?(attempted, route)
 
   @doc "Records `reason` as why the request ended, unless an earlier reason stands."
-  @spec end_with(t(), atom()) :: t()
+  @spec end_with(t(), Ending.stop_reason()) :: t()
   def end_with(%{terminal_reason: nil} = request, reason),
     do: %{request | terminal_reason: reason}
 
@@ -181,7 +197,7 @@ defmodule LassoCore.Request do
   Which caller guard an unchecked finish answers to: a claim audit still pending or checking a
   peer lends its own guard; otherwise the finish keeps the one it was given.
   """
-  @spec finish_guard(:unchecked | :given, :pending | :peer | :none | atom()) :: :audit | :given
+  @spec finish_guard(:unchecked | :given, :pending | :peer | :done | :none) :: :audit | :given
   def finish_guard(:unchecked, :pending), do: :audit
   def finish_guard(:unchecked, :peer), do: :audit
   def finish_guard(_guard, _audit), do: :given
@@ -209,7 +225,7 @@ defmodule LassoCore.Request do
   Whether a finish past the deadline rewrites its error as deadline advice: every error but a
   cancellation does.
   """
-  @spec deadline_advice?(atom() | nil, atom() | nil) :: boolean()
+  @spec deadline_advice?(Ending.stop_reason() | nil, atom() | nil) :: boolean()
   def deadline_advice?(:deadline_exhausted, :cancelled), do: false
   def deadline_advice?(:deadline_exhausted, _category), do: true
   def deadline_advice?(_terminal_reason, _category), do: false
@@ -230,7 +246,7 @@ defmodule LassoCore.Request do
 
   `:ask` leaves it to whether the request is still open.
   """
-  @spec error_openness(:unchecked | :checked, atom() | nil, atom() | nil) ::
+  @spec error_openness(:unchecked | :checked, Ending.stop_reason() | nil, atom() | nil) ::
           :render | {:close, :caller_abandoned} | :ask
   def error_openness(:unchecked, _terminal_reason, _category), do: :render
   def error_openness(:checked, :caller_abandoned, _category), do: {:close, :caller_abandoned}
@@ -241,7 +257,7 @@ defmodule LassoCore.Request do
   Whether a routed signed-transaction request keeps its last dispatched error as the answer
   when routing is exhausted.
   """
-  @spec policy_dispatched_error?(boolean(), atom(), boolean()) :: boolean()
+  @spec policy_dispatched_error?(boolean(), Budget.execution_safety(), boolean()) :: boolean()
   def policy_dispatched_error?(captured_route?, execution_safety, last_error?),
     do: captured_route? and execution_safety == :raw_transaction_broadcast and last_error?
 
@@ -297,7 +313,7 @@ defmodule LassoCore.Request do
   defp hedged?(_family), do: false
 
   # Passes over a candidate, recording why the walk moved on when it says.
-  @spec skip_candidate(t(), {:some, atom()} | :none) :: t()
+  @spec skip_candidate(t(), {:some, Ending.stop_reason()} | :none) :: t()
   defp skip_candidate(request, {:some, reason}),
     do: %{increment_retries(request) | terminal_reason: reason}
 
@@ -316,16 +332,15 @@ defmodule LassoCore.Request do
   defp breaker_rejection(:admission_unavailable), do: :breaker_unavailable
 
   # What the walk does after the budget refused to reserve a send for `reason`.
-  @spec dispatch_rejection(atom()) :: dispatch_rejection()
+  @spec dispatch_rejection(Budget.dispatch_refusal()) :: dispatch_rejection()
   defp dispatch_rejection(:duplicate_dispatch), do: :next_candidate
   defp dispatch_rejection(:dispatch_budget_exhausted), do: :profile_exhausted
   defp dispatch_rejection(reason), do: {:bounded, reason}
 
   @typedoc "Whether the request may go on, or who closed it."
-  @type openness :: :ok | :caller_abandoned | :deadline_exhausted
+  @type openness :: :ok | Ending.closure()
 
-  @typedoc "Who closed a request that may not go on."
-  @type closed :: :caller_abandoned | :deadline_exhausted
+  @type caller_status :: :waiting | :gone
 
   @typedoc """
   What a selection or a pop found: a candidate, none, or none because the routing
@@ -361,7 +376,7 @@ defmodule LassoCore.Request do
           | {:override, :missing, pin_scope()}
           | {:declared, :serves | declared_refusal()}
           | {:local, :continue | :served, openness()}
-          | {:local, :closed, closed()}
+          | {:local, :closed, Ending.closure()}
           | {:local, :error}
           | {:selected, found(), openness()}
 
@@ -382,8 +397,8 @@ defmodule LassoCore.Request do
   @type dispatch ::
           {:breaker, :admitted | :unidentified | {:rejected, breaker_refusal()}}
           | {:identity, :ok | :rejected}
-          | {:reservation, route(), integer(), boolean()}
-          | {:activated, :ok | {:stale, route()}}
+          | {:reservation, Budget.endpoint_key(), integer(), Budget.fallback()}
+          | {:activated, :ok | {:stale, Budget.endpoint_key()}}
 
   @typedoc """
   How an attempt ended. A timeout in its transport is indeterminate: a timeout never leaves a
@@ -393,13 +408,13 @@ defmodule LassoCore.Request do
   """
   @type attempted :: %{
           ending: Ending.t(),
-          certainty: :not_dispatched | :indeterminate | :dispatched,
+          certainty: Ending.dispatch_certainty(),
           timed_out: boolean(),
           fallback_eligible: boolean(),
-          breaker_effect: atom(),
+          breaker_effect: :success | :failure | :none,
           held_error: boolean(),
           identity: route_identity(),
-          route: {:some, route()} | :none,
+          route: {:some, Budget.endpoint_key()} | :none,
           error: error_report()
         }
 
@@ -418,17 +433,17 @@ defmodule LassoCore.Request do
              rejection: error_report() | :none,
              refused_vendor_groups: [atom()],
              historical: boolean(),
-             details: map() | :none,
+             details: error_details() | :none,
              answer: {:success, :null | :empty_array | :other | nil} | :other,
              claim: {:prepared | :unprepared, boolean()},
              refusal: budget_refusal()
            }}
-          | {:settled, boolean(), boolean(), Recovery.evidence() | :none}
+          | {:settled, :claim_peer | :held | :unheld, Recovery.evidence() | :none}
 
   @typedoc "The reads that follow an attempt's verdict."
   @type follow_up ::
-          {:caller, boolean()}
-          | {:claim_mode, atom()}
+          {:caller, caller_status()}
+          | {:claim_mode, :on | :off}
           | {:range,
              {:capability_refusal, error_report()}
              | {:range_limit, :local | :upstream}
@@ -436,7 +451,7 @@ defmodule LassoCore.Request do
           | {:clock, :claim | :recovery, integer()}
           | {:peer, :some | :none}
           | {:missing_declined, openness()}
-          | {:original_held, boolean()}
+          | {:original_held, caller_status()}
           | :fallback_none
 
   @typedoc """
@@ -489,8 +504,8 @@ defmodule LassoCore.Request do
           | {:activate, integer()}
           | :send
           | :retire_dispatched_error
-          | {:report, boolean()}
-          | {:commit, boolean()}
+          | {:report, :probe | :no_probe}
+          | {:commit, :credential_answered | :no_credential_answer}
           | :check_missing
           | :check_caller
           | :order_rest
@@ -509,15 +524,16 @@ defmodule LassoCore.Request do
           | :alternate_null
           | :alternate_replaced
           | :serve_success
-          | {:recover, non_neg_integer(), [route()]}
-          | {:decline_missing, atom()}
+          | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
+          | {:decline_missing,
+             :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
           | :finish_missing
-          | {:missing_closed, closed()}
+          | {:missing_closed, Ending.closure()}
           | :serve_original
           | :abandon_original
           | :exhaust_dispatch
           | {:close, :caller_abandoned}
-          | {:bounded, atom()}
+          | {:bounded, Ending.stop_reason()}
           | {:return_original, :alternate_failed | :alternate_unavailable}
 
   @typedoc "How an attempt the shell follows without a further reading ends."
@@ -680,9 +696,9 @@ defmodule LassoCore.Request do
 
   defp advance(
          %{budget: budget} = request,
-         {:reservation, {instance_id, transport}, now_us, fallback_available?}
+         {:reservation, {instance_id, transport}, now_us, fallback}
        ) do
-    case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
+    case Budget.reserve_dispatch(budget, instance_id, transport, now_us, fallback) do
       {:ok, budget, timeout_ms} ->
         {%{request | budget: budget},
          [{:activate, Budget.attempt_deadline_us(budget, now_us, timeout_ms)}]}
@@ -741,7 +757,7 @@ defmodule LassoCore.Request do
     }
 
     {%{request | attempt: attempt},
-     retirement(held_error, ending, {:report, probe?(ending, effect, timed_out)})}
+     retirement(held_error, ending, {:report, probe(ending, effect, timed_out)})}
   end
 
   # Reported: what reporting the attempt found, its accounting, and the verdict.
@@ -772,16 +788,21 @@ defmodule LassoCore.Request do
     broadcast(%{request | refused_vendor_groups: groups, attempt: attempt}, refusal)
   end
 
-  defp advance(%{attempt: attempt} = request, {:settled, held, claim_peer, recovery}),
+  defp advance(%{attempt: attempt} = request, {:settled, answer, recovery}),
     do:
       verdict(%{
         request
-        | attempt: %{attempt | held: held, claim_peer: claim_peer, recovery: recovery}
+        | attempt: %{
+            attempt
+            | held: answer != :unheld,
+              claim_peer: answer == :claim_peer,
+              recovery: recovery
+          }
       })
 
   # Follow-up: the reads that follow a verdict.
-  defp advance(request, {:caller, true}), do: follow(request, {:serve, :open})
-  defp advance(request, {:caller, false}), do: follow(request, {:serve, :caller_abandoned})
+  defp advance(request, {:caller, :waiting}), do: follow(request, {:serve, :open})
+  defp advance(request, {:caller, :gone}), do: follow(request, {:serve, :caller_abandoned})
 
   defp advance(%{recovering: true} = request, {:claim_mode, mode}) do
     if mode == :on and eligible_claim?(request),
@@ -847,8 +868,8 @@ defmodule LassoCore.Request do
   defp advance(request, {:missing_declined, closed}),
     do: {request, [{:missing_closed, closed}]}
 
-  defp advance(request, {:original_held, true}), do: {request, [:serve_original]}
-  defp advance(request, {:original_held, false}), do: {request, [:abandon_original]}
+  defp advance(request, {:original_held, :waiting}), do: {request, [:serve_original]}
+  defp advance(request, {:original_held, :gone}), do: {request, [:abandon_original]}
 
   defp advance(
          %{
@@ -996,9 +1017,9 @@ defmodule LassoCore.Request do
   # A shared circuit ignores request timeouts, because one says only that a provider was slower
   # than this attempt's share of one request's budget. A timed-out attempt whose projection
   # counts as a breaker failure asks for a probe instead.
-  defp probe?(Ending.deadline(), :failure, _timed_out), do: true
-  defp probe?(Ending.transport_failure(), :failure, true), do: true
-  defp probe?(_ending, _effect, _timed_out), do: false
+  defp probe(Ending.deadline(), :failure, _timed_out), do: :probe
+  defp probe(Ending.transport_failure(), :failure, true), do: :probe
+  defp probe(_ending, _effect, _timed_out), do: :no_probe
 
   # What the attempt does to the dispatch budget: a send proven never dispatched returns its
   # reservation; a refusal that executed nothing is not counted against the limit. A replay-safe
@@ -1086,7 +1107,7 @@ defmodule LassoCore.Request do
         terminal_reason: nil
     }
 
-    {request, [{:commit, credential?(ending)}, :check_missing]}
+    {request, [{:commit, credential_answer(ending)}, :check_missing]}
   end
 
   defp spend(:release, budget, instance_id, transport),
@@ -1097,8 +1118,8 @@ defmodule LassoCore.Request do
 
   defp spend(:keep, budget, _instance_id, _transport), do: budget
 
-  defp credential?(Ending.response(kind: :success)), do: true
-  defp credential?(_ending), do: false
+  defp credential_answer(Ending.response(kind: :success)), do: :credential_answered
+  defp credential_answer(_ending), do: :no_credential_answer
 
   defp budget_outcome(request, :answered), do: request
 

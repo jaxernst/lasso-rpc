@@ -9,7 +9,7 @@ defmodule Lasso.RPC.RoutingEvidence do
   alias Lasso.RPC.{AttemptProjection, Channel}
   alias Lasso.RPC.RoutingEvidence.{AttemptEvent, Summary}
 
-  @type upstream_key :: {String.t(), :http | :ws}
+  @type upstream_key :: LassoCore.Budget.endpoint_key()
 
   @doc "Records one terminal attempt event."
   @spec record(AttemptEvent.t()) :: :ok
