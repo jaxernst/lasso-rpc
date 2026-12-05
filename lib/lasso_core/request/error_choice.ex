@@ -30,18 +30,18 @@ defmodule LassoCore.Request.ErrorChoice do
   - `:attempts`: the request's attempts in order, each with its `:category`.
   """
 
-  require LassoCore.Ending
-  alias LassoCore.Ending
-
   @type category :: atom()
   @type held_source :: :head_policy | :last_attempt | :log_range | :given
-  @type choice ::
-          {:held, held_source(), :as_is | :not_retriable}
-          | {:bounded,
-             :deadline_exhausted | :dispatch_budget_exhausted | :candidate_budget_exhausted}
+  @type observed_category :: {:some, category()} | :none
+  @type local_choice ::
+          {:bounded,
+           :deadline_exhausted | :dispatch_budget_exhausted | :candidate_budget_exhausted}
           | :budget_exhausted
           | {:last_attempt_summary, {:some, integer()} | :none, {:some, category()} | :none}
           | {:no_upstream_completed, :upstream_attempts_exhausted | :admission_unavailable}
+  @type choice ::
+          {:held, held_source(), :as_is | :not_retriable}
+          | local_choice()
           | {:replaced, choice(), choice()}
   @type errors :: %{
           budget_only?: boolean(),
@@ -64,10 +64,18 @@ defmodule LassoCore.Request.ErrorChoice do
     candidate_budget_exhausted: :local_capacity_rejection
   }
 
+  @doc "The category of an error constructed by Lasso."
+  @spec local_category(local_choice()) :: category()
+  def local_category({:bounded, reason}), do: Map.fetch!(@bounded, reason)
+  def local_category(:budget_exhausted), do: :local_capacity_rejection
+  def local_category({:last_attempt_summary, _code, {:some, category}}), do: category
+  def local_category({:last_attempt_summary, _code, :none}), do: :provider_error
+  def local_category({:no_upstream_completed, _reason}), do: :provider_error
+
   @doc "The code and category of a bounded local error. It is never retriable."
   @spec bounded(atom()) :: {integer(), category()}
   def bounded(reason) do
-    category = Map.fetch!(@bounded, reason)
+    category = local_category({:bounded, reason})
     {if(category == :local_capacity_rejection, do: -32_005, else: -32_000), category}
   end
 
@@ -128,6 +136,46 @@ defmodule LassoCore.Request.ErrorChoice do
 
   def method_rejection(_errors, _category), do: {:keep, false}
 
+  @doc "Orders the profile and final choices while preserving the preliminary render."
+  @spec finish_exhaustion(choice(), errors(), observed_category(), observed_category()) ::
+          {choice(), choice(), boolean()}
+  def finish_exhaustion(initial, errors, given, range) do
+    profile = profile_exhaustion(errors)
+
+    category =
+      choice_category(profile, errors, choice_category(initial, errors, given, range), range)
+
+    case method_rejection(errors, category) do
+      {:keep, adopt?} -> {profile, {:held, :given, :as_is}, adopt?}
+      {:answer, choice, adopt?} -> {profile, choice, adopt?}
+    end
+  end
+
+  defp choice_category({:held, :given, _retry}, _errors, given, _range), do: given
+
+  defp choice_category(
+         {:held, :head_policy, _retry},
+         %{head_policy_error: category},
+         _given,
+         _range
+       ),
+       do: category
+
+  defp choice_category(
+         {:held, :last_attempt, _retry},
+         %{last_attempt_error: category},
+         _given,
+         _range
+       ),
+       do: category
+
+  defp choice_category({:held, :log_range, _retry}, _errors, _given, range), do: range
+
+  defp choice_category({:replaced, _made, answer}, errors, given, range),
+    do: choice_category(answer, errors, given, range)
+
+  defp choice_category(choice, _errors, _given, _range), do: {:some, local_category(choice)}
+
   defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 
   # Whether every upstream the request reached answered that the method is unsupported and the
@@ -149,28 +197,6 @@ defmodule LassoCore.Request.ErrorChoice do
       :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
 
   def mixed_method_not_found?(_attempts, _category), do: false
-
-  @doc "Chooses a supplied error or the error from the owner's ending."
-  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
-  def owner_terminal(true, _unsafe, _ending), do: :given
-  def owner_terminal(false, unsafe, ending), do: owner_terminal(unsafe, ending)
-
-  @doc """
-  The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of
-  unknown outcome, an attempt cutoff, a cancellation, an invalid response, or the attempt's
-  own reason.
-  """
-  @spec owner_terminal(boolean(), Ending.t()) ::
-          :indeterminate_dispatch
-          | :attempt_timeout
-          | :cancelled
-          | :invalid_response
-          | :from_reason
-  def owner_terminal(true, _ending), do: :indeterminate_dispatch
-  def owner_terminal(false, Ending.deadline()), do: :attempt_timeout
-  def owner_terminal(false, Ending.cancelled()), do: :cancelled
-  def owner_terminal(false, Ending.invalid_response()), do: :invalid_response
-  def owner_terminal(false, _ending), do: :from_reason
 
   @doc "Whether a request that found no candidate may be retried as it is."
   @spec no_candidates_retriable?(atom()) :: boolean()

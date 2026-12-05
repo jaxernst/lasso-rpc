@@ -215,12 +215,28 @@ defmodule LassoCore.Request do
 
   `:ask` leaves it to whether the request is still open.
   """
-  @spec error_openness(:unchecked | :checked, Ending.stop_reason() | nil, atom() | nil) ::
-          :render | {:close, :caller_abandoned} | :ask
-  def error_openness(:unchecked, _terminal_reason, _category), do: :render
-  def error_openness(:checked, :caller_abandoned, _category), do: {:close, :caller_abandoned}
-  def error_openness(:checked, _terminal_reason, :cancelled), do: {:close, :caller_abandoned}
-  def error_openness(:checked, _terminal_reason, _category), do: :ask
+  @spec error_openness(:unchecked | :checked, t(), atom() | nil) ::
+          {t(), :render | {:close, :caller_abandoned} | :ask}
+  def error_openness(:unchecked, request, _category), do: {request, :render}
+
+  def error_openness(:checked, %{terminal_reason: reason} = request, category)
+      when reason == :caller_abandoned or category == :cancelled,
+      do: {%{request | terminal_reason: :caller_abandoned}, {:close, :caller_abandoned}}
+
+  def error_openness(:checked, request, _category), do: {request, :ask}
+
+  @doc "Chooses an error after the caller and cutoff observation."
+  @spec completion_guard(t(), :gone | {:waiting, integer()}) ::
+          {t(), :render | {:close, :caller_abandoned | :deadline_exhausted}}
+  def completion_guard(request, :gone), do: guard_closed(request, :caller_abandoned)
+
+  def completion_guard(%{budget: %{deadline_us: deadline}} = request, {:waiting, now})
+      when now >= deadline,
+      do: guard_closed(request, :deadline_exhausted)
+
+  def completion_guard(request, {:waiting, _now}), do: {request, :render}
+
+  defp guard_closed(request, reason), do: {%{request | terminal_reason: reason}, {:close, reason}}
 
   @doc """
   Whether a routed signed-transaction request keeps its last dispatched error as the answer
@@ -416,9 +432,7 @@ defmodule LassoCore.Request do
           | :alternate_unavailable
           | {:finish, :success | {:error, atom() | nil}}
           | {:claim_cutoff, integer()}
-          | {:completion_guard, :gone | {:waiting, integer()}}
           | {:exhaustion_facts, error_facts()}
-          | {:exhaustion_rendered, held_error()}
 
   @typedoc "Work the shell carries out before asking a question or finishing."
   @type effect ::
@@ -477,8 +491,6 @@ defmodule LassoCore.Request do
           | {:finish_claim, outcome()}
           | {:claim_cutoff, atom() | nil}
           | {:prepare_exhaustion, exhaustion_source()}
-          | {:render_exhaustion, ErrorChoice.choice() | :given, ErrorChoice.choice(),
-             ErrorChoice.errors()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
           | {:decline_missing,
              :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
@@ -488,14 +500,14 @@ defmodule LassoCore.Request do
   @type result :: {t(), outcome()}
 
   @type outcome ::
-          {:finish_error, :render | {:close, :caller_abandoned | :deadline_exhausted}}
-          | :refuse_method
+          :refuse_method
           | :refuse_payload
           | {:refuse_pin, pin_refusal()}
           | :serve_local
           | :return_local_error
           | {:selection_bounded, :some | :none}
-          | {:exhausted, ErrorChoice.choice(), boolean()}
+          | {:exhausted, ErrorChoice.choice(), ErrorChoice.choice(), ErrorChoice.choice(),
+             boolean()}
           | {:follow, verdict()}
           | {:claim_denied,
              :dispatch_budget_denied | :deadline_denied | :no_peer | :extra_send_spent}
@@ -941,19 +953,6 @@ defmodule LassoCore.Request do
     do:
       done(request, {:stop, :caller_abandoned}, [{:release_answer, :qualified, :caller_abandoned}])
 
-  defp advance(request, {:completion_guard, :gone}),
-    do: guard_closed(request, :caller_abandoned)
-
-  defp advance(
-         %{budget: %{deadline_us: deadline}} = request,
-         {:completion_guard, {:waiting, now}}
-       )
-       when now >= deadline,
-       do: guard_closed(request, :deadline_exhausted)
-
-  defp advance(request, {:completion_guard, {:waiting, _now}}),
-    do: {:done, [], {request, {:finish_error, :render}}}
-
   defp advance(request, {:finish, :success}), do: settle(request, :claim_success, [])
 
   defp advance(%{terminal_reason: :caller_abandoned} = request, {:finish, {:error, category}}),
@@ -981,12 +980,13 @@ defmodule LassoCore.Request do
        do: settle(request, {:claim_error, Claim.settlement(reason, category)}, [])
 
   defp advance(%{awaiting: {:prepare_exhaustion, source}} = request, {:exhaustion_facts, facts}) do
+    %{given: given, range: range} = facts
     errors = errors(request, facts)
 
     {request, initial} =
       case source do
         :selection ->
-          {%{request | terminal_reason: :no_candidates}, :given}
+          {%{request | terminal_reason: :no_candidates}, {:held, :given, :as_is}}
 
         :candidates ->
           {reason, initial} = ErrorChoice.exhaustion(errors)
@@ -996,21 +996,10 @@ defmodule LassoCore.Request do
           {request, ErrorChoice.dispatch_exhaustion(errors)}
       end
 
-    request = end_with(request, :providers_exhausted)
-    ask(request, {:render_exhaustion, initial, ErrorChoice.profile_exhaustion(errors), errors})
-  end
+    {profile, choice, adopt?} =
+      ErrorChoice.finish_exhaustion(initial, errors, given, range_category(range))
 
-  defp advance(
-         %{awaiting: {:render_exhaustion, _initial, _profile, errors}} = request,
-         {:exhaustion_rendered, category}
-       ) do
-    {choice, adopt?} =
-      case ErrorChoice.method_rejection(errors, category) do
-        {:keep, adopt?} -> {{:held, :given, :as_is}, adopt?}
-        {:answer, choice, adopt?} -> {choice, adopt?}
-      end
-
-    done(request, {:exhausted, choice, adopt?})
+    done(request, {:exhausted, initial, profile, choice, adopt?})
   end
 
   defp advance(request, {:original_held, :waiting}), do: done(request, :serve_original)
@@ -1559,9 +1548,6 @@ defmodule LassoCore.Request do
   defp next(request, :caller_abandoned), do: done(request, {:stop, :caller_abandoned})
   defp next(request, :deadline_exhausted), do: bounded(request, :deadline_exhausted)
 
-  defp guard_closed(request, reason),
-    do: {:done, [], {%{request | terminal_reason: reason}, {:finish_error, {:close, reason}}}}
-
   @compile {:inline, answers?: 2}
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
 
@@ -1571,8 +1557,6 @@ defmodule LassoCore.Request do
   defp answers?(query, observation), do: accepts?(query, elem(observation, 0))
 
   # The observation tags that answer each query.
-  defp accepts?(:done, :completion_guard), do: true
-  defp accepts?({:finish_claim, _}, :completion_guard), do: true
   defp accepts?(:start, :method), do: true
   defp accepts?(:select, :selected), do: true
   defp accepts?(:capture_route, :route_captured), do: true
@@ -1605,7 +1589,6 @@ defmodule LassoCore.Request do
   defp accepts?({:finish_claim, _outcome}, :finish), do: true
   defp accepts?({:claim_cutoff, _category}, :claim_cutoff), do: true
   defp accepts?({:prepare_exhaustion, _source}, :exhaustion_facts), do: true
-  defp accepts?({:render_exhaustion, _initial, _profile, _errors}, :exhaustion_rendered), do: true
   defp accepts?(:check_original_caller, :original_held), do: true
 
   defp accepts?(query, :next)
@@ -1669,6 +1652,15 @@ defmodule LassoCore.Request do
 
   defp count(counts, category), do: Map.get(counts, category, 0)
 
+  @doc "Chooses a supplied error or the error from the owner's ending."
+  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
+  def owner_terminal(true, _unsafe, _ending), do: :given
+  def owner_terminal(false, true, _ending), do: :indeterminate_dispatch
+  def owner_terminal(false, false, Ending.deadline()), do: :attempt_timeout
+  def owner_terminal(false, false, Ending.cancelled()), do: :cancelled
+  def owner_terminal(false, false, Ending.invalid_response()), do: :invalid_response
+  def owner_terminal(false, false, _ending), do: :from_reason
+
   @doc "Chooses what a terminal verdict answers with."
   @spec follow_error(verdict()) :: :owner_error | ErrorChoice.choice()
   def follow_error(:success_rejected), do: {:held, :head_policy, :as_is}
@@ -1678,8 +1670,9 @@ defmodule LassoCore.Request do
   @type held_error ::
           {:some, atom() | nil} | :none
 
-  @type range_error :: :none | :error | :typed
+  @type range_error :: :none | :error | {:typed, atom()}
   @type error_facts :: %{
+          given: held_error(),
           head: held_error(),
           last: held_error(),
           range: range_error(),
@@ -1690,7 +1683,10 @@ defmodule LassoCore.Request do
   @doc "Applies held range advice to the selected error."
   @spec error_advice(t(), range_error(), ErrorChoice.choice()) :: ErrorChoice.choice()
   def error_advice(%{log_read: log_read}, range, choice),
-    do: ErrorChoice.advice(%{log_range_advice?: log_read and range == :typed}, choice)
+    do: ErrorChoice.advice(%{log_range_advice?: log_read and match?({:typed, _}, range)}, choice)
+
+  defp range_category({:typed, category}), do: {:some, category}
+  defp range_category(_range), do: :none
 
   defp errors(
          %{
@@ -1713,7 +1709,7 @@ defmodule LassoCore.Request do
       head_policy_error: head,
       last_attempt_error: last,
       last_attempt: last_attempt(attempts),
-      log_range_advice?: log_read and range == :typed,
+      log_range_advice?: log_read and match?({:typed, _}, range),
       log_range_error?: range != :none,
       policy_dispatched?: policy_dispatched_error?(captured?, safety, last != :none),
       terminal_response?: terminal_response?,
