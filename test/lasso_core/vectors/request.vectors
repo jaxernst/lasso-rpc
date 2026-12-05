@@ -1242,7 +1242,6 @@
              terminal_reason => nil,request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,hold => {claim_audit,pending}},
            [],pop}}}.
-{error_openness,[checked,nil,method_not_found],{ok,ask}}.
 {step,[#{awaiting => select,attempt => none,log_read => false,
          refused_vendor_groups => [],transaction => none,pin => unpinned,
          budget =>
@@ -2180,8 +2179,6 @@
              request_dispatch_certainty => dispatched,
              bypass_observed_limits => false,hold => none},
            [abandon_receipt],walk_on}}}.
-{error_openness,[unchecked,dispatch_budget_exhausted,provider_error],
-                {ok,render}}.
 {step,[#{awaiting => {fallback,plain},
          attempt =>
              #{error => {untyped,deadline_expired},

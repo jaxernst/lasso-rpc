@@ -2023,14 +2023,14 @@ defmodule Lasso.RPC.RequestPipeline do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
     {openness, ctx} =
-      case Request.error_openness(guard_state, RequestContext.terminal_reason(ctx), jerr.category) do
-        :ask ->
-          observation = completion_guard(ctx, caller_guard)
+      case Request.error_openness(guard_state, ctx.request, jerr.category) do
+        {request, :ask} ->
+          walk({:completion_guard, completion_guard(ctx, caller_guard)}, %{
+            ctx: %{ctx | request: request}
+          })
 
-          walk({:completion_guard, observation}, %{ctx: ctx})
-
-        openness ->
-          {openness, ctx}
+        {request, openness} ->
+          {openness, %{ctx | request: request}}
       end
 
     case openness do
@@ -2040,19 +2040,13 @@ defmodule Lasso.RPC.RequestPipeline do
       {:close, :caller_abandoned} ->
         settle.(
           caller_abandoned_error(),
-          %{
-            RequestContext.put_terminal_reason(ctx, :caller_abandoned)
-            | public_response_attempt: nil
-          }
+          %{ctx | public_response_attempt: nil}
         )
 
       {:close, :deadline_exhausted} ->
         settle.(
           advised_error(ctx, {:bounded, :deadline_exhausted}, nil),
-          %{
-            RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
-            | public_response_attempt: nil
-          }
+          %{ctx | public_response_attempt: nil}
         )
     end
   end

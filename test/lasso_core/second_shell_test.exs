@@ -733,17 +733,17 @@ defmodule LassoCore.SecondShellTest do
     {category, _reason} = error_facts(answer, shell.request.terminal_reason)
 
     {choice, request} =
-      case Request.error_openness(guard, shell.request.terminal_reason, category) do
-        :ask ->
+      case Request.error_openness(guard, shell.request, category) do
+        {request, :ask} ->
           observation = if caller_alive?(shell), do: {:waiting, shell.now_us}, else: :gone
 
           {:done, [], {request, {:finish_error, choice}}} =
-            Request.step(shell.request, {:completion_guard, observation})
+            Request.step(request, {:completion_guard, observation})
 
           {choice, request}
 
-        choice ->
-          {choice, shell.request}
+        {request, choice} ->
+          {choice, request}
       end
 
     case choice do
@@ -751,8 +751,7 @@ defmodule LassoCore.SecondShellTest do
         {%{shell | request: request}, answer}
 
       {:close, :caller_abandoned} ->
-        {%{shell | request: %{request | terminal_reason: :caller_abandoned}},
-         {:closed, :caller_abandoned}}
+        {%{shell | request: request}, {:closed, :caller_abandoned}}
 
       {:close, :deadline_exhausted} ->
         {%{shell | request: request}, {:bounded, :deadline_exhausted}}

@@ -215,12 +215,15 @@ defmodule LassoCore.Request do
 
   `:ask` leaves it to whether the request is still open.
   """
-  @spec error_openness(:unchecked | :checked, Ending.stop_reason() | nil, atom() | nil) ::
-          :render | {:close, :caller_abandoned} | :ask
-  def error_openness(:unchecked, _terminal_reason, _category), do: :render
-  def error_openness(:checked, :caller_abandoned, _category), do: {:close, :caller_abandoned}
-  def error_openness(:checked, _terminal_reason, :cancelled), do: {:close, :caller_abandoned}
-  def error_openness(:checked, _terminal_reason, _category), do: :ask
+  @spec error_openness(:unchecked | :checked, t(), atom() | nil) ::
+          {t(), :render | {:close, :caller_abandoned} | :ask}
+  def error_openness(:unchecked, request, _category), do: {request, :render}
+
+  def error_openness(:checked, %{terminal_reason: reason} = request, category)
+      when reason == :caller_abandoned or category == :cancelled,
+      do: {%{request | terminal_reason: :caller_abandoned}, {:close, :caller_abandoned}}
+
+  def error_openness(:checked, request, _category), do: {request, :ask}
 
   @doc """
   Whether a routed signed-transaction request keeps its last dispatched error as the answer

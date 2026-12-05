@@ -451,16 +451,20 @@ defmodule LassoCore.RequestSurfaceTest do
   # request_pipeline.ex:2300-2341: without a guard an error renders; with one, a request ended
   # for its caller or a cancellation closes for the caller, and otherwise openness decides.
   test "an error renders or closes as its caller's openness says" do
-    assert Request.error_openness(:unchecked, :caller_abandoned, :cancelled) == :render
+    open = request()
+    abandoned = %{open | terminal_reason: :caller_abandoned}
+    exhausted = %{open | terminal_reason: :providers_exhausted}
 
-    assert Request.error_openness(:checked, :caller_abandoned, :server_error) ==
-             {:close, :caller_abandoned}
+    assert Request.error_openness(:unchecked, abandoned, :cancelled) == {abandoned, :render}
 
-    assert Request.error_openness(:checked, :providers_exhausted, :cancelled) ==
-             {:close, :caller_abandoned}
+    assert Request.error_openness(:checked, abandoned, :server_error) ==
+             {abandoned, {:close, :caller_abandoned}}
 
-    assert Request.error_openness(:checked, :providers_exhausted, :server_error) == :ask
-    assert Request.error_openness(:checked, nil, :server_error) == :ask
+    assert Request.error_openness(:checked, exhausted, :cancelled) ==
+             {abandoned, {:close, :caller_abandoned}}
+
+    assert Request.error_openness(:checked, exhausted, :server_error) == {exhausted, :ask}
+    assert Request.error_openness(:checked, open, :server_error) == {open, :ask}
   end
 
   # request_pipeline.ex:471-540: a captured channel serves only a system request; a pin fails
