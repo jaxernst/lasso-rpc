@@ -90,17 +90,49 @@ defmodule LassoCore.Budget do
     %{budget | deadline_us: min(current, deadline_us)}
   end
 
-  @doc """
-  Spends the request's one exploratory extra send, shared by the interventions
-  that replace an answer already received: the claim audit's peer and the
-  numeric-null recovery's alternate. Fallback phases never renew it, and the
-  send still reserves within the deadline and dispatch limit.
-  """
   @spec spend_extra_send(t()) :: {:ok, t()} | {:error, :extra_send_spent}
-  def spend_extra_send(%{extra_send: :available} = budget),
+  defp spend_extra_send(%{extra_send: :available} = budget),
     do: {:ok, %{budget | extra_send: :spent}}
 
-  def spend_extra_send(_budget), do: {:error, :extra_send_spent}
+  defp spend_extra_send(_budget), do: {:error, :extra_send_spent}
+
+  @type extra_send_check :: :before_clock | {:clock, integer()} | :reserve
+  @type extra_send_refusal :: :dispatch_budget_denied | :deadline_denied | :extra_send_spent
+
+  @doc """
+  Checks the shared extra-send allowance at each point that can refuse the send.
+  The claim path checks time before finding a peer and spends the allowance after
+  finding one. Recovery spends it after checking time and keeps a return margin.
+  """
+  @spec extra_send(t(), :claim | :recovery, extra_send_check()) ::
+          :ok | {:ok, t()} | {:error, extra_send_refusal()}
+  def extra_send(%{extra_send: :spent}, :recovery, :before_clock),
+    do: {:error, :extra_send_spent}
+
+  def extra_send(%{dispatch_count: count, dispatch_limit: limit}, _purpose, :before_clock)
+      when count >= limit,
+      do: {:error, :dispatch_budget_denied}
+
+  def extra_send(_budget, _purpose, :before_clock), do: :ok
+
+  def extra_send(budget, :claim, {:clock, now_us}) do
+    if remaining_ms(budget, now_us) < @minimum_attempt_ms,
+      do: {:error, :deadline_denied},
+      else: :ok
+  end
+
+  def extra_send(%{deadline_us: deadline_us} = budget, :recovery, {:clock, now_us}) do
+    return_margin_ms = 25
+
+    if remaining_ms(budget, now_us) < @minimum_attempt_ms + return_margin_ms do
+      {:error, :deadline_denied}
+    else
+      {:ok, budget} = spend_extra_send(budget)
+      {:ok, cap_deadline(budget, deadline_us - return_margin_ms * 1_000)}
+    end
+  end
+
+  def extra_send(budget, :claim, :reserve), do: spend_extra_send(budget)
 
   @spec enter_fallback_phase(t()) :: t()
   def enter_fallback_phase(%{execution_safety: :replay_safe, dispatch_count: count} = budget) do

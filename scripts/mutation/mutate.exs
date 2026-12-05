@@ -228,11 +228,11 @@ defmodule Mutation do
           []
       end
 
-    recovering =
+    refusal =
       case {kind, state, action} do
         {:done, {:request, _, nil}, :refuse_method} ->
-          changed = {:%{}, [], [{:|, [], [state, [recovering: true]]}]}
-          [{"refusal-recovering", {kind, meta, [changed, action | effects]}, nil}]
+          changed = {:%{}, [], [{:|, [], [state, [hold: :null_recovery]]}]}
+          [{"refusal-held-answer", {kind, meta, [changed, action | effects]}, nil}]
 
         _ ->
           []
@@ -250,7 +250,7 @@ defmodule Mutation do
         []
       end
 
-    step_shape ++ replace_action ++ return_input ++ recovering
+    step_shape ++ replace_action ++ return_input ++ refusal
   end
 
   defp candidates(list, true, %{effects: effects}) when is_list(list) do
@@ -372,6 +372,9 @@ defmodule Mutation do
 
   defp effect_shape?({tag, _}, shapes) when is_atom(tag),
     do: Enum.any?(shapes, &match?({^tag, _}, &1))
+
+  defp effect_shape?({:{}, _, [tag, _, _]}, shapes),
+    do: Enum.any?(shapes, &match?({^tag, _, _}, &1))
 
   defp effect_shape?(_, _), do: false
 

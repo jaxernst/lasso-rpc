@@ -20,7 +20,7 @@ defmodule LassoCore.SecondShellTest do
   require LassoCore.Request.Recovery
 
   alias LassoCore.{Budget, Ending, Head, Rank, Request}
-  alias LassoCore.Request.{Claim, Confirmation, Recovery}
+  alias LassoCore.Request.{Confirmation, Recovery}
 
   @timeout_ms 1_000
   @step_us 1_000
@@ -258,11 +258,12 @@ defmodule LassoCore.SecondShellTest do
     for {seed, run} <- runs do
       assert run.steps < @max_steps, "seed #{seed}"
       assert run.finished, "seed #{seed}"
+      assert run.request.hold == :none, "seed #{seed}"
 
       released = for {:release, token, _reason} <- run.commands, do: token
       assert released == Enum.uniq(released), "seed #{seed}"
       assert run.handed_off -- released == run.handed_off, "seed #{seed}"
-      assert (released ++ run.handed_off) -- run.leases == [], "seed #{seed}"
+      assert Enum.sort(released ++ run.handed_off) == Enum.sort(run.leases), "seed #{seed}"
 
       %{dispatch_count: count, dispatched_channels: channels} = run.request.budget
       assert count == length(channels), "seed #{seed}"
@@ -277,6 +278,9 @@ defmodule LassoCore.SecondShellTest do
 
   defp name(action) when action in [:discard_passed_over, :fallback_exhausted, :fallback_failed],
     do: :fallback_end
+
+  defp name({:restore_original, :alternate_null}), do: :alternate_null
+  defp name({:release_answer, :held, :caller_abandoned}), do: :abandon_original
 
   defp name(command) when is_tuple(command), do: elem(command, 0)
   defp name(command), do: command
@@ -389,7 +393,7 @@ defmodule LassoCore.SecondShellTest do
       last_error: nil,
       claim: nil,
       recovery: nil,
-      original: nil,
+      final: nil,
       sends: [],
       leases: [],
       commands: [],
@@ -422,18 +426,44 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp effect(:note_failure, shell), do: failed(shell)
-  defp effect({:release_answer, reason}, shell), do: release(shell, shell.attempt, reason)
+  defp effect({:alternate_failed, _explained}, shell), do: failed(shell)
   defp effect({:commit, _credential}, shell), do: shell
+
+  defp effect({:release_answer, :held, reason}, %{claim: %{original: original}} = shell) do
+    shell = release(shell, original, reason)
+    if shell.last_error == original, do: summarize(shell), else: shell
+  end
+
+  defp effect({:release_answer, :held, reason}, shell),
+    do: %{release(shell, shell.recovery, reason) | recovery: nil}
+
+  defp effect({:release_answer, source, reason}, shell) when source in [:qualified, :attempt],
+    do: release(shell, shell.attempt, reason)
+
+  defp effect({:settle_claim, :inconclusive}, %{claim: %{original: original}} = shell),
+    do: %{shell | claim: nil, final: {:error, original}}
+
+  defp effect({:settle_claim, _outcome}, shell), do: %{shell | claim: nil}
+
+  defp effect({:retire_error, :summarize, _reason}, shell), do: summarize(shell)
+
+  defp effect({:retire_error, :discard, reason}, shell),
+    do: shell |> release(shell.last_error, reason) |> summarize()
+
+  defp effect({:restore_original, _decision}, shell), do: shell
 
   defp effect(effect, shell)
        when effect in [
               :initialize_head,
               :abandon_receipt,
               :log_identity_rejection,
-              :retire_dispatched_error,
-              :order_rest
+              :order_rest,
+              :note_alternate_latency
             ],
        do: shell
+
+  defp summarize(%{last_error: nil} = shell), do: shell
+  defp summarize(%{last_error: error} = shell), do: %{shell | last_error: %{error | token: nil}}
 
   defp next(shell), do: observe(shell, {:next, caller_and_deadline(shell)})
 
@@ -512,13 +542,12 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, {:activate, _deadline_us}) do
     case current(shell).activation do
-      :ok -> observe(shell, {:activated, :ok})
+      :ok -> observe(shell, {:activated, :ok, retirement_inputs(shell)})
       :stale -> observe(shell, {:activated, {:stale, {shell.channel, :http}}})
     end
   end
 
   defp perform(shell, :send) do
-    shell = retire(shell, :retry_started)
     %{answer: answer, cost_us: cost_us} = current(shell)
     token = {shell.channel, 1}
     attempt = %{channel: shell.channel, answer: answer, token: token}
@@ -540,7 +569,7 @@ defmodule LassoCore.SecondShellTest do
          timed_out: answer == :timeout,
          fallback_eligible: upstream_of(shell, attempt).fallback?,
          breaker_effect: projection(answer),
-         held_error: shell.last_error != nil,
+         held_error: :none,
          identity: %{instance_id: shell.channel, transport: :http, provider_id: shell.channel},
          route: {:some, {shell.channel, :http}},
          error: report(answer)
@@ -568,20 +597,11 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp perform(shell, :check_missing) do
-    claim_peer = shell.claim != nil
-
     evidence =
       {"eth_getBlockByNumber", :client, false, {:some, @height},
        {:some, {recovery_head(shell), {shell.attempt.channel, :http}}}}
 
-    answer =
-      cond do
-        claim_peer -> :claim_peer
-        shell.recovery != nil -> :held
-        true -> :unheld
-      end
-
-    observe(shell, {:settled, answer, evidence})
+    observe(shell, {:settled, :ordinary, evidence})
   end
 
   defp perform(shell, :check_caller),
@@ -620,35 +640,23 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :discard_passed_over), do: next(%{shell | source: [], passed_over: []})
 
   defp perform(shell, :fallback_exhausted),
-    do: finish(shell, {:bounded, :dispatch_budget_exhausted})
+    do: finalize_error(shell, {:bounded, :dispatch_budget_exhausted})
 
   defp perform(shell, :fallback_failed), do: terminal(shell)
 
-  defp perform(shell, {:alternate_failed, _explained}),
-    do: return_original(failed(shell))
+  defp perform(shell, :check_original_caller),
+    do: observe(shell, {:original_held, caller_status(shell)})
 
-  defp perform(shell, {:return_original, _decision}), do: return_original(shell)
+  defp perform(shell, :serve_original),
+    do: finish(%{shell | recovery: nil}, answer_of(shell.recovery))
 
-  defp perform(shell, :serve_original), do: finish(shell, answer_of(shell.original))
+  defp perform(shell, result) when result in [:alternate_replaced, :serve_success],
+    do: serve(shell)
 
-  defp perform(shell, :abandon_original),
-    do:
-      shell |> release(shell.original, :caller_abandoned) |> finish({:closed, :caller_abandoned})
+  defp perform(shell, {:finish, result}), do: perform(shell, result)
 
-  defp perform(shell, :alternate_null) do
-    shell
-    |> release(shell.attempt, :null_recovery_alternate_null)
-    |> return_original()
-  end
-
-  defp perform(shell, :alternate_replaced) do
-    shell
-    |> release(shell.recovery, :null_recovery_replaced)
-    |> Map.put(:recovery, nil)
-    |> serve()
-  end
-
-  defp perform(shell, :serve_success), do: serve(shell)
+  defp perform(shell, :claim_success), do: finish(shell, answer_of(shell.attempt))
+  defp perform(shell, :claim_error), do: render_error(shell, shell.final)
 
   defp perform(shell, {:recover, _height, routes}) do
     alternates = for {instance, :http} <- routes, instance in shell.rest, do: instance
@@ -658,7 +666,7 @@ defmodule LassoCore.SecondShellTest do
         next(%{shell | recovery: shell.attempt, source: [alternate], passed_over: []})
 
       [] ->
-        return_original(%{shell | recovery: shell.attempt})
+        observe(%{shell | recovery: shell.attempt}, :alternate_unavailable)
     end
   end
 
@@ -667,33 +675,19 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :no_channels), do: finish(shell, {:bounded, :no_channels})
   defp perform(shell, {:selection_bounded, _}), do: finish(shell, {:bounded, :deadline_exhausted})
-  # A caller-abandoned close releases a held recovery original, settles a claim audit as a local
-  # terminal, and replaces the last error with an answer that carries no lease.
-  defp perform(shell, {:stop, :caller_abandoned}) do
-    shell = %{release(shell, shell.recovery, :caller_abandoned) | recovery: nil}
 
-    shell =
-      case shell.claim do
-        %{original: original} -> release_original(shell, original, :claim_audit_local_terminal)
-        nil -> shell
-      end
+  defp perform(shell, {:stop, :caller_abandoned}),
+    do: finalize_error(shell, {:closed, :caller_abandoned})
 
-    shell
-    |> release(shell.last_error, :translated_or_replaced)
-    |> finish({:closed, :caller_abandoned})
-  end
-
-  defp perform(shell, :exhaust), do: finish(shell, {:bounded, :exhausted})
+  defp perform(shell, :exhaust), do: finalize_error(shell, {:bounded, :exhausted})
 
   defp perform(shell, :exhaust_dispatch),
-    do: finish(shell, {:bounded, :dispatch_budget_exhausted})
+    do: finalize_error(shell, {:bounded, :dispatch_budget_exhausted})
 
-  defp perform(shell, {:stop, reason}), do: finish(shell, {:bounded, reason})
+  defp perform(shell, {:stop, reason}), do: finalize_error(shell, {:bounded, reason})
 
-  defp perform(shell, :policy_retry) do
-    shell = release(shell, shell.attempt, :head_policy_rejected)
-    next(%{shell | source: shell.rest, passed_over: []})
-  end
+  defp perform(shell, :policy_retry),
+    do: next(%{shell | source: shell.rest, passed_over: []})
 
   defp follow(shell, verdict)
        when verdict in [:terminal, :method_unavailable, :peer_inconclusive, :indeterminate_send],
@@ -702,75 +696,55 @@ defmodule LassoCore.SecondShellTest do
   defp follow(shell, {:range_terminal, _error}), do: terminal(shell)
 
   defp follow(shell, :success_rejected),
-    do: shell |> release(shell.attempt, :head_policy_rejected) |> finish({:bounded, :head_policy})
+    do: finalize_error(shell, {:bounded, :head_policy})
 
   defp follow(shell, :peer_policy_rejected),
-    do: shell |> release(shell.attempt, :head_policy_rejected) |> terminal_held()
+    do: finalize_error(shell, {:error, shell.last_error})
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
   # send retires it or the finish replaces it.
   defp failed(%{attempt: %{answer: answer}} = shell) when answer in [:success, :null], do: shell
   defp failed(shell), do: %{shell | last_error: shell.attempt}
 
-  defp terminal(shell), do: shell |> failed() |> terminal_held()
-
-  # An error finish: a claim audit still holding its original settles first, then the last
-  # error the answer replaces leaves with its lease.
-  defp terminal_held(%{claim: %{original: original}} = shell) do
-    case Claim.settlement(shell.request.terminal_reason, category(shell.last_error)) do
-      :local_terminal ->
-        shell = release_original(shell, original, :claim_audit_local_terminal)
-        finish_error(shell, shell.last_error)
-
-      _inconclusive ->
-        finish_error(%{shell | claim: nil}, original)
-    end
+  defp terminal(shell) do
+    shell = failed(shell)
+    finalize_error(shell, {:error, shell.last_error})
   end
 
-  defp terminal_held(shell), do: finish_error(shell, shell.last_error)
+  defp finalize_error(%{request: %{hold: {:claim_audit, _}}} = shell, answer) do
+    {category, reason} = error_facts(answer, shell.request.terminal_reason)
+    observe(%{shell | final: answer}, {:finish, {:error, category, reason}})
+  end
 
-  defp finish_error(shell, answer) do
+  defp finalize_error(shell, answer), do: render_error(shell, answer)
+
+  defp error_facts({:closed, :caller_abandoned}, _reason), do: {:cancelled, :caller_abandoned}
+  defp error_facts({:bounded, :deadline_exhausted}, _reason), do: {:timeout, :deadline_exhausted}
+  defp error_facts({:error, answer}, reason), do: {category(answer), reason}
+  defp error_facts(_answer, reason), do: {:network_error, reason}
+
+  defp render_error(shell, {kind, answer} = result) do
+    kept = if kind == :error, do: answer, else: nil
+
     shell =
-      case lease(shell.last_error) == lease(answer) do
-        true -> shell
-        false -> release(shell, shell.last_error, :translated_or_replaced)
-      end
+      if lease(shell.last_error) == lease(kept),
+        do: shell,
+        else: release(shell, shell.last_error, :translated_or_replaced)
 
-    finish(shell, {:error, answer})
+    finish(shell, result)
   end
 
-  defp serve(%{claim: %{original: original}} = shell),
-    do: shell |> release_original(original, :claim_audit_succeeded) |> serve()
+  defp serve(%{request: %{hold: {:claim_audit, _}}} = shell),
+    do: observe(shell, {:finish, :success})
 
   defp serve(shell), do: finish(shell, answer_of(shell.attempt))
 
-  # Settling a claim audit releases its original; a last error that is the original gives up
-  # its lease with it.
-  defp release_original(shell, original, reason) do
-    shell = %{release(shell, original, reason) | claim: nil}
+  defp retirement_inputs(%{last_error: nil}), do: :none
 
-    case shell.last_error == original do
-      true -> %{shell | last_error: %{original | token: nil}}
-      false -> shell
-    end
-  end
+  defp retirement_inputs(%{claim: %{original: error}, last_error: error}),
+    do: {:uncaptured, :held}
 
-  defp return_original(%{recovery: original} = shell) do
-    shell = retire(%{shell | original: original}, :null_recovery_discarded)
-    observe(%{shell | recovery: nil}, {:original_held, caller_status(shell)})
-  end
-
-  defp retire(%{last_error: nil} = shell, _reason), do: shell
-
-  defp retire(%{last_error: error} = shell, reason) do
-    case Request.retirement(:uncaptured, :other, :typed, reason, holds?(shell)) do
-      :summarize -> %{shell | last_error: %{error | token: nil}}
-      :discard -> %{release(shell, error, reason) | last_error: %{error | token: nil}}
-    end
-  end
-
-  defp holds?(%{claim: %{original: error}, last_error: error}), do: true
-  defp holds?(%{recovery: original, last_error: error}), do: original == error
+  defp retirement_inputs(_), do: {:uncaptured, :unheld}
 
   defp release(shell, nil, _reason), do: shell
 

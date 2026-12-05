@@ -13,8 +13,6 @@ defmodule LassoCore.Request.Recovery do
   alias LassoCore.Budget
 
   @null_methods ~w(eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber)
-  @return_margin_ms 25
-  @minimum_alternate_ms 25
 
   Record.defrecord(:observation, [:route, :fresh?, :height])
   Record.defrecord(:head, [:observations, :band])
@@ -164,19 +162,4 @@ defmodule LassoCore.Request.Recovery do
 
   defp in_band({peer, observed}, height, band),
     do: if(observed - height <= band, do: [peer], else: [])
-
-  @doc """
-  Whether less than an alternate's minimum and the return margin is left at `now_us`, the time
-  since the request's start.
-  """
-  @spec deadline_denied?(Budget.t(), integer()) :: boolean()
-  def deadline_denied?(budget, now_us),
-    do: Budget.remaining_ms(budget, now_us) < @minimum_alternate_ms + @return_margin_ms
-
-  @doc "Spends the extra send and keeps the return margin inside the request's deadline."
-  @spec reserve(Budget.t()) :: Budget.t()
-  def reserve(budget) do
-    {:ok, %{deadline_us: deadline_us} = budget} = Budget.spend_extra_send(budget)
-    Budget.cap_deadline(budget, deadline_us - @return_margin_ms * 1_000)
-  end
 end

@@ -35,6 +35,7 @@ defmodule LassoCore.ShellShapeTest do
              {{:effects, 2}, {:effects, 2}},
              {{:effects, 2}, {:walk, 2}},
              {{:effects, 2}, {:walk, 2}},
+             {{:finish, 2}, {:query, 2}},
              {{:finish, 2}, {:walk, 2}},
              {{:query, 2}, {:walk, 2}}
            ]

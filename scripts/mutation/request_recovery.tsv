@@ -1,4 +1,4 @@
 # Mutants that survive the core tests and vectors.
-47176e1ca0c9	survived	equivalent: patterns cannot overlap
-dfa26d5326e1	survived	equivalent: patterns cannot overlap
-594c7a5cd0dc	survived	equivalent: patterns cannot overlap
+f0d69d5218f8	survived	equivalent: patterns cannot overlap
+73015cbdf92e	survived	equivalent: patterns cannot overlap
+333f7af44e19	survived	equivalent: patterns cannot overlap

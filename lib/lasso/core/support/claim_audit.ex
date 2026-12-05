@@ -173,62 +173,11 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   def holds_original?(_ctx, _error), do: false
 
-  @doc "Releases retained claim bytes after an accepted peer success."
-  @spec finish_success(map()) :: map()
-  def finish_success(%{claim_audit: %State{original_error: %JError{}} = state} = ctx) do
-    ctx = release_original(ctx, state.original_error, :claim_audit_succeeded)
-
-    %{
-      ctx
-      | claim_audit: %{
-          state
-          | original_error: nil,
-            original_channel: nil,
-            original_fact: nil,
-            caller_guard: nil,
-            status: :done,
-            outcome: :served
-        }
-    }
-  end
-
-  def finish_success(ctx), do: ctx
-
-  @doc "Preserves failed-audit response semantics while retaining every physical attempt fact."
-  @spec finish_failure(map(), JError.t()) :: {map(), JError.t()}
-  def finish_failure(%{claim_audit: %State{original_error: %JError{}} = state} = ctx, error) do
-    {ctx, error} =
-      if RequestContext.terminal_reason(ctx) != :caller_abandoned and
-           error.category != :cancelled and
-           System.monotonic_time(:microsecond) >= RequestContext.deadline_us(ctx) do
-        {RequestContext.put_terminal_reason(ctx, :deadline_exhausted),
-         JError.new(-32_000, "Request deadline exhausted",
-           category: :timeout,
-           retriable?: false,
-           data: %{reason: :deadline_exhausted}
-         )}
-      else
-        {ctx, error}
-      end
-
-    {ctx, selected, outcome} =
-      if Claim.settlement(RequestContext.terminal_reason(ctx), error.category) ==
-           :local_terminal do
-        ctx = release_original(ctx, state.original_error, :claim_audit_local_terminal)
-        {%{ctx | public_response_attempt: nil}, error, :local_terminal}
-      else
-        route = state.original_channel
-
-        ctx = %{
-          ctx
-          | executed_channel: route,
-            selected_provider: %{id: route.provider_id, protocol: route.transport},
-            effective_profile: route.profile,
-            public_response_attempt: state.original_fact
-        }
-
-        {ctx, state.original_error, :inconclusive}
-      end
+  @doc "Applies the selected claim disposition to the shell's retained payload and route."
+  @spec complete(map(), :served | :local_terminal | :inconclusive, JError.t() | nil) ::
+          {map(), JError.t() | nil}
+  def complete(%{claim_audit: %State{} = state} = ctx, outcome, error) do
+    {ctx, selected} = claim_answer(ctx, state, outcome, error)
 
     state = %{
       state
@@ -243,9 +192,26 @@ defmodule Lasso.Core.Support.ClaimAudit do
     {%{ctx | claim_audit: state}, selected}
   end
 
-  def finish_failure(ctx, error), do: {ctx, error}
+  defp claim_answer(ctx, _state, :served, _error), do: {ctx, nil}
 
-  defp release_original(ctx, original, reason) do
+  defp claim_answer(ctx, _state, :local_terminal, error),
+    do: {%{ctx | public_response_attempt: nil}, error}
+
+  defp claim_answer(ctx, state, :inconclusive, _error) do
+    route = state.original_channel
+
+    {%{
+       ctx
+       | executed_channel: route,
+         selected_provider: %{id: route.provider_id, protocol: route.transport},
+         effective_profile: route.profile,
+         public_response_attempt: state.original_fact
+     }, state.original_error}
+  end
+
+  @doc "Releases the original lease and leaves a summary if it was also the last error."
+  @spec release_original(map(), atom()) :: map()
+  def release_original(%{claim_audit: %State{original_error: original}} = ctx, reason) do
     ctx = RequestContext.release_lease(ctx, original, reason)
 
     if holds_original?(ctx, ctx.last_attempt_error),
