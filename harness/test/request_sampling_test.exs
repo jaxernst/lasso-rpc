@@ -108,7 +108,9 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         end)
 
       with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
-      assert [:order_siblings, :mode | _] = Enum.uniq(calls)
+
+      assert [:effect, :order_siblings, :mode | _] =
+               Enum.drop_while(calls, &(&1 != :effect))
     end)
   end
 
@@ -157,7 +159,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   defp failure(:terminal), do: {:error, -32_602, "invalid params"}
   defp failure(:fallback), do: {:error, -32_000, "internal error"}
 
-  # The names of the sibling ordering and claim mode calls the request makes, in order.
+  # The follow-up effect entry and the calls it must order.
   defp traced_calls(fun) do
     collector = spawn_link(&collect_calls/0)
     session = :trace.session_create(:sibling_order, collector, [])
@@ -167,6 +169,12 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       Code.ensure_loaded!(ClaimAudit)
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
       1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+
+      1 =
+        :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_rest, :_], [], []}], [
+          :local
+        ])
+
       1 = :trace.process(session, self(), true, [:call])
       result = fun.()
       :trace.process(session, self(), false, [:call])
