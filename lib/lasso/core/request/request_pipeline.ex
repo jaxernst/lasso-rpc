@@ -887,7 +887,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp query({:finish, outcome}, walk), do: finish(outcome, walk)
 
-  defp query({:recover, height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp query({:recover, _height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
     %{
       outcome: %{fact: fact},
       decision: {:ok, result},
@@ -897,11 +897,9 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = %{
       ctx
       | null_recovery: %NullRecovery.State{
-          height: height,
           original: result,
           original_channel: channel,
-          original_fact: ctx.terminal_attempt_fact,
-          caller_guard: walk.guard
+          original_fact: ctx.terminal_attempt_fact
         }
     }
 
@@ -967,17 +965,17 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp finish(:serve_original, %{ctx: %{null_recovery: original} = ctx}) do
+    %{original: %Success{} = response, original_channel: channel, original_fact: fact} = original
+
     ctx =
       %{ctx | null_recovery: nil}
-      |> RequestContext.set_executed_channel(original.original_channel)
-      |> Map.put(:effective_profile, original.original_channel.profile)
+      |> RequestContext.set_executed_channel(channel)
+      |> Map.put(:effective_profile, channel.profile)
       |> RequestContext.mark_upstream_end()
-      |> Map.put(:public_response_attempt, original.original_fact)
+      |> Map.put(:public_response_attempt, fact)
+      |> RequestContext.record_success(response)
 
-    case original.original do
-      %Success{} = response -> {:ok, response, RequestContext.record_success(ctx, response)}
-      %JError{} = error -> finalize_error(error, ctx)
-    end
+    {:ok, response, ctx}
   end
 
   defp finish(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
@@ -1951,7 +1949,6 @@ defmodule Lasso.RPC.RequestPipeline do
     held =
       case ctx.request.hold do
         {:claim_audit, _} -> ClaimAudit.holds_original?(ctx, error)
-        :null_recovery -> NullRecovery.holds_original?(ctx, error)
         _ -> false
       end
 
