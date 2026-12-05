@@ -476,10 +476,6 @@ defmodule LassoWeb.RPCController do
     )
   end
 
-  defp batch_owner_error_fields(:owner_unresponsive) do
-    {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
-  end
-
   defp batch_owner_error_fields({:owner_down, _reason}) do
     {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
   end
@@ -490,8 +486,7 @@ defmodule LassoWeb.RPCController do
 
   defp bounded_batch_reason(:owner_spawn_failed), do: :owner_spawn_failed
   defp bounded_batch_reason(:deadline_expired), do: :deadline_expired
-  defp bounded_batch_reason(:owner_unresponsive), do: :owner_unresponsive
-  defp bounded_batch_reason({:owner_down, reason}), do: {:owner_down, reason}
+  defp bounded_batch_reason({:owner_down, _reason}), do: :owner_down
   defp bounded_batch_reason(_reason), do: :owner_failed
 
   defp send_batch_response(conn, responses) do

@@ -49,40 +49,6 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     assert_alternate_judged(:null, :alternate_null, :batch)
   end
 
-  @tag feature: ["core-failover-9"]
-  test "a batch item returns owner_unresponsive when its owner stops responding after an answer" do
-    world([:peer], fn tenant, [peer], _head ->
-      observer = self()
-      release = make_ref()
-
-      install_attempt_writer(tenant, peer.name, fn ->
-        send(observer, {:batch_owner_at_writer, release, self()})
-
-        receive do
-          ^release -> :ok
-        end
-      end)
-
-      task = Task.async(fn -> block_read(tenant, [hex(@start), false], :batch) end)
-      assert_receive {:batch_owner_at_writer, ^release, owner}, 1_000
-      monitor = Process.monitor(owner)
-
-      try do
-        assert {:ok,
-                %{
-                  body: %{
-                    "error" => %{"code" => -32_000, "data" => %{"reason" => "owner_unresponsive"}}
-                  }
-                }} = Task.yield(task, 2_500)
-
-        assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 500
-      after
-        send(owner, release)
-        Task.shutdown(task, :brutal_kill)
-      end
-    end)
-  end
-
   test "an error from the only route that reported the block leaves the laggard's null" do
     world([:peer, :laggard], fn tenant, [peer, laggard] = fleets, head ->
       deferred!(tenant, fleets, laggard)
