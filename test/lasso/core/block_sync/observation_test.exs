@@ -2,6 +2,7 @@ defmodule Lasso.BlockSync.ObservationTest do
   use ExUnit.Case, async: false
 
   alias Lasso.BlockSync.{Observation, Registry}
+  alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
 
   setup do
     chain_id = System.unique_integer([:positive])
@@ -71,5 +72,58 @@ defmodule Lasso.BlockSync.ObservationTest do
     )
 
     assert {:error, {:stale, %{height: 123}}} = Observation.read(chain_id, instance_id)
+  end
+
+  test "an early advance retains scope references until its full publication", %{chain_id: chain} do
+    now = System.system_time(:millisecond)
+    scope = {:scope, chain}
+
+    reference = %HeadReference{
+      chain_id: chain,
+      height: 100,
+      revision: 1,
+      captured_at_ms: now,
+      scope_id: scope
+    }
+
+    poll = %HeadObservation{
+      chain_id: chain,
+      instance_id: "peer",
+      transport: :http,
+      height: 100,
+      observed_at_ms: now,
+      poll_references: [reference]
+    }
+
+    snapshot = %HeadSnapshot{
+      chain_id: chain,
+      scope_id: scope,
+      qualification: :qualified,
+      reference_height: 100,
+      latest_observed_height: 100,
+      support: 2,
+      voter_count: 2,
+      spread: 0,
+      computed_at_ms: now,
+      valid_through_ms: now + 1_000,
+      revision: 1,
+      supporting_instances: ["peer", "witness"],
+      dissenting_instances: []
+    }
+
+    assert :ok = Registry.put_observation(poll)
+    client = %{poll | height: 102, poll_references: [], attributes: %{collection: :client}}
+    assert :ok = Registry.put_route_observation(client)
+
+    assert %{status: :eligible} =
+             Observation.assess_transport(chain, "peer", :http, snapshot, 20, now, 1_000)
+
+    enriched = %{client | poll_references: [reference], block_hash: "head-hash"}
+    assert :ok = Registry.put_observation(enriched)
+    assert {:ok, ^enriched} = Registry.get_observation(chain, "peer", :http)
+
+    rollback = %{poll | observed_at_ms: now + 1}
+    assert :ok = Registry.put_observation(rollback)
+    assert {:ok, ^rollback} = Registry.get_observation(chain, "peer", :http)
   end
 end

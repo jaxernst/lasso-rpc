@@ -114,7 +114,7 @@ defmodule Lasso.BlockSync.Registry do
         @observation_retries
       )
 
-    put_route_observation(observation)
+    write_route_observation(observation, :full)
     refresh_scope_cache(chain_id, observation.instance_id)
 
     if stored? do
@@ -127,13 +127,16 @@ defmodule Lasso.BlockSync.Registry do
     end
   end
 
-  @doc "Store route evidence without refreshing scope or consensus projections."
+  @doc "Store route evidence, carrying forward its scope references until full publication."
   @spec put_route_observation(HeadObservation.t()) :: :ok
-  def put_route_observation(%HeadObservation{} = observation) do
+  def put_route_observation(%HeadObservation{} = observation),
+    do: write_route_observation(observation, :early)
+
+  defp write_route_observation(observation, publication) do
     key =
       {:head_observation, observation.chain_id, observation.instance_id, observation.transport}
 
-    store_newer_observation(key, observation, @observation_retries)
+    store_newer_observation(key, observation, publication, @observation_retries)
   end
 
   @doc """
@@ -516,19 +519,19 @@ defmodule Lasso.BlockSync.Registry do
     |> Map.put(:poll_references, observation.poll_references)
   end
 
-  defp store_newer_height(key, {_height, observed_at_ms, _source, _metadata} = value, retries)
+  defp store_newer_height(key, {height, observed_at_ms, _source, _metadata} = value, retries)
        when retries > 0 do
     case :ets.lookup(@table, key) do
-      [{^key, {_height, current_at_ms, _source, _metadata}}]
-      when current_at_ms > observed_at_ms ->
-        false
+      [{^key, {current_height, current_at_ms, _, _}} = current] ->
+        if current_observation?(observed_at_ms, height, current_at_ms, current_height) do
+          updated = {key, value}
 
-      [{^key, _value} = current] ->
-        updated = {key, value}
-
-        case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
-          1 -> true
-          0 -> store_newer_height(key, value, retries - 1)
+          case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
+            1 -> true
+            0 -> store_newer_height(key, value, retries - 1)
+          end
+        else
+          false
         end
 
       [] ->
@@ -560,8 +563,7 @@ defmodule Lasso.BlockSync.Registry do
 
     case HeadObservation.new(attrs) do
       {:ok, observation} ->
-        key = {:head_observation, chain_id, provider_id, transport}
-        store_newer_observation(key, observation, @observation_retries)
+        write_route_observation(observation, :full)
 
       {:error, _invalid_legacy_fact} ->
         :ok
@@ -571,18 +573,24 @@ defmodule Lasso.BlockSync.Registry do
   defp store_observation(_chain_id, _provider_id, _height, _timestamp, _transport, _metadata),
     do: :ok
 
-  defp store_newer_observation(key, %HeadObservation{} = observation, retries)
+  defp store_newer_observation(key, %HeadObservation{} = observation, publication, retries)
        when retries > 0 do
     case :ets.lookup(@table, key) do
       [{^key, value} = current] ->
         {previous, cadence} = observation_and_cadence(value)
 
-        if current_observation?(observation, previous) do
-          updated = {key, {observation, sample_cadence(cadence, observation)}}
+        if current_observation?(
+             observation.observed_at_ms,
+             observation.height,
+             previous.observed_at_ms,
+             previous.height
+           ) do
+          replacement = retain_references(publication, observation, previous)
+          updated = {key, {replacement, sample_cadence(cadence, replacement)}}
 
           case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
             1 -> :ok
-            0 -> store_newer_observation(key, observation, retries - 1)
+            0 -> store_newer_observation(key, observation, publication, retries - 1)
           end
         else
           :ok
@@ -593,21 +601,19 @@ defmodule Lasso.BlockSync.Registry do
 
         if :ets.insert_new(@table, {key, {observation, cadence}}),
           do: :ok,
-          else: store_newer_observation(key, observation, retries - 1)
+          else: store_newer_observation(key, observation, publication, retries - 1)
     end
   end
 
-  defp store_newer_observation(_key, _observation, 0), do: :ok
+  defp store_newer_observation(_key, _observation, _publication, 0), do: :ok
 
-  # A delayed client projection can share a millisecond with a later advance.
-  defp current_observation?(
-         %{observed_at_ms: time, attributes: %{collection: :client}, height: height},
-         %{observed_at_ms: time, attributes: %{collection: :client}, height: previous}
-       ),
-       do: height >= previous
+  defp current_observation?(time, height, previous_time, previous_height),
+    do: time > previous_time or (time == previous_time and height >= previous_height)
 
-  defp current_observation?(observation, previous),
-    do: observation.observed_at_ms >= previous.observed_at_ms
+  defp retain_references(:early, observation, previous),
+    do: %{observation | poll_references: previous.poll_references}
+
+  defp retain_references(:full, observation, _previous), do: observation
 
   defp observation_and_cadence(%HeadObservation{} = observation),
     do: {observation, HeadCadence.empty()}

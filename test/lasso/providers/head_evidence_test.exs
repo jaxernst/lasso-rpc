@@ -270,8 +270,10 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     shared = ids_a["shared"]
     assert shared == ids_b["shared"]
 
+    before_poll = System.system_time(:millisecond) - 1
+
     for instance <- [shared, ids_a["peer-a"], ids_b["peer-b"]] do
-      assert :ok = Registry.put_height(chain_id, instance, 100, :ws)
+      assert :ok = Registry.put_height_at(chain_id, instance, 100, before_poll, :ws, %{})
     end
 
     assert {:ok, initial_a} = HeadEvidence.snapshot(profile_a, chain_id)
