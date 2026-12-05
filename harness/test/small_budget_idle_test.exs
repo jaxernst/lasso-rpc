@@ -200,36 +200,35 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, "eth_getLogs", 600))
     on_exit(fn -> Application.put_env(:lasso, :method_timeouts, timeouts) end)
 
-    budget = LassoCore.Budget
-    :ok = :meck.new(budget, [:passthrough, :no_link])
-
-    :ok =
-      :meck.expect(budget, :new, fn timeout, safety, deadline, nonce ->
-        Map.put(:meck.passthrough([timeout, safety, deadline, nonce]), :dispatch_limit, 1)
-      end)
-
-    on_exit(fn -> :meck.unload(budget) end)
-
-    with_logs_world(fn tenant, [primary, _peer] = fleets ->
-      handler = make_ref()
-
-      :ok =
-        :telemetry.attach(
-          handler,
-          [:lasso, :rpc, :null_recovery, :decision],
-          &__MODULE__.slow_dispatch_decline/4,
-          {self(), tenant.profile}
-        )
-
-      try do
-        tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
-        {reply, sends} = log_read(tenant, fleets, tip)
-        assert_received :dispatch_decline_entered
-        assert Enum.map(sends, & &1.fleet) == [primary.name]
-        assert %{"result" => []} = reply.body
-      after
-        :telemetry.detach(handler)
+    with_fleets(2, fn retry_routes ->
+      # Two retryable responses leave one dispatch for the empty logs answer.
+      for route <- retry_routes do
+        Fleet.script(route, "eth_getLogs", [], {:status, 503, [], "unavailable"})
       end
+
+      with_logs_world([@peer_head], retry_routes, fn tenant, [primary, _peer] = fleets ->
+        handler = make_ref()
+
+        :ok =
+          :telemetry.attach(
+            handler,
+            [:lasso, :rpc, :null_recovery, :decision],
+            &__MODULE__.slow_dispatch_decline/4,
+            {self(), tenant.profile}
+          )
+
+        try do
+          tip = [%{"fromBlock" => hex(@peer_head), "toBlock" => hex(@peer_head)}]
+          {reply, reports} = log_read(tenant, retry_routes ++ fleets, tip)
+          {retries, sends} = Enum.split(reports, length(retry_routes))
+          assert Enum.map(retries, & &1.fleet) == Enum.map(retry_routes, & &1.name)
+          assert_received :dispatch_decline_entered
+          assert Enum.map(sends, & &1.fleet) == [primary.name]
+          assert %{"result" => []} = reply.body
+        after
+          :telemetry.detach(handler)
+        end
+      end)
     end)
   end
 
@@ -303,7 +302,7 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
     )
   end
 
-  defp with_logs_world(peer_heads \\ [@peer_head], scenario) do
+  defp with_logs_world(peer_heads \\ [@peer_head], retry_routes \\ [], scenario) do
     primary = Fleet.start!(self(), "small-budget-logs-#{Lasso.Test.Harness.Unique.integer()}")
 
     # Each peer answers 15 ms after the one before it, so the newest of equal heads is the same
@@ -322,7 +321,7 @@ defmodule Lasso.Harness.SmallBudgetIdleTest do
       Fleet.script(primary, "eth_getLogs", [], {:answer, []})
 
       tenant =
-        Tenant.open!([primary | peers],
+        Tenant.open!(retry_routes ++ [primary | peers],
           chain: %{
             "block_time_ms" => 12_000,
             "monitoring" => %{
