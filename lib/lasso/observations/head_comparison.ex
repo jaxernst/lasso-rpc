@@ -118,13 +118,7 @@ defmodule Lasso.Observations.HeadComparison do
       |> Enum.map(fn {_instance_id, instance_observations} ->
         preferred_instance_observation(instance_observations, policy)
       end)
-      |> Enum.group_by(fn observation ->
-        Map.get(
-          observation.attributes,
-          :head_voter_identity,
-          observation.instance_id
-        )
-      end)
+      |> Enum.group_by(&voter/1)
       |> Enum.map(fn {_capacity, capacity_observations} ->
         preferred_instance_observation(capacity_observations, policy)
       end)
@@ -181,6 +175,19 @@ defmodule Lasso.Observations.HeadComparison do
           policy.reference_freshness_ms
         ),
       revision: revision,
+      route_heads:
+        for observation <- observations,
+            fresh_through_ms = observation.observed_at_ms + policy.reference_freshness_ms,
+            now_ms <= fresh_through_ms,
+            into: %{} do
+          {{observation.instance_id, observation.transport},
+           %{
+             voter: voter(observation),
+             height: observation.height,
+             observed_at_ms: observation.observed_at_ms,
+             fresh_through_ms: fresh_through_ms
+           }}
+        end,
       supporting_instances: supporting_instances,
       dissenting_instances:
         all_instances
@@ -314,6 +321,9 @@ defmodule Lasso.Observations.HeadComparison do
       reference
     end
   end
+
+  defp voter(observation),
+    do: Map.get(observation.attributes, :head_voter_identity, observation.instance_id)
 
   defp alignment_height(%HeadObservation{} = observation, policy, comparison_at_ms) do
     elapsed_ms = max(0, comparison_at_ms - observation.observed_at_ms)

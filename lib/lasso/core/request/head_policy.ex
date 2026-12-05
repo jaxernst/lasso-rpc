@@ -3,6 +3,8 @@ defmodule Lasso.RPC.HeadPolicy do
   Opt-in block continuity for choosing a recent block.
 
   Local choices verify a provider block and atomically advance an instance floor.
+  A fresh qualified reference caps advances unless another upstream's fresh
+  observation supports the answered height.
   Only the upstream that established a floor may revise its hash at equal height.
   Global choices use BlockPublication admission and a durable fleet publication.
   Explicit block reads retain their selectors. Provider observations do not prove
@@ -16,6 +18,7 @@ defmodule Lasso.RPC.HeadPolicy do
   alias Lasso.Providers.HeadEvidence
   alias Lasso.RPC.{HeadRecovery, PreparedRequest, RequestContext}
   alias Lasso.RPC.Response.Success
+  alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Head
 
   @table :lasso_accepted_heads
@@ -76,6 +79,8 @@ defmodule Lasso.RPC.HeadPolicy do
           max_head_age_ms: Head.max_age_ms(block_time),
           target: nil,
           minimum_height: if(is_map(floor), do: floor.height),
+          comparison: HeadEvidence.policy(chain.block_time_ms),
+          reference: nil,
           reference_height: nil,
           last_error: nil,
           evidence: nil
@@ -110,7 +115,7 @@ defmodule Lasso.RPC.HeadPolicy do
 
   def prepare_attempt(ctx) do
     policy = ctx.head_policy
-    reference = reference_height(ctx.opts.profile, ctx.chain_id)
+    reference = qualified_reference(ctx.opts.profile, ctx.chain_id)
     attempt = if is_nil(policy.last_error), do: :first, else: :retry
     target = attempt |> Head.target(option(policy.minimum_height)) |> value()
 
@@ -131,7 +136,8 @@ defmodule Lasso.RPC.HeadPolicy do
         head_policy: %{
           policy
           | target: target,
-            reference_height: reference
+            reference: reference,
+            reference_height: reference && reference.reference_height
         }
     }
   end
@@ -160,10 +166,12 @@ defmodule Lasso.RPC.HeadPolicy do
 
     with :advance <- Head.header(now, header, bounds),
          {:ok, height, _timestamp, decoded} = header,
+         :ok <- validate_reference(policy, height, now, source),
          :ok <- advance(policy, height, decoded["hash"], source) do
       accepted(now, header, result, ctx)
     else
       {:reject, reason} -> reject(ctx, reason)
+      {:error, :head_above_reference, evidence} -> reject(ctx, :head_above_reference, evidence)
       {:error, reason} -> reject(ctx, reason)
     end
   end
@@ -222,7 +230,7 @@ defmodule Lasso.RPC.HeadPolicy do
   def metadata(%{head_policy: %{evidence: evidence}}), do: evidence
   def metadata(_), do: nil
 
-  defp reject(ctx, reason) do
+  defp reject(ctx, reason, evidence \\ %{}) do
     policy = ctx.head_policy
 
     error =
@@ -230,14 +238,18 @@ defmodule Lasso.RPC.HeadPolicy do
         category: :block_not_available,
         retriable?: true,
         breaker_penalty?: false,
-        data: %{
-          policy: "local",
-          scope: "profile_chain_instance",
-          reason: Head.reason_text(reason),
-          minimum_height: policy.minimum_height,
-          target_height: policy.target,
-          max_head_age_ms: policy.max_head_age_ms
-        }
+        data:
+          Map.merge(
+            %{
+              policy: "local",
+              scope: "profile_chain_instance",
+              reason: reason_text(reason),
+              minimum_height: policy.minimum_height,
+              target_height: policy.target,
+              max_head_age_ms: policy.max_head_age_ms
+            },
+            evidence
+          )
       )
 
     {:retry, error, %{ctx | head_policy: %{policy | last_error: error}}}
@@ -365,9 +377,27 @@ defmodule Lasso.RPC.HeadPolicy do
     :ets.lookup_element(@table, :generation, 2)
   end
 
-  defp reference_height(profile, chain_id) do
+  defp validate_reference(%{reference: nil}, _height, _now, _source), do: :ok
+
+  defp validate_reference(policy, height, now, source) do
+    case HeadSuitability.reference_refusal(
+           policy.reference,
+           policy.comparison,
+           height,
+           now,
+           source
+         ) do
+      nil -> :ok
+      evidence -> {:error, :head_above_reference, evidence}
+    end
+  end
+
+  defp reason_text(:head_above_reference), do: "head_above_reference"
+  defp reason_text(reason), do: Head.reason_text(reason)
+
+  defp qualified_reference(profile, chain_id) do
     case HeadEvidence.snapshot(profile, chain_id) do
-      {:ok, %HeadSnapshot{qualification: :qualified, reference_height: height}} -> height
+      {:ok, %HeadSnapshot{qualification: :qualified} = snapshot} -> snapshot
       _unavailable -> nil
     end
   end

@@ -4,7 +4,7 @@
 
 [Area and shared preconditions](README.md).
 
-Guard: `harness/test/local_head_reorg_test.exs` uses real HTTP RPC and owned fixture upstreams. Provider order and explicit overrides make selection deterministic.
+Guard: `harness/test/local_head_reorg_test.exs` uses real HTTP RPC and owned fixture upstreams. Provider order and explicit overrides make selection deterministic. `harness/test/head_policy_floor_cap_test.exs` observes head reports and protected JSON-RPC replies during a burst.
 
 ## Driving it through surfaces
 
@@ -13,3 +13,9 @@ Configure an owned file profile with `head_policy: local` and two fixture upstre
 Repeat with every upstream already at B, and reject an alternate upstream's conflicting B before the establishing source reports it. Hold an A response across acceptance of B and require that old response to fail. Finally, let an alternate upstream advance to H+1: it becomes the source allowed to revise that height, while a different upstream cannot do so.
 
 The oracle is the returned block, canonical state response, and attributed RPC failure. This establishes provider continuity and height ordering, not independent proof of chain canonicality or atomicity between separate requests.
+
+During a block burst, pin a protected read to one upstream before an independent report supports the new height. Require a refusal, then wait for that report and require a pinned read to a second upstream at the same height to succeed. A third upstream far ahead of both is refused even after its own report arrives.
+
+With a slow configured block time, a syncing upstream's cadence window alone cannot widen the response band. After three independent upstreams report agreeing fast windows, a local answer inside the wider band is served. The catch-up journey uses `harness/test/head_band_catchup_test.exs`.
+
+The expiry journey in `harness/test/head_policy_expiry_test.exs` holds a protected reply across reference expiry, holds another across corroborator expiry while the reference stays fresh, and starts a request after reference expiry. The JSON-RPC result, refusal reason and provider send distinguish policy decisions from timeouts.

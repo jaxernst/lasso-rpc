@@ -32,6 +32,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   alias Lasso.BlockSync.{Observation, Registry}
   alias Lasso.Observations.{HeadCadence, HeadComparison, HeadSnapshot}
+  alias Lasso.Providers.{Catalog, InstanceId}
   alias Lasso.RPC.{ExecutionEnvelope, RoutingPlan}
 
   # Methods whose omitted block parameter clients resolve to the moving head.
@@ -208,6 +209,126 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   defp normalize_hash(hash) when is_binary(hash) and hash != "", do: String.downcase(hash)
   defp normalize_hash(_unknown), do: nil
+
+  @doc "Returns the evidence for an above-bound refusal when no fresh peer corroborates it."
+  @spec reference_refusal(
+          HeadSnapshot.t(),
+          HeadComparison.Policy.t(),
+          non_neg_integer(),
+          integer(),
+          String.t()
+        ) :: map() | nil
+  def reference_refusal(
+        %HeadSnapshot{valid_through_ms: valid_through_ms},
+        _policy,
+        _height,
+        observed_at_ms,
+        _instance
+      )
+      when observed_at_ms > valid_through_ms,
+      do: nil
+
+  def reference_refusal(snapshot, policy, height, observed_at_ms, instance) do
+    band = HeadComparison.agreement_blocks(policy)
+    cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
+
+    credit = fn reported_at_ms ->
+      HeadCadence.credit_blocks(cadence, max(observed_at_ms - reported_at_ms, 0))
+    end
+
+    reference_credit = credit.(snapshot.reference_observed_at_ms)
+    reference_limit = snapshot.reference_height + reference_credit
+
+    if height > reference_limit + band do
+      band = response_band(snapshot, policy, band, observed_at_ms)
+
+      above? = fn reported_height, reported_at_ms ->
+        height > reported_height + band + credit.(reported_at_ms)
+      end
+
+      if height > reference_limit + band and
+           not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?) do
+        %{
+          answered_height: height,
+          reference_height: snapshot.reference_height,
+          reference_observed_at_ms: snapshot.reference_observed_at_ms,
+          band: band,
+          reference_credit: reference_credit
+        }
+      end
+    end
+  end
+
+  # Only the response band can widen. A fast window from a syncing upstream
+  # needs two other owners whose windows agree before it changes that band.
+  defp response_band(snapshot, policy, configured_band, now_ms) do
+    candidates =
+      for {{instance, _transport} = route, sample} <- Map.get(snapshot, :cadence_samples, %{}),
+          %{voter: voter, fresh_through_ms: fresh_through_ms} <- [snapshot.route_heads[route]],
+          now_ms <= fresh_through_ms and now_ms - sample.at_ms <= policy.reference_freshness_ms do
+        {div(sample.elapsed_ms + sample.blocks - 1, sample.blocks), instance, voter}
+      end
+
+    owners =
+      candidates
+      |> Enum.sort(:desc)
+      |> Enum.uniq_by(fn {_, instance, _} -> instance end)
+      |> Enum.uniq_by(fn {_, _, voter} -> voter end)
+      |> Enum.map(fn {rate, instance, _} -> {rate, endpoints(instance)} end)
+      |> Enum.reject(fn {_, owner} -> Enum.empty?(owner) end)
+
+    case agreeing_rate(owners) do
+      nil ->
+        configured_band
+
+      rate ->
+        max(configured_band, HeadComparison.agreement_blocks(%{policy | block_time_ms: rate}))
+    end
+  end
+
+  defp agreeing_rate([{slowest, owner} | rest]) do
+    peers =
+      for {_rate, peer} <- Enum.take_while(rest, fn {rate, _} -> rate * 2 >= slowest end),
+          MapSet.disjoint?(owner, peer),
+          do: peer
+
+    if Enum.any?(peers, fn peer -> Enum.any?(peers, &MapSet.disjoint?(peer, &1)) end),
+      do: slowest,
+      else: agreeing_rate(rest)
+  end
+
+  defp agreeing_rate([]), do: nil
+
+  defp corroborated?(heads, observed_at_ms, instance, above?) do
+    endpoints = endpoints(instance)
+
+    reporters =
+      for {{^instance, _transport}, head} <- heads, into: MapSet.new([instance]), do: head.voter
+
+    not Enum.empty?(endpoints) and
+      Enum.any?(heads, fn {{candidate, _transport}, head} ->
+        head.observed_at_ms <= observed_at_ms and observed_at_ms <= head.fresh_through_ms and
+          not above?.(head.height, head.observed_at_ms) and
+          candidate != instance and not MapSet.member?(reporters, head.voter) and
+          independent_endpoints?(endpoints, endpoints(candidate))
+      end)
+  end
+
+  defp independent_endpoints?(answering, candidate),
+    do: not Enum.empty?(candidate) and MapSet.disjoint?(answering, candidate)
+
+  defp endpoints(instance) do
+    case Catalog.get_instance(instance) do
+      {:ok, config} ->
+        for url <- [config.url, config.ws_url],
+            endpoint = InstanceId.optional_normalize_url(url),
+            into: MapSet.new(),
+            do: endpoint
+
+      {:error, :not_found} ->
+        MapSet.new()
+    end
+  end
 
   # The qualified reference's height and hash; a fresh route at that height on
   # another hash is on a branch the scope's majority does not report.

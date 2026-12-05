@@ -10,7 +10,7 @@ defmodule Lasso.BlockSync.Registry do
 
   Keys are tuples for efficient lookups:
   - `{:height, chain_id, provider_id}` => `{height, timestamp_ms, source, metadata}`
-  - `{:head_observation, chain_id, provider_id, transport}` => `%HeadObservation{}`
+  - `{:head_observation, chain_id, provider_id, transport}` => an observation and its cadence windows
   - `{:block_time, chain_id}` => `%BlockTimeMeasurement{}`
   - `{:head_lags, chain_id, profile, scope_id}` => the publication that opened the
     row and the round lag last measured for each of its upstreams
@@ -28,7 +28,7 @@ defmodule Lasso.BlockSync.Registry do
 
   alias Lasso.BlockSync.ObservationProjection
   alias Lasso.Core.BlockSync.BlockTimeMeasurement
-  alias Lasso.Observations.{HeadComparison, HeadObservation, HeadScope, HeadSnapshot}
+  alias Lasso.Observations.{HeadCadence, HeadComparison, HeadObservation, HeadScope, HeadSnapshot}
   alias Lasso.Providers.{Catalog, HeadEvidence}
   alias Lasso.RPC.RoutingPlan
 
@@ -222,6 +222,7 @@ defmodule Lasso.BlockSync.Registry do
       when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) and
              transport in [:http, :ws] do
     case :ets.lookup(@table, {:head_observation, chain_id, provider_id, transport}) do
+      [{_key, {%HeadObservation{} = observation, _cadence}}] -> {:ok, observation}
       [{_key, %HeadObservation{} = observation}] -> {:ok, observation}
       [] -> {:error, :not_found}
     end
@@ -569,26 +570,41 @@ defmodule Lasso.BlockSync.Registry do
   defp store_newer_observation(key, %HeadObservation{} = observation, retries)
        when retries > 0 do
     case :ets.lookup(@table, key) do
-      [{^key, %HeadObservation{observed_at_ms: current_at_ms}}]
-      when current_at_ms > observation.observed_at_ms ->
-        :ok
+      [{^key, value} = current] ->
+        {previous, cadence} = observation_and_cadence(value)
 
-      [{^key, %HeadObservation{}} = current] ->
-        updated = {key, observation}
+        if previous.observed_at_ms <= observation.observed_at_ms do
+          updated = {key, {observation, sample_cadence(cadence, observation)}}
 
-        case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
-          1 -> :ok
-          0 -> store_newer_observation(key, observation, retries - 1)
+          case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
+            1 -> :ok
+            0 -> store_newer_observation(key, observation, retries - 1)
+          end
+        else
+          :ok
         end
 
       [] ->
-        if :ets.insert_new(@table, {key, observation}),
+        cadence = sample_cadence(HeadCadence.empty(), observation)
+
+        if :ets.insert_new(@table, {key, {observation, cadence}}),
           do: :ok,
           else: store_newer_observation(key, observation, retries - 1)
     end
   end
 
   defp store_newer_observation(_key, _observation, 0), do: :ok
+
+  defp observation_and_cadence(%HeadObservation{} = observation),
+    do: {observation, HeadCadence.empty()}
+
+  defp observation_and_cadence({observation, cadence}), do: {observation, cadence}
+
+  defp sample_cadence(cadence, observation) do
+    route = {observation.instance_id, observation.transport}
+    cadence = HeadCadence.observe(cadence, route, observation.height, observation.observed_at_ms)
+    %{cadence | samples: Enum.take(cadence.samples, 1)}
+  end
 
   defp refresh_scope_cache(chain_id, instance_id) do
     next_head_revision(chain_id)
@@ -598,10 +614,19 @@ defmodule Lasso.BlockSync.Registry do
   defp refresh_head_snapshot(scope, generation, now_ms, retries) when retries > 0 do
     revision = current_head_revision(scope.chain_id)
 
-    observations =
-      Enum.flat_map(scope.instance_ids, &get_observations(scope.chain_id, &1))
+    rows =
+      for instance <- scope.instance_ids,
+          transport <- [:http, :ws],
+          {_key, value} <-
+            :ets.lookup(@table, {:head_observation, scope.chain_id, instance, transport}),
+          do: observation_and_cadence(value)
 
-    snapshot = HeadComparison.derive(scope, observations, now_ms, generation)
+    snapshot = HeadComparison.derive(scope, Enum.map(rows, &elem(&1, 0)), now_ms, generation)
+
+    cadence_samples =
+      for {_observation, %{samples: [latest | _]}} <- rows, into: %{}, do: {latest.route, latest}
+
+    snapshot = Map.put(snapshot, :cadence_samples, cadence_samples)
 
     if current_head_revision(scope.chain_id) == revision do
       :ets.insert(@table, {scope.cache_key, revision, generation, snapshot})
