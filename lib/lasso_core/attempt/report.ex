@@ -131,7 +131,7 @@ defmodule LassoCore.Attempt.Report do
   @doc """
   The gate signal for a transport failure's certainty: one that may have left is ambiguous.
   """
-  @spec signal(:not_dispatched | :indeterminate | :dispatched) ::
+  @spec signal(LassoCore.Ending.dispatch_certainty()) ::
           :not_dispatched | :ambiguous | :dispatched
   def signal(:not_dispatched), do: :not_dispatched
   def signal(:dispatched), do: :dispatched

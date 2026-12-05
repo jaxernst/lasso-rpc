@@ -119,7 +119,7 @@ defmodule Lasso.RPC.MissingBlock do
   @doc "The numeric selector and scoped evidence for the recovery decision."
   @spec recovery_evidence(map(), HeadSuitability.t() | nil, map()) ::
           {{:some, non_neg_integer()} | :none,
-           {:some, {Recovery.head(), Recovery.route()}} | :none}
+           {:some, {Recovery.head(), LassoCore.Budget.endpoint_key()}} | :none}
   def recovery_evidence(ctx, head, channel), do: {known_height(ctx), core_head(head, channel)}
 
   defp kind({:ok, %Success{}}), do: :success

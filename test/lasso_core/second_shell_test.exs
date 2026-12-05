@@ -477,7 +477,12 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :check_identity), do: observe(shell, {:identity, current(shell).identity})
 
   defp perform(shell, :reserve),
-    do: observe(shell, {:reservation, {shell.channel, :http}, shell.now_us, shell.rest != []})
+    do:
+      observe(
+        shell,
+        {:reservation, {shell.channel, :http}, shell.now_us,
+         if(shell.rest == [], do: :no_fallback, else: :fallback_available)}
+      )
 
   defp perform(shell, {:activate, _deadline_us}) do
     case current(shell).activation do
@@ -543,11 +548,18 @@ defmodule LassoCore.SecondShellTest do
       {"eth_getBlockByNumber", :client, false, {:some, @height},
        {:some, {recovery_head(shell), {shell.attempt.channel, :http}}}}
 
-    observe(shell, {:settled, claim_peer or shell.recovery != nil, claim_peer, evidence})
+    answer =
+      cond do
+        claim_peer -> :claim_peer
+        shell.recovery != nil -> :held
+        true -> :unheld
+      end
+
+    observe(shell, {:settled, answer, evidence})
   end
 
   defp perform(shell, :check_caller),
-    do: observe(shell, {:caller, caller_alive?(shell)})
+    do: observe(shell, {:caller, caller_status(shell)})
 
   defp perform(shell, :read_claim_mode),
     do: observe(shell, {:claim_mode, shell.claim_mode})
@@ -730,7 +742,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp return_original(%{recovery: original} = shell) do
     shell = retire(%{shell | original: original}, :null_recovery_discarded)
-    observe(%{shell | recovery: nil}, {:original_held, caller_alive?(shell)})
+    observe(%{shell | recovery: nil}, {:original_held, caller_status(shell)})
   end
 
   defp retire(%{last_error: nil} = shell, _reason), do: shell
@@ -864,6 +876,8 @@ defmodule LassoCore.SecondShellTest do
       true -> :ok
     end
   end
+
+  defp caller_status(shell), do: if(caller_alive?(shell), do: :waiting, else: :gone)
 
   defp caller_alive?(%{caller: :alive}), do: true
   defp caller_alive?(%{caller: {:gone_at, sends}, sends: done}), do: length(done) < sends

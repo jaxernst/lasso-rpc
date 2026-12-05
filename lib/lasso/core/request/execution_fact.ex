@@ -19,7 +19,7 @@ defmodule Lasso.RPC.ExecutionFact do
     :unknown
   ]
 
-  @type dispatch_certainty :: :not_dispatched | :indeterminate | :dispatched
+  @type dispatch_certainty :: LassoCore.Ending.dispatch_certainty()
 
   @spec bounded!(term(), atom()) :: binary()
   def bounded!(value, _field) when is_binary(value), do: BoundedIdentifier.encode(value)

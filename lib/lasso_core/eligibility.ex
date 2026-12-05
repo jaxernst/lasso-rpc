@@ -10,8 +10,7 @@ defmodule LassoCore.Eligibility do
   a ranked listing defers the gates to admission.
   """
 
-  @type transport :: :http | :ws
-  @type protocol :: :http | :ws | :both | :any
+  @type protocol :: LassoCore.Budget.transport() | :both | :any
   @type mode :: :full | :routing | :ranked
 
   @type filters :: %{
@@ -34,7 +33,9 @@ defmodule LassoCore.Eligibility do
   refuses, as their last resort; a declared refusal is never kept. Each entry is a candidate,
   its supporting transports and its transports only an observation refuses.
   """
-  @spec capable([{map(), [transport()], [transport()]}]) :: [map()]
+  @spec capable([{map(), [LassoCore.Budget.transport()], [LassoCore.Budget.transport()]}]) :: [
+          map()
+        ]
   def capable(listed) do
     case :lists.flatmap(
            fn {candidate, supported, _observed} -> with_capable({candidate, supported}) end,

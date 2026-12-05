@@ -33,6 +33,23 @@ defmodule LassoCore.Ending do
   Record.defrecord(:unknown, dispatch_certainty: :none)
 
   @type dispatch_certainty :: :dispatched | :indeterminate | :not_dispatched
+  @type closure :: :caller_abandoned | :deadline_exhausted
+  @type stop_reason ::
+          closure()
+          | :no_candidates
+          | :providers_exhausted
+          | :candidate_budget_exhausted
+          | :dispatch_budget_exhausted
+          | :admission_unavailable
+          | :chain_identity_rejected
+          | :breaker_receipt_stale
+          | :breaker_admission_timeout
+          | :breaker_unavailable
+          | :routing_configuration_changed
+          | :circuit_open
+          | :invalid_request
+          | :transaction_found
+
   @type request_kind ::
           :upstream_response
           | :local_success
@@ -70,7 +87,7 @@ defmodule LassoCore.Ending do
               kind: request_kind(),
               dispatch_certainty: {:some, dispatch_certainty()} | :none
             )
-          | record(:unknown, dispatch_certainty: {:some, atom()} | :none)
+          | record(:unknown, dispatch_certainty: {:some, dispatch_certainty()} | :none)
 
   @doc "The attempt's upstream time in milliseconds, or 0 when it has none."
   @spec latency_ms(t()) :: number()

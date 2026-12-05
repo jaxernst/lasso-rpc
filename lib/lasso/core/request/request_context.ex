@@ -309,11 +309,11 @@ defmodule Lasso.RPC.RequestContext do
     do: System.monotonic_time(:microsecond) - started_at_us
 
   @doc "Why the request's latest selection or attempt ended, if it has said."
-  @spec terminal_reason(t()) :: atom() | nil
+  @spec terminal_reason(t()) :: LassoCore.Ending.stop_reason() | nil
   def terminal_reason(%__MODULE__{request: request}), do: request.terminal_reason
 
   @doc "Records why the request's latest selection or attempt ended."
-  @spec put_terminal_reason(t(), atom() | nil) :: t()
+  @spec put_terminal_reason(t(), LassoCore.Ending.stop_reason() | nil) :: t()
   def put_terminal_reason(%__MODULE__{request: request} = ctx, reason),
     do: %{ctx | request: %{request | terminal_reason: reason}}
 

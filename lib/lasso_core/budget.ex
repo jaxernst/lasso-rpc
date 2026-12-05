@@ -22,6 +22,11 @@ defmodule LassoCore.Budget do
 
   @type classified_by :: :registry | :signed_bytes | :default
 
+  @type transport :: :http | :ws
+  @type endpoint_key :: {String.t(), transport()}
+  @type fallback :: :fallback_available | :no_fallback
+  @type dispatch_refusal :: :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch
+
   @type t :: %{
           deadline_us: integer(),
           original_timeout_ms: non_neg_integer(),
@@ -32,7 +37,7 @@ defmodule LassoCore.Budget do
           dispatch_count: non_neg_integer(),
           candidate_admission_limit: pos_integer(),
           candidate_admission_count: non_neg_integer(),
-          dispatched_channels: [{String.t(), :http | :ws}],
+          dispatched_channels: [endpoint_key()],
           extra_send: :available | :spent
         }
 
@@ -121,10 +126,10 @@ defmodule LassoCore.Budget do
 
   def admit_candidate(_budget, _now_us), do: {:error, :candidate_budget_exhausted}
 
-  @spec reserve_dispatch(t(), String.t(), :http | :ws, integer(), boolean()) ::
+  @spec reserve_dispatch(t(), String.t(), transport(), integer(), fallback()) ::
           {:ok, t(), pos_integer()}
-          | {:error, :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch}
-  def reserve_dispatch(budget, instance_id, transport, now_us, fallback_available?) do
+          | {:error, dispatch_refusal()}
+  def reserve_dispatch(budget, instance_id, transport, now_us, fallback) do
     %{dispatch_count: count, dispatch_limit: limit, dispatched_channels: channels} = budget
     remaining_ms = remaining_ms(budget, now_us)
     channel_key = {instance_id, transport}
@@ -146,7 +151,7 @@ defmodule LassoCore.Budget do
             dispatched_channels: [channel_key | channels]
         }
 
-        {:ok, updated, attempt_timeout_ms(updated, remaining_ms, fallback_available?)}
+        {:ok, updated, attempt_timeout_ms(updated, remaining_ms, fallback)}
     end
   end
 
@@ -174,7 +179,7 @@ defmodule LassoCore.Budget do
       else: reserved_at_us + attempt_timeout_ms * 1_000
   end
 
-  @spec release_dispatch(t(), String.t(), :http | :ws) :: t()
+  @spec release_dispatch(t(), String.t(), transport()) :: t()
   def release_dispatch(budget, instance_id, transport) do
     %{dispatch_count: count, dispatched_channels: channels} = budget
     channel_key = {instance_id, transport}
@@ -216,11 +221,11 @@ defmodule LassoCore.Budget do
   defp attempt_timeout_ms(
          %{execution_safety: :replay_safe, dispatch_count: 1},
          remaining_ms,
-         true
+         :fallback_available
        ),
        do: min(remaining_ms, max(@minimum_attempt_ms, share(remaining_ms, 60)))
 
-  defp attempt_timeout_ms(_budget, remaining_ms, _fallback_available?), do: remaining_ms
+  defp attempt_timeout_ms(_budget, remaining_ms, _fallback), do: remaining_ms
 
   defp share(ms, percent), do: div(ms * percent, 100)
 end

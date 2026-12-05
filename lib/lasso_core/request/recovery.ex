@@ -19,10 +19,9 @@ defmodule LassoCore.Request.Recovery do
   Record.defrecord(:observation, [:route, :fresh?, :height])
   Record.defrecord(:head, [:observations, :band])
 
-  @type route :: {binary(), atom()}
   @type observation ::
           record(:observation,
-            route: route(),
+            route: Budget.endpoint_key(),
             fresh?: boolean(),
             height: {:some, integer()} | :none
           )
@@ -54,7 +53,7 @@ defmodule LassoCore.Request.Recovery do
           binary(),
           {:some, integer()} | :none,
           boolean(),
-          {:some, {head(), route()}} | :none
+          {:some, {head(), Budget.endpoint_key()}} | :none
         ) ::
           boolean()
   def missing(:block_not_available, _method, _height, _checked?, _head), do: true
@@ -69,7 +68,7 @@ defmodule LassoCore.Request.Recovery do
 
   # The peer routes whose evidence shows an empty log answer's propagation gap, and so the
   # only routes its recovery may use.
-  @spec gap_routes(head(), route(), integer()) :: [route()]
+  @spec gap_routes(head(), Budget.endpoint_key(), integer()) :: [Budget.endpoint_key()]
   defp gap_routes(head(observations: observations, band: band), {instance_id, _} = route, height) do
     peers = reached_peers(observations, instance_id, height)
 
@@ -100,8 +99,11 @@ defmodule LassoCore.Request.Recovery do
           binary(),
           {:some, integer()} | :none,
           boolean(),
-          {:some, {head(), route()}} | :none
-        ) :: :ordinary | {:declined, :no_fresh_evidence} | {:recover, integer(), [route()]}
+          {:some, {head(), Budget.endpoint_key()}} | :none
+        ) ::
+          :ordinary
+          | {:declined, :no_fresh_evidence}
+          | {:recover, integer(), [Budget.endpoint_key()]}
   def assess(:client, false, false, kind, method, {:some, height} = known, checked?, head) do
     case missing(kind, method, known, checked?, head) do
       true -> recovery(height, alternates(kind, method, head, height))
@@ -114,11 +116,13 @@ defmodule LassoCore.Request.Recovery do
 
   @type evidence ::
           {binary(), :client | :system, boolean(), {:some, non_neg_integer()} | :none,
-           {:some, {head(), route()}} | :none}
+           {:some, {head(), Budget.endpoint_key()}} | :none}
 
   @doc "Assesses a qualified success using its shape and captured head evidence."
   @spec assess_answer(term(), evidence() | :none) ::
-          :ordinary | {:declined, :no_fresh_evidence} | {:recover, integer(), [route()]}
+          :ordinary
+          | {:declined, :no_fresh_evidence}
+          | {:recover, integer(), [Budget.endpoint_key()]}
   def assess_answer({:success, shape}, {method, origin, head_policy?, height, head}) do
     checked? = answer_check(method) == shape_check(shape)
     assess(origin, head_policy?, false, :success, method, height, checked?, head)

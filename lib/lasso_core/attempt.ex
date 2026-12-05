@@ -26,7 +26,6 @@ defmodule LassoCore.Attempt do
     :response
   ]
 
-  @type certainty :: :not_dispatched | :indeterminate | :dispatched
   @type observation :: %{
           required(:id) => integer() | binary(),
           required(:kind) => atom(),
@@ -38,7 +37,7 @@ defmodule LassoCore.Attempt do
   @type t :: %{
           required(:started_us) => integer(),
           required(:deadline_us) => integer(),
-          required(:dispatch_certainty) => certainty(),
+          required(:dispatch_certainty) => LassoCore.Ending.dispatch_certainty(),
           required(:terminal) => atom() | nil,
           required(:terminal_at_us) => integer() | nil,
           required(:terminal_event) => observation() | nil,
@@ -55,7 +54,7 @@ defmodule LassoCore.Attempt do
   @type window :: %{
           required(:started_us) => integer(),
           required(:deadline_us) => integer(),
-          required(:dispatch_certainty) => certainty(),
+          required(:dispatch_certainty) => LassoCore.Ending.dispatch_certainty(),
           optional(atom()) => term()
         }
 
@@ -114,7 +113,7 @@ defmodule LassoCore.Attempt do
   def close_deadline(state), do: commit(state)
 
   @doc "As `close_deadline/1`, raising the attempt to at least `certainty`."
-  @spec close_deadline(t(), certainty()) :: t()
+  @spec close_deadline(t(), LassoCore.Ending.dispatch_certainty()) :: t()
   def close_deadline(%{terminal: nil} = state, certainty),
     do: state |> promote(certainty) |> deadline()
 
@@ -405,7 +404,7 @@ defmodule LassoCore.Attempt do
   defp unproven_send?(_observations, _started_us, _boundary_us), do: true
 
   @type gate :: %{
-          certainty: certainty(),
+          certainty: LassoCore.Ending.dispatch_certainty(),
           started_at_us: integer() | nil,
           confirmed_at_us: integer() | nil
         }
@@ -428,7 +427,7 @@ defmodule LassoCore.Attempt do
   The cancellation an abandoned attempt records at its start, with the closed gate's
   certainty and no censoring.
   """
-  @spec abandoned(integer(), atom(), certainty()) :: observation()
+  @spec abandoned(integer(), atom(), LassoCore.Ending.dispatch_certainty()) :: observation()
   def abandoned(started_us, reason, certainty) do
     %{
       id: -7,
@@ -564,7 +563,8 @@ defmodule LassoCore.Attempt do
   response or a late failure that proved the send, and to indeterminate by a late failure
   that could not tell when the gate saw no send.
   """
-  @spec deadline_certainty(certainty(), {:some, observation()} | :none) :: certainty()
+  @spec deadline_certainty(LassoCore.Ending.dispatch_certainty(), {:some, observation()} | :none) ::
+          LassoCore.Ending.dispatch_certainty()
   def deadline_certainty(gate, late_terminal) do
     case terminal_certainty(late_terminal) do
       {:some, :dispatched} -> :dispatched

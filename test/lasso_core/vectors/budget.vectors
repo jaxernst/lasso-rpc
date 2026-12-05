@@ -251,7 +251,7 @@
                      dispatch_limit => 3,candidate_admission_limit => 16,
                      dispatched_channels => [{<<"a">>,http},{<<"z">>,http}],
                      extra_send => available},
-                   <<"a">>,ws,75000,true],
+                   <<"a">>,ws,75000,fallback_available],
                   {ok,{ok,#{execution_safety => replay_safe,
                             classified_by => registry,dispatch_count => 3,
                             candidate_admission_count => 0,
@@ -274,7 +274,7 @@
                      dispatched_channels =>
                          [{<<"a">>,http},{<<"a">>,ws},{<<"z">>,http}],
                      extra_send => available},
-                   <<"b">>,http,0,true],
+                   <<"b">>,http,0,fallback_available],
                   {ok,{error,dispatch_budget_exhausted}}}.
 {reserve_dispatch,[#{execution_safety => replay_safe,
                      classified_by => registry,dispatch_count => 0,
@@ -284,7 +284,7 @@
                          <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAY51g3gABQYn6pE">>,
                      dispatch_limit => 3,candidate_admission_limit => 16,
                      dispatched_channels => [],extra_send => available},
-                   <<"a">>,http,17001,true],
+                   <<"a">>,http,17001,fallback_available],
                   {ok,{ok,#{execution_safety => replay_safe,
                             classified_by => registry,dispatch_count => 1,
                             candidate_admission_count => 0,
