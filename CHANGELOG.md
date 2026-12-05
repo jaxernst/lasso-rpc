@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Fixed
+
+- Local block continuity refuses a head above a fresh qualified reference's bound until a fresh observation from another upstream supports it. When blocks arrive in a burst, the first unsupported answer is refused and subsequent corroborated answers can be served. See [block regression protection](docs/BLOCK_CONTINUITY.md).
+
 ## [0.13.0] - 2026-12-04
 
 ### Changed

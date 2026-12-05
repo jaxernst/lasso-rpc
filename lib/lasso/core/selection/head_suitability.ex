@@ -32,6 +32,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   alias Lasso.BlockSync.{Observation, Registry}
   alias Lasso.Observations.{HeadCadence, HeadComparison, HeadSnapshot}
+  alias Lasso.Providers.{Catalog, InstanceId}
   alias Lasso.RPC.{ExecutionEnvelope, RoutingPlan}
 
   # Methods whose omitted block parameter clients resolve to the moving head.
@@ -208,6 +209,54 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   defp normalize_hash(hash) when is_binary(hash) and hash != "", do: String.downcase(hash)
   defp normalize_hash(_unknown), do: nil
+
+  @doc "Checks a local head against the captured reference and fresh independent reports."
+  @spec above_reference?(
+          HeadSnapshot.t(),
+          HeadComparison.Policy.t(),
+          non_neg_integer(),
+          integer(),
+          String.t()
+        ) :: boolean()
+  def above_reference?(snapshot, policy, height, observed_at_ms, instance) do
+    band = HeadComparison.agreement_blocks(policy)
+    cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
+
+    above? = fn reported_height, reported_at_ms ->
+      credit = HeadCadence.credit_blocks(cadence, max(observed_at_ms - reported_at_ms, 0))
+      height > reported_height + band + credit
+    end
+
+    above?.(snapshot.reference_height, snapshot.reference_observed_at_ms) and
+      not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?)
+  end
+
+  defp corroborated?(heads, observed_at_ms, instance, above?) do
+    endpoints = endpoints(instance)
+
+    reporters =
+      for {{^instance, _transport}, head} <- heads, into: MapSet.new([instance]), do: head.voter
+
+    Enum.any?(heads, fn {{candidate, _transport}, head} ->
+      observed_at_ms <= head.fresh_through_ms and
+        not above?.(head.height, head.observed_at_ms) and
+        candidate != instance and not MapSet.member?(reporters, head.voter) and
+        MapSet.disjoint?(endpoints, endpoints(candidate))
+    end)
+  end
+
+  defp endpoints(instance) do
+    case Catalog.get_instance(instance) do
+      {:ok, config} ->
+        for url <- [config.url, config.ws_url],
+            endpoint = InstanceId.optional_normalize_url(url),
+            into: MapSet.new(),
+            do: endpoint
+
+      {:error, :not_found} ->
+        MapSet.new()
+    end
+  end
 
   # The qualified reference's height and hash; a fresh route at that height on
   # another hash is on a branch the scope's majority does not report.

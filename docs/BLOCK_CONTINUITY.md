@@ -25,6 +25,15 @@ Retries and connection setup can add latency. Protected blocks must be within
 **60 seconds or four configured block intervals**, whichever is greater;
 protection does not promise the newest block or finality.
 
+A fresh qualified reference limits how far a local answer can advance. The
+limit includes the agreement band and the blocks the chain could have produced
+since the reference was observed. A block burst can still push a valid answer
+above that limit. Lasso refuses that answer with `head_above_reference` until a
+fresh report from an independent upstream supports it within the same band
+and elapsed-block allowance. HTTP and WebSocket reports can both corroborate
+an answer. An upstream cannot corroborate itself. Two different endpoint URLs
+on the same vendor cluster can still corroborate each other.
+
 ## Reading state
 
 Ordinary `latest` balance and contract calls remain unpinned. Explicit block

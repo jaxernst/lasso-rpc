@@ -34,10 +34,18 @@ defmodule Lasso.Observations.HeadSnapshot do
                 :reference_block_hash,
                 :latest_observed_at_ms,
                 :latest_observed_instance_id,
-                :latest_observed_transport
+                :latest_observed_transport,
+                route_heads: %{}
               ]
 
   @type qualification :: :qualified | :uncorroborated | :ambiguous | :unavailable
+
+  @type route_head :: %{
+          voter: String.t(),
+          height: non_neg_integer(),
+          observed_at_ms: integer(),
+          fresh_through_ms: integer()
+        }
 
   @type t :: %__MODULE__{
           chain_id: pos_integer(),
@@ -50,6 +58,7 @@ defmodule Lasso.Observations.HeadSnapshot do
           computed_at_ms: integer(),
           valid_through_ms: integer(),
           revision: non_neg_integer(),
+          route_heads: %{{String.t(), HeadObservation.transport()} => route_head()},
           supporting_instances: [String.t()],
           dissenting_instances: [String.t()],
           scope_id: tuple() | nil,
