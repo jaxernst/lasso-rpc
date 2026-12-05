@@ -150,6 +150,26 @@ defmodule LassoCore.RequestSurfaceTest do
              Request.step(state, {:activated, :ok, {:captured, :held}})
   end
 
+  test "a stale claim activation returns its ordinary reservation and keeps the extra send spent" do
+    budget = Budget.new(100, {:replay_safe, :registry}, :none, "stale")
+    {:ok, budget} = Budget.spend_extra_send(budget)
+    {:ok, budget, _} = Budget.reserve_dispatch(budget, "peer", :http, 1_000, :no_fallback)
+
+    request = %{
+      Request.new(budget, "eth_getBalance", :unpinned)
+      | awaiting: {:activate, 50_000},
+        hold: {:claim_audit, :pending}
+    }
+
+    assert {:await, request, [:abandon_receipt], :walk_on} =
+             Request.step(request, {:activated, {:stale, {"peer", :http}}})
+
+    assert request.budget.dispatch_count == 0
+    assert request.budget.dispatched_channels == []
+    assert request.budget.extra_send == :spent
+    assert request.hold == {:claim_audit, :pending}
+  end
+
   test "activating a claim peer keeps its original lease and marks the peer in flight" do
     state = %{request() | hold: {:claim_audit, :pending}, awaiting: {:activate, 1_000}}
 
