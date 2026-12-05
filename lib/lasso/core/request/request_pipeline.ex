@@ -201,11 +201,11 @@ defmodule Lasso.RPC.RequestPipeline do
     case Request.step(ctx.request, observation) do
       {:await, request, effects, query} ->
         walk = %{walk | ctx: %{ctx | request: request}}
-        query(query, if(effects == [], do: walk, else: effects(effects, walk)))
+        query(query, effects(effects, walk))
 
       {:done, effects, {request, result}} ->
         walk = %{walk | ctx: %{ctx | request: request}}
-        finish(result, if(effects == [], do: walk, else: effects(effects, walk)))
+        finish(result, effects(effects, walk))
     end
   end
 
