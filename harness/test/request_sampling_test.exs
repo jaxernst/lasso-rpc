@@ -8,7 +8,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, RequestProjection}
   alias Lasso.RPC.Response.{Capacity, Success}
 
   @moduletag :harness
@@ -163,12 +163,17 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert {:ok, "0x42"} = Success.decode_result(response)
       Capacity.release(response, :test_complete)
 
-      assert Enum.count(calls, &(&1 == :release)) == 1
+      assert [{:release, _, :claim_audit_succeeded}, :terminal_projection] =
+               Enum.filter(calls, &match_completion_call/1)
 
       assert ctx.claim_audit.status == :done
       assert is_nil(ctx.claim_audit.original_error)
     end)
   end
+
+  defp match_completion_call({:release, _, _}), do: true
+  defp match_completion_call(:terminal_projection), do: true
+  defp match_completion_call(_), do: false
 
   # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
   # before the claim audit mode is read, on a terminal failure as on a fallback.
@@ -253,6 +258,8 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       Code.ensure_loaded!(RequestPipeline)
       Code.ensure_loaded!(ClaimAudit)
       Code.ensure_loaded!(UpstreamAdmission)
+      Code.ensure_loaded!(RequestProjection)
+      1 = :trace.function(session, {RequestProjection, :record_and_enqueue, 7}, true, [])
       1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
       1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
@@ -277,6 +284,12 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
   defp collect_calls(calls \\ []) do
     receive do
+      {:trace, _pid, :call, {UpstreamAdmission, :release, [lease, reason]}} ->
+        collect_calls([{:release, lease, reason} | calls])
+
+      {:trace, _pid, :call, {RequestProjection, :record_and_enqueue, _args}} ->
+        collect_calls([:terminal_projection | calls])
+
       {:trace, _pid, :call, {_module, name, _args}} ->
         collect_calls([name | calls])
 
