@@ -116,6 +116,52 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
   def pause_census(_, _, _, _), do: :ok
 
+  test "exhaustion adopts the complete upstream method rejection and its provenance" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-adopt-first", "sampling-adopt-second"], [], fn [first, second],
+                                                                             tenant ->
+      expected = %{
+        "code" => -32_601,
+        "message" => "method not found on the first route",
+        "data" => %{"provider_detail" => "retained"}
+      }
+
+      Fleet.script(
+        first,
+        @method,
+        [],
+        {:error, -32_601, expected["message"], expected["data"]}
+      )
+
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, second.name)
+      breaker = Lasso.Core.Support.CircuitBreaker
+      :ok = :meck.new(breaker, [:passthrough, :no_link])
+
+      :ok =
+        :meck.expect(breaker, :admit, fn id, deadline ->
+          if id == {instance, :http},
+            do: {:error, :circuit_open},
+            else: :meck.passthrough([id, deadline])
+        end)
+
+      try do
+        assert {:error, error, ctx} =
+                 RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+
+        assert Jason.decode!(error.raw_response)["error"] == expected
+        assert %Lasso.RPC.AttemptTerminal.Response{} = ctx.public_response_attempt
+        assert ctx.public_response_attempt == ctx.terminal_attempt_fact
+        assert ctx.executed_channel.provider_id == first.name
+        assert ctx.effective_profile == tenant.profile
+        assert ctx.selected_provider == %{id: first.name, protocol: :http}
+        Capacity.release(error, :test_complete)
+      after
+        :meck.unload(breaker)
+      end
+    end)
+  end
+
   test "an owner failure checks the deadline after failed-attempt accounting" do
     put_env(:claim_audit_mode, :on)
     timeouts = Application.fetch_env!(:lasso, :method_timeouts)
