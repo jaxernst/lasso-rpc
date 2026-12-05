@@ -35,9 +35,10 @@ without an open channel can stop the lookahead. Deferred routes stay available
 for ordinary failover, under the same admission checks, deadline and dispatch
 budget.
 
-Reads that can return a valid answer without the block keep their order. A
-valid `null` block or empty logs answer can use the separate one-send
-missing-block recovery. An upstream error leaves that allowance available.
+HTTP batch items and reads that can return a valid answer without the block
+keep their order. A valid `null` block or empty logs answer can use the
+separate one-send missing-block recovery. An upstream error leaves that
+allowance available.
 
 ## Declared capabilities
 

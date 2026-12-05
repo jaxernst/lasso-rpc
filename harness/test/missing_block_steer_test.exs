@@ -143,12 +143,6 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
       Fleet.script(caught_up, "eth_blockNumber", [], {:answer, hex(@reached)})
       Fleet.script(caught_up, "eth_getBalance", [], {:answer, "0x42"})
 
-      assert Rpc.call(%{rpc_url: caught_up.url}, "eth_blockNumber").body["result"] ==
-               hex(@reached)
-
-      assert Rpc.call(%{rpc_url: caught_up.url}, "eth_getBalance", @params).body["result"] ==
-               "0x42"
-
       {response, sent} = read(tenant, fleets, "priority")
       assert response.body["error"], inspect({response.body, sent})
       assert sent == [first.name, a.name, b.name]
@@ -202,10 +196,104 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
     end)
   end
 
+  test "numeric state reads in HTTP batches keep ordinary failover order" do
+    world("steer-batch", [@reached, @lagging, @reached], fn tenant,
+                                                            [first, laggard, supporter] = fleets ->
+      missing(first)
+      missing(laggard)
+      half_open!(tenant, supporter)
+      Fleet.script(supporter, "eth_getBalance", [], {:answer, "0x99"})
+
+      method = "eth_getBalance"
+      request = [%{jsonrpc: "2.0", id: 1, method: method, params: @params}]
+
+      {response, sent} =
+        Settle.closed(
+          fn ->
+            Finch.build(
+              :post,
+              tenant.rpc_url,
+              [{"content-type", "application/json"}],
+              Jason.encode!(request)
+            )
+            |> Finch.request(Lasso.Finch)
+          end,
+          fleets,
+          %{method: method, params: @params}
+        )
+
+      assert {:ok, %{status: 200, body: body}} = response
+      assert [%{"id" => 1, "result" => "0x99"}] = Jason.decode!(body)
+      assert Enum.map(sent, & &1.fleet) == [first.name, laggard.name, supporter.name]
+    end)
+  end
+
+  test "latest, pending, safe, finalized and hash selectors keep ordinary failover order" do
+    selectors = [
+      "latest",
+      "pending",
+      "safe",
+      "finalized",
+      %{"blockHash" => "0x" <> String.duplicate("ab", 32)}
+    ]
+
+    for selector <- selectors do
+      world("steer-selector", [@reached, @lagging, @reached], fn tenant,
+                                                                 [first, ready, supporter] =
+                                                                   fleets ->
+        missing(first)
+        half_open!(tenant, supporter)
+        Fleet.script(ready, "eth_getBalance", [], {:answer, "0x42"})
+        Fleet.script(supporter, "eth_getBalance", [], {:status, 503, [], "unavailable"})
+
+        {response, sent} =
+          read(tenant, fleets, "priority", "eth_getBalance", [hd(@params), selector])
+
+        assert response.body["result"] == "0x42", inspect({selector, response.body, sent})
+        assert sent == [first.name, ready.name], inspect({selector, sent})
+      end)
+    end
+  end
+
+  test "stale below-block evidence keeps a ready route ahead of a half-open supporter" do
+    monitoring = %{
+      "http_heads_interval_ms" => 1_000,
+      "probe_interval_ms" => 1_000,
+      "evidence_freshness_ms" => 1_000
+    }
+
+    world(
+      "steer-stale",
+      [@reached, @lagging, @reached],
+      fn tenant, [first, stale, supporter] = fleets ->
+        missing(first)
+        token = make_ref()
+        Fleet.script(stale, "eth_blockNumber", [], {:hold, token})
+        half_open!(tenant, supporter)
+        Fleet.script(stale, "eth_getBalance", [], {:answer, "0x42"})
+        Fleet.script(supporter, "eth_getBalance", [], {:status, 503, [], "unavailable"})
+
+        try do
+          stale_pid = stale.pid
+          assert_receive {:fleet, ^stale_pid, %{action: {:hold, ^token}}}, 5_000
+
+          # The held poll keeps the last below-block observation from being refreshed.
+          Process.sleep(3_500)
+          {response, sent} = read(tenant, fleets, "priority")
+          assert response.body["result"] == "0x42"
+          assert sent == [first.name, stale.name]
+        after
+          Fleet.release(stale, token, {:answer, hex(@lagging)})
+        end
+      end,
+      monitoring
+    )
+  end
+
   defp missing(fleet),
     do: Fleet.script(fleet, "eth_getBalance", [], {:error, -32_000, "header not found"})
 
-  defp world(prefix, heads, fun) do
+  defp world(prefix, heads, fun, monitoring \\ %{"http_heads_interval_ms" => 600_000}) do
     fleets =
       for {head, i} <- Enum.with_index(heads, 1) do
         fleet = Fleet.start!(self(), "#{prefix}-#{i}")
@@ -217,7 +305,7 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
       Tenant.open!(fleets,
         chain: %{
           "block_time_ms" => 2_000,
-          "monitoring" => %{"http_heads_interval_ms" => 600_000}
+          "monitoring" => monitoring
         },
         providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
       )

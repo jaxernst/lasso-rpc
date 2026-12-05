@@ -1570,7 +1570,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp recovery_evidence(
          {:continue, _},
-         %{opts: %{request_origin: :client}, head_policy: nil, null_recovery: nil} = ctx,
+         %{
+           opts: %{request_origin: :client, batch_item?: false},
+           head_policy: nil,
+           null_recovery: nil
+         } = ctx,
          head,
          _channel
        )

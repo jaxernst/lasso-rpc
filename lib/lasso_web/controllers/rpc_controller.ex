@@ -383,7 +383,7 @@ defmodule LassoWeb.RPCController do
            chain: chain,
            deadline_us: started_at_us + opts.timeout_ms * 1_000,
            method: method,
-           opts: opts,
+           opts: %{opts | batch_item?: true},
            params: params
          })}
     end
