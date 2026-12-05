@@ -3,10 +3,10 @@ defmodule Lasso.BlockSync.ClientObservation do
   Bounded head evidence from actual client upstream attempts.
 
   Only head-reporting requests qualify. Extraction is opportunistic and never
-  changes the response or the accepted regression floor. On the request path one
-  registry read decides whether an answer is new evidence; scope references are
-  read and the observation published in an isolated, coalescing projection lane.
-  Oversized responses remain passthrough.
+  changes the response or the accepted regression floor. New eth_blockNumber
+  evidence is recorded for the answering route before the response returns.
+  Scope comparison and publication run in an isolated, coalescing projection
+  lane. Oversized responses remain passthrough.
   """
 
   alias Lasso.BlockSync.{Registry, Worker}
@@ -69,6 +69,8 @@ defmodule Lasso.BlockSync.ClientObservation do
          {:ok, %{"result" => result}} <- Jason.decode(bytes),
          {:ok, fields} <- head_fields(method, result),
          false <- recent != nil and fields.height <= recent.height do
+      record_route_head(method, identity, fields.height, observed_at_ms)
+
       ProjectionDispatcher.enqueue(
         @dispatcher,
         :head_observations,
@@ -88,6 +90,24 @@ defmodule Lasso.BlockSync.ClientObservation do
   end
 
   defp record(_identity, _method, _sent_at_ms, _result), do: :ok
+
+  # Missing-block recovery reads this row directly. It must be visible even
+  # when the projection lane has yet to refresh the head comparison.
+  defp record_route_head("eth_blockNumber", identity, height, observed_at_ms) do
+    if identity.profile in Catalog.get_instance_refs(identity.upstream_instance_id) do
+      Registry.put_route_observation(%HeadObservation{
+        chain_id: identity.chain_id,
+        instance_id: identity.upstream_instance_id,
+        transport: identity.transport,
+        height: height,
+        observed_at_ms: observed_at_ms,
+        origin_member_id: Topology.self_node_id(),
+        attributes: %{collection: :client}
+      })
+    end
+  end
+
+  defp record_route_head(_method, _identity, _height, _observed_at_ms), do: :ok
 
   defp head_fields("eth_blockNumber", value) when is_binary(value) do
     with {:ok, height} <- Quantity.decode(value), do: {:ok, %{height: height}}

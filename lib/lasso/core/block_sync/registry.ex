@@ -114,12 +114,7 @@ defmodule Lasso.BlockSync.Registry do
         @observation_retries
       )
 
-    store_newer_observation(
-      {:head_observation, chain_id, observation.instance_id, observation.transport},
-      observation,
-      @observation_retries
-    )
-
+    put_route_observation(observation)
     refresh_scope_cache(chain_id, observation.instance_id)
 
     if stored? do
@@ -130,6 +125,15 @@ defmodule Lasso.BlockSync.Registry do
     else
       :ignored
     end
+  end
+
+  @doc "Store route evidence without refreshing scope or consensus projections."
+  @spec put_route_observation(HeadObservation.t()) :: :ok
+  def put_route_observation(%HeadObservation{} = observation) do
+    key =
+      {:head_observation, observation.chain_id, observation.instance_id, observation.transport}
+
+    store_newer_observation(key, observation, @observation_retries)
   end
 
   @doc """
@@ -573,7 +577,7 @@ defmodule Lasso.BlockSync.Registry do
       [{^key, value} = current] ->
         {previous, cadence} = observation_and_cadence(value)
 
-        if previous.observed_at_ms <= observation.observed_at_ms do
+        if current_observation?(observation, previous) do
           updated = {key, {observation, sample_cadence(cadence, observation)}}
 
           case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
@@ -594,6 +598,16 @@ defmodule Lasso.BlockSync.Registry do
   end
 
   defp store_newer_observation(_key, _observation, 0), do: :ok
+
+  # A delayed client projection can share a millisecond with a later advance.
+  defp current_observation?(
+         %{observed_at_ms: time, attributes: %{collection: :client}, height: height},
+         %{observed_at_ms: time, attributes: %{collection: :client}, height: previous}
+       ),
+       do: height >= previous
+
+  defp current_observation?(observation, previous),
+    do: observation.observed_at_ms >= previous.observed_at_ms
 
   defp observation_and_cadence(%HeadObservation{} = observation),
     do: {observation, HeadCadence.empty()}

@@ -27,16 +27,43 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         height = advance(tenant, head, 2)
         params = [hex(height), false]
 
+        signals =
+          Enum.map(
+            [
+              [:lasso, :rpc, :null_recovery, :decision],
+              [:lasso, :rpc, :missing_block, :original],
+              [:lasso, :rpc, :missing_block, :missing],
+              [:lasso, :rpc, :missing_block, :final]
+            ],
+            &Settle.listen/1
+          )
+
         {response, sent} =
           Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
             method: "eth_getBlockByNumber",
             params: params
           })
 
-        assert {round, get_in(response.body, ["result", "number"])} == {round, hex(height)}
-        assert {round, Enum.map(sent, & &1.fleet)} == {round, [laggard.name, peer.name]}
+        actual = {get_in(response.body, ["result", "number"]), Enum.map(sent, & &1.fleet)}
+        expected = {hex(height), [laggard.name, peer.name]}
+
+        for signal <- signals, do: Settle.unlisten(signal)
+        events = Enum.flat_map(signals, &drain_events(&1.id, tenant.profile))
+
+        assert {round, actual} == {round, expected},
+               "round #{round}: expected #{inspect(expected)}, got #{inspect(actual)}; " <>
+                 "recovery events: #{inspect(events)}"
       end
     end)
+  end
+
+  defp drain_events(ref, profile) do
+    receive do
+      {:surface, ^ref, event, measurements, %{profile: ^profile} = metadata} ->
+        [{event, measurements, metadata} | drain_events(ref, profile)]
+    after
+      0 -> []
+    end
   end
 
   @tag feature: ["core-failover-9"]
