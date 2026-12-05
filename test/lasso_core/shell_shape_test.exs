@@ -46,11 +46,23 @@ defmodule LassoCore.ShellShapeTest do
             [
               {:case, _,
                {:call, _, {:remote, _, {:atom, _, LassoCore.Request}, {:atom, _, :step}}, _},
-               [await, done]}
+               [await, guarded, done]}
             ]} = walk
 
     assert {:clause, _, [{:tuple, _, [{:atom, _, :await}, _, await_effects, query]}], [],
             await_body} = await
+
+    assert {:clause, _,
+            [
+              {:tuple, _,
+               [
+                 {:atom, _, :done},
+                 {nil, _},
+                 {:tuple, _, [_, {:tuple, _, [{:atom, _, :finish_error}, choice]}]}
+               ]}
+            ], [], [{:tuple, _, [returned_choice, _ctx]}]} = guarded
+
+    assert variable(returned_choice) == variable(choice)
 
     assert {:clause, _,
             [{:tuple, _, [{:atom, _, :done}, done_effects, {:tuple, _, [_, result]}]}], [],

@@ -696,7 +696,8 @@ defmodule LassoCore.SecondShellTest do
   defp prepare({:stop, reason}), do: {:bounded, reason}
   defp prepare({:exhausted, choice, _adopt?}), do: {:exhaustion, choice}
 
-  defp prepare({:claim_denied, _denied}), do: :owner_error
+  defp prepare({:claim_denied, _denied}), do: {:guarded, :owner_error}
+  defp prepare({:follow, :method_unavailable}), do: {:guarded, :owner_error}
   defp prepare(:fallback_failed), do: :owner_error
   defp prepare({:follow, verdict}), do: Request.follow_error(verdict)
 
@@ -709,14 +710,53 @@ defmodule LassoCore.SecondShellTest do
   defp complete(shell, :settled_error, :ordinary), do: render_error(shell, shell.final)
 
   defp complete(shell, prepared, :claim) do
-    {shell, answer} = prepare_error(shell, prepared)
+    {shell, answer} = guarded_error(shell, prepared, :checked)
     {category, _reason} = error_facts(answer, shell.request.terminal_reason)
     observe(%{shell | final: answer}, {:finish, {:error, category}})
+  end
+
+  defp complete(shell, {:guarded, prepared}, :ordinary) do
+    {shell, answer} = guarded_error(shell, prepared, :checked)
+    render_error(shell, answer)
   end
 
   defp complete(shell, prepared, :ordinary) do
     {shell, answer} = prepare_error(shell, prepared)
     render_error(shell, answer)
+  end
+
+  defp guarded_error(shell, {:guarded, prepared}, guard),
+    do: guarded_error(shell, prepared, guard)
+
+  defp guarded_error(shell, prepared, guard) do
+    {shell, answer} = prepare_error(shell, prepared)
+    {category, _reason} = error_facts(answer, shell.request.terminal_reason)
+
+    {choice, request} =
+      case Request.error_openness(guard, shell.request.terminal_reason, category) do
+        :ask ->
+          observation = if caller_alive?(shell), do: {:waiting, shell.now_us}, else: :gone
+
+          {:done, [], {request, {:finish_error, choice}}} =
+            Request.step(shell.request, {:completion_guard, observation})
+
+          {choice, request}
+
+        choice ->
+          {choice, shell.request}
+      end
+
+    case choice do
+      :render ->
+        {%{shell | request: request}, answer}
+
+      {:close, :caller_abandoned} ->
+        {%{shell | request: %{request | terminal_reason: :caller_abandoned}},
+         {:closed, :caller_abandoned}}
+
+      {:close, :deadline_exhausted} ->
+        {%{shell | request: request}, {:bounded, :deadline_exhausted}}
+    end
   end
 
   defp prepare_error(shell, :owner_error) do

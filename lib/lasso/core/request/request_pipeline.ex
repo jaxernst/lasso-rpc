@@ -203,6 +203,9 @@ defmodule Lasso.RPC.RequestPipeline do
         walk = %{walk | ctx: %{ctx | request: request}}
         query(query, effects(effects, walk))
 
+      {:done, [], {request, {:finish_error, choice}}} ->
+        {choice, %{ctx | request: request}}
+
       {:done, effects, {request, result}} ->
         walk = %{walk | ctx: %{ctx | request: request}}
         finish(result, effects(effects, walk), :ordinary)
@@ -2019,10 +2022,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp finalize_error(jerr, ctx, caller_guard, settle) do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
-    openness =
+    {openness, ctx} =
       case Request.error_openness(guard_state, RequestContext.terminal_reason(ctx), jerr.category) do
-        :ask -> close(caller_and_deadline(ctx, caller_guard))
-        openness -> openness
+        :ask ->
+          observation = completion_guard(ctx, caller_guard)
+
+          walk({:completion_guard, observation}, %{ctx: ctx})
+
+        openness ->
+          {openness, ctx}
       end
 
     case openness do
@@ -2090,8 +2098,12 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp close(:ok), do: :render
-  defp close(closed), do: {:close, closed}
+  defp completion_guard(ctx, caller_guard) do
+    case caller_status(caller_guard) do
+      :gone -> :gone
+      :waiting -> {:waiting, RequestContext.since_start_us(ctx)}
+    end
+  end
 
   defp caller_and_deadline(ctx, caller_guard) do
     cond do

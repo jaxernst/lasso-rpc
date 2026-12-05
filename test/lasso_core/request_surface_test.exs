@@ -402,6 +402,26 @@ defmodule LassoCore.RequestSurfaceTest do
              )
   end
 
+  test "the completion guard chooses the prepared error, cancellation or deadline" do
+    state = %{request() | awaiting: :done}
+    deadline = state.budget.deadline_us
+
+    assert {:done, [], {^state, {:finish_error, :render}}} =
+             Request.step(state, {:completion_guard, {:waiting, deadline - 1}})
+
+    assert {:done, [],
+            {%{terminal_reason: :deadline_exhausted},
+             {:finish_error, {:close, :deadline_exhausted}}}} =
+             Request.step(state, {:completion_guard, {:waiting, deadline}})
+
+    claim = %{state | awaiting: {:finish_claim, :fallback_failed}, hold: {:claim_audit, :peer}}
+
+    assert {:done, [],
+            {%{terminal_reason: :caller_abandoned, hold: {:claim_audit, :peer}},
+             {:finish_error, {:close, :caller_abandoned}}}} =
+             Request.step(claim, {:completion_guard, :gone})
+  end
+
   test "a declined missing-block check releases the answer if its writer crosses the deadline" do
     state = %{request() | hold: :missing_block, awaiting: {:decline_missing, :no_fresh_evidence}}
 

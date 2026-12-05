@@ -416,6 +416,7 @@ defmodule LassoCore.Request do
           | :alternate_unavailable
           | {:finish, :success | {:error, atom() | nil}}
           | {:claim_cutoff, integer()}
+          | {:completion_guard, :gone | {:waiting, integer()}}
           | {:exhaustion_facts, error_facts()}
           | {:exhaustion_rendered, held_error()}
 
@@ -487,7 +488,8 @@ defmodule LassoCore.Request do
   @type result :: {t(), outcome()}
 
   @type outcome ::
-          :refuse_method
+          {:finish_error, :render | {:close, :caller_abandoned | :deadline_exhausted}}
+          | :refuse_method
           | :refuse_payload
           | {:refuse_pin, pin_refusal()}
           | :serve_local
@@ -937,6 +939,19 @@ defmodule LassoCore.Request do
 
   defp advance(request, {:missing_declined, closed}),
     do: done(request, {:stop, closed}, [{:release_answer, :qualified, closed}])
+
+  defp advance(request, {:completion_guard, :gone}),
+    do: guard_closed(request, :caller_abandoned)
+
+  defp advance(
+         %{budget: %{deadline_us: deadline}} = request,
+         {:completion_guard, {:waiting, now}}
+       )
+       when now >= deadline,
+       do: guard_closed(request, :deadline_exhausted)
+
+  defp advance(request, {:completion_guard, {:waiting, _now}}),
+    do: {:done, [], {request, {:finish_error, :render}}}
 
   defp advance(request, {:finish, :success}), do: settle(request, :claim_success, [])
 
@@ -1543,6 +1558,9 @@ defmodule LassoCore.Request do
   defp next(request, :caller_abandoned), do: done(request, {:stop, :caller_abandoned})
   defp next(request, :deadline_exhausted), do: bounded(request, :deadline_exhausted)
 
+  defp guard_closed(request, reason),
+    do: {:done, [], {%{request | terminal_reason: reason}, {:finish_error, {:close, reason}}}}
+
   @compile {:inline, answers?: 2}
   defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
 
@@ -1552,6 +1570,8 @@ defmodule LassoCore.Request do
   defp answers?(query, observation), do: accepts?(query, elem(observation, 0))
 
   # The observation tags that answer each query.
+  defp accepts?(:done, :completion_guard), do: true
+  defp accepts?({:finish_claim, _}, :completion_guard), do: true
   defp accepts?(:start, :method), do: true
   defp accepts?(:select, :selected), do: true
   defp accepts?(:capture_route, :route_captured), do: true
