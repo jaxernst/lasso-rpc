@@ -126,4 +126,28 @@ defmodule Lasso.BlockSync.ObservationTest do
     assert :ok = Registry.put_observation(rollback)
     assert {:ok, ^rollback} = Registry.get_observation(chain, "peer", :http)
   end
+
+  test "an early write leaves a full observation at the same height and time intact", %{
+    chain_id: chain
+  } do
+    early = %HeadObservation{
+      chain_id: chain,
+      instance_id: "peer",
+      transport: :http,
+      height: 102,
+      observed_at_ms: System.system_time(:millisecond),
+      attributes: %{collection: :client}
+    }
+
+    full = %{
+      early
+      | block_hash: "head-hash",
+        sample_interval_ms: 30_000,
+        attributes: %{stale_after_ms: 90_000}
+    }
+
+    assert :ok = Registry.put_observation(full)
+    assert :ok = Registry.put_route_observation(early)
+    assert {:ok, ^full} = Registry.get_observation(chain, "peer", :http)
+  end
 end

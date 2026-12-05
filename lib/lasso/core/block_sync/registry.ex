@@ -523,7 +523,7 @@ defmodule Lasso.BlockSync.Registry do
        when retries > 0 do
     case :ets.lookup(@table, key) do
       [{^key, {current_height, current_at_ms, _, _}} = current] ->
-        if current_observation?(observed_at_ms, height, current_at_ms, current_height) do
+        if current_observation?(observed_at_ms, height, current_at_ms, current_height, :full) do
           updated = {key, value}
 
           case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
@@ -583,7 +583,8 @@ defmodule Lasso.BlockSync.Registry do
              observation.observed_at_ms,
              observation.height,
              previous.observed_at_ms,
-             previous.height
+             previous.height,
+             publication
            ) do
           replacement = retain_references(publication, observation, previous)
           updated = {key, {replacement, sample_cadence(cadence, replacement)}}
@@ -607,7 +608,9 @@ defmodule Lasso.BlockSync.Registry do
 
   defp store_newer_observation(_key, _observation, _publication, 0), do: :ok
 
-  defp current_observation?(time, height, previous_time, previous_height),
+  defp current_observation?(time, height, time, height, :early), do: false
+
+  defp current_observation?(time, height, previous_time, previous_height, _publication),
     do: time > previous_time or (time == previous_time and height >= previous_height)
 
   defp retain_references(:early, observation, previous),
