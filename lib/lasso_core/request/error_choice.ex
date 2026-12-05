@@ -14,7 +14,7 @@ defmodule LassoCore.Request.ErrorChoice do
   - `{:replaced, made, answer}`: Lasso makes the error `made` and then answers with the choice
     `answer` instead, as a log read's range advice replaces any other error.
 
-  The rules read the request's errors, which the shell gathers once, and the shell renders a
+  The rules read the request's errors, which the request assembles, and the shell renders a
   choice's wording and bytes. Keys:
 
   - `:budget_only?`: every attempt was refused by an upstream request budget;
@@ -72,7 +72,7 @@ defmodule LassoCore.Request.ErrorChoice do
   end
 
   @doc "A log read's range advice replaces any other error the request ends with."
-  @spec advice(errors(), choice()) :: choice()
+  @spec advice(errors() | %{log_range_advice?: boolean()}, choice()) :: choice()
   def advice(_errors, {:replaced, _made, {:held, :log_range, _retry}} = choice), do: choice
 
   def advice(%{log_range_advice?: true}, choice),
@@ -149,6 +149,11 @@ defmodule LassoCore.Request.ErrorChoice do
       :lists.any(fn attempt -> not match?(%{category: :method_not_found}, attempt) end, attempts)
 
   def mixed_method_not_found?(_attempts, _category), do: false
+
+  @doc "Chooses a supplied error or the error from the owner's ending."
+  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
+  def owner_terminal(true, _unsafe, _ending), do: :given
+  def owner_terminal(false, unsafe, ending), do: owner_terminal(unsafe, ending)
 
   @doc """
   The error an attempt's own ending makes when nothing earlier chose one: an unsafe send of

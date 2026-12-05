@@ -630,6 +630,39 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     end)
   end
 
+  test "an exhausted fallback budget preserves the complete relay rejection" do
+    journey(fn tenant, [public, relay] = fleets ->
+      budget = %{"request_budget" => %{"requests_per_second" => 0.0833, "burst" => 1}}
+      Tenant.replace!(tenant, fleets, routed(relay, true, %{public.name => budget}))
+
+      Fleet.script(public, "eth_getBalance", [], {:answer, "0x42"})
+      assert Rpc.call(pinned(tenant, public), "eth_getBalance", @balance).body["result"] == "0x42"
+      Fleet.script(relay, @send, [], {:error, -32005, "relay quota", %{retry_after_ms: 1234}})
+      before = cursors(fleets)
+
+      response = Rpc.call(tenant, @send, [@raw], id: "relay-after-fallback-budget")
+
+      assert response.body["error"] == %{
+               "code" => -32005,
+               "message" => "relay quota",
+               "data" => %{
+                 "code" => "provider_error",
+                 "error_type" => "transaction_rejection",
+                 "next_action" => "It is safe to resend the same signed transaction.",
+                 "request_id" => "relay-after-fallback-budget",
+                 "retryable" => true,
+                 "retry_after_ms" => 1234,
+                 "route" => metadata(relay, true)
+               }
+             }
+
+      assert names(ledger(fleets, before, @send)) == [relay.name]
+
+      Tenant.replace!(tenant, fleets, routed(relay, true))
+      Fleet.script(public, "eth_getBalance", [], {:answer, "0x10"})
+    end)
+  end
+
   test "empty public selection preserves the relay rejection and read readiness" do
     journey(fn tenant, [public, relay] = fleets ->
       Tenant.replace!(tenant, fleets, routed(relay, true))
@@ -646,6 +679,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       try do
         Fleet.script(relay, @send, [], {:error, -32005, "relay quota", %{retry_after_ms: 1234}})
         response = submit(tenant, fleets)
+
         assert response.body["error"]["code"] == -32005
         assert response.body["error"]["message"] == "relay quota"
         assert response.body["error"]["data"]["retry_after_ms"] == 1234

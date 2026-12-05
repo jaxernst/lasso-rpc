@@ -8,13 +8,14 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
-  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, RequestProjection}
   alias Lasso.RPC.Response.{Capacity, Success}
 
   @moduletag :harness
   @moduletag feature: ["core-failover-3"]
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
+  @unavailable "vendor_method_unavailable"
   @census [:lasso, :rpc, :claim_audit, :census]
   @block "eth_getBlockByNumber"
   @latest ["latest", false]
@@ -68,6 +69,134 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
+  test "a guarded method rejection checks whether its caller closed during the census" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-census-guard"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+      handler = make_ref()
+
+      :ok =
+        :telemetry.attach(handler, @census, &__MODULE__.pause_census/4, {self(), tenant.profile})
+
+      try do
+        wire =
+          tenant.rpc_url
+          |> String.replace("http://", "ws://")
+          |> String.replace("/rpc/", "/ws/rpc/")
+          |> Rpc.wire!()
+
+        Rpc.send!(wire, @unavailable)
+        assert_receive {:census_paused, request}, 2_000
+        Rpc.close!(wire)
+        Process.sleep(100)
+        send(request, :resume_census)
+
+        {_, _, terminal} =
+          Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @unavailable))
+
+        assert terminal.diagnostic == :caller_abandoned
+      after
+        :telemetry.detach(handler)
+      end
+    end)
+  end
+
+  @doc false
+  def pause_census(_, _, %{profile: profile, method: @unavailable}, {observer, profile}) do
+    send(observer, {:census_paused, self()})
+
+    receive do
+      :resume_census -> :ok
+    after
+      2_000 -> :ok
+    end
+  end
+
+  def pause_census(_, _, _, _), do: :ok
+
+  test "exhaustion adopts the complete upstream method rejection and its provenance" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-adopt-first", "sampling-adopt-second"], [], fn [first, second],
+                                                                             tenant ->
+      expected = %{
+        "code" => -32_601,
+        "message" => "method not found on the first route",
+        "data" => %{"provider_detail" => "retained"}
+      }
+
+      Fleet.script(
+        first,
+        @method,
+        [],
+        {:error, -32_601, expected["message"], expected["data"]}
+      )
+
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, second.name)
+      breaker = Lasso.Core.Support.CircuitBreaker
+      :ok = :meck.new(breaker, [:passthrough, :no_link])
+
+      :ok =
+        :meck.expect(breaker, :admit, fn id, deadline ->
+          if id == {instance, :http},
+            do: {:error, :circuit_open},
+            else: :meck.passthrough([id, deadline])
+        end)
+
+      try do
+        assert {:error, error, ctx} =
+                 RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+
+        assert Jason.decode!(error.raw_response)["error"] == expected
+        assert %Lasso.RPC.AttemptTerminal.Response{} = ctx.public_response_attempt
+        assert ctx.public_response_attempt == ctx.terminal_attempt_fact
+        assert ctx.executed_channel.provider_id == first.name
+        assert ctx.effective_profile == tenant.profile
+        assert ctx.selected_provider == %{id: first.name, protocol: :http}
+        Capacity.release(error, :test_complete)
+      after
+        :meck.unload(breaker)
+      end
+    end)
+  end
+
+  test "an owner failure checks the deadline after failed-attempt accounting" do
+    put_env(:claim_audit_mode, :on)
+    timeouts = Application.fetch_env!(:lasso, :method_timeouts)
+    put_env(:method_timeouts, Map.put(timeouts, @unavailable, 600))
+
+    with_upstreams(["sampling-owner-guard"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      reply = with_delayed_accounting(tenant, fn -> Rpc.call(tenant, @unavailable, []) end)
+      assert_received :accounting_writer_entered
+      assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = reply.body
+    end)
+  end
+
+  defp with_delayed_accounting(tenant, fun) do
+    profile = tenant.profile
+    observer = self()
+    :ok = :meck.new(RequestContext, [:passthrough, :no_link])
+
+    :ok =
+      :meck.expect(RequestContext, :set_executed_channel, fn ctx, channel ->
+        if ctx.method == @unavailable and channel.profile == profile do
+          send(observer, :accounting_writer_entered)
+          Process.sleep(750)
+        end
+
+        :meck.passthrough([ctx, channel])
+      end)
+
+    try do
+      fun.()
+    after
+      :meck.unload(RequestContext)
+    end
+  end
+
   test "a settled claim audit drops the original error from the returned context" do
     put_env(:claim_audit_mode, :on)
 
@@ -84,12 +213,62 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert {:ok, "0x42"} = Success.decode_result(response)
       Capacity.release(response, :test_complete)
 
-      assert Enum.count(calls, &(&1 == :release)) == 1
+      assert [{:release, _, :claim_audit_succeeded}, :terminal_projection] =
+               Enum.filter(calls, &match_completion_call/1)
 
       assert ctx.claim_audit.status == :done
       assert is_nil(ctx.claim_audit.original_error)
     end)
   end
+
+  test "the adapter hands off the terminal error with its live lease" do
+    put_env(:claim_audit_mode, :off)
+
+    with_upstreams(["sampling-error-lease"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @method, [], {:error, -32_602, "invalid params"})
+
+      {result, calls} =
+        traced_calls(fn ->
+          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
+        end)
+
+      assert {:error, %{code: -32_602} = error, _ctx} = result
+      assert %UpstreamAdmission.Lease{} = token = Capacity.lease(error)
+
+      released = for {:release, lease, _reason} <- calls, do: lease
+      assert released == Enum.uniq(released)
+      refute token in released
+      Capacity.release(error, :test_complete)
+    end)
+  end
+
+  test "the adapter releases a deadline-replaced upstream error once" do
+    put_env(:claim_audit_mode, :on)
+
+    with_upstreams(["sampling-replaced-error"], [], fn [fleet], tenant ->
+      Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      opts = %{options(tenant) | timeout_ms: 600}
+
+      {result, calls} =
+        with_delayed_accounting(tenant, fn ->
+          traced_calls(fn ->
+            RequestPipeline.execute_via_channels(31_337, @unavailable, [], opts)
+          end)
+        end)
+
+      assert_received :accounting_writer_entered
+      assert {:error, %{data: %{reason: :deadline_exhausted}} = error, _ctx} = result
+      assert is_nil(Capacity.lease(error))
+      assert Enum.count(calls, &(&1 == :completion_guard)) == 1
+
+      assert [{:release, %UpstreamAdmission.Lease{}, :translated_or_replaced}] =
+               Enum.filter(calls, &match?({:release, _, _}, &1))
+    end)
+  end
+
+  defp match_completion_call({:release, _, _}), do: true
+  defp match_completion_call(:terminal_projection), do: true
+  defp match_completion_call(_), do: false
 
   # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
   # before the claim audit mode is read, on a terminal failure as on a fallback.
@@ -174,9 +353,12 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       Code.ensure_loaded!(RequestPipeline)
       Code.ensure_loaded!(ClaimAudit)
       Code.ensure_loaded!(UpstreamAdmission)
+      Code.ensure_loaded!(RequestProjection)
+      1 = :trace.function(session, {RequestProjection, :record_and_enqueue, 7}, true, [])
       1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
       1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+      1 = :trace.function(session, {RequestPipeline, :completion_guard, 2}, true, [:local])
 
       1 =
         :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_rest, :_], [], []}], [
@@ -198,8 +380,17 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
   defp collect_calls(calls \\ []) do
     receive do
-      {:trace, _pid, :call, {_module, name, _args}} -> collect_calls([name | calls])
-      {:report, observer} -> send(observer, {:calls, Enum.reverse(calls)})
+      {:trace, _pid, :call, {UpstreamAdmission, :release, [lease, reason]}} ->
+        collect_calls([{:release, lease, reason} | calls])
+
+      {:trace, _pid, :call, {RequestProjection, :record_and_enqueue, _args}} ->
+        collect_calls([:terminal_projection | calls])
+
+      {:trace, _pid, :call, {_module, name, _args}} ->
+        collect_calls([name | calls])
+
+      {:report, observer} ->
+        send(observer, {:calls, Enum.reverse(calls)})
     end
   end
 
