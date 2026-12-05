@@ -205,7 +205,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
       {:done, effects, {request, result}} ->
         walk = %{walk | ctx: %{ctx | request: request}}
-        finish(result, effects(effects, walk))
+        finish(result, effects(effects, walk), :ordinary)
     end
   end
 
@@ -486,6 +486,9 @@ defmodule Lasso.RPC.RequestPipeline do
   defp effect({:retire_error, action, reason}, %{ctx: ctx} = walk),
     do: %{walk | ctx: retire_error(ctx, action, reason)}
 
+  defp effect(:record_claim_peer, %{ctx: ctx, channel: channel} = walk),
+    do: %{walk | ctx: ClaimAudit.record_peer(ctx, channel)}
+
   defp effect(:note_failure, %{attempt: attempt, ctx: ctx} = walk) do
     {reason, _latency_ms} = owner_error(attempt.outcome)
     %{walk | ctx: note_failure(ctx, attempt.channel, attempt.outcome.fact, reason)}
@@ -539,15 +542,19 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # Commits the accounted attempt: the terminal attempt, a credential that answered when the
   # machine says so, and the claim census.
-  defp effect({:commit, credential}, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
-    ctx = commit_attempt_context(ctx, channel, attempt.outcome, attempt.projection)
-    :ok = observe_credential_success(credential, walk.identity)
-    :ok = ClaimAudit.census(attempt.outcome, ctx, channel)
-    %{walk | ctx: ctx}
-  end
+  defp effect({:commit, credential}, walk), do: commit_attempt(walk, credential, :ordinary)
+
+  defp effect({:commit_peer, credential}, walk), do: commit_attempt(walk, credential, :peer)
 
   defp effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
     do: %{walk | rest: order_siblings(rest, ctx)}
+
+  defp commit_attempt(%{attempt: attempt, channel: channel, ctx: ctx} = walk, credential, role) do
+    ctx = commit_attempt_context(ctx, channel, attempt.outcome, attempt.projection)
+    :ok = observe_credential_success(credential, walk.identity)
+    :ok = ClaimAudit.census(attempt.outcome, ctx, channel, role)
+    %{walk | ctx: ctx}
+  end
 
   defp query(:capture_route, %{ctx: ctx, guard: caller_guard} = walk) do
     ctx = capture_routing(ctx)
@@ -750,7 +757,6 @@ defmodule Lasso.RPC.RequestPipeline do
          :send,
          %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
        ) do
-    ctx = ClaimAudit.record_peer(ctx, channel)
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     walk = %{walk | ctx: ctx, attempt: new_attempt(outcome, channel, knowledge_dispatch)}
     walk(observe_attempt(outcome, channel, ctx), walk)
@@ -885,7 +891,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp query(:check_original_caller, %{guard: guard} = walk),
     do: walk({:original_held, caller_status(guard)}, walk)
 
-  defp query({:finish, outcome}, walk), do: finish(outcome, walk)
+  defp query({:finish_claim, outcome}, walk), do: finish(outcome, walk, :claim)
 
   defp query({:recover, _height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
     %{
@@ -921,7 +927,7 @@ defmodule Lasso.RPC.RequestPipeline do
     walk({:missing_declined, caller_and_deadline(ctx, caller_guard)}, walk)
   end
 
-  defp finish(:serve_local, %{ctx: ctx, local: result}) do
+  defp finish(:serve_local, %{ctx: ctx, local: result}, _instruction) do
     ctx =
       %{ctx | selection_reason: "served_locally"}
       |> RequestContext.add_upstream_latency(0)
@@ -930,41 +936,49 @@ defmodule Lasso.RPC.RequestPipeline do
     {:ok, result, ctx}
   end
 
-  defp finish(:return_local_error, %{ctx: ctx, local: error}), do: finalize_error(error, ctx)
+  defp finish(:return_local_error, %{ctx: ctx, local: error}, instruction),
+    do: finalize_error(error, ctx, instruction)
 
-  defp finish(:refuse_method, %{ctx: ctx}), do: finalize_error(product_policy_error(), ctx)
+  defp finish(:refuse_method, %{ctx: ctx}, instruction),
+    do: finalize_error(product_policy_error(), ctx, instruction)
 
-  defp finish(:refuse_payload, %{ctx: ctx, local: reason}),
-    do: finalize_prepare_error(reason, ctx)
+  defp finish(:refuse_payload, %{ctx: ctx, local: reason}, instruction),
+    do: finalize_prepare_error(reason, ctx, instruction)
 
-  defp finish({:refuse_pin, refusal}, %{ctx: ctx}),
-    do: finalize_error(pin_error(refusal, ctx, ctx.opts), ctx)
+  defp finish({:refuse_pin, refusal}, %{ctx: ctx}, instruction),
+    do: finalize_error(pin_error(refusal, ctx, ctx.opts), ctx, instruction)
 
-  defp finish(:no_channels, %{selection: candidates, source: {nil, remaining}} = walk) do
+  defp finish(
+         :no_channels,
+         %{selection: candidates, source: {nil, remaining}} = walk,
+         instruction
+       ) do
     handle_no_channels(
       walk.ctx,
       selection_exhaustion_reason(candidates),
-      exhausted_selection(remaining, candidates)
+      exhausted_selection(remaining, candidates),
+      instruction
     )
   end
 
-  defp finish({:selection_bounded, picked}, %{selection: candidates} = walk) do
+  defp finish({:selection_bounded, picked}, %{selection: candidates} = walk, instruction) do
     %{source: {_selected, remaining}, ctx: ctx} = walk
-    result = finalize_bounded_error(ctx, :deadline_exhausted)
+    result = finalize_bounded_error(ctx, :deadline_exhausted, instruction)
     log_selection_deadline(picked, result, ctx, exhausted_selection(remaining, candidates))
     result
   end
 
-  defp finish(:exhaust, %{ctx: ctx}), do: exhausted(ctx)
+  defp finish(:exhaust, %{ctx: ctx}, instruction), do: exhausted(ctx, instruction)
 
-  defp finish({:follow, verdict}, walk), do: follow_attempt(verdict, walk)
+  defp finish({:follow, verdict}, walk, instruction),
+    do: follow_attempt(verdict, walk, instruction)
 
-  defp finish({:claim_denied, denied}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp finish({:claim_denied, denied}, %{attempt: attempt, ctx: ctx} = walk, instruction) do
     :ok = ClaimAudit.decision(ctx, denied)
-    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, nil, walk.guard)
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, instruction, nil, walk.guard)
   end
 
-  defp finish(:serve_original, %{ctx: %{null_recovery: original} = ctx}) do
+  defp finish(:serve_original, %{ctx: %{null_recovery: original} = ctx}, _instruction) do
     %{original: %Success{} = response, original_channel: channel, original_fact: fact} = original
 
     ctx =
@@ -978,36 +992,46 @@ defmodule Lasso.RPC.RequestPipeline do
     {:ok, response, ctx}
   end
 
-  defp finish(:alternate_replaced, %{attempt: attempt, ctx: ctx}) do
+  defp finish(:alternate_replaced, %{attempt: attempt, ctx: ctx}, instruction) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
     :ok = NullRecovery.decision(ctx, :replaced)
-    handle_success(result, fact_latency_ms(fact), channel, ctx)
+    handle_success(result, fact_latency_ms(fact), channel, ctx, instruction)
   end
 
-  defp finish(:serve_success, %{attempt: attempt, ctx: ctx}) do
+  defp finish(:serve_success, %{attempt: attempt, ctx: ctx}, instruction) do
     %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel} = attempt
-    handle_success(result, fact_latency_ms(fact), channel, ctx)
+    handle_success(result, fact_latency_ms(fact), channel, ctx, instruction)
   end
 
-  defp finish(:claim_success, %{ctx: ctx, success: {result, io_ms, channel}}),
+  defp finish(:claim_success, %{ctx: ctx, success: {result, io_ms, channel}}, :ordinary),
     do: render_success(result, io_ms, channel, ctx)
 
-  defp finish(:claim_error, %{ctx: ctx, final_error: error}),
+  defp finish(:claim_error, %{ctx: ctx, final_error: error}, :ordinary),
     do: render_selected_error(error, ctx)
 
-  defp finish(:fallback_exhausted, %{attempt: attempt, ctx: ctx}) do
+  defp finish(:fallback_exhausted, %{attempt: attempt, ctx: ctx}, instruction) do
     ctx = last_deadline_as_timeout(ctx, attempt.outcome, attempt.channel)
-    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+    finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx), instruction)
   end
 
-  defp finish(:fallback_failed, %{attempt: attempt, ctx: ctx}),
-    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, ctx.log_range_error)
+  defp finish(:fallback_failed, %{attempt: attempt, ctx: ctx}, instruction),
+    do:
+      handle_owner_terminal(
+        attempt.outcome,
+        attempt.channel,
+        ctx,
+        instruction,
+        ctx.log_range_error
+      )
 
-  defp finish(:exhaust_dispatch, %{ctx: ctx}),
-    do: finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx))
+  defp finish(:exhaust_dispatch, %{ctx: ctx}, instruction),
+    do: finalize_profile_exhaustion(ctx, dispatch_exhaustion_error(ctx), instruction)
 
-  defp finish({:stop, :caller_abandoned}, %{ctx: ctx}), do: finalize_caller_abandoned(ctx)
-  defp finish({:stop, reason}, %{ctx: ctx}), do: finalize_bounded_error(ctx, reason)
+  defp finish({:stop, :caller_abandoned}, %{ctx: ctx}, instruction),
+    do: finalize_caller_abandoned(ctx, instruction)
+
+  defp finish({:stop, reason}, %{ctx: ctx}, instruction),
+    do: finalize_bounded_error(ctx, reason, instruction)
 
   defp exhausted_selection(%CandidateCursor{} = cursor, _candidates), do: cursor
   defp exhausted_selection(_remaining, candidates), do: candidates
@@ -1231,12 +1255,12 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp exhausted(ctx) do
+  defp exhausted(ctx, instruction) do
     log_exhaustion(ctx)
 
     {reason, jerr} = exhaustion_error(ctx)
 
-    finalize_profile_exhaustion(end_with(ctx, reason), jerr)
+    finalize_profile_exhaustion(end_with(ctx, reason), jerr, instruction)
   end
 
   defp exhaustion_error(ctx) do
@@ -1535,7 +1559,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # A send that may not run again ends indeterminate once its attempt may have
   # reached the upstream: a sync send that timed out, or any ambiguous failure of
   # a send classified only by its signed bytes.
-  defp follow_attempt(:indeterminate_send, %{attempt: attempt, ctx: ctx}) do
+  defp follow_attempt(:indeterminate_send, %{attempt: attempt, ctx: ctx}, instruction) do
     %{outcome: outcome, channel: channel} = attempt
 
     error =
@@ -1547,35 +1571,48 @@ defmodule Lasso.RPC.RequestPipeline do
         end
       )
 
-    handle_owner_terminal(outcome, channel, ctx, error)
+    handle_owner_terminal(outcome, channel, ctx, instruction, error)
   end
 
-  defp follow_attempt(:method_unavailable, %{attempt: attempt, ctx: ctx, guard: caller_guard}),
-    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, nil, caller_guard)
+  defp follow_attempt(
+         :method_unavailable,
+         %{attempt: attempt, ctx: ctx, guard: caller_guard},
+         instruction
+       ),
+       do:
+         handle_owner_terminal(
+           attempt.outcome,
+           attempt.channel,
+           ctx,
+           instruction,
+           nil,
+           caller_guard
+         )
 
-  defp follow_attempt(:success_rejected, %{attempt: attempt, ctx: ctx}) do
+  defp follow_attempt(:success_rejected, %{attempt: attempt, ctx: ctx}, instruction) do
     %{decision: {:error, error}} = attempt
-    finalize_error(error, ctx)
+    finalize_error(error, ctx, instruction)
   end
 
-  defp follow_attempt(:peer_policy_rejected, walk) do
+  defp follow_attempt(:peer_policy_rejected, walk, instruction) do
     {error, ctx} = policy_rejected(walk)
     :ok = ClaimAudit.decision(ctx, :peer_policy_rejected)
-    finalize_error(error, ctx)
+    finalize_error(error, ctx, instruction)
   end
 
-  defp follow_attempt(:peer_inconclusive, %{attempt: attempt, ctx: ctx}) do
+  defp follow_attempt(:peer_inconclusive, %{attempt: attempt, ctx: ctx}, instruction) do
     :ok = ClaimAudit.decision(ctx, :peer_inconclusive)
-    handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, instruction)
   end
 
-  defp follow_attempt(:range_terminal, %{attempt: attempt, ctx: ctx}) do
+  defp follow_attempt(:range_terminal, %{attempt: attempt, ctx: ctx}, instruction) do
     {:ok, :local, range_error} = attempt.translation
-    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, range_error)
+
+    handle_owner_terminal(attempt.outcome, attempt.channel, ctx, instruction, range_error)
   end
 
-  defp follow_attempt(:terminal, %{attempt: attempt, ctx: ctx}),
-    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
+  defp follow_attempt(:terminal, %{attempt: attempt, ctx: ctx}, instruction),
+    do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx, instruction)
 
   defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:retry, error}} = attempt
@@ -1632,6 +1669,7 @@ defmodule Lasso.RPC.RequestPipeline do
          outcome,
          channel,
          ctx,
+         instruction,
          terminal_error \\ nil,
          caller_guard \\ :unchecked
        ) do
@@ -1639,7 +1677,13 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = note_failure(ctx, channel, outcome.fact, reason)
     ctx = record_public_response_attempt(ctx, outcome.fact)
     ctx = RequestContext.set_executed_channel(ctx, channel)
-    finalize_error(terminal_error || owner_terminal_error(outcome, channel), ctx, caller_guard)
+
+    finalize_error(
+      terminal_error || owner_terminal_error(outcome, channel),
+      ctx,
+      instruction,
+      caller_guard
+    )
   end
 
   defp record_public_response_attempt(ctx, %AttemptTerminal.Response{} = fact),
@@ -1767,7 +1811,6 @@ defmodule Lasso.RPC.RequestPipeline do
   defp fact_certainty(%AttemptTerminal.InvalidResponse{}), do: :dispatched
   defp fact_certainty(%{dispatch_certainty: certainty}), do: certainty
 
-  @spec handle_success(any(), number(), Channel.t(), RequestContext.t()) :: result()
   defp cap_recovery_cursor(%CandidateCursor{deadline_us: cap} = cursor, deadline_us)
        when is_integer(cap),
        do: %{cursor | deadline_us: min(cap, deadline_us)}
@@ -1794,14 +1837,14 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp explain_alternate_failure(:unexplained, _ctx), do: :ok
 
-  defp handle_success(result, io_ms, channel, ctx) do
+  defp handle_success(result, io_ms, channel, ctx, instruction) do
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
 
-    case ctx.request.hold do
-      {:claim_audit, _} ->
+    case instruction do
+      :claim ->
         walk({:finish, :success}, %{ctx: ctx, success: {result, io_ms, channel}})
 
-      _ ->
+      :ordinary ->
         render_success(result, io_ms, channel, ctx)
     end
   end
@@ -1853,10 +1896,11 @@ defmodule Lasso.RPC.RequestPipeline do
   @spec handle_no_channels(
           RequestContext.t(),
           atom(),
-          selection_source()
+          selection_source(),
+          :ordinary | :claim
         ) ::
           result()
-  defp handle_no_channels(ctx, reason, candidates) do
+  defp handle_no_channels(ctx, reason, candidates, instruction) do
     {message, data} =
       reason
       |> ErrorChoice.no_candidates()
@@ -1877,7 +1921,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
     Exhaustion.record(ctx, candidates, reason)
 
-    finalize_profile_exhaustion(RequestContext.put_terminal_reason(ctx, :no_candidates), jerr)
+    finalize_profile_exhaustion(
+      RequestContext.put_terminal_reason(ctx, :no_candidates),
+      jerr,
+      instruction
+    )
   end
 
   defp no_candidates_message(:archive_required, ctx, _wait),
@@ -1913,7 +1961,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp end_with(ctx, reason),
     do: RequestContext.update_request(ctx, &Request.end_with(&1, reason))
 
-  defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error) do
+  defp finalize_profile_exhaustion(ctx, %JError{} = terminal_error, instruction) do
     ctx = end_with(ctx, :providers_exhausted)
 
     terminal_error =
@@ -1927,7 +1975,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     ctx = if adopt?, do: RequestContext.adopt_terminal_response(ctx), else: ctx
 
-    finalize_error(terminal_error, ctx)
+    finalize_error(terminal_error, ctx, instruction)
   end
 
   defp policy_dispatched_error(%{
@@ -1946,11 +1994,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp policy_dispatched_error(_ctx), do: nil
 
   defp retirement_inputs(%{last_attempt_error: %JError{} = error} = ctx) do
-    held =
-      case ctx.request.hold do
-        {:claim_audit, _} -> ClaimAudit.holds_original?(ctx, error)
-        _ -> false
-      end
+    held = ClaimAudit.holds_original?(ctx, error)
 
     route =
       if match?({:ok, _, %{route: %{}}}, ctx.routing_capture), do: :captured, else: :uncaptured
@@ -1971,11 +2015,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp retire_error(ctx, _action, _reason), do: ctx
 
-  @spec finalize_error(JError.t(), RequestContext.t()) :: result()
-  defp finalize_error(jerr, ctx, caller_guard \\ :unchecked) do
+  defp finalize_error(jerr, ctx, instruction, caller_guard \\ :unchecked) do
     caller_guard =
-      case {caller_guard, ctx.request.hold} do
-        {:unchecked, {:claim_audit, _}} -> ctx.claim_audit.caller_guard
+      case {caller_guard, instruction} do
+        {:unchecked, :claim} -> ctx.claim_audit.caller_guard
         {guard, _} -> guard
       end
 
@@ -1989,23 +2032,31 @@ defmodule Lasso.RPC.RequestPipeline do
 
     case openness do
       :render ->
-        finalize_selected_error(jerr, ctx)
+        finalize_selected_error(jerr, ctx, instruction)
 
       {:close, :caller_abandoned} ->
-        finalize_selected_error(caller_abandoned_error(), %{
-          RequestContext.put_terminal_reason(ctx, :caller_abandoned)
-          | public_response_attempt: nil
-        })
+        finalize_selected_error(
+          caller_abandoned_error(),
+          %{
+            RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+            | public_response_attempt: nil
+          },
+          instruction
+        )
 
       {:close, :deadline_exhausted} ->
-        finalize_selected_error(advised_error(ctx, {:bounded, :deadline_exhausted}, nil), %{
-          RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
-          | public_response_attempt: nil
-        })
+        finalize_selected_error(
+          advised_error(ctx, {:bounded, :deadline_exhausted}, nil),
+          %{
+            RequestContext.put_terminal_reason(ctx, :deadline_exhausted)
+            | public_response_attempt: nil
+          },
+          instruction
+        )
     end
   end
 
-  defp finalize_selected_error(jerr, %{request: %{hold: {:claim_audit, _}}} = ctx) do
+  defp finalize_selected_error(jerr, ctx, :claim) do
     {ctx, jerr} = claim_deadline(ctx, jerr)
 
     walk({:finish, {:error, jerr.category, RequestContext.terminal_reason(ctx)}}, %{
@@ -2014,7 +2065,7 @@ defmodule Lasso.RPC.RequestPipeline do
     })
   end
 
-  defp finalize_selected_error(jerr, ctx), do: render_selected_error(jerr, ctx)
+  defp finalize_selected_error(jerr, ctx, :ordinary), do: render_selected_error(jerr, ctx)
 
   defp claim_deadline(ctx, jerr) do
     if RequestContext.terminal_reason(ctx) != :caller_abandoned and
@@ -2053,10 +2104,11 @@ defmodule Lasso.RPC.RequestPipeline do
     {:error, jerr, ctx}
   end
 
-  defp finalize_caller_abandoned(ctx) do
+  defp finalize_caller_abandoned(ctx, instruction) do
     finalize_error(
       caller_abandoned_error(),
-      RequestContext.put_terminal_reason(ctx, :caller_abandoned)
+      RequestContext.put_terminal_reason(ctx, :caller_abandoned),
+      instruction
     )
   end
 
@@ -2089,14 +2141,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp caller_guard_options(%ExecutionScope.CallerGuard{} = caller_guard),
     do: [caller_guard: caller_guard]
 
-  defp finalize_bounded_error(ctx, reason) do
+  defp finalize_bounded_error(ctx, reason, instruction) do
     if is_nil(ctx.selected_provider) and is_nil(ctx.selection_start) do
       Exhaustion.log_failure(ctx, [], reason)
     end
 
     finalize_error(
       advised_error(ctx, {:bounded, reason}, nil),
-      RequestContext.put_terminal_reason(ctx, reason)
+      RequestContext.put_terminal_reason(ctx, reason),
+      instruction
     )
   end
 
@@ -2488,7 +2541,7 @@ defmodule Lasso.RPC.RequestPipeline do
     PreparedRequest.new(rpc_request, "lasso-" <> budget.execution_nonce)
   end
 
-  defp finalize_prepare_error(reason, ctx) do
+  defp finalize_prepare_error(reason, ctx, instruction) do
     error =
       JError.new(-32_602, "Invalid JSON-RPC request payload",
         category: :invalid_params,
@@ -2496,7 +2549,11 @@ defmodule Lasso.RPC.RequestPipeline do
         data: %{reason: inspect(reason, limit: 4, printable_limit: 256)}
       )
 
-    finalize_error(error, RequestContext.put_terminal_reason(ctx, :invalid_request))
+    finalize_error(
+      error,
+      RequestContext.put_terminal_reason(ctx, :invalid_request),
+      instruction
+    )
   end
 
   @spec get_provider_channels(String.t(), atom() | nil, integer(), term()) :: [Channel.t()]

@@ -5853,7 +5853,7 @@
          request_dispatch_certainty => not_dispatched,
          bypass_observed_limits => false,hold => {claim_audit,peer}},
        {settled,ordinary,none}],
-      {ok,{await,#{awaiting => {finish,{follow,peer_policy_rejected}},
+      {ok,{await,#{awaiting => {finish_claim,{follow,peer_policy_rejected}},
                    hold => {claim_audit,peer},
                    attempt =>
                        #{error => {typed,server_error,{some,-32000},none},
@@ -5902,7 +5902,7 @@
                    request_dispatch_certainty => not_dispatched,
                    bypass_observed_limits => false},
                  [{release_answer,attempt,head_policy_rejected}],
-                 {finish,{follow,peer_policy_rejected}}}}}.
+                 {finish_claim,{follow,peer_policy_rejected}}}}}.
 {step,[#{awaiting => check_missing,
          attempt =>
              #{error => {typed,server_error,{some,-32000},none},
@@ -5941,7 +5941,7 @@
          bypass_observed_limits => false,hold => {claim_audit,peer}},
        {settled,ordinary,none}],
       {ok,{await,
-            #{awaiting => {finish,{follow,peer_inconclusive}},
+            #{awaiting => {finish_claim,{follow,peer_inconclusive}},
               hold => {claim_audit,peer},
               attempt =>
                   #{error => {typed,server_error,{some,-32000},none},
@@ -5988,7 +5988,7 @@
               request_dispatch_certainty => not_dispatched,
               bypass_observed_limits => false},
             [],
-            {finish,{follow,peer_inconclusive}}}}}.
+            {finish_claim,{follow,peer_inconclusive}}}}}.
 {step,[#{awaiting => check_missing,
          attempt =>
              #{error => {typed,server_error,{some,-32000},none},

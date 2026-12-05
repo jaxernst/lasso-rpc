@@ -153,13 +153,53 @@ defmodule LassoCore.RequestSurfaceTest do
   test "activating a claim peer keeps its original lease and marks the peer in flight" do
     state = %{request() | hold: {:claim_audit, :pending}, awaiting: {:activate, 1_000}}
 
-    assert {:await, %{hold: {:claim_audit, :peer}}, [{:retire_error, :summarize, :retry_started}],
+    assert {:await, %{hold: {:claim_audit, :peer}},
+            [{:retire_error, :summarize, :retry_started}, :record_claim_peer],
             :send} =
              Request.step(state, {:activated, :ok, {:uncaptured, :held}})
   end
 
+  test "a recorded peer attempt carries its census role to the shell" do
+    attempt = %{
+      identity: %{instance_id: "peer", transport: :http},
+      ending: Ending.response(kind: :success),
+      certainty: :dispatched,
+      disposition: :continue,
+      rejection: :none,
+      details: :none,
+      answer: :other,
+      claim: {:unprepared, false},
+      budget_effect: :keep
+    }
+
+    state = %{request() | awaiting: {:report, :no_probe}, attempt: attempt}
+
+    report =
+      {:reported,
+       %{
+         disposition: :ok,
+         rejection: :none,
+         refused_vendor_groups: [],
+         historical: false,
+         details: :none,
+         answer: {:success, :other},
+         claim: {:unprepared, false},
+         refusal: :answered
+       }}
+
+    assert {:await, _, [{:commit_peer, :credential_answered}], :check_missing} =
+             Request.step(%{state | hold: {:claim_audit, :peer}}, report)
+
+    assert {:await, _, [{:commit, :credential_answered}], :check_missing} =
+             Request.step(state, report)
+  end
+
   test "claim settlement serves the peer, restores the original or serves a local error" do
-    state = %{request() | hold: {:claim_audit, :peer}, awaiting: {:finish, :fallback_failed}}
+    state = %{
+      request()
+      | hold: {:claim_audit, :peer},
+        awaiting: {:finish_claim, :fallback_failed}
+    }
 
     assert {:done,
             [

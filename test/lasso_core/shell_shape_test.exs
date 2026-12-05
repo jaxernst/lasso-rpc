@@ -27,7 +27,7 @@ defmodule LassoCore.ShellShapeTest do
     sites =
       for {:function, _, name, arity, _} = form <- forms,
           {:local, callee, callee_arity} <- calls(form),
-          {callee, callee_arity} in [query: 2, finish: 2, effect: 2, effects: 2],
+          {callee, callee_arity} in [query: 2, finish: 3, effect: 2, effects: 2],
           do: {{callee, callee_arity}, {name, arity}}
 
     assert Enum.sort(sites) == [
@@ -35,8 +35,8 @@ defmodule LassoCore.ShellShapeTest do
              {{:effects, 2}, {:effects, 2}},
              {{:effects, 2}, {:walk, 2}},
              {{:effects, 2}, {:walk, 2}},
-             {{:finish, 2}, {:query, 2}},
-             {{:finish, 2}, {:walk, 2}},
+             {{:finish, 3}, {:query, 2}},
+             {{:finish, 3}, {:walk, 2}},
              {{:query, 2}, {:walk, 2}}
            ]
 
@@ -59,7 +59,7 @@ defmodule LassoCore.ShellShapeTest do
     assert [{:local, :query, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
              calls_with_args(await_body)
 
-    assert [{:local, :finish, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
+    assert [{:local, :finish, 3, [_, _, {:atom, _, :ordinary}]}, {:local, :effects, 2, [_, _]}] =
              calls_with_args(done_body)
 
     assert action_variables(await_body) == [variable(query), variable(await_effects)]
@@ -67,7 +67,9 @@ defmodule LassoCore.ShellShapeTest do
   end
 
   defp action_variables(body) do
-    for {:local, _, 2, [argument, _]} <- calls_with_args(body), do: variable(argument)
+    for {:local, callee, _, [argument | _]} <- calls_with_args(body),
+        callee in [:effects, :finish, :query],
+        do: variable(argument)
   end
 
   defp variable({:var, _, name}), do: name

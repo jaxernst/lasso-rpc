@@ -427,7 +427,8 @@ defmodule LassoCore.SecondShellTest do
 
   defp effect(:note_failure, shell), do: failed(shell)
   defp effect({:alternate_failed, _explained}, shell), do: failed(shell)
-  defp effect({:commit, _credential}, shell), do: shell
+  defp effect({commit, _credential}, shell) when commit in [:commit, :commit_peer], do: shell
+  defp effect(:record_claim_peer, shell), do: shell
 
   defp effect({:release_answer, :held, reason}, %{claim: %{original: original}} = shell) do
     shell = release(shell, original, reason)
@@ -624,7 +625,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :claim_peer) do
     shell = failed(shell)
-    claim = %{original: shell.attempt, status: :peer}
+    claim = %{original: shell.attempt}
     next(%{shell | claim: claim, source: shell.rest, passed_over: []})
   end
 
@@ -653,7 +654,8 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, result) when result in [:alternate_replaced, :serve_success],
     do: serve(shell)
 
-  defp perform(shell, {:finish, result}), do: perform(shell, result)
+  defp perform(shell, {:finish_claim, result}),
+    do: perform(Map.put(shell, :finish_claim, true), result)
 
   defp perform(shell, :claim_success), do: finish(shell, answer_of(shell.attempt))
   defp perform(shell, :claim_error), do: render_error(shell, shell.final)
@@ -711,7 +713,7 @@ defmodule LassoCore.SecondShellTest do
     finalize_error(shell, {:error, shell.last_error})
   end
 
-  defp finalize_error(%{request: %{hold: {:claim_audit, _}}} = shell, answer) do
+  defp finalize_error(%{finish_claim: true} = shell, answer) do
     {category, reason} = error_facts(answer, shell.request.terminal_reason)
     observe(%{shell | final: answer}, {:finish, {:error, category, reason}})
   end
@@ -734,7 +736,7 @@ defmodule LassoCore.SecondShellTest do
     finish(shell, result)
   end
 
-  defp serve(%{request: %{hold: {:claim_audit, _}}} = shell),
+  defp serve(%{finish_claim: true} = shell),
     do: observe(shell, {:finish, :success})
 
   defp serve(shell), do: finish(shell, answer_of(shell.attempt))

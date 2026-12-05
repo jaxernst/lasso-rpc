@@ -424,6 +424,8 @@ defmodule LassoCore.Request do
           | {:retire_error, :summarize | :discard,
              :retry_started | :retry_dispatched | :null_recovery_discarded}
           | {:commit, :credential_answered | :no_credential_answer}
+          | {:commit_peer, :credential_answered | :no_credential_answer}
+          | :record_claim_peer
           | :order_rest
           | :note_failure
           | {:release_answer, :qualified | :attempt | :held, atom()}
@@ -467,7 +469,7 @@ defmodule LassoCore.Request do
           | :claim_peer
           | {:fallback, :plain | :range_limit | :capability_refusal}
           | :discard_passed_over
-          | {:finish, outcome()}
+          | {:finish_claim, outcome()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
           | {:decline_missing,
              :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
@@ -603,7 +605,7 @@ defmodule LassoCore.Request do
       )
 
   defp settle(%{hold: {:claim_audit, _phase}} = request, result, effects),
-    do: ask(request, {:finish, result}, effects)
+    do: ask(request, {:finish_claim, result}, effects)
 
   defp settle(%{hold: :null_recovery} = request, {:stop, :caller_abandoned} = result, effects),
     do: finish(request, result, effects ++ [{:release_answer, :held, :caller_abandoned}])
@@ -733,7 +735,12 @@ defmodule LassoCore.Request do
   end
 
   defp advance(%{hold: {:claim_audit, :pending}} = request, {:activated, :ok, retirement}),
-    do: dispatch(%{request | hold: {:claim_audit, :peer}}, retirement)
+    do:
+      ask(
+        %{request | hold: {:claim_audit, :peer}},
+        :send,
+        retire_error(request, retirement, :retry_started) ++ [:record_claim_peer]
+      )
 
   defp advance(request, {:activated, :ok, retirement}), do: dispatch(request, retirement)
 
@@ -1180,8 +1187,14 @@ defmodule LassoCore.Request do
         terminal_reason: nil
     }
 
-    ask(request, :check_missing, [{:commit, credential_answer(ending)}])
+    commit_attempt(request, credential_answer(ending))
   end
+
+  defp commit_attempt(%{hold: {:claim_audit, :peer}} = request, credential),
+    do: ask(request, :check_missing, [{:commit_peer, credential}])
+
+  defp commit_attempt(request, credential),
+    do: ask(request, :check_missing, [{:commit, credential}])
 
   defp spend(:release, budget, instance_id, transport),
     do: Budget.release_dispatch(budget, instance_id, transport)
@@ -1495,7 +1508,7 @@ defmodule LassoCore.Request do
     do: true
 
   defp accepts?(:find_peer, :peer), do: true
-  defp accepts?({:finish, _outcome}, :finish), do: true
+  defp accepts?({:finish_claim, _outcome}, :finish), do: true
   defp accepts?(:check_original_caller, :original_held), do: true
 
   defp accepts?(query, :next)

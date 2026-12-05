@@ -24,7 +24,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
     @enforce_keys [:original_error, :original_channel, :original_fact, :dispatch_limit]
     defstruct @enforce_keys ++
                 [
-                  status: :pending,
+                  status: nil,
                   outcome: nil,
                   original_vendor: nil,
                   vendor_relation: :unknown,
@@ -61,26 +61,18 @@ defmodule Lasso.Core.Support.ClaimAudit do
   end
 
   @doc "Records one canonical attempt, including denominators and shadow-only revert claims."
-  @spec census(map(), map(), map()) :: :ok
-  def census(outcome, ctx, channel) do
-    census_mode =
-      if match?(%State{status: :peer}, ctx.claim_audit), do: :on, else: mode(channel.profile)
-
-    case census_mode do
-      :off ->
-        :ok
-
-      mode ->
-        emit_census(outcome, ctx, channel, mode)
-        observe_peer(outcome, ctx)
-    end
-  end
-
-  defp observe_peer(outcome, %{claim_audit: %State{status: :peer}} = ctx) do
+  @spec census(map(), map(), map(), :ordinary | :peer) :: :ok
+  def census(outcome, ctx, channel, :peer) do
+    emit_census(outcome, ctx, channel, :on, :peer)
     decision(ctx, outcome.fact |> ExecutionEnding.from_fact() |> Claim.peer_result())
   end
 
-  defp observe_peer(_outcome, _ctx), do: :ok
+  def census(outcome, ctx, channel, :ordinary) do
+    case mode(channel.profile) do
+      :off -> :ok
+      mode -> emit_census(outcome, ctx, channel, mode, :ordinary)
+    end
+  end
 
   @doc """
   Retains the original claim for its peer. The request machine spends the shared extra-send
@@ -154,15 +146,13 @@ defmodule Lasso.Core.Support.ClaimAudit do
 
   @doc "Records peer attribution when its owned attempt starts; start/4 already spent the allowance."
   @spec record_peer(map(), map()) :: map()
-  def record_peer(%{claim_audit: %State{status: :pending} = state} = ctx, channel) do
+  def record_peer(%{claim_audit: %State{} = state} = ctx, channel) do
     peer_vendor = vendor_group(channel)
 
     relation = Claim.vendor_relation(option(state.original_vendor), option(peer_vendor))
 
-    %{ctx | claim_audit: %{state | status: :peer, vendor_relation: relation}}
+    %{ctx | claim_audit: %{state | vendor_relation: relation}}
   end
-
-  def record_peer(ctx, _channel), do: ctx
 
   @doc "Prevents retiring the authoritative original response before the audit concludes."
   @spec holds_original?(map(), term()) :: boolean()
@@ -230,7 +220,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
     })
   end
 
-  defp emit_census(outcome, ctx, channel, mode) do
+  defp emit_census(outcome, ctx, channel, mode, role) do
     error = error(outcome)
     ending = ExecutionEnding.from_fact(outcome.fact)
     resolution = if match?(%JError{}, error), do: error.resolution
@@ -254,8 +244,7 @@ defmodule Lasso.Core.Support.ClaimAudit do
         attempt_kind: Claim.attempt_kind(ending),
         vendor_relation:
           if(ctx.claim_audit, do: ctx.claim_audit.vendor_relation, else: :not_audit),
-        audit_role:
-          if(match?(%State{status: :peer}, ctx.claim_audit), do: :peer, else: :ordinary),
+        audit_role: role,
         consent_scope: consent_scope(channel.learning_subject)
       }
     )
