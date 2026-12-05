@@ -204,41 +204,50 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     assert_alternate_judged(:null, :alternate_null)
   end
 
-  for {alternate, decision} <- [
-        {:null, :alternate_null},
-        {:missing_block, :alternate_failed},
-        {:stale, :alternate_unavailable}
-      ] do
-    test "recovery ends after its #{alternate} alternate with a ready route left" do
-      world([:laggard, :peer, :peer], fn tenant, [laggard, peer, spare] = fleets, head ->
-        deferred!(tenant, fleets, laggard)
-        observed_by = System.monotonic_time(:millisecond)
-        credited!(tenant, fleets, laggard, @start + 2, observed_by)
-        height = advance(tenant, head, 2)
-        params = [hex(height), false]
-        pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> spare.name}
-        block_number = hex(height)
-        assert %{"result" => ^block_number} = Rpc.call(pinned, "eth_blockNumber").body
+  @tag feature: ["core-failover-9"]
+  test "recovery ends after its null alternate with a ready route left" do
+    assert_recovery_ends(:null, :alternate_null)
+  end
 
-        decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+  @tag feature: ["core-failover-9"]
+  test "recovery ends after its missing_block alternate with a ready route left" do
+    assert_recovery_ends(:missing_block, :alternate_failed)
+  end
 
-        with_alternate(tenant, peer, head, unquote(alternate), fn expected_sends ->
-          {response, sent} =
-            Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
-              method: "eth_getBlockByNumber",
-              params: params
-            })
+  @tag feature: ["core-failover-9"]
+  test "recovery ends after its stale alternate with a ready route left" do
+    assert_recovery_ends(:stale, :alternate_unavailable)
+  end
 
-          assert {Enum.map(sent, & &1.fleet), response.body["result"]} ==
-                   {[laggard.name | expected_sends], nil}
+  defp assert_recovery_ends(alternate, decision) do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, spare] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      observed_by = System.monotonic_time(:millisecond)
+      credited!(tenant, fleets, laggard, @start + 2, observed_by)
+      height = advance(tenant, head, 2)
+      params = [hex(height), false]
+      pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> spare.name}
+      block_number = hex(height)
+      assert %{"result" => ^block_number} = Rpc.call(pinned, "eth_blockNumber").body
 
-          for result <- [:proposed, unquote(decision)] do
-            assert {_, _, %{result: ^result}} =
-                     Settle.event(decisions, &(&1.profile == tenant.profile))
-          end
-        end)
+      decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+
+      with_alternate(tenant, peer, head, alternate, fn expected_sends ->
+        {response, sent} =
+          Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+            method: "eth_getBlockByNumber",
+            params: params
+          })
+
+        assert {Enum.map(sent, & &1.fleet), response.body["result"]} ==
+                 {[laggard.name | expected_sends], nil}
+
+        for result <- [:proposed, decision] do
+          assert {_, _, %{result: ^result}} =
+                   Settle.event(decisions, &(&1.profile == tenant.profile))
+        end
       end)
-    end
+    end)
   end
 
   defp with_alternate(_tenant, peer, head, :null, run) do

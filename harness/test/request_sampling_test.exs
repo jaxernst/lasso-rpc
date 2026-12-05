@@ -139,27 +139,35 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
-  for ingress <- [:http, :websocket] do
-    test "upstream invalid params is returned without failover over #{ingress}" do
-      with_upstreams(["invalid-params-first", "invalid-params-alternate"], [], fn
-        [first, alternate] = fleets, tenant ->
-          expected = %{"code" => -32_602, "message" => "invalid params"}
-          Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
-          Fleet.script(alternate, @method, [], {:answer, "0x42"})
+  @tag feature: ["core-failover-3"]
+  test "upstream invalid params is returned without failover over http" do
+    assert_invalid_params_without_failover(:http)
+  end
 
-          pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> alternate.name}
-          assert %{"result" => "0x42"} = Rpc.call(pinned, @method, @params).body
+  @tag feature: ["core-failover-3"]
+  test "upstream invalid params is returned without failover over websocket" do
+    assert_invalid_params_without_failover(:websocket)
+  end
 
-          {body, sends} =
-            Settle.closed(fn -> read_balance(tenant, unquote(ingress)) end, fleets, %{
-              method: @method,
-              params: @params
-            })
+  defp assert_invalid_params_without_failover(ingress) do
+    with_upstreams(["invalid-params-first", "invalid-params-alternate"], [], fn
+      [first, alternate] = fleets, tenant ->
+        expected = %{"code" => -32_602, "message" => "invalid params"}
+        Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
+        Fleet.script(alternate, @method, [], {:answer, "0x42"})
 
-          assert {Enum.map(sends, & &1.fleet), body["error"]} == {[first.name], expected}
-          refute Map.has_key?(body, "result")
-      end)
-    end
+        pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> alternate.name}
+        assert %{"result" => "0x42"} = Rpc.call(pinned, @method, @params).body
+
+        {body, sends} =
+          Settle.closed(fn -> read_balance(tenant, ingress) end, fleets, %{
+            method: @method,
+            params: @params
+          })
+
+        assert {Enum.map(sends, & &1.fleet), body["error"]} == {[first.name], expected}
+        refute Map.has_key?(body, "result")
+    end)
   end
 
   defp read_balance(tenant, :http) do
