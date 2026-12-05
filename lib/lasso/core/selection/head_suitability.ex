@@ -305,13 +305,17 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     reporters =
       for {{^instance, _transport}, head} <- heads, into: MapSet.new([instance]), do: head.voter
 
-    Enum.any?(heads, fn {{candidate, _transport}, head} ->
-      head.observed_at_ms <= observed_at_ms and observed_at_ms <= head.fresh_through_ms and
-        not above?.(head.height, head.observed_at_ms) and
-        candidate != instance and not MapSet.member?(reporters, head.voter) and
-        MapSet.disjoint?(endpoints, endpoints(candidate))
-    end)
+    not Enum.empty?(endpoints) and
+      Enum.any?(heads, fn {{candidate, _transport}, head} ->
+        head.observed_at_ms <= observed_at_ms and observed_at_ms <= head.fresh_through_ms and
+          not above?.(head.height, head.observed_at_ms) and
+          candidate != instance and not MapSet.member?(reporters, head.voter) and
+          independent_endpoints?(endpoints, endpoints(candidate))
+      end)
   end
+
+  defp independent_endpoints?(answering, candidate),
+    do: not Enum.empty?(candidate) and MapSet.disjoint?(answering, candidate)
 
   defp endpoints(instance) do
     case Catalog.get_instance(instance) do

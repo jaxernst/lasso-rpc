@@ -2,7 +2,7 @@ defmodule Lasso.Harness.HeadPolicyFloorCapTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Events.HeadObserved
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-head-policy-1"]
@@ -43,6 +43,57 @@ defmodule Lasso.Harness.HeadPolicyFloorCapTest do
       assert far_ahead > burst + band + credit
       observed!(runaway, far_ahead)
       assert read(tenant, runaway)["error"]["data"]["reason"] == "head_above_reference"
+    end)
+  end
+
+  test "a shared endpoint removed during dispatch cannot corroborate the answer" do
+    chain = %{"block_time_ms" => 250}
+
+    world(chain, fn tenant, [first, second, answering] = fleets ->
+      alias_route = %{answering | name: "burst-alias"}
+      providers = %{alias_route.name => %{"headers" => %{"x-fixture-alias" => "separate"}}}
+      Tenant.replace!(tenant, fleets ++ [alias_route], chain: chain, providers: providers)
+
+      for {fleet, height} <- [{first, 10_000}, {second, 10_000}, {alias_route, 11_000}] do
+        Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(height)})
+        assert read(tenant, fleet)["result"] == hex(height)
+        observed!(fleet, height)
+      end
+
+      chain = Map.put(chain, "head_policy", "local")
+      Tenant.replace!(tenant, fleets ++ [alias_route], chain: chain, providers: providers)
+      serve(first, 10_000)
+      assert read(tenant, first)["result"] == hex(10_000)
+
+      token = make_ref()
+      Fleet.script(answering, "eth_getBlockByNumber", [{:hold, token}])
+      pending = Task.async(fn -> read(tenant, answering) end)
+
+      try do
+        Settle.await("protected request sent before removing the alias", fn ->
+          if Enum.any?(Fleet.drain(answering), &(&1.action == {:hold, token})),
+            do: {:ok, :held}
+        end)
+
+        Tenant.replace!(tenant, fleets, chain: chain)
+
+        assert :ok = Fleet.release(answering, token, {:answer, header(11_000)})
+
+        assert %{
+                 "error" => %{
+                   "code" => -32_001,
+                   "data" => %{
+                     "reason" => "head_above_reference",
+                     "answered_height" => 11_000,
+                     "reference_height" => 10_000
+                   }
+                 }
+               } = Task.await(pending)
+
+        assert read(tenant, first)["result"] == hex(10_000)
+      after
+        if Process.alive?(pending.pid), do: Task.shutdown(pending, :brutal_kill)
+      end
     end)
   end
 
@@ -98,18 +149,16 @@ defmodule Lasso.Harness.HeadPolicyFloorCapTest do
   end
 
   defp serve(fleet, height) do
-    Fleet.script(
-      fleet,
-      "eth_getBlockByNumber",
-      [],
-      {:answer,
-       %{
-         "number" => hex(height),
-         "hash" => "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "0"),
-         "timestamp" => Fleet.block_timestamp(),
-         "transactions" => []
-       }}
-    )
+    Fleet.script(fleet, "eth_getBlockByNumber", [], {:answer, header(height)})
+  end
+
+  defp header(height) do
+    %{
+      "number" => hex(height),
+      "hash" => "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "0"),
+      "timestamp" => Fleet.block_timestamp(),
+      "transactions" => []
+    }
   end
 
   defp hex(height), do: "0x" <> Integer.to_string(height, 16)
