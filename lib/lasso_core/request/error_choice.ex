@@ -32,6 +32,7 @@ defmodule LassoCore.Request.ErrorChoice do
 
   @type category :: atom()
   @type held_source :: :head_policy | :last_attempt | :log_range | :given
+  @type observed_category :: {:some, category()} | :none
   @type choice ::
           {:held, held_source(), :as_is | :not_retriable}
           | {:bounded,
@@ -124,6 +125,64 @@ defmodule LassoCore.Request.ErrorChoice do
   end
 
   def method_rejection(_errors, _category), do: {:keep, false}
+
+  @doc "Orders the profile and final choices while preserving the preliminary render."
+  @spec finish_exhaustion(choice(), errors(), observed_category(), observed_category()) ::
+          {choice(), choice(), boolean()}
+  def finish_exhaustion(initial, errors, given, range) do
+    profile = profile_exhaustion(errors)
+
+    category =
+      choice_category(profile, errors, choice_category(initial, errors, given, range), range)
+
+    case method_rejection(errors, category) do
+      {:keep, adopt?} -> {profile, {:held, :given, :as_is}, adopt?}
+      {:answer, choice, adopt?} -> {profile, choice, adopt?}
+    end
+  end
+
+  defp choice_category({:held, :given, _retry}, _errors, given, _range), do: given
+
+  defp choice_category(
+         {:held, :head_policy, _retry},
+         %{head_policy_error: category},
+         _given,
+         _range
+       ),
+       do: category
+
+  defp choice_category(
+         {:held, :last_attempt, _retry},
+         %{last_attempt_error: category},
+         _given,
+         _range
+       ),
+       do: category
+
+  defp choice_category({:held, :log_range, _retry}, _errors, _given, range), do: range
+
+  defp choice_category({:replaced, _made, answer}, errors, given, range),
+    do: choice_category(answer, errors, given, range)
+
+  defp choice_category({:bounded, reason}, _errors, _given, _range),
+    do: {:some, Map.fetch!(@bounded, reason)}
+
+  defp choice_category(:budget_exhausted, _errors, _given, _range),
+    do: {:some, :local_capacity_rejection}
+
+  defp choice_category(
+         {:last_attempt_summary, _code, {:some, _} = category},
+         _errors,
+         _given,
+         _range
+       ),
+       do: category
+
+  defp choice_category({:last_attempt_summary, _code, :none}, _errors, _given, _range),
+    do: {:some, :provider_error}
+
+  defp choice_category({:no_upstream_completed, _reason}, _errors, _given, _range),
+    do: {:some, :provider_error}
 
   defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 

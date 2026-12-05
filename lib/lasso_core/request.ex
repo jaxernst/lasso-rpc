@@ -421,7 +421,6 @@ defmodule LassoCore.Request do
           | {:claim_cutoff, integer()}
           | {:completion_guard, :gone | {:waiting, integer()}}
           | {:exhaustion_facts, error_facts()}
-          | {:exhaustion_rendered, held_error()}
 
   @typedoc "Work the shell carries out before asking a question or finishing."
   @type effect ::
@@ -480,8 +479,6 @@ defmodule LassoCore.Request do
           | {:finish_claim, outcome()}
           | {:claim_cutoff, atom() | nil}
           | {:prepare_exhaustion, exhaustion_source()}
-          | {:render_exhaustion, ErrorChoice.choice() | :given, ErrorChoice.choice(),
-             ErrorChoice.errors()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
           | {:decline_missing,
              :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
@@ -498,7 +495,8 @@ defmodule LassoCore.Request do
           | :serve_local
           | :return_local_error
           | {:selection_bounded, :some | :none}
-          | {:exhausted, ErrorChoice.choice(), boolean()}
+          | {:exhausted, ErrorChoice.choice(), ErrorChoice.choice(), ErrorChoice.choice(),
+             boolean()}
           | {:follow, verdict()}
           | {:claim_denied,
              :dispatch_budget_denied | :deadline_denied | :no_peer | :extra_send_spent}
@@ -984,12 +982,13 @@ defmodule LassoCore.Request do
        do: settle(request, {:claim_error, Claim.settlement(reason, category)}, [])
 
   defp advance(%{awaiting: {:prepare_exhaustion, source}} = request, {:exhaustion_facts, facts}) do
+    %{given: given, range: range} = facts
     errors = errors(request, facts)
 
     {request, initial} =
       case source do
         :selection ->
-          {%{request | terminal_reason: :no_candidates}, :given}
+          {%{request | terminal_reason: :no_candidates}, {:held, :given, :as_is}}
 
         :candidates ->
           {reason, initial} = ErrorChoice.exhaustion(errors)
@@ -999,21 +998,10 @@ defmodule LassoCore.Request do
           {request, ErrorChoice.dispatch_exhaustion(errors)}
       end
 
-    request = end_with(request, :providers_exhausted)
-    ask(request, {:render_exhaustion, initial, ErrorChoice.profile_exhaustion(errors), errors})
-  end
+    {profile, choice, adopt?} =
+      ErrorChoice.finish_exhaustion(initial, errors, given, range_category(range))
 
-  defp advance(
-         %{awaiting: {:render_exhaustion, _initial, _profile, errors}} = request,
-         {:exhaustion_rendered, category}
-       ) do
-    {choice, adopt?} =
-      case ErrorChoice.method_rejection(errors, category) do
-        {:keep, adopt?} -> {{:held, :given, :as_is}, adopt?}
-        {:answer, choice, adopt?} -> {choice, adopt?}
-      end
-
-    done(request, {:exhausted, choice, adopt?})
+    done(request, {:exhausted, initial, profile, choice, adopt?})
   end
 
   defp advance(request, {:original_held, :waiting}), do: done(request, :serve_original)
@@ -1608,7 +1596,6 @@ defmodule LassoCore.Request do
   defp accepts?({:finish_claim, _outcome}, :finish), do: true
   defp accepts?({:claim_cutoff, _category}, :claim_cutoff), do: true
   defp accepts?({:prepare_exhaustion, _source}, :exhaustion_facts), do: true
-  defp accepts?({:render_exhaustion, _initial, _profile, _errors}, :exhaustion_rendered), do: true
   defp accepts?(:check_original_caller, :original_held), do: true
 
   defp accepts?(query, :next)
@@ -1690,8 +1677,9 @@ defmodule LassoCore.Request do
   @type held_error ::
           {:some, atom() | nil} | :none
 
-  @type range_error :: :none | :error | :typed
+  @type range_error :: :none | :error | {:typed, atom()}
   @type error_facts :: %{
+          given: held_error(),
           head: held_error(),
           last: held_error(),
           range: range_error(),
@@ -1702,7 +1690,10 @@ defmodule LassoCore.Request do
   @doc "Applies held range advice to the selected error."
   @spec error_advice(t(), range_error(), ErrorChoice.choice()) :: ErrorChoice.choice()
   def error_advice(%{log_read: log_read}, range, choice),
-    do: ErrorChoice.advice(%{log_range_advice?: log_read and range == :typed}, choice)
+    do: ErrorChoice.advice(%{log_range_advice?: log_read and match?({:typed, _}, range)}, choice)
+
+  defp range_category({:typed, category}), do: {:some, category}
+  defp range_category(_range), do: :none
 
   defp errors(
          %{
@@ -1725,7 +1716,7 @@ defmodule LassoCore.Request do
       head_policy_error: head,
       last_attempt_error: last,
       last_attempt: last_attempt(attempts),
-      log_range_advice?: log_read and range == :typed,
+      log_range_advice?: log_read and match?({:typed, _}, range),
       log_range_error?: range != :none,
       policy_dispatched?: policy_dispatched_error?(captured?, safety, last != :none),
       terminal_response?: terminal_response?,

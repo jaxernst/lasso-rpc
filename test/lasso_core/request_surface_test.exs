@@ -148,7 +148,7 @@ defmodule LassoCore.RequestSurfaceTest do
     assert {%{terminal_reason: :providers_exhausted}, ^summary, ^summary} =
              exhaustion(spent, facts, :candidates)
 
-    advice = %{facts | range: :typed}
+    advice = %{facts | range: {:typed, :invalid_params}}
     log_read = %{spent | log_read: true}
     replaced = {:replaced, summary, {:held, :log_range, :as_is}}
     assert {_, ^replaced, _} = exhaustion(log_read, advice, :dispatch)
@@ -158,8 +158,13 @@ defmodule LassoCore.RequestSurfaceTest do
     assert {_, {:last_attempt_summary, {:some, -32_007}, {:some, :timeout}}, _} =
              exhaustion(%{spent | attempted_channels: [prior]}, facts, :dispatch)
 
-    assert Request.error_advice(log_read, :typed, summary) == replaced
-    assert Request.error_advice(state, :typed, summary) == summary
+    assert {_, {:bounded, :dispatch_budget_exhausted}, _} = exhaustion(state, facts, :dispatch)
+
+    head = {:held, :head_policy, :as_is}
+    assert {_, ^head, _} = exhaustion(state, %{facts | head: {:some, :timeout}}, :candidates)
+
+    assert Request.error_advice(log_read, advice.range, summary) == replaced
+    assert Request.error_advice(state, advice.range, summary) == summary
     assert {_, _, {:held, :given, :as_is}} = exhaustion(state, facts, :candidates)
     assert {_, _, {:held, :log_range, :as_is}} = exhaustion(state, advice, :candidates)
   end
@@ -171,14 +176,18 @@ defmodule LassoCore.RequestSurfaceTest do
     facts = %{error_facts() | last: {:some, :method_not_found}, terminal_response?: true}
 
     state = %{state | terminal_reason: :routing_configuration_changed}
-    {%{terminal_reason: :no_candidates} = rendering, _, _} = exhaustion(state, facts, :selection)
-    {local, _, _} = exhaustion(state, %{facts | terminal_response?: false}, :selection)
+    given = {:held, :given, :as_is}
+    facts = %{facts | given: {:some, :provider_error}}
 
-    assert {:done, [], {_, {:exhausted, {:held, :last_attempt, :as_is}, true}}} =
-             Request.step(rendering, {:exhaustion_rendered, {:some, :provider_error}})
+    assert {%{terminal_reason: :no_candidates}, ^given, ^given, {:held, :last_attempt, :as_is},
+            true} =
+             exhaustion_result(state, facts, :selection)
 
-    assert {:done, [], {_, {:exhausted, {:held, :given, :as_is}, false}}} =
-             Request.step(local, {:exhaustion_rendered, {:some, :provider_error}})
+    assert {_, ^given, ^given, ^given, false} =
+             exhaustion_result(state, %{facts | terminal_response?: false}, :selection)
+
+    assert {_, ^given, ^given, ^given, false} =
+             exhaustion_result(state, %{facts | given: {:some, :invalid_params}}, :selection)
   end
 
   test "range precedence applies before considering a whole upstream method rejection" do
@@ -189,13 +198,17 @@ defmodule LassoCore.RequestSurfaceTest do
       error_facts()
       | last: {:some, :method_not_found},
         terminal_response?: true,
-        range: :typed
+        range: {:typed, :invalid_params}
     }
 
-    assert {rendering, :given, {:held, :log_range, :as_is}} = exhaustion(state, facts, :selection)
+    given = {:held, :given, :as_is}
+    facts = %{facts | given: {:some, :provider_error}}
 
-    assert {:done, [], {_, {:exhausted, {:held, :given, :as_is}, false}}} =
-             Request.step(rendering, {:exhaustion_rendered, {:some, :invalid_params}})
+    assert {_, ^given, {:held, :log_range, :as_is}, ^given, false} =
+             exhaustion_result(state, facts, :selection)
+
+    assert {_, ^given, {:held, :log_range, :as_is}, {:held, :last_attempt, :as_is}, true} =
+             exhaustion_result(state, %{facts | range: {:typed, :provider_error}}, :selection)
   end
 
   test "profile exhaustion preserves a captured transaction's dispatched error" do
@@ -480,16 +493,28 @@ defmodule LassoCore.RequestSurfaceTest do
   end
 
   defp exhaustion(request, facts, source) do
-    assert {:await, rendering, [], {:render_exhaustion, initial, profile, _errors}} =
+    {state, initial, profile, _choice, _adopt?} = exhaustion_result(request, facts, source)
+    {state, initial, profile}
+  end
+
+  defp exhaustion_result(request, facts, source) do
+    assert {:done, [], {state, {:exhausted, initial, profile, choice, adopt?}}} =
              Request.step(
                %{request | awaiting: {:prepare_exhaustion, source}},
                {:exhaustion_facts, facts}
              )
 
-    {rendering, initial, profile}
+    {state, initial, profile, choice, adopt?}
   end
 
   defp error_facts do
-    %{head: :none, last: :none, range: :none, captured?: false, terminal_response?: false}
+    %{
+      given: :none,
+      head: :none,
+      last: :none,
+      range: :none,
+      captured?: false,
+      terminal_response?: false
+    }
   end
 end

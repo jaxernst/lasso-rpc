@@ -650,6 +650,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, {:prepare_exhaustion, source}) do
     facts = %{
+      given: if(source == :selection, do: {:some, :provider_error}, else: :none),
       head: :none,
       last: if(shell.last_error, do: {:some, category(shell.last_error)}, else: :none),
       range: :none,
@@ -658,14 +659,7 @@ defmodule LassoCore.SecondShellTest do
     }
 
     given = if source == :selection, do: {:bounded, :no_channels}
-    observe(%{shell | final: given}, {:exhaustion_facts, facts})
-  end
-
-  defp perform(shell, {:render_exhaustion, initial, profile, _errors}) do
-    given = exhaustion_answer(initial, shell, shell.final)
-    answer = exhaustion_answer(profile, shell, given)
-    {category, _reason} = error_facts(answer, shell.request.terminal_reason)
-    observe(%{shell | final: answer}, {:exhaustion_rendered, {:some, category}})
+    observe(Map.put(shell, :given_error, given), {:exhaustion_facts, facts})
   end
 
   defp perform(shell, {:recover, _height, routes}) do
@@ -694,7 +688,9 @@ defmodule LassoCore.SecondShellTest do
   defp prepare({:selection_bounded, _}), do: {:bounded, :deadline_exhausted}
   defp prepare({:stop, :caller_abandoned}), do: {:closed, :caller_abandoned}
   defp prepare({:stop, reason}), do: {:bounded, reason}
-  defp prepare({:exhausted, choice, _adopt?}), do: {:exhaustion, choice}
+
+  defp prepare({:exhausted, initial, profile, choice, _adopt?}),
+    do: {:exhaustion, initial, profile, choice}
 
   defp prepare({:claim_denied, _denied}), do: {:guarded, :owner_error}
   defp prepare({:follow, :method_unavailable}), do: {:guarded, :owner_error}
@@ -769,14 +765,16 @@ defmodule LassoCore.SecondShellTest do
   defp prepare_error(shell, {:held, :last_attempt, _retry}),
     do: {shell, {:error, shell.last_error}}
 
-  defp prepare_error(shell, {:exhaustion, choice}),
-    do: {shell, exhaustion_answer(choice, shell, shell.final)}
+  defp prepare_error(shell, {:exhaustion, initial, profile, choice}) do
+    given = exhaustion_answer(initial, shell, shell.given_error)
+    error = exhaustion_answer(profile, shell, given)
+    {shell, exhaustion_answer(choice, shell, error)}
+  end
 
   defp prepare_error(shell, answer), do: {shell, answer}
 
   defp owner_answer(:from_reason, answer), do: {:error, answer}
 
-  defp exhaustion_answer(:given, _shell, given), do: given
   defp exhaustion_answer({:held, :given, _retry}, _shell, given), do: given
 
   defp exhaustion_answer({:replaced, _made, choice}, shell, given),

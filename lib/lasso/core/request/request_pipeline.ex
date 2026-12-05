@@ -904,13 +904,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp query({:prepare_exhaustion, source}, walk) do
     {ctx, given} = prepare_exhaustion(source, walk)
-    walk({:exhaustion_facts, error_facts(ctx)}, %{ctx: ctx, exhaustion_error: given})
-  end
-
-  defp query({:render_exhaustion, initial, profile, _facts}, %{ctx: ctx} = walk) do
-    given = render_error(initial, ctx, walk.exhaustion_error)
-    error = render_error(profile, ctx, given)
-    walk({:exhaustion_rendered, held_category(error)}, %{walk | exhaustion_error: error})
+    walk({:exhaustion_facts, error_facts(ctx, given)}, %{ctx: ctx, given_error: given})
   end
 
   defp query({:recover, _height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
@@ -1020,8 +1014,10 @@ defmodule Lasso.RPC.RequestPipeline do
      exhausted_selection(remaining, candidates)}
   end
 
-  defp prepare_answer({:exhausted, choice, adopt?}, %{ctx: ctx} = walk) do
-    error = render_error(choice, ctx, walk.exhaustion_error)
+  defp prepare_answer({:exhausted, initial, profile, choice, adopt?}, %{ctx: ctx} = walk) do
+    given = render_error(initial, ctx, walk.given_error)
+    error = render_error(profile, ctx, given)
+    error = render_error(choice, ctx, error)
     ctx = if adopt?, do: RequestContext.adopt_terminal_response(ctx), else: ctx
     prepared_error(error, ctx)
   end
@@ -2128,8 +2124,9 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp error_facts(ctx) do
+  defp error_facts(ctx, given) do
     %{
+      given: held_category(given),
       head: held_category(head_policy_error(ctx)),
       last: held_category(ctx.last_attempt_error),
       range: held_range(ctx),
@@ -2138,7 +2135,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  defp held_range(%{log_range_error: %JError{}}), do: :typed
+  defp held_range(%{log_range_error: %JError{category: category}}), do: {:typed, category}
   defp held_range(%{log_range_error: value}) when value not in [nil, false], do: :error
   defp held_range(_ctx), do: :none
 
@@ -2150,8 +2147,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp advised_error(ctx, choice, given),
     do: render_error(Request.error_advice(ctx.request, held_range(ctx), choice), ctx, given)
-
-  defp render_error(:given, _ctx, given), do: given
 
   defp render_error({:replaced, made, answer}, ctx, given) do
     render_error(made, ctx, given)
