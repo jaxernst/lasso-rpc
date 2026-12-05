@@ -75,7 +75,6 @@ defmodule Lasso.RPC.RequestContext do
           # An upstream's eth_getLogs range or result limit. Other upstreams may
           # accept the range, so it is returned only once none of them did.
           log_range_error: JError.t() | nil,
-          claim_audit: Lasso.Core.Support.ClaimAudit.State.t() | nil,
           shadow_predictions: map(),
           learning_decision: map() | nil,
           block_facts: LassoCore.Analysis.block_facts(),
@@ -187,7 +186,6 @@ defmodule Lasso.RPC.RequestContext do
             executed_channel: nil,
             last_attempt_error: nil,
             log_range_error: nil,
-            claim_audit: nil,
             shadow_predictions: %{},
             learning_decision: nil,
             request_facts: nil,

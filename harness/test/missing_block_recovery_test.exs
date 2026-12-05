@@ -1,6 +1,7 @@
 defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.RPC.AttemptProjection
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-failover-9"]
@@ -8,7 +9,6 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   @behind 9_950
   @start 10_000
   @rounds 10
-  @census [:lasso, :rpc, :claim_audit, :census]
 
   # On a 20 ms chain the band is 20 blocks, so the round keeps the laggard 50 blocks behind
   # out of head reads. Age credit lifts its observation past the blocks the client reads,
@@ -215,7 +215,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       alternate(peer, head, alternate)
 
       decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
-      slowed = slow_second_census(tenant)
+      slowed = slow_alternate_writer(tenant, peer.name)
 
       {response, sent} =
         Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
@@ -223,7 +223,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
           params: params
         })
 
-      assert_receive {:census_slowed, ^slowed}, 200
+      assert_receive {:alternate_writer_slowed, ^slowed}, 200
       assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
 
       assert number(response.body) == if(alternate == :block, do: hex(height))
@@ -235,33 +235,28 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   defp number(%{"result" => nil}), do: nil
   defp number(%{"result" => %{"number" => number}}), do: number
 
-  defp slow_second_census(tenant) do
-    put_env(:claim_audit_mode, :on)
+  defp slow_alternate_writer(tenant, provider) do
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     put_env(:method_timeouts, Map.put(timeouts, "eth_getBlockByNumber", 600))
-    handler = make_ref()
-    config = {self(), handler, tenant.profile, :counters.new(1, [])}
-    :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
-    on_exit(fn -> :telemetry.detach(handler) end)
-    handler
+    observer = self()
+    marker = make_ref()
+    profile = tenant.profile
+    :ok = :meck.new(AttemptProjection, [:passthrough, :no_link])
+    on_exit(fn -> :meck.unload(AttemptProjection) end)
+
+    :ok =
+      :meck.expect(AttemptProjection, :process, fn event, dispatcher, instance_id ->
+        if event.method == "eth_getBlockByNumber" and event.provider_id == provider and
+             event.fact.identity.profile == profile do
+          send(observer, {:alternate_writer_slowed, marker})
+          Process.sleep(750)
+        end
+
+        :meck.passthrough([event, dispatcher, instance_id])
+      end)
+
+    marker
   end
-
-  @doc false
-  def census(
-        _event,
-        _measurements,
-        %{profile: profile, method: "eth_getBlockByNumber"},
-        {observer, handler, profile, seen}
-      ) do
-    :counters.add(seen, 1, 1)
-
-    if :counters.get(seen, 1) == 2 do
-      send(observer, {:census_slowed, handler})
-      Process.sleep(750)
-    end
-  end
-
-  def census(_event, _measurements, _metadata, _config), do: :ok
 
   defp put_env(key, value) do
     previous = Application.fetch_env(:lasso, key)

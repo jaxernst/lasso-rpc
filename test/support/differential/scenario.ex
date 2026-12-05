@@ -4,9 +4,9 @@ defmodule Lasso.Test.Differential.Scenario do
   endpoints.
 
   One seed fixes everything: two to five fake upstreams, what each answers and when, the
-  request's method kind and deadline, how the client sends it, the chain's head policy, the
-  claim audit mode, and whether an observation writer is slowed. Slow answers either land
-  well inside their attempt or well past the whole request, so a scenario's outcome does not
+  request's method kind and deadline, how the client sends it, the chain's head policy, and
+  whether an observation writer is slowed. Slow answers either land well inside their attempt
+  or well past the whole request, so a scenario's outcome does not
   hinge on scheduler timing. A protected head request runs under the local head policy and
   meets fresh, stale and lower heads; a numeric block read follows the client's read of the
   head that names the block from one upstream, and meets others that answer it with null.
@@ -20,12 +20,7 @@ defmodule Lasso.Test.Differential.Scenario do
   its WebSocket on a read; reads send no later lookup, so the reconnect schedule decides
   nothing a scenario records.
 
-  The claim audit mode and method timeout a scenario sets are restored only once the server
-  has finished the client's request, which its terminal telemetry marks, so every decision
-  the request makes reads the scenario's settings. A scenario may instead restore the audit
-  mode on purpose before an abandoning client closes (`restore_audit: :before_close`), so
-  the request's handling of the closure reads the mode the test runs under; both orders are
-  pinned that way rather than left to the scheduler.
+  The method timeout a scenario sets is restored once the server has settled.
   """
 
   alias Lasso.Test.Differential.Recorder
@@ -41,12 +36,6 @@ defmodule Lasso.Test.Differential.Scenario do
   @reads [:read, :call, :logs, :unknown, :head, :recovery]
   @height 10_000
 
-  @slow_events [
-    [:lasso, :rpc, :claim_audit, :census],
-    [:lasso, :rpc, :claim_audit, :decision],
-    [:lasso, :rpc, :upstream_capacity]
-  ]
-
   def generate(seed) do
     :rand.seed(:exsss, {seed, 7, 11})
     kind = pick(@kinds)
@@ -60,8 +49,8 @@ defmodule Lasso.Test.Differential.Scenario do
       client: client,
       timeout_ms: timeout,
       head_policy: head_policy(kind),
-      claim_audit: pick([:off, :off, :on]),
-      slow_writer: pick([nil, nil, {pick(@slow_events), pick([50, timeout + 200])}]),
+      slow_writer:
+        pick([nil, nil, {[:lasso, :rpc, :upstream_capacity], pick([50, timeout + 200])}]),
       upstreams:
         for index <- 1..count do
           %{
@@ -185,8 +174,8 @@ defmodule Lasso.Test.Differential.Scenario do
         Enum.each(fleets, &Tenant.connected!(tenant, &1))
         told_head(scenario, tenant, fleets)
 
-        with_environment(scenario, method, tenant, fn restore_audit ->
-          send_request(scenario, tenant, hd(fleets), {method, params}, restore_audit)
+        with_environment(scenario, method, tenant, fn ->
+          send_request(scenario, tenant, hd(fleets), {method, params})
         end)
 
         await_releasers(releasers)
@@ -208,10 +197,10 @@ defmodule Lasso.Test.Differential.Scenario do
 
   defp told_head(_scenario, _tenant, _fleets), do: :ok
 
-  defp send_request(%{client: :http}, tenant, _first, {method, params}, _restore_audit),
+  defp send_request(%{client: :http}, tenant, _first, {method, params}),
     do: Rpc.call(Tenant.credentials(tenant), method, params)
 
-  defp send_request(%{client: :ws}, tenant, _first, {method, params}, _restore_audit) do
+  defp send_request(%{client: :ws}, tenant, _first, {method, params}) do
     wire = wire!(tenant)
 
     try do
@@ -222,7 +211,7 @@ defmodule Lasso.Test.Differential.Scenario do
     end
   end
 
-  defp send_request(%{client: :ws_abandoned} = scenario, tenant, first, request, restore_audit) do
+  defp send_request(%{client: :ws_abandoned}, tenant, first, request) do
     {method, params} = request
     wire = wire!(tenant)
     flush_arrivals()
@@ -235,7 +224,6 @@ defmodule Lasso.Test.Differential.Scenario do
       5_000 -> raise "the first upstream never received #{method}"
     end
 
-    if Map.get(scenario, :restore_audit) == :before_close, do: restore_audit.()
     Rpc.close!(wire)
     Recorder.received(1, :abandoned)
   end
@@ -317,15 +305,13 @@ defmodule Lasso.Test.Differential.Scenario do
   end
 
   defp with_environment(scenario, method, tenant, fun) do
-    claim_audit = Application.get_env(:lasso, :claim_audit_mode, :off)
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    Application.put_env(:lasso, :claim_audit_mode, scenario.claim_audit)
     Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, method, scenario.timeout_ms))
     handler = attach_slow_writer(scenario.slow_writer, tenant.profile)
     terminal = Settle.listen([:lasso, :rpc, :request, :terminal])
 
     try do
-      fun.(fn -> Application.put_env(:lasso, :claim_audit_mode, claim_audit) end)
+      fun.()
 
       Settle.event(
         terminal,
@@ -336,7 +322,6 @@ defmodule Lasso.Test.Differential.Scenario do
       Settle.unlisten(terminal)
       if handler, do: :telemetry.detach(handler)
       Application.put_env(:lasso, :method_timeouts, timeouts)
-      Application.put_env(:lasso, :claim_audit_mode, claim_audit)
     end
   end
 

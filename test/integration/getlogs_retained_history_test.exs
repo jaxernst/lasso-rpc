@@ -65,12 +65,9 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
         {"message only", nil},
         {"advice data", %{action: "reduce_block_range", reason: "log_range_too_large"}}
       ] do
-    test "HTTP normalizes provider-rule client refusal before claim audit with #{variant}", %{
+    test "HTTP normalizes provider-rule client refusal before failover with #{variant}", %{
       chain: chain
     } do
-      previous = Application.get_env(:lasso, :claim_audit_mode, :off)
-      Application.put_env(:lasso, :claim_audit_mode, :on)
-      on_exit(fn -> Application.put_env(:lasso, :claim_audit_mode, previous) end)
       observer = self()
 
       capabilities = %{
@@ -99,30 +96,33 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
     end
   end
 
-  test "HTTP preserves an unrelated request-fault claim after an inconclusive audit", %{
+  test "HTTP returns invalid params without checking a second route", %{
     chain: chain
   } do
-    previous = Application.get_env(:lasso, :claim_audit_mode, :off)
-    Application.put_env(:lasso, :claim_audit_mode, :on)
-    on_exit(fn -> Application.put_env(:lasso, :claim_audit_mode, previous) end)
     observer = self()
 
     setup_providers([
-      refusing_provider("claim_reader", 1, %{}, observer, JError.new(-32_602, "invalid params")),
       refusing_provider(
-        "peer_reader",
+        "refusing_reader",
+        1,
+        %{},
+        observer,
+        JError.new(-32_602, "invalid params")
+      ),
+      refusing_provider(
+        "other_reader",
         2,
         %{},
         observer,
-        JError.new(-32_000, "unclassified peer failure")
+        JError.new(-32_000, "internal error")
       )
     ])
 
     error = request(chain, %{fromBlock: "0x1", toBlock: "0x1"})["error"]
     assert error["code"] == -32_602
     assert error["message"] == "invalid params"
-    assert_receive {:refused, "claim_reader"}
-    assert_receive {:refused, "peer_reader"}
+    assert_receive {:refused, "refusing_reader"}
+    refute_received {:refused, "other_reader"}
   end
 
   test "HTTP preserves range advice when every provider refuses a two-block query", %{

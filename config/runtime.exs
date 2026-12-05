@@ -67,8 +67,6 @@ config :lasso,
        :provider_knowledge_effect_modes,
        Map.put(provider_knowledge_effect_modes, :quota_exhaustion, :off)
 
-config :lasso, :claim_audit_mode, :off
-
 otel_enabled =
   case System.get_env("LASSO_OTEL_ENABLED", "false") do
     value when value in ["true", "1"] -> true

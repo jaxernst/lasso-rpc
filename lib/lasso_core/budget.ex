@@ -90,12 +90,6 @@ defmodule LassoCore.Budget do
     %{budget | deadline_us: min(current, deadline_us)}
   end
 
-  @spec spend_extra_send(t()) :: {:ok, t()} | {:error, :extra_send_spent}
-  def spend_extra_send(%{extra_send: :available} = budget),
-    do: {:ok, %{budget | extra_send: :spent}}
-
-  def spend_extra_send(_budget), do: {:error, :extra_send_spent}
-
   @spec enter_fallback_phase(t()) :: t()
   def enter_fallback_phase(%{execution_safety: :replay_safe, dispatch_count: count} = budget) do
     limit = min(count + @max_replay_safe_dispatches, @max_candidate_admissions)

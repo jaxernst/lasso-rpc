@@ -7,7 +7,7 @@ defmodule LassoCore.SecondShellTest do
   second release of one lease fails the walk instead of disappearing.
 
   Named scenarios walk the paths the pipeline takes: a stale and a failed source before a
-  served answer, a claim audit that holds the original while a peer answers, a missing block
+  served answer, a missing block
   recovered from an alternate or returned when the alternate fails, and a deadline that closes
   the walk. Around the walk it drives the phases the pipeline runs before and after it: head
   admission's publication, the rank order of the fleet, transaction confirmation's lookups with
@@ -39,7 +39,6 @@ defmodule LassoCore.SecondShellTest do
     :report,
     :check_missing,
     :follow,
-    :claim_peer,
     :fallback,
     :fallback_end,
     :serve_success,
@@ -83,56 +82,6 @@ defmodule LassoCore.SecondShellTest do
 
       assert run.answer == {:error, "b"}
       assert disposed(run) == %{{"a", 1} => :retry_started}
-    end
-
-    test "a claim audit holds the original while a peer answers" do
-      run =
-        walk(
-          %{
-            "a" => upstream(answer: {:error, :invalid_params}, claim: :eligible_claim),
-            "b" => upstream(answer: :success)
-          },
-          claim_mode: :on
-        )
-
-      assert run.answer == {:ok, "b"}
-      assert disposed(run) == %{{"a", 1} => :claim_audit_succeeded}
-    end
-
-    test "a failed peer leaves the claim audit's original as the answer" do
-      run =
-        walk(
-          %{
-            "a" => upstream(answer: {:error, :invalid_params}, claim: :eligible_claim),
-            "b" => upstream(answer: {:error, :server_error})
-          },
-          claim_mode: :on
-        )
-
-      assert run.answer == {:error, "a"}
-      assert disposed(run) == %{{"b", 1} => :translated_or_replaced}
-      assert run.handed_off == [{"a", 1}]
-    end
-
-    test "a claim audit closed for its caller before a peer releases its original once" do
-      run =
-        walk(
-          %{
-            "a" =>
-              upstream(
-                answer: {:error, :invalid_params},
-                claim: :eligible_claim
-              ),
-            "b" => upstream(answer: :success)
-          },
-          claim_mode: :on,
-          caller: {:gone_at, 1}
-        )
-
-      assert run.answer == {:closed, :caller_abandoned}
-      assert run.sends == ["a"]
-      assert run.commands == [{:release, {"a", 1}, :claim_audit_local_terminal}]
-      assert run.handed_off == []
     end
 
     test "a missing block is replaced by an alternate that has it" do
@@ -314,13 +263,14 @@ defmodule LassoCore.SecondShellTest do
 
   defp name({:prepare_exhaustion, :fallback}), do: :fallback_end
   defp name({:restore_original, :alternate_null}), do: :alternate_null
+  defp name({:restore_original, :alternate_failed}), do: :alternate_failed
   defp name({:release_answer, :held, :caller_abandoned}), do: :abandon_original
 
   defp name(command) when is_tuple(command), do: elem(command, 0)
   defp name(command), do: command
 
   # The scripted fleet: each upstream's breaker, identity, parameter check, activation and
-  # answer, its learned refusal, claim assessment and fallback eligibility, and its head.
+  # answer, its learned refusal and fallback eligibility, and its head.
   defp upstream(fields) do
     Map.merge(
       %{
@@ -330,7 +280,6 @@ defmodule LassoCore.SecondShellTest do
         activation: :ok,
         answer: :success,
         refused?: false,
-        claim: :ineligible,
         fallback?: true,
         head: @height,
         head_decision: :ok,
@@ -351,14 +300,12 @@ defmodule LassoCore.SecondShellTest do
         {{<<?a + index - 1>>, upstream(fields)}, draw}
       end)
 
-    {claim_mode, draw} = pick(draw, [:on, :off])
-
     {caller, draw} =
       pick(draw, [:alive, :alive, :alive, {:gone_at, 0}, {:gone_at, 1}, {:gone_at, 2}])
 
     {timeout_ms, _draw} = pick(draw, [@timeout_ms, 30, 5])
 
-    {Map.new(upstreams), claim_mode: claim_mode, caller: caller, timeout_ms: timeout_ms}
+    {Map.new(upstreams), caller: caller, timeout_ms: timeout_ms}
   end
 
   defp upstream_draw(draw) do
@@ -383,7 +330,6 @@ defmodule LassoCore.SecondShellTest do
       ])
 
     {refused?, draw} = pick(draw, [false, false, false, true])
-    {claim, draw} = pick(draw, [:ineligible, :eligible_claim])
     {fallback?, draw} = pick(draw, [true, true, false])
     {head, draw} = pick(draw, [@height, @height, @height - 5, nil])
     {head_decision, draw} = pick(draw, [:ok, :ok, :ok, :error, :retry])
@@ -396,7 +342,6 @@ defmodule LassoCore.SecondShellTest do
        activation: activation,
        answer: answer,
        refused?: refused?,
-       claim: claim,
        fallback?: fallback?,
        head: head,
        head_decision: head_decision,
@@ -405,8 +350,7 @@ defmodule LassoCore.SecondShellTest do
   end
 
   # The walk. The shell keeps the fleet's order as the selection, the clock, the caller and
-  # what the request holds: the attempt's answer, the last error, the claim audit's original
-  # and the recovery's original.
+  # what the request holds: the attempt's answer, the last error and the recovery's original.
   defp walk(fleet, options \\ []) do
     timeout_ms = Keyword.get(options, :timeout_ms, @timeout_ms)
     budget = Budget.new(timeout_ms, {:replay_safe, :registry}, :none, "nonce")
@@ -419,7 +363,6 @@ defmodule LassoCore.SecondShellTest do
       finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
-      claim_mode: Keyword.get(options, :claim_mode, :off),
       source:
         Rank.by_priority(for {id, %{priority: priority}} <- fleet, do: {id, priority, :http}),
       channel: nil,
@@ -427,9 +370,7 @@ defmodule LassoCore.SecondShellTest do
       passed_over: [],
       attempt: nil,
       last_error: nil,
-      claim: nil,
       recovery: nil,
-      final: nil,
       sends: [],
       leases: [],
       commands: [],
@@ -454,7 +395,7 @@ defmodule LassoCore.SecondShellTest do
     do: perform(apply_effects(shell, request, effects, query), query)
 
   defp run(shell, {:done, effects, {request, result}}),
-    do: complete(apply_effects(shell, request, effects, result), prepare(result), :ordinary)
+    do: complete(apply_effects(shell, request, effects, result), prepare(result))
 
   defp apply_effects(shell, request, effects, action) do
     performed = [action | Enum.reverse(effects, shell.performed)]
@@ -469,14 +410,7 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp effect(:note_failure, shell), do: failed(shell)
-  defp effect({:alternate_failed, _explained}, shell), do: failed(shell)
-  defp effect({commit, _credential}, shell) when commit in [:commit, :commit_peer], do: shell
-  defp effect(:record_claim_peer, shell), do: shell
-
-  defp effect({:release_answer, :held, reason}, %{claim: %{original: original}} = shell) do
-    shell = release(shell, original, reason)
-    if shell.last_error == original, do: summarize(shell), else: shell
-  end
+  defp effect({:commit, _credential}, shell), do: shell
 
   defp effect({:release_answer, :held, reason}, shell),
     do: %{release(shell, shell.recovery, reason) | recovery: nil}
@@ -484,17 +418,7 @@ defmodule LassoCore.SecondShellTest do
   defp effect({:release_answer, source, reason}, shell) when source in [:qualified, :attempt],
     do: release(shell, shell.attempt, reason)
 
-  defp effect(:render_claim_deadline, shell),
-    do: %{shell | final: {:bounded, :deadline_exhausted}}
-
-  defp effect({:settle_claim, :inconclusive}, %{claim: %{original: original}} = shell),
-    do: %{shell | claim: nil, final: {:error, original}}
-
-  defp effect({:settle_claim, _outcome}, shell), do: %{shell | claim: nil}
-
-  defp effect({:retire_error, :summarize, _reason}, shell), do: summarize(shell)
-
-  defp effect({:retire_error, :discard, reason}, shell),
+  defp effect({:retire_error, reason}, shell),
     do: shell |> release(shell.last_error, reason) |> summarize()
 
   defp effect({:restore_original, _decision}, shell), do: shell
@@ -637,7 +561,6 @@ defmodule LassoCore.SecondShellTest do
          historical: false,
          details: error_details(shell),
          answer: answer_shape(shell.attempt.answer),
-         claim: {:prepared, false},
          refusal: :answered
        }}
     )
@@ -670,24 +593,8 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :check_caller),
     do: observe(shell, {:caller, caller_status(shell)})
 
-  defp perform(shell, :read_claim_mode),
-    do: observe(shell, {:claim_mode, shell.claim_mode})
-
-  defp perform(shell, {:read_clock, purpose}),
-    do: observe(shell, {:clock, purpose, shell.now_us})
-
-  defp perform(shell, :find_peer) do
-    case shell.rest do
-      [_peer | _remaining] -> observe(shell, {:peer, :some})
-      [] -> observe(shell, {:peer, :none})
-    end
-  end
-
-  defp perform(shell, :claim_peer) do
-    shell = failed(shell)
-    claim = %{original: shell.attempt}
-    next(%{shell | claim: claim, source: shell.rest, passed_over: []})
-  end
+  defp perform(shell, :read_recovery_clock),
+    do: observe(shell, {:recovery_clock, shell.now_us})
 
   defp perform(shell, {:fallback, _kind}) do
     case shell.rest do
@@ -700,12 +607,6 @@ defmodule LassoCore.SecondShellTest do
 
   defp perform(shell, :check_original_caller),
     do: observe(shell, {:original_held, caller_status(shell)})
-
-  defp perform(shell, {:finish_claim, result}),
-    do: complete(shell, prepare(result), :claim)
-
-  defp perform(shell, {:claim_cutoff, _category}),
-    do: observe(shell, {:claim_cutoff, shell.now_us})
 
   defp perform(shell, {:prepare_exhaustion, source}) do
     facts = %{
@@ -740,9 +641,7 @@ defmodule LassoCore.SecondShellTest do
     do: next(%{shell | source: shell.rest, passed_over: []})
 
   defp prepare(result) when result in [:alternate_replaced, :serve_success], do: :serve
-  defp prepare(:claim_success), do: :serve
   defp prepare(:serve_original), do: :serve_original
-  defp prepare(:claim_error), do: :settled_error
 
   defp prepare({:selection_bounded, _}), do: {:bounded, :deadline_exhausted}
   defp prepare({:stop, :caller_abandoned}), do: {:closed, :caller_abandoned}
@@ -751,37 +650,24 @@ defmodule LassoCore.SecondShellTest do
   defp prepare({:exhausted, initial, profile, choice, _adopt?}),
     do: {:exhaustion, initial, profile, choice}
 
-  defp prepare({:claim_denied, _denied}), do: {:guarded, :owner_error}
   defp prepare({:follow, :method_unavailable}), do: {:guarded, :owner_error}
   defp prepare(:fallback_failed), do: :owner_error
   defp prepare({:follow, verdict}), do: Request.follow_error(verdict)
 
-  defp complete(shell, :serve, :claim), do: observe(shell, {:finish, :success})
-  defp complete(shell, :serve, :ordinary), do: finish(shell, answer_of(shell.attempt))
+  defp complete(shell, :serve), do: finish(shell, answer_of(shell.attempt))
 
-  defp complete(shell, :serve_original, :ordinary),
+  defp complete(shell, :serve_original),
     do: finish(%{shell | recovery: nil}, answer_of(shell.recovery))
 
-  defp complete(shell, :settled_error, :ordinary), do: render_error(shell, shell.final)
-
-  defp complete(shell, prepared, :claim) do
-    {shell, answer} = guarded_error(shell, prepared, :checked)
-    {category, _reason} = error_facts(answer, shell.request.terminal_reason)
-    observe(%{shell | final: answer}, {:finish, {:error, category}})
-  end
-
-  defp complete(shell, {:guarded, prepared}, :ordinary) do
+  defp complete(shell, {:guarded, prepared}) do
     {shell, answer} = guarded_error(shell, prepared, :checked)
     render_error(shell, answer)
   end
 
-  defp complete(shell, prepared, :ordinary) do
+  defp complete(shell, prepared) do
     {shell, answer} = prepare_error(shell, prepared)
     render_error(shell, answer)
   end
-
-  defp guarded_error(shell, {:guarded, prepared}, guard),
-    do: guarded_error(shell, prepared, guard)
 
   defp guarded_error(shell, prepared, guard) do
     {shell, answer} = prepare_error(shell, prepared)
@@ -885,10 +771,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp retirement_inputs(%{last_error: nil}), do: :none
 
-  defp retirement_inputs(%{claim: %{original: error}, last_error: error}),
-    do: {:uncaptured, :held}
-
-  defp retirement_inputs(_), do: {:uncaptured, :unheld}
+  defp retirement_inputs(_), do: :uncaptured
 
   defp release(shell, nil, _reason), do: shell
 
@@ -975,15 +858,8 @@ defmodule LassoCore.SecondShellTest do
   defp certainty(:timeout), do: :indeterminate
   defp certainty(_answer), do: :dispatched
 
-  defp error_details(%{attempt: %{answer: {:error, category}} = attempt} = shell) do
-    resolution =
-      case upstream_of(shell, attempt).claim do
-        :eligible_claim -> %{baseline_path: :message, category: :invalid_params}
-        :ineligible -> nil
-      end
-
-    %{category: category, resolution: resolution}
-  end
+  defp error_details(%{attempt: %{answer: {:error, category}}}),
+    do: %{category: category, resolution: nil}
 
   defp error_details(_shell), do: :none
 
