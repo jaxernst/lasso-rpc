@@ -259,6 +259,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert_received :accounting_writer_entered
       assert {:error, %{data: %{reason: :deadline_exhausted}} = error, _ctx} = result
       assert is_nil(Capacity.lease(error))
+      assert Enum.count(calls, &(&1 == :completion_guard)) == 1
 
       assert [{:release, %UpstreamAdmission.Lease{}, :translated_or_replaced}] =
                Enum.filter(calls, &match?({:release, _, _}, &1))
@@ -357,6 +358,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
       1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+      1 = :trace.function(session, {RequestPipeline, :completion_guard, 2}, true, [:local])
 
       1 =
         :trace.function(session, {RequestPipeline, :effect, 2}, [{[:order_rest, :_], [], []}], [
