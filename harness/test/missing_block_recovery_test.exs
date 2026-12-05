@@ -69,6 +69,56 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
+  test "a missing-block decline still checks the deadline after its decision writer" do
+    method = "eth_getBlockByNumber"
+
+    put_env(
+      :method_timeouts,
+      Map.put(Application.fetch_env!(:lasso, :method_timeouts), method, 600)
+    )
+
+    fleet = Fleet.start!(self(), "missing-block-declined")
+
+    try do
+      tenant = Tenant.open!([fleet], chain: %{"head_policy" => "off"})
+
+      try do
+        Fleet.script(fleet, method, [], {:answer, nil})
+        handler = make_ref()
+
+        :ok =
+          :telemetry.attach(
+            handler,
+            [:lasso, :rpc, :null_recovery, :decision],
+            &__MODULE__.slow_decline/4,
+            {self(), tenant.profile}
+          )
+
+        try do
+          reply = Rpc.call(tenant, method, ["0x2710", false])
+          assert_received :decline_writer_entered
+
+          assert %{"error" => %{"code" => -32_000, "data" => %{"reason" => "deadline_exhausted"}}} =
+                   reply.body
+        after
+          :telemetry.detach(handler)
+        end
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Fleet.stop(fleet)
+    end
+  end
+
+  @doc false
+  def slow_decline(_, _, %{profile: profile, result: :no_fresh_evidence}, {observer, profile}) do
+    send(observer, :decline_writer_entered)
+    Process.sleep(750)
+  end
+
+  def slow_decline(_, _, _, _), do: :ok
+
   # An alternate's answer that arrives in time is judged as any other, however long the writes
   # after it take: a block replaces the held null, and a null leaves it.
   test "an alternate's block is judged though the writes after it cross the deadline" do
