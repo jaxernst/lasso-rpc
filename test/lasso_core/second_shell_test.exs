@@ -20,7 +20,7 @@ defmodule LassoCore.SecondShellTest do
   require LassoCore.Request.Recovery
 
   alias LassoCore.{Budget, Ending, Head, Rank, Request}
-  alias LassoCore.Request.{Confirmation, Recovery}
+  alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
   @timeout_ms 1_000
   @step_us 1_000
@@ -781,16 +781,19 @@ defmodule LassoCore.SecondShellTest do
   defp exhaustion_answer({:held, :last_attempt, _retry}, shell, _given),
     do: {:error, shell.last_error}
 
-  defp exhaustion_answer({:last_attempt_summary, _code, _category}, _shell, _given),
-    do: {:bounded, :dispatch_budget_exhausted}
+  defp exhaustion_answer({:last_attempt_summary, _code, _category} = choice, _shell, _given),
+    do: local_error(choice, :dispatch_budget_exhausted)
 
-  defp exhaustion_answer({:no_upstream_completed, _reason}, _shell, _given),
-    do: {:bounded, :exhausted}
+  defp exhaustion_answer({:no_upstream_completed, _reason} = choice, _shell, _given),
+    do: local_error(choice, :exhausted)
 
-  defp exhaustion_answer(:budget_exhausted, _shell, _given),
-    do: {:bounded, :upstream_request_budget_exhausted}
+  defp exhaustion_answer(:budget_exhausted = choice, _shell, _given),
+    do: local_error(choice, :upstream_request_budget_exhausted)
 
-  defp exhaustion_answer({:bounded, _reason} = answer, _shell, _given), do: answer
+  defp exhaustion_answer({:bounded, reason} = choice, _shell, _given),
+    do: local_error(choice, reason)
+
+  defp local_error(choice, reason), do: {:bounded, reason, ErrorChoice.local_category(choice)}
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
   # send retires it or the finish replaces it.
@@ -798,13 +801,17 @@ defmodule LassoCore.SecondShellTest do
   defp failed(shell), do: %{shell | last_error: shell.attempt}
 
   defp error_facts({:closed, :caller_abandoned}, _reason), do: {:cancelled, :caller_abandoned}
-  defp error_facts({:bounded, :deadline_exhausted}, _reason), do: {:timeout, :deadline_exhausted}
 
-  defp error_facts({:bounded, :upstream_request_budget_exhausted}, reason),
-    do: {:local_capacity_rejection, reason}
+  defp error_facts({:bounded, :deadline_exhausted} = choice, _reason),
+    do: {ErrorChoice.local_category(choice), :deadline_exhausted}
+
+  defp error_facts({:bounded, _shown, category}, reason), do: {category, reason}
 
   defp error_facts({:bounded, _}, reason), do: {:provider_error, reason}
   defp error_facts({:error, answer}, reason), do: {category(answer), reason}
+
+  defp render_error(shell, {:bounded, reason, _category}),
+    do: render_error(shell, {:bounded, reason})
 
   defp render_error(shell, {kind, answer} = result) do
     kept = if kind == :error, do: answer, else: nil

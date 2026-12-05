@@ -2157,9 +2157,9 @@ defmodule Lasso.RPC.RequestPipeline do
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
-  defp render_error(:budget_exhausted, ctx, _given) do
+  defp render_error(:budget_exhausted = choice, ctx, _given) do
     JError.new(-32_005, "Upstream request budget exhausted",
-      category: :local_capacity_rejection,
+      category: ErrorChoice.local_category(choice),
       retriable?: true,
       breaker_penalty?: false,
       data: %{
@@ -2169,20 +2169,20 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp render_error({:last_attempt_summary, code, category}, ctx, _given) do
+  defp render_error({:last_attempt_summary, code, _category} = choice, ctx, _given) do
     %{channel: channel} = List.last(ctx.request.attempted_channels)
 
     JError.new(option_value(code, -32_000), "Request dispatch budget exhausted",
       provider_id: channel.provider_id,
       transport: channel.transport,
-      category: option_value(category, :provider_error),
+      category: ErrorChoice.local_category(choice),
       retriable?: false
     )
   end
 
-  defp render_error({:no_upstream_completed, reason}, ctx, _given) do
+  defp render_error({:no_upstream_completed, reason} = choice, ctx, _given) do
     JError.new(-32_000, "No available upstream completed the request within the routing policy",
-      category: :provider_error,
+      category: ErrorChoice.local_category(choice),
       retriable?: true,
       breaker_penalty?: false,
       data: %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count}

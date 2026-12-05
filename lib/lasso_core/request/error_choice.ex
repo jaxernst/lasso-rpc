@@ -33,13 +33,15 @@ defmodule LassoCore.Request.ErrorChoice do
   @type category :: atom()
   @type held_source :: :head_policy | :last_attempt | :log_range | :given
   @type observed_category :: {:some, category()} | :none
-  @type choice ::
-          {:held, held_source(), :as_is | :not_retriable}
-          | {:bounded,
-             :deadline_exhausted | :dispatch_budget_exhausted | :candidate_budget_exhausted}
+  @type local_choice ::
+          {:bounded,
+           :deadline_exhausted | :dispatch_budget_exhausted | :candidate_budget_exhausted}
           | :budget_exhausted
           | {:last_attempt_summary, {:some, integer()} | :none, {:some, category()} | :none}
           | {:no_upstream_completed, :upstream_attempts_exhausted | :admission_unavailable}
+  @type choice ::
+          {:held, held_source(), :as_is | :not_retriable}
+          | local_choice()
           | {:replaced, choice(), choice()}
   @type errors :: %{
           budget_only?: boolean(),
@@ -62,10 +64,18 @@ defmodule LassoCore.Request.ErrorChoice do
     candidate_budget_exhausted: :local_capacity_rejection
   }
 
+  @doc "The category of an error constructed by Lasso."
+  @spec local_category(local_choice()) :: category()
+  def local_category({:bounded, reason}), do: Map.fetch!(@bounded, reason)
+  def local_category(:budget_exhausted), do: :local_capacity_rejection
+  def local_category({:last_attempt_summary, _code, {:some, category}}), do: category
+  def local_category({:last_attempt_summary, _code, :none}), do: :provider_error
+  def local_category({:no_upstream_completed, _reason}), do: :provider_error
+
   @doc "The code and category of a bounded local error. It is never retriable."
   @spec bounded(atom()) :: {integer(), category()}
   def bounded(reason) do
-    category = Map.fetch!(@bounded, reason)
+    category = local_category({:bounded, reason})
     {if(category == :local_capacity_rejection, do: -32_005, else: -32_000), category}
   end
 
@@ -164,25 +174,7 @@ defmodule LassoCore.Request.ErrorChoice do
   defp choice_category({:replaced, _made, answer}, errors, given, range),
     do: choice_category(answer, errors, given, range)
 
-  defp choice_category({:bounded, reason}, _errors, _given, _range),
-    do: {:some, Map.fetch!(@bounded, reason)}
-
-  defp choice_category(:budget_exhausted, _errors, _given, _range),
-    do: {:some, :local_capacity_rejection}
-
-  defp choice_category(
-         {:last_attempt_summary, _code, {:some, _} = category},
-         _errors,
-         _given,
-         _range
-       ),
-       do: category
-
-  defp choice_category({:last_attempt_summary, _code, :none}, _errors, _given, _range),
-    do: {:some, :provider_error}
-
-  defp choice_category({:no_upstream_completed, _reason}, _errors, _given, _range),
-    do: {:some, :provider_error}
+  defp choice_category(choice, _errors, _given, _range), do: {:some, local_category(choice)}
 
   defp exhaustion_choice(errors), do: elem(exhaustion(errors), 1)
 
