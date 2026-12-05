@@ -33,9 +33,9 @@ defmodule LassoCore.Ending do
   Record.defrecord(:unknown, dispatch_certainty: :none)
 
   @type dispatch_certainty :: :dispatched | :indeterminate | :not_dispatched
-  @type closure :: :caller_abandoned | :deadline_exhausted
   @type stop_reason ::
-          closure()
+          :caller_abandoned
+          | :deadline_exhausted
           | :no_candidates
           | :providers_exhausted
           | :candidate_budget_exhausted

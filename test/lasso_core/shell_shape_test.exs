@@ -1,8 +1,8 @@
 defmodule LassoCore.ShellShapeTest do
   @moduledoc """
   The request shell, read from its compiled module, has one loop: it calls the request machine
-  at one site and performs, at one site each, only the commands that call returned. A shell
-  that took a decision back from the machine would need a second call site or a command the
+  at one site and takes the effects, query and result from the step it returned. A shell
+  that took a decision back from the machine would need a second call site or an action the
   machine did not return.
   """
   use ExUnit.Case, async: true
@@ -21,48 +21,55 @@ defmodule LassoCore.ShellShapeTest do
     assert callers == [{@shell, :walk, 2}]
   end
 
-  test "the loop performs each command the machine returned, at one site each" do
+  test "the loop takes effects, queries and results from the step" do
     forms = forms(@shell)
 
     sites =
       for {:function, _, name, arity, _} = form <- forms,
           {:local, callee, callee_arity} <- calls(form),
-          {callee, callee_arity} in [perform: 2, effect: 2, run: 2],
+          {callee, callee_arity} in [query: 2, finish: 2, effect: 2, effects: 2],
           do: {{callee, callee_arity}, {name, arity}}
 
     assert Enum.sort(sites) == [
-             {{:effect, 2}, {:run, 2}},
-             {{:perform, 2}, {:run, 2}},
-             {{:run, 2}, {:run, 2}},
-             {{:run, 2}, {:walk, 2}}
+             {{:effect, 2}, {:effects, 2}},
+             {{:effects, 2}, {:effects, 2}},
+             {{:effects, 2}, {:walk, 2}},
+             {{:effects, 2}, {:walk, 2}},
+             {{:finish, 2}, {:walk, 2}},
+             {{:query, 2}, {:walk, 2}}
            ]
 
     [{:function, _, :walk, 2, [walk]}] = for {:function, _, :walk, 2, _} = f <- forms, do: f
 
     assert {:clause, _, [_observation, _shell], [],
             [
-              {:match, _, {:tuple, _, [_state, {:var, _, commands}]},
-               {:call, _, {:remote, _, {:atom, _, LassoCore.Request}, {:atom, _, :step}}, _}},
-              {:call, _, {:atom, _, :run}, [{:var, _, commands}, _]}
+              {:case, _,
+               {:call, _, {:remote, _, {:atom, _, LassoCore.Request}, {:atom, _, :step}}, _},
+               [await, done]}
             ]} = walk
 
-    [{:function, _, :run, 2, runs}] = for {:function, _, :run, 2, _} = f <- forms, do: f
+    assert {:clause, _, [{:tuple, _, [{:atom, _, :await}, _, await_effects, query]}], [],
+            await_body} = await
 
-    for {:clause, _, [list, _shell], [], body} <- runs do
-      head =
-        case list do
-          {:cons, _, {:var, _, head}, {nil, _}} -> head
-          {:cons, _, {:var, _, head}, {:var, _, _tail}} -> head
-        end
+    assert {:clause, _,
+            [{:tuple, _, [{:atom, _, :done}, done_effects, {:tuple, _, [_, result]}]}], [],
+            done_body} = done
 
-      performed =
-        for {:local, callee, 2, [{:var, _, argument}, _]} <- calls_with_args(body),
-            callee in [:perform, :effect],
-            do: argument
+    assert [{:local, :query, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
+             calls_with_args(await_body)
 
-      assert performed == [head]
-    end
+    assert [{:local, :finish, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
+             calls_with_args(done_body)
+
+    assert action_variables(await_body) == [variable(query), variable(await_effects)]
+    assert action_variables(done_body) == [variable(result), variable(done_effects)]
   end
+
+  defp action_variables(body) do
+    for {:local, _, 2, [argument, _]} <- calls_with_args(body), do: variable(argument)
+  end
+
+  defp variable({:var, _, name}), do: name
 
   defp compiled do
     for path <- :code.get_path(),

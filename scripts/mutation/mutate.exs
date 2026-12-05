@@ -52,8 +52,14 @@ defmodule Mutation do
     true = module in compiled
     request = if module == LassoCore.Request, do: beam, else: request_beam()
     types = Mutation.Shapes.types(request)
-    commands = Mutation.Shapes.shapes(types, :command)
-    mutations = inventory(ast, commands, file)
+
+    shapes = %{
+      ask: Mutation.Shapes.shapes(types, :query),
+      done: types |> Mutation.Shapes.shapes(:result) |> Enum.map(&elem(&1, 1)),
+      effects: Mutation.Shapes.shapes(types, :effect)
+    }
+
+    mutations = inventory(ast, shapes, file)
 
     if options[:inventory] do
       Enum.each(mutations, fn {id, path, line, kind, old, new} ->
@@ -79,8 +85,8 @@ defmodule Mutation do
     )
   end
 
-  defp inventory(ast, commands, file) do
-    descend(ast, [], 1, false, commands)
+  defp inventory(ast, shapes, file) do
+    descend(ast, [], 1, false, shapes)
     |> Enum.uniq_by(fn {path, _line, _kind, _old, new} -> {path, strip(new)} end)
     |> Enum.map(fn {path, line, kind, old, new} ->
       key = {file, path, kind, strip(old), strip(new)}
@@ -94,7 +100,7 @@ defmodule Mutation do
     end)
   end
 
-  defp descend(node, path, line, in_def, commands) do
+  defp descend(node, path, line, in_def, shapes) do
     line =
       case node do
         {_, meta, _} when is_list(meta) -> Keyword.get(meta, :line, line)
@@ -103,7 +109,7 @@ defmodule Mutation do
 
     in_def = in_def or match?({form, _, _} when form in @def_forms, node)
 
-    local = candidates(node, in_def, commands)
+    local = candidates(node, in_def, shapes)
 
     at_node =
       Enum.map(local, fn {kind, changed, site} ->
@@ -123,7 +129,7 @@ defmodule Mutation do
 
     at_node ++
       Enum.flat_map(indexed, fn {child, index} ->
-        descend(child, path ++ [index], line, in_def, commands)
+        descend(child, path ++ [index], line, in_def, shapes)
       end)
   end
 
@@ -141,7 +147,7 @@ defmodule Mutation do
       else: List.replace_at(value, index, child)
   end
 
-  defp candidates({:__block__, meta, values}, _in_def, _commands) when length(values) > 1 do
+  defp candidates({:__block__, meta, values}, _in_def, _shapes) when length(values) > 1 do
     clauses(values, @def_forms)
     |> Enum.map(fn {kind, changed, line} -> {kind, {:__block__, meta, changed}, line} end)
   end
@@ -205,52 +211,52 @@ defmodule Mutation do
     end)
   end
 
-  defp candidates({left, commands}, true, shapes) when is_list(commands) do
-    if command_list?(commands, shapes) do
-      returned =
-        case left do
-          {name, _, nil} when name in [:request, :state] ->
-            []
+  defp candidates({kind, meta, [state, action | effects]}, true, shapes)
+       when kind in [:ask, :done] do
+    replace_action =
+      case sibling(action, Map.fetch!(shapes, kind)) do
+        nil -> []
+        other -> [{"replace-action", {kind, meta, [state, other | effects]}, nil}]
+      end
 
-          {_, meta, args} when is_list(args) ->
-            case Macro.prewalk({nil, [], args}, nil, fn
-                   {name, _, nil} = variable, nil when name in [:request, :state] ->
-                     {variable, variable}
+    return_input =
+      case state_input(state) do
+        {_, _, nil} = input ->
+          [{"return-input-state", {kind, meta, [input, action | effects]}, nil}]
 
-                   node, seen ->
-                     {node, seen}
-                 end) do
-              {_, nil} -> []
-              {_, input} -> [{"return-input-state", {input, commands}, meta[:line]}]
-            end
+        nil ->
+          []
+      end
 
-          _ ->
-            []
-        end
+    recovering =
+      case {kind, state, action} do
+        {:done, {:request, _, nil}, :refuse_method} ->
+          changed = {:%{}, [], [{:|, [], [state, [recovering: true]]}]}
+          [{"refusal-recovering", {kind, meta, [changed, action | effects]}, nil}]
 
-      if commands == [:refuse_method] and match?({:request, _, nil}, left),
-        do: [
-          {"refusal-recovering", {{:%{}, [], [{:|, [], [left, [recovering: true]]}]}, commands},
-           nil}
-        ],
-        else: returned
-    else
-      []
-    end
+        _ ->
+          []
+      end
+
+    step_shape =
+      if literal_action?(action) do
+        other = if kind == :ask, do: :done, else: :ask
+
+        [
+          {"replace-step-kind", {other, meta, [state, action | effects]}, nil},
+          {"drop-action", {kind, meta, [state, :none | effects]}, nil}
+        ]
+      else
+        []
+      end
+
+    step_shape ++ replace_action ++ return_input ++ recovering
   end
 
-  defp candidates(list, true, shapes) when is_list(list) do
-    cond do
-      command_list?(list, shapes) ->
-        list_mutations(list, shapes)
-
-      match?([{:|, _, [head, _]}] when is_atom(head), list) ->
-        [{:|, meta, [head, tail]}] = list
-        if head in shapes, do: [{"drop-command-head", tail, meta[:line]}], else: []
-
-      true ->
-        []
-    end
+  defp candidates(list, true, %{effects: effects}) when is_list(list) do
+    if list != [] and Enum.all?(list, &effect_shape?(&1, effects)),
+      do: effect_mutations(list, effects),
+      else: []
   end
 
   defp candidates(_, _, _), do: []
@@ -345,33 +351,44 @@ defmodule Mutation do
   defp compatible_lists?(a, b),
     do: length(a) == length(b) and Enum.all?(Enum.zip_with(a, b, &compatible?/2))
 
-  defp command_list?(list, shapes),
-    do: list != [] and Enum.all?(list, &(not is_nil(command_shape(&1, shapes))))
+  defp state_input({_, _, args}) when is_list(args) do
+    {_, variable} =
+      Macro.prewalk({nil, [], args}, nil, fn
+        {name, _, nil} = variable, nil when name in [:request, :state] -> {variable, variable}
+        node, seen -> {node, seen}
+      end)
 
-  defp command_shape(atom, shapes) when is_atom(atom), do: Enum.find(shapes, &(&1 == atom))
+    variable
+  end
 
-  defp command_shape({tag, _}, shapes) when is_atom(tag),
-    do: Enum.find(shapes, &match?({^tag, _}, &1))
+  defp state_input(_), do: nil
 
-  defp command_shape({:{}, _, [tag, _, _]}, shapes),
-    do: Enum.find(shapes, &match?({^tag, _, _}, &1))
+  defp literal_action?(atom) when is_atom(atom), do: true
+  defp literal_action?({tag, _}) when is_atom(tag), do: true
+  defp literal_action?({:{}, _, [tag | _]}) when is_atom(tag), do: true
+  defp literal_action?(_), do: false
 
-  defp command_shape(_, _), do: nil
+  defp effect_shape?(atom, shapes) when is_atom(atom), do: atom in shapes
 
-  defp list_mutations(commands, shapes) do
+  defp effect_shape?({tag, _}, shapes) when is_atom(tag),
+    do: Enum.any?(shapes, &match?({^tag, _}, &1))
+
+  defp effect_shape?(_, _), do: false
+
+  defp effect_mutations(effects, shapes) do
     for(
-      {command, i} <- Enum.with_index(commands),
+      {effect, i} <- Enum.with_index(effects),
       do:
-        [{"drop-command-#{i}", List.delete_at(commands, i), nil}] ++
-          case sibling(command, shapes) do
+        [{"drop-effect-#{i}", List.delete_at(effects, i), nil}] ++
+          case sibling(effect, shapes) do
             nil -> []
-            other -> [{"replace-command-#{i}", List.replace_at(commands, i, other), nil}]
+            other -> [{"replace-effect-#{i}", List.replace_at(effects, i, other), nil}]
           end ++
-          case Enum.fetch(commands, i + 1) do
-            {:ok, next} when next != command ->
+          case Enum.fetch(effects, i + 1) do
+            {:ok, next} when next != effect ->
               [
-                {"swap-commands-#{i}",
-                 commands |> List.replace_at(i, next) |> List.replace_at(i + 1, command), nil}
+                {"swap-effects-#{i}",
+                 effects |> List.replace_at(i, next) |> List.replace_at(i + 1, effect), nil}
               ]
 
             _ ->

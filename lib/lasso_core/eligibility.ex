@@ -1,6 +1,6 @@
 defmodule LassoCore.Eligibility do
   @moduledoc """
-  Which listed providers a selection may consider: a transport for the requested protocol,
+  Which listed providers a selection may consider: the requested transport,
   ready circuit and rate-limit gates, archival and newHeads support, the request's exclusions,
   and the method capability fallback.
 
@@ -10,11 +10,11 @@ defmodule LassoCore.Eligibility do
   a ranked listing defers the gates to admission.
   """
 
-  @type protocol :: LassoCore.Budget.transport() | :both | :any
+  @type transport_filter :: LassoCore.Budget.transport() | :both | :any
   @type mode :: :full | :routing | :ranked
 
   @type filters :: %{
-          protocol: protocol(),
+          transport: transport_filter(),
           include_half_open: boolean(),
           exclude_rate_limited: boolean(),
           requires_archival: boolean(),
@@ -91,8 +91,8 @@ defmodule LassoCore.Eligibility do
     :lists.filter(fn candidate -> not excluded?(candidate, exclude) end, subscribed)
   end
 
-  defp offered?(%{transports: transports} = candidate, %{protocol: protocol} = filters, mode),
-    do: offers?(transports, protocol) and gates_ready?(candidate, filters, mode)
+  defp offered?(%{transports: transports} = candidate, %{transport: transport} = filters, mode),
+    do: offers?(transports, transport) and gates_ready?(candidate, filters, mode)
 
   defp offers?(transports, :http), do: :lists.member(:http, transports)
   defp offers?(transports, :ws), do: :lists.member(:ws, transports)
@@ -105,13 +105,13 @@ defmodule LassoCore.Eligibility do
   defp gates_ready?(_candidate, _filters, _mode), do: true
 
   defp circuits_ready?(%{circuit_state: circuits}, %{
-         protocol: :http,
+         transport: :http,
          include_half_open: half_open
        }),
        do: circuit_ready?(Map.fetch!(circuits, :http), half_open)
 
-  defp circuits_ready?(%{circuit_state: circuits}, %{protocol: :ws, include_half_open: half_open}),
-    do: circuit_ready?(Map.fetch!(circuits, :ws), half_open)
+  defp circuits_ready?(%{circuit_state: circuits}, %{transport: :ws, include_half_open: half_open}),
+       do: circuit_ready?(Map.fetch!(circuits, :ws), half_open)
 
   defp circuits_ready?(%{circuit_state: circuits, transports: transports}, filters),
     do:
@@ -128,13 +128,13 @@ defmodule LassoCore.Eligibility do
   defp circuit_ready?(_state, _half_open), do: false
 
   defp limits_ok?(_limited, %{exclude_rate_limited: false}), do: true
-  defp limits_ok?(limited, %{protocol: :http}), do: not Map.fetch!(limited, :http)
-  defp limits_ok?(limited, %{protocol: :ws}), do: not Map.fetch!(limited, :ws)
+  defp limits_ok?(limited, %{transport: :http}), do: not Map.fetch!(limited, :http)
+  defp limits_ok?(limited, %{transport: :ws}), do: not Map.fetch!(limited, :ws)
 
-  defp limits_ok?(limited, %{protocol: :both}),
+  defp limits_ok?(limited, %{transport: :both}),
     do: not Map.fetch!(limited, :http) and not Map.fetch!(limited, :ws)
 
-  defp limits_ok?(limited, %{protocol: :any}),
+  defp limits_ok?(limited, %{transport: :any}),
     do: not Map.fetch!(limited, :http) or not Map.fetch!(limited, :ws)
 
   defp archival?(_candidate, %{requires_archival: false}), do: true

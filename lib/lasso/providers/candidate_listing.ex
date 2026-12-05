@@ -189,7 +189,7 @@ defmodule Lasso.Providers.CandidateListing do
 
   defp eligibility(filters) do
     %{
-      protocol: protocol(Map.get(filters, :protocol)),
+      transport: transport_filter(Map.get(filters, :protocol)),
       include_half_open: Map.get(filters, :include_half_open, false) not in [nil, false],
       exclude_rate_limited: Map.get(filters, :exclude_rate_limited, false) not in [nil, false],
       requires_archival: Map.get(filters, :requires_archival) == true,
@@ -198,8 +198,8 @@ defmodule Lasso.Providers.CandidateListing do
     }
   end
 
-  defp protocol(nil), do: :any
-  defp protocol(protocol), do: protocol
+  defp transport_filter(nil), do: :any
+  defp transport_filter(transport), do: transport
 
   defp exclusions(ids) when is_list(ids), do: {:some, ids}
   defp exclusions(_ids), do: :none
