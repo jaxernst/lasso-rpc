@@ -637,7 +637,19 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
                %{}
              )
 
-    Lasso.BlockSync.Registry.put_height(chain, capable, 99_999_999, :http)
+    {:ok, {_height, capable_at_ms, _source, _metadata}} =
+      Lasso.BlockSync.Registry.get_height(chain, capable)
+
+    # The lower head is a later observation, even if the fixture runs in one millisecond.
+    assert :ok =
+             Lasso.BlockSync.Registry.put_height_at(
+               chain,
+               capable,
+               99_999_999,
+               capable_at_ms + 1,
+               :http,
+               %{}
+             )
 
     {seed, _} =
       find_order(snapshot, plan, [], :both, fn order ->
