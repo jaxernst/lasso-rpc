@@ -549,8 +549,23 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp effect({:commit_peer, credential}, walk), do: commit_attempt(walk, credential, :peer)
 
+  defp effect({:steer_missing, order, {reason, steered_next}}, %{ctx: ctx} = walk) do
+    {{channels, tail}, walk} = Map.pop(walk, :steer_window)
+    :ok = MissingBlock.decision(ctx, reason, steered_next)
+    ordered = Enum.map(order, &Enum.at(channels, &1))
+
+    if ordered == [] or ordered == channels,
+      do: walk,
+      else: %{walk | rest: prepend(tail, ordered)}
+  end
+
   defp effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
     do: %{walk | rest: order_siblings(rest, ctx)}
+
+  defp prepend(%CandidateCursor{} = cursor, channels),
+    do: CandidateCursor.prepend_preview(cursor, channels)
+
+  defp prepend(tail, channels), do: channels ++ tail
 
   defp commit_attempt(%{attempt: attempt, channel: channel, ctx: ctx} = walk, credential, role) do
     ctx = commit_attempt_context(ctx, channel, attempt.outcome, attempt.projection)
@@ -819,17 +834,24 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
-  defp query(:check_missing, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
-    %{outcome: outcome} = attempt
-
-    head =
-      if MissingBlock.candidate?(ctx, outcome),
-        do: MissingBlock.capture(ctx, channel, walk.rest)
-
-    ctx = MissingBlock.observe(ctx, channel, outcome, head)
+  defp query(:check_missing, %{ctx: ctx} = walk) do
     head_policy = if ctx.head_policy, do: :head, else: :ordinary
-    recovery = recovery_evidence(attempt.decision, ctx, head, channel)
-    walk({:settled, head_policy, recovery}, %{walk | ctx: ctx})
+
+    case MissingBlock.height(ctx) do
+      nil -> walk({:settled, head_policy, :none}, walk)
+      _height -> check_numeric_missing(walk, head_policy)
+    end
+  end
+
+  defp query({:read_missing_heads, count}, %{rest: rest, ctx: ctx, attempt: attempt} = walk) do
+    {channels, tail} = steer_window(rest, ctx, count, [])
+
+    evidence =
+      Enum.with_index(channels, fn channel, index ->
+        {MissingBlock.steer_evidence(attempt.steer_head, channel), index}
+      end)
+
+    walk({:missing_heads, evidence}, Map.put(walk, :steer_window, {channels, tail}))
   end
 
   defp query(:check_caller, %{guard: caller_guard} = walk),
@@ -1515,6 +1537,26 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp claim_inputs(_outcome, _ctx), do: {:unprepared, false}
 
+  defp check_numeric_missing(%{attempt: attempt, channel: channel, ctx: ctx} = walk, head_policy) do
+    %{outcome: outcome} = attempt
+
+    head =
+      if MissingBlock.candidate?(ctx, outcome),
+        do: MissingBlock.capture(ctx, channel, walk.rest)
+
+    ctx = MissingBlock.observe(ctx, channel, outcome, head)
+    recovery = recovery_evidence(attempt.decision, ctx, head, channel)
+    walk = %{walk | ctx: ctx}
+
+    walk =
+      case recovery do
+        {:steer, _method} -> %{walk | attempt: Map.put(attempt, :steer_head, head)}
+        _other -> walk
+      end
+
+    walk({:settled, head_policy, recovery}, walk)
+  end
+
   defp recovery_evidence(
          {:ok, %Success{result_shape: shape}},
          %{null_recovery: nil} = ctx,
@@ -1525,6 +1567,15 @@ defmodule Lasso.RPC.RequestPipeline do
     {height, evidence} = MissingBlock.recovery_evidence(ctx, head, channel)
     {ctx.method, ctx.opts.request_origin, not is_nil(ctx.head_policy), height, evidence}
   end
+
+  defp recovery_evidence(
+         {:continue, _},
+         %{opts: %{request_origin: :client}, head_policy: nil, null_recovery: nil} = ctx,
+         head,
+         _channel
+       )
+       when not is_nil(head),
+       do: {:steer, ctx.method}
 
   defp recovery_evidence(_decision, _ctx, _head, _channel), do: :none
 
@@ -1841,6 +1892,25 @@ defmodule Lasso.RPC.RequestPipeline do
     do: %{cursor | deadline_us: deadline_us}
 
   defp cap_recovery_cursor(cursor, _deadline_us), do: cursor
+
+  defp steer_window(source, _ctx, 0, channels), do: {Enum.reverse(channels), source}
+
+  defp steer_window(%CandidateCursor{} = cursor, ctx, count, channels) do
+    case CandidateCursor.next_for_steer(cursor) do
+      {:ok, channel, rest} ->
+        if RequestContext.attempted_instance?(ctx, channel.instance_id, channel.transport),
+          do: steer_window(rest, ctx, count, channels),
+          else: steer_window(rest, ctx, count - 1, [channel | channels])
+
+      :unavailable ->
+        {Enum.reverse(channels), cursor}
+    end
+  end
+
+  defp steer_window([channel | rest], ctx, count, channels),
+    do: steer_window(rest, ctx, count - 1, [channel | channels])
+
+  defp steer_window([], _ctx, _count, channels), do: {Enum.reverse(channels), []}
 
   defp alternate(cursor, ctx, routes) do
     case pop_candidate(cursor, ctx) do

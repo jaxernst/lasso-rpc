@@ -1,13 +1,14 @@
 # Request mutants that survive the core tests and vectors.
 # Use --timeout 1000. Mutant 1aef0d898414 recurses through claim settlement when ask becomes done.
-7d2a0450b762	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
-b6ca4c596ecc	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
-91857077b646	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
-f9a13f0fddd7	survived	Only a null recovery can replace its original answer; it cannot hold a claim at settlement.
-9333d8f91478	survived	The guarded rejection outcomes exclude policy retry, so the clauses are disjoint.
-6e3ab7418a9f	survived	A clock observation is a tuple; the adjacent clause accepts only two atoms.
-ec41edcb6541	survived	Summarizing preserves the held lease, so the adapter never uses the release reason.
-27d52619879c	survived	Caller abandonment and cancellation both settle locally without a cutoff read.
-890b8d25bc9b	survived	The candidate walk and the two dispatch exhaustion sources are disjoint.
-db7f4944c040	survived	The owner ending records in these clauses are disjoint.
-1cb520f0dc65	survived	The owner ending records in these clauses are disjoint.
+41754db371ba	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
+7ff7c9334ab8	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
+1968ed7411f1	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
+4f36f0089d41	survived	Only a null recovery can replace its original answer; it cannot hold a claim at settlement.
+4e9732a26616	survived	The guarded rejection outcomes exclude policy retry, so the clauses are disjoint.
+d2d235813fca	survived	A clock observation is a tuple; the adjacent clause accepts only two atoms.
+6a0d0ccabfab	survived	Summarizing preserves the held lease, so the adapter never uses the release reason.
+ff72f6f2ac54	survived	Caller abandonment and cancellation both settle locally without a cutoff read.
+758668811804	survived	The candidate walk and the two dispatch exhaustion sources are disjoint.
+962b5024784f	survived	The owner ending records in these clauses are disjoint.
+4634c54f95bf	survived	The owner ending records in these clauses are disjoint.
+2ea220144125	survived	A missing-block error shares its category with its retained resolution, which is outside the request-fault claim categories.

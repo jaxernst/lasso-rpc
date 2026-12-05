@@ -94,6 +94,20 @@ defmodule Lasso.Telemetry do
         description: "Successful routing details omitted from the bounded live feed",
         tags: [:profile, :chain_id, :request_origin]
       ),
+      counter("lasso.rpc.missing_block.decision.count",
+        event_name: [:lasso, :rpc, :null_recovery, :decision],
+        description: "Recovery and failover decisions for missing numeric blocks",
+        tags: [
+          :chain_id,
+          :method,
+          :transport,
+          :request_origin,
+          :provider_id,
+          :position,
+          :reason,
+          :steered_next
+        ]
+      ),
 
       # Circuit breaker state changes (individual events for each transition type)
       counter("lasso.circuit_breaker.open.count",

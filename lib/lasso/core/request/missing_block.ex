@@ -233,17 +233,32 @@ defmodule Lasso.RPC.MissingBlock do
 
   defp final_missing?(ctx, answer), do: missing?(ctx.method, answer)
 
-  @doc "Folds recovery decisions into the census of original missing answers."
-  @spec decision(map(), atom()) :: :ok
-  def decision(%{missing_block: %{missing: metadata}}, reason) when is_map(metadata) do
+  @doc "Reads the captured fresh evidence for one candidate in the failover window."
+  @spec steer_evidence(HeadSuitability.t(), map()) :: Recovery.steer_evidence()
+  def steer_evidence(%HeadSuitability{requirement: {_, height}} = head, channel) do
+    head = %{head | requirement: {:request_height, height}}
+
+    case HeadSuitability.assess(head, {channel.instance_id, channel.transport}) do
+      {:against, :below_height} -> :below_height
+      {:supports, :at_or_above_height} -> :reached_height
+      _unknown -> :unknown
+    end
+  end
+
+  @doc "Folds recovery and failover decisions into the census of original missing answers."
+  @spec decision(map(), atom(), boolean() | :none) :: :ok
+  def decision(ctx, reason, steered_next \\ :none)
+
+  def decision(%{missing_block: %{missing: metadata}}, reason, steered_next)
+      when is_map(metadata) do
     :telemetry.execute(
       [:lasso, :rpc, :null_recovery, :decision],
       %{count: 1},
-      Map.merge(metadata, %{result: reason, reason: reason})
+      Map.merge(metadata, %{result: reason, reason: reason, steered_next: steered_next})
     )
   end
 
-  def decision(_ctx, _reason), do: :ok
+  def decision(_ctx, _reason, _steered_next), do: :ok
 
   defp metadata(ctx, channel) do
     %{

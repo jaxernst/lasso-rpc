@@ -27,7 +27,8 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     observed height while a recovery height remains unknown;
   - everything else is `:unknown`.
 
-  A verdict orders routes inside their availability tier and never excludes one.
+  Initial selection orders by verdict inside each availability tier. Missing-block failover
+  can defer a known laggard across tiers within its lookahead window.
   """
 
   alias Lasso.BlockSync.{Observation, Registry}

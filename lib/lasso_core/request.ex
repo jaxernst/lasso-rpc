@@ -87,7 +87,7 @@ defmodule LassoCore.Request do
           details: error_details() | :none,
           answer: {:success, :null | :empty_array | :other | nil} | :other,
           claim: {:prepared | :unprepared, boolean()},
-          recovery: Recovery.evidence() | :none,
+          recovery: Recovery.evidence() | {:steer, binary()} | :none,
           missing: {non_neg_integer(), [Budget.endpoint_key()]} | :none
         }
 
@@ -414,7 +414,7 @@ defmodule LassoCore.Request do
              claim: {:prepared | :unprepared, boolean()},
              refusal: budget_refusal()
            }}
-          | {:settled, :head | :ordinary, Recovery.evidence() | :none}
+          | {:settled, :head | :ordinary, Recovery.evidence() | {:steer, binary()} | :none}
 
   @typedoc "The reads that follow an attempt's verdict."
   @type follow_up ::
@@ -427,6 +427,7 @@ defmodule LassoCore.Request do
           | {:clock, :claim | :recovery, integer()}
           | {:peer, :some | :none}
           | {:missing_declined, caller_status()}
+          | {:missing_heads, [{Recovery.steer_evidence(), non_neg_integer()}]}
           | {:original_held, caller_status()}
           | :fallback_none
           | :alternate_unavailable
@@ -445,6 +446,7 @@ defmodule LassoCore.Request do
           | {:commit_peer, :credential_answered | :no_credential_answer}
           | :record_claim_peer
           | :order_rest
+          | {:steer_missing, [non_neg_integer()], Recovery.steer_decision()}
           | :note_failure
           | {:release_answer, :qualified | :attempt | :held, atom()}
           | {:settle_claim, :served | :local_terminal | :inconclusive}
@@ -479,6 +481,7 @@ defmodule LassoCore.Request do
           | :send
           | {:report, :probe | :no_probe}
           | :check_missing
+          | {:read_missing_heads, pos_integer()}
           | :check_caller
           | :read_claim_mode
           | :translate_range
@@ -888,6 +891,22 @@ defmodule LassoCore.Request do
   defp advance(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
     do: follow(request, :claim)
 
+  defp advance(
+         %{
+           hold: :none,
+           budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
+           attempt: %{
+             fallback_eligible: true,
+             recovery: {:steer, _method},
+             ending: Ending.response(kind: :application_error),
+             error: {:typed, :block_not_available, _code, _constraint}
+           }
+         } = request,
+         {:range, :not_range_limit}
+       )
+       when count < limit,
+       do: ask(request, {:read_missing_heads, 8})
+
   defp advance(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
     do: ask(request, {:fallback, :plain})
 
@@ -901,6 +920,11 @@ defmodule LassoCore.Request do
       )
 
   defp advance(request, {:range, {:range_limit, :local}}), do: follow(request, :range_terminal)
+
+  defp advance(%{attempt: %{recovery: {:steer, method}}} = request, {:missing_heads, evidence}) do
+    {order, decision} = Recovery.steer(method, evidence)
+    ask(request, {:fallback, :plain}, [{:steer_missing, order, decision}])
+  end
 
   defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
     if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms(),
@@ -1576,6 +1600,7 @@ defmodule LassoCore.Request do
   defp accepts?(:send, :attempted), do: true
   defp accepts?({:report, _probe}, :reported), do: true
   defp accepts?(:check_missing, :settled), do: true
+  defp accepts?({:read_missing_heads, _limit}, :missing_heads), do: true
   defp accepts?(:check_caller, :caller), do: true
   defp accepts?(:read_claim_mode, :claim_mode), do: true
   defp accepts?(:translate_range, :range), do: true

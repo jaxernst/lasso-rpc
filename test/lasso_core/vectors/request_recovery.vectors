@@ -144,3 +144,12 @@
 {assess_answer,[{success,null},
                 {<<"eth_getBlockByNumber">>,client,false,{some,10},none}],
                {ok,{declined,no_fresh_evidence}}}.
+
+%% A missing-block error changes only the order of known laggards in the observed window.
+{steer,[<<"eth_getBalance">>,[{below_height,0},{unknown,1},{reached_height,2},{below_height,3},{unknown,4}]],
+       {ok,{[1,2,4,0,3],{proposed,false}}}}.
+{steer,[<<"eth_getBalance">>,[{unknown,0},{below_height,1},{reached_height,2}]],
+       {ok,{[0,2,1],{proposed,true}}}}.
+{steer,[<<"eth_getBalance">>,[{below_height,0},{unknown,1},{below_height,2}]],{ok,{[],{no_fresh_evidence,none}}}}.
+{steer,[<<"eth_getBlockByNumber">>,[{below_height,0},{reached_height,1}]],
+       {ok,{[0,1],{proposed,true}}}}.

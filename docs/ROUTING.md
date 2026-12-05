@@ -21,6 +21,24 @@ Candidate Pool → Strategy Ranking → Health Tiering → Execution
 
 The pipeline ensures that healthy providers receive preference while recovering providers are gradually reintroduced. Open-circuit providers are excluded entirely.
 
+## Missing-block failover
+
+After a block-not-available error on a replay-safe client read with an explicit
+numeric block, Lasso examines up to eight candidates from the current source.
+For `eth_call`, `eth_getBalance`, `eth_getCode`, `eth_getProof`,
+`eth_getStorageAt` and `eth_getTransactionCount`, Lasso moves candidates whose
+fresh head is still below the block to the end of that window when another
+candidate has fresh evidence that it reached the block. Routes with unknown
+or stale evidence keep their order relative to routes that reached the block.
+A head-hash disagreement is treated as unknown for steering. A candidate
+without an open channel can stop the lookahead. Deferred routes stay available
+for ordinary failover, under the same admission checks, deadline and dispatch
+budget.
+
+Reads that can return a valid answer without the block keep their order. A
+valid `null` block or empty logs answer can use the separate one-send
+missing-block recovery. An upstream error leaves that allowance available.
+
 ## Declared capabilities
 
 An operator's capability declaration is a fact about the provider. A provider

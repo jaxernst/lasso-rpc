@@ -275,6 +275,40 @@ defmodule LassoCore.SecondShellTest do
            inspect(MapSet.difference(MapSet.new(@reached), performed))
   end
 
+  test "missing-block failover steers without spending the held-answer send" do
+    fleet = %{
+      "a" => upstream(answer: {:error, :block_not_available}),
+      "b" => upstream(head: @height - 1),
+      "c" => upstream(head: @height)
+    }
+
+    run = walk(fleet, method: "eth_getBalance")
+    assert run.answer == {:ok, "c"}
+    assert {:read_missing_heads, 8} in run.performed
+    assert {:steer_missing, [1, 0], {:proposed, false}} in run.performed
+    assert {:fallback, :plain} in run.performed
+    assert run.request.budget.extra_send == :available
+    assert run.request.budget.dispatch_count == 2
+  end
+
+  test "a missing-block error at the dispatch limit does not read another head window" do
+    run =
+      walk(
+        %{
+          "a" => upstream(answer: {:error, :block_not_available}),
+          "b" => upstream(answer: {:error, :block_not_available}),
+          "c" => upstream(answer: {:error, :block_not_available}),
+          "d" => upstream([])
+        },
+        method: "eth_getBalance"
+      )
+
+    assert length(run.sends) == run.request.budget.dispatch_limit
+
+    assert Enum.count(run.performed, &match?({:read_missing_heads, 8}, &1)) ==
+             run.request.budget.dispatch_limit - 1
+  end
+
   defp name(action) when action in [:discard_passed_over, :fallback_failed],
     do: :fallback_end
 
@@ -376,10 +410,12 @@ defmodule LassoCore.SecondShellTest do
   defp walk(fleet, options \\ []) do
     timeout_ms = Keyword.get(options, :timeout_ms, @timeout_ms)
     budget = Budget.new(timeout_ms, {:replay_safe, :registry}, :none, "nonce")
+    method = Keyword.get(options, :method, "eth_getBlockByNumber")
 
     shell = %{
+      method: method,
       fleet: fleet,
-      request: Request.new(budget, "eth_getBlockByNumber", :unpinned),
+      request: Request.new(budget, method, :unpinned),
       finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
@@ -403,7 +439,7 @@ defmodule LassoCore.SecondShellTest do
       handed_off: []
     }
 
-    observe(shell, {:method, "eth_getBlockByNumber"})
+    observe(shell, {:method, method})
   end
 
   defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
@@ -423,6 +459,13 @@ defmodule LassoCore.SecondShellTest do
   defp apply_effects(shell, request, effects, action) do
     performed = [action | Enum.reverse(effects, shell.performed)]
     Enum.reduce(effects, %{shell | request: request, performed: performed}, &effect/2)
+  end
+
+  defp effect({:steer_missing, [], _decision}, shell), do: shell
+
+  defp effect({:steer_missing, order, _decision}, shell) do
+    {window, tail} = Enum.split(shell.rest, length(order))
+    %{shell | rest: Enum.map(order, &Enum.at(window, &1)) ++ tail}
   end
 
   defp effect(:note_failure, shell), do: failed(shell)
@@ -598,6 +641,22 @@ defmodule LassoCore.SecondShellTest do
          refusal: :answered
        }}
     )
+  end
+
+  defp perform(%{attempt: %{answer: {:error, :block_not_available}}} = shell, :check_missing),
+    do: observe(shell, {:settled, :ordinary, {:steer, shell.method}})
+
+  defp perform(shell, {:read_missing_heads, count}) do
+    evidence =
+      for channel <- Enum.take(shell.rest, count) do
+        case Map.fetch!(shell.fleet, channel).head do
+          nil -> :unknown
+          height when height < @height -> :below_height
+          _height -> :reached_height
+        end
+      end
+
+    observe(shell, {:missing_heads, Enum.with_index(evidence)})
   end
 
   defp perform(shell, :check_missing) do
