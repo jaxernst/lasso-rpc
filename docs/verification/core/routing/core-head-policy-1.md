@@ -15,3 +15,5 @@ Repeat with every upstream already at B, and reject an alternate upstream's conf
 The oracle is the returned block, canonical state response, and attributed RPC failure. This establishes provider continuity and height ordering, not independent proof of chain canonicality or atomicity between separate requests.
 
 During a block burst, pin a protected read to one upstream before an independent report supports the new height. Require a refusal, then wait for that report and require a pinned read to a second upstream at the same height to succeed. A third upstream far ahead of both is refused even after its own report arrives.
+
+With a slow configured block time, a syncing upstream's cadence window alone cannot widen the response band. After three independent upstreams report agreeing fast windows, a local answer inside the wider band is served. The catch-up journey uses `harness/test/head_band_catchup_test.exs`.

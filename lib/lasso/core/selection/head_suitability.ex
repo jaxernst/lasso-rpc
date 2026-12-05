@@ -222,14 +222,65 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     band = HeadComparison.agreement_blocks(policy)
     cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
 
-    above? = fn reported_height, reported_at_ms ->
-      credit = HeadCadence.credit_blocks(cadence, max(observed_at_ms - reported_at_ms, 0))
-      height > reported_height + band + credit
+    credit = fn reported_at_ms ->
+      HeadCadence.credit_blocks(cadence, max(observed_at_ms - reported_at_ms, 0))
     end
 
-    above?.(snapshot.reference_height, snapshot.reference_observed_at_ms) and
-      not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?)
+    reference_limit = snapshot.reference_height + credit.(snapshot.reference_observed_at_ms)
+
+    if height > reference_limit + band do
+      band = response_band(snapshot, policy, band, observed_at_ms)
+
+      above? = fn reported_height, reported_at_ms ->
+        height > reported_height + band + credit.(reported_at_ms)
+      end
+
+      height > reference_limit + band and
+        not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?)
+    else
+      false
+    end
   end
+
+  # Only the response band can widen. A fast window from a syncing upstream
+  # needs two other owners whose windows agree before it changes that band.
+  defp response_band(snapshot, policy, configured_band, now_ms) do
+    candidates =
+      for {{instance, _transport} = route, sample} <- Map.get(snapshot, :cadence_samples, %{}),
+          %{voter: voter, fresh_through_ms: fresh_through_ms} <- [snapshot.route_heads[route]],
+          now_ms <= fresh_through_ms and now_ms - sample.at_ms <= policy.reference_freshness_ms do
+        {div(sample.elapsed_ms + sample.blocks - 1, sample.blocks), instance, voter}
+      end
+
+    owners =
+      candidates
+      |> Enum.sort(:desc)
+      |> Enum.uniq_by(fn {_, instance, _} -> instance end)
+      |> Enum.uniq_by(fn {_, _, voter} -> voter end)
+      |> Enum.map(fn {rate, instance, _} -> {rate, endpoints(instance)} end)
+      |> Enum.reject(fn {_, owner} -> Enum.empty?(owner) end)
+
+    case agreeing_rate(owners) do
+      nil ->
+        configured_band
+
+      rate ->
+        max(configured_band, HeadComparison.agreement_blocks(%{policy | block_time_ms: rate}))
+    end
+  end
+
+  defp agreeing_rate([{slowest, owner} | rest]) do
+    peers =
+      for {_rate, peer} <- Enum.take_while(rest, fn {rate, _} -> rate * 2 >= slowest end),
+          MapSet.disjoint?(owner, peer),
+          do: peer
+
+    if Enum.any?(peers, fn peer -> Enum.any?(peers, &MapSet.disjoint?(peer, &1)) end),
+      do: slowest,
+      else: agreeing_rate(rest)
+  end
+
+  defp agreeing_rate([]), do: nil
 
   defp corroborated?(heads, observed_at_ms, instance, above?) do
     endpoints = endpoints(instance)

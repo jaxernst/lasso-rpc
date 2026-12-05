@@ -9,7 +9,7 @@ defmodule Lasso.Observations.HeadSnapshot do
   concrete fact selected from the supporting observations.
   """
 
-  alias Lasso.Observations.{HeadObservation, HeadReference}
+  alias Lasso.Observations.{HeadCadence, HeadObservation, HeadReference}
 
   @enforce_keys [
     :chain_id,
@@ -35,7 +35,8 @@ defmodule Lasso.Observations.HeadSnapshot do
                 :latest_observed_at_ms,
                 :latest_observed_instance_id,
                 :latest_observed_transport,
-                route_heads: %{}
+                route_heads: %{},
+                cadence_samples: %{}
               ]
 
   @type qualification :: :qualified | :uncorroborated | :ambiguous | :unavailable
@@ -58,6 +59,7 @@ defmodule Lasso.Observations.HeadSnapshot do
           computed_at_ms: integer(),
           valid_through_ms: integer(),
           revision: non_neg_integer(),
+          cadence_samples: %{optional(tuple()) => HeadCadence.sample()},
           route_heads: %{{String.t(), HeadObservation.transport()} => route_head()},
           supporting_instances: [String.t()],
           dissenting_instances: [String.t()],
