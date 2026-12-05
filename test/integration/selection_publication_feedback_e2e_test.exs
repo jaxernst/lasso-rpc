@@ -290,7 +290,9 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
   } do
     setup_providers([%{id: "closed-route", background_observations: false}])
     instance = Catalog.lookup_instance_id("public", chain, "closed-route")
-    CircuitBreaker.open({instance, :http})
+    breaker = {instance, :http}
+    CircuitBreaker.open(breaker)
+    assert %{state: :open} = CircuitBreaker.get_state(breaker)
     observer = self()
     handler = {__MODULE__, make_ref()}
 
