@@ -29,7 +29,7 @@ defmodule LassoCore.Head do
           :continue
           | :fetch_published
           | {:serve_published, :number | :header}
-          | {:close, LassoCore.Ending.closure()}
+          | {:close, LassoCore.Ending.stop_reason()}
           | {:refuse, term()}
 
   @doc "What a request acquires: a block number, or the latest block by number."

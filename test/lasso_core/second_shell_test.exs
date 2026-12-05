@@ -1,9 +1,9 @@
 defmodule LassoCore.SecondShellTest do
   @moduledoc """
   A second shell for the request core. It drives the request machine, `LassoCore.Request.step/2`,
-  over a scripted fleet: it performs each command against the script, answers each question
+  over a scripted fleet: it applies effects against the script, answers each query
   from it, and reports what it found, without deciding anything the core decides. Every upstream answer
-  carries a capacity lease, which the shell releases as each command directs and records, so a
+  carries a capacity lease, which the shell releases as the core directs and records, so a
   second release of one lease fails the walk instead of disappearing.
 
   Named scenarios walk the paths the pipeline takes: a stale and a failed source before a
@@ -27,7 +27,7 @@ defmodule LassoCore.SecondShellTest do
   @height 100
   @max_steps 400
 
-  # Commands the generated walks must reach between them, so the checks are not vacuous.
+  # Actions the generated walks must reach between them, so the checks are not vacuous.
   @reached [
     :capture_route,
     :pop,
@@ -41,7 +41,7 @@ defmodule LassoCore.SecondShellTest do
     :follow,
     :claim_peer,
     :fallback,
-    :fallback_ended,
+    :fallback_end,
     :serve_success,
     :recover,
     :alternate_replaced,
@@ -49,8 +49,7 @@ defmodule LassoCore.SecondShellTest do
     :alternate_failed,
     :serve_original,
     :abandon_original,
-    :close,
-    :bounded,
+    :stop,
     :exhaust
   ]
 
@@ -166,7 +165,7 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  test "an observation that does not answer the command the request waits on is refused" do
+  test "an observation that does not answer the query the request waits on is refused" do
     request =
       Request.new(
         Budget.new(@timeout_ms, {:replay_safe, :registry}, :none, "nonce"),
@@ -182,14 +181,14 @@ defmodule LassoCore.SecondShellTest do
       Request.step(request, {:declared, :serves})
     end
 
-    {request, [:initialize_head, :capture_route]} =
+    {:await, request, [:initialize_head], :capture_route} =
       Request.step(request, {:method, "eth_getBalance"})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
       Request.step(request, {:next, :ok})
     end
 
-    {request, [{:bounded, :deadline_exhausted}]} =
+    {:done, [], {request, {:stop, :deadline_exhausted}}} =
       Request.step(request, {:route_captured, :deadline_exhausted})
 
     assert_raise ErlangError, ~r/unanswered/, fn ->
@@ -275,6 +274,9 @@ defmodule LassoCore.SecondShellTest do
     assert MapSet.subset?(MapSet.new(@reached), performed),
            inspect(MapSet.difference(MapSet.new(@reached), performed))
   end
+
+  defp name(action) when action in [:discard_passed_over, :fallback_exhausted, :fallback_failed],
+    do: :fallback_end
 
   defp name(command) when is_tuple(command), do: elem(command, 0)
   defp name(command), do: command
@@ -405,30 +407,54 @@ defmodule LassoCore.SecondShellTest do
 
   defp observe(shell, observation) do
     shell = %{shell | steps: shell.steps + 1, now_us: shell.now_us + 1}
-    {request, commands} = Request.step(shell.request, observation)
-    run(%{shell | request: request, performed: Enum.reverse(commands, shell.performed)}, commands)
+    run(shell, Request.step(shell.request, observation))
   end
 
-  # Every command before the last is an effect the script has no answer for.
-  defp run(shell, [command]), do: perform(shell, command)
-  defp run(shell, [_effect | commands]), do: run(shell, commands)
+  defp run(shell, {:await, request, effects, query}),
+    do: perform(apply_effects(shell, request, effects, query), query)
 
-  defp next(shell), do: observe(shell, {:next, openness(shell)})
+  defp run(shell, {:done, effects, {request, result}}),
+    do: perform(apply_effects(shell, request, effects, result), result)
 
-  defp perform(shell, :capture_route), do: observe(shell, {:route_captured, openness(shell)})
-  defp perform(shell, :prepare_payload), do: observe(shell, {:payload, :ok, openness(shell)})
+  defp apply_effects(shell, request, effects, action) do
+    performed = [action | Enum.reverse(effects, shell.performed)]
+    Enum.reduce(effects, %{shell | request: request, performed: performed}, &effect/2)
+  end
+
+  defp effect(:note_failure, shell), do: failed(shell)
+  defp effect({:release_answer, reason}, shell), do: release(shell, shell.attempt, reason)
+  defp effect({:commit, _credential}, shell), do: shell
+
+  defp effect(effect, shell)
+       when effect in [
+              :initialize_head,
+              :abandon_receipt,
+              :log_identity_rejection,
+              :retire_dispatched_error,
+              :order_rest
+            ],
+       do: shell
+
+  defp next(shell), do: observe(shell, {:next, caller_and_deadline(shell)})
+
+  defp perform(shell, :capture_route),
+    do: observe(shell, {:route_captured, caller_and_deadline(shell)})
+
+  defp perform(shell, :prepare_payload),
+    do: observe(shell, {:payload, :ok, caller_and_deadline(shell)})
+
   defp perform(shell, :check_override), do: observe(shell, {:override, :ok})
 
   defp perform(shell, :check_declared), do: observe(shell, {:declared, :serves})
 
   defp perform(shell, :check_local),
-    do: observe(shell, {:local, :continue, openness(shell)})
+    do: observe(shell, {:local, :continue, caller_and_deadline(shell)})
 
   defp perform(shell, :select),
     do:
       observe(
         shell,
-        {:selected, if(shell.source == [], do: :none, else: :some), openness(shell)}
+        {:selected, if(shell.source == [], do: :none, else: :some), caller_and_deadline(shell)}
       )
 
   defp perform(shell, :start_upstream), do: next(shell)
@@ -591,15 +617,12 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  defp perform(shell, {:fallback_ended, recorded, next}) do
-    shell = if recorded == :recorded, do: failed(shell), else: shell
+  defp perform(shell, :discard_passed_over), do: next(%{shell | source: [], passed_over: []})
 
-    case next do
-      :exhaust_dispatch -> finish(shell, {:bounded, :dispatch_budget_exhausted})
-      :walk_on -> next(%{shell | source: [], passed_over: []})
-      :terminal -> terminal(shell)
-    end
-  end
+  defp perform(shell, :fallback_exhausted),
+    do: finish(shell, {:bounded, :dispatch_budget_exhausted})
+
+  defp perform(shell, :fallback_failed), do: terminal(shell)
 
   defp perform(shell, {:alternate_failed, _explained}),
     do: return_original(failed(shell))
@@ -640,18 +663,13 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp perform(shell, {:decline_missing, _reason}),
-    do: observe(shell, {:missing_declined, openness(shell)})
-
-  defp perform(shell, :finish_missing), do: serve(shell)
-
-  defp perform(shell, {:missing_closed, reason}),
-    do: shell |> release(shell.attempt, reason) |> finish({:closed, reason})
+    do: observe(shell, {:missing_declined, caller_and_deadline(shell)})
 
   defp perform(shell, :no_channels), do: finish(shell, {:bounded, :no_channels})
   defp perform(shell, {:selection_bounded, _}), do: finish(shell, {:bounded, :deadline_exhausted})
   # A caller-abandoned close releases a held recovery original, settles a claim audit as a local
   # terminal, and replaces the last error with an answer that carries no lease.
-  defp perform(shell, {:close, :caller_abandoned}) do
+  defp perform(shell, {:stop, :caller_abandoned}) do
     shell = %{release(shell, shell.recovery, :caller_abandoned) | recovery: nil}
 
     shell =
@@ -670,7 +688,12 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :exhaust_dispatch),
     do: finish(shell, {:bounded, :dispatch_budget_exhausted})
 
-  defp perform(shell, {:bounded, reason}), do: finish(shell, {:bounded, reason})
+  defp perform(shell, {:stop, reason}), do: finish(shell, {:bounded, reason})
+
+  defp perform(shell, :policy_retry) do
+    shell = release(shell, shell.attempt, :head_policy_rejected)
+    next(%{shell | source: shell.rest, passed_over: []})
+  end
 
   defp follow(shell, verdict)
        when verdict in [:terminal, :method_unavailable, :peer_inconclusive, :indeterminate_send],
@@ -681,16 +704,8 @@ defmodule LassoCore.SecondShellTest do
   defp follow(shell, :success_rejected),
     do: shell |> release(shell.attempt, :head_policy_rejected) |> finish({:bounded, :head_policy})
 
-  defp follow(shell, {:serve, :caller_abandoned}),
-    do: shell |> release(shell.attempt, :caller_abandoned) |> finish({:closed, :caller_abandoned})
-
   defp follow(shell, :peer_policy_rejected),
     do: shell |> release(shell.attempt, :head_policy_rejected) |> terminal_held()
-
-  defp follow(shell, :policy_retry) do
-    shell = release(shell, shell.attempt, :head_policy_rejected)
-    next(%{shell | source: shell.rest, passed_over: []})
-  end
 
   # A failed attempt becomes the request's last error, which keeps its lease until the next
   # send retires it or the finish replaces it.
@@ -869,7 +884,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp upstream_of(shell, %{channel: channel}), do: Map.fetch!(shell.fleet, channel)
 
-  defp openness(shell) do
+  defp caller_and_deadline(shell) do
     cond do
       not caller_alive?(shell) -> :caller_abandoned
       shell.now_us >= shell.request.budget.deadline_us -> :deadline_exhausted

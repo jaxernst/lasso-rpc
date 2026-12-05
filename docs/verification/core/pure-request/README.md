@@ -4,11 +4,11 @@ The request path is a pure core that decides and a thin OTP shell that performs.
 one machine with one entry point:
 
 ```elixir
-LassoCore.Request.step(state, observation) :: {state, [command]}
+LassoCore.Request.step(state, observation) :: {:await, state, effects, query} | {:done, effects, result}
 ```
 
-Observations say what the shell saw, commands say what it does next, and the shell performs
-the commands in order and feeds what it saw back as the next observation. The state is plain
+The shell applies the effects in order, then either answers one query with an observation or
+finishes with the result. The result carries the phase's final accounting. The state is plain
 data, and the shell never edits it between steps. The machine and the rules it calls live in
 `lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
 budgets and the breaker's transitions, an attempt's reply and report, error classification,
@@ -22,7 +22,7 @@ it.
 
 The shell may answer several reads in one observation only when every one of them is free of
 effects and the request path made all of them before the split on each path that reaches that
-observation; any other read waits for its own command, so the core decides which reads a request
+observation; any other read waits for its own query, so the core decides which reads a request
 makes.
 
 Behaviour on the request path matches what it was before the split, except for the approved

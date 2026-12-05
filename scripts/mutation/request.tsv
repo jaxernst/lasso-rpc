@@ -1,5 +1,5 @@
 # Request mutants that survive the core tests and vectors.
-c7403bc93b1b	survived	Both error openness clauses return the same caller abandonment.
+adcf1e8ad4b0	survived	Both error openness clauses return the same caller abandonment.
 2802581ad3ca	survived	Equal certainty ranks identify the same certainty, so either tie result is identical.
 fe5862d2f68f	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
 c5320edc57c9	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
