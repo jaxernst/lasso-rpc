@@ -212,25 +212,28 @@ defmodule Lasso.Observability.TracingTest do
     deadline = System.monotonic_time(:microsecond) + 500_000
 
     batch =
-      BatchExecutor.run([%{index: 0, deadline_us: deadline}], fn _item, _scope ->
-        Tracing.request(1, "eth_call", opts(), fn ->
-          request_id = Span.span_id(Tracer.current_span_ctx())
-          ctx = %{chain_id: 1, method: "eth_call", opts: opts()}
+      Task.async(fn ->
+        BatchExecutor.run([%{index: 0, deadline_us: deadline}], fn _item, _scope ->
+          Tracing.request(1, "eth_call", opts(), fn ->
+            request_id = Span.span_id(Tracer.current_span_ctx())
+            ctx = %{chain_id: 1, method: "eth_call", opts: opts()}
 
-          Tracing.attempt(%{provider_id: "provider", transport: :http}, ctx, fn ->
-            send(
-              parent,
-              {:abandoned, self(), request_id, Span.span_id(Tracer.current_span_ctx())}
-            )
+            Tracing.attempt(%{provider_id: "provider", transport: :http}, ctx, fn ->
+              send(
+                parent,
+                {:abandoned, self(), request_id, Span.span_id(Tracer.current_span_ctx())}
+              )
 
-            Process.sleep(:infinity)
+              Process.sleep(:infinity)
+            end)
           end)
         end)
       end)
 
-    assert batch.counters.owner_unresponsive == 1
-    assert_receive {:abandoned, owner, request_id, attempt_id}
+    assert_receive {:abandoned, owner, request_id, attempt_id}, 1_000
     monitor = Process.monitor(owner)
+    Process.exit(owner, :kill)
+    assert %BatchExecutor.Result{counters: %{owner_down: 1}} = Task.await(batch)
     assert_receive {:DOWN, ^monitor, :process, ^owner, _}
     refute Process.alive?(owner)
     sweeper = Application.fetch_env!(:opentelemetry, :sweeper)

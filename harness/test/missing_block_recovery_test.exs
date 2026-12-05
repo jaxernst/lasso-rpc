@@ -39,6 +39,16 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
+  @tag feature: ["core-failover-9"]
+  test "a batch item serves the alternate's in-time block after its deadline" do
+    assert_alternate_judged(:block, :replaced, :batch)
+  end
+
+  @tag feature: ["core-failover-9"]
+  test "a batch item serves the held null after its alternate answers in time and writes run late" do
+    assert_alternate_judged(:null, :alternate_null, :batch)
+  end
+
   test "an error from the only route that reported the block leaves the laggard's null" do
     world([:peer, :laggard], fn tenant, [peer, laggard] = fleets, head ->
       deferred!(tenant, fleets, laggard)
@@ -279,6 +289,10 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   defp assert_alternate_judged(alternate, decision) do
+    assert_alternate_judged(alternate, decision, :single)
+  end
+
+  defp assert_alternate_judged(alternate, decision, ingress) do
     world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
       deferred!(tenant, fleets, laggard)
       observed_by = System.monotonic_time(:millisecond)
@@ -292,7 +306,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       slowed = slow_alternate_writer(tenant, peer.name)
 
       {response, sent} =
-        Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+        Settle.closed(fn -> block_read(tenant, params, ingress) end, fleets, %{
           method: "eth_getBlockByNumber",
           params: params
         })
@@ -300,6 +314,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       assert_receive {:alternate_writer_slowed, ^slowed}, 200
       assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
 
+      assert %{"result" => _} = response.body
       assert number(response.body) == if(alternate == :block, do: hex(height))
 
       Settle.event(decisions, &(&1.profile == tenant.profile and &1.result == decision))
@@ -310,10 +325,20 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   defp number(%{"result" => %{"number" => number}}), do: number
 
   defp slow_alternate_writer(tenant, provider) do
-    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    put_env(:method_timeouts, Map.put(timeouts, "eth_getBlockByNumber", 600))
     observer = self()
     marker = make_ref()
+
+    install_attempt_writer(tenant, provider, fn ->
+      send(observer, {:alternate_writer_slowed, marker})
+      Process.sleep(750)
+    end)
+
+    marker
+  end
+
+  defp install_attempt_writer(tenant, provider, write) do
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    put_env(:method_timeouts, Map.put(timeouts, "eth_getBlockByNumber", 600))
     profile = tenant.profile
     :ok = :meck.new(AttemptProjection, [:passthrough, :no_link])
     on_exit(fn -> :meck.unload(AttemptProjection) end)
@@ -322,14 +347,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       :meck.expect(AttemptProjection, :process, fn event, dispatcher, instance_id ->
         if event.method == "eth_getBlockByNumber" and event.provider_id == provider and
              event.fact.identity.profile == profile do
-          send(observer, {:alternate_writer_slowed, marker})
-          Process.sleep(750)
+          write.()
         end
 
         :meck.passthrough([event, dispatcher, instance_id])
       end)
-
-    marker
   end
 
   defp put_env(key, value) do
@@ -494,10 +516,29 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end
   end
 
-  defp block_read(tenant, params) do
+  defp block_read(tenant, params, ingress \\ :single)
+
+  defp block_read(tenant, params, :single) do
     response = Rpc.call(Tenant.credentials(tenant), "eth_getBlockByNumber", params)
     assert response.status == 200
     response
+  end
+
+  defp block_read(tenant, params, :batch) do
+    item = %{jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: params}
+
+    response =
+      Finch.build(
+        :post,
+        tenant.rpc_url,
+        [{"content-type", "application/json"}],
+        Jason.encode!([item])
+      )
+      |> Finch.request!(Lasso.Finch)
+
+    assert response.status == 200
+    assert [%{"id" => 1} = body] = Jason.decode!(response.body)
+    %{status: 200, body: body}
   end
 
   defp current(head), do: :atomics.get(head, 1)

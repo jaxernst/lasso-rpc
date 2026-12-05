@@ -3,8 +3,10 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
 
   alias Lasso.Observability.{Prometheus, PrometheusMetrics, PrometheusRuntime}
 
+  @observations :lasso_prometheus_observations
+
   setup do
-    tables = [:lasso_prometheus_observations, :lasso_prometheus_observation_stats]
+    tables = [@observations, :lasso_prometheus_observation_stats]
     saved = Enum.map(tables, &{&1, :ets.tab2list(&1)})
     Enum.each(tables, &:ets.delete_all_objects/1)
     :ets.insert(:lasso_prometheus_observation_stats, [{:dropped, 0}, {:invalid, 0}])
@@ -39,6 +41,13 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
   end
 
   defp output, do: PrometheusMetrics.scrape() |> Enum.join("\n")
+
+  defp series_count(label, values) do
+    Enum.count(:ets.tab2list(@observations), fn row ->
+      {_name, labels} = elem(row, 1)
+      labels[label] in values
+    end)
+  end
 
   defp value(body, name, match \\ "") do
     line =
@@ -271,7 +280,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       end
     end
 
-    assert PrometheusMetrics.stats().series == 8
+    assert series_count(:instance_id, ids) == 8
   end
 
   test "long configured route labels match gauges and stay separate in both exporters" do
@@ -313,7 +322,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       assert mapping =~ ~s(profile="#{profile}",chain="1",provider="#{provider}")
     end
 
-    assert PrometheusMetrics.stats().series == 4
+    assert series_count(:provider, providers) == 4
   end
 
   test "over-128-byte route IDs match canonical hashed telemetry and all route gauges" do
@@ -373,7 +382,7 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
       refute mapping =~ ~s(profile="#{profile}")
     end
 
-    assert PrometheusMetrics.stats().series == 4
+    assert series_count(:provider, Enum.map(providers, &BoundedIdentifier.encode/1)) == 4
   end
 
   test "real continuity admissions retain rejection kinds and reasons" do

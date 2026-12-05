@@ -10,6 +10,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   defmodule Result do
     @moduledoc false
 
+    # The high-water mark counts owners still within their method horizons.
     @enforce_keys [:items, :counters, :max_active]
     defstruct @enforce_keys
 
@@ -53,18 +54,22 @@ defmodule LassoWeb.RPCController.BatchExecutor do
 
   defp start_available(%{pending: []} = state), do: state
 
-  defp start_available(state) when map_size(state.active_by_ref) >= state.max_active,
-    do: state
-
   defp start_available(%{pending: [item | rest]} = state) do
-    if System.monotonic_time(:microsecond) >= item.deadline_us do
-      state
-      |> Map.put(:pending, rest)
-      |> put_result(item, {:error, :deadline_expired})
-      |> update_counter(:deadline)
-      |> start_available()
-    else
-      start_item(state, item, rest)
+    now_us = System.monotonic_time(:microsecond)
+
+    cond do
+      expired?(item, now_us) ->
+        state
+        |> Map.put(:pending, rest)
+        |> put_result(item, {:error, :deadline_expired})
+        |> update_counter(:deadline)
+        |> start_available()
+
+      length(active_horizons(state, now_us)) >= state.max_active ->
+        state
+
+      true ->
+        start_item(state, item, rest)
     end
   end
 
@@ -83,6 +88,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     case start_owner(state.supervisor, Lasso.Observability.Tracing.wrap(child)) do
       {:ok, pid} ->
         monitor = Process.monitor(pid)
+
         active = %{item: item, monitor: monitor, pid: pid}
 
         state
@@ -160,45 +166,39 @@ defmodule LassoWeb.RPCController.BatchExecutor do
         end
     after
       remaining_wait_ms(state) ->
-        expire_remaining(state)
+        expire_pending(state)
     end
   end
 
+  defp remaining_wait_ms(%{pending: []}), do: :infinity
+
   defp remaining_wait_ms(state) do
-    deadline_us =
-      Enum.reduce(state.pending, active_deadline(state), fn item, acc ->
-        min(item.deadline_us, acc)
-      end)
-
-    max(div(deadline_us - System.monotonic_time(:microsecond) + 999, 1_000), 0)
-  end
-
-  defp active_deadline(state) do
-    Enum.reduce(state.active_by_ref, :infinity, fn
-      {_ref, %{item: item}}, :infinity -> item.deadline_us
-      {_ref, %{item: item}}, acc -> min(item.deadline_us, acc)
-    end)
-  end
-
-  defp expire_remaining(state) do
     now_us = System.monotonic_time(:microsecond)
+    horizons = active_horizons(state, now_us)
 
-    state =
-      Enum.reduce(state.active_by_ref, state, fn {item_ref, active}, acc ->
-        if active.item.deadline_us <= now_us do
-          Process.exit(active.pid, :kill)
-          Process.demonitor(active.monitor, [:flush])
+    if length(horizons) < state.max_active do
+      0
+    else
+      deadline_us =
+        Enum.reduce(state.pending, Enum.min(horizons), fn item, acc ->
+          min(item.deadline_us, acc)
+        end)
 
-          acc
-          |> remove_active(item_ref, active.monitor)
-          |> put_result(active.item, {:error, :owner_unresponsive})
-          |> update_counter(:owner_unresponsive)
-        else
-          acc
-        end
-      end)
+      max(div(deadline_us - now_us + 999, 1_000), 0)
+    end
+  end
 
-    {expired, pending} = Enum.split_with(state.pending, &(&1.deadline_us <= now_us))
+  defp active_horizons(state, now_us) do
+    for {_ref, %{item: %{deadline_us: deadline_us}}} <- state.active_by_ref,
+        deadline_us > now_us,
+        do: deadline_us
+  end
+
+  defp expired?(item, now_us), do: item.deadline_us <= now_us
+
+  defp expire_pending(state) do
+    now_us = System.monotonic_time(:microsecond)
+    {expired, pending} = Enum.split_with(state.pending, &expired?(&1, now_us))
 
     state =
       Enum.reduce(expired, %{state | pending: pending}, fn item, acc ->
@@ -224,7 +224,8 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     do: put_in(state, [:results, item.index], {Map.take(item, @retained_item_keys), result})
 
   defp record_active_high_watermark(state) do
-    %{state | max_active_observed: max(state.max_active_observed, map_size(state.active_by_ref))}
+    active_count = length(active_horizons(state, System.monotonic_time(:microsecond)))
+    %{state | max_active_observed: max(state.max_active_observed, active_count)}
   end
 
   defp empty_counters do
@@ -232,7 +233,6 @@ defmodule LassoWeb.RPCController.BatchExecutor do
       completed: 0,
       deadline: 0,
       owner_down: 0,
-      owner_unresponsive: 0,
       spawn_failed: 0,
       stale_down: 0,
       stale_result: 0,

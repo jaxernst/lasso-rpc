@@ -4,7 +4,7 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
   alias Lasso.Core.Request.ExecutionScope
   alias LassoWeb.RPCController.BatchExecutor
 
-  test "runs at most four item owners and restores input order" do
+  test "admits at most four in-horizon owners and restores input order" do
     test_pid = self()
     deadline_us = System.monotonic_time(:microsecond) + 5_000_000
     items = Enum.map(0..7, &%{index: &1, request_id: "duplicate", deadline_us: deadline_us})
@@ -62,7 +62,7 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert result.max_active == 2
   end
 
-  test "an expired supervision horizon terminates active work and does not start queued work" do
+  test "expired queued work is not started" do
     test_pid = self()
     expired_us = System.monotonic_time(:microsecond) - 1
     items = Enum.map(0..7, &%{index: &1, deadline_us: expired_us})
@@ -70,10 +70,7 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     result =
       BatchExecutor.run(items, fn item, _scope ->
         send(test_pid, {:expired_item_started, item.index})
-
-        receive do
-          :never -> :ok
-        end
+        :unexpected_start
       end)
 
     assert result.max_active == 0
@@ -85,40 +82,52 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert started == []
   end
 
-  test "each active owner is bounded by its own deadline" do
+  test "the admission high-water mark excludes owners past their horizons" do
     test_pid = self()
     now_us = System.monotonic_time(:microsecond)
 
     items = [
-      %{index: 0, deadline_us: now_us + 50_000},
-      %{index: 1, deadline_us: now_us + 5_000_000}
+      %{index: 0, deadline_us: now_us + 250_000},
+      %{index: 1, deadline_us: now_us + 2_000_000}
     ]
 
     run =
       Task.async(fn ->
-        BatchExecutor.run(items, fn item, _scope ->
-          send(test_pid, {:independent_deadline_started, item.index, self()})
+        BatchExecutor.run(
+          items,
+          fn item, _scope ->
+            send(test_pid, {:batch_item_started, item.index, self()})
 
-          receive do
-            {:release_independent_deadline, 1} when item.index == 1 -> :later_result
-          end
-        end)
+            receive do
+              :release -> {:ok, item.index}
+            end
+          end,
+          max_active: 1
+        )
       end)
 
-    owners = receive_started_deadlines(2, %{})
-    send(Map.fetch!(owners, 1), {:release_independent_deadline, 1})
+    assert_receive {:batch_item_started, 0, first}
+    assert_receive {:batch_item_started, 1, second}, 1_000
 
-    assert %BatchExecutor.Result{
-             items: [
-               {%{index: 0}, {:error, :owner_unresponsive}},
-               {%{index: 1}, :later_result}
-             ],
-             counters: %{owner_unresponsive: 1, completed: 1}
-           } = Task.await(run)
+    try do
+      assert Process.alive?(first)
+      send(second, :release)
+      refute Task.yield(run, 0)
+      send(first, :release)
+
+      assert %BatchExecutor.Result{
+               items: [{%{index: 0}, {:ok, 0}}, {%{index: 1}, {:ok, 1}}],
+               counters: %{started: 2, completed: 2},
+               max_active: 1
+             } = Task.await(run)
+    after
+      Enum.each([first, second], &send(&1, :release))
+      Task.shutdown(run, :brutal_kill)
+    end
   end
 
-  test "the batch response does not wait past the strict item cutoff" do
-    deadline_us = System.monotonic_time(:microsecond) + 25_000
+  test "the batch takes an owner result that arrives after the item deadline" do
+    deadline_us = System.monotonic_time(:microsecond) + 100_000
 
     result =
       BatchExecutor.run([%{index: 0, deadline_us: deadline_us}], fn _item, _scope ->
@@ -127,11 +136,9 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
       end)
 
     assert %BatchExecutor.Result{
-             items: [{%{index: 0}, {:error, :owner_unresponsive}}],
-             counters: %{completed: 0, owner_unresponsive: 1}
+             items: [{%{index: 0}, :committed_result}],
+             counters: %{completed: 1}
            } = result
-
-    assert System.monotonic_time(:microsecond) < deadline_us + 100_000
   end
 
   test "supervisor failure produces bounded results without running item code" do
@@ -251,13 +258,6 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     after
       0 -> items
     end
-  end
-
-  defp receive_started_deadlines(0, owners), do: owners
-
-  defp receive_started_deadlines(remaining, owners) do
-    assert_receive {:independent_deadline_started, index, pid}
-    receive_started_deadlines(remaining - 1, Map.put(owners, index, pid))
   end
 
   defp wait_until(deadline_us) do

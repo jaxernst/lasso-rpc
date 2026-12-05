@@ -15,6 +15,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- An HTTP batch item now gets the upstream answer if it arrived in time, even when Lasso's processing finishes after the deadline. The batch could previously return `owner_unresponsive` and lose the answer.
+- When one HTTP batch item's processing exits abnormally, that item now returns its own `-32000` error with `data.reason` `owner_down`, and the other items keep their answers. The whole batch previously failed with HTTP 500.
+
 - Local block continuity limits a head against a qualified reference that is still fresh when the answer arrives. A head above the limit needs a fresh observation from another upstream. Three independent upstreams with agreeing recent cadence measurements can widen the response band. When blocks arrive in a burst, the first unsupported answer is refused and subsequent corroborated answers can be served. An above-bound refusal reports the reference credit used in the decision. See [block regression protection](docs/BLOCK_CONTINUITY.md).
 
 ## [0.13.0] - 2026-12-04
