@@ -9,7 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
-- Local block continuity refuses a head above a fresh qualified reference's bound until a fresh observation from another upstream supports it. Three independent upstreams with agreeing recent cadence measurements can widen the response band. When blocks arrive in a burst, the first unsupported answer is refused and subsequent corroborated answers can be served. An above-bound refusal reports the reference credit used in the decision. See [block regression protection](docs/BLOCK_CONTINUITY.md).
+- Local block continuity limits a head against a qualified reference that is still fresh when the answer arrives. A head above the limit needs a fresh observation from another upstream. Three independent upstreams with agreeing recent cadence measurements can widen the response band. When blocks arrive in a burst, the first unsupported answer is refused and subsequent corroborated answers can be served. An above-bound refusal reports the reference credit used in the decision. See [block regression protection](docs/BLOCK_CONTINUITY.md).
 
 ## [0.13.0] - 2026-12-04
 

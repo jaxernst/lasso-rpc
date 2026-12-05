@@ -218,6 +218,16 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
           integer(),
           String.t()
         ) :: map() | nil
+  def reference_refusal(
+        %HeadSnapshot{valid_through_ms: valid_through_ms},
+        _policy,
+        _height,
+        observed_at_ms,
+        _instance
+      )
+      when observed_at_ms > valid_through_ms,
+      do: nil
+
   def reference_refusal(snapshot, policy, height, observed_at_ms, instance) do
     band = HeadComparison.agreement_blocks(policy)
     cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
