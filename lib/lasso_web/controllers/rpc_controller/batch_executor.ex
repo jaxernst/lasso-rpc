@@ -5,6 +5,9 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
+  # The item owner enforces the request deadline. This watchdog bounds an owner
+  # that stops responding, including while it finishes work after an answer.
+  @owner_finish_window_us 1_000_000
   @retained_item_keys [:index, :request_id, :respond?]
 
   defmodule Result do
@@ -83,7 +86,13 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     case start_owner(state.supervisor, Lasso.Observability.Tracing.wrap(child)) do
       {:ok, pid} ->
         monitor = Process.monitor(pid)
-        active = %{item: item, monitor: monitor, pid: pid}
+
+        active = %{
+          item: item,
+          monitor: monitor,
+          pid: pid,
+          watchdog_us: item.deadline_us + @owner_finish_window_us
+        }
 
         state
         |> Map.put(:pending, rest)
@@ -174,9 +183,8 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   end
 
   defp active_deadline(state) do
-    Enum.reduce(state.active_by_ref, :infinity, fn
-      {_ref, %{item: item}}, :infinity -> item.deadline_us
-      {_ref, %{item: item}}, acc -> min(item.deadline_us, acc)
+    Enum.reduce(state.active_by_ref, :infinity, fn {_ref, active}, acc ->
+      min(active.watchdog_us, acc)
     end)
   end
 
@@ -185,7 +193,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
 
     state =
       Enum.reduce(state.active_by_ref, state, fn {item_ref, active}, acc ->
-        if active.item.deadline_us <= now_us do
+        if active.watchdog_us <= now_us do
           Process.exit(active.pid, :kill)
           Process.demonitor(active.monitor, [:flush])
 

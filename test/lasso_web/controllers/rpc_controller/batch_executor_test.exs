@@ -85,7 +85,7 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
     assert started == []
   end
 
-  test "each active owner is bounded by its own deadline" do
+  test "each active owner has its own watchdog" do
     test_pid = self()
     now_us = System.monotonic_time(:microsecond)
 
@@ -117,8 +117,8 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
            } = Task.await(run)
   end
 
-  test "the batch response does not wait past the strict item cutoff" do
-    deadline_us = System.monotonic_time(:microsecond) + 25_000
+  test "the batch takes an owner result that arrives after the item deadline" do
+    deadline_us = System.monotonic_time(:microsecond) + 100_000
 
     result =
       BatchExecutor.run([%{index: 0, deadline_us: deadline_us}], fn _item, _scope ->
@@ -127,11 +127,9 @@ defmodule LassoWeb.RPCController.BatchExecutorTest do
       end)
 
     assert %BatchExecutor.Result{
-             items: [{%{index: 0}, {:error, :owner_unresponsive}}],
-             counters: %{completed: 0, owner_unresponsive: 1}
+             items: [{%{index: 0}, :committed_result}],
+             counters: %{completed: 1, owner_unresponsive: 0}
            } = result
-
-    assert System.monotonic_time(:microsecond) < deadline_us + 100_000
   end
 
   test "supervisor failure produces bounded results without running item code" do
