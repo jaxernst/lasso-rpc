@@ -30,7 +30,17 @@ defmodule Lasso.Harness.HeadPolicyFloorCapTest do
 
       far_ahead = burst + 1_000
       serve(runaway, far_ahead)
-      assert read(tenant, runaway)["error"]["data"]["reason"] == "head_above_reference"
+
+      assert %{
+               "reason" => "head_above_reference",
+               "answered_height" => ^far_ahead,
+               "reference_height" => ^burst,
+               "band" => band,
+               "reference_credit" => credit
+             } = read(tenant, runaway)["error"]["data"]
+
+      assert is_integer(credit) and credit >= 0
+      assert far_ahead > burst + band + credit
       observed!(runaway, far_ahead)
       assert read(tenant, runaway)["error"]["data"]["reason"] == "head_above_reference"
     end)

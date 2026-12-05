@@ -171,6 +171,7 @@ defmodule Lasso.RPC.HeadPolicy do
       accepted(now, header, result, ctx)
     else
       {:reject, reason} -> reject(ctx, reason)
+      {:error, :head_above_reference, evidence} -> reject(ctx, :head_above_reference, evidence)
       {:error, reason} -> reject(ctx, reason)
     end
   end
@@ -229,7 +230,7 @@ defmodule Lasso.RPC.HeadPolicy do
   def metadata(%{head_policy: %{evidence: evidence}}), do: evidence
   def metadata(_), do: nil
 
-  defp reject(ctx, reason) do
+  defp reject(ctx, reason, evidence \\ %{}) do
     policy = ctx.head_policy
 
     error =
@@ -237,14 +238,18 @@ defmodule Lasso.RPC.HeadPolicy do
         category: :block_not_available,
         retriable?: true,
         breaker_penalty?: false,
-        data: %{
-          policy: "local",
-          scope: "profile_chain_instance",
-          reason: reason_text(reason),
-          minimum_height: policy.minimum_height,
-          target_height: policy.target,
-          max_head_age_ms: policy.max_head_age_ms
-        }
+        data:
+          Map.merge(
+            %{
+              policy: "local",
+              scope: "profile_chain_instance",
+              reason: reason_text(reason),
+              minimum_height: policy.minimum_height,
+              target_height: policy.target,
+              max_head_age_ms: policy.max_head_age_ms
+            },
+            evidence
+          )
       )
 
     {:retry, error, %{ctx | head_policy: %{policy | last_error: error}}}
@@ -375,9 +380,16 @@ defmodule Lasso.RPC.HeadPolicy do
   defp validate_reference(%{reference: nil}, _height, _now, _source), do: :ok
 
   defp validate_reference(policy, height, now, source) do
-    if HeadSuitability.above_reference?(policy.reference, policy.comparison, height, now, source),
-      do: {:error, :head_above_reference},
-      else: :ok
+    case HeadSuitability.reference_refusal(
+           policy.reference,
+           policy.comparison,
+           height,
+           now,
+           source
+         ) do
+      nil -> :ok
+      evidence -> {:error, :head_above_reference, evidence}
+    end
   end
 
   defp reason_text(:head_above_reference), do: "head_above_reference"

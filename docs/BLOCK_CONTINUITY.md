@@ -36,7 +36,9 @@ still push a valid answer above the response limit. Lasso refuses that answer wi
 fresh report from an independent upstream supports it within the same band
 and elapsed-block allowance. HTTP and WebSocket reports can both corroborate
 an answer. An upstream cannot corroborate itself. Two different endpoint URLs
-on the same vendor cluster can still corroborate each other.
+on the same vendor cluster can still corroborate each other. The refusal's
+JSON-RPC error data includes the answered height, reference height, band, and
+`reference_credit`, the number of elapsed blocks allowed by that decision.
 
 ## Reading state
 

@@ -210,15 +210,15 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
   defp normalize_hash(hash) when is_binary(hash) and hash != "", do: String.downcase(hash)
   defp normalize_hash(_unknown), do: nil
 
-  @doc "Checks a local head against the captured reference and fresh independent reports."
-  @spec above_reference?(
+  @doc "Returns the evidence for an above-bound refusal when no fresh peer corroborates it."
+  @spec reference_refusal(
           HeadSnapshot.t(),
           HeadComparison.Policy.t(),
           non_neg_integer(),
           integer(),
           String.t()
-        ) :: boolean()
-  def above_reference?(snapshot, policy, height, observed_at_ms, instance) do
+        ) :: map() | nil
+  def reference_refusal(snapshot, policy, height, observed_at_ms, instance) do
     band = HeadComparison.agreement_blocks(policy)
     cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
 
@@ -226,7 +226,8 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
       HeadCadence.credit_blocks(cadence, max(observed_at_ms - reported_at_ms, 0))
     end
 
-    reference_limit = snapshot.reference_height + credit.(snapshot.reference_observed_at_ms)
+    reference_credit = credit.(snapshot.reference_observed_at_ms)
+    reference_limit = snapshot.reference_height + reference_credit
 
     if height > reference_limit + band do
       band = response_band(snapshot, policy, band, observed_at_ms)
@@ -235,10 +236,16 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
         height > reported_height + band + credit.(reported_at_ms)
       end
 
-      height > reference_limit + band and
-        not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?)
-    else
-      false
+      if height > reference_limit + band and
+           not corroborated?(snapshot.route_heads, observed_at_ms, instance, above?) do
+        %{
+          answered_height: height,
+          reference_height: snapshot.reference_height,
+          reference_observed_at_ms: snapshot.reference_observed_at_ms,
+          band: band,
+          reference_credit: reference_credit
+        }
+      end
     end
   end
 
