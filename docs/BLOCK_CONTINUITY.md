@@ -35,7 +35,8 @@ of those windows and caps the band at 20 blocks.
 
 A block burst can push a valid answer above the response limit. Lasso refuses
 that answer with `head_above_reference` until a fresh report from an independent
-upstream supports it within the same band and elapsed-block allowance. HTTP
+upstream supports it within the same band and elapsed-block allowance. The
+report must exist by the time the answer arrives. HTTP
 and WebSocket reports can both corroborate an answer. An upstream cannot
 corroborate itself. Two different endpoint URLs on the same vendor cluster
 can still corroborate each other. The refusal's JSON-RPC error data includes

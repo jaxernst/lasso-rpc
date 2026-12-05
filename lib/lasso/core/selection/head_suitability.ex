@@ -306,7 +306,7 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
       for {{^instance, _transport}, head} <- heads, into: MapSet.new([instance]), do: head.voter
 
     Enum.any?(heads, fn {{candidate, _transport}, head} ->
-      observed_at_ms <= head.fresh_through_ms and
+      head.observed_at_ms <= observed_at_ms and observed_at_ms <= head.fresh_through_ms and
         not above?.(head.height, head.observed_at_ms) and
         candidate != instance and not MapSet.member?(reporters, head.voter) and
         MapSet.disjoint?(endpoints, endpoints(candidate))
