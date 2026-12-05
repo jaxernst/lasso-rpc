@@ -77,7 +77,7 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.end_with(ended, :providers_exhausted) === ended
   end
 
-  test "missing-block recovery preserves the extra-send allowance and return margin" do
+  test "missing-block recovery needs an attempt window and keeps a return margin" do
     state = request()
 
     attempt = %{
@@ -91,8 +91,7 @@ defmodule LassoCore.RequestSurfaceTest do
       missing: :none
     }
 
-    state = %{state | attempt: attempt}
-    spent = %{state | budget: %{state.budget | extra_send: :spent}, awaiting: :check_missing}
+    state = %{state | attempt: attempt, awaiting: :check_missing}
 
     routes = [{"alternate", :http}]
     [peer] = routes
@@ -106,17 +105,10 @@ defmodule LassoCore.RequestSurfaceTest do
     evidence =
       {"eth_getBlockByNumber", :client, false, {:some, 100}, {:some, {head, {"original", :http}}}}
 
-    assert {:await, _, [], {:decline_missing, :extra_send_spent}} =
-             Request.step(spent, {:settled, :ordinary, evidence})
+    assert {:await, %{hold: :missing_block} = recovery, [], :read_recovery_clock} =
+             Request.step(state, {:settled, :ordinary, evidence})
 
-    recovery = %{
-      state
-      | awaiting: :read_recovery_clock,
-        hold: :missing_block,
-        attempt: %{attempt | missing: {100, routes}}
-    }
-
-    assert {:await, %{budget: %{deadline_us: 75_000, extra_send: :spent}}, [],
+    assert {:await, %{budget: %{deadline_us: 75_000}, hold: :null_recovery}, [],
             {:recover, 100, ^routes}} =
              Request.step(recovery, {:recovery_clock, 50_000})
 
@@ -335,9 +327,8 @@ defmodule LassoCore.RequestSurfaceTest do
              Request.step(state, {:activated, :ok, :captured})
   end
 
-  test "a stale recovery activation returns its dispatch reservation and keeps the extra send spent" do
+  test "a stale recovery activation returns its dispatch reservation and keeps the recovery hold" do
     budget = Budget.new(100, {:replay_safe, :registry}, :none, "stale")
-    budget = %{budget | extra_send: :spent}
     {:ok, budget, _} = Budget.reserve_dispatch(budget, "peer", :http, 1_000, :no_fallback)
 
     request = %{
@@ -351,7 +342,6 @@ defmodule LassoCore.RequestSurfaceTest do
 
     assert request.budget.dispatch_count == 0
     assert request.budget.dispatched_channels == []
-    assert request.budget.extra_send == :spent
     assert request.hold == :null_recovery
   end
 

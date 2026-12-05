@@ -1,5 +1,6 @@
 defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.AttemptProjection
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
@@ -58,8 +59,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
           params: params
         })
 
-      # The error failover leaves the extra send unspent, but the one route that reported
-      # the block was already tried and is not sent the read again, so the null stands.
+      # The only route that reported the block has already been tried, so the null stands.
       assert %{"result" => nil} = response.body
       assert Enum.map(sent, & &1.fleet) == [peer.name, laggard.name]
 
@@ -202,6 +202,71 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
   test "an alternate's null is judged though the writes after it cross the deadline" do
     assert_alternate_judged(:null, :alternate_null)
+  end
+
+  for {alternate, decision} <- [
+        {:null, :alternate_null},
+        {:missing_block, :alternate_failed},
+        {:stale, :alternate_unavailable}
+      ] do
+    test "recovery ends after its #{alternate} alternate with a ready route left" do
+      world([:laggard, :peer, :peer], fn tenant, [laggard, peer, spare] = fleets, head ->
+        deferred!(tenant, fleets, laggard)
+        observed_by = System.monotonic_time(:millisecond)
+        credited!(tenant, fleets, laggard, @start + 2, observed_by)
+        height = advance(tenant, head, 2)
+        params = [hex(height), false]
+        pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> spare.name}
+        block_number = hex(height)
+        assert %{"result" => ^block_number} = Rpc.call(pinned, "eth_blockNumber").body
+
+        decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+
+        with_alternate(tenant, peer, head, unquote(alternate), fn expected_sends ->
+          {response, sent} =
+            Settle.closed(fn -> block_read(tenant, params) end, fleets, %{
+              method: "eth_getBlockByNumber",
+              params: params
+            })
+
+          assert {Enum.map(sent, & &1.fleet), response.body["result"]} ==
+                   {[laggard.name | expected_sends], nil}
+
+          for result <- [:proposed, unquote(decision)] do
+            assert {_, _, %{result: ^result}} =
+                     Settle.event(decisions, &(&1.profile == tenant.profile))
+          end
+        end)
+      end)
+    end
+  end
+
+  defp with_alternate(_tenant, peer, head, :null, run) do
+    alternate(peer, head, :null)
+    run.([peer.name])
+  end
+
+  defp with_alternate(_tenant, peer, _head, :missing_block, run) do
+    Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "header not found"})
+    run.([peer.name])
+  end
+
+  defp with_alternate(tenant, peer, _head, :stale, run) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, peer.name)
+    :ok = :meck.new(CircuitBreaker, [:passthrough, :no_link])
+
+    try do
+      :ok =
+        :meck.expect(CircuitBreaker, :activate_attempt, fn receipt, owner ->
+          if receipt.breaker_id == {instance, :http},
+            do: {:error, :stale},
+            else: :meck.passthrough([receipt, owner])
+        end)
+
+      run.([])
+    after
+      :meck.unload(CircuitBreaker)
+    end
   end
 
   defp assert_alternate_judged(alternate, decision) do

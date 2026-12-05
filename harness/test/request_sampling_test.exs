@@ -139,6 +139,52 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
+  for ingress <- [:http, :websocket] do
+    test "upstream invalid params is returned without failover over #{ingress}" do
+      with_upstreams(["invalid-params-first", "invalid-params-alternate"], [], fn
+        [first, alternate] = fleets, tenant ->
+          expected = %{"code" => -32_602, "message" => "invalid params"}
+          Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
+          Fleet.script(alternate, @method, [], {:answer, "0x42"})
+
+          pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> alternate.name}
+          assert %{"result" => "0x42"} = Rpc.call(pinned, @method, @params).body
+
+          {body, sends} =
+            Settle.closed(fn -> read_balance(tenant, unquote(ingress)) end, fleets, %{
+              method: @method,
+              params: @params
+            })
+
+          assert {Enum.map(sends, & &1.fleet), body["error"]} == {[first.name], expected}
+          refute Map.has_key?(body, "result")
+      end)
+    end
+  end
+
+  defp read_balance(tenant, :http) do
+    assert %{status: 200, body: body} = Rpc.call(tenant, @method, @params)
+    body
+  end
+
+  defp read_balance(tenant, :websocket) do
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    try do
+      Rpc.send!(wire, @method, @params)
+      ref = wire.reference
+      assert_receive {:rpc_frame, ^ref, {:text, payload}}, 2_000
+      assert %{"id" => 1} = body = Jason.decode!(payload)
+      body
+    after
+      Rpc.close!(wire)
+    end
+  end
+
   test "an owner failure checks the deadline after failed-attempt accounting" do
     timeouts = Application.fetch_env!(:lasso, :method_timeouts)
     put_env(:method_timeouts, Map.put(timeouts, @unavailable, 600))

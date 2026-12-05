@@ -224,7 +224,7 @@ defmodule LassoCore.SecondShellTest do
            inspect(MapSet.difference(MapSet.new(@reached), performed))
   end
 
-  test "missing-block failover steers without spending the held-answer send" do
+  test "missing-block error steers within the ordinary dispatch budget" do
     fleet = %{
       "a" => upstream(answer: {:error, :block_not_available}),
       "b" => upstream(head: @height - 1),
@@ -236,7 +236,6 @@ defmodule LassoCore.SecondShellTest do
     assert {:read_missing_heads, 8} in run.performed
     assert {:steer_missing, [1, 0], {:proposed, false}} in run.performed
     assert {:fallback, :plain} in run.performed
-    assert run.request.budget.extra_send == :available
     assert run.request.budget.dispatch_count == 2
   end
 

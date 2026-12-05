@@ -3,5 +3,5 @@ fcd7231d9f19	survived	Equal certainty ranks identify the same certainty, so eith
 1538ef3758af	survived	The ranks -1, 1 and 2 preserve the strict order of 0, 1 and 2.
 7db20aa639ba	survived	The ranks 0, 1 and 3 preserve the strict order of 0, 1 and 2.
 a9fb29e303f6	survived	The candidate walk and the two dispatch exhaustion sources are disjoint.
-b0511e2937ab	survived	The owner ending records in these clauses are disjoint.
-f63de96f6fe4	survived	The owner ending records in these clauses are disjoint.
+b2b671d84d4a	survived	The owner ending records in these clauses are disjoint.
+8909ed5f3516	survived	The owner ending records in these clauses are disjoint.
