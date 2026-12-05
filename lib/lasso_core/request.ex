@@ -11,7 +11,7 @@ defmodule LassoCore.Request do
 
   alias LassoCore.{Budget, Classify, MethodKind}
   alias LassoCore.Classify.Transaction
-  alias LassoCore.Request.{Claim, ErrorChoice, Recovery}
+  alias LassoCore.Request.{ErrorChoice, Recovery}
   require LassoCore.Ending
   alias LassoCore.Ending
 
@@ -62,7 +62,7 @@ defmodule LassoCore.Request do
         }
 
   @typedoc "The answer that must be served or released before the request can finish."
-  @type hold :: :none | :head | :missing_block | :null_recovery | {:claim_audit, :pending | :peer}
+  @type hold :: :none | :head | :missing_block | :null_recovery
 
   @typedoc "Whether the method sends a signed transaction, and whether it waits for its receipt."
   @type transaction :: :raw | :sync | :none
@@ -82,11 +82,9 @@ defmodule LassoCore.Request do
           rejection: error_report() | :none,
           exhaustion: :default | :log_range_limit,
           disposition: disposition(),
-          claim_eligible: boolean(),
           budget_effect: :keep | :release | :exclude,
           details: error_details() | :none,
           answer: {:success, :null | :empty_array | :other | nil} | :other,
-          claim: {:prepared | :unprepared, boolean()},
           recovery: Recovery.evidence() | {:steer, binary()} | :none,
           missing: {non_neg_integer(), [Budget.endpoint_key()]} | :none
         }
@@ -411,7 +409,6 @@ defmodule LassoCore.Request do
              historical: boolean(),
              details: error_details() | :none,
              answer: {:success, :null | :empty_array | :other | nil} | :other,
-             claim: {:prepared | :unprepared, boolean()},
              refusal: budget_refusal()
            }}
           | {:settled, :head | :ordinary, Recovery.evidence() | {:steer, binary()} | :none}
@@ -419,20 +416,16 @@ defmodule LassoCore.Request do
   @typedoc "The reads that follow an attempt's verdict."
   @type follow_up ::
           {:caller, caller_status()}
-          | {:claim_mode, :on | :off}
           | {:range,
              {:capability_refusal, error_report()}
              | {:range_limit, :local | :upstream}
              | :not_range_limit}
-          | {:clock, :claim | :recovery, integer()}
-          | {:peer, :some | :none}
+          | {:recovery_clock, integer()}
           | {:missing_declined, caller_status()}
           | {:missing_heads, [{Recovery.steer_evidence(), non_neg_integer()}]}
           | {:original_held, caller_status()}
           | :fallback_none
           | :alternate_unavailable
-          | {:finish, :success | {:error, atom() | nil}}
-          | {:claim_cutoff, integer()}
           | {:exhaustion_facts, error_facts()}
 
   @typedoc "Work the shell carries out before asking a question or finishing."
@@ -440,20 +433,14 @@ defmodule LassoCore.Request do
           :initialize_head
           | :abandon_receipt
           | :log_identity_rejection
-          | {:retire_error, :summarize | :discard,
-             :retry_started | :retry_dispatched | :null_recovery_discarded}
+          | {:retire_error, :retry_started | :retry_dispatched | :null_recovery_discarded}
           | {:commit, :credential_answered | :no_credential_answer}
-          | {:commit_peer, :credential_answered | :no_credential_answer}
-          | :record_claim_peer
           | :order_rest
           | {:steer_missing, [non_neg_integer()], Recovery.steer_decision()}
           | :note_failure
           | {:release_answer, :qualified | :attempt | :held, atom()}
-          | {:settle_claim, :served | :local_terminal | :inconclusive}
           | {:restore_original, :alternate_failed | :alternate_unavailable | :alternate_null}
-          | {:alternate_failed, :explained | :unexplained}
           | :note_alternate_latency
-          | :render_claim_deadline
 
   @typedoc "Work that gives the request its next observation."
   @type query ::
@@ -483,16 +470,11 @@ defmodule LassoCore.Request do
           | :check_missing
           | {:read_missing_heads, pos_integer()}
           | :check_caller
-          | :read_claim_mode
           | :translate_range
-          | {:read_clock, :claim | :recovery}
+          | :read_recovery_clock
           | :policy_retry
-          | :find_peer
-          | :claim_peer
           | {:fallback, :plain | :range_limit | :capability_refusal}
           | :discard_passed_over
-          | {:finish_claim, outcome()}
-          | {:claim_cutoff, atom() | nil}
           | {:prepare_exhaustion, exhaustion_source()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
           | {:decline_missing,
@@ -512,14 +494,10 @@ defmodule LassoCore.Request do
           | {:exhausted, ErrorChoice.choice(), ErrorChoice.choice(), ErrorChoice.choice(),
              boolean()}
           | {:follow, verdict()}
-          | {:claim_denied,
-             :dispatch_budget_denied | :deadline_denied | :no_peer | :extra_send_spent}
           | :fallback_failed
           | :alternate_replaced
           | :serve_success
           | :serve_original
-          | :claim_success
-          | :claim_error
           | {:stop, Ending.stop_reason()}
 
   @type exhaustion_source :: :selection | :candidates | :fallback | :dispatch
@@ -531,8 +509,6 @@ defmodule LassoCore.Request do
           :indeterminate_send
           | :method_unavailable
           | :success_rejected
-          | :peer_policy_rejected
-          | :peer_inconclusive
           | :range_terminal
           | :terminal
 
@@ -599,33 +575,6 @@ defmodule LassoCore.Request do
   defp settle(request, {:exhaustion, source}, effects),
     do: ask(request, {:prepare_exhaustion, source}, effects)
 
-  defp settle(request, :claim_success, effects),
-    do:
-      finish(
-        request,
-        :claim_success,
-        effects ++
-          [
-            {:release_answer, :held, :claim_audit_succeeded},
-            {:settle_claim, :served}
-          ]
-      )
-
-  defp settle(request, {:claim_error, :local_terminal}, effects),
-    do:
-      finish(
-        request,
-        :claim_error,
-        effects ++
-          [
-            {:release_answer, :held, :claim_audit_local_terminal},
-            {:settle_claim, :local_terminal}
-          ]
-      )
-
-  defp settle(request, {:claim_error, :inconclusive}, effects),
-    do: finish(request, :claim_error, effects ++ [{:settle_claim, :inconclusive}])
-
   defp settle(request, :serve_original, effects), do: finish(request, :serve_original, effects)
 
   defp settle(request, :alternate_replaced, effects),
@@ -638,9 +587,6 @@ defmodule LassoCore.Request do
             {:release_answer, :held, :null_recovery_replaced}
           ]
       )
-
-  defp settle(%{hold: {:claim_audit, _phase}} = request, result, effects),
-    do: ask(request, {:finish_claim, result}, effects)
 
   defp settle(%{hold: :null_recovery} = request, {:stop, :caller_abandoned} = result, effects),
     do: finish(request, result, effects ++ [{:release_answer, :held, :caller_abandoned}])
@@ -770,14 +716,6 @@ defmodule LassoCore.Request do
     end
   end
 
-  defp advance(%{hold: {:claim_audit, :pending}} = request, {:activated, :ok, retirement}),
-    do:
-      ask(
-        %{request | hold: {:claim_audit, :peer}},
-        :send,
-        retire_error(request, retirement, :retry_started) ++ [:record_claim_peer]
-      )
-
   defp advance(request, {:activated, :ok, retirement}), do: dispatch(request, retirement)
 
   defp advance(%{budget: budget} = request, {:activated, {:stale, {instance_id, transport}}}) do
@@ -815,11 +753,9 @@ defmodule LassoCore.Request do
       rejection: :none,
       exhaustion: :default,
       disposition: :continue,
-      claim_eligible: false,
       budget_effect: :keep,
       details: :none,
       answer: :other,
-      claim: {:unprepared, false},
       recovery: :none,
       missing: :none
     }
@@ -842,7 +778,6 @@ defmodule LassoCore.Request do
             historical: historical,
             details: details,
             answer: answer,
-            claim: claim,
             refusal: refusal
           }}
        ) do
@@ -852,7 +787,6 @@ defmodule LassoCore.Request do
         rejection: rejection,
         details: details,
         answer: answer,
-        claim: claim,
         budget_effect: budget_effect(request, historical, details)
     }
 
@@ -876,41 +810,10 @@ defmodule LassoCore.Request do
         {:release_answer, :qualified, :caller_abandoned}
       ])
 
-  defp advance(%{hold: :null_recovery} = request, {:claim_mode, mode}) do
-    if mode == :on and eligible_claim?(request),
-      do: alternate_failed(request, :explained),
-      else: alternate_failed(request, :unexplained)
-  end
-
-  defp advance(request, {:claim_mode, mode}),
-    do: translate(request, mode == :on and eligible_claim?(request))
-
   defp advance(%{attempt: attempt} = request, {:range, {:capability_refusal, refusal}}),
     do: ask(%{request | attempt: %{attempt | error: refusal}}, {:fallback, :capability_refusal})
 
-  defp advance(%{attempt: %{claim_eligible: true}} = request, {:range, _translation}),
-    do: follow(request, :claim)
-
-  defp advance(
-         %{
-           hold: :none,
-           budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
-           attempt: %{
-             fallback_eligible: true,
-             recovery: {:steer, _method},
-             ending: Ending.response(kind: :application_error),
-             error: {:typed, :block_not_available, _code, _constraint}
-           }
-         } = request,
-         {:range, :not_range_limit}
-       )
-       when count < limit,
-       do: ask(request, {:read_missing_heads, 8})
-
-  defp advance(%{attempt: %{fallback_eligible: true}} = request, {:range, :not_range_limit}),
-    do: ask(request, {:fallback, :plain})
-
-  defp advance(request, {:range, :not_range_limit}), do: follow(request, :terminal)
+  defp advance(request, {:range, :not_range_limit}), do: continue_failure(request, [])
 
   defp advance(%{attempt: attempt} = request, {:range, {:range_limit, :upstream}}),
     do:
@@ -926,42 +829,22 @@ defmodule LassoCore.Request do
     ask(request, {:fallback, :plain}, [{:steer_missing, order, decision}])
   end
 
-  defp advance(%{budget: budget} = request, {:clock, :claim, now_us}) do
-    if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms(),
-      do: claim_denied(request, :deadline_denied),
-      else: ask(request, :find_peer)
-  end
-
-  defp advance(request, {:peer, :none}), do: claim_denied(request, :no_peer)
-
-  defp advance(%{budget: budget} = request, {:peer, :some}) do
-    case Budget.spend_extra_send(budget) do
-      {:ok, budget} ->
-        request = %{
-          record_failure(request, :default)
-          | budget: budget,
-            hold: {:claim_audit, :pending}
-        }
-
-        ask(increment_retries(request), :claim_peer)
-
-      {:error, reason} ->
-        claim_denied(request, reason)
-    end
-  end
-
   defp advance(
          %{budget: %{deadline_us: deadline_us} = budget, attempt: %{missing: {height, routes}}} =
            request,
-         {:clock, :recovery, now_us}
+         {:recovery_clock, now_us}
        ) do
     return_margin_ms = 25
 
     if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms() + return_margin_ms do
       decline_missing(request, :deadline_denied)
     else
-      {:ok, budget} = Budget.spend_extra_send(budget)
-      budget = Budget.cap_deadline(budget, deadline_us - return_margin_ms * 1_000)
+      budget =
+        Budget.cap_deadline(
+          %{budget | extra_send: :spent},
+          deadline_us - return_margin_ms * 1_000
+        )
+
       request = record_success(%{request | budget: budget, hold: :null_recovery})
       ask(request, {:recover, height, routes})
     end
@@ -976,32 +859,6 @@ defmodule LassoCore.Request do
   defp advance(request, {:missing_declined, :gone}),
     do:
       done(request, {:stop, :caller_abandoned}, [{:release_answer, :qualified, :caller_abandoned}])
-
-  defp advance(request, {:finish, :success}), do: settle(request, :claim_success, [])
-
-  defp advance(%{terminal_reason: :caller_abandoned} = request, {:finish, {:error, category}}),
-    do: settle(request, {:claim_error, Claim.settlement(:caller_abandoned, category)}, [])
-
-  defp advance(request, {:finish, {:error, :cancelled}}),
-    do: settle(request, {:claim_error, :local_terminal}, [])
-
-  defp advance(request, {:finish, {:error, category}}),
-    do: ask(request, {:claim_cutoff, category})
-
-  defp advance(%{budget: %{deadline_us: deadline}} = request, {:claim_cutoff, now})
-       when now >= deadline,
-       do:
-         settle(
-           %{request | terminal_reason: :deadline_exhausted},
-           {:claim_error, :local_terminal},
-           [:render_claim_deadline]
-         )
-
-  defp advance(
-         %{awaiting: {:claim_cutoff, category}, terminal_reason: reason} = request,
-         {:claim_cutoff, _now}
-       ),
-       do: settle(request, {:claim_error, Claim.settlement(reason, category)}, [])
 
   defp advance(%{awaiting: {:prepare_exhaustion, source}} = request, {:exhaustion_facts, facts}) do
     %{given: given, range: range} = facts
@@ -1081,7 +938,7 @@ defmodule LassoCore.Request do
   defp transaction("eth_sendRawTransactionSync"), do: :sync
   defp transaction(_method), do: :none
 
-  @type retirement :: :none | {:captured | :uncaptured, :held | :unheld}
+  @type retirement :: :none | :captured | :uncaptured
 
   # Only a later send that may have reached its upstream retires a captured send's error.
   defp retire_dispatched_error(request, retirement, ending) do
@@ -1094,16 +951,12 @@ defmodule LassoCore.Request do
 
   defp retire_error(
          %{budget: %{execution_safety: :raw_transaction_broadcast}},
-         {:captured, _held},
+         :captured,
          :retry_started
        ),
        do: []
 
-  defp retire_error(_request, {_route, :held}, reason),
-    do: [{:retire_error, :summarize, reason}]
-
-  defp retire_error(_request, {_route, :unheld}, reason),
-    do: [{:retire_error, :discard, reason}]
+  defp retire_error(_request, _route, reason), do: [{:retire_error, reason}]
 
   defp rejected(%{attempt: %{rejection: rejection}} = request),
     do: increment_retries(record_error(request, rejection, :default))
@@ -1292,9 +1145,6 @@ defmodule LassoCore.Request do
     commit_attempt(request, credential_answer(ending))
   end
 
-  defp commit_attempt(%{hold: {:claim_audit, :peer}} = request, credential),
-    do: ask(request, :check_missing, [{:commit_peer, credential}])
-
   defp commit_attempt(request, credential),
     do: ask(request, :check_missing, [{:commit, credential}])
 
@@ -1418,28 +1268,13 @@ defmodule LassoCore.Request do
   defp determinate(%{attempt: %{disposition: :ok}} = request),
     do: follow(request, {:serve, :open})
 
-  defp determinate(%{hold: {:claim_audit, :peer}, attempt: %{disposition: :retry}} = request),
-    do: follow(request, :peer_policy_rejected)
-
   defp determinate(%{attempt: %{disposition: :retry}} = request),
     do: follow(request, :policy_retry)
 
-  defp determinate(%{hold: :null_recovery} = request), do: ask(request, :read_claim_mode)
+  defp determinate(%{hold: :null_recovery} = request),
+    do: restore_original(record_failure(request, :default), :alternate_failed, [:note_failure])
 
-  defp determinate(%{hold: {:claim_audit, :peer}} = request),
-    do: follow(request, :peer_inconclusive)
-
-  defp determinate(request), do: ask(request, :read_claim_mode, [:order_rest])
-
-  defp eligible_claim?(%{attempt: %{ending: ending, details: error, claim: inputs}}),
-    do: Claim.assess(ending, error, inputs) == :eligible_claim
-
-  defp translate(
-         %{log_read: true, attempt: %{details: details} = attempt} = request,
-         eligible
-       ) do
-    request = %{request | attempt: %{attempt | claim_eligible: eligible}}
-
+  defp determinate(%{log_read: true, attempt: %{details: details}} = request) do
     case details do
       %{category: category}
       when category not in [
@@ -1448,15 +1283,36 @@ defmodule LassoCore.Request do
              :invalid_params,
              :client_error
            ] ->
-        advance(request, {:range, :not_range_limit})
+        continue_failure(request, [:order_rest])
 
       _ ->
-        ask(request, :translate_range)
+        ask(request, :translate_range, [:order_rest])
     end
   end
 
-  defp translate(request, true), do: follow(request, :claim)
-  defp translate(request, false), do: advance(request, {:range, :not_range_limit})
+  defp determinate(request), do: continue_failure(request, [:order_rest])
+
+  defp continue_failure(
+         %{
+           hold: :none,
+           budget: %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
+           attempt: %{
+             fallback_eligible: true,
+             recovery: {:steer, _method},
+             ending: Ending.response(kind: :application_error),
+             error: {:typed, :block_not_available, _code, _constraint}
+           }
+         } = request,
+         effects
+       )
+       when count < limit,
+       do: ask(request, {:read_missing_heads, 8}, effects)
+
+  defp continue_failure(%{attempt: %{fallback_eligible: true}} = request, effects),
+    do: ask(request, {:fallback, :plain}, effects)
+
+  defp continue_failure(request, effects),
+    do: done(record_failure(request, :default), {:follow, :terminal}, effects)
 
   defp follow(
          %{hold: :null_recovery, attempt: %{answer: {:success, :null}}} = request,
@@ -1474,17 +1330,11 @@ defmodule LassoCore.Request do
   defp follow(%{attempt: %{answer: answer, recovery: evidence}} = request, {:serve, :open}),
     do: missing(request, Recovery.assess_answer(answer, evidence))
 
-  defp follow(%{budget: %{dispatch_count: count, dispatch_limit: limit}} = request, :claim)
-       when count >= limit,
-       do: claim_denied(request, :dispatch_budget_denied)
-
-  defp follow(request, :claim), do: ask(request, {:read_clock, :claim})
-
   defp follow(request, :policy_retry),
     do:
       ask(rejected(request), :policy_retry, [{:release_answer, :attempt, :head_policy_rejected}])
 
-  defp follow(request, verdict) when verdict in [:success_rejected, :peer_policy_rejected],
+  defp follow(request, :success_rejected = verdict),
     do:
       done(followed(request, verdict), {:follow, verdict}, [
         {:release_answer, :attempt, :head_policy_rejected}
@@ -1513,28 +1363,15 @@ defmodule LassoCore.Request do
         attempt: %{attempt | missing: {height, routes}}
     }
 
-    ask(request, {:read_clock, :recovery})
+    ask(request, :read_recovery_clock)
   end
-
-  defp decline_missing(%{hold: {:claim_audit, _}} = request, reason),
-    do: ask(request, {:decline_missing, reason})
 
   defp decline_missing(request, reason),
     do: ask(%{request | hold: :missing_block}, {:decline_missing, reason})
 
   # What following a verdict records of the attempt it ends.
   defp followed(request, :success_rejected), do: record_success(request)
-  defp followed(request, :peer_policy_rejected), do: rejected(request)
   defp followed(request, _verdict), do: record_failure(request, :default)
-
-  defp claim_denied(request, reason),
-    do: done(record_failure(request, :default), {:claim_denied, reason})
-
-  defp alternate_failed(request, explained),
-    do:
-      restore_original(record_failure(request, :default), :alternate_failed, [
-        {:alternate_failed, explained}
-      ])
 
   defp restore_original(request, decision, effects),
     do:
@@ -1544,7 +1381,7 @@ defmodule LassoCore.Request do
         effects ++
           [
             {:restore_original, decision},
-            {:retire_error, :discard, :null_recovery_discarded}
+            {:retire_error, :null_recovery_discarded}
           ]
       )
 
@@ -1573,8 +1410,6 @@ defmodule LassoCore.Request do
   defp next(request, :deadline_exhausted), do: bounded(request, :deadline_exhausted)
 
   @compile {:inline, answers?: 2}
-  defp answers?({:read_clock, purpose}, {:clock, purpose, _now_us}), do: true
-
   defp answers?(query, observation) when observation in [:fallback_none, :alternate_unavailable],
     do: accepts?(query, observation)
 
@@ -1602,17 +1437,14 @@ defmodule LassoCore.Request do
   defp accepts?(:check_missing, :settled), do: true
   defp accepts?({:read_missing_heads, _limit}, :missing_heads), do: true
   defp accepts?(:check_caller, :caller), do: true
-  defp accepts?(:read_claim_mode, :claim_mode), do: true
   defp accepts?(:translate_range, :range), do: true
+  defp accepts?(:read_recovery_clock, :recovery_clock), do: true
   defp accepts?({:decline_missing, _reason}, :missing_declined), do: true
   defp accepts?({:fallback, _kind}, tag) when tag in [:fallback_none, :next], do: true
 
   defp accepts?({:recover, _height, _routes}, tag) when tag in [:next, :alternate_unavailable],
     do: true
 
-  defp accepts?(:find_peer, :peer), do: true
-  defp accepts?({:finish_claim, _outcome}, :finish), do: true
-  defp accepts?({:claim_cutoff, _category}, :claim_cutoff), do: true
   defp accepts?({:prepare_exhaustion, _source}, :exhaustion_facts), do: true
   defp accepts?(:check_original_caller, :original_held), do: true
 
@@ -1624,7 +1456,6 @@ defmodule LassoCore.Request do
               :drop_candidate,
               :walk_on,
               :retry_passed_over,
-              :claim_peer,
               :policy_retry,
               :discard_passed_over
             ],
@@ -1689,7 +1520,6 @@ defmodule LassoCore.Request do
   @doc "Chooses what a terminal verdict answers with."
   @spec follow_error(verdict()) :: :owner_error | ErrorChoice.choice()
   def follow_error(:success_rejected), do: {:held, :head_policy, :as_is}
-  def follow_error(:peer_policy_rejected), do: {:held, :last_attempt, :as_is}
   def follow_error(_verdict), do: :owner_error
 
   @type held_error ::

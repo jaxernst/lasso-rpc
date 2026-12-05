@@ -27,7 +27,7 @@ defmodule LassoCore.ShellShapeTest do
     sites =
       for {:function, _, name, arity, _} = form <- forms,
           {:local, callee, callee_arity} <- calls(form),
-          {callee, callee_arity} in [query: 2, finish: 3, effect: 2, effects: 2],
+          {callee, callee_arity} in [query: 2, finish: 2, effect: 2, effects: 2],
           do: {{callee, callee_arity}, {name, arity}}
 
     assert Enum.sort(sites) == [
@@ -35,8 +35,7 @@ defmodule LassoCore.ShellShapeTest do
              {{:effects, 2}, {:effects, 2}},
              {{:effects, 2}, {:walk, 2}},
              {{:effects, 2}, {:walk, 2}},
-             {{:finish, 3}, {:query, 2}},
-             {{:finish, 3}, {:walk, 2}},
+             {{:finish, 2}, {:walk, 2}},
              {{:query, 2}, {:walk, 2}}
            ]
 
@@ -59,30 +58,28 @@ defmodule LassoCore.ShellShapeTest do
     assert [{:local, :query, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
              calls_with_args(await_body)
 
-    assert [{:local, :finish, 3, [_, _, {:atom, _, :ordinary}]}, {:local, :effects, 2, [_, _]}] =
+    assert [{:local, :finish, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
              calls_with_args(done_body)
 
     assert action_variables(await_body) == [variable(query), variable(await_effects)]
     assert action_variables(done_body) == [variable(result), variable(done_effects)]
   end
 
-  test "the finish instruction is applied to the prepared answer at completion" do
-    [{:function, _, :finish, 3, [prepared, finish]}] =
-      for {:function, _, :finish, 3, _} = form <- forms(@shell), do: form
+  test "the request completes its prepared answer at one boundary" do
+    [{:function, _, :finish, 2, [prepared, finish]}] =
+      for {:function, _, :finish, 2, _} = form <- forms(@shell), do: form
 
-    assert {:clause, _, [_, shell, instruction], [_ | _], body} = prepared
-    assert [{:local, :complete, 2, [answer, applied]}] = calls_with_args(body)
+    assert {:clause, _, [_, shell], [], body} = prepared
+    assert [{:local, :complete, 1, [answer]}] = calls_with_args(body)
     assert variable(answer) == variable(shell)
-    assert variable(applied) == variable(instruction)
 
-    assert {:clause, _, [outcome, shell, instruction], [], body} = finish
+    assert {:clause, _, [outcome, shell], [], body} = finish
 
     assert [
-             {:local, :complete, 2, [_, applied]},
+             {:local, :complete, 1, [_]},
              {:local, :prepare_answer, 2, [prepared_outcome, prepared_shell]}
            ] = calls_with_args(body)
 
-    assert variable(applied) == variable(instruction)
     assert variable(prepared_outcome) == variable(outcome)
     assert variable(prepared_shell) == variable(shell)
   end
@@ -114,8 +111,8 @@ defmodule LassoCore.ShellShapeTest do
   end
 
   test "completion applies the core's chosen reason without rewriting or stepping again" do
-    assert [{:function, _, :finalize_error, 4, clauses}] =
-             for({:function, _, :finalize_error, 4, _} = form <- forms(@shell), do: form)
+    assert [{:function, _, :finalize_error, 3, clauses}] =
+             for({:function, _, :finalize_error, 3, _} = form <- forms(@shell), do: form)
 
     assert {LassoCore.Request, :completion_guard, 2} in calls(clauses)
     refute {:local, :walk, 2} in calls(clauses)

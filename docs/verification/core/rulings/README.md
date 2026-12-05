@@ -21,14 +21,13 @@ Status: approved.
 **Scope.** One read in one place. `do_handle_owner_outcome` (`request_pipeline.ex:1518-1553`)
 reaches the `{:ok, result}` arm of the head-policy decision after head qualification
 (`HeadPolicy.accept`)
-and after every writer through the census at 1175 and the missing-block capture. When the
-request has a head policy (local or global), a missing-answer recovery in progress or a claim
-peer running (`require_open?`, 1534-1536), the arm calls `request_open`: the caller's liveness,
-then the owner's shutdown flag, then the clock. The branch drops the clock from this call and
+and after the attempt observation writers and missing-block capture. When the
+request has a head policy (local or global) or a missing-answer recovery in progress
+(`require_open?`, 1534-1536), the arm calls `request_open`: the caller's liveness, the owner's
+shutdown flag, then the clock. The branch drops the clock from this call and
 keeps the other two reads in the same order: the core asks `:caller_open?` there instead of
 `:request_open`. Every other check keeps its rule: an ordinary success still has no check, the
-local publication grant at 215, the null, empty and decline checks in `serve_success`, the
-claim settlement's own clock read in `ClaimAudit.finish_failure` and every other
+local publication grant at 215, the null, empty and decline checks in `serve_success` and every other
 `request_open` site.
 
 **Base.** A clock at or past the deadline releases the answer as `:deadline_exhausted`, credits
@@ -36,9 +35,7 @@ the route with a success in the attempt history without its latency, and calls
 `finalize_bounded_error(ctx, :deadline_exhausted)` (`request_pipeline.ex:1546-1552`): with a
 recovery in progress, `request_pipeline.ex:2407-2408` returns the held original through
 `return_original_null(ctx, :alternate_failed, ...)` (2078-2097); otherwise the request answers
-`-32000` with reason `deadline_exhausted`, and for a claim peer `ClaimAudit.finish_failure`
-(`lib/lasso/core/support/claim_audit.ex:241-288`) releases the held original and settles the
-audit as `:local_terminal`.
+`-32000` with reason `deadline_exhausted`.
 
 **Branch.** The accepted answer goes to `serve_success` exactly as an answer that arrived with
 time left: the recovery clauses at 1937-1958, then `handle_success`.
@@ -49,18 +46,18 @@ lease is handed to the caller and released as `:sent` after the write.
 | Path | Answer | Terminal and credited route | Releases | Recorded decision |
 |---|---|---|---|---|
 | Head policy, local or global, accepted | `-32000 Request deadline exhausted`, reason `deadline_exhausted` → the header | a dispatched deadline, no route → the upstream's response, crediting it | answer `:deadline_exhausted` → answer `:sent` | none |
-| Claim peer success | `-32000 Request deadline exhausted` → the peer's answer | a dispatched deadline, no route → the peer's response, crediting the peer | peer answer `:deadline_exhausted`, held original `:claim_audit_local_terminal` → held original `:claim_audit_succeeded`, peer answer `:sent` | audit `:local_terminal` → `:served` |
 | Recovery alternate, not null | the held null → the alternate's block | the original's response, crediting the lagging route → the alternate's response, crediting the alternate; missing-block result `:missing` → `:present` | alternate `:deadline_exhausted`, held null `:sent` → held null `:null_recovery_replaced`, alternate `:sent` | `:alternate_failed` → `:replaced` |
 | Recovery alternate, null | the held null, unchanged | the original's response, unchanged | alternate `:deadline_exhausted` → `:null_recovery_alternate_null`; held null `:sent` in both | `:alternate_failed` → `:alternate_null` |
 | Caller gone or owner shutting down | abandoned, answer released `:caller_abandoned` | unchanged | unchanged | unchanged |
 
-Two rows change an error into an answer, one changes which answer is served, and the null
-alternate changes only how its answer is released and the decision it records.
+The head-policy row changes an error into an answer, the block recovery row changes which
+answer is served, and the null alternate changes only how its answer is released
+and the decision it records.
 
 **What does not change.** Physical sends: the answer has arrived and no path above sends
 again. Every write before the arm, which has already run when the check is made: the breaker
 report, the probe request, the attempt projection, the knowledge, shadow and learning
-observations, the census at 1175 and the missing-block capture. Circuit and health state follow
+observations and the missing-block capture. Circuit and health state follow
 those writes, so they do not change either. The comparison found no visible difference outside
 each pin's own request.
 
@@ -68,16 +65,15 @@ each pin's own request.
 writes after the answer arrived is not the upstream's, and ordinary successes are already
 served this way.
 
-**Pins.** Each slows the census writer for the accepted answer past a 600 ms deadline and
-asserts the branch column. They fail on base. In the comparison, the head policy, claim peer and
-recovery alternate pins differ from base in what the client receives and in the request's
-duration, outcome and failover metrics, and in nothing else; the null alternate's pin changes
+**Pins.** Each slows an attempt observation writer for the accepted answer past a 600 ms deadline and
+asserts the branch column. They fail on base. In the comparison, the head-policy and recovery
+alternate pins differ in what the client receives and in the request's duration, outcome and
+failover metrics. The null alternate's pin changes
 nothing a client, upstream or operator sees.
 
 | Path | Test |
 |---|---|
 | Head policy | `harness/test/request_sampling_test.exs`, "a head-policy answer is served though the writes after it cross the deadline" |
-| Claim peer | `harness/test/request_sampling_test.exs`, "a claim peer's answer is served though the writes after it cross the deadline" |
 | Recovery alternate, not null | `harness/test/missing_block_recovery_test.exs`, "an alternate's block is judged though the writes after it cross the deadline" |
 | Recovery alternate, null | `harness/test/missing_block_recovery_test.exs`, "an alternate's null is judged though the writes after it cross the deadline" |
 | Caller gone | `harness/test/request_sampling_test.exs`, "a caller gone while the writes after a head-policy answer run abandons the request" |
@@ -277,41 +273,3 @@ dropped. The harness reaches the cut in "signed envelope methods stay in the tra
 and ambiguous responses end indeterminate" (`harness/test/send_policy_test.exs`, 10,000 copies
 of `ambiguous λ `), where only the classification's fingerprint differs, so the comparison
 lists nothing for it.
-
-## 8. A lease is released once
-
-Status: approved.
-
-**Base.** Each path that discards an answer releases its lease, and nothing stops a second
-path from releasing the same lease again. When a claim audit settles as a local terminal,
-`ClaimAudit.finish_failure` releases the held original as `:claim_audit_local_terminal`
-(`lib/lasso/core/support/claim_audit.ex:242-262`). The terminal error that answers instead
-carries no lease, so `finalize_selected_error` (`request_pipeline.ex:2343-2354`) then releases
-the last error as `:translated_or_replaced`, and when the last error is that same original the
-lease is released twice. A replacement on another path, or a lease reaching a finished request,
-repeats a release the same way.
-
-**Branch.** When a claim audit settles and releases its original, a last error that is that
-original gives up its lease with it (`ClaimAudit.release_original`), so the replacement at the
-finish finds no lease to release. Every other path releases straight to the admission worker.
-
-**Who can see it.** No client, upstream or operator. The admission worker removes a lease on its
-first release and emits the `[:lasso, :upstream_admission, :released]` event and the released
-count then; a later release of the same token finds nothing, emits nothing and counts nothing
-(`lib/lasso/core/transport/upstream_admission.ex:756-758, 796-826`). Lease tokens are unique
-references, so a repeat can never reach another request's lease. The repeat costs one call to an
-admission worker.
-
-**Why.** The repeat is a round trip on the request path that changes nothing. The worker's
-idempotent release and its reclaim of every lease whose owner exits (the `:DOWN` handler,
-`upstream_admission.ex:769-774`) are what bound a lease's life; the request keeps no ledger of
-its own.
-
-**Pins.** The scenario "a claim audit whose decision writer is slowed past the deadline"
-(`harness/test/support/differential_scenarios_test.exs`) holds the audit's first decision past
-the deadline, so the audit settles as a local terminal before any peer is tried and the last
-error is still the original. The repeated release is not something a client, upstream or
-operator sees, so the comparison lists nothing for it. `test/lasso_core/laws_test.exs` drives
-the core's retirements and claim settlements and fails on a second release of any lease, and
-`test/lasso_core/second_shell_test.exs` fails a generated walk that releases a lease twice,
-releases one after the finish, or both releases and hands off one.

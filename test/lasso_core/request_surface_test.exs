@@ -77,7 +77,7 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.end_with(ended, :providers_exhausted) === ended
   end
 
-  test "the extra-send allowance preserves the claim minimum and recovery return margin" do
+  test "missing-block recovery preserves the extra-send allowance and return margin" do
     state = request()
 
     attempt = %{
@@ -86,18 +86,13 @@ defmodule LassoCore.RequestSurfaceTest do
       identity: :none,
       route: :none,
       disposition: :ok,
-      claim_eligible: true,
       answer: {:success, :null},
       recovery: :none,
       missing: :none
     }
 
     state = %{state | attempt: attempt}
-    exhausted = %{state.budget | dispatch_count: state.budget.dispatch_limit, extra_send: :spent}
-    denied = %{state | budget: exhausted, awaiting: :translate_range}
-
-    assert {:done, [], {_, {:claim_denied, :dispatch_budget_denied}}} =
-             Request.step(denied, {:range, :not_range_limit})
+    spent = %{state | budget: %{state.budget | extra_send: :spent}, awaiting: :check_missing}
 
     routes = [{"alternate", :http}]
     [peer] = routes
@@ -112,28 +107,69 @@ defmodule LassoCore.RequestSurfaceTest do
       {"eth_getBlockByNumber", :client, false, {:some, 100}, {:some, {head, {"original", :http}}}}
 
     assert {:await, _, [], {:decline_missing, :extra_send_spent}} =
-             Request.step(%{denied | awaiting: :check_missing}, {:settled, :ordinary, evidence})
-
-    claim = %{state | awaiting: {:read_clock, :claim}}
-
-    assert {:await, _, [], :find_peer} = Request.step(claim, {:clock, :claim, 75_000})
-
-    assert {:done, [], {_, {:claim_denied, :deadline_denied}}} =
-             Request.step(claim, {:clock, :claim, 76_000})
+             Request.step(spent, {:settled, :ordinary, evidence})
 
     recovery = %{
       state
-      | awaiting: {:read_clock, :recovery},
+      | awaiting: :read_recovery_clock,
         hold: :missing_block,
         attempt: %{attempt | missing: {100, routes}}
     }
 
     assert {:await, %{budget: %{deadline_us: 75_000, extra_send: :spent}}, [],
             {:recover, 100, ^routes}} =
-             Request.step(recovery, {:clock, :recovery, 50_000})
+             Request.step(recovery, {:recovery_clock, 50_000})
 
     assert {:await, _, [], {:decline_missing, :deadline_denied}} =
-             Request.step(recovery, {:clock, :recovery, 51_000})
+             Request.step(recovery, {:recovery_clock, 51_000})
+  end
+
+  test "a log range refusal is translated unless the request already holds a recovery answer" do
+    original = {:typed, :invalid_params, {:some, -32_602}, :none}
+
+    attempt = %{
+      ending: Ending.response(kind: :application_error),
+      identity: :none,
+      route: :none,
+      error: original,
+      exhaustion: :default,
+      disposition: :continue,
+      details: %{category: :invalid_params},
+      fallback_eligible: true,
+      recovery: :none
+    }
+
+    state = %{request() | log_read: true, awaiting: :check_missing, attempt: attempt}
+
+    assert {:await, translating, [:order_rest], :translate_range} =
+             Request.step(state, {:settled, :ordinary, :none})
+
+    refusal = {:typed, :capability_violation, {:some, -32_005}, {:some, :block_span}}
+
+    assert {:await, %{attempt: %{error: ^refusal}}, [], {:fallback, :capability_refusal}} =
+             Request.step(translating, {:range, {:capability_refusal, refusal}})
+
+    assert {:await, %{attempt: %{exhaustion: :log_range_limit}}, [], {:fallback, :range_limit}} =
+             Request.step(translating, {:range, {:range_limit, :upstream}})
+
+    assert {:done, [], {_, {:follow, :range_terminal}}} =
+             Request.step(translating, {:range, {:range_limit, :local}})
+
+    non_range = %{state | attempt: %{attempt | details: %{category: :provider_error}}}
+
+    assert {:await, _, [:order_rest], {:fallback, :plain}} =
+             Request.step(non_range, {:settled, :ordinary, :none})
+
+    alternate = %{state | hold: :null_recovery, attempt: %{attempt | error: :opaque}}
+
+    assert {:await, %{attempted_channels: [%{category: :unknown, code: nil}]},
+            [
+              :note_failure,
+              {:restore_original, :alternate_failed},
+              {:retire_error, :null_recovery_discarded}
+            ],
+            :check_original_caller} =
+             Request.step(alternate, {:settled, :ordinary, :none})
   end
 
   test "error choice uses the current dispatch count, last attempt and range advice" do
@@ -238,7 +274,6 @@ defmodule LassoCore.RequestSurfaceTest do
 
   test "terminal policy verdicts name the error the adapter should render" do
     assert Request.follow_error(:success_rejected) == {:held, :head_policy, :as_is}
-    assert Request.follow_error(:peer_policy_rejected) == {:held, :last_attempt, :as_is}
     assert Request.follow_error(:terminal) == :owner_error
   end
 
@@ -290,25 +325,25 @@ defmodule LassoCore.RequestSurfaceTest do
     state = %{request() | awaiting: {:activate, 1_000}}
     signed = %{state | budget: %{state.budget | execution_safety: :raw_transaction_broadcast}}
 
-    assert {:await, _, [], :send} = Request.step(signed, {:activated, :ok, {:captured, :held}})
+    assert {:await, _, [], :send} = Request.step(signed, {:activated, :ok, :captured})
     assert {:await, _, [], :send} = Request.step(state, {:activated, :ok, :none})
 
-    assert {:await, _, [{:retire_error, :discard, :retry_started}], :send} =
-             Request.step(signed, {:activated, :ok, {:uncaptured, :unheld}})
+    assert {:await, _, [{:retire_error, :retry_started}], :send} =
+             Request.step(signed, {:activated, :ok, :uncaptured})
 
-    assert {:await, _, [{:retire_error, :summarize, :retry_started}], :send} =
-             Request.step(state, {:activated, :ok, {:captured, :held}})
+    assert {:await, _, [{:retire_error, :retry_started}], :send} =
+             Request.step(state, {:activated, :ok, :captured})
   end
 
-  test "a stale claim activation returns its ordinary reservation and keeps the extra send spent" do
+  test "a stale recovery activation returns its dispatch reservation and keeps the extra send spent" do
     budget = Budget.new(100, {:replay_safe, :registry}, :none, "stale")
-    {:ok, budget} = Budget.spend_extra_send(budget)
+    budget = %{budget | extra_send: :spent}
     {:ok, budget, _} = Budget.reserve_dispatch(budget, "peer", :http, 1_000, :no_fallback)
 
     request = %{
       Request.new(budget, "eth_getBalance", :unpinned)
       | awaiting: {:activate, 50_000},
-        hold: {:claim_audit, :pending}
+        hold: :null_recovery
     }
 
     assert {:await, request, [:abandon_receipt], :walk_on} =
@@ -317,19 +352,10 @@ defmodule LassoCore.RequestSurfaceTest do
     assert request.budget.dispatch_count == 0
     assert request.budget.dispatched_channels == []
     assert request.budget.extra_send == :spent
-    assert request.hold == {:claim_audit, :pending}
+    assert request.hold == :null_recovery
   end
 
-  test "activating a claim peer keeps its original lease and marks the peer in flight" do
-    state = %{request() | hold: {:claim_audit, :pending}, awaiting: {:activate, 1_000}}
-
-    assert {:await, %{hold: {:claim_audit, :peer}},
-            [{:retire_error, :summarize, :retry_started}, :record_claim_peer],
-            :send} =
-             Request.step(state, {:activated, :ok, {:uncaptured, :held}})
-  end
-
-  test "a recorded peer attempt carries its census role to the shell" do
+  test "a recorded success commits its credential before checking the answer" do
     attempt = %{
       identity: %{instance_id: "peer", transport: :http},
       ending: Ending.response(kind: :success),
@@ -338,7 +364,6 @@ defmodule LassoCore.RequestSurfaceTest do
       rejection: :none,
       details: :none,
       answer: :other,
-      claim: {:unprepared, false},
       budget_effect: :keep
     }
 
@@ -353,66 +378,11 @@ defmodule LassoCore.RequestSurfaceTest do
          historical: false,
          details: :none,
          answer: {:success, :other},
-         claim: {:unprepared, false},
          refusal: :answered
        }}
 
-    assert {:await, _, [{:commit_peer, :credential_answered}], :check_missing} =
-             Request.step(%{state | hold: {:claim_audit, :peer}}, report)
-
     assert {:await, _, [{:commit, :credential_answered}], :check_missing} =
              Request.step(state, report)
-  end
-
-  test "claim settlement serves the peer, restores the original or serves a local error" do
-    state = %{
-      request()
-      | hold: {:claim_audit, :peer},
-        awaiting: {:finish_claim, :fallback_failed}
-    }
-
-    assert {:done,
-            [
-              {:release_answer, :held, :claim_audit_succeeded},
-              {:settle_claim, :served}
-            ], {%{hold: :none}, :claim_success}} = Request.step(state, {:finish, :success})
-
-    assert {:await, settling, [], {:claim_cutoff, :server_error}} =
-             Request.step(state, {:finish, {:error, :server_error}})
-
-    assert {:done, [{:settle_claim, :inconclusive}], {%{hold: :none}, :claim_error}} =
-             Request.step(settling, {:claim_cutoff, state.budget.deadline_us - 1})
-
-    assert {:done,
-            [
-              :render_claim_deadline,
-              {:release_answer, :held, :claim_audit_local_terminal},
-              {:settle_claim, :local_terminal}
-            ],
-            {%{hold: :none, terminal_reason: :deadline_exhausted}, :claim_error}} =
-             Request.step(settling, {:claim_cutoff, state.budget.deadline_us})
-  end
-
-  test "a claim skips the cutoff read when its caller left or the answer is a cancellation" do
-    state = %{
-      request()
-      | hold: {:claim_audit, :peer},
-        awaiting: {:finish_claim, :fallback_failed}
-    }
-
-    effects = [
-      {:release_answer, :held, :claim_audit_local_terminal},
-      {:settle_claim, :local_terminal}
-    ]
-
-    assert {:done, ^effects, {_, :claim_error}} =
-             Request.step(state, {:finish, {:error, :cancelled}})
-
-    assert {:done, ^effects, {_, :claim_error}} =
-             Request.step(
-               %{state | terminal_reason: :caller_abandoned},
-               {:finish, {:error, :server_error}}
-             )
   end
 
   test "the completion guard chooses the prepared error, cancellation or deadline" do
@@ -424,10 +394,8 @@ defmodule LassoCore.RequestSurfaceTest do
     assert {%{terminal_reason: :deadline_exhausted}, {:close, :deadline_exhausted}} =
              Request.completion_guard(state, {:waiting, deadline})
 
-    claim = %{state | awaiting: {:finish_claim, :fallback_failed}, hold: {:claim_audit, :peer}}
-
-    assert {%{terminal_reason: :caller_abandoned, hold: {:claim_audit, :peer}},
-            {:close, :caller_abandoned}} = Request.completion_guard(claim, :gone)
+    assert {%{terminal_reason: :caller_abandoned}, {:close, :caller_abandoned}} =
+             Request.completion_guard(state, :gone)
   end
 
   test "a declined missing-block check serves a waiting caller or releases the answer once" do

@@ -593,9 +593,9 @@ Failure-rate deferral is the `load-balanced` weighting described in
 [routing](ROUTING.md#load-balanced); off, that strategy shares load equally. Runtime environment values populate
 that map at boot. No profile schema or database migration is required.
 
-The quota-exhaustion effect remains off. Claim auditing also
-remains off. The four settled effects accept no `shadow` mode. Knowledge uses
-node-local memory, no durable knowledge store, and no background model service.
+The quota-exhaustion effect remains off. The four settled effects accept no
+`shadow` mode. Knowledge uses node-local memory, no durable knowledge store, and
+no background model service.
 See [routing](ROUTING.md#learned-provider-limits) for evidence and safety rules.
 
 ## Routes and reserved providers

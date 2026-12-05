@@ -1,40 +1,29 @@
 defmodule Lasso.Test.Harness.RequestSamplingTest do
   @moduledoc """
-  When a request reads claim audit mode, its deadline and its parameter refusals relative to
+  When a request checks its deadline and parameter refusals relative to
   the observation writes that follow each attempt.
   """
   use ExUnit.Case, async: false
-  alias Lasso.Core.Support.ClaimAudit
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, RequestProjection}
-  alias Lasso.RPC.Response.{Capacity, Success}
+  alias Lasso.RPC.{
+    AttemptProjection,
+    RequestContext,
+    RequestOptions,
+    RequestPipeline,
+    RequestProjection
+  }
+
+  alias Lasso.RPC.Response.Capacity
 
   @moduletag :harness
   @moduletag feature: ["core-failover-3"]
   @method "eth_getBalance"
   @params ["0x1111111111111111111111111111111111111111", "latest"]
   @unavailable "vendor_method_unavailable"
-  @census [:lasso, :rpc, :claim_audit, :census]
   @block "eth_getBlockByNumber"
   @latest ["latest", false]
-
-  test "a census writer that turns claim audit off stops the claim before its peer is sent" do
-    {names, report} = claim_with_census_writer(:mode_off)
-
-    assert names == ["sampling-first"]
-    assert get_in(report, ["error", "code"]) == -32_602
-  end
-
-  # The deadline bounds the wait for an upstream, so an accepted answer is served however long
-  # the writes after it take.
-  test "a claim peer's answer is served though the writes after it cross the deadline" do
-    {names, report} = claim_with_census_writer(:cross_deadline)
-
-    assert names == ["sampling-first", "sampling-second"]
-    assert report == %{"result" => "0x42"}
-  end
 
   test "a head-policy answer is served though the writes after it cross the deadline" do
     head_policy_read(fn fleets, tenant, terminals ->
@@ -45,7 +34,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
           %{method: @block, params: @latest}
         )
 
-      assert_receive {:census_writer, :slow_success}, 200
+      assert_receive :attempt_writer_entered, 200
       assert Enum.map(sends, & &1.fleet) == ["sampling-head"]
       assert get_in(response.body, ["result", "number"]) == "0x2710"
       assert {_, _, %{result: :success}} = terminal(terminals, tenant)
@@ -61,7 +50,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         |> Rpc.wire!()
 
       Rpc.send!(wire, @block, @latest)
-      assert_receive {:census_writer, :slow_success}, 2_000
+      assert_receive :attempt_writer_entered, 2_000
       Rpc.close!(wire)
 
       assert {_, _, %{result: :error}} = terminal(terminals, tenant)
@@ -69,18 +58,23 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
-  test "a guarded method rejection checks whether its caller closed during the census" do
-    put_env(:claim_audit_mode, :on)
-
-    with_upstreams(["sampling-census-guard"], [], fn [fleet], tenant ->
+  test "a guarded method rejection checks whether its caller closed during attempt reporting" do
+    with_upstreams(["sampling-method-guard"], [], fn [fleet], tenant ->
       Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
       terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
-      handler = make_ref()
+      observer = self()
 
-      :ok =
-        :telemetry.attach(handler, @census, &__MODULE__.pause_census/4, {self(), tenant.profile})
+      pause = fn ->
+        send(observer, {:attempt_paused, self()})
 
-      try do
+        receive do
+          :resume_attempt -> :ok
+        after
+          2_000 -> :ok
+        end
+      end
+
+      with_attempt_writer(tenant, @unavailable, pause, fn ->
         wire =
           tenant.rpc_url
           |> String.replace("http://", "ws://")
@@ -88,37 +82,20 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
           |> Rpc.wire!()
 
         Rpc.send!(wire, @unavailable)
-        assert_receive {:census_paused, request}, 2_000
+        assert_receive {:attempt_paused, request}, 2_000
         Rpc.close!(wire)
         Process.sleep(100)
-        send(request, :resume_census)
+        send(request, :resume_attempt)
 
         {_, _, terminal} =
           Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @unavailable))
 
         assert terminal.diagnostic == :caller_abandoned
-      after
-        :telemetry.detach(handler)
-      end
+      end)
     end)
   end
 
-  @doc false
-  def pause_census(_, _, %{profile: profile, method: @unavailable}, {observer, profile}) do
-    send(observer, {:census_paused, self()})
-
-    receive do
-      :resume_census -> :ok
-    after
-      2_000 -> :ok
-    end
-  end
-
-  def pause_census(_, _, _, _), do: :ok
-
   test "exhaustion adopts the complete upstream method rejection and its provenance" do
-    put_env(:claim_audit_mode, :on)
-
     with_upstreams(["sampling-adopt-first", "sampling-adopt-second"], [], fn [first, second],
                                                                              tenant ->
       expected = %{
@@ -163,7 +140,6 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   end
 
   test "an owner failure checks the deadline after failed-attempt accounting" do
-    put_env(:claim_audit_mode, :on)
     timeouts = Application.fetch_env!(:lasso, :method_timeouts)
     put_env(:method_timeouts, Map.put(timeouts, @unavailable, 600))
 
@@ -197,33 +173,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end
   end
 
-  test "a settled claim audit drops the original error from the returned context" do
-    put_env(:claim_audit_mode, :on)
-
-    with_upstreams(["sampling-first", "sampling-second"], [], fn [first, second], tenant ->
-      Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
-      Fleet.script(second, @method, [], {:answer, "0x42"})
-
-      {result, calls} =
-        traced_calls(fn ->
-          RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
-        end)
-
-      assert {:ok, %Success{} = response, ctx} = result
-      assert {:ok, "0x42"} = Success.decode_result(response)
-      Capacity.release(response, :test_complete)
-
-      assert [{:release, _, :claim_audit_succeeded}, :terminal_projection] =
-               Enum.filter(calls, &match_completion_call/1)
-
-      assert ctx.claim_audit.status == :done
-      assert is_nil(ctx.claim_audit.original_error)
-    end)
-  end
-
   test "the adapter hands off the terminal error with its live lease" do
-    put_env(:claim_audit_mode, :off)
-
     with_upstreams(["sampling-error-lease"], [], fn [fleet], tenant ->
       Fleet.script(fleet, @method, [], {:error, -32_602, "invalid params"})
 
@@ -243,8 +193,6 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   end
 
   test "the adapter releases a deadline-replaced upstream error once" do
-    put_env(:claim_audit_mode, :on)
-
     with_upstreams(["sampling-replaced-error"], [], fn [fleet], tenant ->
       Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
       opts = %{options(tenant) | timeout_ms: 600}
@@ -266,35 +214,22 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
-  defp match_completion_call({:release, _, _}), do: true
-  defp match_completion_call(:terminal_projection), do: true
-  defp match_completion_call(_), do: false
-
-  # Ordering a failed attempt's siblings reads live gate and connection state, so it comes
-  # before the claim audit mode is read, on a terminal failure as on a fallback.
-  test "a terminal failure orders its siblings before it reads claim audit mode" do
-    assert_orders_siblings_first(:terminal, nil)
-  end
-
-  test "a fallback failure orders its siblings before it reads claim audit mode" do
-    assert_orders_siblings_first(:fallback, {:answer, "0x42"})
-  end
-
-  defp assert_orders_siblings_first(label, second_action) do
+  test "an upstream failure orders siblings before trying the fallback source" do
     names = ["sampling-order-first", "sampling-order-second"]
 
     with_upstreams(names, [], fn [first, second], tenant ->
-      Fleet.script(first, @method, [], failure(label))
-      if second_action, do: Fleet.script(second, @method, [], second_action)
+      Fleet.script(first, @method, [], {:error, -32_000, "internal error"})
+      Fleet.script(second, @method, [], {:answer, "0x42"})
 
       {result, calls} =
         traced_calls(fn ->
           RequestPipeline.execute_via_channels(31_337, @method, @params, options(tenant))
         end)
 
-      with {:ok, response, _ctx} <- result, do: Capacity.release(response, :test_complete)
+      assert {:ok, response, _ctx} = result
+      Capacity.release(response, :test_complete)
 
-      assert [:effect, :order_siblings, :mode | _] =
+      assert [:effect, :order_siblings, :fall_back | _] =
                Enum.drop_while(calls, &(&1 != :effect))
     end)
   end
@@ -341,9 +276,6 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
     end)
   end
 
-  defp failure(:terminal), do: {:error, -32_602, "invalid params"}
-  defp failure(:fallback), do: {:error, -32_000, "internal error"}
-
   # Trace request calls through the returned answer, before the test releases it.
   defp traced_calls(fun) do
     collector = spawn_link(&collect_calls/0)
@@ -351,13 +283,12 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
     try do
       Code.ensure_loaded!(RequestPipeline)
-      Code.ensure_loaded!(ClaimAudit)
       Code.ensure_loaded!(UpstreamAdmission)
       Code.ensure_loaded!(RequestProjection)
       1 = :trace.function(session, {RequestProjection, :record_and_enqueue, 7}, true, [])
       1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
-      1 = :trace.function(session, {ClaimAudit, :mode, 1}, true, [])
+      1 = :trace.function(session, {RequestPipeline, :fall_back, 2}, true, [:local])
       1 = :trace.function(session, {RequestPipeline, :completion_guard, 2}, true, [:local])
 
       1 =
@@ -399,7 +330,6 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   defp dispatch_count(%{request: %{budget: budget}}), do: budget.dispatch_count
 
   defp head_policy_read(fun) do
-    put_env(:claim_audit_mode, :on)
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     put_env(:method_timeouts, Map.put(timeouts, @block, 600))
 
@@ -414,83 +344,36 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       Fleet.script(fleet, @block, [], {:answer, header})
       Fleet.drain(fleet)
       terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
-      handler = make_ref()
-      config = {self(), tenant.profile, :slow_success}
-      :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
+      observer = self()
 
-      try do
-        fun.(fleets, tenant, terminals)
-      after
-        :telemetry.detach(handler)
+      pause = fn ->
+        send(observer, :attempt_writer_entered)
+        Process.sleep(750)
       end
+
+      with_attempt_writer(tenant, @block, pause, fn -> fun.(fleets, tenant, terminals) end)
     end)
   end
 
   defp terminal(terminals, tenant),
     do: Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @block))
 
-  defp claim_with_census_writer(writer) do
-    put_env(:claim_audit_mode, :on)
-    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    put_env(:method_timeouts, Map.put(timeouts, @method, 600))
+  defp with_attempt_writer(tenant, method, pause, fun) do
+    profile = tenant.profile
+    :ok = :meck.new(AttemptProjection, [:passthrough, :no_link])
 
-    with_upstreams(["sampling-first", "sampling-second"], [], fn [first, second] = fleets,
-                                                                 tenant ->
-      Fleet.script(first, @method, [], {:error, -32_602, "invalid params"})
-      Fleet.script(second, @method, [], {:answer, "0x42"})
+    :ok =
+      :meck.expect(AttemptProjection, :process, fn event, dispatcher, instance_id ->
+        if event.method == method and event.fact.identity.profile == profile, do: pause.()
+        :meck.passthrough([event, dispatcher, instance_id])
+      end)
 
-      handler = make_ref()
-      config = {self(), tenant.profile, writer}
-      :ok = :telemetry.attach(handler, @census, &__MODULE__.census/4, config)
-
-      try do
-        {response, sends} =
-          Settle.closed(
-            fn -> Rpc.call(Tenant.credentials(tenant), @method, @params) end,
-            fleets,
-            %{method: @method, params: @params}
-          )
-
-        assert_receive {:census_writer, ^writer}, 200
-        {Enum.map(sends, & &1.fleet), Map.take(response.body, ["result", "error"])}
-      after
-        :telemetry.detach(handler)
-      end
-    end)
+    try do
+      fun.()
+    after
+      :meck.unload(AttemptProjection)
+    end
   end
-
-  @doc false
-  def census(
-        _event,
-        _measurements,
-        %{profile: profile, method: @method, eligibility: :eligible_claim},
-        {observer, profile, :mode_off}
-      ) do
-    Application.put_env(:lasso, :claim_audit_mode, :off)
-    send(observer, {:census_writer, :mode_off})
-  end
-
-  def census(
-        _event,
-        _measurements,
-        %{profile: profile, method: @method, audit_role: :peer, category: :none},
-        {observer, profile, :cross_deadline}
-      ) do
-    send(observer, {:census_writer, :cross_deadline})
-    Process.sleep(750)
-  end
-
-  def census(
-        _event,
-        _measurements,
-        %{profile: profile, method: @block, category: :none},
-        {observer, profile, :slow_success}
-      ) do
-    send(observer, {:census_writer, :slow_success})
-    Process.sleep(750)
-  end
-
-  def census(_event, _measurements, _metadata, _config), do: :ok
 
   defp with_upstreams(names, tenant_opts, fun) do
     fleets = Enum.map(names, &Fleet.start!(self(), &1))

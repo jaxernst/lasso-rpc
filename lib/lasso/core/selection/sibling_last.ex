@@ -1,6 +1,5 @@
 defmodule Lasso.RPC.Selection.SiblingLast do
   @moduledoc false
-  alias Lasso.Core.Support.ClaimAudit
   alias Lasso.RPC.AttemptTerminal
   alias LassoCore.Rank
 
@@ -13,7 +12,7 @@ defmodule Lasso.RPC.Selection.SiblingLast do
       ) do
     if capability_refusal?(outcome) or
          Keyword.get(evidence, :constraint_kind) in [:archival, :capability_refusal] do
-      case ClaimAudit.vendor_group(channel) do
+      case vendor_group(channel) do
         nil ->
           ctx
 
@@ -35,12 +34,48 @@ defmodule Lasso.RPC.Selection.SiblingLast do
   def order(items, groups, channel, band) do
     items
     |> Enum.map(fn item ->
-      case ClaimAudit.vendor_group(channel.(item)) do
+      case vendor_group(channel.(item)) do
         nil -> {item, :unknown}
         group -> {item, group, band.(item)}
       end
     end)
     |> Rank.sibling_last(groups)
+  end
+
+  defp vendor_group(%{template_provider_config: config, transport: transport})
+       when is_map(config) do
+    url =
+      if transport == :ws,
+        do: Map.get(config, :ws_url),
+        else: Map.get(config, :url) || Map.get(config, :http_url)
+
+    if is_binary(url) and byte_size(url) <= 2_048 do
+      host = URI.parse(url).host
+      if is_binary(host), do: known_vendor(String.downcase(host))
+    end
+  end
+
+  defp vendor_group(_channel), do: nil
+
+  @vendor_domains [
+    {"alchemy.com", :alchemy},
+    {"drpc.org", :drpc},
+    {"publicnode.com", :publicnode},
+    {"blastapi.io", :blast},
+    {"ankr.com", :ankr},
+    {"1rpc.io", :one_rpc},
+    {"infura.io", :infura},
+    {"quiknode.pro", :quicknode},
+    {"thirdweb.com", :thirdweb},
+    {"chainstack.com", :chainstack},
+    {"chainstacklabs.com", :chainstack},
+    {"blockpi.network", :blockpi}
+  ]
+
+  defp known_vendor(host) do
+    Enum.find_value(@vendor_domains, fn {suffix, vendor} ->
+      if host == suffix or String.ends_with?(host, "." <> suffix), do: vendor
+    end)
   end
 
   defp capability_refusal?(%{result: {:error, %{category: category}, _}})

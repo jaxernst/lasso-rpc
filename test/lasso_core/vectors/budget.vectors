@@ -20,33 +20,6 @@
                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAVd2g4AAAQYn6pE">>,
                     dispatch_limit => 3,candidate_admission_limit => 16,
                     dispatched_channels => [],extra_send => available}}}.
-{spend_extra_send,[#{execution_safety => replay_safe,
-                     classified_by => registry,dispatch_count => 1,
-                     candidate_admission_count => 0,deadline_us => 25000,
-                     original_timeout_ms => 25,
-                     execution_nonce =>
-                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAANrKg4AAAQYn6pE">>,
-                     dispatch_limit => 5,candidate_admission_limit => 16,
-                     dispatched_channels => [{<<"z">>,http}],
-                     extra_send => spent}],
-                  {ok,{error,extra_send_spent}}}.
-{spend_extra_send,[#{execution_safety => raw_transaction_broadcast,
-                     classified_by => registry,dispatch_count => 0,
-                     candidate_admission_count => 0,deadline_us => 24000,
-                     original_timeout_ms => 24,
-                     execution_nonce =>
-                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN2eg4AAAQYn6pE">>,
-                     dispatch_limit => 4,candidate_admission_limit => 16,
-                     dispatched_channels => [],extra_send => available}],
-                  {ok,{ok,#{execution_safety => raw_transaction_broadcast,
-                            classified_by => registry,dispatch_count => 0,
-                            candidate_admission_count => 0,
-                            deadline_us => 24000,original_timeout_ms => 24,
-                            execution_nonce =>
-                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN2eg4AAAQYn6pE">>,
-                            dispatch_limit => 4,
-                            candidate_admission_limit => 16,
-                            dispatched_channels => [],extra_send => spent}}}}.
 {enter_fallback_phase,[#{execution_safety => replay_safe,
                          classified_by => registry,dispatch_count => 3,
                          candidate_admission_count => 0,deadline_us => 100000,
