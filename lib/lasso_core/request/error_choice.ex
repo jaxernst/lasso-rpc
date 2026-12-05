@@ -14,7 +14,7 @@ defmodule LassoCore.Request.ErrorChoice do
   - `{:replaced, made, answer}`: Lasso makes the error `made` and then answers with the choice
     `answer` instead, as a log read's range advice replaces any other error.
 
-  The rules read the request's errors, which the shell gathers once, and the shell renders a
+  The rules read the request's errors, which the request assembles, and the shell renders a
   choice's wording and bytes. Keys:
 
   - `:budget_only?`: every attempt was refused by an upstream request budget;
@@ -72,7 +72,7 @@ defmodule LassoCore.Request.ErrorChoice do
   end
 
   @doc "A log read's range advice replaces any other error the request ends with."
-  @spec advice(errors(), choice()) :: choice()
+  @spec advice(errors() | %{log_range_advice?: boolean()}, choice()) :: choice()
   def advice(_errors, {:replaced, _made, {:held, :log_range, _retry}} = choice), do: choice
 
   def advice(%{log_range_advice?: true}, choice),

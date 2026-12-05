@@ -136,6 +136,74 @@ defmodule LassoCore.RequestSurfaceTest do
              Request.step(recovery, {:clock, :recovery, 51_000})
   end
 
+  test "error choice uses the current dispatch count, last attempt and range advice" do
+    state = request()
+    spent = %{state | budget: %{state.budget | dispatch_count: state.budget.dispatch_limit}}
+    prior = %{category: :timeout, code: -32_007}
+    last = %{category: nil, code: false}
+    spent = %{spent | attempted_channels: [prior, last]}
+    facts = error_facts()
+    summary = {:last_attempt_summary, :none, :none}
+
+    assert Request.choose_error(spent, facts, :profile) == summary
+    assert Request.choose_error(spent, facts, :exhaustion) == {:providers_exhausted, summary}
+
+    advice = %{facts | range: :typed}
+    log_read = %{spent | log_read: true}
+    replaced = {:replaced, summary, {:held, :log_range, :as_is}}
+    assert Request.choose_error(log_read, advice, :dispatch) == replaced
+    assert Request.choose_error(spent, advice, :dispatch) == summary
+    assert Request.choose_error(log_read, facts, :dispatch) == summary
+
+    assert Request.choose_error(%{spent | attempted_channels: [prior]}, facts, :dispatch) ==
+             {:last_attempt_summary, {:some, -32_007}, {:some, :timeout}}
+
+    assert Request.error_advice(log_read, :typed, summary) == replaced
+    assert Request.error_advice(state, :typed, summary) == summary
+    assert Request.choose_error(state, facts, :profile) == {:held, :given, :as_is}
+    assert Request.choose_error(state, advice, :profile) == {:held, :log_range, :as_is}
+  end
+
+  test "the final error can adopt an upstream rejection only with a public response" do
+    state = request()
+    attempt = %{category: :method_not_found, code: -32_601}
+    state = %{state | attempted_channels: [attempt]}
+    facts = %{error_facts() | last: {:some, :method_not_found}, terminal_response?: true}
+
+    assert Request.choose_error(state, facts, {:method, {:some, :provider_error}}) ==
+             {:answer, {:held, :last_attempt, :as_is}, true}
+
+    assert Request.choose_error(
+             state,
+             %{facts | terminal_response?: false},
+             {:method, {:some, :provider_error}}
+           ) ==
+             {:keep, false}
+  end
+
+  test "profile exhaustion preserves a captured transaction's dispatched error" do
+    state = request()
+    signed = %{state | budget: %{state.budget | execution_safety: :raw_transaction_broadcast}}
+
+    facts = %{
+      error_facts()
+      | last: {:some, :invalid_params},
+        captured?: true,
+        terminal_response?: true
+    }
+
+    assert Request.choose_error(signed, facts, :profile) == {:held, :last_attempt, :as_is}
+    assert Request.choose_error(state, facts, :profile) == {:held, :given, :as_is}
+
+    refused = %{state | budget_refusals: [%{}]}
+
+    assert Request.choose_error(refused, facts, :exhaustion) ==
+             {:upstream_request_budget_exhausted, :budget_exhausted}
+
+    assert Request.choose_error(%{refused | non_budget_attempts: 1}, facts, :exhaustion) ==
+             {:providers_exhausted, {:no_upstream_completed, :admission_unavailable}}
+  end
+
   test "dispatch applies the request's retirement to the previous error" do
     state = %{request() | awaiting: {:activate, 1_000}}
     signed = %{state | budget: %{state.budget | execution_safety: :raw_transaction_broadcast}}
@@ -282,5 +350,9 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.source(:client, :some, :some, true) == {:pinned, :with_failover}
     assert Request.source(:system, :none, :some, true) == {:pinned, :with_failover}
     assert Request.source(:client, :none, :some, false) == {:pinned, :alone}
+  end
+
+  defp error_facts do
+    %{head: :none, last: :none, range: :none, captured?: false, terminal_response?: false}
   end
 end

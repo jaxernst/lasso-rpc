@@ -66,6 +66,27 @@ defmodule LassoCore.ShellShapeTest do
     assert action_variables(done_body) == [variable(result), variable(done_effects)]
   end
 
+  test "the finish instruction is applied to the prepared answer at completion" do
+    [{:function, _, :finish, 3, [prepared, finish]}] =
+      for {:function, _, :finish, 3, _} = form <- forms(@shell), do: form
+
+    assert {:clause, _, [_, shell, instruction], [_ | _], body} = prepared
+    assert [{:local, :complete, 2, [answer, applied]}] = calls_with_args(body)
+    assert variable(answer) == variable(shell)
+    assert variable(applied) == variable(instruction)
+
+    assert {:clause, _, [outcome, shell, instruction], [], body} = finish
+
+    assert [
+             {:local, :complete, 2, [_, applied]},
+             {:local, :prepare_answer, 2, [prepared_outcome, prepared_shell]}
+           ] = calls_with_args(body)
+
+    assert variable(applied) == variable(instruction)
+    assert variable(prepared_outcome) == variable(outcome)
+    assert variable(prepared_shell) == variable(shell)
+  end
+
   defp action_variables(body) do
     for {:local, callee, _, [argument | _]} <- calls_with_args(body),
         callee in [:effects, :finish, :query],

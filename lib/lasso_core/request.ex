@@ -1571,4 +1571,81 @@ defmodule LassoCore.Request do
   def source(_origin, _captured, :some, false), do: {:pinned, :alone}
 
   defp count(counts, category), do: Map.get(counts, category, 0)
+
+  @type held_error ::
+          {:some, atom() | nil} | :none
+
+  @type range_error :: :none | :error | :typed
+  @type error_facts :: %{
+          head: held_error(),
+          last: held_error(),
+          range: range_error(),
+          captured?: boolean(),
+          terminal_response?: boolean()
+        }
+
+  @doc "Chooses an exhaustion answer from the request and the adapter's retained errors."
+  @spec choose_error(
+          t(),
+          error_facts(),
+          :exhaustion | :dispatch | :profile | {:method, held_error()}
+        ) ::
+          {atom(), ErrorChoice.choice()}
+          | ErrorChoice.choice()
+          | {:keep, boolean()}
+          | {:answer, ErrorChoice.choice(), boolean()}
+  def choose_error(request, facts, selection) do
+    errors = errors(request, facts)
+
+    case selection do
+      :exhaustion -> ErrorChoice.exhaustion(errors)
+      :dispatch -> ErrorChoice.dispatch_exhaustion(errors)
+      :profile -> ErrorChoice.profile_exhaustion(errors)
+      {:method, category} -> ErrorChoice.method_rejection(errors, category)
+    end
+  end
+
+  @doc "Applies held range advice to the selected error."
+  @spec error_advice(t(), range_error(), ErrorChoice.choice()) :: ErrorChoice.choice()
+  def error_advice(%{log_read: log_read}, range, choice),
+    do: ErrorChoice.advice(%{log_range_advice?: log_read and range == :typed}, choice)
+
+  defp errors(
+         %{
+           budget: %{execution_safety: safety, dispatch_count: count, dispatch_limit: limit},
+           attempted_channels: attempts,
+           log_read: log_read
+         } = request,
+         %{
+           head: head,
+           last: last,
+           range: range,
+           captured?: captured?,
+           terminal_response?: terminal_response?
+         }
+       ) do
+    %{
+      budget_only?: match?(%{budget_refusals: [_ | _], non_budget_attempts: 0}, request),
+      dispatch_spent?: safety == :replay_safe and count >= limit,
+      dispatch_count: count,
+      head_policy_error: head,
+      last_attempt_error: last,
+      last_attempt: last_attempt(attempts),
+      log_range_advice?: log_read and range == :typed,
+      log_range_error?: range != :none,
+      policy_dispatched?: policy_dispatched_error?(captured?, safety, last != :none),
+      terminal_response?: terminal_response?,
+      attempts: attempts
+    }
+  end
+
+  defp last_attempt([]), do: :none
+
+  defp last_attempt([%{category: category, code: code}]),
+    do: {:some, {present(code), present(category)}}
+
+  defp last_attempt([_ | rest]), do: last_attempt(rest)
+
+  defp present(value) when value in [nil, false], do: :none
+  defp present(value), do: {:some, value}
 end
