@@ -419,20 +419,15 @@ defmodule LassoCore.RequestSurfaceTest do
     state = %{request() | awaiting: :done}
     deadline = state.budget.deadline_us
 
-    assert {:done, [], {^state, {:finish_error, :render}}} =
-             Request.step(state, {:completion_guard, {:waiting, deadline - 1}})
+    assert {^state, :render} = Request.completion_guard(state, {:waiting, deadline - 1})
 
-    assert {:done, [],
-            {%{terminal_reason: :deadline_exhausted},
-             {:finish_error, {:close, :deadline_exhausted}}}} =
-             Request.step(state, {:completion_guard, {:waiting, deadline}})
+    assert {%{terminal_reason: :deadline_exhausted}, {:close, :deadline_exhausted}} =
+             Request.completion_guard(state, {:waiting, deadline})
 
     claim = %{state | awaiting: {:finish_claim, :fallback_failed}, hold: {:claim_audit, :peer}}
 
-    assert {:done, [],
-            {%{terminal_reason: :caller_abandoned, hold: {:claim_audit, :peer}},
-             {:finish_error, {:close, :caller_abandoned}}}} =
-             Request.step(claim, {:completion_guard, :gone})
+    assert {%{terminal_reason: :caller_abandoned, hold: {:claim_audit, :peer}},
+            {:close, :caller_abandoned}} = Request.completion_guard(claim, :gone)
   end
 
   test "a declined missing-block check serves a waiting caller or releases the answer once" do

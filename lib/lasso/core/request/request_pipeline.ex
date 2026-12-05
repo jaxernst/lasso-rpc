@@ -203,9 +203,6 @@ defmodule Lasso.RPC.RequestPipeline do
         walk = %{walk | ctx: %{ctx | request: request}}
         query(query, effects(effects, walk))
 
-      {:done, [], {request, {:finish_error, choice}}} ->
-        {choice, %{ctx | request: request}}
-
       {:done, effects, {request, result}} ->
         walk = %{walk | ctx: %{ctx | request: request}}
         finish(result, effects(effects, walk), :ordinary)
@@ -2018,16 +2015,13 @@ defmodule Lasso.RPC.RequestPipeline do
   defp finalize_error(jerr, ctx, caller_guard, settle) do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
-    {openness, ctx} =
+    {request, openness} =
       case Request.error_openness(guard_state, ctx.request, jerr.category) do
-        {request, :ask} ->
-          walk({:completion_guard, completion_guard(ctx, caller_guard)}, %{
-            ctx: %{ctx | request: request}
-          })
-
-        {request, openness} ->
-          {openness, %{ctx | request: request}}
+        {request, :ask} -> Request.completion_guard(request, completion_guard(ctx, caller_guard))
+        decision -> decision
       end
+
+    ctx = %{ctx | request: request}
 
     case openness do
       :render ->

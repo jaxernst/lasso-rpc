@@ -46,23 +46,11 @@ defmodule LassoCore.ShellShapeTest do
             [
               {:case, _,
                {:call, _, {:remote, _, {:atom, _, LassoCore.Request}, {:atom, _, :step}}, _},
-               [await, guarded, done]}
+               [await, done]}
             ]} = walk
 
     assert {:clause, _, [{:tuple, _, [{:atom, _, :await}, _, await_effects, query]}], [],
             await_body} = await
-
-    assert {:clause, _,
-            [
-              {:tuple, _,
-               [
-                 {:atom, _, :done},
-                 {nil, _},
-                 {:tuple, _, [_, {:tuple, _, [{:atom, _, :finish_error}, choice]}]}
-               ]}
-            ], [], [{:tuple, _, [returned_choice, _ctx]}]} = guarded
-
-    assert variable(returned_choice) == variable(choice)
 
     assert {:clause, _,
             [{:tuple, _, [{:atom, _, :done}, done_effects, {:tuple, _, [_, result]}]}], [],
@@ -115,6 +103,41 @@ defmodule LassoCore.ShellShapeTest do
              {:local, :walk, 2},
              {:local, :caller_status, 1}
            ]
+  end
+
+  test "the owner terminal renderer consumes the request's choice" do
+    assert [{:function, _, :owner_terminal_error, 3, clauses}] =
+             for({:function, _, :owner_terminal_error, 3, _} = form <- forms(@shell), do: form)
+
+    assert {LassoCore.Request, :owner_terminal, 3} in calls(clauses)
+    refute {LassoCore.Request.ErrorChoice, :owner_terminal, 2} in calls(clauses)
+  end
+
+  test "completion applies the core's chosen reason without rewriting or stepping again" do
+    assert [{:function, _, :finalize_error, 4, clauses}] =
+             for({:function, _, :finalize_error, 4, _} = form <- forms(@shell), do: form)
+
+    assert {LassoCore.Request, :completion_guard, 2} in calls(clauses)
+    refute {:local, :walk, 2} in calls(clauses)
+    refute {Lasso.RPC.RequestContext, :put_terminal_reason, 2} in calls(clauses)
+  end
+
+  test "exhaustion renders the preliminary, profile and final choices in order" do
+    assert [{:function, _, :prepare_answer, 2, clauses}] =
+             for({:function, _, :prepare_answer, 2, _} = form <- forms(@shell), do: form)
+
+    assert [{choices, body}] =
+             for(
+               {:clause, _, [{:tuple, _, [{:atom, _, :exhausted} | choices]}, _], [], body} <-
+                 clauses,
+               do: {Enum.take(choices, 3), body}
+             )
+
+    assert Enum.map(choices, &variable/1) ==
+             for(
+               {:local, :render_error, 3, [choice | _]} <- calls_with_args(body),
+               do: variable(choice)
+             )
   end
 
   defp action_variables(body) do
