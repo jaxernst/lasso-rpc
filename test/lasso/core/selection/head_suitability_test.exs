@@ -35,6 +35,32 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
     end
   end
 
+  test "a reference bounds answers through the last millisecond of freshness", %{chain: chain} do
+    observed_at = 1_000
+    policy = HeadEvidence.policy(250)
+
+    reports = [
+      observation(chain, "reference-a", 10_000, observed_at),
+      observation(chain, "reference-b", 10_000, observed_at)
+    ]
+
+    snapshot = HeadComparison.derive(chain, reports, policy, observed_at)
+    expires_at = snapshot.valid_through_ms
+
+    assert %{answered_height: 11_000, reference_height: 10_000} =
+             HeadSuitability.reference_refusal(snapshot, policy, 11_000, expires_at, "answerer")
+
+    assert is_nil(
+             HeadSuitability.reference_refusal(
+               snapshot,
+               policy,
+               11_000,
+               expires_at + 1,
+               "answerer"
+             )
+           )
+  end
+
   defp observation(chain, instance, height, observed_at_ms) do
     {:ok, observation} =
       HeadObservation.http(
