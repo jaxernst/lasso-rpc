@@ -37,8 +37,7 @@ defmodule LassoCore.Budget do
           dispatch_count: non_neg_integer(),
           candidate_admission_limit: pos_integer(),
           candidate_admission_count: non_neg_integer(),
-          dispatched_channels: [endpoint_key()],
-          extra_send: :available | :spent
+          dispatched_channels: [endpoint_key()]
         }
 
   @doc "Least time a request needs left to dispatch."
@@ -76,8 +75,7 @@ defmodule LassoCore.Budget do
       dispatch_count: 0,
       candidate_admission_limit: @max_candidate_admissions,
       candidate_admission_count: 0,
-      dispatched_channels: [],
-      extra_send: :available
+      dispatched_channels: []
     }
   end
 

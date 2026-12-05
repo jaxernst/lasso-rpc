@@ -10,14 +10,14 @@
            dispatch_count => 0,execution_nonce => <<"n">>,
            candidate_admission_count => 0,dispatched_channels => [],
            original_timeout_ms => 0,dispatch_limit => 3,
-           candidate_admission_limit => 16,extra_send => available,
+           candidate_admission_limit => 16,
            classified_by => registry}}}.
 {remaining_ms,[#{deadline_us => 1000000,
                  execution_safety => raw_transaction_broadcast,
                  dispatch_count => 0,execution_nonce => <<"n">>,
                  candidate_admission_count => 0,dispatched_channels => [],
                  original_timeout_ms => 1000,dispatch_limit => 3,
-                 candidate_admission_limit => 16,extra_send => available,
+                 candidate_admission_limit => 16,
                  classified_by => registry},
                1000000],
               {ok,0}}.
@@ -26,7 +26,7 @@
                      dispatch_count => 0,execution_nonce => <<"n">>,
                      candidate_admission_count => 0,dispatched_channels => [],
                      original_timeout_ms => 1000,dispatch_limit => 3,
-                     candidate_admission_limit => 16,extra_send => available,
+                     candidate_admission_limit => 16,
                      classified_by => registry},
                    <<"a">>,http,0,fallback_available],
                   {ok,{ok,#{deadline_us => 1000000,
@@ -35,8 +35,7 @@
                             candidate_admission_count => 0,
                             dispatched_channels => [{<<"a">>,http}],
                             original_timeout_ms => 1000,dispatch_limit => 3,
-                            candidate_admission_limit => 16,
-                            extra_send => available,classified_by => registry},
+                            candidate_admission_limit => 16,classified_by => registry},
                           600}}}.
 {reserve_dispatch,[#{deadline_us => 1000000,
                      execution_safety => raw_transaction_broadcast,
@@ -44,7 +43,7 @@
                      candidate_admission_count => 0,
                      dispatched_channels => [{<<"a">>,http}],
                      original_timeout_ms => 1000,dispatch_limit => 3,
-                     candidate_admission_limit => 16,extra_send => available,
+                     candidate_admission_limit => 16,
                      classified_by => registry},
                    <<"a">>,ws,0,fallback_available],
                   {ok,{error,duplicate_dispatch}}}.
@@ -53,7 +52,7 @@
                      candidate_admission_count => 0,
                      dispatched_channels => [{<<"a">>,http}],
                      original_timeout_ms => 1000,dispatch_limit => 3,
-                     candidate_admission_limit => 16,extra_send => available,
+                     candidate_admission_limit => 16,
                      classified_by => registry},
                    <<"a">>,ws,0,no_fallback],
                   {ok,{ok,#{deadline_us => 1000000,
@@ -63,8 +62,7 @@
                             dispatched_channels =>
                                 [{<<"a">>,ws},{<<"a">>,http}],
                             original_timeout_ms => 1000,dispatch_limit => 3,
-                            candidate_admission_limit => 16,
-                            extra_send => available,classified_by => registry},
+                            candidate_admission_limit => 16,classified_by => registry},
                           1000}}}.
 {wait_ms,[1000,0],{ok,1}}.
 {wait_ms,[1001,0],{ok,2}}.

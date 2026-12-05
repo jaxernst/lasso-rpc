@@ -477,8 +477,7 @@ defmodule LassoCore.Request do
           | :discard_passed_over
           | {:prepare_exhaustion, exhaustion_source()}
           | {:recover, non_neg_integer(), [Budget.endpoint_key()]}
-          | {:decline_missing,
-             :no_fresh_evidence | :extra_send_spent | :dispatch_budget_denied | :deadline_denied}
+          | {:decline_missing, :no_fresh_evidence | :dispatch_budget_denied | :deadline_denied}
           | :check_original_caller
 
   @typedoc "How the shell finishes the phase, using its final request accounting."
@@ -839,11 +838,7 @@ defmodule LassoCore.Request do
     if Budget.remaining_ms(budget, now_us) < Budget.minimum_attempt_ms() + return_margin_ms do
       decline_missing(request, :deadline_denied)
     else
-      budget =
-        Budget.cap_deadline(
-          %{budget | extra_send: :spent},
-          deadline_us - return_margin_ms * 1_000
-        )
+      budget = Budget.cap_deadline(budget, deadline_us - return_margin_ms * 1_000)
 
       request = record_success(%{request | budget: budget, hold: :null_recovery})
       ask(request, {:recover, height, routes})
@@ -1345,9 +1340,6 @@ defmodule LassoCore.Request do
   defp missing(request, :ordinary), do: done(record_success(request), :serve_success)
 
   defp missing(request, {:declined, reason}), do: decline_missing(request, reason)
-
-  defp missing(%{budget: %{extra_send: :spent}} = request, {:recover, _height, _routes}),
-    do: decline_missing(request, :extra_send_spent)
 
   defp missing(
          %{budget: %{dispatch_count: count, dispatch_limit: limit}} = request,
