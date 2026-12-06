@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- Local head protection can recover after a rollback or an incorrectly high upstream head. It still retries stale lower heads.
+
 - A height returned by `eth_blockNumber` is available to missing-block recovery before the client receives it, so a follow-up block read can retry the route that reported the height even while head projection is delayed.
 
 - An HTTP batch item now gets the upstream answer if it arrived in time, even when Lasso's processing finishes after the deadline. The batch could previously return `owner_unresponsive` and lose the answer.

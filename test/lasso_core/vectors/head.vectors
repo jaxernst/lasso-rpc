@@ -57,3 +57,24 @@
         {ok,advance}}.
 %% The recorded acquisition?/2 rows that acquire nothing: their acquisition is none.
 {acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>]],{ok,none}}.
+
+%% Local floor lifetime with a 2,000 ms agreement window and a 200 ms block time.
+%% A floor without a block timestamp can come from a restored publication.
+{header,[102200,{ok,99,102,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>nil,installed_at_ms=>100000}},
+                200,2000},60000}],
+        {ok,{reject,head_regression}}}.
+{header,[102201,{ok,99,102,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>nil,installed_at_ms=>100000}},
+                200,2000},60000}],
+        {ok,reseat}}.
+%% A future timestamp at installation still ages from installation after the clock passes it.
+{header,[102201,{ok,99,101,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>101000,installed_at_ms=>100000}},
+                200,2000},60000}],
+        {ok,reseat}}.
+%% Equal timestamps can occur at several heights on a subsecond chain.
+{header,[102201,{ok,99,100,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>100000,installed_at_ms=>100000}},
+                200,2000},60000}],
+        {ok,{reject,head_regression}}}.

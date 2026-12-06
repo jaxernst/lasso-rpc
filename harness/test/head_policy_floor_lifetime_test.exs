@@ -10,25 +10,24 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
   @slow 12_000
   @floor 10_000
 
-  for {name, block_time, floor_lag, wait, blocks_behind, seconds_behind} <- [
-        {"an unexpired 200 ms floor retries a 30 s stale head", @fast, 0, false, 150, 30},
-        {"a sparse read retries a stale lower head after expiry", @fast, 0, true, 150, 30},
-        {"a sparse 200 ms read retries a head five blocks behind", @fast, 0, true, 5, 1},
-        {"a 200 ms chain with lagging timestamps retries a lower head", @fast, 3, false, 5, 4},
-        {"a sparse 12 s read retries a head one block behind", @slow, 0, true, 1, 12}
-      ] do
-    test name do
-      world(unquote(block_time), fn tenant, primary, fallback ->
-        timestamp = establish(tenant, primary, @floor, now_seconds() - unquote(floor_lag))
+  test "an unexpired 200 ms floor retries a 30 s stale head" do
+    check_stale_retry(@fast, 0, :immediate, 150, 30)
+  end
 
-        if unquote(wait), do: wait_past(timestamp * 1_000 + window(unquote(block_time)))
+  test "a sparse read retries a stale lower head after expiry" do
+    check_stale_retry(@fast, 0, :expired, 150, 30)
+  end
 
-        serve(primary, @floor - unquote(blocks_behind), timestamp - unquote(seconds_behind))
-        serve(fallback, @floor, timestamp)
+  test "a sparse 200 ms read retries a head five blocks behind" do
+    check_stale_retry(@fast, 0, :expired, 5, 1)
+  end
 
-        assert_retry(tenant, primary, fallback)
-      end)
-    end
+  test "a 200 ms chain with lagging timestamps retries a lower head" do
+    check_stale_retry(@fast, 3, :immediate, 5, 4)
+  end
+
+  test "a sparse 12 s read retries a head one block behind" do
+    check_stale_retry(@slow, 0, :expired, 1, 12)
   end
 
   test "a future-dated floor expires from its installation time" do
@@ -41,20 +40,12 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
     end)
   end
 
-  for block_time <- [@fast, @slow] do
-    test "an agreed rollback on a #{block_time} ms chain heals when the block-age window ends" do
-      world(unquote(block_time), fn tenant, primary, fallback ->
-        timestamp = establish(tenant, primary, @floor, now_seconds())
-        fleets = [primary, fallback]
+  test "an agreed rollback on a 200 ms chain heals when the block-age window ends" do
+    check_rollback(@fast)
+  end
 
-        for fleet <- fleets, do: serve(fleet, @floor - 20, timestamp)
-        assert_refused(tenant, @floor)
-
-        wait_past(timestamp * 1_000 + window(unquote(block_time)))
-        for fleet <- fleets, do: serve(fleet, @floor - 19, now_seconds())
-        assert_height(tenant, @floor - 19)
-      end)
-    end
+  test "an agreed rollback on a 12000 ms chain heals when the block-age window ends" do
+    check_rollback(@slow)
   end
 
   test "a wrong 200 ms floor refuses corrected reads until its block-age window ends" do
@@ -82,6 +73,33 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
 
       for fleet <- [primary, fallback], do: serve(fleet, @floor + 20, corrected_timestamp)
       assert_height(tenant, @floor + 20)
+    end)
+  end
+
+  defp check_stale_retry(block_time, floor_lag, sample, blocks_behind, seconds_behind) do
+    world(block_time, fn tenant, primary, fallback ->
+      timestamp = establish(tenant, primary, @floor, now_seconds() - floor_lag)
+
+      if sample == :expired, do: wait_past(timestamp * 1_000 + window(block_time))
+
+      serve(primary, @floor - blocks_behind, timestamp - seconds_behind)
+      serve(fallback, @floor, timestamp)
+
+      assert_retry(tenant, primary, fallback)
+    end)
+  end
+
+  defp check_rollback(block_time) do
+    world(block_time, fn tenant, primary, fallback ->
+      timestamp = establish(tenant, primary, @floor, now_seconds())
+      fleets = [primary, fallback]
+
+      for fleet <- fleets, do: serve(fleet, @floor - 20, timestamp)
+      assert_refused(tenant, @floor)
+
+      wait_past(timestamp * 1_000 + window(block_time))
+      for fleet <- fleets, do: serve(fleet, @floor - 19, now_seconds())
+      assert_height(tenant, @floor - 19)
     end)
   end
 
