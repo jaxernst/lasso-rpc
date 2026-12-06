@@ -202,7 +202,7 @@ defmodule LassoCore.Head do
     floor_timestamp = Map.get(epoch, :block_timestamp_ms)
 
     if expired?(epoch, now, window) and
-         (now - timestamp < window or
+         ((not future_at_install?(epoch) and now - timestamp < window) or
             (is_integer(floor_timestamp) and timestamp > floor_timestamp)),
        do: :reseat,
        else: :refuse
@@ -210,6 +210,12 @@ defmodule LassoCore.Head do
 
   defp floor_action(height, _timestamp, _now, {:some, floor}) when height < floor, do: :refuse
   defp floor_action(_height, _timestamp, _now, _floor), do: :advance
+
+  defp future_at_install?(%{block_timestamp_ms: timestamp, installed_at_ms: installed})
+       when is_integer(timestamp) and is_integer(installed),
+       do: timestamp > installed
+
+  defp future_at_install?(_epoch), do: false
 
   defp expired?(%{block_timestamp_ms: timestamp, installed_at_ms: installed}, now, window)
        when is_integer(timestamp) and timestamp <= installed and timestamp <= now,

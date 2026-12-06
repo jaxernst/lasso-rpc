@@ -11,10 +11,14 @@ Applies to:
 
 ## What to expect
 
-After a protected response returns block 100, the next request on the same
-running Lasso server returns **100 or higher, or an error**, even if the upstream
-provider changes. The next request must start after the previous response
-finishes; overlapping requests can finish out of order.
+Protected responses on the same server stay at or above the live floor, even
+when the upstream changes. The floor expires when its block age exceeds the
+agreement window plus one block time. After expiry, a lower head can be served
+if it is younger than that window or its timestamp is strictly newer than
+the floor's. A floor with a missing timestamp or a timestamp that was in the
+future at installation ages from installation. A future-dated floor requires
+a strictly newer timestamp before it can accept a lower head. Overlapping
+requests can finish out of order.
 
 All callers using the same profile and chain share this protection. After a
 server switch or restart, recovery is **best effort**: a lower height remains

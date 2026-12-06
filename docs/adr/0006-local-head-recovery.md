@@ -1,4 +1,4 @@
-# Local monotonic choices with asynchronous recovery hints
+# Local head floors with asynchronous recovery hints
 
 Status: candidate for staging comparison. This supplements the existing global
 publication policy; it does not weaken or remove that policy's contract.
@@ -6,11 +6,14 @@ publication policy; it does not weaken or remove that policy's contract.
 ## Contract
 
 The `local` policy captures the profile/chain floor when a protected block choice
-initializes. Its successful height must meet that captured floor. Acceptance
-atomically raises the aggregate maximum. Therefore, if A completes before B
-begins on the same application generation, B cannot successfully return below A.
-Overlapping requests may finish out of height order without retrying solely
-because another overlapping request raised the aggregate maximum.
+initializes. A successful response cannot go below that floor while it is live.
+The floor expires when its block age exceeds the agreement window plus one
+block time. After expiry, a lower head can replace it atomically if its block
+age is less than that window or its timestamp is strictly newer than the floor's.
+A missing or future-dated timestamp at installation ages from installation.
+A floor that was future-dated at installation requires a strictly newer
+timestamp to accept a lower head. Overlapping requests may finish out of
+height order.
 
 A per-scope fence token changes when global enrollment fences local admission. An old
 local snapshot cannot become usable again after the global policy is disabled.
@@ -59,7 +62,7 @@ minimum, excludes fallback providers, or causes an otherwise locally valid
 response to be discarded. A known lower fallback can succeed; opt-in response
 metadata records the recovered height and the returned height's gap below it.
 Qualified provider references remain evidence and are no longer an additional
-mandatory minimum for local monotonicity.
+mandatory local height minimum.
 
 ## Failure and production boundary
 

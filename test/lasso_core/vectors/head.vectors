@@ -68,8 +68,17 @@
          {none,{#{height=>100,epoch=>#{block_timestamp_ms=>nil,installed_at_ms=>100000}},
                 200,2000},60000}],
         {ok,reseat}}.
+%% With a block timestamp, the window runs from that timestamp, not installation.
+{target,[retry,102200,
+         {#{height=>100,epoch=>#{block_timestamp_ms=>100000,installed_at_ms=>101000}},
+          200,2000}],
+        {ok,{some,100}}}.
+{target,[retry,102201,
+         {#{height=>100,epoch=>#{block_timestamp_ms=>100000,installed_at_ms=>101000}},
+          200,2000}],
+        {ok,none}}.
 %% A future timestamp at installation still ages from installation after the clock passes it.
-{header,[102201,{ok,99,101,#{}},
+{header,[102201,{ok,99,102,#{}},
          {none,{#{height=>100,epoch=>#{block_timestamp_ms=>101000,installed_at_ms=>100000}},
                 200,2000},60000}],
         {ok,reseat}}.
@@ -78,3 +87,18 @@
          {none,{#{height=>100,epoch=>#{block_timestamp_ms=>100000,installed_at_ms=>100000}},
                 200,2000},60000}],
         {ok,{reject,head_regression}}}.
+
+%% A future-installed floor requires timestamp progress even after its timestamp becomes current.
+{header,[104001,{ok,99,104,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>104000,installed_at_ms=>100000}},
+                250,2000},60000}],
+        {ok,{reject,head_regression}}}.
+{header,[102251,{ok,99,113,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>114000,installed_at_ms=>100000}},
+                250,2000},60000}],
+        {ok,{reject,head_regression}}}.
+%% On the same 250 ms cadence, the lower rollback branch heals once its timestamp advances.
+{header,[105001,{ok,99,105,#{}},
+         {none,{#{height=>100,epoch=>#{block_timestamp_ms=>104000,installed_at_ms=>100000}},
+                250,2000},60000}],
+        {ok,reseat}}.

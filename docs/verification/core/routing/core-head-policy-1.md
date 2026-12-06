@@ -24,4 +24,4 @@ The floor lifetime journey in `harness/test/head_policy_floor_lifetime_test.exs`
 HTTP reads on both 200 ms and 12 s chains. Reads below a live floor retry, and reads below an
 expired floor retry if the lower head is stale and its timestamp has not advanced. Rollbacks
 and corrections can recover after the lifetime when the lower head is fresh or its timestamp
-has advanced. A future-dated floor ages from installation.
+has advanced. A future-dated floor ages from installation and requires a strictly newer timestamp to reseat.

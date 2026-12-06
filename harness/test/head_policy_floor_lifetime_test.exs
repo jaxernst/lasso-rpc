@@ -32,10 +32,13 @@ defmodule Lasso.Harness.HeadPolicyFloorLifetimeTest do
 
   test "a future-dated floor expires from its installation time" do
     world(@fast, fn tenant, primary, fallback ->
-      establish(tenant, primary, @floor, now_seconds() + 14)
+      timestamp = establish(tenant, primary, @floor, now_seconds() + 14)
       wait_past(now_ms() + window(@fast))
 
-      for fleet <- [primary, fallback], do: serve(fleet, @floor - 1, now_seconds())
+      for fleet <- [primary, fallback], do: serve(fleet, @floor - 1, timestamp)
+      assert_refused(tenant, @floor)
+
+      for fleet <- [primary, fallback], do: serve(fleet, @floor - 1, timestamp + 1)
       assert_height(tenant, @floor - 1)
     end)
   end
