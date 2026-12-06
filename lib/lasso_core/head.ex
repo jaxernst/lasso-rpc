@@ -60,8 +60,14 @@ defmodule LassoCore.Head do
           | :pass
           | :check_header
 
+  @type floor_snapshot :: %{
+          height: non_neg_integer() | nil,
+          epoch: map()
+        }
+  @type floor_bounds :: {floor_snapshot() | :unavailable, pos_integer(), pos_integer()}
+
   @typedoc "A local policy's target height, floor and maximum head age."
-  @type bounds :: {height(), height(), pos_integer()}
+  @type bounds :: {height(), height() | floor_bounds(), pos_integer()}
 
   @doc "A configured block time, when it is a positive integer of milliseconds."
   @spec block_time(term()) :: {:some, pos_integer()} | :none
@@ -90,16 +96,16 @@ defmodule LassoCore.Head do
   @doc """
   Whether local policy takes a decoded header (`{:ok, height, timestamp_s, header}` or
   `:invalid`) at `now_ms` within the bounds. A header that passes advances the floor, and is
-  accepted only once that succeeds.
+  accepted only once the corresponding advance or reseat succeeds.
   """
   @spec header(integer(), {:ok, integer(), integer(), term()} | :invalid, bounds()) ::
-          :advance | {:reject, term()}
+          :advance | :reseat | {:reject, term()}
   def header(_now_ms, :invalid, _bounds), do: {:reject, :invalid_head_response}
 
   def header(now_ms, {:ok, height, timestamp_s, _header}, {target, floor, max_age_ms}) do
     case check(height, timestamp_s, now_ms, target, floor, max_age_ms) do
-      :ok -> :advance
       {:error, reason} -> {:reject, reason}
+      action -> action
     end
   end
 
@@ -161,21 +167,64 @@ defmodule LassoCore.Head do
   def target(:first, _floor), do: :none
   def target(:retry, floor), do: floor
 
-  # Whether a header is eligible, checked in order: it is at the target height, not below the
-  # floor, not more than fifteen seconds ahead of the clock, and no older than the maximum age.
-  @spec check(non_neg_integer(), non_neg_integer(), integer(), height(), height(), pos_integer()) ::
-          :ok | {:error, reason()}
+  @doc "A retry pins the floor only while the floor is still within its lifetime."
+  @spec target(:first | :retry, integer(), floor_bounds()) :: height()
+  def target(:first, _now_ms, _bounds), do: :none
+
+  def target(:retry, now_ms, {%{height: height, epoch: epoch}, block_time, agreement_window})
+      when is_integer(height) do
+    if expired?(epoch, now_ms, block_time + agreement_window), do: :none, else: {:some, height}
+  end
+
+  def target(:retry, _now_ms, _bounds), do: :none
+
   defp check(height, timestamp_s, now_ms, target, floor, max_age_ms) do
     timestamp_ms = timestamp_s * 1_000
+    action = floor_action(height, timestamp_ms, now_ms, floor)
 
     cond do
       not at_target?(height, target) -> {:error, :target_mismatch}
-      not above_floor?(height, floor) -> {:error, :head_regression}
+      action == :refuse -> {:error, :head_regression}
       timestamp_ms > now_ms + @future_tolerance_ms -> {:error, :head_in_future}
       now_ms - timestamp_ms > max_age_ms -> {:error, :head_too_old}
-      true -> :ok
+      true -> action
     end
   end
+
+  defp floor_action(
+         height,
+         timestamp,
+         now,
+         {%{height: floor, epoch: epoch}, block_time, agreement}
+       )
+       when is_integer(floor) and height < floor do
+    window = block_time + agreement
+    floor_timestamp = Map.get(epoch, :block_timestamp_ms)
+
+    if expired?(epoch, now, window) and
+         ((not future_at_install?(epoch) and now - timestamp < window) or
+            (is_integer(floor_timestamp) and timestamp > floor_timestamp)),
+       do: :reseat,
+       else: :refuse
+  end
+
+  defp floor_action(height, _timestamp, _now, {:some, floor}) when height < floor, do: :refuse
+  defp floor_action(_height, _timestamp, _now, _floor), do: :advance
+
+  defp future_at_install?(%{block_timestamp_ms: timestamp, installed_at_ms: installed})
+       when is_integer(timestamp) and is_integer(installed),
+       do: timestamp > installed
+
+  defp future_at_install?(_epoch), do: false
+
+  defp expired?(%{block_timestamp_ms: timestamp, installed_at_ms: installed}, now, window)
+       when is_integer(timestamp) and timestamp <= installed and timestamp <= now,
+       do: now - timestamp > window
+
+  defp expired?(%{installed_at_ms: installed}, now, window) when is_integer(installed),
+    do: now - installed > window
+
+  defp expired?(_epoch, _now, _window), do: false
 
   @doc "How old an accepted head is, and zero for one stamped ahead of the clock."
   @spec age_ms(integer(), non_neg_integer()) :: non_neg_integer()
@@ -209,7 +258,4 @@ defmodule LassoCore.Head do
   defp at_target?(_height, :none), do: true
   defp at_target?(height, {:some, height}), do: true
   defp at_target?(_height, {:some, _target}), do: false
-
-  defp above_floor?(_height, :none), do: true
-  defp above_floor?(height, {:some, floor}), do: height >= floor
 end

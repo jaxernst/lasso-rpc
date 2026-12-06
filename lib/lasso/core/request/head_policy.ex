@@ -117,7 +117,9 @@ defmodule Lasso.RPC.HeadPolicy do
     policy = ctx.head_policy
     reference = qualified_reference(ctx.opts.profile, ctx.chain_id)
     attempt = if is_nil(policy.last_error), do: :first, else: :retry
-    target = attempt |> Head.target(option(policy.minimum_height)) |> value()
+
+    target =
+      attempt |> Head.target(System.system_time(:millisecond), floor_bounds(policy)) |> value()
 
     request = %{
       ctx.rpc_request
@@ -162,12 +164,12 @@ defmodule Lasso.RPC.HeadPolicy do
   defp check_header(result, %{head_policy: policy} = ctx, source) do
     now = System.system_time(:millisecond)
     header = header(result)
-    bounds = {option(policy.target), option(policy.minimum_height), policy.max_head_age_ms}
+    bounds = {option(policy.target), floor_bounds(policy), policy.max_head_age_ms}
 
-    with :advance <- Head.header(now, header, bounds),
-         {:ok, height, _timestamp, decoded} = header,
+    with action when action in [:advance, :reseat] <- Head.header(now, header, bounds),
+         {:ok, height, timestamp, decoded} = header,
          :ok <- validate_reference(policy, height, now, source),
-         :ok <- advance(policy, height, decoded["hash"], source) do
+         :ok <- install(action, policy, height, decoded["hash"], source, timestamp * 1_000, now) do
       accepted(now, header, result, ctx)
     else
       {:reject, reason} -> reject(ctx, reason)
@@ -272,50 +274,79 @@ defmodule Lasso.RPC.HeadPolicy do
   defp value({:some, value}), do: value
   defp value(:none), do: nil
 
-  defp advance(%{floor: :unavailable}, _height, _hash, _source),
+  defp floor_bounds(policy) do
+    {policy.floor, policy.comparison.block_time_ms, policy.comparison.agreement_window_ms}
+  end
+
+  defp install(_action, %{floor: :unavailable}, _height, _hash, _source, _timestamp, _now),
     do: {:error, :floor_unavailable}
 
-  defp advance(policy, height, hash, source) do
-    key = policy.key
-    epoch = policy.floor.epoch
-    fence = epoch.fence
-    hash = String.downcase(hash)
-
+  defp install(action, policy, height, hash, source, timestamp, now) do
     if generation() == policy.generation do
-      next_epoch = %{fence: fence, source: source, revision: make_ref()}
-      replacement = {:const, {key, height, hash, next_epoch}}
+      hash = String.downcase(hash)
 
-      # Only the floor's source may revise its hash, against the exact snapshot.
-      revision =
-        case policy.floor do
-          %{height: ^height, hash: previous, epoch: %{source: ^source}}
-          when is_binary(source) and previous != hash ->
-            [{{key, height, previous, epoch}, [], [replacement]}]
+      epoch = %{
+        source: source,
+        revision: make_ref(),
+        block_timestamp_ms: timestamp,
+        installed_at_ms: now
+      }
 
-          _ ->
-            []
-        end
-
-      :ets.select_replace(
-        @table,
-        [
-          {{key, nil, :_, %{fence: fence}}, [], [replacement]},
-          {{key, :"$1", :_, %{fence: fence}}, [{:is_integer, :"$1"}, {:<, :"$1", height}],
-           [replacement]}
-        ] ++ revision
-      )
-
-      case :ets.lookup(@table, key) do
-        [{^key, floor, _, %{fence: ^fence}}] when is_integer(floor) and height < floor -> :ok
-        [{^key, ^height, ^hash, %{fence: ^fence}}] -> :ok
-        [{^key, ^height, _, %{fence: ^fence}}] -> {:error, :block_hash_changed}
-        _unavailable -> {:error, :floor_unavailable}
+      case action do
+        :advance -> advance(policy, height, hash, epoch)
+        :reseat -> reseat(policy, height, hash, epoch)
       end
     else
       {:error, :floor_unavailable}
     end
   rescue
     ArgumentError -> {:error, :floor_unavailable}
+  end
+
+  defp reseat(%{key: key, floor: floor}, height, hash, epoch) do
+    old = {key, floor.height, floor.hash, floor.epoch}
+    # A new fence prevents requests from the old floor from restoring it in flight.
+    replacement = {key, height, hash, Map.put(epoch, :fence, make_ref())}
+
+    case :ets.select_replace(@table, [{old, [], [{:const, replacement}]}]) do
+      1 -> :ok
+      0 -> {:error, :head_regression}
+    end
+  end
+
+  defp advance(policy, height, hash, next_epoch) do
+    key = policy.key
+    epoch = policy.floor.epoch
+    fence = epoch.fence
+    source = next_epoch.source
+    replacement = {:const, {key, height, hash, Map.put(next_epoch, :fence, fence)}}
+
+    # Only the floor's source may revise its hash, against the exact snapshot.
+    revision =
+      case policy.floor do
+        %{height: ^height, hash: previous, epoch: %{source: ^source}}
+        when is_binary(source) and previous != hash ->
+          [{{key, height, previous, epoch}, [], [replacement]}]
+
+        _ ->
+          []
+      end
+
+    :ets.select_replace(
+      @table,
+      [
+        {{key, nil, :_, %{fence: fence}}, [], [replacement]},
+        {{key, :"$1", :_, %{fence: fence}}, [{:is_integer, :"$1"}, {:<, :"$1", height}],
+         [replacement]}
+      ] ++ revision
+    )
+
+    case :ets.lookup(@table, key) do
+      [{^key, floor, _, %{fence: ^fence}}] when is_integer(floor) and height < floor -> :ok
+      [{^key, ^height, ^hash, %{fence: ^fence}}] -> :ok
+      [{^key, ^height, _, %{fence: ^fence}}] -> {:error, :block_hash_changed}
+      _unavailable -> {:error, :floor_unavailable}
+    end
   end
 
   defp snapshot_floor(key) do
@@ -337,9 +368,11 @@ defmodule Lasso.RPC.HeadPolicy do
       [{^key, :fenced, {height, _hash}, _}] ->
         height
 
-      [{^key, height, hash, _} = old] ->
+      [{^key, height, hash, epoch} = old] ->
+        fenced = {key, :fenced, {height, hash}, Map.merge(epoch, fresh_epoch())}
+
         case :ets.select_replace(@table, [
-               {old, [], [{:const, {key, :fenced, {height, hash}, fresh_epoch()}}]}
+               {old, [], [{:const, fenced}]}
              ]) do
           1 -> height
           0 -> fence_local(key)
@@ -357,19 +390,30 @@ defmodule Lasso.RPC.HeadPolicy do
   def release_local(key, published) do
     case :ets.lookup(@table, key) do
       [{^key, :fenced, remembered, epoch} = old] ->
-        {height, hash} = restored_floor(remembered, published)
-        :ets.select_replace(@table, [{old, [], [{:const, {key, height, hash, epoch}}]}])
+        replacement =
+          restored_floor(key, remembered, epoch, published, System.system_time(:millisecond))
+
+        :ets.select_replace(@table, [{old, [], [{:const, replacement}]}])
 
       _ ->
         :ok
     end
   end
 
-  defp restored_floor({height, _hash}, %{"height" => published, "hash" => hash})
-       when is_nil(height) or published > height,
-       do: {published, String.downcase(hash)}
+  defp restored_floor(
+         key,
+         {height, _hash},
+         epoch,
+         %{"height" => published, "hash" => hash} = block,
+         now
+       )
+       when is_nil(height) or published > height do
+    epoch = Map.merge(epoch, %{block_timestamp_ms: block["timestamp_ms"], installed_at_ms: now})
+    {key, published, String.downcase(hash), epoch}
+  end
 
-  defp restored_floor(remembered, _publication), do: remembered
+  defp restored_floor(key, {height, hash}, epoch, _publication, _now),
+    do: {key, height, hash, epoch}
 
   defp fresh_epoch, do: %{fence: make_ref(), source: nil, revision: make_ref()}
 

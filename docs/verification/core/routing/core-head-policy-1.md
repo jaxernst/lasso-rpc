@@ -1,6 +1,6 @@
 # core-head-policy-1
 
-- `core-head-policy-1` Local protected head choices preserve the height floor while accepting an equal-height revision only from the establishing upstream against the exact captured floor revision.
+- `core-head-policy-1` Local protected head choices preserve the height floor until it expires while accepting an equal-height revision only from the establishing upstream against the exact captured floor revision.
 
 [Area and shared preconditions](README.md).
 
@@ -19,3 +19,9 @@ During a block burst, pin a protected read to one upstream before an independent
 With a slow configured block time, a syncing upstream's cadence window alone cannot widen the response band. After three independent upstreams report agreeing fast windows, a local answer inside the wider band is served. The catch-up journey uses `harness/test/head_band_catchup_test.exs`.
 
 The expiry journey in `harness/test/head_policy_expiry_test.exs` holds a protected reply across reference expiry, holds another across corroborator expiry while the reference stays fresh, and starts a request after reference expiry. The JSON-RPC result, refusal reason and provider send distinguish policy decisions from timeouts.
+
+The floor lifetime journey in `harness/test/head_policy_floor_lifetime_test.exs` uses protected
+HTTP reads on both 200 ms and 12 s chains. Reads below a live floor retry, and reads below an
+expired floor retry if the lower head is stale and its timestamp has not advanced. Rollbacks
+and corrections can recover after the lifetime when the lower head is fresh or its timestamp
+has advanced. A future-dated floor ages from installation and requires a strictly newer timestamp to reseat.
