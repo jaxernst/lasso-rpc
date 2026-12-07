@@ -21,6 +21,18 @@ defmodule LassoCore.ShellShapeTest do
     assert callers == [{@shell, :walk, 2}]
   end
 
+  test "the runner has one Engine step call site" do
+    engine = {LassoCore.Engine, :step, 4}
+
+    sites =
+      for {:function, _, name, arity, _} = form <- forms(Lasso.RPC.RequestRunner),
+          call <- calls(form),
+          call == engine,
+          do: {name, arity}
+
+    assert sites == [{:step, 2}]
+  end
+
   test "the loop takes effects, queries and results from the step" do
     forms = forms(@shell)
 
