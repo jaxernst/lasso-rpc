@@ -19,6 +19,7 @@ defmodule LassoCore.SecondShellTest do
   require LassoCore.Ending
   require LassoCore.Request.Recovery
 
+  alias Lasso.Test.EngineSimulation
   alias LassoCore.{Budget, Ending, Head, Rank, Request}
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
@@ -222,6 +223,140 @@ defmodule LassoCore.SecondShellTest do
 
     assert MapSet.subset?(MapSet.new(@reached), performed),
            inspect(MapSet.difference(MapSet.new(@reached), performed))
+  end
+
+  test "the Engine agrees with the legacy walk on covered actions" do
+    {covered, excluded} =
+      Enum.reduce(1..20_000, {0, %{}}, fn seed, {covered, excluded} ->
+        {fleet, options} = fleet(seed)
+        legacy = walk(fleet, options)
+        first_uncovered = legacy.performed |> Enum.reverse() |> Enum.find(&engine_exclusion?/1)
+
+        case first_uncovered do
+          nil ->
+            engine = engine_walk(fleet, options, legacy)
+            assert_parity(seed, legacy, engine)
+            {covered + 1, excluded}
+
+          action ->
+            {covered, Map.update(excluded, name(action), 1, &(&1 + 1))}
+        end
+      end)
+
+    assert covered > 0
+    assert map_size(excluded) > 0
+    total = excluded |> Map.values() |> Enum.sum()
+    assert covered + total == 20_000
+
+    IO.puts("Engine differential: #{covered} covered, #{total} excluded")
+    IO.inspect(Enum.sort(excluded), label: "First uncovered action")
+  end
+
+  # Learned refusal, observed parameter limits, head policy, missing-block recovery,
+  # fallback eligibility and translated errors have their own settlement rules.
+  @engine_exclusions [
+    :check_missing,
+    :fallback_failed,
+    :discard_passed_over,
+    :read_missing_heads,
+    :translate_range,
+    :demote,
+    :pass_over,
+    :retry_passed_over,
+    :policy_retry,
+    :read_recovery_clock,
+    :check_original_caller,
+    :serve_original,
+    :alternate_replaced,
+    {:follow, :success_rejected},
+    {:follow, :terminal}
+  ]
+
+  defp engine_exclusion?(action) when action in @engine_exclusions, do: true
+  defp engine_exclusion?({:fallback, _}), do: true
+  defp engine_exclusion?({:decline_missing, _}), do: true
+  defp engine_exclusion?({:steer_missing, _, _}), do: true
+
+  defp engine_exclusion?({:exhausted, initial, profile, choice, _}),
+    do: Enum.any?([initial, profile, choice], &translated_error?/1)
+
+  defp engine_exclusion?(_action), do: false
+
+  defp translated_error?({:last_attempt_summary, _, _}), do: true
+  defp translated_error?({:replaced, _, choice}), do: translated_error?(choice)
+  defp translated_error?(_), do: false
+
+  defp engine_walk(fleet, options, legacy) do
+    deadline = Keyword.fetch!(options, :timeout_ms) * 1_000
+    budget = Budget.new(div(deadline, 1_000), {:replay_safe, :registry}, :none, "nonce")
+    policy = %{max_sends: budget.dispatch_limit, hedge_after_us: :none, settle: :first_accepted}
+
+    ordered =
+      for route <- Rank.by_priority(for {id, %{priority: p}} <- fleet, do: {id, p, :http}) do
+        upstream = Map.fetch!(fleet, route)
+
+        %{
+          route: route,
+          gate: engine_gate(upstream),
+          result: engine_result(route, upstream.answer),
+          delay: upstream.cost_us
+        }
+      end
+
+    abort_at =
+      case legacy do
+        %{answer: {:closed, :caller_abandoned}, sends: []} -> 0
+        %{answer: {:closed, :caller_abandoned}, now_us: now} -> now
+        _ -> nil
+      end
+
+    EngineSimulation.run(policy, deadline, ordered,
+      abort_at: abort_at,
+      minimum_send_us: Budget.minimum_attempt_ms() * 1_000
+    )
+  end
+
+  defp engine_gate(%{params: {:rejected, reason}}), do: {:blocked, {:route, reason}}
+  defp engine_gate(%{breaker: {:rejected, reason}}), do: {:blocked, {:route, reason}}
+  defp engine_gate(%{identity: :rejected}), do: {:blocked, {:route, :identity}}
+  defp engine_gate(%{activation: :stale}), do: {:blocked, {:route, :stale}}
+  defp engine_gate(_), do: :open
+
+  defp engine_result(route, answer) when answer in [:success, :null], do: {:ok, route}
+  defp engine_result(route, {:error, category}), do: {:failure, route, category}
+  defp engine_result(route, :timeout), do: {:failure, route, :timeout}
+
+  defp assert_parity(seed, legacy, engine) do
+    legacy_upstream =
+      case legacy.answer do
+        {kind, route} when kind in [:ok, :error] -> {kind, route}
+        _ -> :local
+      end
+
+    engine_upstream =
+      case Enum.find_value(engine.log, fn
+             {_, {:finish, %{reply: reply}}} -> reply
+             _ -> nil
+           end) do
+        {:attempt, id} ->
+          Enum.find_value(engine.log, fn
+            {_, {:event, {:result, ^id, {:ok, route}}}} -> {:ok, route}
+            {_, {:event, {:result, ^id, {:failure, route, _}}}} -> {:error, route}
+            _ -> nil
+          end)
+
+        _ ->
+          :local
+      end
+
+    assert {engine_upstream, Enum.map(engine.sends, &elem(&1, 1))} ==
+             {legacy_upstream, legacy.sends},
+           """
+           seed #{seed}
+           legacy: #{inspect(Enum.reverse(legacy.performed), limit: :infinity)}
+           legacy reply and sends: #{inspect({legacy.answer, legacy.sends})}
+           Engine: #{inspect(engine.log, limit: :infinity)}
+           """
   end
 
   test "missing-block error steers within the ordinary dispatch budget" do
