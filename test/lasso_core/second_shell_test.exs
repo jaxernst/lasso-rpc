@@ -277,12 +277,7 @@ defmodule LassoCore.SecondShellTest do
 
     groups = Enum.frequencies(differences)
 
-    assert groups == %{
-             {:exhausted, :rate_limit} => 128,
-             {:deadline_exhausted, :rate_limit} => 22,
-             {:server_error, :rate_limit} => 7,
-             {:timeout, :rate_limit} => 7
-           }
+    assert groups == %{}
 
     IO.puts("Engine differential: #{covered} covered, #{total} excluded")
     IO.inspect(Enum.sort(excluded), label: "First uncovered action")

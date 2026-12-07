@@ -46,7 +46,7 @@ defmodule LassoCore.EngineErrorChoiceReplayTest do
       "Legacy error vectors: #{matches} matched, #{length(differences)} differed, #{length(unmapped)} unmapped"
     )
 
-    assert matches == 16
+    assert matches == 15
     assert length(results) == 75
   end
 
@@ -100,16 +100,9 @@ defmodule LassoCore.EngineErrorChoiceReplayTest do
        ),
        do: {:walk, [:method_not_found], :no_candidate, {:held, 1, :as_is}}
 
-  defp project({:mixed_method_not_found?, [attempts, :method_not_found], {:ok, true}}) do
-    categories = Enum.map(attempts, & &1.category)
-
-    if Enum.all?(categories, &(is_atom(&1) and &1 not in [false, nil])) do
-      # The predicate suppresses the method error. The actionable rate limit survives settlement.
-      {:walk, categories, :no_candidate, {:held, 1, :as_is}}
-    else
-      {:unmapped, :synthetic_attempt_category}
-    end
-  end
+  # A mixed rejection only suppresses the method error; the vector does not name the answer.
+  defp project({:mixed_method_not_found?, [_attempts, :method_not_found], {:ok, true}}),
+    do: {:unmapped, :mixed_method_rejection}
 
   defp project({:recovery_wait, _, _}), do: {:unmapped, :shell_recovery_wait_rendering}
   defp project({:no_candidates, _, _}), do: {:unmapped, :selection_reason_and_recovery_wait}

@@ -419,7 +419,6 @@ defmodule LassoCore.Engine do
               :block_not_available,
               :capability_violation,
               :log_range_limit,
-              :rate_limit,
               :requires_archival
             ],
        do: 1

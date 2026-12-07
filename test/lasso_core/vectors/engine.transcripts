@@ -162,11 +162,11 @@
   {10000,{result,2,{send_error,#{profile => <<"p">>, provider_id => <<"b">>},retry,transport,possible}},[{finish,#{v => 1, ending => deadline, reply => {local,indeterminate_dispatch}, sends => 2}}]}]}.
 {definitive_error_beats_held_constraint, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
-  {10,{result,1,{failure,a,rate_limit}},[{dispatch,2,retry,next,request,100}]},
+  {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
   {20,{result,2,{app_error,b}},[{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
 {constraint_beats_generic_failure, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
-  {10,{result,1,{failure,a,rate_limit}},[{dispatch,2,retry,next,request,100}]},
+  {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
   {20,{result,2,{failure,b,server_error}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,not_retriable}, sends => 2}}]}]}.
 {last_failure_or_typed_local, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
