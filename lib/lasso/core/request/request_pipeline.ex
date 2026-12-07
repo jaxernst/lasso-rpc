@@ -2083,7 +2083,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp retire_error(ctx, _reason), do: ctx
 
-  defp finalize_error(jerr, ctx, caller_guard) do
+  @doc false
+  def error_openness(jerr, ctx, caller_guard) do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
     {request, openness} =
@@ -2093,6 +2094,11 @@ defmodule Lasso.RPC.RequestPipeline do
       end
 
     ctx = if ctx.ledger, do: %{ctx | ledger: request}, else: %{ctx | request: request}
+    {ctx, openness}
+  end
+
+  defp finalize_error(jerr, ctx, caller_guard) do
+    {ctx, openness} = error_openness(jerr, ctx, caller_guard)
 
     case openness do
       :render ->

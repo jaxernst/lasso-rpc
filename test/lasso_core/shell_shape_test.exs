@@ -126,9 +126,13 @@ defmodule LassoCore.ShellShapeTest do
     assert [{:function, _, :finalize_error, 3, clauses}] =
              for({:function, _, :finalize_error, 3, _} = form <- forms(@shell), do: form)
 
-    assert {LassoCore.Request, :completion_guard, 2} in calls(clauses)
-    refute {:local, :walk, 2} in calls(clauses)
-    refute {Lasso.RPC.RequestContext, :put_terminal_reason, 2} in calls(clauses)
+    assert [{:function, _, :error_openness, 3, guard}] =
+             for({:function, _, :error_openness, 3, _} = form <- forms(@shell), do: form)
+
+    assert {:local, :error_openness, 3} in calls(clauses)
+    assert {LassoCore.Request, :completion_guard, 2} in calls(guard)
+    refute {:local, :walk, 2} in calls(clauses ++ guard)
+    refute {Lasso.RPC.RequestContext, :put_terminal_reason, 2} in calls(clauses ++ guard)
   end
 
   test "exhaustion renders the preliminary, profile and final choices in order" do
@@ -153,7 +157,7 @@ defmodule LassoCore.ShellShapeTest do
     exceptions = %{
       "lib/lasso/core/request/request_pipeline.ex" => [
         :walk,
-        :finalize_error,
+        :error_openness,
         :release_execution_payloads
       ]
     }
