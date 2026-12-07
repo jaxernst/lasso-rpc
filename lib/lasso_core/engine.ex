@@ -414,12 +414,7 @@ defmodule LassoCore.Engine do
             ],
        do: 2
 
-  defp error_priority(category)
-       when category in [
-              :log_range_limit,
-              :requires_archival
-            ],
-       do: 1
+  defp error_priority(:log_range_limit), do: 1
 
   defp error_priority(_category), do: 0
 
