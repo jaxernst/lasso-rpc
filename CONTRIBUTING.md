@@ -83,8 +83,11 @@ mix credo --strict
 # Run static analysis (first run may take a while)
 mix dialyzer
 
-# Run all checks at once
-mix format --check-formatted && mix credo --strict && mix test
+# Run the local gate (format, compile, credo, core tests, request cost)
+scripts/check
+
+# Run everything CI runs
+scripts/check --full
 ```
 
 ### Documentation
