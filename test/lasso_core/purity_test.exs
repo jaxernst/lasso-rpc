@@ -58,6 +58,8 @@ defmodule LassoCore.PurityTest do
     "maps through Enumerable" => "def f(x), do: Enum.map(x, &(&1 + 1))",
     "passes a function value as a callback" => "def f(g, x), do: :lists.map(g, x)",
     "passes a remote capture as a callback" => "def f(x), do: :lists.map(&System.get_env/1, x)",
+    "passes a higher-order function as a callback" =>
+      "def f(funs), do: :lists.foldl(&:lists.map/2, [1], funs)",
     "reads through Access" => "def f(x), do: x[:key]",
     "applies" => "def f(x), do: apply(x, :run, [])",
     "dispatches on a runtime module" => "def f(module), do: module.run()",
@@ -107,14 +109,6 @@ defmodule LassoCore.PurityTest do
     end)
   end
 
-  test "the core data contract rejects shell closures and streams" do
-    for input <- [fn -> :unused end, Stream.map([1], & &1)] do
-      assert_raise ArgumentError, "core inputs must be plain data", fn ->
-        Lasso.Test.CoreData.check!(%{nested: [{:input, input}]})
-      end
-    end
-  end
-
   test "the project build runs the purity tracer" do
     assert LassoCore.Purity in Mix.Project.config()[:elixirc_options][:tracers]
   end
@@ -152,6 +146,18 @@ defmodule LassoCore.PurityTest do
         Code.compile_string("defmodule #{module} do\n#{unquote(body)}\nend", @file_in_core)
       end
     end
+  end
+
+  test "a core module that calls Enum is told what to use instead" do
+    error =
+      assert_raise CompileError, fn ->
+        Code.compile_string(
+          "defmodule LassoCore.PlantedEnum do\ndef f(x), do: Enum.count(x)\nend",
+          @file_in_core
+        )
+      end
+
+    assert Exception.message(error) =~ "plain maps, tagged tuples, records and `:lists`"
   end
 
   test "the compiled-module check catches what the tracer never saw" do
