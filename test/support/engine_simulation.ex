@@ -243,6 +243,13 @@ defmodule Lasso.Test.EngineSimulation do
          {:predispatch, binding, {:route, {:attempt_refused, :connect_failure}}, nil}}
       )
 
+  # The held third attempt uses the remaining request time and never sends.
+  defp check_gate(sim, id, _binding, %{
+         gate: :open,
+         result: {:failure, _, _, _, %{budget_effect: :release}} = result
+       }),
+       do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim)})
+
   defp check_gate(sim, id, _binding, %{gate: :open} = upstream) do
     sim = %{sim | sends: [{id, upstream.route} | sim.sends]}
     sim = note(sim, {:sent, id, upstream.route})

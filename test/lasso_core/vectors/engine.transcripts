@@ -251,6 +251,13 @@
   {2000,{result,2,{failure,b,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,600000}]},
   {600000,{result,3,{failure,c,timeout,fallback,#{}}},
    [{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,not_retriable}, sends => 3}}]}]}.
+{cutoff_fallback_releases_unsent_third_attempt, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 600000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,600000}]},
+  {1000,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,600000}]},
+  {2000,{result,2,{failure,b,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,600000}]},
+  {600000,{result,3,{failure,c,timeout,fallback,#{budget_effect => release}}},[{dispatch,4,retry,{next,{fallback,[]}},request,600000}]},
+  {600000,{result,4,{predispatch,{next,{fallback,[]}},no_candidate,nil}},
+   [{finish,#{v => 1, ending => fallback_exhausted, reply => {held,3,as_is}, sends => 2}}]}]}.
 {cutoff_fallback_at_two_send_cap, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
