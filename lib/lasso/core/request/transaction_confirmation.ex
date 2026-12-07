@@ -61,7 +61,10 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     hash = TransactionOutcome.hash(ctx.params)
 
     broadcasts =
-      Confirmation.broadcasts(ctx.request.possible_broadcasts, ctx.terminal_attempt_channel)
+      Confirmation.broadcasts(
+        RequestContext.possible_broadcasts(ctx),
+        ctx.terminal_attempt_channel
+      )
 
     channels = transaction_lookup_channels(ctx, broadcasts, hash, callbacks)
 
@@ -118,13 +121,15 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
   defp method(%{method: "eth_sendRawTransaction"}), do: :send_raw
   defp method(_ctx), do: :other
 
-  defp safety(%{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}}),
-    do: :broadcast
+  defp safety(ctx),
+    do:
+      if(RequestContext.execution_safety(ctx) == :raw_transaction_broadcast,
+        do: :broadcast,
+        else: :other
+      )
 
-  defp safety(_ctx), do: :other
-
-  defp dispatched(%{request: %{budget: %{dispatch_count: 0}}}), do: :none
-  defp dispatched(_ctx), do: :some
+  defp dispatched(ctx),
+    do: if(RequestContext.dispatch_count(ctx) == 0, do: :none, else: :some)
 
   defp captured_route(%{routing_capture: {:ok, _, %{route: %{}}}}), do: :captured
   defp captured_route(_ctx), do: :uncaptured

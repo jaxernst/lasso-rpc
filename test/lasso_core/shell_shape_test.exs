@@ -137,6 +137,46 @@ defmodule LassoCore.ShellShapeTest do
              )
   end
 
+  test "the shell reads request accounting through RequestContext" do
+    exceptions = %{
+      "lib/lasso/core/request/request_pipeline.ex" => [
+        :walk,
+        :finalize_error,
+        :release_execution_payloads
+      ]
+    }
+
+    consumers = [
+      "lib/lasso/core/request/request_pipeline.ex",
+      "lib/lasso/core/request/request_pipeline/observability.ex",
+      "lib/lasso/core/request/stale_hedge.ex",
+      "lib/lasso/core/request/transaction_confirmation.ex",
+      "lib/lasso/core/request/missing_block.ex",
+      "lib/lasso/core/selection/sibling_last.ex",
+      "lib/lasso/core/support/gap_filler.ex",
+      "lib/lasso/core/provider_knowledge/evidence.ex",
+      "lib/lasso/observability/observability.ex",
+      "lib/lasso/observability/tracing.ex"
+    ]
+
+    reads =
+      for file <- consumers,
+          ast =
+            Macro.prewalk(Code.string_to_quoted!(File.read!(file)), fn
+              {kind, _, [{name, _, _} | _]} = node when kind in [:def, :defp] ->
+                if name in Map.get(exceptions, file, []), do: nil, else: node
+
+              node ->
+                node
+            end),
+          node <- Macro.prewalker(ast),
+          match?({{:., _, [_, :request]}, _, []}, node) or
+            (match?({:%{}, _, _}, node) and Keyword.has_key?(elem(node, 2), :request)),
+          do: {file, Macro.to_string(node)}
+
+    assert reads == []
+  end
+
   defp action_variables(body) do
     for {:local, callee, _, [argument | _]} <- calls_with_args(body),
         callee in [:effects, :finish, :query],

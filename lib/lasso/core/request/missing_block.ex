@@ -6,7 +6,7 @@ defmodule Lasso.RPC.MissingBlock do
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response.Success
-  alias Lasso.RPC.{RoutingPlan, Selection.CandidateCursor}
+  alias Lasso.RPC.{RequestContext, RoutingPlan, Selection.CandidateCursor}
   alias Lasso.RPC.Selection.HeadSuitability
   alias LassoCore.Request.Recovery
 
@@ -216,7 +216,7 @@ defmodule Lasso.RPC.MissingBlock do
         [:lasso, :rpc, :missing_block, :final],
         %{
           count: 1,
-          dispatch_count: ctx.request.budget.dispatch_count,
+          dispatch_count: RequestContext.dispatch_count(ctx),
           elapsed_us: max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
         },
         metadata
