@@ -328,6 +328,33 @@ defmodule LassoCore.Engine do
        when original != :none and now_us >= deadline,
        do: finish(state, original, :deadline)
 
+  # A read fallback pops the cursor before applying the deadline gate.
+  defp advance(
+         %{pending: [], binding: {:next, {:fallback, _}}, deadline_us: deadline} = state,
+         now_us
+       )
+       when now_us >= deadline,
+       do: dispatch(state, :retry, now_us)
+
+  # A mixed method rejection advances once more after fallback finds no candidate.
+  defp advance(
+         %{
+           pending: [],
+           stop_dispatch: {:local, :fallback_exhausted},
+           last_failure: {_, category},
+           method_rejected: rejected,
+           deadline_us: deadline,
+           sends: sends,
+           max_sends: cap
+         } = state,
+         now_us
+       )
+       when sends == cap or now_us < deadline or category != :method_not_found or
+              rejected != false do
+    reason = if sends == cap, do: :dispatch_budget_exhausted, else: :fallback_exhausted
+    settle(state, {:local, reason}, now_us)
+  end
+
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
     do: finish(state, choose_error(state, :deadline_exhausted), :deadline)
 
@@ -371,6 +398,8 @@ defmodule LassoCore.Engine do
 
   defp request_kind(:none), do: :request
   defp request_kind({_, _, audience}), do: {:signed_send, audience}
+
+  defp wake(%{deadline_us: deadline}, now_us) when now_us >= deadline, do: []
 
   defp wake(
          %{
