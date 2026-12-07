@@ -50,6 +50,21 @@ defmodule RequestCost.CountsTest do
         {scenario, counts}
       end
 
-    File.write!(System.fetch_env!("LASSO_COUNT_OUTPUT"), Jason.encode!(counts))
+    output = %{runtime: runtime(), shapes: counts}
+    File.write!(System.fetch_env!("LASSO_COUNT_OUTPUT"), Jason.encode!(output))
+  end
+
+  defp runtime do
+    {_family, os} = :os.type()
+    [arch | _] = :erlang.system_info(:system_architecture) |> to_string() |> String.split("-")
+    release = :erlang.system_info(:otp_release)
+
+    otp =
+      [:code.root_dir(), "releases", release, "OTP_VERSION"]
+      |> Path.join()
+      |> File.read!()
+      |> String.trim()
+
+    "#{os} #{arch}, OTP #{otp}, Elixir #{System.version()}"
   end
 end

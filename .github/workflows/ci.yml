@@ -29,7 +29,7 @@ jobs:
   test:
     if: github.event_name != 'workflow_dispatch'
     name: Test
-    runs-on: ubuntu-latest
+    runs-on: ubuntu-26.04
     env:
       LASSO_TEST_PUBLICATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/lasso_publication_test
     services:
@@ -51,14 +51,15 @@ jobs:
       - uses: erlef/setup-beam@v1
         with:
           elixir-version: "1.18.4"
-          otp-version: "28.0"
+          otp-version: "28.0.4"
+          version-type: strict
       - uses: actions/cache@v4
         with:
           path: |
             deps
             _build
             priv/plts
-          key: ${{ runner.os }}-check-28.0-1.18.4-${{ hashFiles('mix.lock') }}
+          key: ${{ runner.os }}-check-28.0.4-1.18.4-${{ hashFiles('mix.lock') }}
       - uses: actions/setup-node@v4
         with:
           node-version: "22"
@@ -68,6 +69,23 @@ jobs:
       - run: mix deps.get
       - run: mix hex.audit
       - run: scripts/check --full
+
+  measure-counts:
+    if: github.event_name != 'workflow_dispatch'
+    name: Measure request counts
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.4"
+          otp-version: "28.0.4"
+          version-type: strict
+      - run: MIX_ENV=test mix deps.get
+      - run: |
+          for run in 1 2 3 4 5 6; do
+            echo "COUNTS $run $(scripts/request-cost | tr -d '\n ')"
+          done
 
   docker:
     if: github.event_name != 'workflow_dispatch'
@@ -194,7 +212,8 @@ jobs:
       - uses: erlef/setup-beam@v1
         with:
           elixir-version: "1.18.4"
-          otp-version: "28.0"
+          otp-version: "28.0.4"
+          version-type: strict
       - run: MIX_ENV=test mix deps.get
       - env:
           BASELINE: ${{ inputs.baseline }}

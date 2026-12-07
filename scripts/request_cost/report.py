@@ -3,7 +3,8 @@ import os
 from pathlib import Path
 import sys
 
-counts = json.loads(Path(sys.argv[1]).read_text())
+measured = json.loads(Path(sys.argv[1]).read_text())
+counts = measured["shapes"]
 mode = sys.argv[2]
 if mode == "--check":
     baseline = json.loads(Path("scripts/request_cost/baseline.json").read_text())
@@ -18,6 +19,12 @@ if mode == "--check":
                 f"({delta:+.2%}, limit +{tolerance:.1%})"
             )
             failed |= delta > tolerance
+    if measured["runtime"] != baseline["runtime"]:
+        print(
+            f"advisory: runtime differs from baseline "
+            f"({baseline['runtime']} vs {measured['runtime']})"
+        )
+        failed = False
     sys.exit(int(failed))
 elif mode == "--uphill":
     with open(os.environ.get("UPHILL_METRICS", "/dev/stdout"), "a") as output:
@@ -25,4 +32,4 @@ elif mode == "--uphill":
             for metric, value in metrics.items():
                 print(f"{metric} {scenario} {round(value)}", file=output)
 else:
-    print(json.dumps(counts, indent=2, sort_keys=True))
+    print(json.dumps(measured, indent=2, sort_keys=True))

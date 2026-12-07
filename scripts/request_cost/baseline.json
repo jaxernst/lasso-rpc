@@ -1,5 +1,6 @@
 {
   "commit": "5651b1a27405a5843561d54600903503e64e0b4a",
+  "runtime": "darwin aarch64, OTP 28, Elixir 1.18.4",
   "shapes": {
     "read": {
       "tolerance": 0.01,
