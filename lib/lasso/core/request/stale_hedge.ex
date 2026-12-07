@@ -70,7 +70,7 @@ defmodule Lasso.RPC.StaleHedge do
     claimable? =
       Request.hedge_claim?(
         ctx.opts.request_origin,
-        ctx.request.budget.execution_safety,
+        RequestContext.execution_safety(ctx),
         elem(key, 3),
         RequestContext.attempted_instance?(ctx, candidate.instance_id, transport),
         small_budget?(candidate.config),
@@ -265,8 +265,8 @@ defmodule Lasso.RPC.StaleHedge do
     result
   end
 
-  defp dispatched?({_status, _response, %RequestContext{request: %{budget: budget}}}),
-    do: budget.dispatch_count > 0
+  defp dispatched?({_status, _response, %RequestContext{} = ctx}),
+    do: (RequestContext.dispatch_count(ctx) || 0) > 0
 
   defp dispatched?(_result), do: false
 end

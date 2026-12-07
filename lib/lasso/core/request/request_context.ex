@@ -148,12 +148,9 @@ defmodule Lasso.RPC.RequestContext do
 
   @doc "The captured route of a send-class request, as metadata; nil for reads or no route."
   @spec send_route_metadata(t()) :: map() | nil
-  def send_route_metadata(
-        %{request: %{budget: %{execution_safety: :raw_transaction_broadcast}}} = ctx
-      ),
-      do: Selection.route_metadata(ctx.routing_capture)
-
-  def send_route_metadata(_ctx), do: nil
+  def send_route_metadata(ctx) do
+    if execution_safety(ctx) == :raw_transaction_broadcast, do: route_metadata(ctx)
+  end
 
   @doc "The captured route of any request, as metadata; nil when no route applies."
   @spec route_metadata(t()) :: map() | nil
@@ -306,9 +303,41 @@ defmodule Lasso.RPC.RequestContext do
   def since_start_us(%__MODULE__{started_at_us: started_at_us}),
     do: System.monotonic_time(:microsecond) - started_at_us
 
+  # Accounting reads shared by the request shell and its observers.
+  @compile {:inline, dispatch_count: 1, execution_safety: 1, candidate_admission_count: 1}
+  @compile {:inline, attempted_channels: 1, attempted_instance_transports: 1}
+  def dispatch_count(%{request: %{budget: %{dispatch_count: value}}}), do: value
+  def dispatch_count(_ctx), do: nil
+  def execution_safety(%{request: %{budget: %{execution_safety: value}}}), do: value
+  def execution_safety(_ctx), do: nil
+  def execution_nonce(%{request: %{budget: %{execution_nonce: value}}}), do: value
+
+  def candidate_admission_count(%{request: %{budget: %{candidate_admission_count: value}}}),
+    do: value
+
+  def candidate_admission_count(_ctx), do: nil
+  def classified_by(%{request: %{budget: %{classified_by: value}}}), do: value
+  def original_timeout_ms(%{request: %{budget: %{original_timeout_ms: value}}}), do: value
+  def retries(%{request: %{retries: value}}), do: value
+  def attempted_channels(%{request: %{attempted_channels: value}}), do: value
+
+  def attempted_instance_transports(%{request: %{attempted_instance_transports: value}}),
+    do: value
+
+  def dispatch_certainty(%{request: %{request_dispatch_certainty: value}}), do: value
+  def possible_broadcasts(%{request: %{possible_broadcasts: value}}), do: value
+  def refused_vendor_groups(%{request: %{refused_vendor_groups: value}}), do: value
+  def budget_refusals(%{request: %{budget_refusals: value}}), do: value
+  def budget_retry_at_ms(%{request: %{budget_retry_at_ms: value}}), do: value
+  def log_read?(%{request: %{log_read: value}}), do: value
+
+  def remaining_dispatches(%{request: %{budget: %{dispatch_limit: limit, dispatch_count: count}}}),
+    do: limit - count
+
   @doc "Why the request's latest selection or attempt ended, if it has said."
   @spec terminal_reason(t()) :: LassoCore.Ending.stop_reason() | nil
-  def terminal_reason(%__MODULE__{request: request}), do: request.terminal_reason
+  def terminal_reason(%{request: %{terminal_reason: reason}}), do: reason
+  def terminal_reason(_ctx), do: nil
 
   @doc "Records why the request's latest selection or attempt ended."
   @spec put_terminal_reason(t(), LassoCore.Ending.stop_reason() | nil) :: t()
@@ -602,8 +631,8 @@ defmodule Lasso.RPC.RequestContext do
   can differ from `selected_provider` when a later choice was never sent.
   """
   @spec last_dispatched_attempt(t()) :: channel_attempt() | nil
-  def last_dispatched_attempt(%__MODULE__{request: request}),
-    do: List.last(request.attempted_channels)
+  def last_dispatched_attempt(%__MODULE__{} = ctx),
+    do: List.last(attempted_channels(ctx))
 
   @doc "Keeps the terminal fact and its channel together across later selection phases."
   @spec record_terminal_attempt(t(), Channel.t(), struct()) :: t()
@@ -620,12 +649,11 @@ defmodule Lasso.RPC.RequestContext do
   def adopt_terminal_response(
         %__MODULE__{
           terminal_attempt_fact: %AttemptTerminal.Response{identity: identity} = fact,
-          terminal_attempt_channel: %{provider_id: provider_id, transport: transport} = channel,
-          request: %{budget: envelope}
+          terminal_attempt_channel: %{provider_id: provider_id, transport: transport} = channel
         } = ctx
       ) do
-    if identity.candidate_admission_count <= envelope.candidate_admission_count and
-         identity.dispatch_count == envelope.dispatch_count do
+    if identity.candidate_admission_count <= candidate_admission_count(ctx) and
+         identity.dispatch_count == dispatch_count(ctx) do
       %{
         ctx
         | public_response_attempt: fact,
@@ -644,7 +672,7 @@ defmodule Lasso.RPC.RequestContext do
   def attempted_instance?(%__MODULE__{}, nil, _transport), do: false
 
   def attempted_instance?(%__MODULE__{} = ctx, instance_id, transport),
-    do: Request.attempted?(ctx.request, {instance_id, transport})
+    do: Map.has_key?(attempted_instance_transports(ctx), {instance_id, transport})
 
   # Private helpers
 

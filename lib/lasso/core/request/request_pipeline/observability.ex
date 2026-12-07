@@ -101,7 +101,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       transport: transport,
       duration_ms: duration_ms,
       result: :success,
-      failovers: ctx.request.retries
+      failovers: RequestContext.retries(ctx)
     )
 
     emit_request_telemetry(
@@ -112,7 +112,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       transport,
       duration_ms,
       :success,
-      ctx.request.retries
+      RequestContext.retries(ctx)
     )
 
     :ok
@@ -151,7 +151,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       transport: transport,
       duration_ms: duration_ms,
       result: :error,
-      failovers: ctx.request.retries
+      failovers: RequestContext.retries(ctx)
     )
 
     emit_request_telemetry(
@@ -162,7 +162,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       transport,
       duration_ms,
       :error,
-      ctx.request.retries
+      RequestContext.retries(ctx)
     )
 
     :ok

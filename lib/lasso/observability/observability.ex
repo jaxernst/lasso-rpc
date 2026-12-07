@@ -11,13 +11,13 @@ defmodule Lasso.RPC.Observability do
   """
   def build_client_metadata(%RequestContext{} = ctx) do
     {{safety, source}, attempts, refusals, retries} =
-      case ctx.request do
+      case RequestContext.execution_safety(ctx) do
         nil ->
           {LassoCore.MethodKind.classify(ctx.method, ctx.params), [], [], 0}
 
-        %{budget: budget} = request ->
-          {{budget.execution_safety, budget.classified_by}, request.attempted_channels,
-           request.budget_refusals, request.retries}
+        safety ->
+          {{safety, RequestContext.classified_by(ctx)}, RequestContext.attempted_channels(ctx),
+           RequestContext.budget_refusals(ctx), RequestContext.retries(ctx)}
       end
 
     metadata = %{

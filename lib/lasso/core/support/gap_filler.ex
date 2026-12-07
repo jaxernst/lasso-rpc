@@ -9,7 +9,7 @@ defmodule Lasso.Core.Support.GapFiller do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
 
   defmodule Plan do
     @moduledoc false
@@ -322,17 +322,15 @@ defmodule Lasso.Core.Support.GapFiller do
     end
   end
 
-  defp connection_admission?(plan, %{
-         request: %{terminal_reason: :circuit_open, budget: %{dispatch_count: 0}}
-       }) do
-    case Snapshot.lookup({plan.channel.instance_id, :http}) do
-      {:ok, %{opened_by_category: :connect_failure}} -> true
-      {:ok, %{state: :closed}} -> true
-      _ -> false
-    end
+  defp connection_admission?(plan, ctx) do
+    RequestContext.terminal_reason(ctx) == :circuit_open and
+      RequestContext.dispatch_count(ctx) == 0 and
+      case Snapshot.lookup({plan.channel.instance_id, :http}) do
+        {:ok, %{opened_by_category: :connect_failure}} -> true
+        {:ok, %{state: :closed}} -> true
+        _ -> false
+      end
   end
-
-  defp connection_admission?(_plan, _ctx), do: false
 
   defp remaining_timeout_ms(deadline_us) do
     case div(deadline_us - System.monotonic_time(:microsecond), 1_000) do

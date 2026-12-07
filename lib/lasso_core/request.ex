@@ -1528,7 +1528,8 @@ defmodule LassoCore.Request do
         }
 
   @doc "Applies held range advice to the selected error."
-  @spec error_advice(t(), range_error(), ErrorChoice.choice()) :: ErrorChoice.choice()
+  @spec error_advice(%{log_read: boolean()}, range_error(), ErrorChoice.choice()) ::
+          ErrorChoice.choice()
   def error_advice(%{log_read: log_read}, range, choice),
     do: ErrorChoice.advice(%{log_range_advice?: log_read and match?({:typed, _}, range)}, choice)
 

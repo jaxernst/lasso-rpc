@@ -214,13 +214,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # The request is narrowed once, as soon as it is classified, to the providers its route lets
   # it reach; every later selection, pin, lookup and retry hint reads that view.
-  defp capture_routing(
-         %{routing_capture: nil, request: %{budget: %{execution_safety: class}}} = ctx
-       ) do
+  defp capture_routing(%{routing_capture: nil} = ctx) do
     capture =
       ctx.routing_profile
       |> Selection.capture(ctx.chain_id)
-      |> Selection.route(ctx.method, class)
+      |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
 
     %{ctx | routing_capture: capture}
   end
@@ -364,7 +362,7 @@ defmodule Lasso.RPC.RequestPipeline do
             transport: opts.transport || :both,
             limit: @max_channel_candidates,
             attempted_instances:
-              Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
+              Enum.map(Map.keys(RequestContext.attempted_instance_transports(ctx)), &elem(&1, 0)),
             params: params,
             request_origin: opts.request_origin,
             deadline_us: RequestContext.deadline_us(ctx)
@@ -405,7 +403,10 @@ defmodule Lasso.RPC.RequestPipeline do
                   request_origin: opts.request_origin,
                   limit: @max_channel_candidates,
                   attempted_instances:
-                    Enum.map(Map.keys(ctx.request.attempted_instance_transports), &elem(&1, 0)),
+                    Enum.map(
+                      Map.keys(RequestContext.attempted_instance_transports(ctx)),
+                      &elem(&1, 0)
+                    ),
                   deadline_us: deadline_us,
                   params: params
                 ]
@@ -553,7 +554,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp query(:prepare_payload, %{ctx: ctx, guard: caller_guard} = walk) do
-    case prepare_request(ctx.request, ctx.rpc_request) do
+    case prepare_request(ctx) do
       {:ok, prepared_request} ->
         ctx = RequestContext.set_prepared_request(ctx, prepared_request)
         walk({:payload, :ok, caller_and_deadline(ctx, caller_guard)}, %{walk | ctx: ctx})
@@ -796,7 +797,7 @@ defmodule Lasso.RPC.RequestPipeline do
        %{
          disposition: disposition,
          rejection: rejection,
-         refused_vendor_groups: marked.request.refused_vendor_groups,
+         refused_vendor_groups: RequestContext.refused_vendor_groups(marked),
          historical: historical_state_read?(ctx),
          details: error_details(outcome),
          answer: answer_shape(decision),
@@ -1052,16 +1053,15 @@ defmodule Lasso.RPC.RequestPipeline do
     ) != nil
   end
 
-  defp order_siblings(source, %{request: %{refused_vendor_groups: []}}), do: source
+  defp order_siblings(%CandidateCursor{} = cursor, ctx) do
+    groups = RequestContext.refused_vendor_groups(ctx)
 
-  defp order_siblings(source, %{request: %{budget: budget}})
-       when budget.dispatch_limit - budget.dispatch_count < 2,
-       do: source
+    if groups != [] and RequestContext.remaining_dispatches(ctx) >= 2,
+      do: CandidateCursor.sibling_last(cursor, groups),
+      else: cursor
+  end
 
-  defp order_siblings(%CandidateCursor{} = cursor, %{request: %{refused_vendor_groups: groups}}),
-    do: CandidateCursor.sibling_last(cursor, groups)
-
-  defp order_siblings(source, _groups), do: source
+  defp order_siblings(source, _ctx), do: source
 
   defp prepare_candidates(channels, ctx) when is_list(channels) do
     channels = deduplicate_attempted_instances(channels, ctx)
@@ -1409,11 +1409,10 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp attempt_identity(channel, instance_id, ctx, receipt) do
-    envelope = ctx.request.budget
-
     AttemptIdentity.new_runtime(%{
       request_id: ctx.request_id,
-      attempt_id: "#{envelope.execution_nonce}:#{envelope.candidate_admission_count}",
+      attempt_id:
+        "#{RequestContext.execution_nonce(ctx)}:#{RequestContext.candidate_admission_count(ctx)}",
       profile: ctx.routing_profile || ctx.opts.profile,
       subject_token: nil,
       chain_id: ctx.chain_id,
@@ -1422,13 +1421,13 @@ defmodule Lasso.RPC.RequestPipeline do
       route_generation: channel.route_generation,
       circuit_scope: :broad,
       circuit_epoch: receipt.epoch,
-      execution_safety: envelope.execution_safety,
-      classified_by: envelope.classified_by,
+      execution_safety: RequestContext.execution_safety(ctx),
+      classified_by: RequestContext.classified_by(ctx),
       routing_intent: Atom.to_string(ctx.opts.strategy),
       workload_key: origin_workload_key(ctx),
-      request_budget_ms: envelope.original_timeout_ms,
-      candidate_admission_count: envelope.candidate_admission_count,
-      dispatch_count: envelope.dispatch_count
+      request_budget_ms: RequestContext.original_timeout_ms(ctx),
+      candidate_admission_count: RequestContext.candidate_admission_count(ctx),
+      dispatch_count: RequestContext.dispatch_count(ctx)
     })
   end
 
@@ -1854,7 +1853,7 @@ defmodule Lasso.RPC.RequestPipeline do
       chain_id: ctx.chain_id,
       method: ctx.method,
       request_id: ctx.request_id,
-      attempts: length(ctx.request.attempted_channels),
+      attempts: length(RequestContext.attempted_channels(ctx)),
       terminal_reason: RequestContext.terminal_reason(ctx)
     )
   end
@@ -1896,7 +1895,7 @@ defmodule Lasso.RPC.RequestPipeline do
       end)
 
     data =
-      Map.merge(data, %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count})
+      Map.merge(data, %{reason: reason, upstream_attempts: RequestContext.dispatch_count(ctx)})
 
     jerr =
       JError.new(-32_000, message,
@@ -1941,14 +1940,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp exhaustion_message(:unknown, _wait_ms, ctx),
     do: {"No available channels for method: #{ctx.method}. All circuit breakers are open.", %{}}
 
-  defp policy_dispatched_error(%{
-         routing_capture: capture,
-         request: %{budget: %{execution_safety: safety}},
-         last_attempt_error: error
-       }) do
+  defp policy_dispatched_error(
+         %{
+           routing_capture: capture,
+           last_attempt_error: error
+         } = ctx
+       ) do
     if Request.policy_dispatched_error?(
          match?({:ok, _, %{route: %{}}}, capture),
-         safety,
+         RequestContext.execution_safety(ctx),
          match?(%JError{}, error)
        ),
        do: error
@@ -2093,8 +2093,10 @@ defmodule Lasso.RPC.RequestPipeline do
   defp held_category(%JError{category: category}), do: {:some, category}
   defp held_category(_error), do: :none
 
-  defp advised_error(ctx, choice, given),
-    do: render_error(Request.error_advice(ctx.request, held_range(ctx), choice), ctx, given)
+  defp advised_error(ctx, choice, given) do
+    facts = %{log_read: RequestContext.log_read?(ctx)}
+    render_error(Request.error_advice(facts, held_range(ctx), choice), ctx, given)
+  end
 
   defp render_error({:replaced, made, answer}, ctx, given) do
     render_error(made, ctx, given)
@@ -2118,13 +2120,14 @@ defmodule Lasso.RPC.RequestPipeline do
       breaker_penalty?: false,
       data: %{
         reason: :upstream_request_budget_exhausted,
-        retry_after_ms: max(1, ctx.request.budget_retry_at_ms - RequestContext.elapsed_ms(ctx))
+        retry_after_ms:
+          max(1, RequestContext.budget_retry_at_ms(ctx) - RequestContext.elapsed_ms(ctx))
       }
     )
   end
 
   defp render_error({:last_attempt_summary, code, _category} = choice, ctx, _given) do
-    %{channel: channel} = List.last(ctx.request.attempted_channels)
+    %{channel: channel} = List.last(RequestContext.attempted_channels(ctx))
 
     JError.new(option_value(code, -32_000), "Request dispatch budget exhausted",
       provider_id: channel.provider_id,
@@ -2139,7 +2142,7 @@ defmodule Lasso.RPC.RequestPipeline do
       category: ErrorChoice.local_category(choice),
       retriable?: true,
       breaker_penalty?: false,
-      data: %{reason: reason, upstream_attempts: ctx.request.budget.dispatch_count}
+      data: %{reason: reason, upstream_attempts: RequestContext.dispatch_count(ctx)}
     )
   end
 
@@ -2186,7 +2189,7 @@ defmodule Lasso.RPC.RequestPipeline do
         request_terminal,
         ctx.method,
         request_projection_route(ctx),
-        ctx.request.retries,
+        RequestContext.retries(ctx),
         ctx.opts.request_origin,
         ctx.account_id,
         %{
@@ -2214,10 +2217,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 
-  defp request_projection_route(%RequestContext{
-         request: %{attempted_channels: attempted_channels}
-       }) do
-    case List.last(attempted_channels) do
+  defp request_projection_route(%RequestContext{} = ctx) do
+    case RequestContext.last_dispatched_attempt(ctx) do
       %{channel: %{} = route} -> route
       _other -> nil
     end
@@ -2238,7 +2239,7 @@ defmodule Lasso.RPC.RequestPipeline do
           ctx
         ),
         cancelled_reason(ctx),
-        match?(%RequestContext{request: %{terminal_reason: :caller_abandoned}}, ctx),
+        RequestContext.terminal_reason(ctx) == :caller_abandoned,
         match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),
         terminal_value(value, ctx),
         match?(%{head_policy: %{mode: "global"}}, ctx)
@@ -2251,7 +2252,7 @@ defmodule Lasso.RPC.RequestPipeline do
       :caller_abandonment ->
         RequestTerminal.CallerAbandonment.new(
           request_terminal_attrs(ctx),
-          ctx.request.request_dispatch_certainty
+          RequestContext.dispatch_certainty(ctx)
         )
 
       :upstream_response ->
@@ -2260,7 +2261,7 @@ defmodule Lasso.RPC.RequestPipeline do
       :deadline ->
         RequestTerminal.Deadline.new(
           request_terminal_attrs(ctx),
-          ctx.request.request_dispatch_certainty
+          RequestContext.dispatch_certainty(ctx)
         )
 
       {:local_failure, reason} ->
@@ -2297,32 +2298,28 @@ defmodule Lasso.RPC.RequestPipeline do
   defp terminal_value(_value, _ctx), do: :none
 
   defp build_upstream_request_terminal(ctx, attempt) do
-    envelope = ctx.request.budget
-
     RequestTerminal.UpstreamResponse.new_runtime(
       attempt,
       request_elapsed_us(ctx),
-      envelope.candidate_admission_count,
-      envelope.dispatch_count,
+      RequestContext.candidate_admission_count(ctx),
+      RequestContext.dispatch_count(ctx),
       nil
     )
   end
 
   defp request_terminal_attrs(ctx) do
-    envelope = ctx.request.budget
-
     [
       request_id: ctx.request_id,
       profile: ctx.routing_profile || ctx.opts.profile,
       subject_token: nil,
       chain_id: ctx.chain_id,
-      execution_safety: envelope.execution_safety,
-      classified_by: envelope.classified_by,
+      execution_safety: RequestContext.execution_safety(ctx),
+      classified_by: RequestContext.classified_by(ctx),
       routing_intent: Atom.to_string(ctx.opts.strategy),
       workload_key: request_workload_key(ctx),
       elapsed_us: request_elapsed_us(ctx),
-      candidate_admission_count: envelope.candidate_admission_count,
-      dispatch_count: envelope.dispatch_count,
+      candidate_admission_count: RequestContext.candidate_admission_count(ctx),
+      dispatch_count: RequestContext.dispatch_count(ctx),
       observed_at: nil
     ]
   end
@@ -2331,15 +2328,13 @@ defmodule Lasso.RPC.RequestPipeline do
     max(System.monotonic_time(:microsecond) - ctx.started_at_us, 0)
   end
 
-  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
-       when reason in [:candidate_budget_exhausted, :dispatch_budget_exhausted],
-       do: reason
-
-  defp final_exhaustion_reason(%RequestContext{request: %{terminal_reason: reason}})
-       when reason in [:admission_unavailable | @admission_causes],
-       do: :admission_unavailable
-
-  defp final_exhaustion_reason(_ctx), do: :providers_exhausted
+  defp final_exhaustion_reason(ctx) do
+    case RequestContext.terminal_reason(ctx) do
+      reason when reason in [:candidate_budget_exhausted, :dispatch_budget_exhausted] -> reason
+      reason when reason in [:admission_unavailable | @admission_causes] -> :admission_unavailable
+      _ -> :providers_exhausted
+    end
+  end
 
   # The precise reason no upstream attempt completed, for telemetry and routing decisions; the
   # request terminal keeps its coarse class.
@@ -2434,8 +2429,8 @@ defmodule Lasso.RPC.RequestPipeline do
     }
   end
 
-  defp prepare_request(%{budget: budget}, rpc_request) do
-    PreparedRequest.new(rpc_request, "lasso-" <> budget.execution_nonce)
+  defp prepare_request(ctx) do
+    PreparedRequest.new(ctx.rpc_request, "lasso-" <> RequestContext.execution_nonce(ctx))
   end
 
   defp prepare_payload_error(reason, ctx) do

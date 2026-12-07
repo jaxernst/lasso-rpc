@@ -8,7 +8,7 @@ defmodule Lasso.Observability.Tracing do
 
   require OpenTelemetry.Tracer, as: Tracer
 
-  alias Lasso.RPC.BoundedIdentifier
+  alias Lasso.RPC.{BoundedIdentifier, RequestContext}
   alias OpenTelemetry.{Ctx, Span}
 
   @methods ~w(eth_blockNumber eth_call eth_chainId eth_estimateGas eth_feeHistory
@@ -175,12 +175,12 @@ defmodule Lasso.Observability.Tracing do
 
   defp request_result({:ok, _result, ctx}) do
     Tracer.set_attribute("lasso.outcome", "success")
-    Tracer.set_attribute("lasso.attempts", ctx.request.budget.dispatch_count)
+    Tracer.set_attribute("lasso.attempts", RequestContext.dispatch_count(ctx))
   end
 
   defp request_result({:error, _error, ctx}) do
     Tracer.set_attribute("lasso.outcome", "error")
-    Tracer.set_attribute("lasso.attempts", ctx.request.budget.dispatch_count)
+    Tracer.set_attribute("lasso.attempts", RequestContext.dispatch_count(ctx))
     Tracer.set_status(:error, "rpc_error")
   end
 
