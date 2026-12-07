@@ -416,8 +416,6 @@ defmodule LassoCore.Engine do
 
   defp error_priority(category)
        when category in [
-              :block_not_available,
-              :capability_violation,
               :log_range_limit,
               :requires_archival
             ],

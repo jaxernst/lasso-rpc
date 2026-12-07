@@ -280,9 +280,7 @@ defmodule LassoCore.SecondShellTest do
     groups = Enum.frequencies(differences)
 
     assert groups == %{
-             {:exhausted, :block_not_available} => 141,
-             {:exhausted, :capability_violation} => 127,
-             {:exhausted, :requires_archival} => 124
+             {:exhausted, :requires_archival} => 126
            }
 
     IO.puts("Engine differential: #{covered} covered, #{total} excluded")
