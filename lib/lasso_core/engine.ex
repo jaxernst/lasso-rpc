@@ -11,10 +11,30 @@ defmodule LassoCore.Engine do
   against the dispatch deadline before reporting them. An accepted result can
   settle even when the processing clock has already crossed that deadline.
 
+  A read result can carry a stale rejection, a missing-block answer with recovery
+  evidence, or a failure with fallback eligibility and attached evidence.
+  A `{:next, action}` binding applies a cursor action before the runner pops the
+  next candidate. An empty cursor reports `:passed_over` when it has deferred
+  candidates available. The runner retains response bodies by attempt ID.
+
   A dispatch reserves a send until a predispatch report returns it. The
   finish's send count includes a reservation if cancellation wins the race
   with its gate report.
   """
+
+  alias LassoCore.{Budget, Request.Recovery}
+
+  @recovery_margin_us 25_000
+  @result_evidence %{
+    missing_block: [:recovery],
+    block_not_available: [:head_window, :exhaustion],
+    log_failure: [:range_translation, :exhaustion],
+    failure: [:exhaustion]
+  }
+
+  @doc "Evidence reads the runner attaches by result class."
+  @spec result_evidence() :: %{atom() => [atom()]}
+  def result_evidence, do: @result_evidence
 
   @type policy :: %{
           max_sends: non_neg_integer(),
@@ -36,6 +56,8 @@ defmodule LassoCore.Engine do
       pending: [],
       next_id: 1,
       sends: 0,
+      binding: :next,
+      original: :none,
       last_failure: :none,
       stop_dispatch: :none,
       blocked: :no_candidate
@@ -74,6 +96,62 @@ defmodule LassoCore.Engine do
   def step(state, {:abort, {:revoked, _} = reason}, _now_us, _now_ms),
     do: finish(state, {:stopped, reason}, :revoked)
 
+  defp record(state, _id, _role, {:rejected_stale, _, :stop}, _now_us),
+    do: finish(state, {:local, :head_policy}, :winner)
+
+  defp record(state, _id, _role, {:rejected_stale, _, :retry}, now_us),
+    do: advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
+
+  defp record(
+         %{original: original} = state,
+         _id,
+         _role,
+         {:missing_block, _, {:success, :null}, _},
+         _now_us
+       )
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp record(%{original: original} = state, id, _role, {:missing_block, _, _, _}, _now_us)
+       when original != :none,
+       do: finish(state, {:attempt, id}, :winner)
+
+  defp record(state, id, _role, {:missing_block, _route, answer, evidence}, now_us) do
+    case Recovery.assess_answer(answer, evidence) do
+      {:recover, _height, routes} -> recover(state, id, routes, now_us)
+      _ -> finish(state, {:attempt, id}, :winner)
+    end
+  end
+
+  defp record(%{original: original} = state, _id, _role, {:failure, _, _, _, _}, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp record(%{original: original} = state, _id, _role, {:failure, _, _}, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp record(%{original: original} = state, _id, _role, :cancelled, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp record(state, id, _role, {:failure, _, _, :terminal, _}, _now_us),
+    do: finish(state, {:attempt, id}, :winner)
+
+  defp record(
+         state,
+         id,
+         _role,
+         {:failure, _, _, :fallback, %{head_window: {method, heads}}},
+         now_us
+       ) do
+    {order, _decision} = Recovery.steer(method, heads)
+    fallback(state, id, order, now_us)
+  end
+
+  defp record(state, id, _role, {:failure, _, _, :fallback, _}, now_us),
+    do: fallback(state, id, [], now_us)
+
   defp record(state, id, _role, {kind, _route}, _now_us)
        when kind in [:ok, :app_error],
        do: finish(state, {:attempt, id}, :winner)
@@ -81,8 +159,18 @@ defmodule LassoCore.Engine do
   defp record(state, id, _role, {:failure, _route, _category}, now_us),
     do: advance(%{state | last_failure: {:attempt, id}}, now_us)
 
-  defp record(state, _id, _role, :cancelled, now_us),
-    do: advance(state, now_us)
+  defp record(state, id, _role, :cancelled, _now_us),
+    do: finish(state, {:attempt, id}, :winner)
+
+  defp record(
+         %{sends: 1, original: :none} = state,
+         _id,
+         _role,
+         {:predispatch, _, :no_candidate, :passed_over},
+         now_us
+       ) do
+    advance(%{state | sends: 0, binding: {:next, :retry_passed_over}}, now_us)
+  end
 
   defp record(%{sends: sends} = state, _id, role, {:predispatch, _, reason, _}, now_us) do
     state = blocked(%{state | sends: sends - 1}, reason)
@@ -90,11 +178,39 @@ defmodule LassoCore.Engine do
     advance(state, now_us)
   end
 
+  # Handles exactly :no_candidate, :request, :route and :quota; other scopes crash.
   defp blocked(state, :no_candidate), do: %{state | stop_dispatch: {:local, :no_candidate}}
   defp blocked(state, {:request, _} = reason), do: %{state | stop_dispatch: {:local, reason}}
 
+  defp blocked(state, {:route, action}) when action in [:demote, :pass_over, :walk_on],
+    do: %{state | binding: {:next, action}}
+
   defp blocked(state, {scope, _} = reason) when scope in [:route, :quota],
     do: %{state | blocked: reason}
+
+  defp fallback(state, id, order, now_us) do
+    state = %{state | last_failure: {:attempt, id}, binding: {:next, {:fallback, order}}}
+    advance(state, now_us)
+  end
+
+  defp recover(%{deadline_us: cutoff, sends: sends, max_sends: cap} = state, id, routes, now_us) do
+    deadline = cutoff - @recovery_margin_us
+
+    if sends < cap and deadline - now_us >= Budget.minimum_attempt_ms() * 1_000 do
+      state = %{state | original: {:attempt, id}, deadline_us: deadline}
+      advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
+    else
+      finish(state, {:attempt, id}, :winner)
+    end
+  end
+
+  defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp advance(%{original: original, deadline_us: deadline} = state, now_us)
+       when original != :none and now_us >= deadline,
+       do: finish(state, original, :deadline)
 
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
     do: finish(state, {:local, :deadline_exhausted}, :deadline)
@@ -121,12 +237,20 @@ defmodule LassoCore.Engine do
   defp advance(state, now_us), do: {state, wake(state, now_us)}
 
   defp dispatch(
-         %{next_id: id, pending: pending, sends: sends, deadline_us: deadline} = state,
+         %{next_id: id, pending: pending, sends: sends, deadline_us: deadline, binding: binding} =
+           state,
          role,
          now_us
        ) do
-    state = %{state | next_id: id + 1, pending: pending ++ [{id, role}], sends: sends + 1}
-    {state, [{:dispatch, id, role, :next, :request, deadline} | wake(state, now_us)]}
+    state = %{
+      state
+      | next_id: id + 1,
+        pending: pending ++ [{id, role}],
+        sends: sends + 1,
+        binding: :next
+    }
+
+    {state, [{:dispatch, id, role, binding, :request, deadline} | wake(state, now_us)]}
   end
 
   defp wake(
