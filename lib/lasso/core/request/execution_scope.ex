@@ -39,6 +39,26 @@ defmodule Lasso.Core.Request.ExecutionScope do
     }
   end
 
+  @doc "Ends a dedicated request owner when its caller exits, even during local work."
+  @spec watch_caller(pid()) :: :ok
+  def watch_caller(caller_pid) when is_pid(caller_pid) and caller_pid != self() do
+    owner = self()
+
+    # A link ignores a normal caller exit, and the owner can trap other exits.
+    # Watch both lifetimes outside the owner so cancellation needs no receive there.
+    spawn(fn ->
+      caller_ref = Process.monitor(caller_pid)
+      owner_ref = Process.monitor(owner)
+
+      receive do
+        {:DOWN, ^caller_ref, :process, ^caller_pid, _reason} -> Process.exit(owner, :kill)
+        {:DOWN, ^owner_ref, :process, ^owner, _reason} -> :ok
+      end
+    end)
+
+    :ok
+  end
+
   @doc "Opens the scope and installs its single caller-liveness guard."
   @spec open(t()) :: CallerGuard.t() | nil
   def open(%__MODULE__{owner_pid: owner_pid} = scope) do

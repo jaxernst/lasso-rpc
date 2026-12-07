@@ -79,6 +79,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     executor = state.executor
 
     child = fn ->
+      :ok = ExecutionScope.watch_caller(parent)
       scope = ExecutionScope.monitored(self(), parent, item.deadline_us)
       result = executor.(item, scope)
 

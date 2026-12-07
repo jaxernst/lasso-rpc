@@ -3,7 +3,6 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   alias Lasso.BlockSync.{ClientObservation, Registry, Worker}
   alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptProjection, PreparedRequest, Response.Success}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
@@ -257,7 +256,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   test "a missing-block decline serves the held null after its writer crosses the deadline" do
-    with_declined_null(fn tenant ->
+    with_declined_null(fn tenant, _fleet ->
       with_decline_writer(tenant, :slow, fn ->
         reply = Rpc.call(tenant, "eth_getBlockByNumber", ["0x2710", false])
         assert_received :decline_writer_entered
@@ -267,9 +266,10 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   test "a caller that closes during the decline writer releases the held null once" do
-    with_declined_null(fn tenant ->
+    with_declined_null(fn tenant, fleet ->
       with_decline_writer(tenant, :pause, fn ->
-        terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+        releases = Settle.listen([:lasso, :upstream_admission, :released])
+        instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
 
         wire =
           tenant.rpc_url
@@ -279,33 +279,23 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
         Rpc.send!(wire, "eth_getBlockByNumber", ["0x2710", false])
         assert_receive {:decline_writer_paused, request}, 2_000
+        monitor = Process.monitor(request)
 
-        session = :trace.session_create(:decline_release, self(), [])
+        Rpc.close!(wire)
+        assert_receive {:DOWN, ^monitor, :process, ^request, _reason}, 1_000
 
-        try do
-          Code.ensure_loaded!(UpstreamAdmission)
-          1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
-          1 = :trace.process(session, request, true, [:call])
+        assert {_, %{count: 1, bytes: bytes}, %{reason: :owner_down, retained?: true}} =
+                 Settle.event(
+                   releases,
+                   &(&1.upstream_instance_id == instance and &1.tracked_attempt?)
+                 )
 
-          Rpc.close!(wire)
-          Process.sleep(100)
-          send(request, :resume_decline)
+        assert bytes > 0
+        ref = releases.id
 
-          {_, _, terminal} = Settle.event(terminals, &(&1.profile == tenant.profile))
-          assert terminal.diagnostic == :caller_abandoned
-
-          ref = :erlang.trace_delivered(request)
-          assert_receive {:trace_delivered, ^request, ^ref}, 1_000
-
-          assert_received {:trace, ^request, :call,
-                           {UpstreamAdmission, :release,
-                            [%UpstreamAdmission.Lease{}, :caller_abandoned]}}
-
-          refute_received {:trace, ^request, :call, {UpstreamAdmission, :release, _}}
-        after
-          :trace.session_destroy(session)
-          Settle.unlisten(terminals)
-        end
+        refute_receive {:surface, ^ref, _, _,
+                        %{upstream_instance_id: ^instance, tracked_attempt?: true}},
+                       100
       end)
     end)
   end
@@ -325,7 +315,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
       try do
         Fleet.script(fleet, method, [], {:answer, nil})
-        fun.(tenant)
+        fun.(tenant, fleet)
       after
         Tenant.close!(tenant)
       end
