@@ -77,6 +77,22 @@
    [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
   {2000,{result,2,{failure,b,server_error,fallback,#{}}},
    [{finish,#{v => 1, reply => {attempt,1}, sends => 2}}]}]}.
+{missing_block_recovery_plain_failure, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
+  {2000,{result,2,{failure,b,server_error}},
+   [{finish,#{v => 1, reply => {attempt,1}, sends => 2}}]}]}.
+{missing_block_recovery_cancelled, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
+  {2000,{result,2,cancelled},
+   [{finish,#{v => 1, reply => {attempt,1}, sends => 2}}]}]}.
 {demote, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {1,{result,1,{predispatch,next,{route,demote},nil}},

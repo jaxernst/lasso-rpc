@@ -127,6 +127,14 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
+  defp record(%{original: original} = state, _id, _role, {:failure, _, _}, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
+  defp record(%{original: original} = state, _id, _role, :cancelled, _now_us)
+       when original != :none,
+       do: finish(state, original, :winner)
+
   defp record(state, id, _role, {:failure, _, _, :terminal, _}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
 
