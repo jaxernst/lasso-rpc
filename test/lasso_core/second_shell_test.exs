@@ -693,6 +693,7 @@ defmodule LassoCore.SecondShellTest do
   # Strip shell and request-scope tags. Both caller-departure spellings report the same stop.
   defp normalize_reply({:bounded, reason}), do: {:local, reason}
   defp normalize_reply({:bounded, reason, _category}), do: {:local, reason}
+  defp normalize_reply({:local, {:request, reason}}), do: {:local, reason}
   defp normalize_reply({:closed, :caller_abandoned}), do: {:stopped, :caller_gone}
   defp normalize_reply(reply), do: reply
 
