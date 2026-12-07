@@ -177,3 +177,7 @@
 {upstream_code_and_revert_data, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{app_error,reverting_route}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
+{log_range_advice_survives_dispatch_exhaustion, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
+  {20,{result,2,{failure,b,server_error}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,as_is}, sends => 2}}]}]}.

@@ -426,15 +426,22 @@ defmodule LassoCore.Engine do
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
 
+  # Held log range advice answers every exhaustion, so the caller learns to narrow the range.
+  defp choose_error(%{preferred_error: {_, id}}, reason)
+       when reason in [
+              :no_candidate,
+              :dispatch_budget_exhausted,
+              :fallback_exhausted,
+              :deadline_exhausted
+            ],
+       do: {:held, id, :as_is}
+
   defp choose_error(%{last_failure: {id, category}}, :dispatch_budget_exhausted)
        when category != :method_not_found,
        do: {:held, id, :not_retriable}
 
   defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :dispatch_budget_exhausted),
     do: {:held, id, :not_retriable}
-
-  defp choose_error(%{preferred_error: {_, id}}, :no_candidate),
-    do: {:held, id, :as_is}
 
   defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :no_candidate),
     do: {:held, id, :as_is}
