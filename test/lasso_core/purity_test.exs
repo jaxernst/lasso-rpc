@@ -45,7 +45,7 @@ defmodule LassoCore.PurityTest do
     "dispatches over a quoted file struct tag" =>
       ~S|def f, do: Enum.count(%{__struct__: :"Elixir.File.Stream", path: "unused"})|,
     "dispatches over a plain atom struct tag" =>
-      "def f, do: Enum.count(%{__struct__: :w1a_probe})",
+      "def f, do: Enum.count(%{__struct__: :probe_tag})",
     "dispatches over a core tag implemented in the shell" =>
       "def f, do: Enum.count(%{__struct__: LassoCore.ShellImplemented})",
     "dispatches to a shadowable built-in implementation" =>

@@ -3,7 +3,7 @@ set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in ""|--check|--uphill) ;; *) exit 2 ;; esac
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cost.XXXXXX")"
-trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/profiles"
 cp test/support/profiles/*.yml "$scratch/profiles/"
 export LASSO_PROFILES_DIR="$scratch/profiles" LASSO_COUNT_OUTPUT="$scratch/counts.json"

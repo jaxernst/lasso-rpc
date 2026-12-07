@@ -14,7 +14,7 @@ git diff --quiet "$base" "$head" -- config mix.lock mix.exs || {
   exit 1
 }
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cert.XXXXXX")"
-trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+trap 'rm -rf "$scratch"' EXIT
 export MIX_ENV=test LASSO_TEST_HARNESS=1
 mix compile
 if [[ "$base" == "$head" ]]; then

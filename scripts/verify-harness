@@ -2,7 +2,7 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-harness.XXXXXX")"
-trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+trap 'rm -rf "$scratch"' EXIT
 mkdir -p "$scratch/profiles"
 cp test/support/profiles/*.yml "$scratch/profiles/"
 export LASSO_PROFILES_DIR="$scratch/profiles" LASSO_TEST_HARNESS=1 MIX_ENV=test

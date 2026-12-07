@@ -11,8 +11,7 @@ esac
 if (($#)); then echo "Usage: scripts/check [--full]" >&2; exit 2; fi
 
 if ! "$full"; then
-  if base="$(git merge-base HEAD '@{upstream}' 2>/dev/null)" ||
-     base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
+  if base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
     changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
   else
     echo "No diff base found; running scripts/check --full." >&2
@@ -26,7 +25,7 @@ touches() {
 
 mix format --check-formatted
 
-if touches '(^|[[:space:]])(lib/|test/|config/|tools/|harness/|mix\.|scripts/(check|request-cost|verify-harness)|\.github/workflows/)'; then
+if touches '(^|[[:space:]])(lib/|test/|config/|tools/|harness/|mix\.|scripts/(check|request[-_]cost|verify-harness)|\.github/workflows/)'; then
   MIX_ENV=test mix compile --force --warnings-as-errors
   cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
   if [[ "$cycles" == *lib/lasso_core/* ]]; then
@@ -46,7 +45,7 @@ if touches '(^|[[:space:]])(lib/|test/|config/|tools/|harness/|mix\.|scripts/(ch
   fi
 fi
 
-if touches '(^|[[:space:]])(lib/|test/support/|config/|tools/|harness/|mix\.|scripts/(check|request-cost|verify-harness|feature-map)|\.github/workflows/)'; then
+if touches '(^|[[:space:]])(lib/|test/support/|config/|tools/|harness/|mix\.|scripts/(check|request[-_]cost|verify-harness|feature-map)|\.github/workflows/)'; then
   scripts/verify-harness
   scripts/request-cost --check
 fi

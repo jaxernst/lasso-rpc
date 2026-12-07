@@ -11,7 +11,7 @@ that CI pins. On any other runtime the check prints its deltas as advisory and p
 change to the CI runtime re-records the baseline in the same change.
 
 Simplicity scores source lines, locked dependencies and xref cycles. The script
-also prints request shell recompile time in its log. Routing quality arrives in W1-B and portability arrives in Wave 3B.
+also prints request shell recompile time in its log.
 
 Run `npx --yes uphill@0.0.13` for the current metrics. Comparisons need tooling in
 both revisions. Uphill creates a separate checkout with its own dependencies and build
