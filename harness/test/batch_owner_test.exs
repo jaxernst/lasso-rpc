@@ -143,12 +143,13 @@ defmodule Lasso.Harness.BatchOwnerTest do
         close = request.(tenant)
         assert_receive {:balance_writer, ^release, owner}, 1_000
         monitor = Process.monitor(owner)
+        closed_at = System.monotonic_time(:millisecond)
         close.()
 
         try do
-          assert_receive {:DOWN, ^monitor, :process, ^owner, _reason},
-                         1_300,
-                         "request owner remained alive 1300 ms after disconnect"
+          refute_receive {:DOWN, ^monitor, :process, ^owner, _reason}, 1_300
+          assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 6_000
+          assert System.monotonic_time(:millisecond) - closed_at >= 5_000
         after
           send(owner, release)
         end

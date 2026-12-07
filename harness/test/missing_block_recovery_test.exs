@@ -1,6 +1,7 @@
 defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
   alias Lasso.BlockSync.{ClientObservation, Registry, Worker}
+  alias Lasso.Core.Request.ByteBudget
   alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
@@ -265,11 +266,44 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
-  test "a caller that closes during the decline writer releases the held null once" do
+  test "a closing socket records abandonment and releases the held null once" do
+    terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+    stops = Settle.listen([:lasso, :rpc, :request, :stop])
+
+    with_disconnected_decline(:cooperative, fn {request, monitor}, releases, instance, tenant ->
+      matches = &(&1.profile == tenant.profile and &1.method == "eth_getBlockByNumber")
+
+      assert {_, %{count: 1}, %{diagnostic: :caller_abandoned}} = Settle.event(terminals, matches)
+      assert {_, _, %{result: :error}} = Settle.event(stops, matches)
+      assert_receive {:DOWN, ^monitor, :process, ^request, :normal}, 1_000
+      assert_held_null_released_once(releases, instance, [:caller_abandoned, :owner_down])
+
+      terminal_ref = terminals.id
+      stop_ref = stops.id
+      profile = tenant.profile
+
+      refute_received {:surface, ^terminal_ref, _, _,
+                       %{profile: ^profile, method: "eth_getBlockByNumber"}}
+
+      refute_received {:surface, ^stop_ref, _, _,
+                       %{profile: ^profile, method: "eth_getBlockByNumber"}}
+    end)
+  end
+
+  test "a closing socket reclaims the held null once when the decline writer stays stuck" do
+    with_disconnected_decline(:stuck, fn {request, monitor}, releases, instance, _tenant ->
+      refute_receive {:DOWN, ^monitor, :process, ^request, _reason}, 1_300
+      assert_receive {:DOWN, ^monitor, :process, ^request, :killed}, 6_000
+      assert_held_null_released_once(releases, instance, [:owner_down])
+    end)
+  end
+
+  defp with_disconnected_decline(mode, check) do
     with_declined_null(fn tenant, fleet ->
-      with_decline_writer(tenant, :pause, fn ->
+      with_decline_writer(tenant, mode, fn ->
         releases = Settle.listen([:lasso, :upstream_admission, :released])
         instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+        %{reservations: reservations, used_bytes: used_bytes} = ByteBudget.stats()
 
         wire =
           tenant.rpc_url
@@ -280,24 +314,38 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         Rpc.send!(wire, "eth_getBlockByNumber", ["0x2710", false])
         assert_receive {:decline_writer_paused, request}, 2_000
         monitor = Process.monitor(request)
+        assert %{reservations: active, used_bytes: active_bytes} = ByteBudget.stats()
+        assert active == reservations + 1
+        assert active_bytes > used_bytes
 
         Rpc.close!(wire)
-        assert_receive {:DOWN, ^monitor, :process, ^request, _reason}, 1_000
 
-        assert {_, %{count: 1, bytes: bytes}, %{reason: :owner_down, retained?: true}} =
-                 Settle.event(
-                   releases,
-                   &(&1.upstream_instance_id == instance and &1.tracked_attempt?)
-                 )
+        Settle.await("socket releases its item reservation", fn ->
+          case ByteBudget.stats() do
+            %{reservations: ^reservations, used_bytes: ^used_bytes} -> {:ok, :released}
+            other -> other
+          end
+        end)
 
-        assert bytes > 0
-        ref = releases.id
-
-        refute_receive {:surface, ^ref, _, _,
-                        %{upstream_instance_id: ^instance, tracked_attempt?: true}},
-                       100
+        check.({request, monitor}, releases, instance, tenant)
       end)
     end)
+  end
+
+  defp assert_held_null_released_once(releases, instance, reasons) do
+    assert {_, %{count: 1, bytes: bytes}, %{reason: reason, retained?: true}} =
+             Settle.event(
+               releases,
+               &(&1.upstream_instance_id == instance and &1.tracked_attempt?)
+             )
+
+    assert reason in reasons
+    assert bytes > 0
+    ref = releases.id
+
+    refute_receive {:surface, ^ref, _, _,
+                    %{upstream_instance_id: ^instance, tracked_attempt?: true}},
+                   100
   end
 
   defp with_declined_null(fun) do
@@ -357,15 +405,18 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         _,
         _,
         %{profile: profile, result: :no_fresh_evidence},
-        {observer, profile, :pause}
-      ) do
+        {observer, profile, mode}
+      )
+      when mode in [:cooperative, :stuck] do
+    monitor = Process.monitor(observer)
     send(observer, {:decline_writer_paused, self()})
 
     receive do
-      :resume_decline -> :ok
-    after
-      2_000 -> :ok
+      {:DOWN, ^monitor, :process, ^observer, _reason} -> :ok
+      {:DOWN, _guard, :process, _caller, _reason} when mode == :cooperative -> :ok
     end
+
+    Process.demonitor(monitor, [:flush])
   end
 
   def decline_writer(_, _, _, _), do: :ok

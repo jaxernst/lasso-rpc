@@ -34,7 +34,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
           %{method: @block, params: @latest}
         )
 
-      assert_receive {:attempt_writer_entered, _owner}, 200
+      assert_receive :attempt_writer_entered, 200
       assert Enum.map(sends, & &1.fleet) == ["sampling-head"]
       assert get_in(response.body, ["result", "number"]) == "0x2710"
       assert {_, _, %{result: :success}} = terminal(terminals, tenant)
@@ -42,7 +42,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
   end
 
   test "a caller gone while the writes after a head-policy answer run abandons the request" do
-    head_policy_read(fn [fleet], tenant, _terminals ->
+    head_policy_read(fn [fleet], tenant, terminals ->
       wire =
         tenant.rpc_url
         |> String.replace("http://", "ws://")
@@ -50,18 +50,18 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
         |> Rpc.wire!()
 
       Rpc.send!(wire, @block, @latest)
-      assert_receive {:attempt_writer_entered, owner}, 2_000
-      monitor = Process.monitor(owner)
+      assert_receive :attempt_writer_entered, 2_000
       Rpc.close!(wire)
 
-      assert_receive {:DOWN, ^monitor, :process, ^owner, _reason}, 1_000
+      assert {_, _, %{result: :error}} = terminal(terminals, tenant)
       assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @block))
     end)
   end
 
-  test "a caller closing during method rejection reporting stops the owner" do
+  test "a guarded method rejection checks whether its caller closed during attempt reporting" do
     with_upstreams(["sampling-method-guard"], [], fn [fleet], tenant ->
       Fleet.script(fleet, @unavailable, [], {:error, -32_601, "method not found"})
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
       observer = self()
 
       pause = fn ->
@@ -83,10 +83,14 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
 
         Rpc.send!(wire, @unavailable)
         assert_receive {:attempt_paused, request}, 2_000
-        monitor = Process.monitor(request)
         Rpc.close!(wire)
-        assert_receive {:DOWN, ^monitor, :process, ^request, _reason}, 1_000
-        assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @unavailable))
+        Process.sleep(100)
+        send(request, :resume_attempt)
+
+        {_, _, terminal} =
+          Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @unavailable))
+
+        assert terminal.diagnostic == :caller_abandoned
       end)
     end)
   end
@@ -397,7 +401,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       observer = self()
 
       pause = fn ->
-        send(observer, {:attempt_writer_entered, self()})
+        send(observer, :attempt_writer_entered)
         Process.sleep(750)
       end
 

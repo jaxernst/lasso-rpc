@@ -110,7 +110,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   end
 
   defp start_owner(supervisor, child) do
-    Task.Supervisor.start_child(supervisor, child)
+    Task.Supervisor.start_child(supervisor, child, shutdown: ExecutionScope.owner_shutdown_ms())
   catch
     :exit, _reason -> {:error, :supervisor_unavailable}
   end
