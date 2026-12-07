@@ -181,3 +181,54 @@
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
   {20,{result,2,{failure,b,server_error}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,as_is}, sends => 2}}]}]}.
+
+%% eth_getBalance at latest with the only upstream out of request tokens.
+{upstream_request_budget_refusal, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 1000000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,1000000}]},
+  {1300,{result,1,{predispatch,next,{quota,upstream_request_budget_exhausted},12000}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,1000000}]},
+  {1400,{result,2,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => upstream_request_budget_exhausted,
+              reply => {local,{upstream_request_budget_exhausted,12001300}}, sends => 0}}]}]}.
+
+{earliest_upstream_budget_retry, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 1000000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,1000000}]},
+  {1000,{result,1,{predispatch,next,{quota,upstream_request_budget_exhausted},200}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,1000000}]},
+  {3000,{result,2,{predispatch,{next,discard_passed_over},{quota,upstream_request_budget_exhausted},199}},
+   [{dispatch,3,retry,{next,discard_passed_over},request,1000000}]},
+  {4000,{result,3,{predispatch,{next,discard_passed_over},{route,walk_on},nil}},
+   [{dispatch,4,retry,{next,walk_on},request,1000000}]},
+  {5000,{result,4,{predispatch,{next,walk_on},{quota,upstream_request_budget_exhausted},200}},
+   [{dispatch,5,retry,{next,discard_passed_over},request,1000000}]},
+  {6000,{result,5,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => upstream_request_budget_exhausted,
+              reply => {local,{upstream_request_budget_exhausted,201000}}, sends => 0}}]}]}.
+
+%% The third send fails with 18 ms left. Legacy checks a fourth route against its 25 ms minimum.
+{dispatch_cap_before_fourth_candidate_deadline_gate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 30000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,30000}]},
+  {1000,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,30000}]},
+  {2000,{result,2,{failure,b,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,30000}]},
+  {12000,{result,3,{failure,c,server_error,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,not_retriable}, sends => 3}}]}]}.
+
+%% Ten passes, three quota refusals, and three sends consume the 16 legacy admissions.
+{dispatch_cap_before_fourth_candidate_admission_gate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 1000000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,1000000}]},
+  {0,{result,1,{predispatch,next,{route,pass_over},nil}},[{dispatch,2,retry,{next,pass_over},request,1000000}]},
+  {0,{result,2,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,3,retry,{next,pass_over},request,1000000}]},
+  {0,{result,3,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,4,retry,{next,pass_over},request,1000000}]},
+  {0,{result,4,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,5,retry,{next,pass_over},request,1000000}]},
+  {0,{result,5,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,6,retry,{next,pass_over},request,1000000}]},
+  {0,{result,6,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,7,retry,{next,pass_over},request,1000000}]},
+  {0,{result,7,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,8,retry,{next,pass_over},request,1000000}]},
+  {0,{result,8,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,9,retry,{next,pass_over},request,1000000}]},
+  {0,{result,9,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,10,retry,{next,pass_over},request,1000000}]},
+  {0,{result,10,{predispatch,{next,pass_over},{route,pass_over},nil}},[{dispatch,11,retry,{next,pass_over},request,1000000}]},
+  {0,{result,11,{predispatch,{next,pass_over},no_candidate,passed_over}},[{dispatch,12,retry,{next,retry_passed_over},request,1000000}]},
+  {0,{result,12,{predispatch,{next,retry_passed_over},{quota,upstream_request_budget_exhausted},200}},[{dispatch,13,retry,{next,discard_passed_over},request,1000000}]},
+  {0,{result,13,{predispatch,{next,discard_passed_over},{quota,upstream_request_budget_exhausted},200}},[{dispatch,14,retry,{next,discard_passed_over},request,1000000}]},
+  {0,{result,14,{predispatch,{next,discard_passed_over},{quota,upstream_request_budget_exhausted},200}},[{dispatch,15,retry,{next,discard_passed_over},request,1000000}]},
+  {1000,{result,15,{failure,d,server_error,fallback,#{}}},[{dispatch,16,retry,{next,{fallback,[]}},request,1000000}]},
+  {2000,{result,16,{failure,e,server_error,fallback,#{}}},[{dispatch,17,retry,{next,{fallback,[]}},request,1000000}]},
+  {3000,{result,17,{failure,f,server_error,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,17,not_retriable}, sends => 3}}]}]}.
