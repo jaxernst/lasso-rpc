@@ -11,6 +11,7 @@ echo "loc core $(lines 'lib/lasso_core/*.ex')" >>"$out"
 echo "loc request-shell $(lines 'lib/lasso/core/request/*.ex' 'lib/lasso_web/controllers/rpc_controller*.ex' 'lib/lasso_web/controllers/rpc_controller/*.ex' 'lib/lasso_web/sockets/rpc_socket*.ex' 'lib/lasso_web/sockets/rpc_socket/*.ex')" >>"$out"
 echo "locked-deps $(grep -c '^  "' mix.lock)" >>"$out"
 
+mix deps.get >/dev/null
 mix compile >/dev/null
 cycles() {
   mix xref graph --format cycles "$@" |
