@@ -783,11 +783,8 @@ defmodule LassoCore.Classify do
     end
   end
 
-  defp revert_data?(data) when is_binary(data) and byte_size(data) >= 10 do
-    prefix = binary_part(data, 0, 10)
-    lower = String.downcase(prefix)
-    :lists.any(&String.starts_with?(lower, &1), @revert_selectors)
-  end
+  defp revert_data?(<<selector::binary-size(10), _rest::binary>>),
+    do: String.downcase(selector) in @revert_selectors
 
   defp revert_data?(_), do: false
 

@@ -9,8 +9,10 @@ defmodule LassoCore.Purity do
   access on a value that might be a module), catch or throw, receive a message, or declare a
   load or compilation hook. A violation fails the build.
 
-  Core code is checked statically. Open protocol dispatch stays forbidden because even a
-  standard-library implementation can be shadowed by a shell module with the same name.
+  Core code is checked statically. No listed function dispatches on a protocol or calls a
+  function found in its data, so the core can neither call nor dispatch on its inputs. The list
+  is trusted for well-typed arguments: some listed functions warn or inspect a misused argument
+  before raising. Code in a module attribute runs at compile time and is not walked.
 
   The list holds only what the core needs. Clock, process, table, configuration, logging,
   telemetry, randomness, atom creation, term-order sorting and open protocol conversion
@@ -84,7 +86,8 @@ defmodule LassoCore.Purity do
   ]
 
   # Higher-order list functions, which take their function first. The function must be a
-  # literal `fn`, a capture of a local function or a capture of an allowed function.
+  # literal `fn`, a capture of a local function or a capture of an allowed function that is
+  # not itself listed here, so a callback can never call a function from data.
   @callbacks [
     {:lists, :all, 2},
     {:lists, :any, 2},
@@ -122,7 +125,6 @@ defmodule LassoCore.Purity do
               {String, :pad_trailing, 3},
               {String, :slice, 3},
               {String, :split, 2},
-              {String, :starts_with?, 2},
               {String, :to_integer, 1},
               {String, :trim_leading, 2},
               {Regex, :compile!, 2},
@@ -188,6 +190,12 @@ defmodule LassoCore.Purity do
   @modules MapSet.new(@language ++ @values ++ @compiler, &elem(&1, 0))
   @hooks [:on_load, :before_compile, :after_compile]
 
+  # General Elixir habits reach for these, so their violations say what the core uses instead.
+  @dispatching [Enum, Stream, MapSet, Keyword, Enumerable, Collectable, Inspect, String.Chars]
+  @dispatching_kernel [:inspect, :to_string, :defstruct, :defprotocol, :defimpl]
+  @plain_data "\ncore code uses plain maps, tagged tuples, records and `:lists` with static " <>
+                "callbacks (a literal `fn` or a local capture)"
+
   @doc "Every function and macro a core module may call, by module, name and arity."
   def allowed, do: @allowed
 
@@ -239,7 +247,7 @@ defmodule LassoCore.Purity do
 
     for {module, name, arity} = import <- imports,
         not core?(module) and not MapSet.member?(@imports, import),
-        do: "compiles to a call to #{inspect(module)}.#{name}/#{arity}"
+        do: "compiles to a call to #{inspect(module)}.#{name}/#{arity}#{hint(module, name)}"
   end
 
   @doc "Each way a core source file's text holds more than one module definition."
@@ -265,7 +273,7 @@ defmodule LassoCore.Purity do
        when kind in [:remote_function, :remote_macro, :imported_function, :imported_macro] do
     if core?(module) or MapSet.member?(@allowed, {module, name, arity}),
       do: :ok,
-      else: violation("calls #{inspect(module)}.#{name}/#{arity}", meta, env)
+      else: violation("calls #{inspect(module)}.#{name}/#{arity}#{hint(module, name)}", meta, env)
   end
 
   defp check({:alias_reference, meta, module}, env), do: reference(module, meta, env)
@@ -276,7 +284,7 @@ defmodule LassoCore.Purity do
     do: reference(module, meta, env)
 
   defp check({:struct_expansion, meta, module, _keys}, env),
-    do: violation("builds a #{inspect(module)} struct", meta, env)
+    do: violation("builds a #{inspect(module)} struct" <> @plain_data, meta, env)
 
   defp check({:on_module, bytecode, _ignore}, env) do
     unless core_file?(env.file),
@@ -296,8 +304,12 @@ defmodule LassoCore.Purity do
   defp reference(module, meta, env) do
     if core?(module) or MapSet.member?(@modules, module),
       do: :ok,
-      else: violation("references #{inspect(module)}", meta, env)
+      else: violation("references #{inspect(module)}#{hint(module, nil)}", meta, env)
   end
+
+  defp hint(module, _name) when module in @dispatching, do: @plain_data
+  defp hint(Kernel, name) when name in @dispatching_kernel, do: @plain_data
+  defp hint(_module, _name), do: ""
 
   # Mix recompiles a module when one of its external resources changes.
   defp ensure_resource(%Macro.Env{module: module, function: nil}) do
@@ -361,7 +373,10 @@ defmodule LassoCore.Purity do
 
   defp static_callback?({:&, _, [{:/, _, [{{:., _, [module, name]}, _, []}, arity]}]})
        when is_atom(module) and is_atom(name) and is_integer(arity),
-       do: core?(module) or MapSet.member?(@allowed, {module, name, arity})
+       do:
+         core?(module) or
+           (MapSet.member?(@allowed, {module, name, arity}) and
+              not MapSet.member?(@callback_set, {module, name, arity}))
 
   defp static_callback?(_callback), do: false
 
