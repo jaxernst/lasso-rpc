@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Linux certification on one VM and one BEAM instance. taskset approximates a
 # pinned core inside the guest; the host can still reschedule the virtual CPU.
+# Advisory only: one of three identical-build comparisons falsely failed the median bar.
 set -euo pipefail
 cd "$(dirname "$0")/.."
 [[ "$(uname -s)" == Linux ]] || { echo "Certification requires Linux schedstat" >&2; exit 1; }
