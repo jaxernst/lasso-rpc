@@ -425,8 +425,6 @@ defmodule LassoCore.Engine do
 
   defp error_priority(_category), do: 0
 
-  defp terminal_error(%{preferred_error: {_, id}}), do: {:held, id, :as_is}
-
   defp terminal_error(%{last_failure: {_id, :method_not_found}, method_rejected: false} = state),
     do: choose_error(state, :no_candidate)
 
@@ -435,24 +433,18 @@ defmodule LassoCore.Engine do
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
 
-  defp choose_error(%{preferred_error: {_, id}}, reason) do
-    retry =
-      if reason in [:deadline_exhausted, :dispatch_budget_exhausted],
-        do: :not_retriable,
-        else: :as_is
-
-    {:held, id, retry}
-  end
-
-  defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :no_candidate),
-    do: {:held, id, :as_is}
-
   defp choose_error(%{last_failure: {id, category}}, :dispatch_budget_exhausted)
        when category != :method_not_found,
        do: {:held, id, :not_retriable}
 
   defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :dispatch_budget_exhausted),
     do: {:held, id, :not_retriable}
+
+  defp choose_error(%{preferred_error: {_, id}}, :no_candidate),
+    do: {:held, id, :as_is}
+
+  defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :no_candidate),
+    do: {:held, id, :as_is}
 
   defp choose_error(%{last_failure: {id, category}}, :fallback_exhausted)
        when category != :method_not_found,

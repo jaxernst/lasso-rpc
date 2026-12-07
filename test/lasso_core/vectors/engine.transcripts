@@ -164,10 +164,11 @@
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
   {20,{result,2,{app_error,b}},[{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
-{constraint_beats_generic_failure, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
- [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
-  {10,{result,1,{failure,a,log_range_limit}},[{dispatch,2,retry,next,request,100}]},
-  {20,{result,2,{failure,b,server_error}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,not_retriable}, sends => 2}}]}]}.
+{capability_refusal_then_two_503s, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 1000000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,1000000}]},
+  {1000,{result,1,{failure,a,capability_violation,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,1000000}]},
+  {2000,{result,2,{failure,b,server_error,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,1000000}]},
+  {3000,{result,3,{failure,c,server_error,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,not_retriable}, sends => 3}}]}]}.
 {last_failure_or_typed_local, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,server_error}},[{dispatch,2,retry,next,request,100}]},
