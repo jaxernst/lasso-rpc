@@ -19,7 +19,8 @@ defmodule LassoCore.Engine do
 
   Error replies retain their attempt ID and the retry policy for rendering. The
   runner renders the chosen error from that attempt's original code and data.
-  Local error replies name the reason the runner renders.
+  Local error replies name the reason the runner renders. A budget exhaustion
+  carries the earliest absolute retry time in microseconds.
 
   A dispatch reserves a send until a predispatch report returns it. The
   finish's send count includes a reservation if cancellation wins the race
@@ -84,6 +85,7 @@ defmodule LassoCore.Engine do
       last_failure: :none,
       preferred_error: :none,
       method_rejected: :none,
+      budget_retry_at_us: :none,
       stop_dispatch: :none
     }
   end
@@ -242,26 +244,55 @@ defmodule LassoCore.Engine do
          {:predispatch, {:next, {:fallback, _}}, :no_candidate, nil},
          now_us
        ) do
-    state = blocked(%{state | sends: sends - 1}, :fallback_exhausted)
+    state = blocked(%{state | sends: sends - 1}, :fallback_exhausted, nil, now_us)
     advance(state, now_us)
   end
 
-  defp record(%{sends: sends} = state, _id, role, {:predispatch, _, reason, _}, now_us) do
-    state = blocked(%{state | sends: sends - 1}, reason)
+  defp record(%{sends: sends} = state, _id, role, {:predispatch, _, reason, retry_ms}, now_us) do
+    state = blocked(%{state | sends: sends - 1}, reason, retry_ms, now_us)
     state = if role == :hedge, do: %{state | hedge_at: now_us}, else: state
     advance(state, now_us)
   end
 
   # Handles exactly :no_candidate, :request, :route and :quota; other scopes crash.
-  defp blocked(state, reason) when reason in [:no_candidate, :fallback_exhausted],
+  defp blocked(state, reason, _retry_ms, _now_us)
+       when reason in [:no_candidate, :fallback_exhausted],
+       do: %{state | stop_dispatch: {:local, reason}}
+
+  defp blocked(state, {:request, _} = reason, _retry_ms, _now_us),
     do: %{state | stop_dispatch: {:local, reason}}
 
-  defp blocked(state, {:request, _} = reason), do: %{state | stop_dispatch: {:local, reason}}
+  defp blocked(state, {:route, action}, _retry_ms, _now_us)
+       when action in [:demote, :pass_over, :walk_on],
+       do: %{state | binding: {:next, action}}
 
-  defp blocked(state, {:route, action}) when action in [:demote, :pass_over, :walk_on],
-    do: %{state | binding: {:next, action}}
+  # Non-quota attempt refusals rule out budget-only exhaustion. Candidate skips
+  # never reach attempt reporting and leave the retry time alone.
+  defp blocked(%{signed: :none} = state, {:route, {:attempt_refused, _}}, _retry_ms, _now_us),
+    do: attempt_refused(state, :other)
 
-  defp blocked(state, {scope, _}) when scope in [:route, :quota], do: state
+  defp blocked(%{signed: :none, budget_retry_at_us: at} = state, {:quota, _}, retry_ms, now_us)
+       when is_integer(retry_ms),
+       do:
+         attempt_refused(
+           state,
+           if(at == :other, do: at, else: min(at, now_us + retry_ms * 1_000))
+         )
+
+  defp blocked(state, {scope, _}, _retry_ms, _now_us) when scope in [:route, :quota], do: state
+
+  # Fallback drops deferred routes. An unsent attempt also supersedes the last
+  # terminal response without adding to the history of dispatched categories.
+  defp attempt_refused(%{method_rejected: rejected} = state, retry_at) do
+    rejected = if rejected == true, do: :none, else: rejected
+
+    %{
+      state
+      | budget_retry_at_us: retry_at,
+        binding: {:next, :discard_passed_over},
+        method_rejected: rejected
+    }
+  end
 
   defp fallback(state, order, now_us),
     do: advance(%{state | binding: {:next, {:fallback, order}}}, now_us)
@@ -452,6 +483,9 @@ defmodule LassoCore.Engine do
 
   defp choose_error(state, :fallback_exhausted), do: choose_error(state, :no_candidate)
 
+  defp choose_error(%{sends: 0, budget_retry_at_us: at}, :no_candidate) when is_integer(at),
+    do: {:local, {:upstream_request_budget_exhausted, at}}
+
   defp choose_error(%{sends: 0}, :no_candidate), do: {:local, :admission_unavailable}
   defp choose_error(_state, :no_candidate), do: {:local, :upstream_attempts_exhausted}
   defp choose_error(_state, reason), do: {:local, reason}
@@ -494,9 +528,15 @@ defmodule LassoCore.Engine do
 
   defp finish(%{pending: pending, sends: sends} = state, reply, reason) do
     {cancel, ending} =
-      case reason do
-        {:settled, local} -> {:winner, local}
-        other -> {other, other}
+      case {reason, reply} do
+        {{:settled, _}, {:local, {:upstream_request_budget_exhausted, _}}} ->
+          {:winner, :upstream_request_budget_exhausted}
+
+        {{:settled, local}, _} ->
+          {:winner, local}
+
+        {other, _} ->
+          {other, other}
       end
 
     cancels = :lists.map(fn {id, _role} -> {:cancel, id, cancel} end, pending)
