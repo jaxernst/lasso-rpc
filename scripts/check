@@ -1,0 +1,55 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+
+full=false
+case "${1:-}" in
+  "") ;;
+  --full) full=true; shift ;;
+  *) echo "Usage: scripts/check [--full]" >&2; exit 2 ;;
+esac
+if (($#)); then echo "Usage: scripts/check [--full]" >&2; exit 2; fi
+
+if ! "$full"; then
+  base="$(git merge-base HEAD "${LASSO_CHECK_BASE:-jaxernst/main}")"
+  changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
+fi
+
+touches() {
+  "$full" || [[ "$changes" =~ $1 ]]
+}
+
+mix format --check-formatted
+
+if touches '(^|[[:space:]])(lib/|test/|config/|tools/|harness/|mix\.|scripts/(check|request-cost|verify-harness)|\.github/workflows/)'; then
+  MIX_ENV=test mix compile --force --warnings-as-errors
+  cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
+  if [[ "$cycles" == *lib/lasso_core/* ]]; then
+    printf '%s\n' "$cycles" >&2
+    exit 1
+  fi
+
+  mix compile --force --warnings-as-errors
+  mix credo --strict
+  mkdir -p priv/plts
+  mix dialyzer --format github
+
+  if "$full"; then
+    mix test
+  else
+    mix test test/lasso_core
+  fi
+fi
+
+if touches '(^|[[:space:]])(lib/|test/support/|config/|tools/|harness/|mix\.|scripts/(check|request-cost|verify-harness|feature-map)|\.github/workflows/)'; then
+  scripts/verify-harness
+  scripts/request-cost --check
+fi
+
+if touches '(^|[[:space:]])(lib/|test/|config/|tools/|mix\.|scripts/check|\.github/workflows/)'; then
+  mix test --only integration --only publication_db --only anvil
+fi
+
+if touches '(^|[[:space:]])(scripts/(check|distribution/)|Dockerfile|\.github/workflows/)'; then
+  python3 -m unittest discover -s scripts/distribution -p 'test_*.py'
+fi

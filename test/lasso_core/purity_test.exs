@@ -40,6 +40,20 @@ defmodule LassoCore.PurityTest do
     "inspects" => "def f(x), do: inspect(x)",
     "converts through a protocol" => "def f(x), do: to_string(x)",
     "interpolates" => "def f(x), do: \"value \#{x}\"",
+    "dispatches over a forged file struct" =>
+      "def f, do: Enum.count(%{__struct__: File.Stream, path: \"unused\"})",
+    "dispatches over a quoted file struct tag" =>
+      ~S|def f, do: Enum.count(%{__struct__: :"Elixir.File.Stream", path: "unused"})|,
+    "dispatches over a plain atom struct tag" =>
+      "def f, do: Enum.count(%{__struct__: :w1a_probe})",
+    "dispatches over a core tag implemented in the shell" =>
+      "def f, do: Enum.count(%{__struct__: LassoCore.ShellImplemented})",
+    "dispatches to a shadowable built-in implementation" =>
+      "def f, do: Enum.reduce(fn _, _ -> :unused end, 0, &+/2)",
+    "looks up an existing atom" => "def f(x), do: String.to_existing_atom(x)",
+    "creates an Erlang atom" => "def f(x), do: :erlang.binary_to_atom(x)",
+    "looks up an existing Erlang atom" => "def f(x), do: :erlang.binary_to_existing_atom(x)",
+    "constructs a module atom" => "def f(x), do: Module.concat(x)",
     "counts an enumerable" => "def f(x), do: Enum.count(x)",
     "maps through Enumerable" => "def f(x), do: Enum.map(x, &(&1 + 1))",
     "passes a function value as a callback" => "def f(g, x), do: :lists.map(g, x)",
@@ -91,6 +105,14 @@ defmodule LassoCore.PurityTest do
       :code.purge(LassoCore.PlantedHooks)
       :code.delete(LassoCore.PlantedHooks)
     end)
+  end
+
+  test "the core data contract rejects shell closures and streams" do
+    for input <- [fn -> :unused end, Stream.map([1], & &1)] do
+      assert_raise ArgumentError, "core inputs must be plain data", fn ->
+        Lasso.Test.CoreData.check!(%{nested: [{:input, input}]})
+      end
+    end
   end
 
   test "the project build runs the purity tracer" do

@@ -1,0 +1,24 @@
+{
+  "commit": "5651b1a27405a5843561d54600903503e64e0b4a",
+  "tolerance": null,
+  "max_spread": 0.030625,
+  "max_deviation": 0.025345,
+  "counts": {
+    "read": {
+      "reductions": 20291.25,
+      "words": 22363.25
+    },
+    "failover": {
+      "reductions": 29273.175,
+      "words": 32890.7
+    },
+    "batch": {
+      "reductions": 172876.25,
+      "words": 207706.875
+    },
+    "websocket": {
+      "reductions": 14702.5,
+      "words": 18427.825
+    }
+  }
+}

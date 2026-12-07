@@ -9,6 +9,9 @@ defmodule LassoCore.Purity do
   access on a value that might be a module), catch or throw, receive a message, or declare a
   load or compilation hook. A violation fails the build.
 
+  Core code is checked statically. Open protocol dispatch stays forbidden because even a
+  standard-library implementation can be shadowed by a shell module with the same name.
+
   The list holds only what the core needs. Clock, process, table, configuration, logging,
   telemetry, randomness, atom creation, term-order sorting and open protocol conversion
   (`inspect`, `to_string`, interpolation) stay out of it.
@@ -27,7 +30,7 @@ defmodule LassoCore.Purity do
   """
 
   @namespace "Elixir.LassoCore."
-  @folder "lib/lasso_core/"
+  @folders ["lib/lasso_core/"]
 
   @language [
     {Kernel, :@, 1},
@@ -196,7 +199,11 @@ defmodule LassoCore.Purity do
         check(event, env)
 
       match?({:on_module, _, _}, event) and core_file?(env.file) ->
-        violation("is defined in #{@folder} outside the core namespace", [], env)
+        violation(
+          "is defined in #{Enum.join(@folders, ", ")} outside the core namespace",
+          [],
+          env
+        )
 
       true ->
         :ok
@@ -215,10 +222,12 @@ defmodule LassoCore.Purity do
         Enum.map(forbidden_imports(beam), &"#{inspect(module)} #{&1}")
 
       {true, false} ->
-        ["#{inspect(module)} is compiled from #{source}, outside #{@folder}"]
+        ["#{inspect(module)} is compiled from #{source}, outside #{Enum.join(@folders, ", ")}"]
 
       {false, true} ->
-        ["#{inspect(module)} is compiled from #{@folder} outside the core namespace"]
+        [
+          "#{inspect(module)} is compiled from #{Enum.join(@folders, ", ")} outside the core namespace"
+        ]
 
       {false, false} ->
         []
@@ -245,7 +254,12 @@ defmodule LassoCore.Purity do
   def core?(module), do: String.starts_with?(Atom.to_string(module), @namespace)
 
   @doc "Whether a source file lives in the core folder."
-  def core_file?(file), do: String.starts_with?(Path.relative_to_cwd(file), @folder)
+  def core_file?(file), do: String.starts_with?(Path.relative_to_cwd(file), @folders)
+
+  @doc false
+  def source_files do
+    Enum.flat_map(@folders, &Path.wildcard(Path.join(&1, "**/*.ex")))
+  end
 
   defp check({kind, meta, module, name, arity}, env)
        when kind in [:remote_function, :remote_macro, :imported_function, :imported_macro] do
@@ -265,7 +279,8 @@ defmodule LassoCore.Purity do
     do: violation("builds a #{inspect(module)} struct", meta, env)
 
   defp check({:on_module, bytecode, _ignore}, env) do
-    unless core_file?(env.file), do: violation("is defined outside #{@folder}", [], env)
+    unless core_file?(env.file),
+      do: violation("is defined outside #{Enum.join(@folders, ", ")}", [], env)
 
     for description <- forbidden_imports(bytecode), do: violation(description, [], env)
 
@@ -370,7 +385,7 @@ defmodule Mix.Tasks.Compile.CorePurity do
           do: {beam, message}
 
     sources =
-      for source <- Path.wildcard("lib/lasso_core/**/*.ex"),
+      for source <- LassoCore.Purity.source_files(),
           message <- LassoCore.Purity.source_violations(File.read!(source)),
           do: {source, "#{source} #{message}"}
 

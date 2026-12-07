@@ -1,6 +1,12 @@
 name: CI
 
 on:
+  workflow_dispatch:
+    inputs:
+      baseline:
+        description: Baseline commit (leave empty for a self-compare)
+        type: string
+        required: false
   push:
     branches: [main]
   pull_request:
@@ -8,6 +14,7 @@ on:
 
 jobs:
   prometheus-dashboard:
+    if: github.event_name != 'workflow_dispatch'
     name: Prometheus Dashboard Queries
     runs-on: ubuntu-latest
     steps:
@@ -20,66 +27,9 @@ jobs:
           python3 scripts/check_prometheus_dashboard.py /tmp/lasso-promtool
 
   test:
+    if: github.event_name != 'workflow_dispatch'
     name: Test
     runs-on: ubuntu-latest
-
-    strategy:
-      matrix:
-        elixir: ["1.18.4"]
-        otp: ["28.0"]
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          elixir-version: ${{ matrix.elixir }}
-          otp-version: ${{ matrix.otp }}
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
-        with:
-          path: deps
-          key: ${{ runner.os }}-deps-v2-${{ hashFiles('**/mix.lock') }}
-
-      - name: Cache build
-        uses: actions/cache@v4
-        with:
-          path: _build
-          key: ${{ runner.os }}-build-test-${{ matrix.otp }}-${{ matrix.elixir }}-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-build-test-${{ matrix.otp }}-${{ matrix.elixir }}-
-
-      - name: Install dependencies
-        run: mix deps.get
-
-      - name: Audit dependencies
-        run: mix hex.audit
-
-      - name: Compile (warnings as errors)
-        run: mix compile --warnings-as-errors
-
-      - name: Check formatting
-        run: mix format --check-formatted
-
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-
-      - name: Run tests
-        run: mix test
-
-      - name: Run shared Core harness
-        run: scripts/verify-harness
-
-      - name: Verify container publication guards
-        run: python3 -m unittest discover -s scripts/distribution -p "test_*.py"
-
-  integration:
-    name: Hermetic Integration Test
-    runs-on: ubuntu-latest
-    timeout-minutes: 15
     env:
       LASSO_TEST_PUBLICATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/lasso_publication_test
     services:
@@ -98,124 +48,29 @@ jobs:
 
     steps:
       - uses: actions/checkout@v4
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
+      - uses: erlef/setup-beam@v1
         with:
           elixir-version: "1.18.4"
           otp-version: "28.0"
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
+      - uses: actions/cache@v4
         with:
-          path: deps
-          key: ${{ runner.os }}-deps-v2-${{ hashFiles('**/mix.lock') }}
-
-      - name: Cache build
-        uses: actions/cache@v4
+          path: |
+            deps
+            _build
+            priv/plts
+          key: ${{ runner.os }}-check-28.0-1.18.4-${{ hashFiles('mix.lock') }}
+      - uses: actions/setup-node@v4
         with:
-          path: _build
-          key: ${{ runner.os }}-build-integration-28.0-1.18.4-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-build-integration-28.0-1.18.4-
-
-      - name: Install dependencies
-        run: mix deps.get
-
+          node-version: "22"
       - uses: foundry-rs/foundry-toolchain@v1
         with:
           version: v1.4.4
-
-      - name: Verify Anvil
-        run: anvil --version
-
-      - name: Run hermetic integration and publication recovery tests
-        run: mix test --only integration --only publication_db --only anvil
-
-  lint:
-    name: Lint (Credo)
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.18.4"
-          otp-version: "28.0"
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
-        with:
-          path: deps
-          key: ${{ runner.os }}-deps-v2-${{ hashFiles('**/mix.lock') }}
-
-      - name: Cache build
-        uses: actions/cache@v4
-        with:
-          path: _build
-          key: ${{ runner.os }}-build-dev-28.0-1.18.4-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-build-dev-28.0-1.18.4-
-
-      - name: Install dependencies
-        run: mix deps.get
-
-      - name: Compile
-        run: mix compile
-
-      - name: Run Credo
-        run: mix credo --strict
-
-  dialyzer:
-    name: Dialyzer (Type Checking)
-    runs-on: ubuntu-latest
-
-    steps:
-      - uses: actions/checkout@v4
-
-      - name: Set up Elixir
-        uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.18.4"
-          otp-version: "28.0"
-
-      - name: Cache dependencies
-        uses: actions/cache@v4
-        with:
-          path: deps
-          key: ${{ runner.os }}-deps-v2-${{ hashFiles('**/mix.lock') }}
-
-      - name: Cache build
-        uses: actions/cache@v4
-        with:
-          path: _build
-          key: ${{ runner.os }}-build-dev-28.0-1.18.4-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-build-dev-28.0-1.18.4-
-
-      - name: Cache PLT
-        uses: actions/cache@v4
-        with:
-          path: priv/plts
-          key: ${{ runner.os }}-plt-28.0-1.18.4-${{ hashFiles('**/mix.lock') }}
-          restore-keys: |
-            ${{ runner.os }}-plt-28.0-1.18.4-
-
-      - name: Install dependencies
-        run: mix deps.get
-
-      - name: Compile
-        run: mix compile
-
-      - name: Create PLT directory
-        run: mkdir -p priv/plts
-
-      - name: Run Dialyzer
-        run: mix dialyzer --format github
+      - run: mix deps.get
+      - run: mix hex.audit
+      - run: scripts/check --full
 
   docker:
+    if: github.event_name != 'workflow_dispatch'
     name: Docker build and boot
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -326,3 +181,28 @@ jobs:
           name: candidate-distribution-evidence
           path: ${{ runner.temp }}/verification-candidate.json*
           if-no-files-found: warn
+
+  certify-request-cost:
+    if: github.event_name == 'workflow_dispatch'
+    name: Certify request CPU
+    runs-on: ubuntu-latest
+    timeout-minutes: 45
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.4"
+          otp-version: "28.0"
+      - run: MIX_ENV=test mix deps.get
+      - env:
+          BASELINE: ${{ inputs.baseline }}
+        run: |
+          set -o pipefail
+          scripts/certify-request-cost "${BASELINE:-HEAD}" | tee "$RUNNER_TEMP/cpu-certification.log"
+      - if: always()
+        run: |
+          if [[ -f "$RUNNER_TEMP/cpu-certification.log" ]]; then
+            awk '/^CPU /' "$RUNNER_TEMP/cpu-certification.log" >> "$GITHUB_STEP_SUMMARY"
+          fi

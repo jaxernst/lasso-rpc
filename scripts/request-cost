@@ -1,0 +1,18 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/.."
+case "${1:-}" in ""|--check|--uphill) ;; *) exit 2 ;; esac
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cost.XXXXXX")"
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+mkdir "$scratch/profiles"
+cp test/support/profiles/*.yml "$scratch/profiles/"
+export LASSO_PROFILES_DIR="$scratch/profiles" LASSO_COUNT_OUTPUT="$scratch/counts.json"
+export PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+export MIX_ENV=test LASSO_TEST_HARNESS=1
+export LASSO_DIFF_PORTS="${LASSO_DIFF_PORTS:-54700}"
+export ERL_FLAGS="+S 1:1"
+if ! mix test scripts/request_cost/counts_test.exs >"$scratch/mix.log" 2>&1; then
+  cat "$scratch/mix.log" >&2
+  exit 1
+fi
+python3 scripts/request_cost/report.py "$LASSO_COUNT_OUTPUT" "${1:-}"

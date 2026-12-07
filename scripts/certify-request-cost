@@ -1,0 +1,33 @@
+#!/usr/bin/env bash
+# Linux certification on one VM and one BEAM instance. taskset approximates a
+# pinned core inside the guest; the host can still reschedule the virtual CPU.
+set -euo pipefail
+cd "$(dirname "$0")/.."
+[[ "$(uname -s)" == Linux ]] || { echo "Certification requires Linux schedstat" >&2; exit 1; }
+base="$(git rev-parse "${1:-HEAD}^{commit}")"
+head="$(git rev-parse HEAD)"
+git diff --quiet HEAD -- lib config mix.exs mix.lock
+# Both revisions must be loadable with the candidate's application environment.
+git diff --quiet "$base" "$head" -- config mix.lock mix.exs || {
+  echo "Certification requires identical dependency and application configuration" >&2
+  exit 1
+}
+scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cert.XXXXXX")"
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
+export MIX_ENV=test LASSO_TEST_HARNESS=1
+mix compile
+if [[ "$base" == "$head" ]]; then
+  export LASSO_CERT_BASE="$PWD/_build/test/lib/lasso/ebin"
+else
+  mkdir "$scratch/base"
+  git archive "$base" | tar -x -C "$scratch/base"
+  (cd "$scratch/base" && mix deps.get && mix compile)
+  export LASSO_CERT_BASE="$scratch/base/_build/test/lib/lasso/ebin"
+fi
+mkdir "$scratch/profiles"
+cp test/support/profiles/*.yml "$scratch/profiles/"
+export LASSO_PROFILES_DIR="$scratch/profiles"
+export PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
+export ERL_FLAGS="+S 1:1"
+cpu="$(python3 -c 'import os; print(min(os.sched_getaffinity(0)))')"
+taskset -c "$cpu" mix test scripts/request_cost/certify_test.exs
