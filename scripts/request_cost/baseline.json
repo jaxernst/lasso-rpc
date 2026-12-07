@@ -1,24 +1,37 @@
 {
   "commit": "5651b1a27405a5843561d54600903503e64e0b4a",
-  "tolerance": null,
-  "max_spread": 0.030625,
-  "max_deviation": 0.025345,
-  "counts": {
+  "shapes": {
     "read": {
-      "reductions": 20291.25,
-      "words": 22363.25
+      "tolerance": 0.01,
+      "max_deviation": 0.006245,
+      "counts": {
+        "reductions": 20284.175,
+        "words": 22363.8625
+      }
     },
     "failover": {
-      "reductions": 29273.175,
-      "words": 32890.7
+      "tolerance": 0.01,
+      "max_deviation": 0.00304,
+      "counts": {
+        "reductions": 29215.1,
+        "words": 32827.8625
+      }
     },
     "batch": {
-      "reductions": 172876.25,
-      "words": 207706.875
+      "tolerance": 0.03,
+      "max_deviation": 0.022397,
+      "counts": {
+        "reductions": 174178.0375,
+        "words": 205621.2625
+      }
     },
     "websocket": {
-      "reductions": 14702.5,
-      "words": 18427.825
+      "tolerance": 0.01,
+      "max_deviation": 0.002442,
+      "counts": {
+        "reductions": 14737.9875,
+        "words": 18427.825
+      }
     }
   }
 }

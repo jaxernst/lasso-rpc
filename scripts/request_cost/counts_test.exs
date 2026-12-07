@@ -5,6 +5,8 @@ defmodule RequestCost.CountsTest do
   use ExUnit.Case
   alias RequestCost.{Measure, Workload}
 
+  @windows 15
+
   @tag timeout: 120_000
   test "counts owned request work" do
     :ets.new(Measure, [:named_table, :public])
@@ -15,7 +17,7 @@ defmodule RequestCost.CountsTest do
       for scenario <- [:read, :failover, :batch, :websocket], into: %{} do
         counts =
           Workload.with_fixture(fn fixture ->
-            for _ <- 1..10 do
+            for _ <- 1..30 do
               Workload.prepare(scenario, fixture)
               Workload.request(scenario, fixture)
             end
@@ -23,7 +25,7 @@ defmodule RequestCost.CountsTest do
             initial = {Workload.calls(fixture.primary), Workload.calls(fixture.alternate)}
 
             windows =
-              for _ <- 1..7 do
+              for _ <- 1..@windows do
                 Measure.sample(fn ->
                   for _ <- 1..samples do
                     Workload.prepare(scenario, fixture)
@@ -32,10 +34,15 @@ defmodule RequestCost.CountsTest do
                 end)
               end
 
-            Workload.verify_attempts!(scenario, fixture, initial, 7 * samples)
+            Workload.verify_attempts!(scenario, fixture, initial, @windows * samples)
 
             for metric <- [:reductions, :words], into: %{} do
-              middle = windows |> Enum.map(&Map.fetch!(&1, metric)) |> Enum.sort() |> Enum.at(3)
+              middle =
+                windows
+                |> Enum.map(&Map.fetch!(&1, metric))
+                |> Enum.sort()
+                |> Enum.at(div(@windows, 2))
+
               {metric, middle / samples}
             end
           end)

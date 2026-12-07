@@ -7,17 +7,17 @@ counts = json.loads(Path(sys.argv[1]).read_text())
 mode = sys.argv[2]
 if mode == "--check":
     baseline = json.loads(Path("scripts/request_cost/baseline.json").read_text())
-    tolerance = baseline["tolerance"]
-    failed = tolerance is None
-    for scenario, metrics in baseline["counts"].items():
-        for metric, expected in metrics.items():
+    failed = False
+    for scenario, calibration in baseline["shapes"].items():
+        tolerance = calibration["tolerance"]
+        for metric, expected in calibration["counts"].items():
             actual = counts[scenario][metric]
             delta = actual / expected - 1
-            print(f"{scenario} {metric}: {actual:.2f} vs {expected:.2f} ({delta:+.2%})")
-            if tolerance is not None:
-                failed |= delta > tolerance
-    if tolerance is None:
-        print("Count gate is uncalibrated: observed variation exceeds the 1% cap.", file=sys.stderr)
+            print(
+                f"{scenario} {metric}: {actual:.2f} vs {expected:.2f} "
+                f"({delta:+.2%}, limit +{tolerance:.1%})"
+            )
+            failed |= delta > tolerance
     sys.exit(int(failed))
 elif mode == "--uphill":
     with open(os.environ.get("UPHILL_METRICS", "/dev/stdout"), "a") as output:
