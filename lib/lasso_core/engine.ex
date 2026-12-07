@@ -17,6 +17,10 @@ defmodule LassoCore.Engine do
   next candidate. An empty cursor reports `:passed_over` when it has deferred
   candidates available. The runner retains response bodies by attempt ID.
 
+  Error replies retain their attempt ID and the retry policy for rendering. The
+  runner renders the chosen error from that attempt's original code and data.
+  Local error replies name the reason the runner renders.
+
   A dispatch reserves a send until a predispatch report returns it. The
   finish's send count includes a reservation if cancellation wins the race
   with its gate report.
@@ -78,8 +82,9 @@ defmodule LassoCore.Engine do
       terminal_send: :none,
       confirmation: :none,
       last_failure: :none,
-      stop_dispatch: :none,
-      blocked: :no_candidate
+      preferred_error: :none,
+      method_rejected: :none,
+      stop_dispatch: :none
     }
   end
 
@@ -144,7 +149,7 @@ defmodule LassoCore.Engine do
       state
       | possible: possible,
         terminal_send: {route, source},
-        last_failure: {:attempt, id}
+        last_failure: {:held, id, :as_is}
     }
 
     if action == :stop,
@@ -191,29 +196,31 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
-  defp record(state, id, _role, {:failure, _, _, :terminal, _}, _now_us),
-    do: finish(state, {:attempt, id}, :winner)
+  defp record(state, id, _role, {:failure, _, category, :terminal, _}, _now_us),
+    do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
   defp record(
          state,
          id,
          _role,
-         {:failure, _, _, :fallback, %{head_window: {method, heads}}},
+         {:failure, _, category, :fallback, %{head_window: {method, heads}}},
          now_us
        ) do
     {order, _decision} = Recovery.steer(method, heads)
-    fallback(state, id, order, now_us)
+    fallback(hold_error(state, id, category), order, now_us)
   end
 
-  defp record(state, id, _role, {:failure, _, _, :fallback, _}, now_us),
-    do: fallback(state, id, [], now_us)
+  defp record(state, id, _role, {:failure, _, category, :fallback, _}, now_us),
+    do: fallback(hold_error(state, id, category), [], now_us)
 
-  defp record(state, id, _role, {kind, _route}, _now_us)
-       when kind in [:ok, :app_error],
-       do: finish(state, {:attempt, id}, :winner)
+  defp record(state, id, _role, {:ok, _route}, _now_us),
+    do: finish(state, {:attempt, id}, :winner)
 
-  defp record(state, id, _role, {:failure, _route, _category}, now_us),
-    do: advance(%{state | last_failure: {:attempt, id}}, now_us)
+  defp record(state, id, _role, {:app_error, _route}, _now_us),
+    do: finish(state, {:held, id, :as_is}, :winner)
+
+  defp record(state, id, _role, {:failure, _route, category}, now_us),
+    do: advance(hold_error(state, id, category), now_us)
 
   defp record(state, id, _role, :cancelled, _now_us),
     do: finish(state, {:attempt, id}, :winner)
@@ -228,6 +235,17 @@ defmodule LassoCore.Engine do
     advance(%{state | sends: 0, binding: {:next, :retry_passed_over}}, now_us)
   end
 
+  defp record(
+         %{sends: sends} = state,
+         _id,
+         _role,
+         {:predispatch, {:next, {:fallback, _}}, :no_candidate, nil},
+         now_us
+       ) do
+    state = blocked(%{state | sends: sends - 1}, :fallback_exhausted)
+    advance(state, now_us)
+  end
+
   defp record(%{sends: sends} = state, _id, role, {:predispatch, _, reason, _}, now_us) do
     state = blocked(%{state | sends: sends - 1}, reason)
     state = if role == :hedge, do: %{state | hedge_at: now_us}, else: state
@@ -235,19 +253,18 @@ defmodule LassoCore.Engine do
   end
 
   # Handles exactly :no_candidate, :request, :route and :quota; other scopes crash.
-  defp blocked(state, :no_candidate), do: %{state | stop_dispatch: {:local, :no_candidate}}
+  defp blocked(state, reason) when reason in [:no_candidate, :fallback_exhausted],
+    do: %{state | stop_dispatch: {:local, reason}}
+
   defp blocked(state, {:request, _} = reason), do: %{state | stop_dispatch: {:local, reason}}
 
   defp blocked(state, {:route, action}) when action in [:demote, :pass_over, :walk_on],
     do: %{state | binding: {:next, action}}
 
-  defp blocked(state, {scope, _} = reason) when scope in [:route, :quota],
-    do: %{state | blocked: reason}
+  defp blocked(state, {scope, _}) when scope in [:route, :quota], do: state
 
-  defp fallback(state, id, order, now_us) do
-    state = %{state | last_failure: {:attempt, id}, binding: {:next, {:fallback, order}}}
-    advance(state, now_us)
-  end
+  defp fallback(state, order, now_us),
+    do: advance(%{state | binding: {:next, {:fallback, order}}}, now_us)
 
   defp recover(%{deadline_us: cutoff, sends: sends, max_sends: cap} = state, id, routes, now_us) do
     deadline = cutoff - @recovery_margin_us
@@ -281,13 +298,13 @@ defmodule LassoCore.Engine do
        do: finish(state, original, :deadline)
 
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
-    do: finish(state, {:local, :deadline_exhausted}, :deadline)
+    do: finish(state, choose_error(state, :deadline_exhausted), :deadline)
 
   defp advance(%{pending: [], stop_dispatch: {:local, _} = stopped} = state, now_us),
     do: settle(state, stopped, now_us)
 
-  defp advance(%{pending: [], sends: sends, max_sends: sends, blocked: reason} = state, now_us),
-    do: settle(state, {:local, reason}, now_us)
+  defp advance(%{pending: [], sends: sends, max_sends: sends} = state, now_us),
+    do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
 
   defp advance(%{pending: [], next_id: 1} = state, now_us),
     do: dispatch(state, :primary, now_us)
@@ -365,8 +382,88 @@ defmodule LassoCore.Engine do
     end
   end
 
-  defp settle(%{last_failure: :none} = state, local, _now_us), do: finish(state, local, :winner)
-  defp settle(%{last_failure: reply} = state, _local, _now_us), do: finish(state, reply, :winner)
+  defp settle(%{last_failure: {:held, _, _} = reply} = state, _local, _now_us),
+    do: finish(state, reply, :winner)
+
+  defp settle(state, {:local, reason}, _now_us),
+    do: finish(state, choose_error(state, reason), {:settled, reason})
+
+  defp hold_error(state, id, category) do
+    priority = error_priority(category)
+    %{preferred_error: preferred, method_rejected: rejected} = state
+
+    preferred =
+      case preferred do
+        {rank, _} when rank > priority -> preferred
+        _ when priority > 0 -> {priority, id}
+        _ -> :none
+      end
+
+    rejected = category == :method_not_found and rejected != false
+    %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
+  end
+
+  defp error_priority(category)
+       when category in [
+              :execution_revert,
+              :invalid_params,
+              :invalid_request,
+              :parse_error,
+              :client_error,
+              :user_error
+            ],
+       do: 2
+
+  defp error_priority(category)
+       when category in [
+              :block_not_available,
+              :capability_violation,
+              :log_range_limit,
+              :rate_limit,
+              :requires_archival
+            ],
+       do: 1
+
+  defp error_priority(_category), do: 0
+
+  defp terminal_error(%{preferred_error: {_, id}}), do: {:held, id, :as_is}
+
+  defp terminal_error(%{last_failure: {_id, :method_not_found}, method_rejected: false} = state),
+    do: choose_error(state, :no_candidate)
+
+  defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
+
+  defp choose_error(state, {:request, :deadline_exhausted}),
+    do: choose_error(state, :deadline_exhausted)
+
+  defp choose_error(%{preferred_error: {_, id}}, reason) do
+    retry =
+      if reason in [:deadline_exhausted, :dispatch_budget_exhausted],
+        do: :not_retriable,
+        else: :as_is
+
+    {:held, id, retry}
+  end
+
+  defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :no_candidate),
+    do: {:held, id, :as_is}
+
+  defp choose_error(%{last_failure: {id, category}}, :dispatch_budget_exhausted)
+       when category != :method_not_found,
+       do: {:held, id, :not_retriable}
+
+  defp choose_error(%{method_rejected: true, last_failure: {id, _}}, :dispatch_budget_exhausted),
+    do: {:held, id, :not_retriable}
+
+  defp choose_error(%{last_failure: {id, category}}, :fallback_exhausted)
+       when category != :method_not_found,
+       do: {:held, id, :as_is}
+
+  defp choose_error(state, :fallback_exhausted), do: choose_error(state, :no_candidate)
+
+  defp choose_error(%{sends: 0}, :no_candidate), do: {:local, :admission_unavailable}
+  defp choose_error(_state, :no_candidate), do: {:local, :upstream_attempts_exhausted}
+  defp choose_error(_state, reason), do: {:local, reason}
 
   defp lookup(%{confirmation: {[], evidence, broadcasts, true}} = state, _now_us),
     do: finish(state, rejection(state, evidence, broadcasts), :winner)
@@ -405,9 +502,15 @@ defmodule LassoCore.Engine do
   end
 
   defp finish(%{pending: pending, sends: sends} = state, reply, reason) do
-    cancels = :lists.map(fn {id, _role} -> {:cancel, id, reason} end, pending)
+    {cancel, ending} =
+      case reason do
+        {:settled, local} -> {:winner, local}
+        other -> {other, other}
+      end
+
+    cancels = :lists.map(fn {id, _role} -> {:cancel, id, cancel} end, pending)
 
     {%{state | phase: :done, pending: []},
-     cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends}}]}
+     cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}]}
   end
 end

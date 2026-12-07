@@ -95,7 +95,7 @@ A plain read takes two transitions: `:start` produces a dispatch (or an immediat
 
 Precedence: topology always wins, and a strategy never widens it. Strategy selection follows `route override` > URL path strategy > `route default` > profile default. `Strategy.compile/1` rejects impossible or unsafe combinations (for example, quorum on an unpinned `latest`, or a hedge without a budget), and admission forces single-attempt execution for unknown methods whatever the strategy.
 
-Error choice has four rules: a definitive application or revert error wins (except under strict quorum, where it votes, and under exact-hash broadcast confirmation); an actionable constraint error beats a generic failure; otherwise the last upstream or typed local error; upstream codes and revert data are never stripped.
+Error choice has three rules. A definitive application or revert error wins, an actionable constraint error beats a generic failure, and otherwise the request returns the last upstream error or a typed local error. Settlement decides how a definitive error counts as an answer. First-accepted settlement serves it and strict quorum counts its vote. Exact-hash broadcast confirmation can still synthesize success. Upstream codes and revert data are preserved.
 
 **Workflows** share one root context (deadline, audience, byte and send caps, and an optional shared block pin): `TxConfirm`, `LogSplitter`, `PinnedRead` (EIP-1898 pinning) and `Batch` (every item reaches exactly one terminal disposition, including cached, coalesced, split, expired and disconnected items).
 

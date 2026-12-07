@@ -162,20 +162,6 @@ defmodule Lasso.Test.EngineSimulation do
     end
   end
 
-  defp admit(
-         %{deadline: deadline, now: now, minimum_send_us: minimum} = sim,
-         id,
-         binding,
-         _upstream
-       )
-       when deadline - now < minimum do
-    enqueue(
-      sim,
-      now,
-      {:result, id, {:predispatch, binding, {:request, :deadline_exhausted}, nil}}
-    )
-  end
-
   defp admit(sim, id, binding, %{params: params, gate: gate}) when params != :ok do
     case {params, sim.bypass_limits} do
       {{:rejected, :observed}, false} ->
@@ -192,6 +178,23 @@ defmodule Lasso.Test.EngineSimulation do
   defp admit(sim, id, binding, %{gate: {:blocked, reason}}) do
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, reason, nil}})
   end
+
+  defp admit(
+         %{deadline: deadline, now: now, minimum_send_us: minimum} = sim,
+         id,
+         binding,
+         _upstream
+       )
+       when deadline - now < minimum do
+    enqueue(
+      sim,
+      now,
+      {:result, id, {:predispatch, binding, {:request, :deadline_exhausted}, nil}}
+    )
+  end
+
+  defp admit(sim, id, binding, %{activation: :stale}),
+    do: enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
 
   defp admit(sim, id, _binding, %{gate: :open} = upstream) do
     sim = %{sim | sends: [{id, upstream.route} | sim.sends]}
