@@ -16,7 +16,16 @@ defmodule LassoCore.EngineTest do
       Enum.reduce(steps, Engine.new(policy, %{deadline_us: deadline}), fn
         {now, event, expected}, state ->
           {state, commands} = Engine.step(state, event, now, div(now, 1_000))
-          assert commands == expected, "#{name} at #{now}, event #{inspect(event)}"
+
+          assert commands == expected,
+                 "#{name} at #{now}, event #{inspect(event)}: #{inspect(commands)} != #{inspect(expected)}"
+
+          if name == :upstream_code_and_revert_data and match?({:result, _, _}, event) do
+            response = %{1 => {-32_042, %{"data" => "0x08c379a0", "detail" => "reverted"}}}
+            assert [{:finish, %{reply: {:held, id, :as_is}}}] = commands
+            assert response[id] == {-32_042, %{"data" => "0x08c379a0", "detail" => "reverted"}}
+          end
+
           state
       end)
     end
@@ -168,14 +177,17 @@ defmodule LassoCore.EngineTest do
 
     case accepted do
       [id | _] ->
-        assert outcome.reply == {:attempt, id}, context
+        case List.keyfind!(reports, id, 0) do
+          {^id, {:ok, _}} -> assert outcome.reply == {:attempt, id}, context
+          {^id, {:app_error, _}} -> assert outcome.reply == {:held, id, :as_is}, context
+        end
 
         assert Enum.all?(cancels, fn {loser, reason} -> loser != id and reason == :winner end),
                context
 
       [] ->
         case outcome.reply do
-          {:attempt, id} -> assert id == List.last(failures), context
+          {:held, id, _} -> assert id == List.last(failures), context
           _ -> :ok
         end
     end

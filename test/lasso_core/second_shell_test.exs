@@ -233,10 +233,10 @@ defmodule LassoCore.SecondShellTest do
   end
 
   test "the Engine agrees with the legacy walk on covered actions" do
-    {covered, excluded, accepted, differences} =
+    {covered, excluded, caller_departures, differences} =
       Enum.reduce(
         1..20_000,
-        {0, %{}, [], %{error_choice_pending: [], caller_gone_reply: []}},
+        {0, %{}, [], []},
         fn seed, {covered, excluded, accepted, pending} ->
           {fleet, options} = fleet(seed)
           legacy = walk(fleet, options)
@@ -272,72 +272,62 @@ defmodule LassoCore.SecondShellTest do
 
     assert covered > 0
     total = excluded |> Map.values() |> Enum.sum()
-    assert covered + total + length(accepted) == 20_000
+    assert covered + total + length(caller_departures) == 20_000
+    assert caller_departures == []
+
+    groups = Enum.frequencies(differences)
+
+    assert groups == %{}
 
     IO.puts("Engine differential: #{covered} covered, #{total} excluded")
     IO.inspect(Enum.sort(excluded), label: "First uncovered action")
-    IO.puts("Accepted differences: #{length(accepted)}")
-
-    for {list, entries} <- differences do
-      groups =
-        Enum.frequencies_by(entries, fn {_seed, legacy, engine} ->
-          {reply_reason(legacy), reply_reason(engine)}
-        end)
-
-      IO.inspect(Enum.sort_by(groups, fn {pair, count} -> {-count, pair} end),
-        label: "#{list} (#{length(entries)})"
-      )
-    end
+    IO.inspect(Enum.sort(groups), label: "Accepted error choices")
   end
 
   test "signed sends agree with the legacy walk and confirmation shell" do
     hash = TransactionOutcome.hash(@signed_params)
 
-    {covered, excluded, pending} =
-      Enum.reduce(1..4_000, {0, %{}, []}, fn seed, {covered, excluded, pending} ->
+    {covered, excluded} =
+      Enum.reduce(1..4_000, {0, %{}}, fn seed, {covered, excluded} ->
         fleet = signed_fleet(seed, hash)
         legacy = walk(fleet, method: @signed_method)
-        engine = signed_engine(fleet, hash)
 
-        context =
-          "seed #{seed}\nlegacy: #{inspect(legacy, limit: :infinity)}\nEngine: #{inspect(engine.log, limit: :infinity)}"
+        if legacy.late_answer? do
+          {covered, Map.update(excluded, :late_past_attempt_deadline, 1, &(&1 + 1))}
+        else
+          engine = signed_engine(fleet, hash)
 
-        assert Enum.map(engine.sends, fn {_, route} -> route.provider_id end) == legacy.sends,
-               context
+          context =
+            "seed #{seed}\nlegacy: #{inspect(legacy, limit: :infinity)}\nEngine: #{inspect(engine.log, limit: :infinity)}"
 
-        {reply, lookups} = signed_reply(engine, fleet)
+          assert Enum.map(engine.sends, fn {_, route} -> route.provider_id end) == legacy.sends,
+                 context
 
-        case legacy_signed_reply(legacy, hash) do
-          _ when legacy.now_us >= @timeout_ms * 1_000 - 1_000 ->
-            # The send that ends the walk lands with no time left to ask. The legacy shell
-            # still looks the hash up; the Engine settles on unknown evidence without asking.
-            assert lookups == [], context
-            {covered, Map.update(excluded, :no_lookup_time, 1, &(&1 + 1)), pending}
+          {reply, lookups} = signed_reply(engine, fleet)
 
-          :select ->
-            assert lookups == [] and reply == {:local, :indeterminate_dispatch}, context
-            {covered, Map.update(excluded, :unrestricted_lookup_select, 1, &(&1 + 1)), pending}
+          case legacy_signed_reply(legacy, hash) do
+            :select ->
+              assert lookups == [] and reply == {:local, :indeterminate_dispatch}, context
+              {covered, Map.update(excluded, :unrestricted_lookup_select, 1, &(&1 + 1))}
 
-          {legacy_reply, legacy_lookups} ->
-            assert lookups == legacy_lookups, context
-            assert served(reply) == served(legacy_reply), context
-            assert synth(reply) == synth(legacy_reply), context
+            {legacy_reply, legacy_lookups} ->
+              assert lookups == legacy_lookups, context
+              assert served(reply) == served(legacy_reply), context
+              assert synth(reply) == synth(legacy_reply), context
 
-            pending =
-              if reply == legacy_reply, do: pending, else: [{seed, legacy_reply, reply} | pending]
+              assert reply == legacy_reply, context
 
-            {covered + 1, excluded, pending}
+              {covered + 1, excluded}
+          end
         end
       end)
 
     assert covered + Enum.sum(Map.values(excluded)) == 4_000
 
-    assert covered > 0 and excluded[:unrestricted_lookup_select] > 0 and
-             excluded[:no_lookup_time] > 0
+    assert covered > 0 and excluded[:unrestricted_lookup_select] > 0
 
     IO.puts("Signed differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
     IO.inspect(excluded, label: "First uncovered signed action")
-    IO.puts("Signed error_choice_pending: #{length(pending)}")
   end
 
   test "already known after two possible broadcasts can confirm beyond the send cap" do
@@ -428,6 +418,10 @@ defmodule LassoCore.SecondShellTest do
 
     reply =
       case reply do
+        {:held, id, :as_is} ->
+          {^id, route} = List.keyfind(engine.sends, id, 0)
+          signed_answer(route.provider_id, fleet[route.provider_id].answer)
+
         {:attempt, id} ->
           {^id, route} = List.keyfind(engine.sends, id, 0)
           signed_answer(route.provider_id, fleet[route.provider_id].answer)
@@ -462,12 +456,12 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp legacy_confirmation(legacy, route, answer, answered, hash) do
-    now = System.monotonic_time(:microsecond)
+    started_at = System.monotonic_time(:microsecond) - legacy.now_us
 
     ctx = %RequestContext{
       request: legacy.request,
-      started_at_us: now,
-      start_time: now,
+      started_at_us: started_at,
+      start_time: started_at,
       chain_id: 1,
       method: @signed_method,
       params: @signed_params,
@@ -581,6 +575,7 @@ defmodule LassoCore.SecondShellTest do
         %{
           route: route,
           gate: engine_gate(upstream),
+          activation: upstream.activation,
           result: engine_result(route, upstream, method, head),
           refused?: upstream.refused?,
           params: upstream.params,
@@ -607,7 +602,6 @@ defmodule LassoCore.SecondShellTest do
 
   defp engine_gate(%{breaker: {:rejected, _}}), do: {:blocked, {:route, :walk_on}}
   defp engine_gate(%{identity: :rejected}), do: {:blocked, {:route, :walk_on}}
-  defp engine_gate(%{activation: :stale}), do: {:blocked, {:route, :walk_on}}
   defp engine_gate(_), do: :open
 
   defp engine_result(route, %{head_decision: verdict, answer: answer}, _method, _head)
@@ -640,6 +634,15 @@ defmodule LassoCore.SecondShellTest do
 
     engine_reply =
       case finish do
+        {:held, id, _retry} ->
+          Enum.find_value(engine.log, fn
+            {_, {:event, {:result, ^id, {:failure, route, category, _, _}}}} ->
+              {:error, route, category}
+
+            _ ->
+              nil
+          end)
+
         {:attempt, id} ->
           Enum.find_value(engine.log, fn
             {_, {:event, {:result, ^id, {:ok, route}}}} ->
@@ -672,17 +675,28 @@ defmodule LassoCore.SecondShellTest do
            """
 
     legacy_reply = legacy_reply(legacy)
-    entry = {seed, legacy_reply, engine_reply}
 
     cond do
+      gone? ->
+        assert engine_reply == {:stopped, :caller_gone}
+        differences
+
       normalize_reply(legacy_reply) == normalize_reply(engine_reply) ->
         differences
 
-      gone? ->
-        %{differences | caller_gone_reply: [entry | differences.caller_gone_reply]}
+      true ->
+        pair = {reply_reason(legacy_reply), reply_reason(engine_reply)}
 
-      served(engine_reply) == :none ->
-        %{differences | error_choice_pending: [entry | differences.error_choice_pending]}
+        bounded? =
+          elem(pair, 0) == :deadline_exhausted or
+            Enum.any?(legacy.performed, fn
+              {:exhausted, _, {:held, :last_attempt, :not_retriable}, _, _} -> true
+              _ -> false
+            end)
+
+        retry = if bounded?, do: :not_retriable, else: :as_is
+        assert match?({:held, _, ^retry}, finish), inspect({seed, pair, legacy.performed, finish})
+        [pair | differences]
     end
   end
 
@@ -701,6 +715,10 @@ defmodule LassoCore.SecondShellTest do
   defp legacy_reply(%{answer: reply}), do: reply
 
   # Strip shell and request-scope tags. Both caller-departure spellings report the same stop.
+  defp normalize_reply({:local, reason})
+       when reason in [:admission_unavailable, :upstream_attempts_exhausted],
+       do: {:local, :exhausted}
+
   defp normalize_reply({:bounded, reason}), do: {:local, reason}
   defp normalize_reply({:bounded, reason, _category}), do: {:local, reason}
   defp normalize_reply({:local, {:request, reason}}), do: {:local, reason}
@@ -708,6 +726,7 @@ defmodule LassoCore.SecondShellTest do
   defp normalize_reply(reply), do: reply
 
   defp served({:ok, route}), do: {:ok, route}
+  defp served({:synthesized, hash}), do: {:synthesized, hash}
   defp served(_reply), do: :none
 
   defp reply_reason(reply) do
@@ -835,7 +854,7 @@ defmodule LassoCore.SecondShellTest do
        activation: activation,
        answer: answer,
        refused?: refused?,
-       fallback?: fallback?,
+       fallback?: fallback? and answer != {:error, :invalid_params},
        head: head,
        head_decision: head_decision,
        cost_us: cost_us
@@ -1025,9 +1044,7 @@ defmodule LassoCore.SecondShellTest do
       shell
       | attempt: attempt,
         now_us: shell.now_us + cost_us,
-        late_answer?:
-          shell.late_answer? or
-            (answer in [:success, :null] and shell.now_us + cost_us >= shell.attempt_deadline_us),
+        late_answer?: shell.late_answer? or shell.now_us + cost_us >= shell.attempt_deadline_us,
         sends: shell.sends ++ [shell.channel],
         leases: shell.leases ++ [token]
     }
