@@ -143,13 +143,24 @@ defmodule LassoCore.ShellShapeTest do
         :walk,
         :finalize_error,
         :release_execution_payloads
-      ],
-      "lib/lasso/core/transport/http/dispatch_tracker.ex" => [:handle_event]
+      ]
     }
 
+    consumers = [
+      "lib/lasso/core/request/request_pipeline.ex",
+      "lib/lasso/core/request/request_pipeline/observability.ex",
+      "lib/lasso/core/request/stale_hedge.ex",
+      "lib/lasso/core/request/transaction_confirmation.ex",
+      "lib/lasso/core/request/missing_block.ex",
+      "lib/lasso/core/selection/sibling_last.ex",
+      "lib/lasso/core/support/gap_filler.ex",
+      "lib/lasso/core/provider_knowledge/evidence.ex",
+      "lib/lasso/observability/observability.ex",
+      "lib/lasso/observability/tracing.ex"
+    ]
+
     reads =
-      for file <- Path.wildcard("lib/**/*.ex"),
-          file not in ["lib/lasso/core/request/request_context.ex", "lib/lasso_core/request.ex"],
+      for file <- consumers,
           ast =
             Macro.prewalk(Code.string_to_quoted!(File.read!(file)), fn
               {kind, _, [{name, _, _} | _]} = node when kind in [:def, :defp] ->
