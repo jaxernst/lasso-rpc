@@ -19,10 +19,17 @@ defmodule LassoCore.SecondShellTest do
   require LassoCore.Ending
   require LassoCore.Request.Recovery
 
+  alias Lasso.Core.Request.TransactionConfirmation
+  alias Lasso.Core.Support.TransactionOutcome
+  alias Lasso.JSONRPC.Error
+  alias Lasso.RPC.{AttemptTerminal, RequestContext, Response.Success}
   alias Lasso.Test.EngineSimulation
+  alias LassoCore.Classify.Transaction
   alias LassoCore.{Budget, Ending, Head, Rank, Request}
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
+  @signed_method "eth_sendRawTransaction"
+  @signed_params ["0x1234"]
   @timeout_ms 1_000
   @step_us 1_000
   @height 100
@@ -283,6 +290,260 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
+  test "signed sends agree with the legacy walk and confirmation shell" do
+    hash = TransactionOutcome.hash(@signed_params)
+
+    {covered, excluded, pending} =
+      Enum.reduce(1..4_000, {0, %{}, []}, fn seed, {covered, excluded, pending} ->
+        fleet = signed_fleet(seed, hash)
+        legacy = walk(fleet, method: @signed_method)
+        engine = signed_engine(fleet, hash)
+
+        context =
+          "seed #{seed}\nlegacy: #{inspect(legacy, limit: :infinity)}\nEngine: #{inspect(engine.log, limit: :infinity)}"
+
+        assert Enum.map(engine.sends, fn {_, route} -> route.provider_id end) == legacy.sends,
+               context
+
+        {reply, lookups} = signed_reply(engine, fleet)
+
+        case legacy_signed_reply(legacy, hash) do
+          :select ->
+            assert lookups == [] and reply == {:local, :indeterminate_dispatch}, context
+            {covered, Map.update(excluded, :unrestricted_lookup_select, 1, &(&1 + 1)), pending}
+
+          {legacy_reply, legacy_lookups} ->
+            assert lookups == legacy_lookups, context
+            assert served(reply) == served(legacy_reply), context
+            assert synth(reply) == synth(legacy_reply), context
+
+            pending =
+              if reply == legacy_reply, do: pending, else: [{seed, legacy_reply, reply} | pending]
+
+            {covered + 1, excluded, pending}
+        end
+      end)
+
+    assert covered + Enum.sum(Map.values(excluded)) == 4_000
+    assert covered > 0 and excluded[:unrestricted_lookup_select] > 0
+    IO.puts("Signed differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
+    IO.inspect(excluded, label: "First uncovered signed action")
+    IO.puts("Signed error_choice_pending: #{length(pending)}")
+  end
+
+  test "already known after two possible broadcasts can confirm beyond the send cap" do
+    hash = TransactionOutcome.hash(@signed_params)
+
+    fleet = %{
+      "a" => signed_upstream({:tx, -32_000, "upstream failed", %{}}, :null),
+      "b" => signed_upstream({:tx, -32_000, "upstream failed", %{}}, :null),
+      "c" => signed_upstream({:tx, -32_000, "already known", %{}}, {:hash, hash})
+    }
+
+    legacy = walk(fleet, method: @signed_method)
+    engine = signed_engine(fleet, hash)
+    assert legacy.sends == ["a", "b", "c"]
+    assert Enum.map(engine.sends, fn {_, route} -> route.provider_id end) == legacy.sends
+    expected = {{:synthesized, hash}, ["c"]}
+    assert legacy_signed_reply(legacy, hash) == expected
+    assert signed_reply(engine, fleet) == expected
+  end
+
+  defp signed_fleet(seed, hash) do
+    draw = :rand.seed_s(:exsss, {seed, seed * 3, seed * 5})
+    {count, draw} = int(draw, 1..3)
+
+    {fleet, _} =
+      Enum.map_reduce(1..count, draw, fn index, draw ->
+        {answer, draw} =
+          pick(draw, [
+            :success,
+            :timeout,
+            {:tx, -32_000, "unknown rejection", %{x: index}},
+            {:tx, -32_000, "already known", %{x: index}},
+            {:tx, -32_001, "nonce too low", %{x: index}}
+          ])
+
+        {lookup, draw} = pick(draw, [:null, :null, :failed, {:hash, hash}, {:hash, "0xdead"}])
+        {{<<?a + index - 1>>, signed_upstream(answer, lookup)}, draw}
+      end)
+
+    Map.new(fleet)
+  end
+
+  defp signed_upstream(answer, lookup) do
+    fallback? =
+      case answer do
+        {:tx, code, message, _} -> Transaction.resolution(code, message).retriable?
+        _ -> true
+      end
+
+    upstream(answer: answer, lookup: lookup, fallback?: fallback?)
+  end
+
+  defp signed_engine(fleet, hash) do
+    ordered =
+      for {id, upstream} <- Enum.sort(fleet) do
+        route = tx_route(id)
+
+        %{
+          route: route,
+          gate: engine_gate(upstream),
+          audience: :public,
+          lookup: upstream.lookup,
+          result: signed_result(route, upstream.answer),
+          delay: upstream.cost_us
+        }
+      end
+
+    policy = %{max_sends: 3, hedge_after_us: :none, settle: :first_accepted}
+
+    EngineSimulation.run(policy, @timeout_ms * 1_000, ordered,
+      start: %{signed_send: {:send_raw, hash, :public}}
+    )
+  end
+
+  defp signed_result(route, :success), do: {:ok, route}
+  defp signed_result(route, :timeout), do: {:send_error, route, :retry, :transport, :possible}
+
+  defp signed_result(route, {:tx, code, message, _}) do
+    {action, reason} = Transaction.classify(code, message)
+    disposition = if action == :failover, do: :retry, else: :stop
+    broadcast = if reason == :other and code != -32_601, do: :possible, else: :rejected
+    {:send_error, route, disposition, :response, broadcast}
+  end
+
+  defp signed_reply(engine, fleet) do
+    {_, {:finish, %{reply: reply}}} = Enum.find(engine.log, &match?({_, {:finish, _}}, &1))
+
+    reply =
+      case reply do
+        {:attempt, id} ->
+          {^id, route} = List.keyfind(engine.sends, id, 0)
+          signed_answer(route.provider_id, fleet[route.provider_id].answer)
+
+        reply ->
+          reply
+      end
+
+    {reply, Enum.map(engine.lookups, fn {route, _} -> route.provider_id end)}
+  end
+
+  defp signed_answer(id, :success), do: {:ok, id}
+  defp signed_answer(id, :timeout), do: {:error, id, :timeout}
+  defp signed_answer(id, {:tx, code, _message, data}), do: {:error, id, {code, data}}
+
+  defp synth({:synthesized, _} = reply), do: reply
+  defp synth(_), do: :none
+
+  defp legacy_signed_reply(%{answer: {:ok, _} = reply}, _hash), do: {reply, []}
+
+  defp legacy_signed_reply(legacy, hash) do
+    id = List.last(legacy.sends)
+    route = tx_route(id)
+    answer = legacy.fleet[id].answer
+    answered = if match?({:tx, _, _, _}, answer), do: [route], else: []
+    broadcasts = Confirmation.broadcasts(legacy.request.possible_broadcasts, route)
+
+    case Confirmation.lookup_routes(answered, broadcasts) do
+      :select -> :select
+      {:routes, _} -> legacy_confirmation(legacy, route, answer, answered, hash)
+    end
+  end
+
+  defp legacy_confirmation(legacy, route, answer, answered, hash) do
+    now = System.monotonic_time(:microsecond)
+
+    ctx = %RequestContext{
+      request: legacy.request,
+      started_at_us: now,
+      start_time: now,
+      chain_id: 1,
+      method: @signed_method,
+      params: @signed_params,
+      opts: %Lasso.RPC.RequestOptions{timeout_ms: @timeout_ms},
+      terminal_attempt_channel: route,
+      terminal_attempt_fact:
+        if(answered != [],
+          do: %AttemptTerminal.Response{
+            identity: nil,
+            kind: :application_error,
+            io_duration_us: 1
+          }
+        )
+    }
+
+    {code, message, data} =
+      case answer do
+        {:tx, code, message, data} -> {code, message, data}
+        :timeout -> {-32_000, "timeout", nil}
+      end
+
+    error =
+      Error.new(code, message,
+        data: data,
+        category: category(%{answer: answer}),
+        provider_id: route.provider_id
+      )
+
+    ref = make_ref()
+
+    execute = fn _, 1, "eth_getTransactionByHash", [^hash], opts ->
+      send(self(), {ref, opts.captured_channel.provider_id})
+      lookup_response(legacy.fleet[opts.captured_channel.provider_id].lookup)
+    end
+
+    outcome =
+      TransactionConfirmation.confirm(
+        {:error, error, ctx},
+        nil,
+        nil,
+        execute,
+        fn _ -> List.first(answered) end,
+        fn _, binding -> binding end
+      )
+
+    reply =
+      case outcome do
+        {:ok, %Success{raw_bytes: body}, _} ->
+          {:synthesized, Jason.decode!(body)["result"]}
+
+        {:error, %{category: :indeterminate_dispatch}, _} ->
+          {:local, :indeterminate_dispatch}
+
+        {:error, returned, _} ->
+          signed_answer(route.provider_id, legacy_error(answer, returned, data))
+      end
+
+    {reply, lookup_log(ref)}
+  end
+
+  defp legacy_error(:timeout, _error, _data), do: :timeout
+
+  defp legacy_error({:tx, _, _, _}, error, data),
+    do: {:tx, error.code, error.message, Map.take(error.data, Map.keys(data))}
+
+  defp lookup_response(:failed), do: {:error, :timeout, nil}
+
+  defp lookup_response(:null),
+    do: {:ok, %Success{id: 1, jsonrpc: "2.0", raw_bytes: ~s({"result":null})}, nil}
+
+  defp lookup_response({:hash, hash}),
+    do:
+      {:ok, %Success{id: 1, jsonrpc: "2.0", raw_bytes: Jason.encode!(%{result: %{hash: hash}})},
+       nil}
+
+  defp lookup_log(ref) do
+    receive do
+      {^ref, id} -> [id | lookup_log(ref)]
+    after
+      0 -> []
+    end
+  end
+
+  defp tx_route(id),
+    do: %{profile: "p", provider_id: id, instance_id: id, transport: :http, route_generation: 1}
+
   # Translating ranges and choosing replacement errors belong to error choice.
   defp engine_exclusion?(:translate_range), do: true
 
@@ -432,7 +693,6 @@ defmodule LassoCore.SecondShellTest do
   # Strip shell and request-scope tags. Both caller-departure spellings report the same stop.
   defp normalize_reply({:bounded, reason}), do: {:local, reason}
   defp normalize_reply({:bounded, reason, _category}), do: {:local, reason}
-  defp normalize_reply({:local, {:request, reason}}), do: {:local, reason}
   defp normalize_reply({:closed, :caller_abandoned}), do: {:stopped, :caller_gone}
   defp normalize_reply(reply), do: reply
 
@@ -575,8 +835,9 @@ defmodule LassoCore.SecondShellTest do
   # what the request holds: the attempt's answer, the last error and the recovery's original.
   defp walk(fleet, options \\ []) do
     timeout_ms = Keyword.get(options, :timeout_ms, @timeout_ms)
-    budget = Budget.new(timeout_ms, {:replay_safe, :registry}, :none, "nonce")
     method = Keyword.get(options, :method, "eth_getBlockByNumber")
+    safety = if method == @signed_method, do: :raw_transaction_broadcast, else: :replay_safe
+    budget = Budget.new(timeout_ms, {safety, :registry}, :none, "nonce")
 
     shell = %{
       method: method,
@@ -770,7 +1031,7 @@ defmodule LassoCore.SecondShellTest do
          fallback_eligible: upstream_of(shell, attempt).fallback?,
          breaker_effect: projection(answer),
          held_error: :none,
-         identity: %{instance_id: shell.channel, transport: :http, provider_id: shell.channel},
+         identity: tx_route(shell.channel),
          route: {:some, {shell.channel, :http}},
          error: report(answer)
        }}
@@ -1040,6 +1301,9 @@ defmodule LassoCore.SecondShellTest do
   defp lease(%{token: token}) when token != nil, do: {:some, token}
   defp lease(_answer), do: :none
 
+  defp category(%{answer: {:tx, code, message, _}}),
+    do: Transaction.resolution(code, message).category
+
   defp category(%{answer: {:error, category}}), do: category
   defp category(_answer), do: :network_error
 
@@ -1047,6 +1311,16 @@ defmodule LassoCore.SecondShellTest do
   defp ending(:null), do: response(:success, :none)
 
   defp ending({:error, category}), do: response(:application_error, {:some, category})
+
+  defp ending({:tx, code, message, _}),
+    do:
+      Ending.response(
+        kind: :application_error,
+        error_code: {:some, code},
+        error_category: {:some, Transaction.resolution(code, message).category},
+        execution_safety: :raw_transaction_broadcast,
+        io_duration_us: 1
+      )
 
   defp ending(:timeout),
     do:
@@ -1078,6 +1352,10 @@ defmodule LassoCore.SecondShellTest do
   defp qualified(disposition, _attempt), do: {disposition, :none}
 
   defp report({:error, category}), do: {:typed, category, :none, :none}
+
+  defp report({:tx, code, message, _}),
+    do: {:typed, Transaction.resolution(code, message).category, {:some, code}, :none}
+
   defp report(:timeout), do: {:untyped, :timeout}
   defp report(_answer), do: :opaque
 
@@ -1086,6 +1364,9 @@ defmodule LassoCore.SecondShellTest do
 
   defp certainty(:timeout), do: :indeterminate
   defp certainty(_answer), do: :dispatched
+
+  defp error_details(%{attempt: %{answer: {:tx, code, message, _}}}),
+    do: %{code: code, message: message, resolution: Transaction.resolution(code, message)}
 
   defp error_details(%{attempt: %{answer: {:error, category}}}),
     do: %{category: category, resolution: nil}
