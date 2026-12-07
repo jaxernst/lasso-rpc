@@ -70,23 +70,6 @@ jobs:
       - run: mix hex.audit
       - run: scripts/check --full
 
-  measure-counts:
-    if: github.event_name != 'workflow_dispatch'
-    name: Measure request counts
-    runs-on: ubuntu-26.04
-    steps:
-      - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
-        with:
-          elixir-version: "1.18.4"
-          otp-version: "28.0.4"
-          version-type: strict
-      - run: MIX_ENV=test mix deps.get
-      - run: |
-          for run in 1 2 3 4 5 6; do
-            echo "COUNTS $run $(scripts/request-cost | tr -d '\n ')"
-          done
-
   docker:
     if: github.event_name != 'workflow_dispatch'
     name: Docker build and boot
