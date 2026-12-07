@@ -156,3 +156,7 @@
   {20,{result,2,{send_error,#{profile => <<"p">>, provider_id => <<"b">>},retry,response,possible}},[{dispatch,3,retry,next,{signed_send,public},10000}]},
   {30,{result,3,{send_error,#{profile => <<"p">>, provider_id => <<"c">>},stop,response,rejected}},[{dispatch,4,confirm,{route,#{profile => <<"p">>, provider_id => <<"c">>}},{lookup,<<"0xabc">>,public},10000}]},
   {40,{result,4,{lookup,{hash,<<"0xabc">>}}},[{finish,#{v => 1, reply => {synthesized,<<"0xabc">>}, sends => 3}}]}]}.
+{possible_broadcast_at_deadline, #{max_sends => 3, hedge_after_us => 10, settle => first_accepted}, 10000,
+ [{0,{start,#{signed_send => {send_raw,<<"0xabc">>,public}},#{},#{}},[{dispatch,1,primary,next,{signed_send,public},10000}]},
+  {10,{result,1,{send_error,#{profile => <<"p">>, provider_id => <<"a">>},retry,transport,possible}},[{dispatch,2,retry,next,{signed_send,public},10000}]},
+  {10000,{result,2,{send_error,#{profile => <<"p">>, provider_id => <<"b">>},retry,transport,possible}},[{finish,#{v => 1, reply => {local,indeterminate_dispatch}, sends => 2}}]}]}.

@@ -268,6 +268,10 @@ defmodule LassoCore.Engine do
        when signed != :none and now_us >= deadline,
        do: finish(state, {:local, :indeterminate_dispatch}, :deadline)
 
+  defp advance(%{signed: signed, pending: [], deadline_us: deadline} = state, now_us)
+       when signed != :none and now_us >= deadline,
+       do: settle(state, {:local, :deadline_exhausted}, now_us)
+
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
        do: finish(state, original, :winner)

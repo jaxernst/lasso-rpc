@@ -308,6 +308,12 @@ defmodule LassoCore.SecondShellTest do
         {reply, lookups} = signed_reply(engine, fleet)
 
         case legacy_signed_reply(legacy, hash) do
+          _ when legacy.now_us >= @timeout_ms * 1_000 - 1_000 ->
+            # The send that ends the walk lands with no time left to ask. The legacy shell
+            # still looks the hash up; the Engine settles on unknown evidence without asking.
+            assert lookups == [], context
+            {covered, Map.update(excluded, :no_lookup_time, 1, &(&1 + 1)), pending}
+
           :select ->
             assert lookups == [] and reply == {:local, :indeterminate_dispatch}, context
             {covered, Map.update(excluded, :unrestricted_lookup_select, 1, &(&1 + 1)), pending}
@@ -325,7 +331,10 @@ defmodule LassoCore.SecondShellTest do
       end)
 
     assert covered + Enum.sum(Map.values(excluded)) == 4_000
-    assert covered > 0 and excluded[:unrestricted_lookup_select] > 0
+
+    assert covered > 0 and excluded[:unrestricted_lookup_select] > 0 and
+             excluded[:no_lookup_time] > 0
+
     IO.puts("Signed differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
     IO.inspect(excluded, label: "First uncovered signed action")
     IO.puts("Signed error_choice_pending: #{length(pending)}")
@@ -365,20 +374,21 @@ defmodule LassoCore.SecondShellTest do
           ])
 
         {lookup, draw} = pick(draw, [:null, :null, :failed, {:hash, hash}, {:hash, "0xdead"}])
-        {{<<?a + index - 1>>, signed_upstream(answer, lookup)}, draw}
+        {cost_us, draw} = pick(draw, [@step_us, @step_us, div(@timeout_ms * 1_000, 2)])
+        {{<<?a + index - 1>>, signed_upstream(answer, lookup, cost_us)}, draw}
       end)
 
     Map.new(fleet)
   end
 
-  defp signed_upstream(answer, lookup) do
+  defp signed_upstream(answer, lookup, cost_us \\ @step_us) do
     fallback? =
       case answer do
         {:tx, code, message, _} -> Transaction.resolution(code, message).retriable?
         _ -> true
       end
 
-    upstream(answer: answer, lookup: lookup, fallback?: fallback?)
+    upstream(answer: answer, lookup: lookup, fallback?: fallback?, cost_us: cost_us)
   end
 
   defp signed_engine(fleet, hash) do

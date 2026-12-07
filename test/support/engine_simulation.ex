@@ -3,6 +3,9 @@ defmodule Lasso.Test.EngineSimulation do
 
   alias LassoCore.Engine
 
+  # A lookup is a small read; the upstream's delay models its send.
+  @lookup_us 1_000
+
   def run(policy, deadline, fleet, options \\ []) do
     abort_at = Keyword.get(options, :abort_at)
     initially_gone = abort_at == 0
@@ -92,7 +95,7 @@ defmodule Lasso.Test.EngineSimulation do
 
     if authorized?(upstream, audience) and upstream.lookup != :refused do
       sim = %{sim | lookups: [{route, upstream.lookup} | sim.lookups]}
-      enqueue(sim, sim.now + upstream.delay, {:result, id, {:lookup, upstream.lookup}})
+      enqueue(sim, sim.now + @lookup_us, {:result, id, {:lookup, upstream.lookup}})
     else
       enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :refused}, nil}})
     end
