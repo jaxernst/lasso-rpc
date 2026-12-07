@@ -11,8 +11,13 @@ esac
 if (($#)); then echo "Usage: scripts/check [--full]" >&2; exit 2; fi
 
 if ! "$full"; then
-  base="$(git merge-base HEAD "${LASSO_CHECK_BASE:-jaxernst/main}")"
-  changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
+  if base="$(git merge-base HEAD "${LASSO_CHECK_BASE:-@{upstream}}" 2>/dev/null)" ||
+     base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
+    changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
+  else
+    echo "No diff base found; running scripts/check --full." >&2
+    full=true
+  fi
 fi
 
 touches() {
@@ -46,7 +51,7 @@ if touches '(^|[[:space:]])(lib/|test/support/|config/|tools/|harness/|mix\.|scr
   scripts/request-cost --check
 fi
 
-if touches '(^|[[:space:]])(lib/|test/|config/|tools/|mix\.|scripts/check|\.github/workflows/)'; then
+if "$full"; then
   mix test --only integration --only publication_db --only anvil
 fi
 

@@ -24,5 +24,3 @@ simplicity:
     description: Add a dependency when it removes more complexity than it brings.
   xref-cycles:
     description: Remove module cycles to keep dependencies easy to follow.
-  edit-compile:
-    description: Keep request shell recompilation fast.

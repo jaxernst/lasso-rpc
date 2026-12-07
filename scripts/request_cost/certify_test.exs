@@ -4,7 +4,7 @@ defmodule RequestCost.CertifyTest do
   use ExUnit.Case
   alias RequestCost.Workload
 
-  @tag timeout: 1_800_000
+  @tag timeout: :timer.minutes(90)
   test "alternating builds meet the CPU bars" do
     candidate = Path.expand(Mix.Project.compile_path())
     baseline = System.fetch_env!("LASSO_CERT_BASE")

@@ -19,11 +19,10 @@ cycles() {
 echo "xref-cycles all $(cycles)" >>"$out"
 echo "xref-cycles compile-connected $(cycles --label compile-connected)" >>"$out"
 
-python3 - "$out" <<'PY'
+python3 - <<'PY'
 import os
 from pathlib import Path
 import subprocess
-import sys
 import time
 
 source = Path("lib/lasso/core/request/request_pipeline.ex")
@@ -35,6 +34,5 @@ try:
     elapsed = (time.monotonic_ns() - start) // 1_000_000
 finally:
     os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
-with open(sys.argv[1], "a") as output:
-    print(f"edit-compile request-pipeline {elapsed}ms", file=output)
+print(f"Request shell recompile: {elapsed} ms")
 PY

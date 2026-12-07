@@ -12,4 +12,3 @@ Uphill writes these rules from each metric's `description`. Write code that meet
 - Keep the pure core and request shell small.
 - Add a dependency when it removes more complexity than it brings.
 - Remove module cycles to keep dependencies easy to follow.
-- Keep request shell recompilation fast.
