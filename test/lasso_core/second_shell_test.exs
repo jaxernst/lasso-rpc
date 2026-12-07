@@ -274,10 +274,12 @@ defmodule LassoCore.SecondShellTest do
     for {list, entries} <- differences do
       groups =
         Enum.frequencies_by(entries, fn {_seed, legacy, engine} ->
-          {reply_class(legacy), reply_class(engine)}
+          {reply_reason(legacy), reply_reason(engine)}
         end)
 
-      IO.inspect(Enum.sort(groups), label: "#{list} (#{length(entries)})")
+      IO.inspect(Enum.sort_by(groups, fn {pair, count} -> {-count, pair} end),
+        label: "#{list} (#{length(entries)})"
+      )
     end
   end
 
@@ -398,10 +400,11 @@ defmodule LassoCore.SecondShellTest do
            Engine: #{inspect(engine.log, limit: :infinity)}
            """
 
-    entry = {seed, legacy.answer, engine_reply}
+    legacy_reply = legacy_reply(legacy)
+    entry = {seed, legacy_reply, engine_reply}
 
     cond do
-      same_reply?(legacy.answer, engine_reply) ->
+      normalize_reply(legacy_reply) == normalize_reply(engine_reply) ->
         differences
 
       gone? ->
@@ -412,13 +415,37 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
-  defp same_reply?({:error, route}, {:error, route, _category}), do: true
-  defp same_reply?(legacy, engine), do: legacy == engine
+  defp legacy_reply(%{answer: {:error, route}, fleet: fleet}) do
+    %{answer: answer} = Map.fetch!(fleet, route)
+
+    reason =
+      case answer do
+        {:error, reason} -> reason
+        :timeout -> :timeout
+      end
+
+    {:error, route, reason}
+  end
+
+  defp legacy_reply(%{answer: reply}), do: reply
+
+  # Strip shell and request-scope tags. Both caller-departure spellings report the same stop.
+  defp normalize_reply({:bounded, reason}), do: {:local, reason}
+  defp normalize_reply({:bounded, reason, _category}), do: {:local, reason}
+  defp normalize_reply({:local, {:request, reason}}), do: {:local, reason}
+  defp normalize_reply({:closed, :caller_abandoned}), do: {:stopped, :caller_gone}
+  defp normalize_reply(reply), do: reply
 
   defp served({:ok, route}), do: {:ok, route}
   defp served(_reply), do: :none
 
-  defp reply_class(reply), do: elem(reply, 0)
+  defp reply_reason(reply) do
+    case normalize_reply(reply) do
+      {:ok, _route} -> :success
+      {:error, _route, reason} -> reason
+      {_tag, reason} -> reason
+    end
+  end
 
   test "missing-block error steers within the ordinary dispatch budget" do
     fleet = %{
