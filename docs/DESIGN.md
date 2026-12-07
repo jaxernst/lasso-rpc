@@ -1,0 +1,133 @@
+# Lasso Design
+
+This is the target design for Lasso's routing engine. [`ARCHITECTURE.md`](ARCHITECTURE.md) records the code that ships today. The pull request that ships part of this design moves that part into ARCHITECTURE.md, and this file is deleted once nothing is left in it.
+
+A pull request that changes a frozen contract below (the three laws, the four domains, the Engine's commands and events, or the host extension points) edits this file in the same pull request and says why in a short paragraph. Once a contract ships, the rule follows it into ARCHITECTURE.md.
+
+## 1. Organizing law
+
+**Every decision has one pure authority, and every external effect is checked against that authority right before it happens.**
+
+| Domain | Owns |
+|---|---|
+| `Lasso.Fleet` | Topology, capabilities, learning, cost models, pool priority and candidate selection. |
+| `Lasso.Engine` | Request execution (ranking, caching and coalescing, retries, hedging, quorum, transaction broadcast) and multi-request workflows. |
+| `Lasso.Chain` | Chain state (`latest`, `safe`, `finalized`), the canonical header window, head corroboration and monotonic head floors. |
+| `Lasso.Subscription` | WebSocket failover, hash-anchored backfill and reorg-safe event delivery. |
+
+`Lasso.Outcome` and telemetry carry the single fact record that response headers, `lasso_meta`, breakers, learners, dashboards and simulation oracles all read.
+
+## 2. Three universal laws
+
+Every execution (unary, batched, cached, hedged, quorum, split logs, transaction broadcast or subscription) obeys these laws without exception, and deterministic simulation checks them on every seed.
+
+1. **Authority and isolation.** No request or sub-request reaches an endpoint outside its authorized `(profile, audience, pin, declared_limits, live_revocation)` envelope. A strategy never widens routing config. Private-audience payloads (signed transactions, private simulations and confirmations) touch only private-relay endpoints, and credentials never cross between scopes.
+2. **Bounded execution, no leaks.** Every operation ends within its deadline, attempt cap and byte cap, cancels its losing work, and releases every lease, socket and worker exactly once, across disconnects, timeouts, crashes and config reloads.
+3. **Truthful execution and evidence.** Lasso never fabricates success, never strips upstream error or revert semantics, and never discards an accepted valid answer for a live authorized caller because of a late local timer. Every outcome emits accurate routing, latency and cost evidence, and cancelled hedge losers never skew rankings.
+
+## 3. Feature contracts
+
+Specific behaviors are opt-in contracts owned by a rule or workflow, each with its own simulation oracle, so the core loop stays small.
+
+| Contract | Guarantee |
+|---|---|
+| `TxBroadcast` | Signed transactions are nonce-idempotent. Private-audience sends stay on private relays. "already known" and "nonce too low" become success only when exact submitted-hash evidence shows the transaction landed; otherwise the upstream error is returned. Unknown stateful methods default to one attempt with no hedge, fallback or redirect. |
+| `Cache & Coalesce` | Identical in-flight reads under an equivalent routing envelope share one upstream call, and each caller is still authorized and limited on its own. Finalized-only cache entries require canonical finality evidence. |
+| `HeadGuard` & `MissingBlock` | A monotonic head floor updated in one atomic local decision, two-node burst corroboration, and fresh-peer recovery for lagging `null` or `[]` answers. |
+| `Hedge` & `Quorum` | Latency-triggered hedging to a distinct operator within a hedge budget. K-of-N distinct-operator agreement on block-hash-pinned reads, returning `:verification_failed` on disagreement in strict mode. |
+| `LogSplitter` | Adaptive `eth_getLogs` range splitting with learned span caps, byte caps, per-slice provenance and cross-slice block-hash consistency. |
+| `Subscription` | `newHeads` and `logs` failover with hash-anchored backfill, retractions before additions across reorgs, and explicit `:gap_unrecoverable` termination. |
+
+## 4. The four domains
+
+### 4.1 `Lasso.Fleet`
+
+An **endpoint** is one logical upstream exposing one or more transport channels (`:http`, `:ws`, `:ipc`). Its identity hashes its channels, chain and credential scope, so two different credentials for the same upstream are isolated automatically. An endpoint has a tier (`:local` or `:external`), a role (`:standard`, `:sequencer` or `:private_relay`), an operator identity used for distinctness, a quota scope that can span chains, a cost model and a concurrency cap. Credentials and raw URLs stay in the transport layer and never enter Fleet state or traces.
+
+A profile **attachment** binds an endpoint into a profile with an audience (`:public` or `:private`), declared limits, priority, weight, sharing mode, bounded labels for preference and selection, an optional `spill_when` condition (for example, primary concurrency or lag above a threshold) that keeps a costlier attachment ineligible until it triggers, and a revision number that a credential rotation or withdrawal bumps.
+
+Health, breakers and latency are tracked per channel. Learned capabilities (log span caps, history depth, method refusals) belong to the endpoint, since they describe the node rather than the wire. A transport fault can fall back to another channel on the same endpoint; a quota fault cools every channel that shares the quota scope. Two channels of one endpoint never count as two operators.
+
+`Fleet.build/1` validates config before it is published:
+
+1. A private attachment must reference a private-relay endpoint.
+2. A profile with a private attachment rejects raw transaction broadcasts that resolve to a public attachment unless it explicitly allows them.
+3. Matching `only` rules intersect, including on fallback, and an explicit pin outside them fails closed.
+
+Config flows `Source → ConfigDoc → Fleet.build → Publisher → Reconciler`, with one source per profile, published as immutable per-scope records. A planned drain stops new work and lets in-flight work finish. A hard revoke invalidates an attachment revision immediately and is checked before every dispatch, confirmation lookup, delivery and stream emit.
+
+**Learning.** Four pure learners feed on per-attempt evidence:
+
+| Learner | Learns | Precedence |
+|---|---|---|
+| `SpanBracket` | Maximum `eth_getLogs` block range | Declared > fresh local > probe > peer; decays and revalidates |
+| `HistoricalDepth` | Archival or pruning cutoff | Same |
+| `MethodRefusal` | Unsupported methods | Same; declared refusals are final |
+| `OutcomeStatistics` | Latency and failure rate per endpoint, transport and workload | Local to the node and region only; ignores cancelled hedge losers |
+
+Declared limits always win and refuse locally before dispatch. No learned belief can remove the last candidate or widen an audience or budget. Live gates (breakers, rate limits, `Retry-After`, sync status, hedge budget, pool capacity) stay separate from capability beliefs, so a healthy node that is out of tokens is never marked incapable.
+
+### 4.2 `Lasso.Engine`
+
+The request core is a pure stepper with four commands and four events.
+
+```elixir
+@type cmd ::
+        {:dispatch, att(), role(), Selector.route_binding(), wire_spec(), deadline_us :: integer()}
+        | {:cancel, att(), reason :: :winner | :deadline | :caller | :revoked}
+        | {:timer, at_us :: integer()}
+        | {:finish, Outcome.t()}
+
+@type event ::
+        {:start, Request.t(), Fleet.profile_scope(), Beliefs.snapshot()}
+        | {:result, att(), AttemptResult.t()}
+        | :timeout
+        | {:abort, :caller_gone | {:revoked, binding()}}
+
+@spec step(t(), event(), now_us :: integer(), now_ms :: integer()) :: {t(), [cmd()]}
+```
+
+A plain read takes two transitions: `:start` produces a dispatch (or an immediate local finish), and its `:result` produces `:finish`. Before each physical dispatch the runner checks live gates; a blocked gate comes back as a `{:predispatch, ...}` result, so the selector can try another binding without spending an attempt or recording a false upstream failure. A strategy with one attempt in flight runs inline in the caller's process; hedging, quorum and fan-out run an evented loop with monitored attempts and one coalesced timer.
+
+**Routing config versus strategy.** Routing config says who exists and who is allowed (endpoints, routes, declared limits, audience). A strategy says how to order, cache, execute and settle. Strategies come at four levels: built-in URL presets (`/fastest`, `/priority`, `/load-balanced`, and others), named strategies in config addressable by URL, typed route predicates validated at build time, and code-level rules, rankers and workflows for embedders. A strategy's cache clauses match on method, call target and commitment, each with its own TTL and finalized-only option, and are compiled into the strategy revision.
+
+**Method descriptors.** Every method, built-in or declared in config (such as a chain-specific L2 method), resolves to one descriptor: effect class, cache eligibility and block-selector shape. Admission, caching and pinned reads all read the same descriptor. Unknown methods keep single-attempt defaults, and no descriptor can bypass the private-audience fence for signed payloads.
+
+Precedence: topology always wins, and a strategy never widens it. Strategy selection follows `route override` > URL path strategy > `route default` > profile default. `Strategy.compile/1` rejects impossible or unsafe combinations (for example, quorum on an unpinned `latest`, or a hedge without a budget), and admission forces single-attempt execution for unknown methods whatever the strategy.
+
+Error choice has four rules: a definitive application or revert error wins (except under strict quorum, where it votes, and under exact-hash broadcast confirmation); an actionable constraint error beats a generic failure; otherwise the last upstream or typed local error; upstream codes and revert data are never stripped.
+
+**Workflows** share one root context (deadline, audience, byte and send caps, and an optional shared block pin): `TxConfirm`, `LogSplitter`, `PinnedRead` (EIP-1898 pinning) and `Batch` (every item reaches exactly one terminal disposition, including cached, coalesced, split, expired and disconnected items).
+
+### 4.3 `Lasso.Chain`
+
+Tracks `{latest, safe, finalized}`, one bounded canonical header ring and per-endpoint lag and sync status. Head acceptance compares and updates the floor in one atomic local decision, and floor age comes from header timestamps rather than receipt time, so it holds on fast-block L2s. Two-node burst corroboration keeps one faulty node from moving the head.
+
+### 4.4 `Lasso.Subscription`
+
+A pure failover and reorg-replay machine that reuses the Engine for backfill reads and Chain for ancestry. A replacement upstream subscribes and buffers before backfill proves overlap. A reorg or revocation during backfill cancels stale work and either re-proves continuity or ends with `:gap_unrecoverable` or `:revoked`. Orphaned logs are retracted (`removed: true`) before replacements are added.
+
+## 5. Outcome and telemetry
+
+`Lasso.Outcome` is versioned and body-free, emitted at `:finish`. It carries what response headers, `lasso_meta` and a host's accounting need: operation id, batch position, method, requested and effective profile, strategy, how the answer was produced (`:upstream_success`, `:upstream_error`, `:local`, `:cached`, `:synthesized`), provider, error code and category, retries, estimated compute units and range receipts. Per-attempt telemetry is emitted as each attempt settles, with its role, cancel initiator and timing, so breakers react at once and cancelled hedges never skew latency.
+
+## 6. Packages and host extension points
+
+- **`lasso_core`**: pure Elixir libraries with no supervision. A compiler tracer enforces purity: no I/O, ETS, clocks, processes, logging or telemetry. Clocks are injected integers. The tracer checks the core's own code; inputs are plain data by contract (no functions, processes or foreign structs), checked in tests and simulation.
+- **`lasso_engine`**: the OTP runtime, including shared HTTP, WebSocket and batch ingress.
+- **`@lasso/core`**: a TypeScript port of the Engine, strategies and Fleet with a `viem` transport, sharing a versioned JSON rulebook and conformance fixtures with Elixir.
+
+A host embeds `lasso_engine` through three extension points. The engine needs none of them to run standalone.
+
+1. **`FleetSource`**: the host publishes revisioned profile and catalog snapshots and receives acknowledgements, including withdrawal and WebSocket teardown.
+2. **`Hooks`**: request input and pre-dispatch admission (a typed invocation with an opaque caller scope, and upstream capacity leases the host may grant, defer or deny), plus the terminal `Outcome` and per-attempt telemetry for the host's own reporting.
+3. **`ExternalSync`**: optional off-path callbacks for durable state, such as shared learner persistence, head publication and stream storage.
+
+No host extension point runs a durable store on the request path.
+
+## 7. Engineering constraints
+
+1. Requests run in their own process and read local memory. Cluster sync and durable stores stay off the request path.
+2. No request is ever executed twice live for validation. Changes are validated by offline replay, staging and canaries.
+3. A change to the request path is measured against a recorded baseline: reductions and allocated words on every change, and CPU and tail latency by alternating the baseline and candidate builds on one machine before release.
+4. Verification: `scripts/check` is the one local and CI gate. `.agents/uphill/` scores routing quality, proxy efficiency, portability and simplicity. Deterministic simulation tests the three laws and every enabled feature contract against reorgs, rate-limit storms, pruned history, lag and config churn. Mutation sweeps run on demand.
