@@ -39,6 +39,41 @@ defmodule Lasso.Core.Request.ExecutionScope do
     }
   end
 
+  @doc "Returns the shutdown bound for a dedicated request owner."
+  @spec owner_shutdown_ms() :: pos_integer()
+  def owner_shutdown_ms, do: 5_000
+
+  @doc "Gives a dedicated request owner time to finish after its caller exits."
+  @spec watch_caller(pid()) :: :ok
+  def watch_caller(caller_pid) when is_pid(caller_pid) and caller_pid != self() do
+    owner = self()
+
+    # A link ignores a normal caller exit, and the owner can trap other exits.
+    # Watch both lifetimes so cooperative cleanup can finish before we force an exit.
+    spawn(fn ->
+      caller_ref = Process.monitor(caller_pid)
+      owner_ref = Process.monitor(owner)
+
+      receive do
+        {:DOWN, ^caller_ref, :process, ^caller_pid, _reason} ->
+          await_owner_shutdown(owner, owner_ref)
+
+        {:DOWN, ^owner_ref, :process, ^owner, _reason} ->
+          :ok
+      end
+    end)
+
+    :ok
+  end
+
+  defp await_owner_shutdown(owner, owner_ref) do
+    receive do
+      {:DOWN, ^owner_ref, :process, ^owner, _reason} -> :ok
+    after
+      owner_shutdown_ms() -> Process.exit(owner, :kill)
+    end
+  end
+
   @doc "Opens the scope and installs its single caller-liveness guard."
   @spec open(t()) :: CallerGuard.t() | nil
   def open(%__MODULE__{owner_pid: owner_pid} = scope) do

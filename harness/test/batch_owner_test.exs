@@ -92,6 +92,72 @@ defmodule Lasso.Harness.BatchOwnerTest do
     )
   end
 
+  @tag feature: ["core-failover-9"]
+  test "closing a TCP batch ends its owner while the local writer is blocked" do
+    assert_disconnected_owner_stops(fn tenant ->
+      uri = URI.parse(tenant.rpc_url)
+      body = Jason.encode!([item(1, @balance, @balance_params)])
+      path = if uri.query, do: uri.path <> "?" <> uri.query, else: uri.path
+      {:ok, socket} = :gen_tcp.connect(String.to_charlist(uri.host), uri.port, active: false)
+
+      :ok =
+        :gen_tcp.send(socket, [
+          "POST ",
+          path,
+          " HTTP/1.1\r\n",
+          "Host: ",
+          uri.host,
+          "\r\n",
+          "Content-Type: application/json\r\n",
+          "Content-Length: ",
+          Integer.to_string(byte_size(body)),
+          "\r\n\r\n",
+          body
+        ])
+
+      fn -> :gen_tcp.close(socket) end
+    end)
+  end
+
+  @tag feature: ["core-failover-9"]
+  test "closing a WebSocket ends its owner while the local writer is blocked" do
+    assert_disconnected_owner_stops(fn tenant ->
+      wire =
+        tenant.rpc_url
+        |> String.replace("http://", "ws://")
+        |> String.replace("/rpc/", "/ws/rpc/")
+        |> Rpc.wire!()
+
+      Rpc.send!(wire, @balance, @balance_params)
+      fn -> Rpc.close!(wire) end
+    end)
+  end
+
+  defp assert_disconnected_owner_stops(request) do
+    observer = self()
+    release = make_ref()
+
+    with_batch_fixture(
+      fn @balance -> wait_at_writer(observer, release) end,
+      fn tenant ->
+        close = request.(tenant)
+        assert_receive {:balance_writer, ^release, owner}, 1_000
+        monitor = Process.monitor(owner)
+        closed_at = System.monotonic_time(:millisecond)
+        close.()
+
+        try do
+          refute_receive {:DOWN, ^monitor, :process, ^owner, _reason}, 1_300
+          assert_receive {:DOWN, ^monitor, :process, ^owner, :killed}, 6_000
+          assert System.monotonic_time(:millisecond) - closed_at >= 5_000
+        after
+          send(owner, release)
+        end
+      end,
+      2_000
+    )
+  end
+
   defp wait_at_writer(observer, release) do
     monitor = Process.monitor(observer)
     send(observer, {:balance_writer, release, self()})
@@ -104,14 +170,14 @@ defmodule Lasso.Harness.BatchOwnerTest do
     Process.demonitor(monitor, [:flush])
   end
 
-  defp with_batch_fixture(write, run) do
+  defp with_batch_fixture(write, run, balance_timeout \\ 100) do
     previous = Application.fetch_env(:lasso, :method_timeouts)
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
 
     Application.put_env(
       :lasso,
       :method_timeouts,
-      Map.merge(timeouts, %{@balance => 100, @logs => 600})
+      Map.merge(timeouts, %{@balance => balance_timeout, @logs => 600})
     )
 
     on_exit(fn ->

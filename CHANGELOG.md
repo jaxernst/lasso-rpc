@@ -15,6 +15,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- HTTP batch items and WebSocket requests have up to five seconds to finish recording abandonment and release resources after the client disconnects. Only an owner stuck past the shutdown bound is killed without a terminal event.
+
 - Local head protection can recover after a rollback or an incorrectly high upstream head. It still retries stale lower heads.
 
 - A height returned by `eth_blockNumber` is available to missing-block recovery before the client receives it, so a follow-up block read can retry the route that reported the height even while head projection is delayed.

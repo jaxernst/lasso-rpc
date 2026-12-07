@@ -42,6 +42,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     Task.Supervisor.start_child(
       Lasso.TaskSupervisor,
       Lasso.Observability.Tracing.wrap(fn ->
+        :ok = ExecutionScope.watch_caller(socket_pid)
         result = execute_item(work, socket_pid)
 
         Lasso.RPC.Response.Capacity.deliver(
@@ -50,7 +51,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
           item_ref,
           {:rpc_item_result, item_ref, self(), result}
         )
-      end)
+      end),
+      shutdown: ExecutionScope.owner_shutdown_ms()
     )
   catch
     :exit, _reason -> {:error, :supervisor_unavailable}
