@@ -91,6 +91,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
           Settle.event(terminals, &(&1.profile == tenant.profile and &1.method == @unavailable))
 
         assert terminal.diagnostic == :caller_abandoned
+        assert [_read] = Enum.filter(Fleet.drain(fleet), &(&1.request["method"] == @unavailable))
       end)
     end)
   end
