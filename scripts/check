@@ -11,7 +11,7 @@ esac
 if (($#)); then echo "Usage: scripts/check [--full]" >&2; exit 2; fi
 
 if ! "$full"; then
-  if base="$(git merge-base HEAD "${LASSO_CHECK_BASE:-@{upstream}}" 2>/dev/null)" ||
+  if base="$(git merge-base HEAD '@{upstream}' 2>/dev/null)" ||
      base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
     changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
   else
