@@ -1,5 +1,4 @@
 import json
-import os
 from pathlib import Path
 import sys
 
@@ -26,10 +25,5 @@ if mode == "--check":
         )
         failed = False
     sys.exit(int(failed))
-elif mode == "--uphill":
-    with open(os.environ.get("UPHILL_METRICS", "/dev/stdout"), "a") as output:
-        for scenario, metrics in counts.items():
-            for metric, value in metrics.items():
-                print(f"{metric} {scenario} {round(value)}", file=output)
 else:
     print(json.dumps(measured, indent=2, sort_keys=True))

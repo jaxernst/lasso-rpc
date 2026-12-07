@@ -5,16 +5,8 @@ setup: >-
       if [ "$(uname -s)" = Darwin ]; then cp -cR "$source/$directory" .;
       else cp -R "$source/$directory" .; fi;
     fi;
-  done;
-  MIX_ENV=test mix deps.get && MIX_ENV=test mix compile
+  done
 timeout: 20m
-
-proxy-efficiency:
-  run: scripts/request-cost --uphill
-  reductions:
-    description: Reduce the work of serving a request and its owned children.
-  words:
-    description: Reduce the heap words allocated by request owners.
 
 simplicity:
   run: .agents/uphill/metrics/simplicity

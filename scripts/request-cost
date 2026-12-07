@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 set -euo pipefail
 cd "$(dirname "$0")/.."
-case "${1:-}" in ""|--check|--uphill) ;; *) exit 2 ;; esac
+case "${1:-}" in ""|--check) ;; *) exit 2 ;; esac
 scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cost.XXXXXX")"
 trap 'rm -rf "$scratch"' EXIT
 mkdir "$scratch/profiles"

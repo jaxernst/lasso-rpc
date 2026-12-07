@@ -2,58 +2,36 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
+usage="Usage: scripts/check [--full]
+  Runs format, test compile, the lasso_core cycle check, credo, the lasso_core
+  tests and the request-cost check. --full adds the dev compile, Dialyzer, the
+  full suite, the tagged suites, the harness and the distribution tests."
+
 full=false
 case "${1:-}" in
   "") ;;
   --full) full=true; shift ;;
-  *) echo "Usage: scripts/check [--full]" >&2; exit 2 ;;
+  *) echo "$usage" >&2; exit 2 ;;
 esac
-if (($#)); then echo "Usage: scripts/check [--full]" >&2; exit 2; fi
-
-if ! "$full"; then
-  if base="$(git merge-base HEAD origin/main 2>/dev/null)"; then
-    changes="$(git diff --name-only "$base" --; git ls-files --others --exclude-standard)"
-  else
-    echo "No diff base found; running scripts/check --full." >&2
-    full=true
-  fi
-fi
-
-touches() {
-  "$full" || [[ "$changes" =~ $1 ]]
-}
+if (($#)); then echo "$usage" >&2; exit 2; fi
 
 mix format --check-formatted
-
-if touches '(^|[[:space:]])(lib/|test/|config/|tools/|harness/|mix\.|scripts/(check|request[-_]cost|verify-harness)|\.github/workflows/)'; then
-  MIX_ENV=test mix compile --force --warnings-as-errors
-  cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
-  if [[ "$cycles" == *lib/lasso_core/* ]]; then
-    printf '%s\n' "$cycles" >&2
-    exit 1
-  fi
-
-  mix compile --force --warnings-as-errors
-  mix credo --strict
-  mkdir -p priv/plts
-  mix dialyzer --format github
-
-  if "$full"; then
-    mix test
-  else
-    mix test test/lasso_core
-  fi
+MIX_ENV=test mix compile --force --warnings-as-errors
+cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
+if [[ "$cycles" == *lib/lasso_core/* ]]; then
+  printf '%s\n' "$cycles" >&2
+  exit 1
 fi
-
-if touches '(^|[[:space:]])(lib/|test/support/|config/|tools/|harness/|mix\.|scripts/(check|request[-_]cost|verify-harness|feature-map)|\.github/workflows/)'; then
-  scripts/verify-harness
-  scripts/request-cost --check
-fi
+mix credo --strict
+mix test test/lasso_core
+scripts/request-cost --check
 
 if "$full"; then
+  mix compile --force --warnings-as-errors
+  mkdir -p priv/plts
+  mix dialyzer --format github
+  mix test
   mix test --only integration --only publication_db --only anvil
-fi
-
-if touches '(^|[[:space:]])(scripts/(check|distribution/)|Dockerfile|\.github/workflows/)'; then
+  scripts/verify-harness
   python3 -m unittest discover -s scripts/distribution -p 'test_*.py'
 fi

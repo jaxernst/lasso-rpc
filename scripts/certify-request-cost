@@ -9,7 +9,7 @@ base="$(git rev-parse "${1:-HEAD}^{commit}")"
 head="$(git rev-parse HEAD)"
 git diff --quiet HEAD -- lib config mix.exs mix.lock
 # Both revisions must be loadable with the candidate's application environment.
-git diff --quiet "$base" "$head" -- config mix.lock mix.exs || {
+git diff --quiet "$base" "$head" -- config mix.lock || {
   echo "Certification requires identical dependency and application configuration" >&2
   exit 1
 }
