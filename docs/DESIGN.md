@@ -113,7 +113,7 @@ A pure failover and reorg-replay machine that reuses the Engine for backfill rea
 
 ## 6. Packages and host extension points
 
-- **`lasso_core`**: pure Elixir libraries with no supervision. A compiler tracer enforces purity: no I/O, ETS, clocks, processes, logging or telemetry. Clocks are injected integers. The tracer checks the core's own code; inputs are plain data by contract (no functions, processes or foreign structs), checked in tests and simulation.
+- **`lasso_core`**: pure Elixir libraries with no supervision. A compiler tracer enforces purity: no I/O, ETS, clocks, processes, logging or telemetry. Clocks are injected integers. The tracer checks the core's own code, and core code can neither call nor dispatch on its inputs, so no input can carry an effect into it.
 - **`lasso_engine`**: the OTP runtime, including shared HTTP, WebSocket and batch ingress.
 - **`@lasso/core`**: a TypeScript port of the Engine, strategies and Fleet with a `viem` transport, sharing a versioned JSON rulebook and conformance fixtures with Elixir.
 
