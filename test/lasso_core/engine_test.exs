@@ -22,6 +22,15 @@ defmodule LassoCore.EngineTest do
     end
   end
 
+  test "result classes declare the runner evidence reads" do
+    assert Engine.result_evidence() == %{
+             missing_block: [:recovery],
+             block_not_available: [:head_window, :exhaustion],
+             log_failure: [:range_translation, :exhaustion],
+             failure: [:exhaustion]
+           }
+  end
+
   test "execution laws hold for serial and hedged walks" do
     for seed <- 1..@law_seeds, hedge <- [:none, 100] do
       :rand.seed(:exsss, {seed, seed * 3, seed * 5})
@@ -49,7 +58,15 @@ defmodule LassoCore.EngineTest do
           {:blocked, {:quota, :busy}},
           {:blocked, {:request, :limited}}
         ]),
-      result: pick([{:ok, route}, {:app_error, route}, {:failure, route, :network_error}, :hang]),
+      result:
+        pick([
+          {:ok, route},
+          {:app_error, route},
+          {:failure, route, :network_error},
+          {:rejected_stale, route, :retry},
+          {:rejected_stale, route, :stop},
+          :hang
+        ]),
       delay: pick([5, 50, 150, 400, 900, 1_200])
     }
   end
@@ -85,6 +102,9 @@ defmodule LassoCore.EngineTest do
 
     accepted = for {id, {kind, _}} <- reports, kind in [:ok, :app_error], do: id
     failures = for {id, {:failure, _, _}} <- reports, do: id
+    rejected = for {id, {:rejected_stale, _, _}} <- reports, do: {:attempt, id}
+
+    refute outcome.reply in rejected, context
 
     case accepted do
       [id | _] ->
@@ -123,6 +143,7 @@ defmodule LassoCore.EngineTest do
 
         case binding do
           :next -> :ok
+          {:next, :discard_passed_over} -> :ok
           {:route, route} -> assert MapSet.member?(learned, route), context
         end
 

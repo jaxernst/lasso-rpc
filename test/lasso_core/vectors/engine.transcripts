@@ -54,3 +54,49 @@
 {definitive_application_error, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{app_error,1}},[{finish,#{v => 1, reply => {attempt,1}, sends => 1}}]}]}.
+{runner_cancelled, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,cancelled},[{finish,#{v => 1, reply => {attempt,1}, sends => 1}}]}]}.
+{stale_then_retry, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{rejected_stale,a,retry}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,100}]},
+  {20,{result,2,{ok,b}},[{finish,#{v => 1, reply => {attempt,2}, sends => 2}}]}]}.
+{missing_block_recovered, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
+  {2000,{result,2,{ok,b}},[{finish,#{v => 1, reply => {attempt,2}, sends => 2}}]}]}.
+{missing_block_unrecovered, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{dispatch,2,retry,{next,{recover,[{b,http}]}},request,75000}]},
+  {2000,{result,2,{failure,b,server_error,fallback,#{}}},
+   [{finish,#{v => 1, reply => {attempt,1}, sends => 2}}]}]}.
+{demote, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {1,{result,1,{predispatch,next,{route,demote},nil}},
+   [{dispatch,2,retry,{next,demote},request,100}]},
+  {10,{result,2,{ok,b}},[{finish,#{v => 1, reply => {attempt,2}, sends => 1}}]}]}.
+{pass_over, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {1,{result,1,{predispatch,next,{route,pass_over},nil}},
+   [{dispatch,2,retry,{next,pass_over},request,100}]},
+  {2,{result,2,{predispatch,{next,pass_over},no_candidate,passed_over}},
+   [{dispatch,3,retry,{next,retry_passed_over},request,100}]},
+  {10,{result,3,{ok,a}},[{finish,#{v => 1, reply => {attempt,3}, sends => 1}}]}]}.
+{fallback, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,server_error,fallback,#{}}},
+   [{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{ok,b}},[{finish,#{v => 1, reply => {attempt,2}, sends => 2}}]}]}.
+{missing_block_steers_fallback, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,block_not_available,fallback,
+   #{head_window => {<<"eth_getBalance">>,[{below_height,0},{reached_height,1}]}}}},
+   [{dispatch,2,retry,{next,{fallback,[1,0]}},request,100}]},
+  {20,{result,2,{ok,c}},[{finish,#{v => 1, reply => {attempt,2}, sends => 2}}]}]}.

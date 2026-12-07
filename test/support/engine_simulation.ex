@@ -11,6 +11,10 @@ defmodule Lasso.Test.EngineSimulation do
       engine: Engine.new(policy, %{deadline_us: deadline}),
       fleet: fleet,
       cursor: fleet,
+      current: nil,
+      passed_over: [],
+      bypass_limits: false,
+      gone_at: Keyword.get(options, :gone_at),
       deadline: deadline,
       minimum_send_us: Keyword.get(options, :minimum_send_us, 0),
       now: 0,
@@ -52,20 +56,67 @@ defmodule Lasso.Test.EngineSimulation do
   # Keep the queued report so it can still race with cancellation. Hung attempts have no report.
   defp apply_command({:cancel, _, _}, sim), do: sim
 
-  defp apply_command({:dispatch, id, _, :next, :request, _}, %{cursor: []} = sim) do
-    enqueue(sim, sim.now, {:result, id, {:predispatch, :next, :no_candidate, nil}})
+  defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
+    dispatch(move(sim, binding), id, binding, deadline)
   end
 
-  defp apply_command({:dispatch, id, _, :next, :request, _}, %{cursor: [upstream | rest]} = sim) do
-    admit(%{sim | cursor: rest}, id, :next, upstream)
+  defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
+  defp move(sim, {:next, :pass_over}), do: %{sim | passed_over: sim.passed_over ++ [sim.current]}
+
+  defp move(sim, {:next, :retry_passed_over}),
+    do: %{sim | cursor: sim.passed_over, passed_over: [], bypass_limits: true}
+
+  defp move(sim, {:next, action}) when action in [:walk_on, :discard_passed_over],
+    do: %{sim | passed_over: []}
+
+  defp move(sim, {:next, {:fallback, order}}) do
+    {window, rest} = Enum.split(sim.cursor, length(order))
+    %{sim | cursor: Enum.map(order, &Enum.at(window, &1)) ++ rest, passed_over: []}
   end
 
-  defp apply_command({:dispatch, id, _, {:route, route} = binding, :request, _}, sim) do
+  defp move(sim, {:next, {:recover, routes}}) do
+    cursor =
+      Enum.find_value(routes, [], fn {route, :http} ->
+        case Enum.find(sim.cursor, &(&1.route == route)) do
+          nil -> nil
+          upstream -> [upstream]
+        end
+      end)
+
+    %{sim | cursor: cursor, passed_over: []}
+  end
+
+  defp move(sim, _binding), do: sim
+
+  defp dispatch(%{cursor: []} = sim, id, binding, _deadline)
+       when binding == :next or elem(binding, 0) == :next do
+    passed_over = if sim.passed_over == [], do: nil, else: :passed_over
+    enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
+  end
+
+  defp dispatch(%{cursor: [upstream | rest]} = sim, id, binding, deadline)
+       when binding == :next or elem(binding, 0) == :next do
+    sim = %{
+      sim
+      | cursor: rest,
+        current: upstream,
+        deadline: deadline,
+        timer: min(sim.timer, deadline)
+    }
+
+    admit(sim, id, binding, upstream)
+  end
+
+  defp dispatch(sim, id, {:route, route} = binding, _deadline) do
     admit(sim, id, binding, Enum.find(sim.fleet, &(&1.route == route)))
   end
 
-  defp admit(sim, id, binding, %{gate: {:blocked, reason}}) do
-    enqueue(sim, sim.now, {:result, id, {:predispatch, binding, reason, nil}})
+  defp admit(sim, id, binding, %{refused?: true} = upstream) do
+    if Enum.any?(sim.cursor, &(not &1.refused?)) do
+      enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :demote}, nil}})
+    else
+      admit(sim, id, binding, %{upstream | refused?: false})
+    end
   end
 
   defp admit(
@@ -82,6 +133,23 @@ defmodule Lasso.Test.EngineSimulation do
     )
   end
 
+  defp admit(sim, id, binding, %{params: params, gate: gate}) when params != :ok do
+    case {params, sim.bypass_limits} do
+      {{:rejected, :observed}, false} ->
+        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :pass_over}, nil}})
+
+      {{:rejected, :declared}, false} ->
+        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :declared}, nil}})
+
+      {_, true} ->
+        admit(sim, id, binding, %{sim.current | params: :ok, gate: gate, refused?: false})
+    end
+  end
+
+  defp admit(sim, id, binding, %{gate: {:blocked, reason}}) do
+    enqueue(sim, sim.now, {:result, id, {:predispatch, binding, reason, nil}})
+  end
+
   defp admit(sim, id, _binding, %{gate: :open} = upstream) do
     sim = %{sim | sends: [{id, upstream.route} | sim.sends]}
     sim = note(sim, {:sent, id, upstream.route})
@@ -90,7 +158,36 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   defp sent(sim, _id, %{result: :hang}, _at), do: sim
-  defp sent(sim, id, upstream, at), do: enqueue(sim, at, {:result, id, upstream.result})
+
+  defp sent(sim, id, upstream, at) do
+    sim =
+      if length(sim.sends) == sim.gone_at, do: enqueue(sim, at, {:abort, :caller_gone}), else: sim
+
+    enqueue(sim, at, {:result, id, evidence(upstream.result, sim)})
+  end
+
+  defp evidence({:failure, route, :block_not_available, :fallback, _}, sim) do
+    [:head_window | _] = Engine.result_evidence().block_not_available
+    {method, height} = sim.current.steer
+
+    heads =
+      sim.cursor
+      |> Enum.take(8)
+      |> Enum.with_index(fn upstream, index ->
+        status =
+          case upstream.head do
+            nil -> :unknown
+            observed when observed < height -> :below_height
+            _ -> :reached_height
+          end
+
+        {status, index}
+      end)
+
+    {:failure, route, :block_not_available, :fallback, %{head_window: {method, heads}}}
+  end
+
+  defp evidence(result, _sim), do: result
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}
