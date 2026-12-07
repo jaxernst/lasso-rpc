@@ -1,0 +1,38 @@
+{
+  "commit": "5651b1a27405a5843561d54600903503e64e0b4a",
+  "runtime": "linux x86_64, OTP 28.0.4, Elixir 1.18.4",
+  "shapes": {
+    "read": {
+      "tolerance": 0.01,
+      "max_deviation": 0.005514,
+      "counts": {
+        "reductions": 20555.5,
+        "words": 22674.6875
+      }
+    },
+    "failover": {
+      "tolerance": 0.01,
+      "max_deviation": 0.002232,
+      "counts": {
+        "reductions": 29572.8875,
+        "words": 33385.475
+      }
+    },
+    "batch": {
+      "tolerance": 0.03,
+      "max_deviation": 0.021007,
+      "counts": {
+        "reductions": 174804.9625,
+        "words": 207987.6875
+      }
+    },
+    "websocket": {
+      "tolerance": 0.01,
+      "max_deviation": 0.001123,
+      "counts": {
+        "reductions": 14904.125,
+        "words": 18737.125
+      }
+    }
+  }
+}

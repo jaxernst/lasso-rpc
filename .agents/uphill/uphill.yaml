@@ -1,0 +1,26 @@
+setup: >-
+  source="$(git rev-parse --path-format=absolute --git-common-dir)/..";
+  for directory in deps _build; do
+    if [ -d "$source/$directory" ]; then
+      if [ "$(uname -s)" = Darwin ]; then cp -cR "$source/$directory" .;
+      else cp -R "$source/$directory" .; fi;
+    fi;
+  done;
+  MIX_ENV=test mix deps.get && MIX_ENV=test mix compile
+timeout: 20m
+
+proxy-efficiency:
+  run: scripts/request-cost --uphill
+  reductions:
+    description: Reduce the work of serving a request and its owned children.
+  words:
+    description: Reduce the heap words allocated by request owners.
+
+simplicity:
+  run: .agents/uphill/metrics/simplicity
+  loc:
+    description: Keep the pure core and request shell small.
+  locked-deps:
+    description: Add a dependency when it removes more complexity than it brings.
+  xref-cycles:
+    description: Remove module cycles to keep dependencies easy to follow.

@@ -7,6 +7,7 @@
   inputs: [
     "*.{heex,ex,exs}",
     "priv/*/seeds.exs",
-    "{config,lib,test,harness,tools}/**/*.{heex,ex,exs}"
+    "{config,lib,test,harness,tools}/**/*.{heex,ex,exs}",
+    "scripts/request_cost/*.exs"
   ]
 ]

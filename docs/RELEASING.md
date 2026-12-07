@@ -17,6 +17,7 @@ pass installation checks. A green build alone is not distribution verification.
    and any focused regressions needed for the change. Container publication reuses
    successful CI for the exact release commit; it does not repeat the full suite.
 5. Merge the release PR and require the merged commit's CI to pass before tagging.
+   For releases that change request-path code, the maintainer cutting the release dispatches **CI → Certify request CPU** with the previous release commit as the baseline. Its verdict is advisory until self-compares stop reporting false changes.
 6. Run the candidate checks below on that exact commit, before creating a tag.
    Both the controlled distribution and bundled public quickstart must pass;
    retain their JSON reports with the release evidence.

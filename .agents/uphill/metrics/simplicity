@@ -1,0 +1,38 @@
+#!/usr/bin/env bash
+set -euo pipefail
+cd "$(dirname "$0")/../../.."
+export MIX_ENV=test
+out="${UPHILL_METRICS:-/dev/stdout}"
+
+lines() {
+  git ls-files -z -- "$@" | xargs -0 cat | wc -l | tr -d ' '
+}
+echo "loc core $(lines 'lib/lasso_core/*.ex')" >>"$out"
+echo "loc request-shell $(lines 'lib/lasso/core/request/*.ex' 'lib/lasso_web/controllers/rpc_controller*.ex' 'lib/lasso_web/controllers/rpc_controller/*.ex' 'lib/lasso_web/sockets/rpc_socket*.ex' 'lib/lasso_web/sockets/rpc_socket/*.ex')" >>"$out"
+echo "locked-deps $(grep -c '^  "' mix.lock)" >>"$out"
+
+mix compile >/dev/null
+cycles() {
+  mix xref graph --format cycles "$@" |
+    sed -n 's/^\([0-9]*\) cycles found.*/\1/p;s/^No cycles found.*/0/p'
+}
+echo "xref-cycles all $(cycles)" >>"$out"
+echo "xref-cycles compile-connected $(cycles --label compile-connected)" >>"$out"
+
+python3 - <<'PY'
+import os
+from pathlib import Path
+import subprocess
+import time
+
+source = Path("lib/lasso/core/request/request_pipeline.ex")
+original = source.stat()
+try:
+    source.touch()
+    start = time.monotonic_ns()
+    subprocess.run(["mix", "compile"], stdout=subprocess.DEVNULL, check=True)
+    elapsed = (time.monotonic_ns() - start) // 1_000_000
+finally:
+    os.utime(source, ns=(original.st_atime_ns, original.st_mtime_ns))
+print(f"Request shell recompile: {elapsed} ms")
+PY
