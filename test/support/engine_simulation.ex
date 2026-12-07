@@ -3,6 +3,9 @@ defmodule Lasso.Test.EngineSimulation do
 
   alias LassoCore.Engine
 
+  # A lookup is a small read; the upstream's delay models its send.
+  @lookup_us 1_000
+
   def run(policy, deadline, fleet, options \\ []) do
     abort_at = Keyword.get(options, :abort_at)
     initially_gone = abort_at == 0
@@ -22,12 +25,23 @@ defmodule Lasso.Test.EngineSimulation do
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
+      lookups: [],
       log: []
     }
 
-    event = if initially_gone, do: {:abort, :caller_gone}, else: {:start, %{}, %{}, %{}}
+    event =
+      if initially_gone,
+        do: {:abort, :caller_gone},
+        else: {:start, Keyword.get(options, :start, %{}), %{}, %{}}
+
     sim = sim |> deliver(event) |> drain()
-    %{sim | log: Enum.reverse(sim.log), sends: Enum.reverse(sim.sends)}
+
+    %{
+      sim
+      | log: Enum.reverse(sim.log),
+        sends: Enum.reverse(sim.sends),
+        lookups: Enum.reverse(sim.lookups)
+    }
   end
 
   defp drain(%{timer: nil, events: []} = sim), do: sim
@@ -59,6 +73,35 @@ defmodule Lasso.Test.EngineSimulation do
   defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
     dispatch(move(sim, binding), id, binding, deadline)
   end
+
+  defp apply_command({:dispatch, id, _, binding, {:signed_send, audience}, deadline}, sim) do
+    cursor =
+      Enum.map(sim.cursor, fn upstream ->
+        if authorized?(upstream, audience) and
+             not Enum.any?(sim.sends, &(elem(&1, 1) == upstream.route)),
+           do: upstream,
+           else: %{upstream | gate: {:blocked, {:route, :walk_on}}}
+      end)
+
+    dispatch(move(%{sim | cursor: cursor}, binding), id, binding, deadline)
+  end
+
+  defp apply_command(
+         {:dispatch, id, :confirm, {:route, route} = binding, {:lookup, _hash, audience},
+          _deadline},
+         sim
+       ) do
+    upstream = Enum.find(sim.fleet, &(&1.route == route))
+
+    if authorized?(upstream, audience) and upstream.lookup != :refused do
+      sim = %{sim | lookups: [{route, upstream.lookup} | sim.lookups]}
+      enqueue(sim, sim.now + @lookup_us, {:result, id, {:lookup, upstream.lookup}})
+    else
+      enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :refused}, nil}})
+    end
+  end
+
+  defp authorized?(upstream, audience), do: upstream.audience == audience
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
   defp move(sim, {:next, :pass_over}), do: %{sim | passed_over: sim.passed_over ++ [sim.current]}

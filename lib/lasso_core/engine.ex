@@ -20,9 +20,24 @@ defmodule LassoCore.Engine do
   A dispatch reserves a send until a predispatch report returns it. The
   finish's send count includes a reservation if cancellation wins the race
   with its gate report.
+
+  Signed starts supply `%{signed_send: {method, hash, audience}}` as their first
+  input map. The live gate for `{:signed_send, audience}` admits only routes
+  allowed by that audience and never sends the payload twice per route.
+  A `{:send_error, route, disposition, source, broadcast}` retains the error
+  by attempt ID. The runner projects the legacy attempt facts into disposition
+  (`:retry`, `:stop`, or `:indeterminate`), source (`:response` or `:transport`),
+  and broadcast (`:possible` or `:rejected`). A transport of uncertain
+  dispatch is a send error, and only a known unsent attempt is predispatch.
+
+  A `:confirm` dispatch is a pinned `{:lookup, hash, audience}` read. The same
+  live gate enforces the audience and the runner returns `{:lookup, answer}`
+  with Confirmation's answer vocabulary (including `:failed` for cancellation),
+  or a predispatch refusal.
   """
 
-  alias LassoCore.{Budget, Request.Recovery}
+  alias LassoCore.Budget
+  alias LassoCore.Request.{Confirmation, Recovery}
 
   @recovery_margin_us 25_000
   @result_evidence %{
@@ -58,6 +73,10 @@ defmodule LassoCore.Engine do
       sends: 0,
       binding: :next,
       original: :none,
+      signed: :none,
+      possible: [],
+      terminal_send: :none,
+      confirmation: :none,
       last_failure: :none,
       stop_dispatch: :none,
       blocked: :no_candidate
@@ -67,6 +86,18 @@ defmodule LassoCore.Engine do
   @doc "Processes one event using the runner's clocks and returns commands in execution order."
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
   def step(%{phase: :done} = state, _event, _now_us, _now_ms), do: {state, []}
+
+  def step(%{phase: :new} = state, {:start, %{signed_send: signed}, _, _}, now_us, _now_ms) do
+    %{max_sends: cap} = state
+
+    state = %{
+      state
+      | max_sends: min(cap, 3),
+        hedge_after_us: :none
+    }
+
+    advance(%{state | phase: :running, signed: signed}, now_us)
+  end
 
   def step(%{phase: :new, hedge_after_us: delay} = state, {:start, _, _, _}, now_us, _now_ms) do
     hedge_at = if delay == :none, do: :none, else: now_us + max(1, delay)
@@ -95,6 +126,31 @@ defmodule LassoCore.Engine do
 
   def step(state, {:abort, {:revoked, _} = reason}, _now_us, _now_ms),
     do: finish(state, {:stopped, reason}, :revoked)
+
+  defp record(state, _id, :confirm, {:predispatch, _, _, _}, now_us),
+    do: confirm(state, :unknown, false, now_us)
+
+  defp record(%{signed: {_, hash, _}} = state, _id, :confirm, {:lookup, answer}, now_us),
+    do: confirm(state, Confirmation.evidence(answer, hash), true, now_us)
+
+  defp record(state, _id, _role, {:send_error, _, :indeterminate, _, _}, _now_us),
+    do: finish(state, {:local, :indeterminate_dispatch}, :winner)
+
+  defp record(state, id, _role, {:send_error, route, action, source, broadcast}, now_us) do
+    %{possible: possible} = state
+    possible = if broadcast == :possible, do: possible ++ [route], else: possible
+
+    state = %{
+      state
+      | possible: possible,
+        terminal_send: {route, source},
+        last_failure: {:attempt, id}
+    }
+
+    if action == :stop,
+      do: settle(state, {:local, :no_candidate}, now_us),
+      else: advance(state, now_us)
+  end
 
   defp record(state, _id, _role, {:rejected_stale, _, :stop}, _now_us),
     do: finish(state, {:local, :head_policy}, :winner)
@@ -204,6 +260,18 @@ defmodule LassoCore.Engine do
     end
   end
 
+  defp advance(%{confirmation: {_, _, broadcasts, _}, deadline_us: deadline} = state, now_us)
+       when now_us >= deadline,
+       do: finish(state, rejection(state, :unknown, broadcasts), :deadline)
+
+  defp advance(%{signed: signed, pending: [_], deadline_us: deadline} = state, now_us)
+       when signed != :none and now_us >= deadline,
+       do: finish(state, {:local, :indeterminate_dispatch}, :deadline)
+
+  defp advance(%{signed: signed, pending: [], deadline_us: deadline} = state, now_us)
+       when signed != :none and now_us >= deadline,
+       do: settle(state, {:local, :deadline_exhausted}, now_us)
+
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
        do: finish(state, original, :winner)
@@ -215,11 +283,11 @@ defmodule LassoCore.Engine do
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
     do: finish(state, {:local, :deadline_exhausted}, :deadline)
 
-  defp advance(%{pending: [], stop_dispatch: {:local, _} = stopped} = state, _now_us),
-    do: finish(state, terminal_reply(state, stopped), :winner)
+  defp advance(%{pending: [], stop_dispatch: {:local, _} = stopped} = state, now_us),
+    do: settle(state, stopped, now_us)
 
-  defp advance(%{pending: [], sends: sends, max_sends: sends, blocked: reason} = state, _now_us),
-    do: finish(state, terminal_reply(state, {:local, reason}), :winner)
+  defp advance(%{pending: [], sends: sends, max_sends: sends, blocked: reason} = state, now_us),
+    do: settle(state, {:local, reason}, now_us)
 
   defp advance(%{pending: [], next_id: 1} = state, now_us),
     do: dispatch(state, :primary, now_us)
@@ -236,22 +304,25 @@ defmodule LassoCore.Engine do
 
   defp advance(state, now_us), do: {state, wake(state, now_us)}
 
-  defp dispatch(
-         %{next_id: id, pending: pending, sends: sends, deadline_us: deadline, binding: binding} =
-           state,
-         role,
-         now_us
-       ) do
-    state = %{
-      state
-      | next_id: id + 1,
-        pending: pending ++ [{id, role}],
-        sends: sends + 1,
-        binding: :next
-    }
-
-    {state, [{:dispatch, id, role, binding, :request, deadline} | wake(state, now_us)]}
+  defp dispatch(state, role, now_us) do
+    %{sends: sends, binding: binding, signed: signed} = state
+    state = %{state | sends: sends + 1, binding: :next}
+    {state, command} = launch(state, role, binding, request_kind(signed))
+    {state, [command | wake(state, now_us)]}
   end
+
+  defp launch(
+         %{next_id: id, pending: pending, deadline_us: deadline} = state,
+         role,
+         binding,
+         kind
+       ),
+       do:
+         {%{state | next_id: id + 1, pending: pending ++ [{id, role}]},
+          {:dispatch, id, role, binding, kind, deadline}}
+
+  defp request_kind(:none), do: :request
+  defp request_kind({_, _, audience}), do: {:signed_send, audience}
 
   defp wake(
          %{
@@ -272,8 +343,66 @@ defmodule LassoCore.Engine do
   # An inline runner delivers its own deadline as a timeout.
   defp wake(_state, _now_us), do: []
 
-  defp terminal_reply(%{last_failure: :none}, local), do: local
-  defp terminal_reply(%{last_failure: failure}, _local), do: failure
+  defp settle(
+         %{signed: {:send_raw, hash, _}, terminal_send: {route, source}} = state,
+         _local,
+         now_us
+       ) do
+    %{possible: possible} = state
+    broadcasts = Confirmation.broadcasts(possible, route)
+
+    answered = if source == :response, do: [route], else: []
+
+    case Confirmation.lookup_routes(answered, broadcasts) do
+      :select ->
+        finish(state, {:local, :indeterminate_dispatch}, :winner)
+
+      {:routes, _} when hash == :none ->
+        finish(state, rejection(state, :unknown, broadcasts), :winner)
+
+      {:routes, routes} ->
+        lookup(%{state | confirmation: {routes, :absent, broadcasts, false}}, now_us)
+    end
+  end
+
+  defp settle(%{last_failure: :none} = state, local, _now_us), do: finish(state, local, :winner)
+  defp settle(%{last_failure: reply} = state, _local, _now_us), do: finish(state, reply, :winner)
+
+  defp lookup(%{confirmation: {[], evidence, broadcasts, true}} = state, _now_us),
+    do: finish(state, rejection(state, evidence, broadcasts), :winner)
+
+  defp lookup(%{confirmation: {[], _, _, false}} = state, _now_us),
+    do: finish(state, {:local, :indeterminate_dispatch}, :winner)
+
+  defp lookup(%{confirmation: {_, _, broadcasts, _}, deadline_us: deadline} = state, now_us)
+       when deadline - now_us < 1_000,
+       do: finish(state, rejection(state, :unknown, broadcasts), :deadline)
+
+  defp lookup(%{confirmation: {[route | rest], evidence, broadcasts, admitted}} = state, _now_us) do
+    %{signed: {_, hash, audience}} = state
+    state = %{state | confirmation: {rest, evidence, broadcasts, admitted}}
+    {state, command} = launch(state, :confirm, {:route, route}, {:lookup, hash, audience})
+    {state, [command]}
+  end
+
+  defp confirm(state, answer, sent, now_us) do
+    %{confirmation: {routes, evidence, broadcasts, admitted}, signed: {_, hash, _}} = state
+
+    case Confirmation.combine(evidence, answer) do
+      {:halt, :found} ->
+        finish(state, {:synthesized, hash}, :winner)
+
+      {:cont, evidence} ->
+        lookup(%{state | confirmation: {routes, evidence, broadcasts, admitted or sent}}, now_us)
+    end
+  end
+
+  defp rejection(%{last_failure: reply}, evidence, broadcasts) do
+    case Confirmation.verdict(evidence, broadcasts) do
+      :indeterminate -> {:local, :indeterminate_dispatch}
+      :rejected -> reply
+    end
+  end
 
   defp finish(%{pending: pending, sends: sends} = state, reply, reason) do
     cancels = :lists.map(fn {id, _role} -> {:cancel, id, reason} end, pending)

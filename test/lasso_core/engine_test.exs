@@ -46,6 +46,66 @@ defmodule LassoCore.EngineTest do
     end
   end
 
+  test "signed-send laws hold across duplicate candidates, live refusals and lookup results" do
+    hash = "0xabc"
+
+    for seed <- 1..@law_seeds do
+      :rand.seed(:exsss, {seed, seed * 3, seed * 5})
+      audience = pick([:private, :public])
+      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3, 4]), hedge_after_us: 100}
+
+      routes = for id <- ["a", "b", "c", "d"], do: signed_upstream(id, hash)
+      fleet = for _ <- 1..8, do: pick(routes)
+
+      run =
+        EngineSimulation.run(policy, 20_000, fleet,
+          start: %{signed_send: {:send_raw, hash, audience}}
+        )
+
+      context = "seed #{seed}\n#{inspect(run.log, limit: :infinity)}"
+      sent = Enum.map(run.sends, &elem(&1, 1))
+      looked_up = Enum.map(run.lookups, &elem(&1, 0))
+
+      assert sent == Enum.uniq(sent), context
+      assert looked_up == Enum.uniq(looked_up), context
+      assert looked_up -- sent == [], context
+
+      assert Enum.all?(sent, fn route ->
+               Enum.any?(routes, &(&1.route == route and &1.audience == audience))
+             end),
+             context
+
+      refute Enum.any?(run.log, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1)), context
+
+      assert [{_, {:finish, outcome}}] = Enum.filter(run.log, &match?({_, {:finish, _}}, &1))
+      assert outcome.sends == length(sent) and outcome.sends <= min(policy.max_sends, 3), context
+
+      if match?({:synthesized, _}, outcome.reply) do
+        assert outcome.reply == {:synthesized, hash}, context
+        assert {List.last(looked_up), {:hash, hash}} in run.lookups, context
+      end
+    end
+  end
+
+  defp signed_upstream(id, hash) do
+    route = %{profile: "p", provider_id: id}
+
+    %{
+      route: route,
+      audience: pick([:private, :public]),
+      gate: pick([:open, :open, :open, {:blocked, {:route, :walk_on}}]),
+      delay: pick([5, 500, 1_500]),
+      lookup: pick([:null, :failed, :refused, {:hash, hash}, {:hash, "0xdead"}]),
+      result:
+        pick([
+          {:ok, route},
+          {:send_error, route, :stop, :response, :rejected},
+          {:send_error, route, :retry, :response, :possible},
+          {:send_error, route, :retry, :transport, :possible}
+        ])
+    }
+  end
+
   defp upstream(route) do
     %{
       route: route,
