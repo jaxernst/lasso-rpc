@@ -156,6 +156,15 @@ defmodule Lasso.Test.EngineSimulation do
     admit(sim, id, binding, Enum.find(sim.fleet, &(&1.route == route)))
   end
 
+  defp admit(%{now: now, deadline: deadline} = sim, id, binding, _upstream)
+       when now >= deadline do
+    enqueue(
+      sim,
+      now,
+      {:result, id, {:predispatch, binding, {:request, :deadline_exhausted}, nil}}
+    )
+  end
+
   defp admit(sim, id, binding, %{refused?: true} = upstream) do
     if Enum.any?(sim.cursor, &(not &1.refused?)) do
       enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :demote}, nil}})

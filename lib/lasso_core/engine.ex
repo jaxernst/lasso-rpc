@@ -328,6 +328,53 @@ defmodule LassoCore.Engine do
        when original != :none and now_us >= deadline,
        do: finish(state, original, :deadline)
 
+  # A read fallback pops the cursor before applying the deadline gate, within the send cap.
+  defp advance(
+         %{
+           pending: [],
+           binding: {:next, {:fallback, _}},
+           deadline_us: deadline,
+           sends: cap,
+           max_sends: cap
+         } = state,
+         now_us
+       )
+       when now_us >= deadline,
+       do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
+
+  defp advance(
+         %{pending: [], binding: {:next, {:fallback, _}}, deadline_us: deadline} = state,
+         now_us
+       )
+       when now_us >= deadline,
+       do: dispatch(state, :retry, now_us)
+
+  # A mixed method rejection walks on once more after fallback finds no candidate.
+  defp advance(
+         %{
+           pending: [],
+           stop_dispatch: {:local, :fallback_exhausted},
+           last_failure: {_, :method_not_found},
+           method_rejected: false,
+           deadline_us: deadline,
+           sends: sends,
+           max_sends: cap
+         } = state,
+         now_us
+       )
+       when sends < cap and now_us >= deadline,
+       do: finish(state, choose_error(state, :deadline_exhausted), :deadline)
+
+  defp advance(
+         %{pending: [], stop_dispatch: {:local, :fallback_exhausted}, sends: cap, max_sends: cap} =
+           state,
+         now_us
+       ),
+       do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
+
+  defp advance(%{pending: [], stop_dispatch: {:local, :fallback_exhausted}} = state, now_us),
+    do: settle(state, {:local, :fallback_exhausted}, now_us)
+
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
     do: finish(state, choose_error(state, :deadline_exhausted), :deadline)
 
@@ -371,6 +418,8 @@ defmodule LassoCore.Engine do
 
   defp request_kind(:none), do: :request
   defp request_kind({_, _, audience}), do: {:signed_send, audience}
+
+  defp wake(%{deadline_us: deadline}, now_us) when now_us >= deadline, do: []
 
   defp wake(
          %{

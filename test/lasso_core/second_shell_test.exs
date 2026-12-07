@@ -29,7 +29,7 @@ defmodule LassoCore.SecondShellTest do
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
   @baseline_walks 20_000
-  @read_walks 2 * @baseline_walks
+  @read_walks 2 * @baseline_walks + 2
   @signed_method "eth_sendRawTransaction"
   @signed_params ["0x1234"]
   @timeout_ms 1_000
@@ -612,7 +612,7 @@ defmodule LassoCore.SecondShellTest do
     plain? = Keyword.get(options, :plain?, false)
 
     ordered =
-      for route <- Rank.by_priority(for {id, %{priority: p}} <- fleet, do: {id, p, :http}) do
+      for route <- ranked_routes(fleet) do
         upstream = Map.fetch!(fleet, route)
 
         %{
@@ -839,10 +839,28 @@ defmodule LassoCore.SecondShellTest do
         head: @height,
         head_decision: :ok,
         cost_us: @step_us,
-        priority: 1
+        priority: 1,
+        transport: :http,
+        instance: nil,
+        cutoff?: false
       },
       Map.new(fields)
     )
+  end
+
+  # A hanging provider takes the first slice over HTTP, then all remaining time over WS.
+  # A lower-priority candidate, when present, is popped but cannot send at the cutoff.
+  defp fleet(seed) when seed > 2 * @baseline_walks do
+    channels = %{
+      "a-http" => upstream(instance: "a", answer: :timeout, cutoff?: true, cost_us: 360_000),
+      "a-ws" =>
+        upstream(instance: "a", transport: :ws, answer: :timeout, cutoff?: true, cost_us: 240_000)
+    }
+
+    channels =
+      if seed == @read_walks, do: Map.put(channels, "b", upstream(priority: 2)), else: channels
+
+    {channels, caller: :alive, timeout_ms: 600, method: "eth_getBalance", plain?: true}
   end
 
   defp fleet(seed) do
@@ -985,8 +1003,7 @@ defmodule LassoCore.SecondShellTest do
       finished: false,
       now_us: Keyword.get(options, :start_us, 0),
       caller: Keyword.get(options, :caller, :alive),
-      source:
-        Rank.by_priority(for {id, %{priority: priority}} <- fleet, do: {id, priority, :http}),
+      source: ranked_routes(fleet),
       channel: nil,
       rest: [],
       passed_over: [],
@@ -1006,6 +1023,18 @@ defmodule LassoCore.SecondShellTest do
     }
 
     observe(shell, {:method, method})
+  end
+
+  defp ranked_routes(fleet) do
+    Rank.by_priority(
+      for {id, upstream} <- fleet,
+          do: {id, upstream.priority, Map.get(upstream, :transport, :http)}
+    )
+  end
+
+  defp channel_key(shell) do
+    upstream = current(shell)
+    {Map.get(upstream, :instance) || shell.channel, Map.get(upstream, :transport, :http)}
   end
 
   defp observe(%{steps: steps} = shell, _observation) when steps >= @max_steps,
@@ -1132,7 +1161,7 @@ defmodule LassoCore.SecondShellTest do
     do:
       observe(
         shell,
-        {:reservation, {shell.channel, :http}, shell.now_us,
+        {:reservation, channel_key(shell), shell.now_us,
          if(shell.rest == [], do: :no_fallback, else: :fallback_available)}
       )
 
@@ -1267,22 +1296,34 @@ defmodule LassoCore.SecondShellTest do
          breaker_effect: :none,
          held_error: :none,
          identity: tx_route(shell.channel),
-         route: {:some, {shell.channel, :http}},
+         route: {:some, channel_key(shell)},
          error: :opaque
        }}
     )
   end
 
   defp send_upstream(shell) do
-    %{answer: answer, cost_us: cost_us} = current(shell)
+    %{answer: answer, cost_us: cost_us, cutoff?: cutoff?} = current(shell)
+    now_us = if cutoff?, do: shell.attempt_deadline_us, else: shell.now_us + cost_us
+
+    terminal =
+      if cutoff?,
+        do:
+          Ending.deadline(
+            dispatch_certainty: :indeterminate,
+            execution_safety: :replay_safe,
+            censoring_boundary_us: now_us
+          ),
+        else: ending(answer)
+
     token = {shell.channel, 1}
     attempt = %{channel: shell.channel, answer: answer, token: token}
 
     shell = %{
       shell
       | attempt: attempt,
-        now_us: shell.now_us + cost_us,
-        late_answer?: shell.late_answer? or shell.now_us + cost_us >= shell.attempt_deadline_us,
+        now_us: now_us,
+        late_answer?: shell.late_answer? or (not cutoff? and now_us >= shell.attempt_deadline_us),
         sends: shell.sends ++ [shell.channel],
         leases: shell.leases ++ [token]
     }
@@ -1291,14 +1332,14 @@ defmodule LassoCore.SecondShellTest do
       shell,
       {:attempted,
        %{
-         ending: ending(answer),
+         ending: terminal,
          certainty: certainty(answer),
          timed_out: answer == :timeout,
          fallback_eligible: upstream_of(shell, attempt).fallback?,
          breaker_effect: projection(answer),
          held_error: :none,
          identity: tx_route(shell.channel),
-         route: {:some, {shell.channel, :http}},
+         route: {:some, channel_key(shell)},
          error: report(answer)
        }}
     )
