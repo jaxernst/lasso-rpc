@@ -20,12 +20,12 @@ defmodule LassoCore.SecondShellTest do
   require LassoCore.Request.Recovery
 
   alias Lasso.Core.Request.TransactionConfirmation
-  alias Lasso.Core.Support.TransactionOutcome
+  alias Lasso.Core.Support.{LogRangeLimit, TransactionOutcome}
   alias Lasso.JSONRPC.Error
   alias Lasso.RPC.{AttemptTerminal, RequestContext, Response.Success}
   alias Lasso.Test.EngineSimulation
   alias LassoCore.Classify.Transaction
-  alias LassoCore.{Budget, Ending, Head, Rank, Request}
+  alias LassoCore.{Budget, Classify, Ending, Head, Projection, Rank, Request}
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
   @signed_method "eth_sendRawTransaction"
@@ -34,6 +34,8 @@ defmodule LassoCore.SecondShellTest do
   @step_us 1_000
   @height 100
   @max_steps 400
+  @upstream_constraints [:capability_violation, :block_not_available, :requires_archival]
+  @log_range_refusal LogRangeLimit.declared_refusal(100)
 
   # Actions the generated walks must reach between them, so the checks are not vacuous.
   @reached [
@@ -682,20 +684,21 @@ defmodule LassoCore.SecondShellTest do
         differences
 
       normalize_reply(legacy_reply) == normalize_reply(engine_reply) ->
+        case {finish, engine_reply} do
+          {{:held, _, retry}, {:error, route, _}} ->
+            assert retriable?(legacy.fleet[route].answer, retry) == legacy.retry,
+                   inspect({seed, legacy_reply, finish})
+
+          _ ->
+            :ok
+        end
+
         differences
 
       true ->
         pair = {reply_reason(legacy_reply), reply_reason(engine_reply)}
 
-        bounded? =
-          elem(pair, 0) == :deadline_exhausted or
-            Enum.any?(legacy.performed, fn
-              {:exhausted, _, {:held, :last_attempt, :not_retriable}, _, _} -> true
-              _ -> false
-            end)
-
-        retry = if bounded?, do: :not_retriable, else: :as_is
-        assert match?({:held, _, ^retry}, finish), inspect({seed, pair, legacy.performed, finish})
+        assert match?({:held, _, :as_is}, finish), inspect({seed, pair, legacy.performed, finish})
         [pair | differences]
     end
   end
@@ -838,7 +841,11 @@ defmodule LassoCore.SecondShellTest do
         :timeout,
         {:error, :server_error},
         {:error, :invalid_params},
-        {:error, :rate_limit}
+        {:error, :rate_limit},
+        {:error, :capability_violation},
+        {:error, :block_not_available},
+        {:error, :requires_archival},
+        {:error, :log_range_limit}
       ])
 
     {refused?, draw} = pick(draw, [false, false, false, true])
@@ -854,12 +861,20 @@ defmodule LassoCore.SecondShellTest do
        activation: activation,
        answer: answer,
        refused?: refused?,
-       fallback?: fallback? and answer != {:error, :invalid_params},
+       fallback?: fallback_eligible?(answer, fallback?),
        head: head,
        head_decision: head_decision,
        cost_us: cost_us
      ], draw}
   end
+
+  defp fallback_eligible?({:error, category} = answer, _fallback?)
+       when category in [:log_range_limit | @upstream_constraints],
+       do: Projection.project(ending(answer), Projection.version()).fallback_eligible
+
+  defp fallback_eligible?({:error, :invalid_params}, _fallback?), do: false
+
+  defp fallback_eligible?(_answer, fallback?), do: fallback?
 
   # The walk. The shell keeps the fleet's order as the selection, the clock, the caller and
   # what the request holds: the attempt's answer, the last error and the recovery's original.
@@ -892,6 +907,7 @@ defmodule LassoCore.SecondShellTest do
       steps: 0,
       performed: [],
       answer: nil,
+      retry: nil,
       handed_off: []
     }
 
@@ -1223,8 +1239,8 @@ defmodule LassoCore.SecondShellTest do
 
   defp prepare_error(shell, {:held, :head_policy, _retry}), do: {shell, {:bounded, :head_policy}}
 
-  defp prepare_error(shell, {:held, :last_attempt, _retry}),
-    do: {shell, {:error, shell.last_error}}
+  defp prepare_error(shell, {:held, :last_attempt, retry}),
+    do: {shell, {:error, Map.put(shell.last_error, :retry, retry)}}
 
   defp prepare_error(shell, {:exhaustion, initial, profile, choice}) do
     given = exhaustion_answer(initial, shell, shell.given_error)
@@ -1241,8 +1257,8 @@ defmodule LassoCore.SecondShellTest do
   defp exhaustion_answer({:replaced, _made, choice}, shell, given),
     do: exhaustion_answer(choice, shell, given)
 
-  defp exhaustion_answer({:held, :last_attempt, _retry}, shell, _given),
-    do: {:error, shell.last_error}
+  defp exhaustion_answer({:held, :last_attempt, retry}, shell, _given),
+    do: {:error, Map.put(shell.last_error, :retry, retry)}
 
   defp exhaustion_answer({:last_attempt_summary, _code, _category} = choice, _shell, _given),
     do: local_error(choice, :dispatch_budget_exhausted)
@@ -1310,10 +1326,24 @@ defmodule LassoCore.SecondShellTest do
     %{
       shell
       | finished: true,
+        retry: held_retry(answer),
         answer: shown(answer),
         handed_off: for({:some, token} <- [handed], do: token)
     }
   end
+
+  defp held_retry({:error, attempt}),
+    do: retriable?(attempt.answer, Map.get(attempt, :retry, :as_is))
+
+  defp held_retry(_answer), do: nil
+
+  defp retriable?(_answer, :not_retriable), do: false
+  defp retriable?({:error, :log_range_limit}, :as_is), do: @log_range_refusal.retriable?
+  defp retriable?({:error, category}, :as_is), do: Classify.retriable_for_category?(category)
+  defp retriable?(:timeout, :as_is), do: Classify.retriable_for_category?(:timeout)
+
+  defp retriable?({:tx, code, message, _}, :as_is),
+    do: Transaction.resolution(code, message).retriable?
 
   defp handed({kind, %{token: token}}) when kind in [:ok, :error] and token != nil,
     do: {:some, token}
@@ -1337,6 +1367,20 @@ defmodule LassoCore.SecondShellTest do
 
   defp ending(:success), do: response(:success, :none)
   defp ending(:null), do: response(:success, :none)
+
+  # Model the local range refusal after the shell has translated it.
+  defp ending({:error, :log_range_limit}),
+    do:
+      Ending.response(
+        kind: :application_error,
+        error_code: {:some, @log_range_refusal.code},
+        error_category: {:some, :local_safety},
+        execution_safety: :replay_safe,
+        io_duration_us: 1
+      )
+
+  defp ending({:error, category}) when category in @upstream_constraints,
+    do: response(:application_error, {:some, Classify.application_category(category)})
 
   defp ending({:error, category}), do: response(:application_error, {:some, category})
 
@@ -1379,6 +1423,9 @@ defmodule LassoCore.SecondShellTest do
   defp qualified(:retry, attempt), do: {:retry, report(attempt.answer)}
   defp qualified(disposition, _attempt), do: {disposition, :none}
 
+  defp report({:error, :log_range_limit}),
+    do: {:typed, :log_range_limit, {:some, @log_range_refusal.code}, :none}
+
   defp report({:error, category}), do: {:typed, category, :none, :none}
 
   defp report({:tx, code, message, _}),
@@ -1388,6 +1435,11 @@ defmodule LassoCore.SecondShellTest do
   defp report(_answer), do: :opaque
 
   defp projection(answer) when answer in [:success, :null], do: :success
+
+  defp projection({:error, category} = answer)
+       when category in [:log_range_limit | @upstream_constraints],
+       do: Projection.project(ending(answer), Projection.version()).breaker_effect
+
   defp projection(_answer), do: :failure
 
   defp certainty(:timeout), do: :indeterminate
