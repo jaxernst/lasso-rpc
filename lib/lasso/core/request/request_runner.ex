@@ -307,11 +307,16 @@ defmodule Lasso.RPC.RequestRunner do
 
       report.disposition == :ok ->
         state = record(state, observed, %{outcome: :success, category: nil, code: nil})
+        state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
-        step(
-          %{state | attempts: Map.put(state.attempts, id, walk.attempt)},
-          {:result, id, {:ok, route}}
-        )
+        # A head-policy answer is held until the caller is known to still be waiting.
+        if walk.ctx.head_policy &&
+             Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
+          walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+          step(%{state | walk: walk}, {:abort, :caller_gone})
+        else
+          step(state, {:result, id, {:ok, route}})
+        end
 
       true ->
         {attempt, translation} = failure(walk, observed, report.details)
