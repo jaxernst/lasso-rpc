@@ -367,7 +367,7 @@ defmodule Lasso.RPC.RequestContext do
 
   @doc "Why the request's latest selection or attempt ended, if it has said."
   @spec terminal_reason(t()) :: LassoCore.Ending.stop_reason() | nil
-  def terminal_reason(%{ledger: %{} = ledger}), do: terminal_reason(%{request: ledger})
+  def terminal_reason(%{ledger: %{terminal_reason: reason}}), do: reason
   def terminal_reason(%{request: %{terminal_reason: reason}}), do: reason
   def terminal_reason(_ctx), do: nil
 
