@@ -360,10 +360,10 @@
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {100,timeout,[{cancel,2,deadline},{finish,#{v => 1, ending => deadline, reply => {held,1,as_is}, sends => 2}}]}]}.
 
-{range_advice_at_terminal_failure, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+{terminal_failure_beats_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
-  {20,{result,2,{failure,b,server_error,terminal,#{}}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 2}}]}]}.
+  {20,{result,2,{failure,b,server_error,terminal,#{}}},[{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
 
 {local_range_limit_beats_held_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},

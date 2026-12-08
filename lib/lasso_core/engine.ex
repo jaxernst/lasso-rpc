@@ -227,11 +227,9 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
-  defp record(state, id, _role, {:failure, _, :log_range_limit, :terminal, _}, _now_us),
-    do: finish(state, {:held, id, :as_is}, :winner)
-
+  # A terminal failure answers with its own error; legacy applies range advice only at the deadline.
   defp record(state, id, _role, {:failure, _, category, :terminal, _}, _now_us),
-    do: finish(state, choose_error(hold_error(state, id, category), :terminal), :winner)
+    do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
   defp record(
          state,
@@ -554,16 +552,13 @@ defmodule LassoCore.Engine do
 
   defp error_priority(_category), do: 0
 
+  defp terminal_error(%{last_failure: {_id, :method_not_found}, method_rejected: false} = state),
+    do: choose_error(state, :no_candidate)
+
+  defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
+
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
-
-  defp choose_error(
-         %{last_failure: {_id, :method_not_found}, method_rejected: false} = state,
-         :terminal
-       ),
-       do: choose_error(state, :no_candidate)
-
-  defp choose_error(%{last_failure: {id, _}}, :terminal), do: {:held, id, :as_is}
 
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
