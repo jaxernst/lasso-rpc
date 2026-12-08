@@ -29,7 +29,7 @@ defmodule LassoCore.SecondShellTest do
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
   @baseline_walks 20_000
-  @read_walks 2 * @baseline_walks + 4
+  @read_walks 2 * @baseline_walks + 11
   @signed_method "eth_sendRawTransaction"
   @signed_params ["0x1234"]
   @timeout_ms 1_000
@@ -649,6 +649,9 @@ defmodule LassoCore.SecondShellTest do
   defp engine_gate(%{identity: :rejected}), do: {:blocked, {:route, :walk_on}}
   defp engine_gate(_), do: :open
 
+  defp engine_result(route, %{head_decision: verdict, typed_policy?: true}, _method, _head),
+    do: {:rejected_stale, route, {:typed, if(verdict == :retry, do: :retry, else: :stop)}}
+
   defp engine_result(route, %{head_decision: verdict, answer: answer}, _method, _head)
        when answer in [:success, :null] and verdict in [:error, :retry],
        do: {:rejected_stale, route, if(verdict == :retry, do: :retry, else: :stop)}
@@ -662,7 +665,7 @@ defmodule LassoCore.SecondShellTest do
 
   defp engine_result(
          route,
-         %{answer: answer, fallback?: fallback?, cutoff: cutoff},
+         %{answer: answer, fallback?: fallback?, cutoff: cutoff} = upstream,
          _method,
          _head
        ) do
@@ -672,7 +675,13 @@ defmodule LassoCore.SecondShellTest do
         :timeout -> :timeout
       end
 
-    evidence = if cutoff == :not_dispatched, do: %{budget_effect: :release}, else: %{}
+    evidence =
+      cond do
+        cutoff == :not_dispatched -> %{budget_effect: :release}
+        upstream.historical? and upstream.message != nil -> %{budget_effect: :exclude}
+        true -> %{}
+      end
+
     {:failure, route, category, if(fallback?, do: :fallback, else: :terminal), evidence}
   end
 
@@ -689,6 +698,9 @@ defmodule LassoCore.SecondShellTest do
           Enum.find_value(engine.log, fn
             {_, {:event, {:result, ^id, {:failure, route, category, _, _}}}} ->
               {:error, route, category}
+
+            {_, {:event, {:result, ^id, {:rejected_stale, route, {:typed, _}}}}} ->
+              {:policy_error, route}
 
             _ ->
               nil
@@ -716,6 +728,17 @@ defmodule LassoCore.SecondShellTest do
     sends = Enum.map(engine.sends, &elem(&1, 1))
     gone? = match?({:gone_at, n} when length(legacy.sends) >= n, caller)
     assert finish
+    assert Enum.any?(engine.log, &match?({_, {:finish, %{sends: n}}} when n == length(sends), &1))
+
+    unless gone? do
+      declines = for {:decline_missing, reason} <- legacy.performed, do: reason
+
+      assert for(
+               {_, {:finish, %{ending: {:recovery_declined, reason}}}} <- engine.log,
+               do: reason
+             ) ==
+               declines
+    end
 
     assert sends == legacy.sends and (gone? or served(engine_reply) == served(legacy.answer)),
            """
@@ -737,6 +760,9 @@ defmodule LassoCore.SecondShellTest do
           {{:held, _, retry}, {:error, route, _}} ->
             assert retriable?(legacy.fleet[route].answer, retry) == legacy.retry,
                    inspect({seed, legacy_reply, finish})
+
+          {{:held, _, retry}, {:policy_error, _}} ->
+            assert retry == :as_is == legacy.retry
 
           _ ->
             :ok
@@ -844,6 +870,9 @@ defmodule LassoCore.SecondShellTest do
         fallback?: true,
         head: @height,
         head_decision: :ok,
+        typed_policy?: false,
+        historical?: false,
+        message: nil,
         cost_us: @step_us,
         priority: 1,
         transport: :http,
@@ -856,7 +885,7 @@ defmodule LassoCore.SecondShellTest do
 
   # A hanging provider takes the first slice over HTTP, then all remaining time over WS.
   # A lower-priority candidate, when present, is popped but cannot send at the cutoff.
-  defp fleet(seed) when seed in (2 * @baseline_walks + 1)..(2 * @baseline_walks + 2) do
+  defp fleet(seed) when seed in (2 * @baseline_walks + 1)..(2 * @baseline_walks + 2)//1 do
     channels = %{
       "a-http" =>
         upstream(instance: "a", answer: :timeout, cutoff: :indeterminate, cost_us: 360_000),
@@ -871,7 +900,7 @@ defmodule LassoCore.SecondShellTest do
     }
 
     channels =
-      if seed == @read_walks - 2,
+      if seed == 2 * @baseline_walks + 2,
         do: Map.put(channels, "b", upstream(priority: 2)),
         else: channels
 
@@ -879,7 +908,7 @@ defmodule LassoCore.SecondShellTest do
   end
 
   # The third attempt reaches its cutoff without reaching the upstream.
-  defp fleet(seed) when seed > 2 * @baseline_walks + 2 do
+  defp fleet(seed) when seed in (2 * @baseline_walks + 3)..(2 * @baseline_walks + 4)//1 do
     channels = %{
       "a" => upstream(answer: {:error, :server_error}, priority: 1),
       "b" => upstream(answer: {:error, :server_error}, priority: 2),
@@ -887,9 +916,41 @@ defmodule LassoCore.SecondShellTest do
     }
 
     channels =
-      if seed == @read_walks, do: Map.put(channels, "d", upstream(priority: 4)), else: channels
+      if seed == 2 * @baseline_walks + 4,
+        do: Map.put(channels, "d", upstream(priority: 4)),
+        else: channels
 
     {channels, caller: :alive, timeout_ms: 600, method: "eth_getBalance", plain?: true}
+  end
+
+  defp fleet(seed) when seed > 2 * @baseline_walks + 4 do
+    {fleet, method} =
+      case seed - 2 * @baseline_walks do
+        n when n in [5, 6] ->
+          fleet = Map.new(error_fleet([:server_error, :server_error, :capability_violation]))
+          pruned = %{fleet["c"] | historical?: n == 5, message: "state is pruned"}
+          {Map.merge(fleet, %{"c" => pruned, "d" => upstream([])}), "eth_getBalance"}
+
+        n when n in [7, 8] ->
+          rejection = if n == 7, do: :retry, else: :error
+
+          {%{"a" => upstream(head_decision: rejection, typed_policy?: true)},
+           "eth_getBlockByNumber"}
+
+        n when n in [9, 10] ->
+          fleet = %{
+            "a" => upstream(answer: {:error, :block_not_available}),
+            "b" => upstream(head: @height - 2),
+            "c" => upstream(head: if(n == 9, do: @height, else: nil))
+          }
+
+          {fleet, "eth_getBalance"}
+
+        11 ->
+          {%{"a" => upstream(answer: :null)}, "eth_getBlockByNumber"}
+      end
+
+    {fleet, caller: :alive, timeout_ms: @timeout_ms, method: method, plain?: false}
   end
 
   defp fleet(seed) do
@@ -1039,6 +1100,7 @@ defmodule LassoCore.SecondShellTest do
       attempt: nil,
       last_error: nil,
       recovery: nil,
+      head_error: nil,
       sends: [],
       attempt_deadline_us: nil,
       late_answer?: false,
@@ -1215,7 +1277,7 @@ defmodule LassoCore.SecondShellTest do
          disposition: disposition,
          rejection: rejection,
          refused_vendor_groups: [],
-         historical: false,
+         historical: upstream_of(shell, shell.attempt).historical?,
          details: error_details(shell),
          answer: answer_shape(shell.attempt.answer),
          refusal: budget_observation(shell)
@@ -1272,7 +1334,7 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, {:prepare_exhaustion, source}) do
     facts = %{
       given: if(source == :selection, do: {:some, :provider_error}, else: :none),
-      head: :none,
+      head: if(shell.head_error, do: {:some, :block_not_available}, else: :none),
       last: if(shell.last_error, do: {:some, category(shell.last_error)}, else: :none),
       range: :none,
       captured?: false,
@@ -1298,8 +1360,14 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, {:decline_missing, _reason}),
     do: observe(shell, {:missing_declined, caller_status(shell)})
 
-  defp perform(shell, :policy_retry),
-    do: next(%{shell | source: shell.rest, passed_over: []})
+  defp perform(shell, :policy_retry) do
+    head_error =
+      if upstream_of(shell, shell.attempt).typed_policy?,
+        do: shell.attempt.channel,
+        else: shell.head_error
+
+    next(%{shell | source: shell.rest, passed_over: [], head_error: head_error})
+  end
 
   defp send_or_refuse(shell) do
     case current(shell).refusal do
@@ -1447,6 +1515,13 @@ defmodule LassoCore.SecondShellTest do
     {shell, owner_answer(choice, shell.last_error)}
   end
 
+  defp prepare_error(
+         %{attempt: %{channel: route}, fleet: fleet} = shell,
+         {:held, :head_policy, retry}
+       )
+       when :erlang.map_get(:typed_policy?, :erlang.map_get(route, fleet)),
+       do: {shell, {:policy_error, route, retry}}
+
   defp prepare_error(shell, {:held, :head_policy, _retry}), do: {shell, {:bounded, :head_policy}}
 
   defp prepare_error(shell, {:held, :last_attempt, retry}),
@@ -1466,6 +1541,9 @@ defmodule LassoCore.SecondShellTest do
 
   defp exhaustion_answer({:replaced, _made, choice}, shell, given),
     do: exhaustion_answer(choice, shell, given)
+
+  defp exhaustion_answer({:held, :head_policy, retry}, shell, _given),
+    do: {:policy_error, shell.head_error, retry}
 
   defp exhaustion_answer({:held, :last_attempt, retry}, shell, _given),
     do: {:error, Map.put(shell.last_error, :retry, retry)}
@@ -1502,7 +1580,12 @@ defmodule LassoCore.SecondShellTest do
   defp error_facts({:bounded, _shown, category}, reason), do: {category, reason}
 
   defp error_facts({:bounded, _}, reason), do: {:provider_error, reason}
+  defp error_facts({:policy_error, _, _}, reason), do: {:block_not_available, reason}
+
   defp error_facts({:error, answer}, reason), do: {category(answer), reason}
+
+  defp render_error(shell, {:policy_error, route, retry}),
+    do: %{finish(shell, {:policy_error, route}) | retry: retry == :as_is}
 
   defp render_error(shell, {:bounded, reason, _category}),
     do: render_error(shell, {:bounded, reason})
@@ -1666,8 +1749,13 @@ defmodule LassoCore.SecondShellTest do
   defp error_details(%{attempt: %{answer: {:tx, code, message, _}}}),
     do: %{code: code, message: message, resolution: Transaction.resolution(code, message)}
 
-  defp error_details(%{attempt: %{answer: {:error, category}}}),
-    do: %{category: category, resolution: nil}
+  defp error_details(%{attempt: %{answer: {:error, category}} = attempt} = shell),
+    do: %{
+      category: category,
+      resolution: nil,
+      http_status: nil,
+      message: upstream_of(shell, attempt).message
+    }
 
   defp error_details(_shell), do: :none
 
