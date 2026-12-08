@@ -354,12 +354,13 @@ defmodule Lasso.RPC.RequestRunner do
         walk = if steer == %{}, do: state.walk, else: ordered
 
         state = %{
-          alternate_failed(state, attempt)
+          state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
             walk: %{walk | source: Shell.fall_back(:source, ordered), passed_over: []}
         }
 
+        state = alternate_failed(state, attempt)
         evidence = evidence |> Map.merge(translation) |> Map.merge(steer)
         report_failure(state, id, route, attempt, evidence)
     end

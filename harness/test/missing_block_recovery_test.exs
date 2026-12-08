@@ -14,6 +14,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   @behind 9_950
   @start 10_000
   @rounds 10
+  @alternate_ms 150
 
   # On a 20 ms chain the band is 20 blocks, so the round keeps the laggard 50 blocks behind
   # out of head reads. Age credit lifts its observation past the blocks the client reads,
@@ -526,6 +527,35 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   @tag feature: ["core-failover-10"]
+  test "a failed alternate over a WebSocket releases every response it held" do
+    assert_alternate_released(:error, :alternate_failed, :ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a failed alternate's upstream time counts toward the served null" do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
+      params = [hex(advance(tenant, head, 2)), false]
+      Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "internal error"})
+      Fleet.pace(peer, @alternate_ms)
+      meta = %{rpc_url: Tenant.credentials(tenant).rpc_url <> "?include_meta=body"}
+
+      {response, sent} =
+        Settle.closed(fn -> Rpc.call(meta, "eth_getBlockByNumber", params) end, fleets, %{
+          method: "eth_getBlockByNumber",
+          params: params
+        })
+
+      assert %{"result" => nil, "lasso_meta" => %{"upstream_latency_ms" => upstream}} =
+               response.body
+
+      assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+      assert upstream >= @alternate_ms
+    end)
+  end
+
+  @tag feature: ["core-failover-10"]
   test "a declined recovery over HTTP serves the null and releases it" do
     assert_decline_released(:single)
   end
@@ -660,6 +690,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
   defp with_alternate(_tenant, peer, head, :null, run) do
     alternate(peer, head, :null)
+    run.([peer.name])
+  end
+
+  defp with_alternate(_tenant, peer, _head, :error, run) do
+    Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "internal error"})
     run.([peer.name])
   end
 
