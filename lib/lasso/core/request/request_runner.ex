@@ -4,11 +4,9 @@ defmodule Lasso.RPC.RequestRunner do
   require LassoCore.Ending
 
   alias Lasso.BlockPublication.Admission
-  alias Lasso.RPC.{Channel, MissingBlock, NullRecovery, RequestContext, StaleHedge}
+  alias Lasso.RPC.{Channel, MissingBlock, NullRecovery, RequestContext, SignedSend, StaleHedge}
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias LassoCore.{Budget, Classify, Ending, Engine, MethodKind, Request}
-
-  def plain?(ctx), do: RequestContext.execution_safety(ctx) != :raw_transaction_broadcast
 
   def run(%{ctx: ctx, guard: guard} = walk) do
     with false <- MethodKind.disallowed?(ctx.method),
@@ -61,7 +59,8 @@ defmodule Lasso.RPC.RequestRunner do
     policy = %{
       max_sends: ctx.ledger.budget.dispatch_limit,
       hedge_after_us: :none,
-      settle: :first_accepted
+      settle: :first_accepted,
+      dispatched_error: SignedSend.dispatched_error(ctx)
     }
 
     engine = Engine.new(policy, %{deadline_us: RequestContext.deadline_us(ctx)})
@@ -278,6 +277,11 @@ defmodule Lasso.RPC.RequestRunner do
 
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
+    ctx =
+      if SignedSend.possible_broadcast?(ctx, observed, report.details),
+        do: RequestContext.runner_broadcast(ctx, observed.identity),
+        else: ctx
+
     credential =
       if match?(Ending.response(kind: :success), observed.ending),
         do: :credential_answered,
@@ -394,8 +398,16 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
+    translation =
+      if SignedSend.indeterminate?(walk.ctx, observed),
+        do: :indeterminate_send,
+        else: Shell.range_translation(walk, details)
+
     {attempt, error, kind, evidence} =
-      case Shell.range_translation(walk, details) do
+      case translation do
+        :indeterminate_send ->
+          {attempt, Shell.indeterminate_send_error(attempt.outcome, walk.channel), :terminal, %{}}
+
         {:ok, :local, error} ->
           {attempt, error, :terminal, %{}}
 
@@ -420,20 +432,23 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure_evidence(
-         %{walk: %{ctx: %{ledger: %{budget: %{execution_safety: :replay_safe}} = ledger} = ctx}} =
-           state,
+         %{walk: %{ctx: %{ledger: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
-    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx) do
-      {ledger(state, %{ledger | budget: Budget.exclude_refused_dispatch(ledger.budget)}),
-       %{budget_effect: :exclude}}
-    else
-      {state, %{}}
-    end
+    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx),
+      do: excluded(state),
+      else: {state, %{}}
   end
 
-  defp failure_evidence(state, _, _), do: {state, %{}}
+  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, _details) do
+    if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
+  end
+
+  defp excluded(%{walk: %{ctx: %{ledger: ledger}}} = state),
+    do:
+      {ledger(state, %{ledger | budget: Budget.exclude_refused_dispatch(ledger.budget)}),
+       %{budget_effect: :exclude}}
 
   defp failure_kind(ctx, observed) do
     cond do

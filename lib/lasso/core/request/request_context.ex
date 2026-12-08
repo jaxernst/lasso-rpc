@@ -397,6 +397,10 @@ defmodule Lasso.RPC.RequestContext do
   end
 
   @doc false
+  def runner_broadcast(%{ledger: ledger} = ctx, identity),
+    do: %{ctx | ledger: %{ledger | possible_broadcasts: ledger.possible_broadcasts ++ [identity]}}
+
+  @doc false
   def runner_refusal(%{ledger: ledger} = ctx, channel, delay, elapsed) do
     refusal = %{
       provider_id: channel.provider_id,
