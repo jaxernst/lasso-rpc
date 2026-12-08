@@ -182,7 +182,8 @@ defmodule LassoCore.Budget do
   end
 
   @doc "Exclude a definitive refusal from the send budget, retaining dispatch evidence."
-  @spec exclude_refused_dispatch(t()) :: t()
+  @spec exclude_refused_dispatch(budget) :: budget
+        when budget: %{required(:dispatch_limit) => non_neg_integer(), optional(atom()) => term()}
   def exclude_refused_dispatch(%{dispatch_limit: limit} = budget) do
     %{budget | dispatch_limit: min(limit + 1, @max_candidate_admissions)}
   end

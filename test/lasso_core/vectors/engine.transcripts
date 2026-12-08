@@ -114,7 +114,7 @@
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,block_not_available,fallback,
    #{head_window => {<<"eth_getBalance">>,[{below_height,0},{reached_height,1}]}}}},
-   [{dispatch,2,retry,{next,{fallback,[1,0]}},request,100}]},
+   [{dispatch,2,retry,{next,{fallback,{steered,[1,0],{proposed,false}}}},request,100}]},
   {20,{result,2,{ok,c}},[{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2}}]}]}.
 
 {clean_signed_send, #{max_sends => 3, hedge_after_us => 10, settle => first_accepted}, 10000,
@@ -269,3 +269,58 @@
   {600000,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,600000}]},
   {600000,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},
    [{finish,#{v => 1, ending => deadline, reply => {local,deadline_exhausted}, sends => 2}}]}]}.
+
+{pruned_send_leaves_room_for_archive, #{max_sends => 1, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{failure,a,capability_violation,fallback,#{budget_effect => exclude}}},
+   [{dispatch,2,retry,{next,{fallback,[]}},request,100000}]},
+  {2000,{result,2,{ok,b}},[{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2}}]}]}.
+{ordinary_capability_failure_spends_allowance, #{max_sends => 1, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{failure,a,capability_violation,fallback,#{}}},
+   [{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,not_retriable}, sends => 1}}]}]}.
+{stale_rejection_kept_on_cursor_exhaustion, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{rejected_stale,a,{typed,retry}}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,100000}]},
+  {1000,{result,2,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => no_candidate, reply => {held,1,as_is}, sends => 1}}]}]}.
+{stale_rejection_beats_other_held_errors_at_cap, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{rejected_stale,a,{typed,retry}}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,100000}]},
+  {2000,{result,2,{failure,b,invalid_params,fallback,#{}}},
+   [{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,1,not_retriable}, sends => 2}}]}]}.
+{log_range_advice_beats_held_stale_rejection, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{rejected_stale,a,{typed,retry}}},
+   [{dispatch,2,retry,{next,discard_passed_over},request,100000}]},
+  {2000,{result,2,{failure,b,log_range_limit,fallback,#{}}},
+   [{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
+{typed_publication_refusal_stops, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{rejected_stale,a,{typed,stop}}},
+   [{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
+{missing_block_steering_needs_fresh_evidence, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{failure,a,block_not_available,fallback,
+   #{head_window => {<<"eth_getBalance">>,[{below_height,0},{unknown,1}]}}}},
+   [{dispatch,2,retry,{next,{fallback,{steered,[],{no_fresh_evidence,none}}}},request,100000}]},
+  {2000,{result,2,{ok,b}},[{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2}}]}]}.
+{recovery_decline_without_fresh_evidence, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},none}}},
+   [{finish,#{v => 1, ending => {recovery_declined,no_fresh_evidence}, reply => {attempt,1}, sends => 1}}]}]}.
+{recovery_decline_at_send_cap, #{max_sends => 1, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{finish,#{v => 1, ending => {recovery_declined,dispatch_budget_denied}, reply => {attempt,1}, sends => 1}}]}]}.
+{recovery_decline_at_return_margin, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 50000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,50000}]},
+  {1000,{result,1,{missing_block,a,{success,null},
+   {<<"eth_getBlockByNumber">>,client,false,{some,100},
+    {some,{{head,[{observation,{b,http},true,{some,100}}],2},{a,http}}}}}},
+   [{finish,#{v => 1, ending => {recovery_declined,deadline_denied}, reply => {attempt,1}, sends => 1}}]}]}.

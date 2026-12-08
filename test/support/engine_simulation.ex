@@ -114,6 +114,9 @@ defmodule Lasso.Test.EngineSimulation do
   defp move(sim, {:next, action}) when action in [:walk_on, :discard_passed_over],
     do: %{sim | passed_over: []}
 
+  defp move(sim, {:next, {:fallback, {:steered, order, _decision}}}),
+    do: move(sim, {:next, {:fallback, order}})
+
   defp move(sim, {:next, {:fallback, order}}) do
     {window, rest} = Enum.split(sim.cursor, length(order))
     %{sim | cursor: Enum.map(order, &Enum.at(window, &1)) ++ rest, passed_over: []}

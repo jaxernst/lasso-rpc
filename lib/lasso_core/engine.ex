@@ -27,6 +27,7 @@ defmodule LassoCore.Engine do
 
   A dispatch reserves a send. A predispatch report or a failure with
   `%{budget_effect: :release}` in its evidence returns that reservation. A
+  sent failure with `budget_effect: :exclude` extends the allowance and keeps its send. A
   released failure retains its category and fallback eligibility. The finish's
   send count includes a reservation if cancellation wins the race with its report.
 
@@ -49,6 +50,7 @@ defmodule LassoCore.Engine do
   alias LassoCore.Request.{Confirmation, Recovery}
 
   @recovery_margin_us 25_000
+  @range_priority 3
   @result_evidence %{
     missing_block: [:recovery],
     block_not_available: [:head_window, :exhaustion],
@@ -88,6 +90,7 @@ defmodule LassoCore.Engine do
       confirmation: :none,
       last_failure: :none,
       preferred_error: :none,
+      head_policy_error: :none,
       method_rejected: :none,
       budget_retry_at_us: :none,
       stop_dispatch: :none
@@ -169,6 +172,14 @@ defmodule LassoCore.Engine do
   defp record(state, _id, _role, {:rejected_stale, _, :retry}, now_us),
     do: advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
 
+  defp record(state, id, _role, {:rejected_stale, _, {:typed, :stop}}, _now_us),
+    do: finish(state, {:held, id, :as_is}, :winner)
+
+  defp record(state, id, _role, {:rejected_stale, _, {:typed, :retry}}, now_us) do
+    state = %{state | head_policy_error: id, method_rejected: false}
+    advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
+  end
+
   defp record(
          %{original: original} = state,
          _id,
@@ -186,19 +197,21 @@ defmodule LassoCore.Engine do
   defp record(state, id, _role, {:missing_block, _route, answer, evidence}, now_us) do
     case Recovery.assess_answer(answer, evidence) do
       {:recover, _height, routes} -> recover(state, id, routes, now_us)
-      _ -> finish(state, {:attempt, id}, :winner)
+      {:declined, reason} -> finish(state, {:attempt, id}, {:recovery_declined, reason})
+      :ordinary -> finish(state, {:attempt, id}, :winner)
     end
   end
 
   defp record(
-         %{sends: sends} = state,
+         state,
          id,
          role,
-         {:failure, route, category, action, %{budget_effect: :release} = evidence},
+         {:failure, route, category, action, %{budget_effect: effect} = evidence},
          now_us
-       ) do
+       )
+       when effect in [:release, :exclude] do
     result = {:failure, route, category, action, %{evidence | budget_effect: :keep}}
-    record(%{state | sends: sends - 1}, id, role, result, now_us)
+    record(spend(state, effect), id, role, result, now_us)
   end
 
   defp record(%{original: original} = state, _id, _role, {:failure, _, _, _, _}, _now_us)
@@ -223,8 +236,8 @@ defmodule LassoCore.Engine do
          {:failure, _, category, :fallback, %{head_window: {method, heads}}},
          now_us
        ) do
-    {order, _decision} = Recovery.steer(method, heads)
-    fallback(hold_error(state, id, category), order, now_us)
+    {order, decision} = Recovery.steer(method, heads)
+    fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
   defp record(state, id, _role, {:failure, _, category, :fallback, _}, now_us),
@@ -309,17 +322,29 @@ defmodule LassoCore.Engine do
     }
   end
 
+  defp spend(%{sends: sends} = state, :release), do: %{state | sends: sends - 1}
+
+  defp spend(%{max_sends: cap} = state, :exclude) do
+    %{dispatch_limit: limit} = Budget.exclude_refused_dispatch(%{dispatch_limit: cap})
+    %{state | max_sends: limit}
+  end
+
   defp fallback(state, order, now_us),
     do: advance(%{state | binding: {:next, {:fallback, order}}}, now_us)
 
   defp recover(%{deadline_us: cutoff, sends: sends, max_sends: cap} = state, id, routes, now_us) do
     deadline = cutoff - @recovery_margin_us
 
-    if sends < cap and deadline - now_us >= Budget.minimum_attempt_ms() * 1_000 do
-      state = %{state | original: {:attempt, id}, deadline_us: deadline}
-      advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
-    else
-      finish(state, {:attempt, id}, :winner)
+    cond do
+      sends >= cap ->
+        finish(state, {:attempt, id}, {:recovery_declined, :dispatch_budget_denied})
+
+      deadline - now_us < Budget.minimum_attempt_ms() * 1_000 ->
+        finish(state, {:attempt, id}, {:recovery_declined, :deadline_denied})
+
+      true ->
+        state = %{state | original: {:attempt, id}, deadline_us: deadline}
+        advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
     end
   end
 
@@ -509,7 +534,7 @@ defmodule LassoCore.Engine do
             ],
        do: 2
 
-  defp error_priority(:log_range_limit), do: 1
+  defp error_priority(:log_range_limit), do: @range_priority
 
   defp error_priority(_category), do: 0
 
@@ -520,6 +545,15 @@ defmodule LassoCore.Engine do
 
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
+
+  # Range advice overrides the head-policy error. A deadline is a bounded local error.
+  defp choose_error(%{preferred_error: {@range_priority, id}}, reason)
+       when reason in [:no_candidate, :dispatch_budget_exhausted],
+       do: {:held, id, :as_is}
+
+  defp choose_error(%{head_policy_error: id}, reason)
+       when id != :none and reason in [:no_candidate, :dispatch_budget_exhausted],
+       do: {:held, id, if(reason == :no_candidate, do: :as_is, else: :not_retriable)}
 
   # Held log range advice answers every exhaustion, so the caller learns to narrow the range.
   defp choose_error(%{preferred_error: {_, id}}, reason)
@@ -598,6 +632,9 @@ defmodule LassoCore.Engine do
 
         {{:settled, local}, _} ->
           {:winner, local}
+
+        {{:recovery_declined, _} = ending, _} ->
+          {:winner, ending}
 
         {other, _} ->
           {other, other}
