@@ -409,3 +409,19 @@
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{ok,b}},[{finish,#{v => 1, ending => winner, reply => {attempt,2}, sends => 2}}]}]}.
+
+{log_range_advice_beats_held_invalid_params, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100000,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100000}]},
+  {1000,{result,1,{failure,a,invalid_params,fallback,#{}}},
+   [{dispatch,2,retry,{next,{fallback,[]}},request,100000}]},
+  {2000,{result,2,{failure,b,log_range_limit,fallback,#{}}},
+   [{dispatch,3,retry,{next,{fallback,[]}},request,100000}]},
+  {3000,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},
+   [{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
+
+{terminal_method_not_found_beats_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},
+   [{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,method_not_found,terminal,#{}}},
+   [{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.

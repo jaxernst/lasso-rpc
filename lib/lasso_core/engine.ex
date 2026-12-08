@@ -11,8 +11,13 @@ defmodule LassoCore.Engine do
   against the dispatch deadline before reporting them. An accepted result can
   settle even when the processing clock has already crossed that deadline.
 
-  A read result can carry a stale rejection, a missing-block answer with recovery
-  evidence, or a failure with fallback eligibility and attached evidence.
+  A read result can carry `{:rejected_stale, route, {:typed, :retry | :stop}}`,
+  a missing-block answer with recovery evidence, or a failure with fallback
+  eligibility and attached evidence. Typed retry rejections can answer exhaustion
+  with the original retry flag when candidates run out and with retries disabled
+  at the send cap. Untyped rejections retain no attempt error for exhaustion.
+  A fallback binding can carry `{:steered, order, decision}`. A declined
+  missing-block recovery finishes with `ending: {:recovery_declined, reason}`.
   Range translation attaches `range_cap: pos_integer() | nil` to log failures.
   A read that never sent is reported as predispatch for a gate refusal or
   `attempt_refused`, or as a failure with `budget_effect: :release` when its
@@ -28,9 +33,9 @@ defmodule LassoCore.Engine do
 
   A dispatch reserves a send. A predispatch report or a failure with
   `%{budget_effect: :release}` in its evidence returns that reservation. A
-  sent failure with `budget_effect: :exclude` extends the allowance and keeps its send. A
-  released failure retains its category and fallback eligibility. The finish's
-  send count includes a reservation if cancellation wins the race with its report.
+  sent failure with `budget_effect: :exclude` extends the allowance up to 16
+  and keeps its send. A released failure retains its category and fallback
+  eligibility. The finish's send count includes a reservation if cancellation wins the race with its report.
 
   Signed starts supply `%{signed_send: {method, hash, audience}}` as their first
   input map. The live gate for `{:signed_send, audience}` admits only routes
@@ -551,9 +556,6 @@ defmodule LassoCore.Engine do
   defp error_priority(:log_range_limit), do: @range_priority
 
   defp error_priority(_category), do: 0
-
-  defp terminal_error(%{last_failure: {_id, :method_not_found}, method_rejected: false} = state),
-    do: choose_error(state, :no_candidate)
 
   defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
