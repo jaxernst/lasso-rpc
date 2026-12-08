@@ -679,6 +679,12 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.render_runner_error(attempt.error, ctx)
   end
 
+  # A walk every upstream rejected answers with the last rejection as the public response.
+  defp finish_held(attempt, retry, :method_rejected, ctx, fallback?) do
+    {:error, error, ctx} = finish_held(attempt, retry, :dispatch_budget_exhausted, ctx, fallback?)
+    {:error, error, RequestContext.adopt_terminal_response(ctx)}
+  end
+
   defp finish_held(attempt, retry, ending, ctx, fallback?) do
     ctx = if fallback? or ending == :winner, do: note_failure(ctx, attempt), else: ctx
 
