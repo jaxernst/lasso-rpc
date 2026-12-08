@@ -2,6 +2,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   use ExUnit.Case, async: false
   alias Lasso.BlockSync.{ClientObservation, Registry, Worker}
   alias Lasso.Core.Request.ByteBudget
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
@@ -13,6 +14,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   @behind 9_950
   @start 10_000
   @rounds 10
+  @alternate_ms 150
 
   # On a 20 ms chain the band is 20 blocks, so the round keeps the laggard 50 blocks behind
   # out of head reads. Age credit lifts its observation past the blocks the client reads,
@@ -336,7 +338,8 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     assert {_, %{count: 1, bytes: bytes}, %{reason: reason, retained?: true}} =
              Settle.event(
                releases,
-               &(&1.upstream_instance_id == instance and &1.tracked_attempt?)
+               &(&1.upstream_instance_id == instance and &1.tracked_attempt?),
+               7_000
              )
 
     assert reason in reasons
@@ -477,8 +480,221 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end)
   end
 
+  # Each ending holds no response after the reply, the alternate's included, on every ingress.
+  @tag feature: ["core-failover-10"]
+  test "a recovered block over HTTP releases every response it held" do
+    assert_alternate_released(:block, :replaced, :single)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a recovered block over a batch item releases every response it held" do
+    assert_alternate_released(:block, :replaced, :batch)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a recovered block over a WebSocket releases every response it held" do
+    assert_alternate_released(:block, :replaced, :ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a null alternate over HTTP releases every response it held" do
+    assert_alternate_released(:null, :alternate_null, :single)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a null alternate over a batch item releases every response it held" do
+    assert_alternate_released(:null, :alternate_null, :batch)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a null alternate over a WebSocket releases every response it held" do
+    assert_alternate_released(:null, :alternate_null, :ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "an unavailable alternate over HTTP releases every response it held" do
+    assert_alternate_released(:stale, :alternate_unavailable, :single)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "an unavailable alternate over a batch item releases every response it held" do
+    assert_alternate_released(:stale, :alternate_unavailable, :batch)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "an unavailable alternate over a WebSocket releases every response it held" do
+    assert_alternate_released(:stale, :alternate_unavailable, :ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a failed alternate over a WebSocket releases every response it held" do
+    assert_alternate_released(:error, :alternate_failed, :ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a failed alternate's upstream time counts toward the served null" do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
+      params = [hex(advance(tenant, head, 2)), false]
+      Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "internal error"})
+      Fleet.pace(peer, @alternate_ms)
+      meta = %{rpc_url: Tenant.credentials(tenant).rpc_url <> "?include_meta=body"}
+
+      {response, sent} =
+        Settle.closed(fn -> Rpc.call(meta, "eth_getBlockByNumber", params) end, fleets, %{
+          method: "eth_getBlockByNumber",
+          params: params
+        })
+
+      assert %{"result" => nil, "lasso_meta" => %{"upstream_latency_ms" => upstream}} =
+               response.body
+
+      assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+      assert upstream >= @alternate_ms
+    end)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a declined recovery over HTTP serves the null and releases it" do
+    assert_decline_released(:single)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a declined recovery over a batch item serves the null and releases it" do
+    assert_decline_released(:batch)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a declined recovery over a WebSocket serves the null and releases it" do
+    assert_decline_released(:ws)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "an HTTP caller that leaves during a decline releases the held null once" do
+    assert_decline_abandoned(:single)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a batch caller that leaves during a decline releases the held null once" do
+    assert_decline_abandoned(:batch)
+  end
+
+  defp assert_decline_released(ingress) do
+    with_declined_null(fn tenant, _fleet ->
+      decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+      assert %{"result" => nil} = released_read(tenant, ["0x2710", false], ingress).body
+
+      Settle.event(
+        decisions,
+        &(&1.profile == tenant.profile and &1.result == :no_fresh_evidence)
+      )
+    end)
+  end
+
+  defp assert_decline_abandoned(ingress) do
+    with_declined_null(fn tenant, fleet ->
+      with_decline_writer(tenant, :cooperative, fn ->
+        releases = Settle.listen([:lasso, :upstream_admission, :released])
+        instance = Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+        socket = tcp_read(tenant, ["0x2710", false], ingress)
+        assert_receive {:decline_writer_paused, _request}, 2_000
+        :ok = :gen_tcp.close(socket)
+        assert_held_null_released_once(releases, instance, [:caller_abandoned, :owner_down])
+      end)
+    end)
+  end
+
+  defp assert_alternate_released(alternate, decision, ingress) do
+    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, laggard)
+      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
+      height = advance(tenant, head, 2)
+      params = [hex(height), false]
+      decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
+
+      with_alternate(tenant, peer, head, alternate, fn expected_sends ->
+        {response, sent} =
+          Settle.closed(fn -> released_read(tenant, params, ingress) end, fleets, %{
+            method: "eth_getBlockByNumber",
+            params: params
+          })
+
+        assert {Enum.map(sent, & &1.fleet), number(response.body)} ==
+                 {[laggard.name | expected_sends], if(alternate == :block, do: hex(height))}
+
+        Settle.event(decisions, &(&1.profile == tenant.profile and &1.result == decision))
+      end)
+    end)
+  end
+
+  # Reads over `ingress` and waits, with the client still connected, until no upstream response
+  # stays charged.
+  defp released_read(tenant, params, ingress) do
+    baseline = UpstreamAdmission.stats().response_bytes
+    {response, close} = open_read(tenant, params, ingress)
+
+    try do
+      Settle.await(
+        "response bytes return to baseline",
+        fn ->
+          actual = UpstreamAdmission.stats().response_bytes
+
+          if actual <= baseline,
+            do: {:ok, actual},
+            else: {:error, %{baseline: baseline, actual: actual}}
+        end,
+        1_000
+      )
+
+      response
+    after
+      close.()
+    end
+  end
+
+  defp open_read(tenant, params, :ws) do
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    ref = wire.reference
+    Rpc.send!(wire, "eth_getBlockByNumber", params)
+    assert_receive {:rpc_frame, ^ref, {:text, text}}, 5_000
+    {%{status: 200, body: Jason.decode!(text)}, fn -> Rpc.close!(wire) end}
+  end
+
+  defp open_read(tenant, params, ingress),
+    do: {block_read(tenant, params, ingress), fn -> :ok end}
+
+  defp tcp_read(tenant, params, ingress) do
+    uri = URI.parse(tenant.rpc_url)
+    item = %{jsonrpc: "2.0", id: 1, method: "eth_getBlockByNumber", params: params}
+    body = Jason.encode!(if ingress == :batch, do: [item], else: item)
+    path = if uri.query, do: uri.path <> "?" <> uri.query, else: uri.path
+    {:ok, socket} = :gen_tcp.connect(String.to_charlist(uri.host), uri.port, active: false)
+
+    :ok =
+      :gen_tcp.send(socket, [
+        ["POST ", path, " HTTP/1.1\r\nHost: ", uri.host, "\r\n"],
+        ["Content-Type: application/json\r\nContent-Length: "],
+        [Integer.to_string(byte_size(body)), "\r\n\r\n", body]
+      ])
+
+    socket
+  end
+
+  defp with_alternate(_tenant, peer, _head, :block, run), do: run.([peer.name])
+
   defp with_alternate(_tenant, peer, head, :null, run) do
     alternate(peer, head, :null)
+    run.([peer.name])
+  end
+
+  defp with_alternate(_tenant, peer, _head, :error, run) do
+    Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "internal error"})
     run.([peer.name])
   end
 
@@ -494,7 +710,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     try do
       :ok =
         :meck.expect(CircuitBreaker, :activate_attempt, fn receipt, owner ->
-          if receipt.breaker_id == {instance, :http},
+          if match?({^instance, _}, receipt.breaker_id),
             do: {:error, :stale},
             else: :meck.passthrough([receipt, owner])
         end)

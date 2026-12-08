@@ -43,6 +43,29 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
     end)
   end
 
+  test "a WebSocket read of a missing block reaches its supporter ahead of known laggards" do
+    world("steer-socket", [@lagging, @lagging, @lagging, @reached], fn tenant, fleets ->
+      [first, second, third, supporter] = fleets
+      for fleet <- [first, second, third], do: missing(fleet)
+      half_open!(tenant, supporter)
+      decisions = Settle.listen(@decision)
+
+      {response, sent} =
+        Settle.closed(fn -> socket_read(tenant) end, fleets, %{
+          method: "eth_getBalance",
+          params: @params
+        })
+
+      sent = Enum.map(sent, & &1.fleet)
+      assert response["result"] == "0x10", inspect({response, sent})
+      assert length(sent) == 2
+      assert supporter.name in sent
+
+      assert {_, _, %{reason: :proposed, steered_next: false}} =
+               Settle.event(decisions, &(&1.profile == tenant.profile))
+    end)
+  end
+
   test "a slow half-open supporter leaves the deadline to a ready upstream with an unknown head" do
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
     Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, "eth_getBalance", 350))
@@ -357,6 +380,24 @@ defmodule Lasso.Harness.MissingBlockSteerTest do
 
     # Sends come back grouped by fleet, in the order the fleets are passed.
     {response, Enum.map(sends, & &1.fleet)}
+  end
+
+  defp socket_read(tenant) do
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    ref = wire.reference
+
+    try do
+      Rpc.send!(wire, "eth_getBalance", @params)
+      assert_receive {:rpc_frame, ^ref, {:text, text}}, 5_000
+      Jason.decode!(text)
+    after
+      Rpc.close!(wire)
+    end
   end
 
   defp head_polled?(fleet),

@@ -64,6 +64,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias LassoCore.{Analysis, Attempt, Budget, Ending, Request}
   alias LassoCore.Request.ErrorChoice
 
+  require LassoCore.Ending
   require LassoCore.Request.ErrorChoice
 
   # Type definitions
@@ -721,15 +722,9 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp query({:read_missing_heads, count}, %{rest: rest, ctx: ctx, attempt: attempt} = walk) do
-    {channels, tail} = steer_window(rest, ctx, count, [])
-
-    evidence =
-      Enum.with_index(channels, fn channel, index ->
-        {MissingBlock.steer_evidence(attempt.steer_head, channel), index}
-      end)
-
-    walk({:missing_heads, evidence}, Map.put(walk, :steer_window, {channels, tail}))
+  defp query({:read_missing_heads, count}, walk) do
+    {evidence, walk} = missing_heads(walk, count)
+    walk({:missing_heads, evidence}, walk)
   end
 
   defp query(:check_caller, %{guard: caller_guard} = walk),
@@ -764,7 +759,53 @@ defmodule Lasso.RPC.RequestPipeline do
     walk({:exhaustion_facts, error_facts(ctx, given)}, %{ctx: ctx, given_error: given})
   end
 
-  defp query({:recover, _height, routes}, %{attempt: attempt, ctx: ctx} = walk) do
+  defp query({:recover, _height, routes}, walk) do
+    case recover_missing(routes, walk) do
+      {:ok, walk} -> next(walk)
+      {:unavailable, walk} -> walk(:alternate_unavailable, walk)
+    end
+  end
+
+  defp query({:decline_missing, reason}, %{ctx: ctx, guard: caller_guard} = walk) do
+    :ok = NullRecovery.decision(ctx, reason)
+    walk({:missing_declined, caller_status(caller_guard)}, walk)
+  end
+
+  # A missing-block error offers the head window of the next candidates for steering.
+  @doc false
+  def missing_steer(
+        %{ctx: ctx} = walk,
+        :fallback,
+        {:steer, method},
+        %{
+          ending: Ending.response(kind: :application_error),
+          error: {:typed, :block_not_available, _, _}
+        }
+      ) do
+    if RequestContext.execution_safety(ctx) == :replay_safe and
+         RequestContext.remaining_dispatches(ctx) > 0 do
+      {heads, walk} = missing_heads(walk, 8)
+      {%{head_window: {method, heads}}, walk}
+    else
+      {%{}, walk}
+    end
+  end
+
+  def missing_steer(walk, _kind, _recovery, _observed), do: {%{}, walk}
+
+  defp missing_heads(%{rest: rest, ctx: ctx, attempt: attempt} = walk, count) do
+    {channels, tail} = steer_window(rest, ctx, count, [])
+
+    evidence =
+      Enum.with_index(channels, fn channel, index ->
+        {MissingBlock.steer_evidence(attempt.steer_head, channel), index}
+      end)
+
+    {evidence, Map.put(walk, :steer_window, {channels, tail})}
+  end
+
+  @doc false
+  def recover_missing(routes, %{attempt: attempt, ctx: ctx} = walk) do
     %{
       outcome: %{fact: fact},
       decision: {:ok, result},
@@ -786,16 +827,11 @@ defmodule Lasso.RPC.RequestPipeline do
     case alternate(cursor, ctx, MapSet.new(routes)) do
       {%Channel{} = alternate, _rest, ctx} ->
         :ok = NullRecovery.decision(ctx, :proposed)
-        next(%{walk | ctx: ctx, source: {alternate, []}, passed_over: []})
+        {:ok, %{walk | ctx: ctx, source: {alternate, []}, passed_over: []}}
 
       {nil, _rest, ctx} ->
-        walk(:alternate_unavailable, %{walk | ctx: ctx})
+        {:unavailable, %{walk | ctx: ctx}}
     end
-  end
-
-  defp query({:decline_missing, reason}, %{ctx: ctx, guard: caller_guard} = walk) do
-    :ok = NullRecovery.decision(ctx, reason)
-    walk({:missing_declined, caller_status(caller_guard)}, walk)
   end
 
   @compile {:inline, finish: 2}
@@ -1547,7 +1583,13 @@ defmodule Lasso.RPC.RequestPipeline do
   defp answer_shape({:ok, %Success{result_shape: shape}}), do: {:success, shape}
   defp answer_shape(_decision), do: :other
 
-  defp check_numeric_missing(%{attempt: attempt, channel: channel, ctx: ctx} = walk, head_policy) do
+  defp check_numeric_missing(walk, head_policy) do
+    {recovery, walk} = numeric_missing(walk)
+    walk({:settled, head_policy, recovery}, walk)
+  end
+
+  @doc false
+  def numeric_missing(%{attempt: attempt, channel: channel, ctx: ctx} = walk) do
     %{outcome: outcome} = attempt
 
     head =
@@ -1564,7 +1606,7 @@ defmodule Lasso.RPC.RequestPipeline do
         _other -> walk
       end
 
-    walk({:settled, head_policy, recovery}, walk)
+    {recovery, walk}
   end
 
   defp recovery_evidence(
