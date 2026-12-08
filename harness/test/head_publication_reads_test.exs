@@ -4,10 +4,12 @@ defmodule Lasso.Harness.HeadPublicationReadsTest do
   alias Lasso.BlockPublication.{Block, Gate, Publication}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Quantity
+  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @height 10_000
+  @large_bytes 800_000
   @clients [:http, :ws, :batch]
   @head_methods ~w(eth_blockNumber eth_getBlockByNumber eth_getBlockByHash)
 
@@ -91,6 +93,58 @@ defmodule Lasso.Harness.HeadPublicationReadsTest do
         assert sends(fleets, cursors) == ["lease-first"]
       end)
     end
+  end
+
+  @tag feature: ["core-head-policy-1"]
+  test "stale answers on the last routes at the dispatch limit end as candidate exhaustion" do
+    names = ["lease-first", "lease-middle", "lease-last"]
+
+    world([chain: %{"head_policy" => "local"}], names, fn tenant, fleets ->
+      Enum.each(fleets, &Fleet.script(&1, "eth_getBlockByNumber", [], header(:stale)))
+      cursors = cursors(fleets)
+      requests = Settle.listen([:lasso, :rpc, :request, :terminal])
+
+      assert %{"error" => %{"code" => -32_001}} = reply(tenant, :http)
+      {_, _, request} = Settle.event(requests, &(&1.profile == tenant.profile))
+      Settle.unlisten(requests)
+
+      assert {request.exhaustion_cause, sends(fleets, cursors)} == {:providers_exhausted, names}
+    end)
+  end
+
+  @tag feature: ["core-failover-10"]
+  test "a rejected stale body is dropped before the retry completes" do
+    world([chain: %{"head_policy" => "local"}], fn tenant, [first, last] ->
+      Fleet.script(first, "eth_getBlockByNumber", [], large_stale())
+      Fleet.script(last, "eth_getBlockByNumber", [{:hold, :retry}])
+      baseline = UpstreamAdmission.stats().response_bytes
+      last_pid = last.pid
+      opts = %RequestOptions{profile: tenant.profile, strategy: :priority, timeout_ms: 10_000}
+
+      task =
+        Task.async(fn ->
+          RequestPipeline.execute_via_channels(
+            31_337,
+            "eth_getBlockByNumber",
+            ["latest", true],
+            opts
+          )
+        end)
+
+      try do
+        assert_receive {:fleet, ^last_pid, %{action: {:hold, :retry}}}, 5_000
+        assert UpstreamAdmission.stats().response_bytes == baseline
+        assert :erlang.garbage_collect(task.pid)
+        assert {:binary, binaries} = Process.info(task.pid, :binary)
+        refute Enum.any?(binaries, fn {_, size, _} -> size >= @large_bytes end)
+
+        Fleet.release(last, :retry, header(:fresh))
+        assert {:ok, response, _ctx} = Task.await(task)
+        assert :ok = Response.Capacity.release(response, :test_consumed)
+      after
+        Task.shutdown(task, :brutal_kill)
+      end
+    end)
   end
 
   # Sends eth_blockNumber, runs `during` while it is in flight, and returns its reply once the
@@ -180,6 +234,12 @@ defmodule Lasso.Harness.HeadPublicationReadsTest do
      }}
   end
 
+  defp large_stale do
+    {:answer, block} = header(:stale)
+    input = "0x" <> String.duplicate("ab", div(@large_bytes, 2))
+    {:answer, %{block | "transactions" => [%{"hash" => hash(1), "input" => input}]}}
+  end
+
   defp publish(tenant, height) do
     node = Lasso.Cluster.Topology.self_node_id()
     now = System.system_time(:second)
@@ -228,8 +288,8 @@ defmodule Lasso.Harness.HeadPublicationReadsTest do
     end
   end
 
-  defp world(opts, scenario) do
-    fleets = [Fleet.start!(self(), "lease-first"), Fleet.start!(self(), "lease-last")]
+  defp world(opts, names \\ ["lease-first", "lease-last"], scenario) do
+    fleets = Enum.map(names, &Fleet.start!(self(), &1))
 
     try do
       tenant = Tenant.open!(fleets, opts)

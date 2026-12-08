@@ -48,16 +48,13 @@ defmodule Lasso.RPC.RequestRunner do
           closed -> Shell.finish({:stop, closed}, %{walk | ctx: ctx})
         end
 
-      {:error, closed, ctx} when closed in [:caller_abandoned, :deadline_exhausted] ->
+      {tag, closed, ctx}
+      when tag in [:route, :prepared, :admitted, :error] and
+             closed in [:caller_abandoned, :deadline_exhausted] ->
         Shell.finish({:stop, closed}, %{walk | ctx: ctx})
 
       {:error, error, ctx} ->
         Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
-
-      {tag, closed, ctx}
-      when tag in [:route, :prepared, :admitted] and
-             closed in [:caller_abandoned, :deadline_exhausted] ->
-        Shell.finish({:stop, closed}, %{walk | ctx: ctx})
     end
   end
 
@@ -161,12 +158,7 @@ defmodule Lasso.RPC.RequestRunner do
         end
 
       {nil, _, ctx, ending} ->
-        ctx =
-          if ending == :stale,
-            do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed),
-            else: ctx
-
-        state = %{state | walk: %{walk | ctx: ctx}}
+        state = %{state | walk: %{walk | ctx: popped_none(ctx, ending)}}
         retry = if walk.passed_over == [], do: nil, else: :passed_over
         refuse(state, id, binding, :no_candidate, retry)
     end
@@ -184,6 +176,11 @@ defmodule Lasso.RPC.RequestRunner do
         result
     end
   end
+
+  defp popped_none(ctx, :stale),
+    do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed)
+
+  defp popped_none(ctx, :done), do: ctx
 
   defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
@@ -346,7 +343,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp rejected(state, id, observed, report) do
     walk = Shell.effect({:release_answer, :attempt, :head_policy_rejected}, state.walk)
     {_, error} = walk.attempt.decision
-    attempt = Map.merge(walk.attempt, %{error: error, kind: :head_rejected})
+    attempt = %{walk.attempt | outcome: %{walk.attempt.outcome | result: nil}}
+    attempt = Map.merge(attempt, %{error: error, kind: :head_rejected})
 
     {walk, disposition, summary} =
       if report.disposition == :retry do
@@ -512,7 +510,10 @@ defmodule Lasso.RPC.RequestRunner do
         do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)),
         else: walk.ctx
 
-    finish_held(Map.fetch!(attempts, id), retry, ending, ctx, fallback == id)
+    attempt = Map.fetch!(attempts, id)
+    last? = id == Enum.max(Map.keys(attempts))
+    {ending, ctx} = cap_ending(attempt, ending, last?, %{walk | ctx: ctx})
+    finish_held(attempt, retry, ending, ctx, fallback == id)
   end
 
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
@@ -614,6 +615,16 @@ defmodule Lasso.RPC.RequestRunner do
 
     Shell.render_held(attempt, retry, ctx, fallback? and ending != :dispatch_budget_exhausted)
   end
+
+  # A stale last send at the cap ends as candidate exhaustion when its retry would pop nothing.
+  defp cap_ending(%{kind: :head_rejected}, :dispatch_budget_exhausted = ending, true, walk) do
+    case pop(walk.source, walk.ctx) do
+      {nil, _, ctx, popped} -> {:no_candidate, popped_none(ctx, popped)}
+      _candidate -> {ending, walk.ctx}
+    end
+  end
+
+  defp cap_ending(_attempt, ending, _last?, walk), do: {ending, walk.ctx}
 
   # A mixed method-not-found ends as candidate exhaustion, with no upstream response served.
   defp served_fact(ctx) do
