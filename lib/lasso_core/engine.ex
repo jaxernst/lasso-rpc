@@ -17,7 +17,9 @@ defmodule LassoCore.Engine do
   with the original retry flag when candidates run out and with retries disabled
   at the send cap. Untyped rejections retain no attempt error for exhaustion.
   A fallback binding can carry `{:steered, order, decision}`. A declined
-  missing-block recovery finishes with `ending: {:recovery_declined, reason}`.
+  missing-block recovery finishes with `ending: {:recovery_declined, reason}`. A read
+  whose every sent attempt answered method-not-found ends at the send cap with
+  `ending: :method_rejected`.
   Range translation attaches `range_cap: pos_integer() | nil` to log failures.
   A read that never sent is reported as predispatch for a gate refusal or
   `attempt_refused`, or as a failure with `budget_effect: :release` when its
@@ -639,9 +641,12 @@ defmodule LassoCore.Engine do
     end
   end
 
-  defp finish(%{pending: pending, sends: sends} = state, reply, reason) do
+  defp finish(%{pending: pending, sends: sends, method_rejected: rejected} = state, reply, reason) do
     {cancel, ending} =
       case {reason, reply} do
+        {{:settled, :dispatch_budget_exhausted}, {:held, _, _}} when rejected == true ->
+          {:winner, :method_rejected}
+
         {{:settled, _}, {:local, {:upstream_request_budget_exhausted, _}}} ->
           {:winner, :upstream_request_budget_exhausted}
 

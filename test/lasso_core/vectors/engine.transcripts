@@ -425,3 +425,17 @@
    [{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{failure,b,method_not_found,terminal,#{}}},
    [{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
+
+{method_rejected_at_send_cap, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,method_not_found,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
+  {30,{result,3,{failure,c,method_not_found,fallback,#{}}},
+   [{finish,#{v => 1, ending => method_rejected, reply => {held,3,not_retriable}, sends => 3}}]}]}.
+
+{method_rejected_before_send_cap, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,method_not_found,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
+  {30,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},
+   [{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
