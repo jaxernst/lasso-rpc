@@ -13,6 +13,9 @@ defmodule LassoCore.Engine do
 
   A read result can carry a stale rejection, a missing-block answer with recovery
   evidence, or a failure with fallback eligibility and attached evidence.
+  A read that never sent is reported as predispatch for a gate refusal or
+  `attempt_refused`, or as a failure with `budget_effect: :release` when its
+  error is the answer.
   A `{:next, action}` binding applies a cursor action before the runner pops the
   next candidate. An empty cursor reports `:passed_over` when it has deferred
   candidates available. The runner retains response bodies by attempt ID.

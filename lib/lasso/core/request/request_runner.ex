@@ -261,7 +261,8 @@ defmodule Lasso.RPC.RequestRunner do
     route = observed.route
 
     cond do
-      Ending.authoritative_not_dispatched?(observed.ending) ->
+      Ending.authoritative_not_dispatched?(observed.ending) and
+          not match?(Ending.deadline(), observed.ending) ->
         state = release(state)
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | ledger: state.walk.ctx.ledger}}}
@@ -296,13 +297,17 @@ defmodule Lasso.RPC.RequestRunner do
         kind = failure_kind(walk.ctx, observed)
         attempt = Map.merge(walk.attempt, %{error: error, kind: kind})
 
-        state =
-          record(state, observed, %{
-            outcome: :error,
-            category: error.category,
-            code: error.code,
-            exhaustion_category: error.category
-          })
+        {state, evidence} =
+          if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
+            {release(state), %{budget_effect: :release}}
+          else
+            {record(state, observed, %{
+               outcome: :error,
+               category: error.category,
+               code: error.code,
+               exhaustion_category: error.category
+             }), %{}}
+          end
 
         rest = Shell.fall_back(:source, Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx}))
 
@@ -313,7 +318,7 @@ defmodule Lasso.RPC.RequestRunner do
             walk: %{state.walk | source: rest, passed_over: []}
         }
 
-        report_failure(state, id, route, attempt)
+        report_failure(state, id, route, attempt, evidence)
     end
   end
 
@@ -334,7 +339,7 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp report_failure(%{walk: walk} = state, id, route, %{kind: :guarded} = attempt) do
+  defp report_failure(%{walk: walk} = state, id, route, %{kind: :guarded} = attempt, evidence) do
     ctx =
       walk.ctx
       |> note_failure(attempt)
@@ -345,7 +350,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     event =
       case openness do
-        :render -> {:result, id, {:failure, route, attempt.error.category, :terminal, %{}}}
+        :render -> {:result, id, {:failure, route, attempt.error.category, :terminal, evidence}}
         {:close, :caller_abandoned} -> {:abort, :caller_gone}
         {:close, :deadline_exhausted} -> :timeout
       end
@@ -353,8 +358,12 @@ defmodule Lasso.RPC.RequestRunner do
     step(state, event)
   end
 
-  defp report_failure(state, id, route, attempt),
-    do: step(state, {:result, id, {:failure, route, attempt.error.category, attempt.kind, %{}}})
+  defp report_failure(state, id, route, attempt, evidence),
+    do:
+      step(
+        state,
+        {:result, id, {:failure, route, attempt.error.category, attempt.kind, evidence}}
+      )
 
   defp record(%{walk: walk} = state, observed, attempt),
     do: %{state | walk: %{walk | ctx: RequestContext.runner_attempt(walk.ctx, observed, attempt)}}
