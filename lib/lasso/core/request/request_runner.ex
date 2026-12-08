@@ -10,8 +10,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   def plain?(ctx) do
     RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and
-      is_nil(MissingBlock.height(ctx)) and
-      not Admission.protectable?(ctx)
+      is_nil(MissingBlock.height(ctx))
   end
 
   def run(%{ctx: ctx, guard: guard} = walk) do
@@ -23,6 +22,7 @@ defmodule Lasso.RPC.RequestRunner do
          {:prepared, :ok, _} <- {:prepared, Shell.caller_and_deadline(ctx, guard), ctx},
          {:pin, :ok, _} <- {:pin, Shell.provider_override(ctx.opts, ctx), ctx},
          {:declared, :serves, _} <- {:declared, Shell.declared_refusal(ctx, ctx.opts), ctx},
+         {:continue, ctx} <- Admission.choose(ctx, guard),
          {:admitted, :ok, _} <- {:admitted, Shell.caller_and_deadline(ctx, guard), ctx} do
       {selected, walk} =
         Shell.select_channels(Shell.build_channel_source(ctx.opts), %{walk | ctx: ctx})
@@ -40,6 +40,18 @@ defmodule Lasso.RPC.RequestRunner do
 
       {:declared, {_refusal, error}, ctx} ->
         ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
+        Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
+
+      {:ok, result, ctx} ->
+        case Shell.caller_and_deadline(ctx, guard) do
+          :ok -> Shell.finish(:serve_local, %{walk | ctx: ctx, local: result})
+          closed -> Shell.finish({:stop, closed}, %{walk | ctx: ctx})
+        end
+
+      {:error, closed, ctx} when closed in [:caller_abandoned, :deadline_exhausted] ->
+        Shell.finish({:stop, closed}, %{walk | ctx: ctx})
+
+      {:error, error, ctx} ->
         Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
 
       {tag, closed, ctx}
@@ -256,7 +268,9 @@ defmodule Lasso.RPC.RequestRunner do
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     credential =
-      if report.disposition == :ok, do: :credential_answered, else: :no_credential_answer
+      if match?(Ending.response(kind: :success), observed.ending),
+        do: :credential_answered,
+        else: :no_credential_answer
 
     walk = Shell.commit_attempt(%{walk | ctx: ctx}, credential)
     result(%{state | walk: walk}, id, binding, observed, report)
@@ -288,6 +302,9 @@ defmodule Lasso.RPC.RequestRunner do
             refuse(state, id, binding, {:route, {:attempt_refused, :unsent}})
         end
 
+      report.disposition in [:retry, :error] ->
+        rejected(state, id, observed, report)
+
       report.disposition == :ok ->
         state = record(state, observed, %{outcome: :success, category: nil, code: nil})
 
@@ -318,6 +335,32 @@ defmodule Lasso.RPC.RequestRunner do
 
         report_failure(state, id, route, attempt, Map.merge(evidence, translation))
     end
+  end
+
+  # A stale head retries with its typed error held for exhaustion; a publication refusal stops.
+  defp rejected(state, id, observed, report) do
+    walk = Shell.effect({:release_answer, :attempt, :head_policy_rejected}, state.walk)
+    {_, error} = walk.attempt.decision
+    attempt = Map.merge(walk.attempt, %{error: error, kind: :head_rejected})
+
+    {walk, disposition, summary} =
+      if report.disposition == :retry do
+        {_, ctx} = Shell.policy_rejected(walk)
+        ctx = %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+        {category, code} = Request.attempt_error_summary(report.rejection)
+
+        {%{walk | ctx: ctx, source: walk.rest, passed_over: []}, :retry,
+         %{outcome: :error, category: category, code: code, exhaustion_category: category}}
+      else
+        {walk, :stop, %{outcome: :success, category: nil, code: nil}}
+      end
+
+    state = %{state | walk: walk, attempts: Map.put(state.attempts, id, attempt)}
+
+    step(
+      record(state, observed, summary),
+      {:result, id, {:rejected_stale, observed.route, {:typed, disposition}}}
+    )
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
@@ -517,7 +560,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     {reason, fact} =
       case ending do
-        :fallback_exhausted -> {:providers_exhausted, ctx.terminal_attempt_fact}
+        :fallback_exhausted -> {:providers_exhausted, served_fact(ctx)}
         :no_candidate -> {:providers_exhausted, nil}
         :deadline -> {:deadline_exhausted, nil}
         {:request, reason} -> {reason, nil}
@@ -531,6 +574,24 @@ defmodule Lasso.RPC.RequestRunner do
       |> Shell.record_public_response_attempt(fact)
 
     Shell.render_runner_error(attempt.error, ctx)
+  end
+
+  defp finish_held(%{kind: :head_rejected, error: error}, retry, ending, ctx, _) do
+    ctx =
+      case ending do
+        :winner ->
+          ctx
+
+        :dispatch_budget_exhausted ->
+          RequestContext.put_terminal_reason(ctx, ending)
+
+        _exhausted ->
+          {ctx, _} = Shell.prepare_exhaustion(:candidates, %{ctx: ctx})
+          cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
+          RequestContext.put_terminal_reason(ctx, cause)
+      end
+
+    Shell.finish(:return_local_error, %{ctx: ctx, local: Shell.retry_flag(error, retry)})
   end
 
   defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, ctx, false) do
@@ -547,6 +608,14 @@ defmodule Lasso.RPC.RequestRunner do
         else: ctx
 
     Shell.render_held(attempt, retry, ctx, fallback? and ending != :dispatch_budget_exhausted)
+  end
+
+  # A mixed method-not-found ends as candidate exhaustion, with no upstream response served.
+  defp served_fact(ctx) do
+    case List.last(RequestContext.attempted_channels(ctx)) do
+      %{category: :method_not_found} -> nil
+      _ -> ctx.terminal_attempt_fact
+    end
   end
 
   defp bounded(reason, ctx) do

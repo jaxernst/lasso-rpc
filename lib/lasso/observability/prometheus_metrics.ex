@@ -78,7 +78,9 @@ defmodule Lasso.Observability.PrometheusMetrics do
     {"lasso_stream_memory_bytes", :gauge, "Combined stream reservations and configured limit"},
     {"lasso_stream_budget_rejections_total", :counter, "Continuity admission rejections"},
     {"lasso_credential_health_events_total", :counter,
-     "Managed upstream credential health transitions"}
+     "Managed upstream credential health transitions"},
+    {"lasso_rpc_runner_send_mismatch_total", :counter,
+     "Requests whose Engine send count differed from the dispatch ledger"}
   ]
   @events [
     [:lasso, :rpc, :request, :terminal],
@@ -107,7 +109,8 @@ defmodule Lasso.Observability.PrometheusMetrics do
     [:lasso, :stream, :continuity_budget, :rejected],
     [:lasso, :stream, :ingress, :snapshot],
     [:lasso, :stream, :memory, :snapshot],
-    [:lasso, :provider, :credential_health]
+    [:lasso, :provider, :credential_health],
+    [:lasso, :rpc, :runner_send_mismatch]
   ]
 
   @doc "Telemetry events the exporter observes."
@@ -285,6 +288,9 @@ defmodule Lasso.Observability.PrometheusMetrics do
       status: enum(meta[:status])
     )
   end
+
+  defp observe([:lasso, :rpc, :runner_send_mismatch], _ms, meta),
+    do: counter("lasso_rpc_runner_send_mismatch_total", method: method(meta[:method]))
 
   defp observe(_event, _ms, _meta), do: :ok
 

@@ -1716,7 +1716,8 @@ defmodule Lasso.RPC.RequestPipeline do
   defp follow_attempt(:owner_error, :terminal, %{attempt: attempt, ctx: ctx}),
     do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
 
-  defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
+  @doc false
+  def policy_rejected(%{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:retry, error}} = attempt
 
     {error,
