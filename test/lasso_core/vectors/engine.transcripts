@@ -439,36 +439,47 @@
   {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
   {30,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},
    [{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
-{captured_send_no_candidate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_no_candidate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,relay,quota,fallback,#{budget_effect => exclude}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {11,{result,2,{predispatch,{next,{fallback,[]}},{quota,public},nil}},[{dispatch,3,retry,next,request,100}]},
   {12,{result,3,{predispatch,next,no_candidate,nil}},[{finish,#{v => 1, ending => no_candidate, reply => {held,1,as_is}, sends => 1}}]}]}.
-{uncaptured_send_no_candidate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => false}, 100,
+{uncaptured_send_no_candidate, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,relay,quota,fallback,#{budget_effect => exclude}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {11,{result,2,{predispatch,{next,{fallback,[]}},{quota,public},nil}},[{dispatch,3,retry,next,request,100}]},
   {12,{result,3,{predispatch,next,no_candidate,nil}},[{finish,#{v => 1, ending => no_candidate, reply => {local,upstream_attempts_exhausted}, sends => 1}}]}]}.
-{captured_send_fallback_exhausted, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_fallback_exhausted, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,invalid_params,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{failure,b,quota,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
   {21,{result,3,{predispatch,{next,{fallback,[]}},no_candidate,nil}},[{finish,#{v => 1, ending => fallback_exhausted, reply => {held,2,as_is}, sends => 2}}]}]}.
-{captured_send_cap, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_cap, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,quota,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{failure,b,ambiguous,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
   {30,{result,3,{failure,c,quota,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,as_is}, sends => 3}}]}]}.
-{captured_send_never_dispatched, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_never_dispatched, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {1,{result,1,{predispatch,next,no_candidate,nil}},[{finish,#{v => 1, ending => no_candidate, reply => {local,admission_unavailable}, sends => 0}}]}]}.
-{captured_send_mixed_method_rejection, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_mixed_method_rejection, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,quota,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
   {30,{result,3,{failure,c,method_not_found,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {local,upstream_attempts_exhausted}, sends => 3}}]}]}.
-{captured_send_method_rejections, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, keep_dispatched_error => true}, 100,
+{captured_send_method_rejections, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => captured_broadcast}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,method_not_found,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
   {30,{result,3,{failure,c,method_not_found,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,as_is}, sends => 3}}]}]}.
+{uncaptured_send_cap_route_left, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => broadcast}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,quota,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,ambiguous,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
+  {30,{result,3,{failure,c,quota,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,3,as_is}, sends => 3}}]}]}.
+{uncaptured_send_cap_no_route_left, #{max_sends => 3, hedge_after_us => none, settle => first_accepted, dispatched_error => broadcast}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,quota,fallback,#{budget_effect => exclude}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,ambiguous,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
+  {30,{result,3,{failure,c,ambiguous,fallback,#{}}},[{dispatch,4,retry,{next,{fallback,[]}},request,100}]},
+  {40,{result,4,{failure,d,ambiguous,fallback,#{}}},[{finish,#{v => 1, ending => dispatch_budget_exhausted, reply => {held,4,as_is}, sends => 4}}]}]}.

@@ -28,9 +28,10 @@ defmodule LassoCore.Engine do
   next candidate. An empty cursor reports `:passed_over` when it has deferred
   candidates available. The runner retains response bodies by attempt ID.
 
-  A policy with `keep_dispatched_error: true` marks a raw-transaction broadcast on
-  a captured route. When candidates or sends run out, it answers with its last
-  dispatched error as it is, unless a mixed method rejection decides.
+  A policy's `dispatched_error` sets how exhaustion answers the last dispatched
+  error. `:replay_safe`, the default, clears its retry flag at the send cap;
+  `:broadcast` keeps the upstream's flag there; `:captured_broadcast` also answers
+  with it when candidates run out, unless a mixed method rejection decides.
 
   Error replies retain their attempt ID and the retry policy for rendering. The
   runner renders the chosen error from that attempt's original code and data.
@@ -75,7 +76,7 @@ defmodule LassoCore.Engine do
   def result_evidence, do: @result_evidence
 
   @type policy :: %{
-          optional(:keep_dispatched_error) => boolean(),
+          optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
           max_sends: non_neg_integer(),
           hedge_after_us: non_neg_integer() | :none,
           settle: :first_accepted
@@ -88,7 +89,7 @@ defmodule LassoCore.Engine do
       ) do
     %{
       phase: :new,
-      keep_dispatched_error: Map.get(policy, :keep_dispatched_error, false),
+      dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
       deadline_us: deadline_us,
       max_sends: max_sends,
       hedge_after_us: hedge_after_us,
@@ -572,14 +573,22 @@ defmodule LassoCore.Engine do
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
 
-  defp choose_error(%{keep_dispatched_error: true, last_failure: {id, category}} = state, reason)
+  defp choose_error(%{dispatched_error: :captured_broadcast} = state, reason)
        when reason in [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted] do
     case state do
-      %{method_rejected: rejected} when category != :method_not_found or rejected == true ->
+      %{last_failure: {id, category}, method_rejected: rejected}
+      when category != :method_not_found or rejected == true ->
         {:held, id, :as_is}
 
       _mixed ->
-        choose_error(%{state | keep_dispatched_error: false}, :no_candidate)
+        choose_error(%{state | dispatched_error: :broadcast}, :no_candidate)
+    end
+  end
+
+  defp choose_error(%{dispatched_error: :broadcast} = state, :dispatch_budget_exhausted) do
+    case choose_error(%{state | dispatched_error: :replay_safe}, :dispatch_budget_exhausted) do
+      {:held, id, :not_retriable} -> {:held, id, :as_is}
+      reply -> reply
     end
   end
 

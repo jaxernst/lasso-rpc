@@ -241,6 +241,7 @@ defmodule LassoCore.SecondShellTest do
 
   test "the Engine agrees with the legacy walk on covered actions" do
     {covered, excluded, groups, endings} = differential(1..@read_walks, &fleet/1, :plain?)
+    assert groups == %{}
 
     IO.puts("Engine differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
     IO.inspect(Enum.sort(excluded), label: "First uncovered action")
@@ -253,13 +254,17 @@ defmodule LassoCore.SecondShellTest do
   test "captured and uncaptured raw sends agree with the legacy walk" do
     {covered, excluded, groups, endings} = differential(1..@send_walks, &send_fleet/1, :captured?)
 
+    # An uncaptured send that spends its cap with a route left keeps the upstream's retry flag,
+    # which legacy cleared. The flag then depends on the upstream, not on a spare route.
+    assert groups == %{send_cap_keeps_upstream_retry: 10}
+
     reached = [
       {true, {:held, :no_candidate, :as_is, false}},
       {true, {:held, :fallback_exhausted, :as_is, false}},
       {true, {:held, :dispatch_budget_exhausted, :as_is, false}},
       {true, :admission_unavailable},
       {false, :upstream_attempts_exhausted},
-      {false, {:held, :dispatch_budget_exhausted, :not_retriable, false}}
+      {false, {:held, :dispatch_budget_exhausted, :as_is, false}}
     ]
 
     assert Enum.all?(reached, &(Map.get(endings, &1, 0) > 0)), inspect(endings)
@@ -280,8 +285,7 @@ defmodule LassoCore.SecondShellTest do
           legacy = walk(fleet, options)
 
           case {legacy.late_answer?,
-                uncovered_send(legacy) ||
-                  Enum.find(Enum.reverse(legacy.performed), &engine_exclusion?/1)} do
+                Enum.find(Enum.reverse(legacy.performed), &engine_exclusion?/1)} do
             {true, _} ->
               {covered, Map.update(excluded, :late_past_attempt_deadline, 1, &(&1 + 1)), accepted,
                pending, endings}
@@ -319,10 +323,7 @@ defmodule LassoCore.SecondShellTest do
     assert covered + total + length(caller_departures) == Enum.count(seeds)
     assert caller_departures == []
 
-    groups = Enum.frequencies(differences)
-    assert groups == %{}
-
-    {covered, excluded, groups, endings}
+    {covered, excluded, Enum.frequencies(differences), endings}
   end
 
   defp differential_ending(engine) do
@@ -619,20 +620,6 @@ defmodule LassoCore.SecondShellTest do
   defp tx_route(id),
     do: %{profile: "p", provider_id: id, instance_id: id, transport: :http, route_generation: 1}
 
-  # Legacy answers an uncaptured send that spent its cap on every route with the last error as
-  # it is. The Engine stops at the cap before it finds no route left and clears the retry flag.
-  defp uncovered_send(%{
-         method: @signed_method,
-         captured?: false,
-         performed: [:fallback_failed | _],
-         sends: sends,
-         request: %{budget: %{dispatch_limit: limit}}
-       })
-       when length(sends) == limit,
-       do: :uncaptured_send_cap_without_route
-
-  defp uncovered_send(_legacy), do: nil
-
   defp engine_exclusion?({:exhausted, initial, profile, choice, _}),
     do: Enum.any?([initial, profile, choice], &translated_error?/1)
 
@@ -652,7 +639,7 @@ defmodule LassoCore.SecondShellTest do
       max_sends: budget.dispatch_limit,
       hedge_after_us: :none,
       settle: :first_accepted,
-      keep_dispatched_error: Keyword.get(options, :captured?, false)
+      dispatched_error: dispatched_error(method, Keyword.get(options, :captured?, false))
     }
 
     head = fleet_head(fleet)
@@ -691,6 +678,10 @@ defmodule LassoCore.SecondShellTest do
       candidate_limit: Budget.max_candidate_admissions()
     )
   end
+
+  defp dispatched_error(@signed_method, true), do: :captured_broadcast
+  defp dispatched_error(@signed_method, false), do: :broadcast
+  defp dispatched_error(_method, _captured?), do: :replay_safe
 
   defp engine_gate(%{breaker: {:rejected, _}}), do: {:blocked, {:route, :walk_on}}
   defp engine_gate(%{identity: :rejected}), do: {:blocked, {:route, :walk_on}}
@@ -823,17 +814,19 @@ defmodule LassoCore.SecondShellTest do
                 _ -> {:error, category}
               end
 
-            assert retriable?(answer, retry) == legacy.retry,
-                   inspect({seed, legacy_reply, finish})
+            cond do
+              retriable?(answer, retry) == legacy.retry -> differences
+              send_cap_departure?(legacy, retry) -> [:send_cap_keeps_upstream_retry | differences]
+              true -> flunk(inspect({seed, legacy_reply, finish}))
+            end
 
           {{:held, _, retry}, {:policy_error, _}} ->
             assert retry == :as_is == legacy.retry
+            differences
 
           _ ->
-            :ok
+            differences
         end
-
-        differences
 
       true ->
         pair = {reply_reason(legacy_reply), reply_reason(engine_reply)}
@@ -842,6 +835,17 @@ defmodule LassoCore.SecondShellTest do
         [pair | differences]
     end
   end
+
+  # Legacy cleared the flag of a send that spent its cap with a route left; the Engine keeps
+  # the upstream's own flag.
+  defp send_cap_departure?(%{method: @signed_method, retry: false} = legacy, :as_is),
+    do:
+      match?(
+        [{:exhausted, {:held, :last_attempt, :not_retriable}, _, {:held, :given, _}, _} | _],
+        legacy.performed
+      )
+
+  defp send_cap_departure?(_legacy, _retry), do: false
 
   defp legacy_reply(%{answer: {:error, route}, range_error: {_, %{channel: route}}}),
     do: {:error, route, :log_range_limit}
