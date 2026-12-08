@@ -1,0 +1,472 @@
+defmodule Lasso.RPC.RequestRunner do
+  @moduledoc false
+  require LassoCore.Ending
+
+  alias Lasso.BlockPublication.Admission
+  alias Lasso.RPC.{Channel, MissingBlock, RequestContext, StaleHedge}
+  alias Lasso.RPC.RequestPipeline, as: Shell
+  alias LassoCore.{Analysis, Budget, Ending, Engine, MethodKind, Request}
+
+  def plain?(ctx) do
+    RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and is_nil(ctx.head_policy) and
+      is_nil(MissingBlock.height(ctx)) and not RequestContext.log_read?(ctx) and
+      Analysis.selector_class(ctx.method, ctx.block_facts) not in [:number, :hash, :range] and
+      not Admission.protectable?(ctx)
+  end
+
+  def run(%{ctx: ctx, guard: guard} = walk) do
+    with false <- MethodKind.disallowed?(ctx.method),
+         ctx = Shell.capture_routing(ctx),
+         {:route, :ok, _} <- {:route, Shell.caller_and_deadline(ctx, guard), ctx},
+         {:payload, {:ok, prepared}, _} <- {:payload, Shell.prepare_request(ctx), ctx},
+         ctx = RequestContext.set_prepared_request(ctx, prepared),
+         {:prepared, :ok, _} <- {:prepared, Shell.caller_and_deadline(ctx, guard), ctx},
+         {:pin, :ok, _} <- {:pin, Shell.provider_override(ctx.opts, ctx), ctx},
+         {:declared, :serves, _} <- {:declared, Shell.declared_refusal(ctx, ctx.opts), ctx},
+         {:admitted, :ok, _} <- {:admitted, Shell.caller_and_deadline(ctx, guard), ctx} do
+      {selected, walk} =
+        Shell.select_channels(Shell.build_channel_source(ctx.opts), %{walk | ctx: ctx})
+
+      selected(selected, walk)
+    else
+      true ->
+        Shell.finish(:refuse_method, walk)
+
+      {:payload, {:error, reason}, ctx} ->
+        Shell.finish(:refuse_payload, %{walk | ctx: ctx, local: reason})
+
+      {:pin, :missing, ctx} ->
+        Shell.finish({:refuse_pin, Shell.pin_refusal_for(ctx)}, %{walk | ctx: ctx})
+
+      {:declared, {_refusal, error}, ctx} ->
+        ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
+        Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
+
+      {tag, closed, ctx}
+      when tag in [:route, :prepared, :admitted] and
+             closed in [:caller_abandoned, :deadline_exhausted] ->
+        Shell.finish({:stop, closed}, %{walk | ctx: ctx})
+    end
+  end
+
+  defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
+    ctx = RequestContext.mark_upstream_start(%{ctx | ledger: ctx.request})
+
+    policy = %{
+      max_sends: ctx.ledger.budget.dispatch_limit,
+      hedge_after_us: :none,
+      settle: :first_accepted
+    }
+
+    engine = Engine.new(policy, %{deadline_us: RequestContext.deadline_us(ctx)})
+
+    state = %{
+      walk: %{walk | ctx: ctx},
+      engine: engine,
+      attempts: %{},
+      fallback: nil,
+      bypass?: false
+    }
+
+    result = step(state, {:start, %{}, [], %{}})
+    StaleHedge.maybe_start(remaining, result)
+    result
+  end
+
+  defp selected(observation, walk), do: Shell.finish_unselected(observation, walk)
+
+  defp step(state, event) do
+    now = System.monotonic_time(:microsecond)
+    {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
+    execute_commands(commands, %{state | engine: engine})
+  end
+
+  defp execute_commands([command], state), do: execute(command, state)
+
+  # The owner has already completed the attempt whose result the guard suppressed.
+  defp execute_commands([{:cancel, _, _}, {:finish, _} = command], state) do
+    execute(command, state)
+  end
+
+  defp execute({:dispatch, id, _, {:next, {:fallback, _}} = binding, :request, _}, state),
+    do: candidate(state, id, binding)
+
+  defp execute({:dispatch, id, _, binding, :request, _}, %{walk: walk} = state) do
+    case Shell.caller_and_deadline(walk.ctx, walk.guard) do
+      :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
+      :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
+      :ok -> candidate(action(state, binding), id, binding)
+    end
+  end
+
+  defp execute({:finish, %{reply: reply, sends: sends, ending: ending}}, %{walk: walk} = state) do
+    ^sends = RequestContext.dispatch_count(walk.ctx)
+    finish(reply, ending, state)
+  end
+
+  defp action(%{walk: walk} = state, {:next, :demote}),
+    do: %{state | walk: Shell.demote(walk)}
+
+  defp action(%{walk: walk} = state, {:next, :pass_over}),
+    do: %{state | walk: %{walk | passed_over: walk.passed_over ++ [walk.channel]}}
+
+  defp action(%{walk: walk} = state, {:next, action})
+       when action in [:walk_on, :discard_passed_over],
+       do: %{state | walk: %{walk | passed_over: []}}
+
+  defp action(%{walk: walk} = state, {:next, :retry_passed_over}),
+    do: %{state | bypass?: true, walk: Shell.retry_passed_over(walk)}
+
+  defp action(state, _binding), do: state
+
+  defp candidate(%{walk: walk} = state, id, binding) do
+    case pop(walk.source, walk.ctx) do
+      {%Channel{} = channel, rest, ctx, _} ->
+        ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
+
+        state = %{
+          state
+          | walk: %{walk | ctx: ctx, channel: channel, source: rest, rest: rest},
+            fallback: nil
+        }
+
+        case Shell.caller_and_deadline(ctx, walk.guard) do
+          :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
+          :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
+          :ok -> gate(state, id, binding)
+        end
+
+      {nil, _, ctx, ending} ->
+        ctx =
+          if ending == :stale,
+            do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed),
+            else: ctx
+
+        state = %{state | walk: %{walk | ctx: ctx}}
+        retry = if walk.passed_over == [], do: nil, else: :passed_over
+        refuse(state, id, binding, :no_candidate, retry)
+    end
+  end
+
+  defp pop({channel, rest}, ctx),
+    do: {channel, rest, Shell.track_materialized_candidate(ctx, channel), :done}
+
+  defp pop(source, ctx) do
+    case Shell.next_candidate(source, ctx) do
+      {%Channel{} = channel, rest, ctx, ending} when not is_list(source) ->
+        {channel, rest, Shell.track_materialized_candidate(ctx, channel), ending}
+
+      result ->
+        result
+    end
+  end
+
+  defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
+    if ctx.opts.provider_override == nil and is_list(rest) and
+         Shell.learned_method_refused?(ctx, channel) and
+         not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
+      refuse(state, id, binding, {:route, :demote})
+    else
+      case Budget.admit_candidate(ctx.ledger.budget, RequestContext.since_start_us(ctx)) do
+        {:ok, budget} -> validate(ledger(state, %{ctx.ledger | budget: budget}), id, binding)
+        {:error, reason} -> refuse(state, id, binding, {:request, reason})
+      end
+    end
+  end
+
+  defp validate(%{walk: walk} = state, id, binding) do
+    case Shell.validate_candidate(walk, state.bypass?) do
+      :ok -> admit(state, id, binding)
+      {:rejected, :observed} -> refuse(skipped(state), id, binding, {:route, :pass_over})
+      {:rejected, :declared} -> refuse(skipped(state), id, binding, {:route, :declared})
+    end
+  end
+
+  defp admit(state, id, binding) do
+    case Shell.admit_breaker(state.walk) do
+      {:ok, walk} ->
+        reserve(%{state | walk: walk}, id, binding)
+
+      {:error, reason} ->
+        refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
+    end
+  end
+
+  defp breaker_reason(:half_open_busy), do: :circuit_open
+  defp breaker_reason(:admission_timeout), do: :breaker_admission_timeout
+  defp breaker_reason(:admission_unavailable), do: :breaker_unavailable
+  defp breaker_reason(:unidentified), do: nil
+  defp breaker_reason(reason), do: reason
+
+  defp reserve(%{walk: %{ctx: ctx, channel: channel} = walk} = state, id, binding) do
+    with :ok <- Shell.check_chain_identity(channel, ctx),
+         {{instance, transport}, now, fallback} = Shell.reservation(walk),
+         {:ok, budget, timeout} <-
+           Budget.reserve_dispatch(ctx.ledger.budget, instance, transport, now, fallback) do
+      state = ledger(state, %{ctx.ledger | budget: budget})
+      activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout))
+    else
+      {:error, :chain_identity_rejected = reason} ->
+        walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
+        refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
+
+      {:error, reason} ->
+        state = %{state | walk: Shell.effect(:abandon_receipt, walk)}
+        scope = if reason == :duplicate_dispatch, do: {:route, :walk_on}, else: {:request, reason}
+        refuse(state, id, binding, scope)
+    end
+  end
+
+  defp activate(state, id, binding, deadline) do
+    case Shell.activate(deadline, state.walk) do
+      {:ok, walk} ->
+        send_attempt(%{state | walk: walk}, id, binding)
+
+      {:error, walk} ->
+        state = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
+        refuse(skipped(state, :breaker_receipt_stale), id, binding, {:route, :walk_on})
+    end
+  end
+
+  defp send_attempt(%{walk: walk} = state, id, binding) do
+    {walk, attempts} = Shell.retire_runner_error(walk, state.attempts)
+    {observed, walk} = Shell.send_candidate(walk)
+
+    probe =
+      if observed.breaker_effect == :failure and
+           (observed.timed_out or match?(Ending.deadline(), observed.ending)),
+         do: :probe,
+         else: :no_probe
+
+    {report, walk} = Shell.report(probe, walk)
+
+    ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
+
+    credential =
+      if report.disposition == :ok, do: :credential_answered, else: :no_credential_answer
+
+    walk = Shell.commit_attempt(%{walk | ctx: ctx}, credential)
+    result(%{state | walk: walk, attempts: attempts}, id, binding, observed, report)
+  end
+
+  defp result(%{walk: walk} = state, id, binding, observed, report) do
+    route = observed.route
+
+    cond do
+      Ending.authoritative_not_dispatched?(observed.ending) and
+          not match?(Ending.deadline(), observed.ending) ->
+        state = release(state)
+        ctx = note_failure(walk.ctx, walk.attempt)
+        state = %{state | walk: %{state.walk | ctx: %{ctx | ledger: state.walk.ctx.ledger}}}
+
+        case report.refusal do
+          {:refused, delay, elapsed} ->
+            ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
+
+            refuse(
+              %{state | walk: %{state.walk | ctx: ctx}},
+              id,
+              binding,
+              {:quota, :upstream_request_budget_exhausted},
+              delay
+            )
+
+          _ ->
+            refuse(state, id, binding, {:route, {:attempt_refused, :unsent}})
+        end
+
+      report.disposition == :ok ->
+        state = record(state, observed, %{outcome: :success, category: nil, code: nil})
+
+        step(
+          %{state | attempts: Map.put(state.attempts, id, walk.attempt)},
+          {:result, id, {:ok, route}}
+        )
+
+      true ->
+        error = Shell.owner_terminal_error(walk.attempt.outcome, walk.channel)
+
+        kind = failure_kind(walk.ctx, observed)
+        attempt = Map.merge(walk.attempt, %{error: error, kind: kind})
+
+        {state, evidence} =
+          if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
+            {release(state), %{budget_effect: :release}}
+          else
+            {record_failure(state, observed), %{}}
+          end
+
+        rest = Shell.fall_back(:source, Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx}))
+
+        state = %{
+          state
+          | attempts: Map.put(state.attempts, id, attempt),
+            fallback: if(kind == :fallback, do: id),
+            walk: %{state.walk | source: rest, passed_over: []}
+        }
+
+        report_failure(state, id, route, attempt, evidence)
+    end
+  end
+
+  defp failure_kind(ctx, observed) do
+    cond do
+      RequestContext.classified_by(ctx) == :default and
+          match?(
+            Ending.response(kind: :application_error, error_code: {:some, -32_601}),
+            observed.ending
+          ) ->
+        :guarded
+
+      observed.fallback_eligible ->
+        :fallback
+
+      true ->
+        :terminal
+    end
+  end
+
+  defp report_failure(%{walk: walk} = state, id, route, %{kind: :guarded} = attempt, evidence) do
+    ctx =
+      walk.ctx
+      |> note_failure(attempt)
+      |> RequestContext.set_executed_channel(attempt.channel)
+
+    {ctx, openness} = Shell.error_openness(attempt.error, ctx, walk.guard)
+    state = %{state | walk: %{walk | ctx: ctx}}
+
+    event =
+      case openness do
+        :render -> {:result, id, {:failure, route, attempt.error.category, :terminal, evidence}}
+        {:close, :caller_abandoned} -> {:abort, :caller_gone}
+        {:close, :deadline_exhausted} -> :timeout
+      end
+
+    step(state, event)
+  end
+
+  defp report_failure(state, id, route, attempt, evidence),
+    do:
+      step(
+        state,
+        {:result, id, {:failure, route, attempt.error.category, attempt.kind, evidence}}
+      )
+
+  defp record_failure(state, observed) do
+    {category, code} = Request.attempt_error_summary(observed.error)
+
+    record(state, observed, %{
+      outcome: :error,
+      category: category,
+      code: code,
+      exhaustion_category: category
+    })
+  end
+
+  defp record(%{walk: walk} = state, observed, attempt),
+    do: %{state | walk: %{walk | ctx: RequestContext.runner_attempt(walk.ctx, observed, attempt)}}
+
+  defp moved_on(ctx, state) do
+    ctx = note_failure(ctx, Map.fetch!(state.attempts, state.fallback))
+    %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+  end
+
+  defp note_failure(ctx, attempt) do
+    {reason, _} = Shell.owner_error(attempt.outcome)
+    Shell.note_failure(ctx, attempt.channel, attempt.outcome.fact, reason)
+  end
+
+  defp skipped(%{walk: %{ctx: %{ledger: ledger}}} = state, reason \\ nil),
+    do:
+      ledger(state, %{
+        ledger
+        | retries: ledger.retries + 1,
+          terminal_reason: reason || ledger.terminal_reason
+      })
+
+  defp release(%{walk: %{ctx: %{ledger: ledger}, channel: channel}} = state),
+    do:
+      ledger(state, %{
+        ledger
+        | budget: Budget.release_dispatch(ledger.budget, channel.instance_id, channel.transport)
+      })
+
+  defp ledger(%{walk: %{ctx: ctx} = walk} = state, ledger),
+    do: %{state | walk: %{walk | ctx: %{ctx | ledger: ledger}}}
+
+  defp refuse(state, id, binding, reason, retry \\ nil),
+    do: step(state, {:result, id, {:predispatch, binding, reason, retry}})
+
+  defp finish({:attempt, id}, _, %{walk: walk, attempts: attempts}),
+    do: Shell.finish(:serve_success, %{walk | attempt: Map.fetch!(attempts, id)})
+
+  defp finish(
+         {:held, id, retry},
+         ending,
+         %{
+           attempts: attempts,
+           fallback: fallback
+         } = state
+       ) do
+    finish_held(Map.fetch!(attempts, id), retry, ending, state, fallback == id)
+  end
+
+  defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
+    do: Shell.finish({:stop, :caller_abandoned}, walk)
+
+  defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
+    ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
+    walk = %{walk | ctx: ctx}
+
+    case reason do
+      {:request, :caller_abandoned} ->
+        Shell.finish({:stop, :caller_abandoned}, walk)
+
+      {:request, reason} ->
+        bounded(reason, ctx)
+
+      reason when reason in [:deadline_exhausted, :dispatch_budget_exhausted] ->
+        bounded(reason, ctx)
+
+      {:upstream_request_budget_exhausted, at} ->
+        {ctx, _} = Shell.prepare_exhaustion(:candidates, walk)
+        ctx = RequestContext.put_terminal_reason(ctx, :upstream_request_budget_exhausted)
+
+        Shell.render_runner_error(
+          Shell.budget_error(div(at - System.monotonic_time(:microsecond), 1_000)),
+          ctx
+        )
+
+      reason when reason in [:admission_unavailable, :upstream_attempts_exhausted] ->
+        {ctx, _} = Shell.prepare_exhaustion(:candidates, walk)
+        cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
+        ctx = RequestContext.put_terminal_reason(ctx, cause)
+
+        Shell.render_runner_error(
+          Shell.render_error({:no_upstream_completed, reason}, ctx, nil),
+          ctx
+        )
+    end
+  end
+
+  defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, %{walk: %{ctx: ctx}}, false) do
+    ctx = Shell.record_public_response_attempt(ctx, attempt.outcome.fact)
+    Shell.render_runner_error(attempt.error, ctx)
+  end
+
+  defp finish_held(attempt, retry, ending, %{walk: %{ctx: ctx}}, fallback?) do
+    ctx = if fallback? or ending == :winner, do: note_failure(ctx, attempt), else: ctx
+
+    ctx =
+      if ending == :dispatch_budget_exhausted,
+        do: RequestContext.put_terminal_reason(ctx, ending),
+        else: ctx
+
+    Shell.render_held(attempt, retry, ctx, fallback? and ending != :dispatch_budget_exhausted)
+  end
+
+  defp bounded(reason, ctx) do
+    ctx = RequestContext.put_terminal_reason(ctx, reason)
+    Shell.render_runner_error(Shell.render_error({:bounded, reason}, ctx, nil), ctx)
+  end
+end

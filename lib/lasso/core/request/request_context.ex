@@ -210,6 +210,7 @@ defmodule Lasso.RPC.RequestContext do
             timeout_ms: nil,
             started_at_us: nil,
             request: nil,
+            ledger: nil,
             opts: nil,
             terminal_attempt_fact: nil,
             terminal_attempt_channel: nil,
@@ -282,11 +283,17 @@ defmodule Lasso.RPC.RequestContext do
 
   @doc "Whole milliseconds left before the request's deadline."
   @spec remaining_ms(t()) :: non_neg_integer()
+  def remaining_ms(%__MODULE__{ledger: %{} = ledger} = ctx),
+    do: remaining_ms(%{ctx | request: ledger, ledger: nil})
+
   def remaining_ms(%__MODULE__{started_at_us: started_at_us, request: request}),
     do: Budget.remaining_ms(request.budget, System.monotonic_time(:microsecond) - started_at_us)
 
   @doc "The request's absolute monotonic deadline in microseconds."
   @spec deadline_us(t()) :: integer()
+  def deadline_us(%__MODULE__{ledger: %{} = ledger} = ctx),
+    do: deadline_us(%{ctx | request: ledger, ledger: nil})
+
   def deadline_us(%__MODULE__{started_at_us: started_at_us, request: request}),
     do: started_at_us + request.budget.deadline_us
 
@@ -306,46 +313,128 @@ defmodule Lasso.RPC.RequestContext do
   # Accounting reads shared by the request shell and its observers.
   @compile {:inline, dispatch_count: 1, execution_safety: 1, candidate_admission_count: 1}
   @compile {:inline, attempted_channels: 1, attempted_instance_transports: 1}
+  def dispatch_count(%{ledger: %{} = ledger}), do: dispatch_count(%{request: ledger})
   def dispatch_count(%{request: %{budget: %{dispatch_count: value}}}), do: value
   def dispatch_count(_ctx), do: nil
+  def execution_safety(%{ledger: %{} = ledger}), do: execution_safety(%{request: ledger})
   def execution_safety(%{request: %{budget: %{execution_safety: value}}}), do: value
   def execution_safety(_ctx), do: nil
+  def execution_nonce(%{ledger: %{} = ledger}), do: execution_nonce(%{request: ledger})
   def execution_nonce(%{request: %{budget: %{execution_nonce: value}}}), do: value
+
+  def candidate_admission_count(%{ledger: %{} = ledger}),
+    do: candidate_admission_count(%{request: ledger})
 
   def candidate_admission_count(%{request: %{budget: %{candidate_admission_count: value}}}),
     do: value
 
   def candidate_admission_count(_ctx), do: nil
+  def classified_by(%{ledger: %{} = ledger}), do: classified_by(%{request: ledger})
   def classified_by(%{request: %{budget: %{classified_by: value}}}), do: value
+  def original_timeout_ms(%{ledger: %{} = ledger}), do: original_timeout_ms(%{request: ledger})
   def original_timeout_ms(%{request: %{budget: %{original_timeout_ms: value}}}), do: value
+  def retries(%{ledger: %{} = ledger}), do: retries(%{request: ledger})
   def retries(%{request: %{retries: value}}), do: value
+  def attempted_channels(%{ledger: %{} = ledger}), do: attempted_channels(%{request: ledger})
   def attempted_channels(%{request: %{attempted_channels: value}}), do: value
+
+  def attempted_instance_transports(%{ledger: %{} = ledger}),
+    do: attempted_instance_transports(%{request: ledger})
 
   def attempted_instance_transports(%{request: %{attempted_instance_transports: value}}),
     do: value
 
+  def dispatch_certainty(%{ledger: %{} = ledger}), do: dispatch_certainty(%{request: ledger})
   def dispatch_certainty(%{request: %{request_dispatch_certainty: value}}), do: value
+  def possible_broadcasts(%{ledger: %{} = ledger}), do: possible_broadcasts(%{request: ledger})
   def possible_broadcasts(%{request: %{possible_broadcasts: value}}), do: value
+
+  def refused_vendor_groups(%{ledger: %{} = ledger}),
+    do: refused_vendor_groups(%{request: ledger})
+
   def refused_vendor_groups(%{request: %{refused_vendor_groups: value}}), do: value
+  def budget_refusals(%{ledger: %{} = ledger}), do: budget_refusals(%{request: ledger})
   def budget_refusals(%{request: %{budget_refusals: value}}), do: value
+  def budget_retry_at_ms(%{ledger: %{} = ledger}), do: budget_retry_at_ms(%{request: ledger})
   def budget_retry_at_ms(%{request: %{budget_retry_at_ms: value}}), do: value
+  def log_read?(%{ledger: %{} = ledger}), do: log_read?(%{request: ledger})
   def log_read?(%{request: %{log_read: value}}), do: value
+
+  def remaining_dispatches(%{ledger: %{} = ledger}), do: remaining_dispatches(%{request: ledger})
 
   def remaining_dispatches(%{request: %{budget: %{dispatch_limit: limit, dispatch_count: count}}}),
     do: limit - count
 
   @doc "Why the request's latest selection or attempt ended, if it has said."
   @spec terminal_reason(t()) :: LassoCore.Ending.stop_reason() | nil
+  def terminal_reason(%{ledger: %{terminal_reason: reason}}), do: reason
   def terminal_reason(%{request: %{terminal_reason: reason}}), do: reason
   def terminal_reason(_ctx), do: nil
 
   @doc "Records why the request's latest selection or attempt ended."
   @spec put_terminal_reason(t(), LassoCore.Ending.stop_reason() | nil) :: t()
+  def put_terminal_reason(%__MODULE__{ledger: %{} = ledger} = ctx, reason),
+    do: %{ctx | ledger: %{ledger | terminal_reason: reason}}
+
   def put_terminal_reason(%__MODULE__{request: request} = ctx, reason),
     do: %{ctx | request: %{request | terminal_reason: reason}}
 
+  @doc false
+  def runner_report(%{ledger: ledger} = ctx, certainty, groups) do
+    ledger = %{
+      ledger
+      | refused_vendor_groups: groups,
+        terminal_reason: nil,
+        request_dispatch_certainty: strongest(ledger.request_dispatch_certainty, certainty)
+    }
+
+    %{ctx | ledger: ledger}
+  end
+
+  defp strongest(:dispatched, _), do: :dispatched
+  defp strongest(held, :not_dispatched), do: held
+  defp strongest(_, certainty), do: certainty
+
+  @doc false
+  def runner_attempt(
+        %{ledger: ledger} = ctx,
+        %{route: {:some, route}, identity: identity},
+        attempt
+      ) do
+    ledger = %{
+      ledger
+      | attempted_channels: ledger.attempted_channels ++ [Map.put(attempt, :channel, identity)],
+        attempted_instance_transports: Map.put(ledger.attempted_instance_transports, route, true)
+    }
+
+    %{ctx | ledger: ledger}
+  end
+
+  @doc false
+  def runner_refusal(%{ledger: ledger} = ctx, channel, delay, elapsed) do
+    refusal = %{
+      provider_id: channel.provider_id,
+      transport: channel.transport,
+      reason: :upstream_request_budget_exhausted,
+      retry_after_ms: delay
+    }
+
+    at = elapsed + delay
+
+    ledger = %{
+      ledger
+      | budget_refusals: ledger.budget_refusals ++ [refusal],
+        budget_retry_at_ms: min(ledger.budget_retry_at_ms || at, at)
+    }
+
+    %{ctx | ledger: ledger}
+  end
+
   @doc "Applies `fun` to the request's decision state."
   @spec update_request(t(), (Request.t() -> Request.t())) :: t()
+  def update_request(%__MODULE__{ledger: %{} = ledger} = ctx, fun),
+    do: %{ctx | ledger: fun.(ledger)}
+
   def update_request(%__MODULE__{request: request} = ctx, fun),
     do: %{ctx | request: fun.(request)}
 
