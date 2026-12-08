@@ -4,14 +4,11 @@ defmodule Lasso.RPC.RequestRunner do
   require LassoCore.Ending
 
   alias Lasso.BlockPublication.Admission
-  alias Lasso.RPC.{Channel, MissingBlock, RequestContext, StaleHedge}
+  alias Lasso.RPC.{Channel, MissingBlock, NullRecovery, RequestContext, StaleHedge}
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias LassoCore.{Budget, Classify, Ending, Engine, MethodKind, Request}
 
-  def plain?(ctx) do
-    RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and
-      is_nil(MissingBlock.height(ctx))
-  end
+  def plain?(ctx), do: RequestContext.execution_safety(ctx) != :raw_transaction_broadcast
 
   def run(%{ctx: ctx, guard: guard} = walk) do
     with false <- MethodKind.disallowed?(ctx.method),
@@ -74,6 +71,7 @@ defmodule Lasso.RPC.RequestRunner do
       engine: engine,
       attempts: %{},
       fallback: nil,
+      recovery: nil,
       bypass?: false
     }
 
@@ -97,8 +95,19 @@ defmodule Lasso.RPC.RequestRunner do
     execute(command, state)
   end
 
+  defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
+    %{walk: %{ctx: %{ledger: ledger} = ctx}} = state
+    budget = Budget.cap_deadline(ledger.budget, cap - ctx.started_at_us)
+    state = %{ledger(state, %{ledger | budget: budget}) | recovery: {id, :alternate_unavailable}}
+
+    case Shell.recover_missing(routes, state.walk) do
+      {:ok, walk} -> candidate(skipped(%{state | walk: walk}), id, binding)
+      {:unavailable, walk} -> refuse(%{state | walk: walk}, id, binding, :no_candidate)
+    end
+  end
+
   defp execute({:dispatch, id, _, {:next, {:fallback, _}} = binding, :request, _}, state),
-    do: candidate(state, id, binding)
+    do: candidate(action(state, binding), id, binding)
 
   defp execute({:dispatch, id, _, binding, :request, _}, %{walk: walk} = state) do
     case Shell.caller_and_deadline(walk.ctx, walk.guard) do
@@ -137,6 +146,11 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(%{walk: walk} = state, {:next, :retry_passed_over}),
     do: %{state | bypass?: true, walk: Shell.retry_passed_over(walk)}
+
+  defp action(%{walk: walk} = state, {:next, {:fallback, {:steered, order, decision}}}) do
+    walk = Shell.effect({:steer_missing, order, decision}, walk)
+    %{state | walk: %{walk | source: Shell.fall_back(:source, walk)}}
+  end
 
   defp action(state, _binding), do: state
 
@@ -270,7 +284,11 @@ defmodule Lasso.RPC.RequestRunner do
         else: :no_credential_answer
 
     walk = Shell.commit_attempt(%{walk | ctx: ctx}, credential)
-    result(%{state | walk: walk}, id, binding, observed, report)
+
+    {recovery, walk} =
+      if MissingBlock.height(walk.ctx), do: Shell.numeric_missing(walk), else: {nil, walk}
+
+    result(%{state | walk: walk}, id, binding, observed, Map.put(report, :recovery, recovery))
   end
 
   defp result(%{walk: walk} = state, id, binding, observed, report) do
@@ -279,7 +297,7 @@ defmodule Lasso.RPC.RequestRunner do
     cond do
       Ending.authoritative_not_dispatched?(observed.ending) and
           not match?(Ending.deadline(), observed.ending) ->
-        state = release(state)
+        state = recovered(release(state), :alternate_failed)
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | ledger: state.walk.ctx.ledger}}}
 
@@ -306,13 +324,18 @@ defmodule Lasso.RPC.RequestRunner do
         state = record(state, observed, %{outcome: :success, category: nil, code: nil})
         state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
-        # A head-policy answer is held until the caller is known to still be waiting.
-        if walk.ctx.head_policy &&
+        # A head-policy or alternate answer is held until the caller is known to still be waiting.
+        if (walk.ctx.head_policy || state.recovery) &&
              Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
           walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
           step(%{state | walk: walk}, {:abort, :caller_gone})
         else
-          step(state, {:result, id, {:ok, route}})
+          result =
+            if report.recovery,
+              do: {:missing_block, route, report.answer, report.recovery},
+              else: {:ok, route}
+
+          step(alternate_null(state, report.answer), {:result, id, result})
         end
 
       true ->
@@ -326,16 +349,19 @@ defmodule Lasso.RPC.RequestRunner do
             failure_evidence(state, observed, report.details)
           end
 
-        rest = Shell.fall_back(:source, Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx}))
+        ordered = Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx})
+        {steer, ordered} = Shell.missing_steer(ordered, attempt.kind, report.recovery, observed)
+        walk = if steer == %{}, do: state.walk, else: ordered
 
         state = %{
-          state
+          alternate_failed(state, attempt)
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{state.walk | source: rest, passed_over: []}
+            walk: %{walk | source: Shell.fall_back(:source, ordered), passed_over: []}
         }
 
-        report_failure(state, id, route, attempt, Map.merge(evidence, translation))
+        evidence = evidence |> Map.merge(translation) |> Map.merge(steer)
+        report_failure(state, id, route, attempt, evidence)
     end
   end
 
@@ -498,8 +524,55 @@ defmodule Lasso.RPC.RequestRunner do
   defp ledger(%{walk: %{ctx: ctx} = walk} = state, ledger),
     do: %{state | walk: %{walk | ctx: %{ctx | ledger: ledger}}}
 
-  defp refuse(state, id, binding, reason, retry \\ nil),
-    do: step(state, {:result, id, {:predispatch, binding, reason, retry}})
+  defp refuse(state, id, binding, reason, retry \\ nil) do
+    state =
+      case reason do
+        {:request, :caller_abandoned} -> recovered(state, :caller_gone)
+        {:request, _} -> recovered(state, :alternate_failed)
+        _ -> state
+      end
+
+    step(state, {:result, id, {:predispatch, binding, reason, retry}})
+  end
+
+  # The alternate's outcome names the decision that restores the held null.
+  defp recovered(%{recovery: {id, _}} = state, decision), do: %{state | recovery: {id, decision}}
+  defp recovered(state, _decision), do: state
+
+  defp alternate_null(%{recovery: {_, _}, walk: walk} = state, {:success, :null}) do
+    walk = Shell.effect({:release_answer, :qualified, :null_recovery_alternate_null}, walk)
+    recovered(%{state | walk: Shell.effect(:note_alternate_latency, walk)}, :alternate_null)
+  end
+
+  defp alternate_null(state, _answer), do: state
+
+  defp alternate_failed(%{recovery: {_, _}, walk: walk} = state, attempt),
+    do:
+      recovered(
+        %{state | walk: %{walk | ctx: note_failure(walk.ctx, attempt)}},
+        :alternate_failed
+      )
+
+  defp alternate_failed(state, _attempt), do: state
+
+  defp finish({:attempt, id}, _, %{recovery: {id, _}, walk: walk, attempts: attempts}) do
+    walk = Shell.effect({:release_answer, :held, :null_recovery_replaced}, walk)
+    Shell.finish(:alternate_replaced, %{walk | attempt: Map.fetch!(attempts, id)})
+  end
+
+  defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk}),
+    do: NullRecovery.restore(decision, walk)
+
+  defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
+    do: NullRecovery.restore(:caller_gone, walk)
+
+  defp finish(reply, ending, %{recovery: {_, _}, walk: walk} = state) do
+    walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
+    finish(reply, ending, %{state | recovery: nil, walk: walk})
+  end
+
+  defp finish({:attempt, id}, {:recovery_declined, reason}, %{walk: walk, attempts: attempts}),
+    do: NullRecovery.decline(reason, %{walk | attempt: Map.fetch!(attempts, id)})
 
   defp finish({:attempt, id}, _, %{walk: walk, attempts: attempts}),
     do: Shell.finish(:serve_success, %{walk | attempt: Map.fetch!(attempts, id)})
