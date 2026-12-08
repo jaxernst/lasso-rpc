@@ -13,6 +13,7 @@ defmodule LassoCore.Engine do
 
   A read result can carry a stale rejection, a missing-block answer with recovery
   evidence, or a failure with fallback eligibility and attached evidence.
+  Range translation attaches `range_cap: pos_integer() | nil` to log failures.
   A read that never sent is reported as predispatch for a gate refusal or
   `attempt_refused`, or as a failure with `budget_effect: :release` when its
   error is the answer.
@@ -226,6 +227,7 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
+  # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, _role, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
@@ -240,8 +242,10 @@ defmodule LassoCore.Engine do
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
-  defp record(state, id, _role, {:failure, _, category, :fallback, _}, now_us),
-    do: fallback(hold_error(state, id, category), [], now_us)
+  defp record(state, id, _role, {:failure, _, category, :fallback, evidence}, now_us) do
+    cap = if category == :log_range_limit and is_map(evidence), do: Map.get(evidence, :range_cap)
+    fallback(hold_error(state, id, category, cap), [], now_us)
+  end
 
   defp record(state, id, _role, {:ok, _route}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
@@ -508,15 +512,25 @@ defmodule LassoCore.Engine do
   defp settle(state, {:local, reason}, _now_us),
     do: finish(state, choose_error(state, reason), {:settled, reason})
 
-  defp hold_error(state, id, category) do
+  defp hold_error(state, id, category, cap \\ nil) do
     priority = error_priority(category)
     %{preferred_error: preferred, method_rejected: rejected} = state
 
     preferred =
       case preferred do
-        {rank, _} when rank > priority -> preferred
-        _ when priority > 0 -> {priority, id}
-        _ -> :none
+        {rank, _, _} when rank > priority ->
+          preferred
+
+        {@range_priority, _, old_cap}
+        when priority == @range_priority and
+               (cap == nil or (is_integer(old_cap) and cap >= old_cap)) ->
+          preferred
+
+        _ when priority > 0 ->
+          {priority, id, cap}
+
+        _ ->
+          :none
       end
 
     rejected = category == :method_not_found and rejected != false
@@ -543,20 +557,19 @@ defmodule LassoCore.Engine do
 
   defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
+  defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
+
+  defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
+    do: {:held, id, :as_is}
+
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
-
-  # Range advice overrides the head-policy error. A deadline is a bounded local error.
-  defp choose_error(%{preferred_error: {@range_priority, id}}, reason)
-       when reason in [:no_candidate, :dispatch_budget_exhausted],
-       do: {:held, id, :as_is}
 
   defp choose_error(%{head_policy_error: id}, reason)
        when id != :none and reason in [:no_candidate, :dispatch_budget_exhausted],
        do: {:held, id, if(reason == :no_candidate, do: :as_is, else: :not_retriable)}
 
-  # Held log range advice answers every exhaustion, so the caller learns to narrow the range.
-  defp choose_error(%{preferred_error: {_, id}}, reason)
+  defp choose_error(%{preferred_error: {_, id, _}}, reason)
        when reason in [
               :no_candidate,
               :dispatch_budget_exhausted,
