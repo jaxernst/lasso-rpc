@@ -355,6 +355,11 @@
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
   {20,{result,2,{predispatch,{next,{fallback,[]}},{request,candidate_budget_exhausted},nil}},[{finish,#{v => 1, ending => {request,candidate_budget_exhausted}, reply => {held,1,as_is}, sends => 1}}]}]}.
 
+{caller_abandoned_stops_over_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{predispatch,{next,{fallback,[]}},{request,caller_abandoned},nil}},[{finish,#{v => 1, ending => {request,caller_abandoned}, reply => {local,{request,caller_abandoned}}, sends => 1}}]}]}.
+
 {range_advice_at_deadline, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},

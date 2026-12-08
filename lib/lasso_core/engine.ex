@@ -557,6 +557,8 @@ defmodule LassoCore.Engine do
 
   defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
+  defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
+
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
 
