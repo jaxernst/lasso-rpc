@@ -735,21 +735,12 @@ defmodule Lasso.RPC.RequestPipeline do
   defp query(:check_caller, %{guard: caller_guard} = walk),
     do: walk({:caller, caller_status(caller_guard)}, walk)
 
-  defp query(:translate_range, %{attempt: attempt, channel: channel, ctx: ctx} = walk) do
-    {reason, _latency_ms} = owner_error(attempt.outcome)
-
-    translation =
-      LogRangeLimit.translate(ctx.method, reason,
-        params: ctx.params,
-        context: %{profile: channel.profile, chain_id: ctx.chain_id},
-        capabilities: channel.provider_capabilities,
-        provider_id: channel.provider_id,
-        transport: channel.transport
-      )
+  defp query(:translate_range, walk) do
+    translation = translate_range(walk)
 
     walk(
       {:range, observe_translation(translation)},
-      %{walk | attempt: %{attempt | translation: translation}}
+      %{walk | attempt: %{walk.attempt | translation: translation}}
     )
   end
 
@@ -1613,13 +1604,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # A block hash names a block that already exists. Any other selector counts
   # when its lowest fixed block is below the phase's accepted head.
-  defp historical_state_read?(%{block_facts: %{resource: resource} = facts} = ctx)
-       when resource in [:state, :proofs, :traces] do
+  def historical_state_read?(%{block_facts: %{resource: resource} = facts} = ctx)
+      when resource in [:state, :proofs, :traces] do
     match?(%{block: {:hash, _}}, facts) or
       Lasso.RPC.RequestFacts.before_reference?(ctx.request_facts)
   end
 
-  defp historical_state_read?(_ctx), do: false
+  def historical_state_read?(_ctx), do: false
 
   defp qualify_response(
          %{fact: %AttemptTerminal.Response{kind: :success}, result: {:ok, result, _io_ms}},
@@ -1638,6 +1629,37 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp caller_waiting?(caller_guard),
     do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
+
+  @doc false
+  def range_translation(%{ctx: %{method: "eth_getLogs"}} = walk, details) do
+    case details do
+      %{category: category}
+      when category not in [
+             :local_capacity_rejection,
+             :capability_violation,
+             :invalid_params,
+             :client_error
+           ] ->
+        :not_range_limit
+
+      _ ->
+        translate_range(walk)
+    end
+  end
+
+  def range_translation(_, _), do: :not_range_limit
+
+  defp translate_range(%{attempt: attempt, channel: channel, ctx: ctx}) do
+    {reason, _latency_ms} = owner_error(attempt.outcome)
+
+    LogRangeLimit.translate(ctx.method, reason,
+      params: ctx.params,
+      context: %{profile: channel.profile, chain_id: ctx.chain_id},
+      capabilities: channel.provider_capabilities,
+      provider_id: channel.provider_id,
+      transport: channel.transport
+    )
+  end
 
   defp observe_translation({:capability_refusal, error}),
     do: {:capability_refusal, error_report(error)}
@@ -1691,7 +1713,8 @@ defmodule Lasso.RPC.RequestPipeline do
   defp follow_attempt(:owner_error, :terminal, %{attempt: attempt, ctx: ctx}),
     do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
 
-  defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
+  @doc false
+  def policy_rejected(%{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:retry, error}} = attempt
 
     {error,
@@ -2128,6 +2151,11 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc false
+  def render_held(%{kind: :head_rejected, channel: channel, error: error}, retry, ctx, _) do
+    ctx = RequestContext.set_executed_channel(ctx, channel)
+    render_runner_error(retry_flag(%{error | provider_id: channel.provider_id}, retry), ctx)
+  end
+
   def render_held(attempt, retry, ctx, fallback?) do
     {error, ctx} =
       if retry == :not_retriable do

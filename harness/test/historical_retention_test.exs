@@ -31,6 +31,27 @@ defmodule Lasso.Harness.HistoricalRetentionTest do
 
         Fleet.script(archive, "eth_getBalance", [], {:answer, "0x20"})
 
+        hash_params = [@address, %{"blockHash" => "0x" <> String.duplicate("c", 64)}]
+
+        {response, sends} =
+          Settle.closed(
+            fn ->
+              Rpc.call(
+                %{rpc_url: tenant.rpc_url <> "?include_meta=body"},
+                "eth_getBalance",
+                hash_params
+              )
+            end,
+            fleets,
+            %{method: "eth_getBalance", params: hash_params}
+          )
+
+        assert %{status: 200, body: %{"result" => "0x20", "lasso_meta" => metadata}} = response
+        assert Enum.map(sends, & &1.fleet) == Enum.map(fleets, & &1.name)
+
+        assert Enum.map(metadata["attempted_channels"], & &1["channel"]["provider_id"]) ==
+                 Enum.map(fleets, & &1.name)
+
         # A pruned-state refusal to a past-block state read spends no dispatch, so the first
         # read walks past every full node to the archive.
         {response, sends} = call(tenant, fleets, "eth_getBalance", [@address, @old])

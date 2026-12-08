@@ -7,7 +7,8 @@ defmodule LassoCore.Budget do
   since the request started, read by the caller; callers keep times within 2^53 of zero, a
   range every target represents exactly.
 
-  Every function takes and returns the plain map `new/4` builds.
+  `new/4` builds the full budget. `exclude_refused_dispatch/1` also accepts a map
+  containing only the dispatch limit.
   """
 
   @minimum_attempt_ms 25

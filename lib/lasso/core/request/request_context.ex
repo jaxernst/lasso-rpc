@@ -267,20 +267,6 @@ defmodule Lasso.RPC.RequestContext do
     }
   end
 
-  @doc "Moves request execution into a bounded fallback profile phase."
-  @spec enter_fallback(t(), String.t(), atom()) :: t()
-  def enter_fallback(%__MODULE__{} = ctx, profile, reason) when is_binary(profile) do
-    %{
-      ctx
-      | routing_profile: profile,
-        effective_profile: profile,
-        fallback_depth: ctx.fallback_depth + 1,
-        fallback_reason: reason,
-        visited_profiles: Map.put(ctx.visited_profiles, profile, true),
-        request: Request.enter_fallback_phase(ctx.request)
-    }
-  end
-
   @doc "Whole milliseconds left before the request's deadline."
   @spec remaining_ms(t()) :: non_neg_integer()
   def remaining_ms(%__MODULE__{ledger: %{} = ledger} = ctx),

@@ -1,16 +1,16 @@
 defmodule Lasso.RPC.RequestRunner do
   @moduledoc false
+  require Logger
   require LassoCore.Ending
 
   alias Lasso.BlockPublication.Admission
   alias Lasso.RPC.{Channel, MissingBlock, RequestContext, StaleHedge}
   alias Lasso.RPC.RequestPipeline, as: Shell
-  alias LassoCore.{Analysis, Budget, Ending, Engine, MethodKind, Request}
+  alias LassoCore.{Budget, Classify, Ending, Engine, MethodKind, Request}
 
   def plain?(ctx) do
-    RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and is_nil(ctx.head_policy) and
-      is_nil(MissingBlock.height(ctx)) and not RequestContext.log_read?(ctx) and
-      Analysis.selector_class(ctx.method, ctx.block_facts) not in [:number, :hash, :range] and
+    RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and
+      is_nil(MissingBlock.height(ctx)) and
       not Admission.protectable?(ctx)
   end
 
@@ -100,7 +100,17 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp execute({:finish, %{reply: reply, sends: sends, ending: ending}}, %{walk: walk} = state) do
-    ^sends = RequestContext.dispatch_count(walk.ctx)
+    dispatches = RequestContext.dispatch_count(walk.ctx)
+
+    if dispatches != sends do
+      Logger.error("Request runner send count differs from dispatch ledger",
+        engine_sends: sends,
+        ledger_dispatches: dispatches
+      )
+
+      :telemetry.execute([:lasso, :rpc, :runner_send_mismatch], %{count: 1}, %{})
+    end
+
     finish(reply, ending, state)
   end
 
@@ -283,17 +293,18 @@ defmodule Lasso.RPC.RequestRunner do
           {:result, id, {:ok, route}}
         )
 
-      true ->
-        error = Shell.owner_terminal_error(walk.attempt.outcome, walk.channel)
+      report.disposition in [:retry, :error] ->
+        rejected(state, id, observed, report)
 
-        kind = failure_kind(walk.ctx, observed)
-        attempt = Map.merge(walk.attempt, %{error: error, kind: kind})
+      true ->
+        {attempt, translation} = failure(walk, observed, report.details)
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
           else
-            {record_failure(state, observed), %{}}
+            state = record_failure(state, observed, translation)
+            failure_evidence(state, observed, report.details)
           end
 
         rest = Shell.fall_back(:source, Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx}))
@@ -301,13 +312,79 @@ defmodule Lasso.RPC.RequestRunner do
         state = %{
           state
           | attempts: Map.put(state.attempts, id, attempt),
-            fallback: if(kind == :fallback, do: id),
+            fallback: if(attempt.kind == :fallback, do: id),
             walk: %{state.walk | source: rest, passed_over: []}
         }
 
-        report_failure(state, id, route, attempt, evidence)
+        report_failure(state, id, route, attempt, Map.merge(evidence, translation))
     end
   end
+
+  defp rejected(state, id, observed, report) do
+    walk = Shell.effect({:release_answer, :attempt, :head_policy_rejected}, state.walk)
+    {_, error} = walk.attempt.decision
+    attempt = Map.merge(walk.attempt, %{error: error, kind: :head_rejected})
+
+    {ctx, disposition, summary} =
+      if report.disposition == :retry do
+        {_, ctx} = Shell.policy_rejected(walk)
+        ledger = %{ctx.ledger | retries: ctx.ledger.retries + 1}
+        {category, code} = Request.attempt_error_summary(report.rejection)
+
+        {%{ctx | ledger: ledger}, :retry,
+         %{outcome: :error, category: category, code: code, exhaustion_category: category}}
+      else
+        {walk.ctx, :stop, %{outcome: :success, category: nil, code: nil}}
+      end
+
+    state = %{
+      state
+      | walk: %{walk | ctx: ctx, source: walk.rest, passed_over: []},
+        attempts: Map.put(state.attempts, id, attempt)
+    }
+
+    step(
+      record(state, observed, summary),
+      {:result, id, {:rejected_stale, observed.route, {:typed, disposition}}}
+    )
+  end
+
+  defp failure(%{attempt: attempt} = walk, observed, details) do
+    {attempt, error, kind, evidence} =
+      case Shell.range_translation(walk, details) do
+        {:ok, :local, error} ->
+          {attempt, error, :terminal, %{}}
+
+        {:ok, :upstream, %{data: advice} = error} ->
+          {attempt, error, :fallback, %{range_cap: Map.get(advice, :max_block_range)}}
+
+        {:capability_refusal, error} ->
+          {%{attempt | outcome: %{attempt.outcome | result: {:error, error}}}, error, :fallback,
+           %{}}
+
+        :not_range_limit ->
+          {attempt, Shell.owner_terminal_error(attempt.outcome, walk.channel),
+           failure_kind(walk.ctx, observed), %{}}
+      end
+
+    {Map.merge(attempt, %{error: error, kind: kind}), evidence}
+  end
+
+  defp failure_evidence(
+         %{walk: %{ctx: %{ledger: %{budget: %{execution_safety: :replay_safe}} = ledger} = ctx}} =
+           state,
+         %{ending: Ending.response(kind: :application_error)},
+         %{} = details
+       ) do
+    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx) do
+      {ledger(state, %{ledger | budget: Budget.exclude_refused_dispatch(ledger.budget)}),
+       %{budget_effect: :exclude}}
+    else
+      {state, %{}}
+    end
+  end
+
+  defp failure_evidence(state, _, _), do: {state, %{}}
 
   defp failure_kind(ctx, observed) do
     cond do
@@ -352,14 +429,15 @@ defmodule Lasso.RPC.RequestRunner do
         {:result, id, {:failure, route, attempt.error.category, attempt.kind, evidence}}
       )
 
-  defp record_failure(state, observed) do
+  defp record_failure(state, observed, translation) do
     {category, code} = Request.attempt_error_summary(observed.error)
 
     record(state, observed, %{
       outcome: :error,
       category: category,
       code: code,
-      exhaustion_category: category
+      exhaustion_category:
+        if(Map.has_key?(translation, :range_cap), do: :log_range_limit, else: category)
     })
   end
 
@@ -447,6 +525,15 @@ defmodule Lasso.RPC.RequestRunner do
           ctx
         )
     end
+  end
+
+  defp finish_held(%{kind: :head_rejected} = attempt, retry, ending, %{walk: %{ctx: ctx}}, _) do
+    ctx =
+      if ending == :winner,
+        do: ctx,
+        else: RequestContext.put_terminal_reason(ctx, :providers_exhausted)
+
+    Shell.render_held(attempt, retry, ctx, false)
   end
 
   defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, %{walk: %{ctx: ctx}}, false) do
