@@ -22,9 +22,10 @@ defmodule LassoCore.Engine do
   Local error replies name the reason the runner renders. A budget exhaustion
   carries the earliest absolute retry time in microseconds.
 
-  A dispatch reserves a send until a predispatch report returns it. The
-  finish's send count includes a reservation if cancellation wins the race
-  with its gate report.
+  A dispatch reserves a send. A predispatch report or a failure with
+  `%{budget_effect: :release}` in its evidence returns that reservation. A
+  released failure retains its category and fallback eligibility. The finish's
+  send count includes a reservation if cancellation wins the race with its report.
 
   Signed starts supply `%{signed_send: {method, hash, audience}}` as their first
   input map. The live gate for `{:signed_send, audience}` admits only routes
@@ -33,7 +34,7 @@ defmodule LassoCore.Engine do
   by attempt ID. The runner projects the legacy attempt facts into disposition
   (`:retry`, `:stop`, or `:indeterminate`), source (`:response` or `:transport`),
   and broadcast (`:possible` or `:rejected`). A transport of uncertain
-  dispatch is a send error, and only a known unsent attempt is predispatch.
+  dispatch is a send error, and only a known unsent signed attempt is predispatch.
 
   A `:confirm` dispatch is a pinned `{:lookup, hash, audience}` read. The same
   live gate enforces the audience and the runner returns `{:lookup, answer}`
@@ -184,6 +185,17 @@ defmodule LassoCore.Engine do
       {:recover, _height, routes} -> recover(state, id, routes, now_us)
       _ -> finish(state, {:attempt, id}, :winner)
     end
+  end
+
+  defp record(
+         %{sends: sends} = state,
+         id,
+         role,
+         {:failure, route, category, action, %{budget_effect: :release} = evidence},
+         now_us
+       ) do
+    result = {:failure, route, category, action, %{evidence | budget_effect: :keep}}
+    record(%{state | sends: sends - 1}, id, role, result, now_us)
   end
 
   defp record(%{original: original} = state, _id, _role, {:failure, _, _, _, _}, _now_us)
