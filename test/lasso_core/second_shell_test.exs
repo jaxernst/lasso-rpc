@@ -29,7 +29,9 @@ defmodule LassoCore.SecondShellTest do
   alias LassoCore.Request.{Confirmation, ErrorChoice, Recovery}
 
   @baseline_walks 20_000
-  @read_walks 2 * @baseline_walks + 11
+  @range_cap_walks [[200, 100], [100, 200], [nil, 100], [100, nil], [100, 100]]
+  @range_budget_walk 2 * @baseline_walks + 12 + length(@range_cap_walks)
+  @read_walks @range_budget_walk
   @signed_method "eth_sendRawTransaction"
   @signed_params ["0x1234"]
   @timeout_ms 1_000
@@ -590,9 +592,6 @@ defmodule LassoCore.SecondShellTest do
   defp tx_route(id),
     do: %{profile: "p", provider_id: id, instance_id: id, transport: :http, route_generation: 1}
 
-  # Translating ranges and choosing replacement errors belong to error choice.
-  defp engine_exclusion?(:translate_range), do: true
-
   defp engine_exclusion?({:exhausted, initial, profile, choice, _}),
     do: Enum.any?([initial, profile, choice], &translated_error?/1)
 
@@ -662,6 +661,10 @@ defmodule LassoCore.SecondShellTest do
     evidence = {method, :client, false, {:some, @height}, {:some, {head, {route, :http}}}}
     {:missing_block, route, {:success, :null}, evidence}
   end
+
+  defp engine_result(route, %{range_advice: advice}, _method, _head) when not is_nil(advice),
+    do:
+      {:failure, route, :log_range_limit, :fallback, %{range_cap: advice.data[:max_block_range]}}
 
   defp engine_result(
          route,
@@ -757,8 +760,8 @@ defmodule LassoCore.SecondShellTest do
 
       normalize_reply(legacy_reply) == normalize_reply(engine_reply) ->
         case {finish, engine_reply} do
-          {{:held, _, retry}, {:error, route, _}} ->
-            assert retriable?(legacy.fleet[route].answer, retry) == legacy.retry,
+          {{:held, _, retry}, {:error, _route, category}} ->
+            assert retriable?({:error, category}, retry) == legacy.retry,
                    inspect({seed, legacy_reply, finish})
 
           {{:held, _, retry}, {:policy_error, _}} ->
@@ -777,6 +780,9 @@ defmodule LassoCore.SecondShellTest do
         [pair | differences]
     end
   end
+
+  defp legacy_reply(%{answer: {:error, route}, range_error: {_, %{channel: route}}}),
+    do: {:error, route, :log_range_limit}
 
   defp legacy_reply(%{answer: {:error, route}, fleet: fleet}) do
     %{answer: answer} = Map.fetch!(fleet, route)
@@ -877,6 +883,7 @@ defmodule LassoCore.SecondShellTest do
         priority: 1,
         transport: :http,
         instance: nil,
+        range_advice: nil,
         cutoff: nil
       },
       Map.new(fields)
@@ -921,6 +928,40 @@ defmodule LassoCore.SecondShellTest do
         else: channels
 
     {channels, caller: :alive, timeout_ms: 600, method: "eth_getBalance", plain?: true}
+  end
+
+  defp fleet(@range_budget_walk) do
+    {fleet, options} = fleet(@range_budget_walk - 1)
+
+    blocked =
+      for index <- 1..Budget.max_candidate_admissions(), into: %{} do
+        {"blocked-#{index}", upstream(identity: :rejected, priority: 2)}
+      end
+
+    {Map.merge(Map.take(fleet, ["a"]), blocked), options}
+  end
+
+  defp fleet(seed) when seed > 2 * @baseline_walks + 11 do
+    caps = Enum.fetch!(@range_cap_walks, seed - 2 * @baseline_walks - 12)
+
+    fleet =
+      caps
+      |> Enum.with_index(fn cap, index ->
+        route = <<?a + index>>
+
+        {:ok, :upstream, advice} =
+          LogRangeLimit.translate(
+            "eth_getLogs",
+            %{"error" => %{"code" => -32_602, "message" => "block range too large"}},
+            provider_id: route,
+            capabilities: %{limits: %{max_block_range: cap}}
+          )
+
+        {route, upstream(answer: {:error, :invalid_params}, range_advice: advice)}
+      end)
+      |> Map.new()
+
+    {fleet, caller: :alive, timeout_ms: @timeout_ms, method: "eth_getLogs", plain?: true}
   end
 
   defp fleet(seed) when seed > 2 * @baseline_walks + 4 do
@@ -1099,6 +1140,7 @@ defmodule LassoCore.SecondShellTest do
       passed_over: [],
       attempt: nil,
       last_error: nil,
+      range_error: nil,
       recovery: nil,
       head_error: nil,
       sends: [],
@@ -1319,7 +1361,16 @@ defmodule LassoCore.SecondShellTest do
   defp perform(shell, :read_recovery_clock),
     do: observe(shell, {:recovery_clock, shell.now_us})
 
-  defp perform(shell, {:fallback, _kind}) do
+  defp perform(shell, :translate_range) do
+    case current(shell).range_advice do
+      nil -> observe(shell, {:range, :not_range_limit})
+      _ -> observe(shell, {:range, {:range_limit, :upstream}})
+    end
+  end
+
+  defp perform(shell, {:fallback, kind}) do
+    shell = if kind == :range_limit, do: keep_range_advice(shell), else: shell
+
     case shell.rest do
       [_next | _] -> next(%{failed(shell) | source: shell.rest, passed_over: []})
       [] -> observe(shell, :fallback_none)
@@ -1336,7 +1387,7 @@ defmodule LassoCore.SecondShellTest do
       given: if(source == :selection, do: {:some, :provider_error}, else: :none),
       head: if(shell.head_error, do: {:some, :block_not_available}, else: :none),
       last: if(shell.last_error, do: {:some, category(shell.last_error)}, else: :none),
-      range: :none,
+      range: if(shell.range_error, do: {:typed, :log_range_limit}, else: :none),
       captured?: false,
       terminal_response?: is_map(shell.attempt) and match?({:error, _}, shell.attempt.answer)
     }
@@ -1444,6 +1495,18 @@ defmodule LassoCore.SecondShellTest do
     )
   end
 
+  defp keep_range_advice(shell) do
+    advice = current(shell).range_advice
+    previous = if shell.range_error, do: elem(shell.range_error, 0)
+
+    if LogRangeLimit.keep_advice(previous, advice) == advice do
+      attempt = %{shell.attempt | answer: {:error, :log_range_limit}, token: nil}
+      %{shell | range_error: {advice, attempt}}
+    else
+      shell
+    end
+  end
+
   defp budget_observation(%{attempt: %{answer: {:unsent, {:budget, delay}}}, now_us: now_us}),
     do: {:refused, delay, div(now_us, 1_000)}
 
@@ -1463,7 +1526,7 @@ defmodule LassoCore.SecondShellTest do
     do: {:exhaustion, initial, profile, choice}
 
   defp prepare({:follow, :method_unavailable}), do: {:guarded, :owner_error}
-  defp prepare(:fallback_failed), do: :owner_error
+  defp prepare(:fallback_failed), do: :fallback_failed
   defp prepare({:follow, verdict}), do: Request.follow_error(verdict)
 
   defp complete(shell, :serve), do: finish(shell, answer_of(shell.attempt))
@@ -1509,6 +1572,11 @@ defmodule LassoCore.SecondShellTest do
     end
   end
 
+  defp prepare_error(%{range_error: {_, attempt}} = shell, :fallback_failed),
+    do: {failed(shell), {:error, attempt}}
+
+  defp prepare_error(shell, :fallback_failed), do: prepare_error(shell, :owner_error)
+
   defp prepare_error(shell, :owner_error) do
     shell = failed(shell)
     choice = Request.owner_terminal(false, false, ending(shell.attempt.answer))
@@ -1533,6 +1601,11 @@ defmodule LassoCore.SecondShellTest do
     {shell, exhaustion_answer(choice, shell, error)}
   end
 
+  defp prepare_error(%{range_error: {_, _}} = shell, {:bounded, _} = answer) do
+    choice = Request.error_advice(shell.request, {:typed, :log_range_limit}, answer)
+    {shell, exhaustion_answer(choice, shell, answer)}
+  end
+
   defp prepare_error(shell, answer), do: {shell, answer}
 
   defp owner_answer(:from_reason, answer), do: {:error, answer}
@@ -1541,6 +1614,11 @@ defmodule LassoCore.SecondShellTest do
 
   defp exhaustion_answer({:replaced, _made, choice}, shell, given),
     do: exhaustion_answer(choice, shell, given)
+
+  defp exhaustion_answer({:held, :log_range, retry}, shell, _given) do
+    {_advice, attempt} = shell.range_error
+    {:error, Map.put(attempt, :retry, retry)}
+  end
 
   defp exhaustion_answer({:held, :head_policy, retry}, shell, _given),
     do: {:policy_error, shell.head_error, retry}
