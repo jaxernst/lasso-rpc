@@ -2,14 +2,16 @@ defmodule Lasso.RPC.RequestRunner do
   @moduledoc false
   require LassoCore.Ending
 
+  alias Lasso.BlockPublication.Admission
   alias Lasso.RPC.{Channel, MissingBlock, RequestContext, StaleHedge}
   alias Lasso.RPC.RequestPipeline, as: Shell
-  alias LassoCore.{Analysis, Budget, Ending, Engine, MethodKind}
+  alias LassoCore.{Analysis, Budget, Ending, Engine, MethodKind, Request}
 
   def plain?(ctx) do
     RequestContext.execution_safety(ctx) != :raw_transaction_broadcast and is_nil(ctx.head_policy) and
       is_nil(MissingBlock.height(ctx)) and not RequestContext.log_read?(ctx) and
-      Analysis.selector_class(ctx.method, ctx.block_facts) not in [:number, :hash]
+      Analysis.selector_class(ctx.method, ctx.block_facts) not in [:number, :hash, :range] and
+      not Admission.protectable?(ctx)
   end
 
   def run(%{ctx: ctx, guard: guard} = walk) do
@@ -21,7 +23,6 @@ defmodule Lasso.RPC.RequestRunner do
          {:prepared, :ok, _} <- {:prepared, Shell.caller_and_deadline(ctx, guard), ctx},
          {:pin, :ok, _} <- {:pin, Shell.provider_override(ctx.opts, ctx), ctx},
          {:declared, :serves, _} <- {:declared, Shell.declared_refusal(ctx, ctx.opts), ctx},
-         {:continue, ctx} <- Lasso.BlockPublication.Admission.choose(ctx, guard),
          {:admitted, :ok, _} <- {:admitted, Shell.caller_and_deadline(ctx, guard), ctx} do
       {selected, walk} =
         Shell.select_channels(Shell.build_channel_source(ctx.opts), %{walk | ctx: ctx})
@@ -41,19 +42,10 @@ defmodule Lasso.RPC.RequestRunner do
         ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
         Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
 
-      {:ok, value, ctx} ->
-        case Shell.caller_and_deadline(ctx, guard) do
-          :ok -> Shell.finish(:serve_local, %{walk | ctx: ctx, local: value})
-          closed -> Shell.finish({:stop, closed}, %{walk | ctx: ctx})
-        end
-
       {tag, closed, ctx}
-      when tag in [:route, :prepared, :admitted, :error] and
+      when tag in [:route, :prepared, :admitted] and
              closed in [:caller_abandoned, :deadline_exhausted] ->
         Shell.finish({:stop, closed}, %{walk | ctx: ctx})
-
-      {:error, error, ctx} ->
-        Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
     end
   end
 
@@ -301,12 +293,7 @@ defmodule Lasso.RPC.RequestRunner do
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
           else
-            {record(state, observed, %{
-               outcome: :error,
-               category: error.category,
-               code: error.code,
-               exhaustion_category: error.category
-             }), %{}}
+            {record_failure(state, observed), %{}}
           end
 
         rest = Shell.fall_back(:source, Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx}))
@@ -365,6 +352,17 @@ defmodule Lasso.RPC.RequestRunner do
         {:result, id, {:failure, route, attempt.error.category, attempt.kind, evidence}}
       )
 
+  defp record_failure(state, observed) do
+    {category, code} = Request.attempt_error_summary(observed.error)
+
+    record(state, observed, %{
+      outcome: :error,
+      category: category,
+      code: code,
+      exhaustion_category: category
+    })
+  end
+
   defp record(%{walk: walk} = state, observed, attempt),
     do: %{state | walk: %{walk | ctx: RequestContext.runner_attempt(walk.ctx, observed, attempt)}}
 
@@ -416,7 +414,10 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
     do: Shell.finish({:stop, :caller_abandoned}, walk)
 
-  defp finish({:local, reason}, _, %{walk: %{ctx: ctx} = walk}) do
+  defp finish({:local, reason}, _, %{walk: walk, attempts: attempts, fallback: fallback}) do
+    ctx = if fallback, do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)), else: walk.ctx
+    walk = %{walk | ctx: ctx}
+
     case reason do
       {:request, :caller_abandoned} ->
         Shell.finish({:stop, :caller_abandoned}, walk)

@@ -137,9 +137,13 @@ defmodule Lasso.BlockPublication.Admission do
     end
   end
 
+  @doc "Whether publication can guard the request, including after activation during a send."
+  @spec protectable?(RequestContext.t()) :: boolean()
+  def protectable?(ctx), do: protected(ctx) != :none
+
   @spec guarded?(RequestContext.t()) :: boolean()
   def guarded?(ctx) do
-    protected(ctx) != :none and Gate.read({ctx.opts.profile, ctx.chain_id}) != :unmanaged
+    protectable?(ctx) and Gate.read({ctx.opts.profile, ctx.chain_id}) != :unmanaged
   end
 
   defp protected(ctx), do: Head.protected(ctx.opts.request_origin, ctx.method, ctx.params)

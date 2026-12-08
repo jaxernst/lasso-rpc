@@ -965,7 +965,7 @@ defmodule LassoCore.Request do
   end
 
   defp record_error(%{attempt: %{identity: identity, route: route}} = request, error, exhaustion) do
-    {category, code} = classified(error)
+    {category, code} = attempt_error_summary(error)
 
     record_attempt(request, route, %{
       channel: identity,
@@ -1013,9 +1013,10 @@ defmodule LassoCore.Request do
       | repeated_error_categories: Map.put(counts, category, count(counts, category) + 1)
     }
 
-  defp classified({:typed, category, {:some, code}, _claim}), do: {category, code}
-  defp classified({:untyped, reason}), do: {reason, nil}
-  defp classified(_error), do: {:unknown, nil}
+  @doc false
+  def attempt_error_summary({:typed, category, {:some, code}, _claim}), do: {category, code}
+  def attempt_error_summary({:untyped, reason}), do: {reason, nil}
+  def attempt_error_summary(_error), do: {:unknown, nil}
 
   defp tracked({:typed, nil, _code, _claim}), do: :unknown
   defp tracked({:typed, category, _code, _claim}), do: category
