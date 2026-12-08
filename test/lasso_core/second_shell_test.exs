@@ -32,6 +32,7 @@ defmodule LassoCore.SecondShellTest do
   @range_cap_walks [[200, 100], [100, 200], [nil, 100], [100, nil], [100, 100]]
   @range_budget_walk 2 * @baseline_walks + 12 + length(@range_cap_walks)
   @read_walks @range_budget_walk
+  @send_walks 8_000
   @signed_method "eth_sendRawTransaction"
   @signed_params ["0x1234"]
   @timeout_ms 1_000
@@ -239,16 +240,48 @@ defmodule LassoCore.SecondShellTest do
   end
 
   test "the Engine agrees with the legacy walk on covered actions" do
+    {covered, excluded, groups, endings} = differential(1..@read_walks, &fleet/1, :plain?)
+
+    IO.puts("Engine differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
+    IO.inspect(Enum.sort(excluded), label: "First uncovered action")
+    IO.inspect(Enum.sort(groups), label: "Accepted error choices")
+
+    plain_endings = for {{true, ending}, count} <- endings, into: %{}, do: {ending, count}
+    IO.inspect(plain_endings, label: "Plain-read endings")
+  end
+
+  test "captured and uncaptured raw sends agree with the legacy walk" do
+    {covered, excluded, groups, endings} = differential(1..@send_walks, &send_fleet/1, :captured?)
+
+    reached = [
+      {true, {:held, :no_candidate, :as_is, false}},
+      {true, {:held, :fallback_exhausted, :as_is, false}},
+      {true, {:held, :dispatch_budget_exhausted, :as_is, false}},
+      {true, :admission_unavailable},
+      {false, :upstream_attempts_exhausted},
+      {false, {:held, :dispatch_budget_exhausted, :not_retriable, false}}
+    ]
+
+    assert Enum.all?(reached, &(Map.get(endings, &1, 0) > 0)), inspect(endings)
+
+    IO.puts("Send differential: #{covered} covered, #{Enum.sum(Map.values(excluded))} excluded")
+    IO.inspect(Enum.sort(excluded), label: "First uncovered send action")
+    IO.inspect(Enum.sort(groups), label: "Accepted send error choices")
+    IO.inspect(Enum.sort(endings), label: "Send endings by captured route")
+  end
+
+  defp differential(seeds, fleet_of, group) do
     {covered, excluded, caller_departures, differences, endings} =
       Enum.reduce(
-        1..@read_walks,
+        seeds,
         {0, %{}, [], [], %{}},
         fn seed, {covered, excluded, accepted, pending, endings} ->
-          {fleet, options} = fleet(seed)
+          {fleet, options} = fleet_of.(seed)
           legacy = walk(fleet, options)
 
           case {legacy.late_answer?,
-                Enum.find(Enum.reverse(legacy.performed), &engine_exclusion?/1)} do
+                uncovered_send(legacy) ||
+                  Enum.find(Enum.reverse(legacy.performed), &engine_exclusion?/1)} do
             {true, _} ->
               {covered, Map.update(excluded, :late_past_attempt_deadline, 1, &(&1 + 1)), accepted,
                pending, endings}
@@ -268,7 +301,7 @@ defmodule LassoCore.SecondShellTest do
                   engine = engine_walk(fleet, options)
                   pending = assert_parity(seed, legacy, engine, caller, pending)
                   ending = differential_ending(engine)
-                  key = {Keyword.fetch!(options, :plain?), ending}
+                  key = {Keyword.fetch!(options, group), ending}
 
                   {covered + 1, excluded, accepted, pending,
                    Map.update(endings, key, 1, &(&1 + 1))}
@@ -283,19 +316,13 @@ defmodule LassoCore.SecondShellTest do
 
     assert covered > 0
     total = excluded |> Map.values() |> Enum.sum()
-    assert covered + total + length(caller_departures) == @read_walks
+    assert covered + total + length(caller_departures) == Enum.count(seeds)
     assert caller_departures == []
 
     groups = Enum.frequencies(differences)
-
     assert groups == %{}
 
-    IO.puts("Engine differential: #{covered} covered, #{total} excluded")
-    IO.inspect(Enum.sort(excluded), label: "First uncovered action")
-    IO.inspect(Enum.sort(groups), label: "Accepted error choices")
-
-    plain_endings = for {{true, ending}, count} <- endings, into: %{}, do: {ending, count}
-    IO.inspect(plain_endings, label: "Plain-read endings")
+    {covered, excluded, groups, endings}
   end
 
   defp differential_ending(engine) do
@@ -592,6 +619,20 @@ defmodule LassoCore.SecondShellTest do
   defp tx_route(id),
     do: %{profile: "p", provider_id: id, instance_id: id, transport: :http, route_generation: 1}
 
+  # Legacy answers an uncaptured send that spent its cap on every route with the last error as
+  # it is. The Engine stops at the cap before it finds no route left and clears the retry flag.
+  defp uncovered_send(%{
+         method: @signed_method,
+         captured?: false,
+         performed: [:fallback_failed | _],
+         sends: sends,
+         request: %{budget: %{dispatch_limit: limit}}
+       })
+       when length(sends) == limit,
+       do: :uncaptured_send_cap_without_route
+
+  defp uncovered_send(_legacy), do: nil
+
   defp engine_exclusion?({:exhausted, initial, profile, choice, _}),
     do: Enum.any?([initial, profile, choice], &translated_error?/1)
 
@@ -603,10 +644,17 @@ defmodule LassoCore.SecondShellTest do
 
   defp engine_walk(fleet, options) do
     deadline = Keyword.fetch!(options, :timeout_ms) * 1_000
-    budget = Budget.new(div(deadline, 1_000), {:replay_safe, :registry}, :none, "nonce")
-    policy = %{max_sends: budget.dispatch_limit, hedge_after_us: :none, settle: :first_accepted}
-
     method = Keyword.get(options, :method, "eth_getBlockByNumber")
+    safety = if method == @signed_method, do: :raw_transaction_broadcast, else: :replay_safe
+    budget = Budget.new(div(deadline, 1_000), {safety, :registry}, :none, "nonce")
+
+    policy = %{
+      max_sends: budget.dispatch_limit,
+      hedge_after_us: :none,
+      settle: :first_accepted,
+      keep_dispatched_error: Keyword.get(options, :captured?, false)
+    }
+
     head = fleet_head(fleet)
     plain? = Keyword.get(options, :plain?, false)
 
@@ -665,6 +713,14 @@ defmodule LassoCore.SecondShellTest do
   defp engine_result(route, %{range_advice: advice}, _method, _head) when not is_nil(advice),
     do:
       {:failure, route, :log_range_limit, :fallback, %{range_cap: advice.data[:max_block_range]}}
+
+  defp engine_result(route, %{answer: {:tx, code, message, _}, fallback?: fallback?}, _, _) do
+    resolution = Transaction.resolution(code, message)
+    evidence = if resolution.category == :quota, do: %{budget_effect: :exclude}, else: %{}
+
+    {:failure, route, resolution.category, if(fallback?, do: :fallback, else: :terminal),
+     evidence}
+  end
 
   defp engine_result(
          route,
@@ -760,8 +816,14 @@ defmodule LassoCore.SecondShellTest do
 
       normalize_reply(legacy_reply) == normalize_reply(engine_reply) ->
         case {finish, engine_reply} do
-          {{:held, _, retry}, {:error, _route, category}} ->
-            assert retriable?({:error, category}, retry) == legacy.retry,
+          {{:held, _, retry}, {:error, route, category}} ->
+            answer =
+              case legacy.fleet[route].answer do
+                {:tx, _, _, _} = answer -> answer
+                _ -> {:error, category}
+              end
+
+            assert retriable?(answer, retry) == legacy.retry,
                    inspect({seed, legacy_reply, finish})
 
           {{:held, _, retry}, {:policy_error, _}} ->
@@ -790,6 +852,7 @@ defmodule LassoCore.SecondShellTest do
     reason =
       case answer do
         {:error, reason} -> reason
+        {:tx, code, message, _} -> Transaction.resolution(code, message).category
         :timeout -> :timeout
       end
 
@@ -1033,6 +1096,50 @@ defmodule LassoCore.SecondShellTest do
      caller: caller, timeout_ms: timeout_ms, method: method, plain?: expanded?}
   end
 
+  # Raw sends, half on a captured route, over the read gates and refusals with
+  # transaction answers. Every tenth fleet admits four routes, so sends reach the cap.
+  defp send_fleet(seed) do
+    draw = :rand.seed_s(:exsss, {seed, seed * 7, seed * 11})
+    {count, draw} = if rem(seed, 10) == 0, do: {4, draw}, else: int(draw, 1..4)
+
+    {upstreams, draw} =
+      Enum.map_reduce(1..count, draw, fn index, draw ->
+        {fields, draw} =
+          if rem(seed, 10) == 0, do: {[], draw}, else: upstream_draw(draw, true)
+
+        {answer, draw} =
+          pick(draw, [
+            :success,
+            :timeout,
+            {:tx, -32_005, "relay quota", %{x: index}},
+            {:tx, -32_005, "relay quota", %{x: index}},
+            {:tx, -32_000, "unknown rejection", %{x: index}},
+            {:tx, -32_000, "unknown rejection", %{x: index}},
+            {:tx, -32_000, "already known", %{x: index}},
+            {:tx, -32_000, "nonce too low", %{x: index}}
+          ])
+
+        fields = Keyword.merge(fields, answer: answer, fallback?: send_fallback?(answer))
+        {{<<?a + index - 1>>, upstream(fields)}, draw}
+      end)
+
+    {caller, draw} = pick(draw, [:alive, :alive, :alive, {:gone_at, 1}, {:gone_at, 2}])
+    {timeout_ms, draw} = pick(draw, [@timeout_ms, @timeout_ms, 30])
+    {captured?, _draw} = pick(draw, [true, false])
+
+    {Map.new(upstreams),
+     caller: caller,
+     timeout_ms: timeout_ms,
+     method: @signed_method,
+     plain?: true,
+     captured?: captured?}
+  end
+
+  defp send_fallback?({:tx, code, message, _}),
+    do: Transaction.resolution(code, message).retriable?
+
+  defp send_fallback?(_answer), do: true
+
   defp error_fleet(categories) do
     Enum.with_index(categories, fn category, index ->
       {<<?a + index>>, upstream(answer: {:error, category})}
@@ -1129,6 +1236,7 @@ defmodule LassoCore.SecondShellTest do
     shell = %{
       method: method,
       plain?: Keyword.get(options, :plain?, false),
+      captured?: Keyword.get(options, :captured?, false),
       fleet: fleet,
       request: Request.new(budget, method, :unpinned),
       finished: false,
@@ -1388,7 +1496,7 @@ defmodule LassoCore.SecondShellTest do
       head: if(shell.head_error, do: {:some, :block_not_available}, else: :none),
       last: if(shell.last_error, do: {:some, category(shell.last_error)}, else: :none),
       range: if(shell.range_error, do: {:typed, :log_range_limit}, else: :none),
-      captured?: false,
+      captured?: shell.captured?,
       terminal_response?: is_map(shell.attempt) and match?({:error, _}, shell.attempt.answer)
     }
 
@@ -1442,7 +1550,7 @@ defmodule LassoCore.SecondShellTest do
          timed_out: false,
          fallback_eligible: true,
          breaker_effect: :none,
-         held_error: :none,
+         held_error: held_error(shell),
          identity: tx_route(shell.channel),
          route: {:some, channel_key(shell)},
          error: :opaque
@@ -1487,7 +1595,7 @@ defmodule LassoCore.SecondShellTest do
          timed_out: answer == :timeout,
          fallback_eligible: upstream_of(shell, attempt).fallback?,
          breaker_effect: projection(answer),
-         held_error: :none,
+         held_error: held_error(shell),
          identity: tx_route(shell.channel),
          route: {:some, channel_key(shell)},
          error: report(answer)
@@ -1680,8 +1788,11 @@ defmodule LassoCore.SecondShellTest do
   end
 
   defp retirement_inputs(%{last_error: nil}), do: :none
-
+  defp retirement_inputs(%{captured?: true}), do: :captured
   defp retirement_inputs(_), do: :uncaptured
+
+  defp held_error(%{captured?: true} = shell), do: retirement_inputs(shell)
+  defp held_error(_shell), do: :none
 
   defp release(shell, nil, _reason), do: shell
 

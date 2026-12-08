@@ -28,6 +28,10 @@ defmodule LassoCore.Engine do
   next candidate. An empty cursor reports `:passed_over` when it has deferred
   candidates available. The runner retains response bodies by attempt ID.
 
+  A policy with `keep_dispatched_error: true` marks a raw-transaction broadcast on
+  a captured route. When candidates or sends run out, it answers with its last
+  dispatched error as it is, unless a mixed method rejection decides.
+
   Error replies retain their attempt ID and the retry policy for rendering. The
   runner renders the chosen error from that attempt's original code and data.
   Local error replies name the reason the runner renders. A budget exhaustion
@@ -71,6 +75,7 @@ defmodule LassoCore.Engine do
   def result_evidence, do: @result_evidence
 
   @type policy :: %{
+          optional(:keep_dispatched_error) => boolean(),
           max_sends: non_neg_integer(),
           hedge_after_us: non_neg_integer() | :none,
           settle: :first_accepted
@@ -78,11 +83,12 @@ defmodule LassoCore.Engine do
 
   @spec new(policy(), %{deadline_us: integer()}) :: map()
   def new(
-        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: hedge_after_us},
+        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: hedge_after_us} = policy,
         %{deadline_us: deadline_us}
       ) do
     %{
       phase: :new,
+      keep_dispatched_error: Map.get(policy, :keep_dispatched_error, false),
       deadline_us: deadline_us,
       max_sends: max_sends,
       hedge_after_us: hedge_after_us,
@@ -565,6 +571,17 @@ defmodule LassoCore.Engine do
 
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
+
+  defp choose_error(%{keep_dispatched_error: true, last_failure: {id, category}} = state, reason)
+       when reason in [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted] do
+    case state do
+      %{method_rejected: rejected} when category != :method_not_found or rejected == true ->
+        {:held, id, :as_is}
+
+      _mixed ->
+        choose_error(%{state | keep_dispatched_error: false}, :no_candidate)
+    end
+  end
 
   defp choose_error(state, {:request, :deadline_exhausted}),
     do: choose_error(state, :deadline_exhausted)
