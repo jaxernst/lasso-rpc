@@ -1,6 +1,6 @@
 # Lasso RPC
 
-Lasso routes EVM JSON-RPC across execution nodes, RPC providers and private relays: it chooses an upstream for each request, governs attempts and failover, and keeps subscriptions continuous across upstream loss. People adopt this repository by reading it, so keep it small and keep its claims checkable.
+Lasso routes EVM JSON-RPC across execution nodes, RPC providers and private relays: it chooses an upstream for each request, governs attempts and failover, and keeps subscriptions continuous across upstream loss. People adopt this repository by reading it, so keep it small, public-safe and verifiable.
 
 ## Where things are
 
@@ -17,17 +17,8 @@ Follow the [Uphill rules](.agents/uphill/rules.md): @.agents/uphill/rules.md
 
 `npx --yes uphill@0.0.13 --compare HEAD --compact` shows what your change made worse. Mutation sweeps run on demand, not in `scripts/check`.
 
-## Tests
+## Design and tests
 
-Pure decisions are tested as data: vectors over the core's inputs and outputs. Shell behavior is tested through Lasso's surfaces (HTTP, WebSocket, telemetry), not by reaching into internal state. A test that passes when the behavior breaks, or fails when only internals change, gets fixed or deleted. Add a test only when it guards behavior a reader could break.
-
-## Writing code
-
-- Prefer the change that removes code. Before adding a retry, timeout, flag, coordinator or abstraction, ask whether the protocol requires it or a simpler shape removes the need. Raise a frozen-seam change or a judgment call in the pull request instead of guessing.
-- Finish what you start. If you cannot, say so in the pull request and leave a handoff, not a "for now" path.
-- Comments describe what the code does and why, never how it changed or which ticket asked for it.
-- Run `mix format`.
-
-## Pull requests
-
-State the problem you measured, what the change does, and what it deleted (or why nothing could be). Claim only what the change ships. This repository is public: name no private systems, customers or competitors, and give no time estimates.
+- **Prefer the change that removes code.** Before adding a retry, timeout, flag, coordinator or abstraction, ask whether the protocol requires it or a simpler shape removes the need.
+- **Test through the seam.** Pure decisions are tested as data, as vectors over inputs and outputs. Shell behavior is tested through Lasso's surfaces (HTTP, WebSocket, telemetry), never internal state. A test that passes when behavior breaks, or fails when only internals change, gets fixed or deleted.
+- **Act with high agency inside the seams.** Internal shapes can change freely as long as the laws, frozen seams and surfaces hold. Raise a frozen-seam change or a judgment call in the pull request instead of guessing.
