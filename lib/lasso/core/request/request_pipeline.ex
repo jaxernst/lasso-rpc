@@ -1713,8 +1713,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp follow_attempt(:owner_error, :terminal, %{attempt: attempt, ctx: ctx}),
     do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
 
-  @doc false
-  def policy_rejected(%{attempt: attempt, ctx: ctx}) do
+  defp policy_rejected(%{attempt: attempt, ctx: ctx}) do
     %{outcome: %{fact: fact}, decision: {:retry, error}} = attempt
 
     {error,
@@ -2151,11 +2150,6 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc false
-  def render_held(%{kind: :head_rejected, channel: channel, error: error}, retry, ctx, _) do
-    ctx = RequestContext.set_executed_channel(ctx, channel)
-    render_runner_error(retry_flag(%{error | provider_id: channel.provider_id}, retry), ctx)
-  end
-
   def render_held(attempt, retry, ctx, fallback?) do
     {error, ctx} =
       if retry == :not_retriable do

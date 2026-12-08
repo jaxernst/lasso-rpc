@@ -174,6 +174,8 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
 
   defp assert_capability_failure(response) do
     assert response["error"]["code"] == -32_006
+    assert [_ | _] = attempts = response["lasso_meta"]["attempted_channels"]
+    assert Enum.all?(attempts, &(&1["code"] == -32_006))
 
     assert response["error"]["message"] ==
              "This provider cannot serve eth_getLogs for this block; history may not be retained"
@@ -186,7 +188,7 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
   defp request(chain, filter) do
     {:ok, _} = Application.ensure_all_started(:inets)
     port = LassoWeb.Endpoint.config(:http)[:port]
-    url = String.to_charlist("http://127.0.0.1:#{port}/rpc/priority/#{chain}")
+    url = String.to_charlist("http://127.0.0.1:#{port}/rpc/priority/#{chain}?include_meta=body")
 
     body =
       Jason.encode!(%{
