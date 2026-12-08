@@ -472,11 +472,18 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
     }
 
     try do
+      # Priority applies to connected upstreams. Begin failover scenarios on the preferred one.
+      await_preferred_websocket(tenant, a)
+
       params = if kind == :logs, do: ["logs", %{"address" => @address}], else: ["newHeads"]
       Rpc.send!(wire, "eth_subscribe", params, 1)
 
       w =
-        await(w, &(&1.client_sub != nil and &1.subs.a != []), "client and upstream subscriptions")
+        await(
+          w,
+          &(&1.client_sub != nil and &1.subs.a != []),
+          "client and preferred upstream subscriptions (#{kind}, lag #{lag})"
+        )
 
       w =
         Enum.reduce((@start + 1)..delivered//1, w, fn n, w ->
@@ -501,6 +508,17 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
       Fleet.stop(b)
       Agent.stop(chain)
     end
+  end
+
+  defp await_preferred_websocket(tenant, fleet) do
+    url = tenant.rpc_url <> "?transport=ws&provider_override=" <> fleet.name
+
+    Settle.await("preferred upstream WebSocket route", fn ->
+      case Rpc.call(%{rpc_url: url}, "eth_gasPrice") do
+        %{body: %{"result" => "0x10"}} -> {:ok, :ready}
+        response -> response
+      end
+    end)
   end
 
   # The client process exits once Lasso closes its socket.
@@ -932,7 +950,12 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
 
     Stream.iterate(w, &pump(&1, min(now() + 20, deadline)))
     |> Enum.find(&(done?.(&1) or &1.closed != nil or now() >= deadline))
-    |> tap(&assert(done?.(&1), "#{name}: #{inspect(Map.take(&1, [:closed, :events]))}"))
+    |> tap(fn w ->
+      subscriptions = Map.new(w.subs, fn {upstream, reports} -> {upstream, length(reports)} end)
+      state = Map.take(w, [:closed, :events, :client_sub])
+
+      assert done?.(w), "#{name}: #{inspect(state)}, upstream counts: #{inspect(subscriptions)}"
+    end)
   end
 
   defp pump(w, until) do
