@@ -2,13 +2,13 @@ defmodule Lasso.WebSocketPubSubIsolationTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionManager}
+  alias Lasso.Test.LocalPeers
   alias Lasso.Testing.ClusterPubSubForwarder
   @moduletag :integration
   @moduletag timeout: 90_000
 
   test "physical WebSocket control facts never cross BEAM nodes" do
-    {cluster, node_a, node_b} = start_cluster()
-    on_exit(fn -> stop_cluster(cluster) end)
+    [node_a, node_b] = LocalPeers.start(2, "wsisolation")
 
     unique = System.unique_integer([:positive])
     chain_id = 8_000_000 + rem(unique, 1_000_000)
@@ -79,29 +79,6 @@ defmodule Lasso.WebSocketPubSubIsolationTest do
     :rpc.call(node, ClusterPubSubForwarder, :start, [owner, tag, topics])
   end
 
-  defp start_cluster do
-    {_output, 0} = System.cmd("epmd", ["-daemon"])
-    :ok = LocalCluster.start()
-
-    endpoint_config =
-      :lasso
-      |> Application.get_env(LassoWeb.Endpoint)
-      |> Keyword.put(:server, false)
-      |> Keyword.put(:http, ip: {127, 0, 0, 1}, port: 0)
-
-    {:ok, cluster} =
-      LocalCluster.start_link(2,
-        prefix: "wsisolation#{System.unique_integer([:positive])}",
-        applications: [:lasso],
-        environment: [lasso: [{LassoWeb.Endpoint, endpoint_config}]]
-      )
-
-    {:ok, [node_a, node_b]} = LocalCluster.nodes(cluster)
-    assert :pong = Node.ping(node_a)
-    assert :pong = Node.ping(node_b)
-    {cluster, node_a, node_b}
-  end
-
   defp start_manager(node, chain_id, instance_id) do
     assert {:ok, pid} =
              :rpc.call(node, DynamicSupervisor, :start_child, [
@@ -138,9 +115,5 @@ defmodule Lasso.WebSocketPubSubIsolationTest do
       Process.sleep(20)
       wait_until(fun, attempts - 1)
     end
-  end
-
-  defp stop_cluster(cluster) do
-    if Process.alive?(cluster), do: GenServer.stop(cluster, :normal, 30_000)
   end
 end

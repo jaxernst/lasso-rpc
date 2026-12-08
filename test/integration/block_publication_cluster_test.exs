@@ -4,35 +4,13 @@ defmodule Lasso.BlockPublication.ClusterTest do
   import Ecto.Query
   alias Lasso.Test.BlockPublicationPeer, as: Peer
   alias Lasso.BlockPublication.Postgres, as: BlockPublicationJournal
+  alias Lasso.Test.LocalPeers
 
   @moduletag :integration
   @moduletag timeout: 120_000
 
   test "three BEAM instances reconcile PostgreSQL grants through interruption and worker restart" do
-    {_output, 0} = System.cmd("epmd", ["-daemon"])
-    :ok = LocalCluster.start()
-
-    endpoint =
-      Application.get_env(:lasso, LassoWeb.Endpoint)
-      |> Keyword.put(:server, false)
-      |> Keyword.put(:http, ip: {127, 0, 0, 1}, port: 0)
-
-    {:ok, cluster} =
-      LocalCluster.start_link(3,
-        prefix: "publication#{System.unique_integer([:positive])}",
-        applications: [:lasso],
-        environment: [
-          lasso: [
-            {LassoWeb.Endpoint, endpoint},
-            {Repo,
-             Keyword.put(Application.get_env(:lasso, Repo), :pool, DBConnection.ConnectionPool)},
-            {:block_publication, [journal: Lasso.BlockPublication.Postgres]}
-          ]
-        ]
-      )
-
-    on_exit(fn -> if Process.alive?(cluster), do: GenServer.stop(cluster, :normal, 30_000) end)
-    {:ok, nodes} = LocalCluster.nodes(cluster)
+    nodes = LocalPeers.start(3, "publication", peer_env())
     key = {"cluster-" <> Ecto.UUID.generate(), 1}
     {profile, _} = key
     members = ["a", "b", "c"]
@@ -269,30 +247,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
   end
 
   test "four scopes close concurrently without blocking the runtime or opening before durable acknowledgments" do
-    {_output, 0} = System.cmd("epmd", ["-daemon"])
-    :ok = LocalCluster.start()
-
-    endpoint =
-      Application.get_env(:lasso, LassoWeb.Endpoint)
-      |> Keyword.put(:server, false)
-      |> Keyword.put(:http, ip: {127, 0, 0, 1}, port: 0)
-
-    {:ok, cluster} =
-      LocalCluster.start_link(2,
-        prefix: "closure#{System.unique_integer([:positive])}",
-        applications: [:lasso],
-        environment: [
-          lasso: [
-            {LassoWeb.Endpoint, endpoint},
-            {Repo,
-             Keyword.put(Application.get_env(:lasso, Repo), :pool, DBConnection.ConnectionPool)},
-            {:block_publication, [journal: Lasso.BlockPublication.Postgres]}
-          ]
-        ]
-      )
-
-    on_exit(fn -> if Process.alive?(cluster), do: GenServer.stop(cluster, :normal, 30_000) end)
-    {:ok, nodes} = LocalCluster.nodes(cluster)
+    nodes = LocalPeers.start(2, "closure", peer_env())
     keys = for _ <- 1..4, do: {"cluster-" <> Ecto.UUID.generate(), 1}
     profiles = Enum.map(keys, &elem(&1, 0))
     members = ["a", "b"]
@@ -376,33 +331,7 @@ defmodule Lasso.BlockPublication.ClusterTest do
   end
 
   test "unchanged evidence avoids writes and committed publications survive journal read failure" do
-    {_output, 0} = System.cmd("epmd", ["-daemon"])
-    :ok = LocalCluster.start()
-
-    endpoint =
-      Application.get_env(:lasso, LassoWeb.Endpoint)
-      |> Keyword.put(:server, false)
-      |> Keyword.put(:http, ip: {127, 0, 0, 1}, port: 0)
-
-    {:ok, cluster} =
-      LocalCluster.start_link(2,
-        prefix: "idle#{System.unique_integer([:positive])}",
-        applications: [:lasso],
-        environment: [
-          lasso: [
-            {LassoWeb.Endpoint, endpoint},
-            {Repo,
-             Keyword.merge(Application.get_env(:lasso, Repo),
-               pool: DBConnection.ConnectionPool,
-               pool_size: 4
-             )},
-            {:block_publication, [journal: Lasso.BlockPublication.Postgres]}
-          ]
-        ]
-      )
-
-    on_exit(fn -> if Process.alive?(cluster), do: GenServer.stop(cluster, :normal, 30_000) end)
-    {:ok, [a, b] = nodes} = LocalCluster.nodes(cluster)
+    [a, b] = nodes = LocalPeers.start(2, "idle", peer_env(pool_size: 4))
     key = {"idle-" <> Ecto.UUID.generate(), 1}
     {profile, _} = key
 
@@ -508,6 +437,15 @@ defmodule Lasso.BlockPublication.ClusterTest do
     after
       0 -> :ok
     end
+  end
+
+  defp peer_env(repo_overrides \\ []) do
+    repo =
+      :lasso
+      |> Application.get_env(Repo)
+      |> Keyword.merge([pool: DBConnection.ConnectionPool] ++ repo_overrides)
+
+    [{Repo, repo}, {:block_publication, [journal: Lasso.BlockPublication.Postgres]}]
   end
 
   defp reads(nodes, key), do: Enum.map(nodes, &:erpc.call(&1, Peer, :read, [key]))
