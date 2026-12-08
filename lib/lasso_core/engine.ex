@@ -227,7 +227,7 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
-  # A terminal failure answers with its own error; legacy applies range advice only at the deadline.
+  # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, _role, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
