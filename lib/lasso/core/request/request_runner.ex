@@ -231,8 +231,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp activate(state, id, binding, deadline) do
     case Shell.activate(deadline, state.walk) do
+      # Retiring here keeps the unretired attempts out of send_attempt's frame during the send.
       {:ok, walk} ->
-        send_attempt(%{state | walk: walk}, id, binding)
+        {walk, attempts} = Shell.retire_runner_error(walk, state.attempts)
+        send_attempt(%{state | walk: walk, attempts: attempts}, id, binding)
 
       {:error, walk} ->
         state = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
@@ -241,7 +243,6 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(%{walk: walk} = state, id, binding) do
-    {walk, attempts} = Shell.retire_runner_error(walk, state.attempts)
     {observed, walk} = Shell.send_candidate(walk)
 
     probe =
@@ -258,7 +259,7 @@ defmodule Lasso.RPC.RequestRunner do
       if report.disposition == :ok, do: :credential_answered, else: :no_credential_answer
 
     walk = Shell.commit_attempt(%{walk | ctx: ctx}, credential)
-    result(%{state | walk: walk, attempts: attempts}, id, binding, observed, report)
+    result(%{state | walk: walk}, id, binding, observed, report)
   end
 
   defp result(%{walk: walk} = state, id, binding, observed, report) do
@@ -457,15 +458,13 @@ defmodule Lasso.RPC.RequestRunner do
   defp finish({:attempt, id}, _, %{walk: walk, attempts: attempts}),
     do: Shell.finish(:serve_success, %{walk | attempt: Map.fetch!(attempts, id)})
 
-  defp finish(
-         {:held, id, retry},
-         ending,
-         %{
-           attempts: attempts,
-           fallback: fallback
-         } = state
-       ) do
-    finish_held(Map.fetch!(attempts, id), retry, ending, state, fallback == id)
+  defp finish({:held, id, retry}, ending, %{walk: walk, attempts: attempts, fallback: fallback}) do
+    ctx =
+      if fallback && fallback != id,
+        do: note_failure(walk.ctx, Map.fetch!(attempts, fallback)),
+        else: walk.ctx
+
+    finish_held(Map.fetch!(attempts, id), retry, ending, ctx, fallback == id)
   end
 
   defp finish({:stopped, :caller_gone}, _, %{walk: walk}),
@@ -510,7 +509,7 @@ defmodule Lasso.RPC.RequestRunner do
          %{kind: :fallback, error: %{category: :log_range_limit}} = attempt,
          :as_is,
          ending,
-         %{walk: %{ctx: ctx}},
+         ctx,
          fallback?
        )
        when ending != :winner do
@@ -534,12 +533,12 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.render_runner_error(attempt.error, ctx)
   end
 
-  defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, %{walk: %{ctx: ctx}}, false) do
+  defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, ctx, false) do
     ctx = Shell.record_public_response_attempt(ctx, attempt.outcome.fact)
     Shell.render_runner_error(attempt.error, ctx)
   end
 
-  defp finish_held(attempt, retry, ending, %{walk: %{ctx: ctx}}, fallback?) do
+  defp finish_held(attempt, retry, ending, ctx, fallback?) do
     ctx = if fallback? or ending == :winner, do: note_failure(ctx, attempt), else: ctx
 
     ctx =

@@ -59,7 +59,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RequestOptions
-  alias Lasso.RPC.Response.Success
+  alias Lasso.RPC.Response.{Capacity, Success}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias LassoCore.{Analysis, Attempt, Budget, Ending, Request}
   alias LassoCore.Request.ErrorChoice
@@ -837,13 +837,16 @@ defmodule Lasso.RPC.RequestPipeline do
       when not is_nil(lease) do
     attempts =
       Map.new(attempts, fn
-        {id, %{error: %JError{capacity_lease: ^lease} = error} = attempt} ->
-          {id,
-           %{
-             attempt
-             | error: %{error | capacity_lease: nil, raw_response: nil},
-               outcome: %{attempt.outcome | result: nil}
-           }}
+        {id, %{error: %JError{} = error, outcome: outcome} = attempt} = entry ->
+          if Capacity.lease(outcome) == lease,
+            do:
+              {id,
+               %{
+                 attempt
+                 | error: %{error | capacity_lease: nil, raw_response: nil},
+                   outcome: %{outcome | result: nil}
+               }},
+            else: entry
 
         other ->
           other
