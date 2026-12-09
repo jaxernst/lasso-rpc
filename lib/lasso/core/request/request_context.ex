@@ -389,6 +389,12 @@ defmodule Lasso.RPC.RequestContext do
     %{ctx | request: request}
   end
 
+  @doc "Records the upstream response the client is served, when the attempt ended in one."
+  def record_public_response_attempt(ctx, %AttemptTerminal.Response{} = fact),
+    do: %{ctx | public_response_attempt: fact}
+
+  def record_public_response_attempt(ctx, _fact), do: ctx
+
   @doc "Applies `fun` to the request's decision state."
   @spec update_request(t(), (Request.t() -> Request.t())) :: t()
   def update_request(%__MODULE__{request: request} = ctx, fun),
