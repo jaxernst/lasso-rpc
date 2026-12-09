@@ -21,6 +21,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   require Logger
 
+  alias Lasso.BlockPublication.Admission
   alias Lasso.Config.ChainConfig
   alias Lasso.Core.Request.{ExecutionScope, RequestOwner, TransactionConfirmation}
   alias Lasso.Core.Support.CircuitBreaker
@@ -60,7 +61,6 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.RPC.RequestOptions
   alias Lasso.RPC.Response.Success
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.BlockPublication.Admission
   alias LassoCore.{Analysis, Attempt, Budget, Ending, MethodKind, Request}
   alias LassoCore.Request.ErrorChoice
 
