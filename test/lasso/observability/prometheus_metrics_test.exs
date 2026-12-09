@@ -177,7 +177,11 @@ defmodule Lasso.Observability.PrometheusMetricsTest do
     assert stats.series <= stats.capacity
     assert stats.dropped > 0
     body = output()
-    assert body =~ "lasso_observer_dropped_total #{stats.dropped}"
+
+    # The running application keeps emitting telemetry, so the scrape can count drops made
+    # after the stats read.
+    [_, exported] = Regex.run(~r/^lasso_observer_dropped_total (\d+)$/m, body)
+    assert String.to_integer(exported) >= stats.dropped
     assert byte_size(body) < 2_000_000
   end
 
