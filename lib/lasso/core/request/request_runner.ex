@@ -12,8 +12,7 @@ defmodule Lasso.RPC.RequestRunner do
     MissingBlock,
     NullRecovery,
     RequestContext,
-    SignedSend,
-    StaleHedge
+    SignedSend
   }
 
   alias Lasso.RPC.RequestPipeline, as: Shell
@@ -64,7 +63,7 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
+  defp selected({:selected, :some, :ok}, %{source: {_, _}, ctx: ctx} = walk) do
     ctx = RequestContext.mark_upstream_start(%{ctx | ledger: ctx.request})
 
     policy = %{
@@ -85,9 +84,7 @@ defmodule Lasso.RPC.RequestRunner do
       bypass?: false
     }
 
-    result = step(state, {:start, %{}, [], %{}})
-    StaleHedge.maybe_start(remaining, result)
-    result
+    step(state, {:start, %{}, [], %{}})
   end
 
   defp selected(observation, walk), do: Shell.finish_unselected(observation, walk)

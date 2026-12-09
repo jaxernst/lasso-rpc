@@ -138,57 +138,6 @@ defmodule LassoCore.Request do
   def policy_dispatched_error?(captured_route?, execution_safety, last_error?),
     do: captured_route? and execution_safety == :raw_transaction_broadcast and last_error?
 
-  @typedoc "A logs read's range ends, each a block number, `:latest` or `:unbounded`; `:any` for other reads."
-  @type hedge_range :: {term(), term()} | :any
-
-  @typedoc """
-  A logs hedge's span on its route: the route's span limit and each end of the range resolved
-  against its head; `:any` for other reads.
-  """
-  @type hedge_span ::
-          {{:some, non_neg_integer()} | :none, {:ok, integer()} | :error,
-           {:ok, integer()} | :error}
-          | :any
-
-  @doc """
-  Whether a finished read may claim the stale hedge window for the stale route its ranking
-  left: a client read, replay safe, in the basic, state, logs or transaction family, that did
-  not try the route, whose route declares no request budget, and whose logs range can be
-  bounded. The claim itself is the shell's to take.
-  """
-  @spec hedge_claim?(:client | :system, atom(), atom(), boolean(), boolean(), hedge_range()) ::
-          boolean()
-  def hedge_claim?(:client, :replay_safe, family, false, false, range),
-    do: hedged?(family) and bounded_range?(range)
-
-  def hedge_claim?(_origin, _safety, _family, _attempted, _small_budget, _range), do: false
-
-  @doc """
-  Whether a detached logs hedge's range runs forward within its route's known span; other
-  reads have no span to check. A hedge that is not sent, or whose send never reaches an
-  upstream, hands the window back.
-  """
-  @spec hedge_within_span?(hedge_span()) :: boolean()
-  def hedge_within_span?(:any), do: true
-
-  def hedge_within_span?({{:some, limit}, {:ok, from}, {:ok, to}}),
-    do: to >= from and limit >= to - from
-
-  def hedge_within_span?(_span), do: false
-
-  # `latest` is resolved against the head once the hedge runs, and as an atom it compares above
-  # any block number; a range of two block numbers must run forward.
-  defp bounded_range?(:any), do: true
-
-  defp bounded_range?({from, to}),
-    do: from != :unbounded and to != :unbounded and (from == :latest or to >= from)
-
-  defp hedged?(:basic), do: true
-  defp hedged?(:state), do: true
-  defp hedged?(:logs), do: true
-  defp hedged?(:transaction), do: true
-  defp hedged?(_family), do: false
-
   @doc "The category and integer code an attempt's error is recorded under."
   @spec attempt_error_summary(error_report()) :: {atom() | nil, integer() | nil}
   def attempt_error_summary({:typed, category, {:some, code}, _claim}), do: {category, code}

@@ -211,16 +211,6 @@ defmodule LassoCore.Rank do
     reliable ++ unreliable
   end
 
-  @doc """
-  The stale reliable routes after the first that a hedge may measure, when the first route is
-  measured; otherwise none.
-  """
-  @spec hedge_pool([latency_entry()]) :: [term()]
-  def hedge_pool([{_item, _reliability, {:measured, _mean}} | rest]),
-    do: :lists.flatmap(&stale_reliable/1, rest)
-
-  def hedge_pool(_entries), do: []
-
   defp reliable?({_item, :reliable, _latency}), do: true
   defp reliable?(_entry), do: false
 
@@ -241,9 +231,6 @@ defmodule LassoCore.Rank do
 
   defp stale({item, _reliability, :stale}), do: [item]
   defp stale(_entry), do: []
-
-  defp stale_reliable({item, :reliable, :stale}), do: [item]
-  defp stale_reliable(_entry), do: []
 
   # Each latency's weight: the least latency over it, raised to `beta`.
   @spec relative_weights([number()], number()) :: [float()]

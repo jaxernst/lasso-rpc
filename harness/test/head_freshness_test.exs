@@ -32,7 +32,6 @@ defmodule Lasso.Harness.HeadFreshnessTest do
             ] do
           assert [sent] = sends(tenant, fleets, method, params, strategy)
           assert sent in Enum.map(current, & &1.name), "#{strategy} #{method} #{inspect(params)}"
-          hedged!(strategy)
         end
 
         for {method, params} <- [
@@ -471,19 +470,6 @@ defmodule Lasso.Harness.HeadFreshnessTest do
       end
     end)
   end
-
-  # A latency-ranked read offers an unmeasured upstream a background hedge, and whether that
-  # hedge's latency is recorded before the next read decides where the next read ranks it.
-  # Under the trace differential a latency-ranked read waits 300 ms for its hedge to finish.
-  defp hedged!(strategy) when strategy in ["fastest", "balanced-fast"] do
-    Settle.at(
-      "a hedge the read offered has finished",
-      System.monotonic_time(:millisecond) + 300,
-      fn -> {:ok, :finished} end
-    )
-  end
-
-  defp hedged!(_strategy), do: :ok
 
   defp sends(tenant, fleets, method, params, strategy \\ "priority") do
     credentials = %{rpc_url: String.replace(tenant.rpc_url, "/priority/", "/#{strategy}/")}

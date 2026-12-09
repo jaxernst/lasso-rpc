@@ -265,7 +265,7 @@ Client and system attempts use separate fixed method families: basic, state, log
 - The method being called is latency-sensitive (e.g., `eth_getBlockByNumber`)
 
 **Behavior**:
-- Ranks an upstream with no current latency evidence in the family, none yet or only expired evidence, after every measured upstream. A [stale-route hedge](#stale-route-hedge) beside a replay-safe read measures it instead, which keeps a slow first winner from holding a family and lets an upstream that recovers win its traffic back shortly after its evidence expires
+- Ranks an upstream with no current latency evidence in the family, none yet or only expired evidence, after every measured upstream; see [stale routes](#stale-routes) for what measures it again
 - Ranks on mean latency with timeouts counted at the time they took, as in balanced-fast, so an upstream that answers in 20 ms but times out on one read in ten ranks behind one that always answers in 60 ms
 - Weighs a measured upstream that has not qualified, including one known only from its system prior, by its mean like a qualified one; client samples replace the prior once they exist
 - Orders upstreams with unreliable evidence after the others, as in balanced-fast
@@ -294,48 +294,29 @@ Orders reliable upstreams by a weighted random permutation over each upstream's 
 - Generates the permutation with exponential-race keys: `-log(U) / weight`
 - Places upstreams in this order: (1) a weighted permutation of the upstreams with current latency evidence; (2) the upstreams without it, none yet or only expired evidence, shuffled; (3) upstreams whose evidence is unreliable (three consecutive failures, or recent success probability below 0.75), ordered among themselves the same way
 - Applies reliability as a boundary, not a weight multiplier
-- Bounds the ranking, not every dispatch order: among upstreams that are not unreliable, none without current latency evidence ranks ahead of one with it, but health tiering runs afterwards and can move a measured upstream with a half-open circuit behind unmeasured ones. A [stale-route hedge](#stale-route-hedge) measures the unmeasured ones
+- Bounds the ranking, not every dispatch order: among upstreams that are not unreliable, none without current latency evidence ranks ahead of one with it, but health tiering runs afterwards and can move a measured upstream with a half-open circuit behind unmeasured ones
 - Uses no latency floor or weight floor
 - When no candidate qualifies, emits an availability degradation; the ordering is unchanged
 
 **Configuration**:
 - `BALANCED_FAST_BETA`: Latency exponent (default: 3.0, higher = more aggressive preference for low latency)
 
-**Evidence lifetime**: a route's family evidence expires for ranking five minutes after its last comparable observation, and the next observation starts a new estimate rather than blending into the expired one. Once a route's client evidence has expired, ranking uses its current system evidence in the family, from head polls, and otherwise ranks it with the unmeasured routes until a hedge measures it. System evidence can order routes but never qualifies one for client traffic.
+**Evidence lifetime**: a route's family evidence expires for ranking five minutes after its last comparable observation, and the next observation starts a new estimate rather than blending into the expired one. Once a route's client evidence has expired, ranking uses its current system evidence in the family, from head polls, and otherwise ranks it with the unmeasured routes until one of the paths in [stale routes](#stale-routes) measures it. System evidence can order routes but never qualifies one for client traffic.
 
-#### Stale-route hedge
+#### Stale routes
 
-Client reads go to measured upstreams, so an upstream without current latency evidence in the family, none yet or only expired evidence, is measured by a hedge instead. When a replay-safe client read's first pick has current latency evidence, Lasso may send a copy of the read to one upstream from the reliable group that has none, picked at random. The hedge is a system request (`request_origin: :system`) pinned to that upstream and run in its own unsupervised task (`Lasso.RPC.StaleHedge`), so starting it never waits on another process. The client read is ranked, dispatched and failed over exactly as it would be without the hedge. The hedge starts only once that read has its answer, after any failover, so it never competes with the read for capacity; the client path only looks at the read's own params and the upstream's declared budget, with no head or catalog lookup, and claims the hedge window, and the task materializes the upstream's channel, applies its gates and sends. The hedge gets its own deadline from the moment it is sent, the timeout an ordinary read of the method gets (`Lasso.Config.MethodPolicy.timeout_for/1`), so a read that spent its deadline on failover never hands its hedge a false timeout. Preparing the hedge's channel has a separate cap of the same length; a preparation that runs out sends nothing and records no evidence. The hedge's answer is released and dropped: nothing returns it to the client. The hedge's outcome, a success at its latency or a timeout at the time it waited, lands in the upstream's system evidence for the read's family. Ranking uses that evidence for client reads until client evidence replaces it, so a route that answers quickly earns traffic back, and the client-facing best route keeps its usual contract.
+A route with no current latency evidence in the family, none yet or only expired evidence, follows every measured route, and client reads do not measure it while a measured route answers. It is measured again when one of these reaches it:
 
-**Profile scope.** A hedge goes only to an upstream that the client's profile includes, taken from the candidates its read was ranked over, so no request reaches an upstream the profile didn't configure. Only the latency evidence is shared across profiles: system evidence is keyed by upstream instance, so every profile on the node that includes the upstream ranks on it, as with head polls.
-
-**Bounded sends.** Each upstream takes at most one hedge per family and transport per evidence lifetime, five minutes, on each node. The window is a claim row in an ETS table created at application start; once a hedge is sent, the claim expires with the evidence and is never released early, so a hedge whose outcome records nothing, such as an unclassified error, still waits out the window. A hedge passes the upstream's circuit and rate-limit gates like a first attempt: an upstream with an open or half-open circuit, or a current rate limit, takes none.
-
-**Not billed, but visible.** Hedges are system requests, which stay out of client-facing usage counts: `LassoWeb.Dashboard.TrafficCounters.record/1` ignores a request projection with `request_origin: :system`. `Lasso.Diagnostics.hedges/2` reports, for each upstream and transport of a profile's chain, the families hedged in the current window and the hedges dispatched upstream since the node started; a hedge that admission refused before it reached the upstream is not counted. An overview can show from this how many checks Lasso sent.
-
-**When Lasso doesn't hedge**:
-
-- The read is not replay-safe (`Lasso.RPC.ExecutionEnvelope.classify/1`), or is itself a system request.
-- The read's first pick has no current latency evidence either. With nothing measured, reads already spread across the unmeasured upstreams.
-- The read already tried the upstream on that transport. Routes are compared by upstream and transport, so a stale HTTP route of the upstream whose WebSocket route served the read can still take a hedge.
-- The upstream has current unreliable evidence, from client reads or from its system evidence. A hedge never overrules it, and its client evidence is left unchanged.
-- The read is a trace or debug method, a subscription, or a method outside the fixed families.
-- The read is `eth_getLogs` and the upstream has no learned or declared span, or either end of the read's range is not a block number (`earliest`, `finalized`, `safe`, `pending`, or `latest` without a qualified head), or the range exceeds the span.
-- The upstream cannot serve the method under its declared or probe-observed capabilities (`Lasso.RPC.Providers.AdapterFilter.method_supported?/2`), or rejects the read's params.
-- The provider declares a `request_budget`. Its sends are scarce, so it takes no hedges.
-- The upstream already took a hedge for the family in the current window.
-
-A read whose upstream declares a budget, or whose logs range has an end that is neither a block number nor `latest` or runs backwards, never claims the window, so it cannot keep the next read from taking a hedge. The hedge's task checks the rest of the upstream's refusals (`latest` without a qualified head, span, capabilities, params, and closed circuit or rate-limit gates) before it sends, and any of them hands the window back to the next read, as does a hedge that admission refuses before it reaches the upstream; only a hedge that is sent holds it.
+- **Head polls.** An HTTP route's basic family takes system evidence from each head poll, so with background observations on it ranks by that evidence as soon as its client evidence expires.
+- **Failover and health tiering.** A measured route that fails a read, opens its circuit or is rate limited sends the read on to the routes after it, stale ones included, and their answers become client evidence.
+- **Expiry across the family.** Once every route's evidence in the family has expired, reads spread across them again.
+- **Other system reads.** WebSocket gap fill (basic and logs), transaction confirmation lookups (transaction) and learned-hint revalidation (basic and state) record system evidence for the routes they reach.
 
 **Limits**:
 
-- A stale trace or debug route, and a logs route with no known span, is measured again only when client traffic or evidence expiry reaches it: through failover, or once every route's evidence in the family has expired and reads spread across them again. This costs latency, not reads.
-- For that reason, trace reads measured on a slow route stay there: with a 900 ms route measured and a recovered 27 ms route stale beside hung ones, reads keep going to the 900 ms route until evidence expiry or failover reaches the fast one. Sending client reads to stale routes would find the fast route sooner, but some of those reads would land on the hung routes and fail. This costs latency, not reads.
-- A hedge is system work and takes a node upstream admission slot, as head polls and probes do, holding it for at most its method timeout. It starts after the read that triggered it has its answer, so it never takes that read's slot, but at saturation a hedge held by a hung route can refuse a later client read that would otherwise have fit. Since each route takes at most one hedge per family and transport every five minutes, hedges hold at most four slots per route at once, reached only when every route is stale and hung.
-- Both transports are hedged. A stale WebSocket route takes its hedge over its own connection, pinned the same way as an HTTP one, and has its own window.
-- A hedge doubles the upstream sends of the read it rides on. Per upstream that is at most one extra read per family and transport every five minutes on each node, whatever the traffic.
-- A hedge that times out makes the upstream's system evidence unreliable, so it takes no client reads and no hedges until that evidence expires five minutes later.
-- At a cold start in a family without head-poll evidence, the first reads spread at random. Once one upstream answers, it is measured and hedges measure the others over the next few reads.
+- A state, logs or transaction route, and a WebSocket route in the basic family, has no periodic source of evidence. While one measured route in the family keeps answering at least one read every five minutes, a stale route there takes no client reads until failover, health tiering or a system read reaches it. This costs latency, not reads.
+- For that reason, reads measured on a slow route stay there: with a 900 ms route measured and a recovered 27 ms route stale beside hung ones, reads keep going to the 900 ms route until evidence expiry or failover reaches the fast one. Sending client reads to stale routes would find the fast route sooner, but some of those reads would land on the hung routes and fail.
+- At a cold start in a family without head-poll evidence, the first reads spread at random. Once one route answers, it is measured, and the others follow it until one of the paths above reaches them.
 
 Opaque server and vendor errors are ambiguous: replay-safe reads may fall back without a health penalty or success evidence, while unsafe requests return the original error without replay. The execution-fact codec writes major version 2 and also reads ordinary version-1 facts; version 1 cannot express ambiguous response semantics.
 
@@ -498,8 +479,8 @@ each request is narrowed once, when it is classified, to the providers its one
 route lets it reach: an `only` route's listed providers, a `prefer` route's
 listed providers and then the general pool, or the general pool when no route
 applies. A reserved provider is never in the general pool. Every later step,
-including cursors, pins, retries, the stale-route hedge, the hash lookup after a
-failed send and the retry hint, works on that set alone.
+including cursors, pins, retries, the hash lookup after a failed send and the
+retry hint, works on that set alone.
 
 Listed providers are tried in the order written, ahead of the pool, which the URL
 strategy orders. Availability tiers and learned effects still move a degraded or

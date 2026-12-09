@@ -3,7 +3,6 @@ defmodule Mutation do
     test/lasso_core/classify_rulings_test.exs
     test/lasso_core/laws_test.exs
     test/lasso_core/request_surface_test.exs
-    test/lasso_core/hedge_claim_vectors_test.exs
     test/lasso_core/vectors_test.exs
   )
   @def_forms [:def, :defp]

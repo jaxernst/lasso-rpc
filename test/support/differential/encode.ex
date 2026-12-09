@@ -205,7 +205,7 @@ defmodule Lasso.Test.Differential.Encode do
     Map.put(session, :request, {params, options})
   end
 
-  # A system request names its kind before a colon in its identifier, as a hedge does.
+  # A system request names its kind before a colon in its identifier, as a head poll does.
   defp tag(request_id) when is_binary(request_id) do
     case String.split(request_id, ":", parts: 2) do
       [tag, _unique] -> tag

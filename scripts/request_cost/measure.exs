@@ -8,7 +8,6 @@ defmodule RequestCost.Measure do
     instrument(LassoWeb.RPCSocket, [{:handle_in, 2, :root}, {:handle_info, 2, :socket_info}])
     instrument(Lasso.Observability.Tracing, [{:wrap, 1, :child}])
     instrument(Lasso.Core.Request.ExecutionScope, [])
-    instrument(Lasso.RPC.StaleHedge, [])
   end
 
   defp instrument(module, functions) do

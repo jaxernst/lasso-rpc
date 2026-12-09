@@ -13,10 +13,10 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
 
   An upstream is stale when it has no current latency evidence: none yet, or only expired
   evidence. Stale upstreams follow the measured ones in their group in random order, and client
-  reads do not measure them while a measured upstream answers. `hedge_target/2` offers one
-  stale reliable upstream to `Lasso.RPC.StaleHedge`, which measures it with a system read beside
-  the client's, so a route whose evidence expired can earn traffic back. An upstream with
-  current failure evidence is never offered.
+  reads do not measure them while a measured upstream answers. A stale upstream is measured
+  again by its family's system evidence, which head polls keep current for the basic family over
+  HTTP, by a client read that failover or health tiering sends past the measured upstreams, or
+  once every upstream's evidence in the family has expired and reads spread across them.
   """
 
   @behaviour Lasso.RPC.Strategy
@@ -61,17 +61,6 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
     |> Enum.map(&evidence(summaries, &1))
     |> Rank.by_latency(beta, uniforms(length(channels)))
   end
-
-  @impl true
-  def hedge_target([_first | _rest] = ranked, %{routing_summaries: summaries})
-      when is_map(summaries) do
-    case ranked |> Enum.map(&evidence(summaries, &1)) |> Rank.hedge_pool() do
-      [] -> nil
-      stale -> Enum.random(stale)
-    end
-  end
-
-  def hedge_target(_ranked, _ctx), do: nil
 
   defp evidence(summaries, channel) do
     summary = RoutingEvidence.summary_for_channel(summaries, channel)

@@ -161,35 +161,6 @@ defmodule Lasso.RPC.Strategies.EvidenceRankingTest do
     end
   end
 
-  test "the hedge target is a stale reliable route behind a measured first pick" do
-    channels = channels(["stale", "unknown", "fast", "failing"])
-
-    summaries = %{
-      {"stale-instance", :http} => summary("stale", :stale, 1.0, 2.0),
-      {"fast-instance", :http} => summary("fast", :qualified, 200.0, nil),
-      {"failing-instance", :http} => summary("failing", :unreliable, 5.0, nil)
-    }
-
-    ctx = %{
-      Fastest.prepare_context("public", 1, "eth_getBalance", 2_000)
-      | routing_summaries: summaries
-    }
-
-    :rand.seed(:exsss, {51, 52, 53})
-
-    targets =
-      for _ <- 1..500, into: MapSet.new() do
-        ranked = Fastest.rank_channels(channels, "eth_getBalance", ctx, "public", 1)
-        assert hd(ranked).provider_id == "fast"
-        Fastest.hedge_target(ranked, ctx).provider_id
-      end
-
-    assert targets == MapSet.new(["stale", "unknown"])
-
-    cold = Enum.reject(channels, &(&1.provider_id == "fast"))
-    assert BalancedFast.hedge_target(cold, ctx) == nil
-  end
-
   test "balanced fast treats a zero mean latency as unmeasured instead of failing" do
     channels = channels(["instant", "measured"])
 

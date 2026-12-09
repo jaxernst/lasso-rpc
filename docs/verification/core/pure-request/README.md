@@ -12,7 +12,7 @@ back as the next event, until the Engine finishes. The state is plain data, and 
 never edits it between steps. The Engine and the rules the shell calls live in
 `lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
 budgets and the breaker's transitions, an attempt's reply and report, error classification,
-missing-block recovery, the stale hedge and its claim, transaction confirmation and the ending.
+missing-block recovery, transaction confirmation and the ending.
 
 A core module reads no clock, process, table, configuration or randomness; every live value
 reaches it as an argument or an observation. `tools/core_purity.ex` enforces that at compile

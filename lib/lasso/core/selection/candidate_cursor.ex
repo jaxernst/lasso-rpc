@@ -44,7 +44,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 candidate_labels: [],
                 channel_lookup: :open,
                 deadline_us: nil,
-                hedge: nil,
                 effect_context: %{},
                 learning_decision: nil,
                 request_facts: nil,
@@ -63,8 +62,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @type descriptor ::
           {RoutingPlan.provider(), :http | :ws}
           | {:ranked, map(), :http | :ws}
-  @typedoc "`hedge` is the stale route the ranking offers for a `Lasso.RPC.StaleHedge`."
-  @type t :: %__MODULE__{hedge: {:ranked, map(), :http | :ws} | nil}
+  @type t :: %__MODULE__{}
 
   @doc "Drains decisions once, including policy applications during lazy materialization."
   @spec take_learning_decisions(t()) :: {map() | list() | nil, t()}
@@ -582,17 +580,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       {:stale, cursor}
     end
   end
-
-  @doc "Materializes the hedge route when its gates admit a first-tier attempt."
-  @spec hedge_channel(t()) :: {:ok, Channel.t()} | :unavailable
-  def hedge_channel(%__MODULE__{hedge: {:ranked, _candidate, _transport} = descriptor} = cursor) do
-    case materialize(cursor, descriptor) do
-      {:ok, channel, 1, _refusal} -> {:ok, channel}
-      _other -> :unavailable
-    end
-  end
-
-  def hedge_channel(%__MODULE__{}), do: :unavailable
 
   defp materialize(cursor, {provider, transport}) do
     filters = %{SelectionFilters.to_map(cursor.filters) | protocol: transport}

@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Lasso no longer sends a stale-route hedge. An upstream without current latency evidence in a method family still ranks after the measured ones under fastest and balanced-fast. It is measured again by head polls (the basic family over HTTP), by failover or health tiering when the measured upstreams fail, open their circuits or are rate limited, or once every upstream's evidence in the family has expired. In the state, logs and transaction families, and the basic family over WebSocket, it takes no client reads while a measured upstream keeps answering. `Lasso.Diagnostics.hedges/2` is removed, and no hedge holds a node upstream admission slot any more. See [stale routes](docs/ROUTING.md#stale-routes).
 - An upstream's error claim is no longer checked against a second upstream. Lasso returns the upstream's error or continues failover as it would for any error.
 - A `null` block or empty logs answer that arrives in time is now served when Lasso skips the missing-block retry, even if Lasso's own work after it runs past the deadline. Before, it could become a deadline error.
 - After an upstream reports a missing numeric block on a fixed-block state read, Lasso can move candidates whose fresh head is below the block to the end of the next eight candidates. This reorders failover within the same dispatch budget. A read can still use the whole budget.

@@ -362,7 +362,7 @@ for the dispatch-budget and recovered-head-preference boundaries.
 
 For upgrades from v0.5.1, rename `LW_BETA` to `BALANCED_FAST_BETA` (application key `:balanced_fast_beta`); the old variable is no longer read, and startup logs a warning when it is set. Existing `latency-weighted` URLs and `strategy` values remain permanent aliases.
 
-**Balanced Fast** — Weighted random ordering of reliable upstreams by their best latency evidence: client samples in the method family, else the same family's system prior. An upstream without current latency evidence follows the measured ones, and a [stale-route hedge](ROUTING.md#stale-route-hedge) beside a client read measures it again; upstreams with recent failures come last. It sits between load-balanced and fastest: load stays spread while the quickest providers receive more of it. See [balanced fast](ROUTING.md#balanced-fast). `latency-weighted` is an alias.
+**Balanced Fast** — Weighted random ordering of reliable upstreams by their best latency evidence: client samples in the method family, else the same family's system prior. An upstream without current latency evidence follows the measured ones until head polls, failover or health tiering [measure it again](ROUTING.md#stale-routes); upstreams with recent failures come last. It sits between load-balanced and fastest: load stays spread while the quickest providers receive more of it. See [balanced fast](ROUTING.md#balanced-fast). `latency-weighted` is an alias.
 
 ### Health-Based Tiering
 

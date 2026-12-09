@@ -81,7 +81,6 @@ defmodule LassoCore.ShellShapeTest do
     consumers = [
       "lib/lasso/core/request/request_pipeline.ex",
       "lib/lasso/core/request/request_pipeline/observability.ex",
-      "lib/lasso/core/request/stale_hedge.ex",
       "lib/lasso/core/request/transaction_confirmation.ex",
       "lib/lasso/core/request/missing_block.ex",
       "lib/lasso/core/selection/sibling_last.ex",
