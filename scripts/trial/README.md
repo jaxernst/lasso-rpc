@@ -117,6 +117,8 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 
 L1 and L2 are defined in `scenarios.json`, each with a description. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
 
+In S5, each Lasso candidate starts with one state read pinned to up2 before the timed workload. This gives up2 a latency sample while up1 is still unmeasured for state reads. The timed reads use the candidate's usual strategy, so discovering up1 doesn't depend on the first read picking it by chance.
+
 ### B1: wide backfill
 
 Nodes cap how many blocks one `eth_getLogs` call may span, and the caps differ between them.
@@ -146,6 +148,8 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | metric | what it measures |
 |---|---|
 | `success_after_30s` | share of reads that succeed after the first 30 s |
+| `success_after_switch_60s` | share of reads that succeed starting 60 s after the fault switch |
+| `state_reads_from_up1_after_30s` | share of tagged state reads (`eth_call`, `eth_getBalance`, `eth_getTransactionCount`) after the first 30 s that succeed with up1 as the first upstream to return a result |
 | `stale_rate` | share of reads with a block that are stale |
 | `sent_to_hang_after_30s` | share of tagged reads after the first 30 s that went to an upstream that held them |
 | `sends_delivered` | share of client sends that returned the transaction hash |
@@ -157,10 +161,17 @@ The current bars:
 
 | scenario | candidates | bar |
 |---|---|---|
+| S1 | `lasso`, `lasso-fastest`, `lasso-bf` | success after 30 s at least 99% |
 | S2 | `lasso`, `lasso-fastest` | success after 30 s at least 99% |
+| S2m | `lasso`, `lasso-fastest`, `lasso-bf` | success starting 60 s after the switch at least 99% |
 | S2r | `lasso`, `lasso-fastest` | calls to the recovered upstreams in the last 120 s at least 50% |
+| S3 | `lasso`, `lasso-fastest`, `lasso-bf` | success after 30 s at least 99% |
 | S4 | `lasso-fastest`, `lasso-bf` | stale reads at most 2% |
+| S5 | `lasso`, `lasso-bf` | at least 90% of state reads after 30 s served by up1 |
+| S5 | `lasso-fastest` | at least 99% of state reads after 30 s served by up1 |
+| S6 | `lasso`, `lasso-fastest`, `lasso-bf` | success after 30 s at least 99% |
 | S9b, S9m | every Lasso candidate | every send delivered |
+| S9s | `lasso`, `lasso-fastest`, `lasso-bf` | every send delivered |
 | S12 | `lasso-fastest`, `lasso-lb` | sent to a hung upstream after 30 s at most 2% |
 
 A bar stays in the file while it fails. The failure is the result.

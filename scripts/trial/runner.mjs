@@ -595,6 +595,13 @@ async function prepare(name) {
       if (!scenario.idle_s) {
         meta.healthy_at = await waitHealthy(c, ctx.proxy);
         meta.start_to_healthy_ms = meta.healthy_at - meta.proxy_started;
+        if (!REAL && scenarioName === "S5" && c.proxy === "lasso") {
+          // Give only up2 client state latency evidence before measuring discovery of up1.
+          const { id, method, params } = buildRequest(1_000_000, "eth_call");
+          const url = `http://127.0.0.1:${c.port}${routeFor(c)}?provider=up2`;
+          const { json } = await postJson(url, { jsonrpc: "2.0", id, method, params });
+          if (json?.result === undefined) throw new Error("up2 did not answer the S5 setup call");
+        }
       }
     }
   } catch (e) {

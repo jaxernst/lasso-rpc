@@ -11,6 +11,7 @@ import { fileURLToPath } from "node:url";
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const RES = path.resolve(process.argv[2] || process.env.RESULTS_DIR || path.join(KIT, "results", "runs"));
 const SEND = "eth_sendRawTransaction";
+const STATE_READS = new Set(["eth_call", "eth_getBalance", "eth_getTransactionCount"]);
 const UNTAGGED_CLIENT = ["eth_chainId", "eth_blockNumber", "eth_gasPrice"];
 const ORDER = ["direct", "race2", "endpoint", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned"];
 // Repeats agree when every metric's spread (max minus min) is within these bounds. README.md explains them.
@@ -28,8 +29,11 @@ const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : nu
 // One record per upstream call, from its arrival line, with the outcome line joined on. A call
 // whose outcome never got written (the mock stopped first) is "unanswered".
 function upstreamCalls(lines) {
-  const outcomes = new Map(lines.filter((l) => l.kind === "outcome").map((l) => [`${l.inst}:${l.call}`, l.outcome]));
-  return lines.filter((l) => l.kind === "call").map((l) => ({ ...l, outcome: outcomes.get(`${l.inst}:${l.call}`) ?? "unanswered" }));
+  const outcomes = new Map(lines.filter((l) => l.kind === "outcome").map((l) => [`${l.inst}:${l.call}`, l]));
+  return lines.filter((l) => l.kind === "call").map((l) => {
+    const response = outcomes.get(`${l.inst}:${l.call}`);
+    return { ...l, outcome: response?.outcome ?? "unanswered", responded_at: response?.t };
+  });
 }
 // A client failure is either an error from the endpoint or a result that failed validation.
 const errorKey = (r) => (r.rpc_ok ? `invalid result: ${r.data_problem}`
@@ -137,6 +141,21 @@ function analyzeCandidate(dir) {
   const sent = settled.filter((r) => (byTag.get(r.tag) || []).some((u) => u.outcome === "hang"));
   out.tagged.sent_to_hang_after_30s = meta.real ? null
     : { requests: settled.length, sent: sent.length, rate: settled.length ? sent.length / settled.length : null };
+  if (!meta.real) {
+    const stateReads = settled.filter((r) => STATE_READS.has(r.method));
+    const fromUp1 = stateReads.filter((r) => {
+      if (!r.ok) return false;
+      // The mock logs its response before sending it. A measurement hedge starts after
+      // Lasso has the client result, so its response cannot be the first successful one.
+      const firstResponse = (byTag.get(r.tag) || [])
+        .filter((u) => u.outcome === "ok" && u.responded_at <= r.t_recv)
+        .sort((a, b) => a.responded_at - b.responded_at)[0];
+      return firstResponse?.inst === "up1";
+    }).length;
+    out.tagged.state_reads_from_up1_after_30s = {
+      requests: stateReads.length, from_up1: fromUp1, rate: stateReads.length ? fromUp1 / stateReads.length : null,
+    };
+  }
   if (switchMs !== undefined && !meta.real) {
     const t = (rs) => mean(rs.map((r) => (byTag.get(r.tag) || []).length));
     out.tagged.calls_per_request_before_switch = t(tagged.filter((r) => r.since_ready_ms < switchMs));
@@ -329,6 +348,8 @@ const METRICS = {
   stale_rate: { label: "stale reads", value: (a) => a.freshness?.stale_rate },
   sent_to_hang_after_30s: { label: "sent to a hung upstream after 30 s", value: (a) => a.tagged?.sent_to_hang_after_30s?.rate },
   success_after_30s: { label: "success after 30 s", value: (a) => a.after_30s?.success_rate },
+  success_after_switch_60s: { label: "success starting 60 s after the switch", value: (a) => a.switch?.last_60s?.success_rate },
+  state_reads_from_up1_after_30s: { label: "state reads served by up1 after 30 s", value: (a) => a.tagged?.state_reads_from_up1_after_30s?.rate },
   switched_share_last_120s: { label: "calls to switched upstreams in the last 120 s", value: (a) => a.tagged?.switched_share_last_120s?.rate },
   sends_delivered: { label: "sends delivered", value: (a) => (a.broadcast ? a.broadcast.client_success / a.broadcast.txs : null) },
 };
