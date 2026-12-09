@@ -1,26 +1,26 @@
 # Mutants of lib/lasso_core/engine.ex that survive the core tests and vectors, by id, status and reason.
 # Every other mutant must be killed. Ids hash the edit's place in the source, so a change to the
 # module can retire or rename them, and the check fails until this list is reviewed.
-1680a1333e38	survived	equivalent: the two `blocked` clauses match disjoint reasons
-69619b624681	survived	equivalent: the two `blocked` clauses match disjoint reasons
-c1dd8f8d7af5	survived	equivalent: `original` and a fallback binding never coexist; a failure during recovery finishes, and `recover` sets its own binding
-6b75050cabc3	survived	equivalent: `:fallback_exhausted` comes from a fallback predispatch, which leaves the binding `:next`, so a fallback binding and that stop never coexist
-10af21bb9050	survived	equivalent: `sends < cap` and `sends == cap` are disjoint
-74ce1c64f25a	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
-3d5c9065eeae	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
-bdf568a3e8a4	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
-c29b29600cc8	survived	equivalent: a refusal that sets `stop_dispatch` returns its send, so the send cap is not reached while a stop is set
-68f2a39a41b3	survived	equivalent: `max_sends` is positive, so before the first dispatch `sends` is below the cap
-5d1e16eacf92	survived	equivalent: the `error_priority` clauses match disjoint categories
-fa52d573d9d0	survived	equivalent: range advice exists only for `eth_getLogs` and `:captured_broadcast` only for raw transaction sends
-42beebb1132b	survived	equivalent: a tuple reason never matches the next clause's atom reasons
-93b7ba39844a	survived	equivalent: both clauses return `{:held, id, :not_retriable}` with the same id
-57af37a759d2	survived	equivalent: `blocked` ignores the retry argument for `:fallback_exhausted`
-ddcc022a372a	survived	equivalent: the default range cap reaches `hold_error` only from a terminal failure, which answers with its own error, and from a head-window failure, which is not a range failure
-0c48ea191b43	survived	equivalent: both arms return `preferred`
-18441813b928	survived	equivalent: priority 1 never occurs
-3e226e5ed051	survived	equivalent: ordering against priorities 0 and 3 is unchanged
-e9e55868b6fd	survived	equivalent: still not above 0 and still below 2 and 3
-a56b566d9335	survived	equivalent: a declined recovery finishes on its attempt's own report with nothing pending, so the cancel reason is never used
-a8dee7705f85	survived	equivalent: a declined recovery finishes on its attempt's own report with nothing pending, so the cancel reason is never used
-5c0fee7aee8c	survived	equivalent: after `:done`, `pending` is never read
+597dc7d14736	survived	equivalent: the two `blocked` clauses match disjoint reasons
+16c3309c8087	survived	equivalent: the two `blocked` clauses match disjoint reasons
+52273cc4a7ed	survived	equivalent: `original` and a fallback binding never coexist; a failure during recovery finishes, and `recover` sets its own binding
+a2d5b2619f81	survived	equivalent: `:fallback_exhausted` comes from a fallback predispatch, which leaves the binding `:next`, so a fallback binding and that stop never coexist
+55421dbe4741	survived	equivalent: `sends < cap` and `sends == cap` are disjoint
+7671d22db0c3	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
+d8e21c488966	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
+f26237f2edbf	survived	equivalent: a fallback predispatch returns its send, so `sends < cap` whenever the stop is `:fallback_exhausted`
+8073bda8856f	survived	equivalent: a refusal that sets `stop_dispatch` returns its send, so the send cap is not reached while a stop is set
+47203558e59e	survived	equivalent: `max_sends` is positive, so before the first dispatch `sends` is below the cap
+ddab32b7e237	survived	equivalent: the `error_priority` clauses match disjoint categories
+172f1a7b9f04	survived	equivalent: range advice exists only for `eth_getLogs` and `:captured_broadcast` only for raw transaction sends
+e9069d8363d0	survived	equivalent: a tuple reason never matches the next clause's atom reasons
+e258903d4a0d	survived	equivalent: both clauses return `{:held, id, :not_retriable}` with the same id
+718ff3d9478d	survived	equivalent: `blocked` ignores the retry argument for `:fallback_exhausted`
+0c244e008119	survived	equivalent: the default range cap reaches `hold_error` only from a terminal failure, which answers with its own error, and from a head-window failure, which is not a range failure
+7ba270c4ace9	survived	equivalent: both arms return `preferred`
+1a8c6ce4b49a	survived	equivalent: priority 1 never occurs
+fbe378e9e711	survived	equivalent: ordering against priorities 0 and 3 is unchanged
+45cf927efd52	survived	equivalent: still not above 0 and still below 2 and 3
+35e65c3d5f30	survived	equivalent: a declined recovery finishes on its attempt's own report with nothing pending, so the cancel reason is never used
+f3f6746b151f	survived	equivalent: a declined recovery finishes on its attempt's own report with nothing pending, so the cancel reason is never used
+d4fec97ce58d	survived	equivalent: after `:done`, `pending` is never read
