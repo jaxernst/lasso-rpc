@@ -25,7 +25,7 @@
   {102,timeout,[]}]}.
 {definitive_application_error, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
-  {10,{result,1,{app_error,1}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
+  {10,{result,1,{failure,1,execution_revert,terminal,#{}}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
 {runner_cancelled, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,cancelled},[{finish,#{v => 1, ending => winner, reply => {attempt,1}, sends => 1}}]}]}.
@@ -89,7 +89,7 @@
 %% Attempt 1 points to the runner-held response checked alongside this transcript.
 {upstream_code_and_revert_data, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
-  {10,{result,1,{app_error,reverting_route}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
+  {10,{result,1,{failure,reverting_route,execution_revert,terminal,#{}}},[{finish,#{v => 1, ending => winner, reply => {held,1,as_is}, sends => 1}}]}]}.
 {log_range_advice_survives_dispatch_exhaustion, #{max_sends => 2, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
@@ -292,7 +292,7 @@
 {definitive_application_error_beats_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
   {10,{result,1,{failure,a,log_range_limit,fallback,#{range_cap => 100}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
-  {20,{result,2,{app_error,b}},[{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
+  {20,{result,2,{failure,b,execution_revert,terminal,#{}}},[{finish,#{v => 1, ending => winner, reply => {held,2,as_is}, sends => 2}}]}]}.
 
 {head_policy_stop_beats_range_advice, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
  [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},

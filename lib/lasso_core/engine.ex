@@ -5,9 +5,10 @@ defmodule LassoCore.Engine do
   The runner resolves each `:next` at the live gate. It reports
   `{:predispatch, binding, {scope, reason}, retry_after_ms}` on a block, or
   `{:predispatch, :next, :no_candidate, nil}` when the cursor runs out.
-  A wire result is `{:ok, route}`, `{:app_error, route}`,
+  A wire result is `{:ok, route}`,
   `{:failure, route, category, :fallback | :terminal, evidence}` or
-  `:cancelled`. Success and definitive application errors are accepted results.
+  `:cancelled`. Success is an accepted result, and a definitive application error
+  arrives as a terminal failure.
   The runner qualifies their arrival against the dispatch deadline before
   reporting them. An accepted result can settle even when the processing clock
   has already crossed that deadline.
@@ -199,9 +200,6 @@ defmodule LassoCore.Engine do
 
   defp record(state, id, {:ok, _route}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
-
-  defp record(state, id, {:app_error, _route}, _now_us),
-    do: finish(state, {:held, id, :as_is}, :winner)
 
   defp record(state, id, :cancelled, _now_us),
     do: finish(state, {:attempt, id}, :winner)

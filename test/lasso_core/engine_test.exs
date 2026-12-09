@@ -85,7 +85,7 @@ defmodule LassoCore.EngineTest do
       result:
         pick([
           {:ok, route},
-          {:app_error, route},
+          {:failure, route, :execution_revert, :terminal, %{}},
           {:failure, route, :network_error, :fallback, %{}},
           {:rejected_stale, route, :retry},
           {:rejected_stale, route, :stop},
@@ -124,7 +124,7 @@ defmodule LassoCore.EngineTest do
     assert outcome.sends <= policy.max_sends, context
     refute Enum.any?(before, &match?({_, {:timer, _}}, &1)), context
 
-    accepted = for {id, {kind, _}} <- reports, kind in [:ok, :app_error], do: id
+    accepted = for {id, {:ok, _}} <- reports, do: id
     failures = for {id, {:failure, _, _, _, _}} <- reports, do: id
     rejected = for {id, {:rejected_stale, _, _}} <- reports, do: {:attempt, id}
 
@@ -132,10 +132,7 @@ defmodule LassoCore.EngineTest do
 
     case accepted do
       [id | _] ->
-        case List.keyfind!(reports, id, 0) do
-          {^id, {:ok, _}} -> assert outcome.reply == {:attempt, id}, context
-          {^id, {:app_error, _}} -> assert outcome.reply == {:held, id, :as_is}, context
-        end
+        assert outcome.reply == {:attempt, id}, context
 
         assert Enum.all?(cancels, fn {loser, reason} -> loser != id and reason == :winner end),
                context
