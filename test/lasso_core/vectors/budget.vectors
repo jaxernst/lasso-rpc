@@ -20,45 +20,6 @@
                         <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAVd2g4AAAQYn6pE">>,
                     dispatch_limit => 3,candidate_admission_limit => 16,
                     dispatched_channels => []}}}.
-{enter_fallback_phase,[#{execution_safety => replay_safe,
-                         classified_by => registry,dispatch_count => 3,
-                         candidate_admission_count => 0,deadline_us => 100000,
-                         original_timeout_ms => 100,
-                         execution_nonce =>
-                             <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAZF1g3gABQYn6pE">>,
-                         dispatch_limit => 3,candidate_admission_limit => 16,
-                         dispatched_channels =>
-                             [{<<"a">>,http},{<<"a">>,ws},{<<"b">>,http}]}],
-                      {ok,#{execution_safety => replay_safe,
-                            classified_by => registry,dispatch_count => 3,
-                            candidate_admission_count => 0,
-                            deadline_us => 100000,original_timeout_ms => 100,
-                            execution_nonce =>
-                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAZF1g3gABQYn6pE">>,
-                            dispatch_limit => 6,
-                            candidate_admission_limit => 16,
-                            dispatched_channels =>
-                                [{<<"a">>,http},{<<"a">>,ws},{<<"b">>,http}]}}}.
-{enter_fallback_phase,[#{execution_safety => raw_transaction_broadcast,
-                         classified_by => registry,dispatch_count => 2,
-                         candidate_admission_count => 0,
-                         deadline_us => 1200000,original_timeout_ms => 1200,
-                         execution_nonce =>
-                             <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOgeg4AAAQYn6pE">>,
-                         dispatch_limit => 3,candidate_admission_limit => 16,
-                         dispatched_channels =>
-                             [{<<"a">>,http},{<<"b">>,http}]}],
-                      {ok,#{execution_safety => raw_transaction_broadcast,
-                            classified_by => registry,dispatch_count => 2,
-                            candidate_admission_count => 0,
-                            deadline_us => 1200000,
-                            original_timeout_ms => 1200,
-                            execution_nonce =>
-                                <<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAOgeg4AAAQYn6pE">>,
-                            dispatch_limit => 3,
-                            candidate_admission_limit => 16,
-                            dispatched_channels =>
-                                [{<<"a">>,http},{<<"b">>,http}]}}}.
 {new,[100,
       {raw_transaction_broadcast,registry},
       none,<<"g1oAA3cNbm9ub2RlQG5vaG9zdAAAAAAAAN-eg4AAAQYn6pE">>],

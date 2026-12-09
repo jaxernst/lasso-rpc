@@ -580,6 +580,35 @@
       [{finish,
            #{reply => {held,2,as_is},
              v => 1,ending => no_candidate,sends => 2}}]}]}.
+%% An unsent attempt after a method rejection ends in exhaustion, not the held rejection.
+{method_rejection_then_unsent_exhausts, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,method_not_found,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{predispatch,{next,{fallback,[]}},{route,{attempt_refused,unsent}},nil}},[{dispatch,3,retry,{next,discard_passed_over},request,100}]},
+  {30,{result,3,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => no_candidate, reply => {local,upstream_attempts_exhausted}, sends => 1}}]}]}.
+
+%% A quota refusal and an unsent attempt, in either order, leave no admitted upstream.
+{quota_then_unsent_is_admission_unavailable, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{predispatch,next,{quota,upstream_request_budget_exhausted},200}},[{dispatch,2,retry,{next,discard_passed_over},request,100}]},
+  {20,{result,2,{predispatch,{next,discard_passed_over},{route,{attempt_refused,unsent}},nil}},[{dispatch,3,retry,{next,discard_passed_over},request,100}]},
+  {30,{result,3,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => no_candidate, reply => {local,admission_unavailable}, sends => 0}}]}]}.
+{unsent_then_quota_is_admission_unavailable, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{predispatch,next,{route,{attempt_refused,unsent}},nil}},[{dispatch,2,retry,{next,discard_passed_over},request,100}]},
+  {20,{result,2,{predispatch,{next,discard_passed_over},{quota,upstream_request_budget_exhausted},200}},[{dispatch,3,retry,{next,discard_passed_over},request,100}]},
+  {30,{result,3,{predispatch,{next,discard_passed_over},no_candidate,nil}},
+   [{finish,#{v => 1, ending => no_candidate, reply => {local,admission_unavailable}, sends => 0}}]}]}.
+
+%% Fallback runs out under the send cap and well before the deadline.
+{mixed_rejection_fallback_exhausted_before_deadline, #{max_sends => 3, hedge_after_us => none, settle => first_accepted}, 100,
+ [{0,{start,#{},#{},#{}},[{dispatch,1,primary,next,request,100}]},
+  {10,{result,1,{failure,a,server_error,fallback,#{}}},[{dispatch,2,retry,{next,{fallback,[]}},request,100}]},
+  {20,{result,2,{failure,b,method_not_found,fallback,#{}}},[{dispatch,3,retry,{next,{fallback,[]}},request,100}]},
+  {30,{result,3,{predispatch,{next,{fallback,[]}},fallback_exhausted,nil}},
+   [{finish,#{v => 1, ending => fallback_exhausted, reply => {local,upstream_attempts_exhausted}, sends => 2}}]}]}.
 %% Two sends that may have broadcast, then an already-known rejection at the send cap: the
 %% lookup on the rejecting route finds the hash, so the send is confirmed past the cap.
 {already_known_after_two_possible_broadcasts_beyond_send_cap,
