@@ -6,10 +6,11 @@ defmodule LassoCore.Engine do
   `{:predispatch, binding, {scope, reason}, retry_after_ms}` on a block, or
   `{:predispatch, :next, :no_candidate, nil}` when the cursor runs out.
   A wire result is `{:ok, route}`, `{:app_error, route}`,
-  `{:failure, route, category}` or `:cancelled`. Success and definitive
-  application errors are accepted results. The runner qualifies their arrival
-  against the dispatch deadline before reporting them. An accepted result can
-  settle even when the processing clock has already crossed that deadline.
+  `{:failure, route, category, :fallback | :terminal, evidence}` or
+  `:cancelled`. Success and definitive application errors are accepted results.
+  The runner qualifies their arrival against the dispatch deadline before
+  reporting them. An accepted result can settle even when the processing clock
+  has already crossed that deadline.
 
   A read result can carry `{:rejected_stale, route, {:typed, :retry | :stop}}`,
   a missing-block answer with recovery evidence, or a failure with fallback
@@ -44,23 +45,18 @@ defmodule LassoCore.Engine do
   and keeps its send. A released failure retains its category and fallback
   eligibility. The finish's send count includes a reservation if cancellation wins the race with its report.
 
-  Signed starts supply `%{signed_send: {method, hash, audience}}` as their first
-  input map. The live gate for `{:signed_send, audience}` admits only routes
-  allowed by that audience and never sends the payload twice per route.
-  A `{:send_error, route, disposition, source, broadcast}` retains the error
-  by attempt ID. The runner projects the shell's attempt facts into disposition
-  (`:retry`, `:stop`, or `:indeterminate`), source (`:response` or `:transport`),
-  and broadcast (`:possible` or `:rejected`). A transport of uncertain
-  dispatch is a send error, and only a known unsent signed attempt is predispatch.
-
-  A `:confirm` dispatch is a pinned `{:lookup, hash, audience}` read. The same
-  live gate enforces the audience and the runner returns `{:lookup, answer}`
-  with Confirmation's answer vocabulary (including `:failed` for cancellation),
-  or a predispatch refusal.
+  The start policy is what the request runner sends: `settle: :first_accepted`,
+  a positive `max_sends`, `hedge_after_us: :none` and an optional
+  `dispatched_error`. The start event is `{:start, %{}, scope, beliefs}`, so every
+  request runs one attempt at a time and every dispatch is a `:request`. Any
+  other policy or start fails its clause. The `:timer` command and the
+  `:timeout` event stay in the vocabulary; the runner delivers its own deadline
+  as `:timeout`. A later budgeted hedge design widens the policy again with its
+  own transcripts.
   """
 
   alias LassoCore.Budget
-  alias LassoCore.Request.{Confirmation, Recovery}
+  alias LassoCore.Request.Recovery
 
   @recovery_margin_us 25_000
   @range_priority 3
@@ -77,32 +73,27 @@ defmodule LassoCore.Engine do
 
   @type policy :: %{
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
-          max_sends: non_neg_integer(),
-          hedge_after_us: non_neg_integer() | :none,
+          max_sends: pos_integer(),
+          hedge_after_us: :none,
           settle: :first_accepted
         }
 
   @spec new(policy(), %{deadline_us: integer()}) :: map()
   def new(
-        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: hedge_after_us} = policy,
+        %{settle: :first_accepted, max_sends: max_sends, hedge_after_us: :none} = policy,
         %{deadline_us: deadline_us}
-      ) do
+      )
+      when is_integer(max_sends) and max_sends > 0 do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
       deadline_us: deadline_us,
       max_sends: max_sends,
-      hedge_after_us: hedge_after_us,
-      hedge_at: :none,
       pending: [],
       next_id: 1,
       sends: 0,
       binding: :next,
       original: :none,
-      signed: :none,
-      possible: [],
-      terminal_send: :none,
-      confirmation: :none,
       last_failure: :none,
       preferred_error: :none,
       head_policy_error: :none,
@@ -116,39 +107,16 @@ defmodule LassoCore.Engine do
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
   def step(%{phase: :done} = state, _event, _now_us, _now_ms), do: {state, []}
 
-  def step(%{phase: :new} = state, {:start, %{signed_send: signed}, _, _}, now_us, _now_ms) do
-    %{max_sends: cap} = state
+  def step(%{phase: :new} = state, {:start, request, _, _}, now_us, _now_ms)
+      when request == %{},
+      do: advance(%{state | phase: :running}, now_us)
 
-    state = %{
-      state
-      | max_sends: min(cap, 3),
-        hedge_after_us: :none
-    }
+  def step(%{pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
+    do: record(%{state | pending: []}, id, result, now_us)
 
-    advance(%{state | phase: :running, signed: signed}, now_us)
-  end
-
-  def step(%{phase: :new, hedge_after_us: delay} = state, {:start, _, _, _}, now_us, _now_ms) do
-    hedge_at = if delay == :none, do: :none, else: now_us + max(1, delay)
-    advance(%{state | phase: :running, hedge_at: hedge_at}, now_us)
-  end
-
-  def step(%{pending: pending} = state, {:result, id, result}, now_us, _now_ms) do
-    case :lists.search(fn {attempt, _role} -> attempt == id end, pending) do
-      {:value, {^id, role}} ->
-        remaining = :lists.filter(fn {attempt, _role} -> attempt != id end, pending)
-        state = %{state | pending: remaining}
-        record(state, id, role, result, now_us)
-
-      false ->
-        {state, []}
-    end
-  end
-
+  # The runner delivers a timeout only at or after the deadline.
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
     do: advance(state, now_us)
-
-  def step(%{phase: :new} = state, :timeout, _now_us, _now_ms), do: {state, []}
 
   def step(state, {:abort, :caller_gone}, _now_us, _now_ms),
     do: finish(state, {:stopped, :caller_gone}, :caller)
@@ -156,41 +124,16 @@ defmodule LassoCore.Engine do
   def step(state, {:abort, {:revoked, _} = reason}, _now_us, _now_ms),
     do: finish(state, {:stopped, reason}, :revoked)
 
-  defp record(state, _id, :confirm, {:predispatch, _, _, _}, now_us),
-    do: confirm(state, :unknown, false, now_us)
-
-  defp record(%{signed: {_, hash, _}} = state, _id, :confirm, {:lookup, answer}, now_us),
-    do: confirm(state, Confirmation.evidence(answer, hash), true, now_us)
-
-  defp record(state, _id, _role, {:send_error, _, :indeterminate, _, _}, _now_us),
-    do: finish(state, {:local, :indeterminate_dispatch}, :winner)
-
-  defp record(state, id, _role, {:send_error, route, action, source, broadcast}, now_us) do
-    %{possible: possible} = state
-    possible = if broadcast == :possible, do: possible ++ [route], else: possible
-
-    state = %{
-      state
-      | possible: possible,
-        terminal_send: {route, source},
-        last_failure: {:held, id, :as_is}
-    }
-
-    if action == :stop,
-      do: settle(state, {:local, :no_candidate}, now_us),
-      else: advance(state, now_us)
-  end
-
-  defp record(state, _id, _role, {:rejected_stale, _, :stop}, _now_us),
+  defp record(state, _id, {:rejected_stale, _, :stop}, _now_us),
     do: finish(state, {:local, :head_policy}, :winner)
 
-  defp record(state, _id, _role, {:rejected_stale, _, :retry}, now_us),
+  defp record(state, _id, {:rejected_stale, _, :retry}, now_us),
     do: advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
 
-  defp record(state, id, _role, {:rejected_stale, _, {:typed, :stop}}, _now_us),
+  defp record(state, id, {:rejected_stale, _, {:typed, :stop}}, _now_us),
     do: finish(state, {:held, id, :as_is}, :winner)
 
-  defp record(state, id, _role, {:rejected_stale, _, {:typed, :retry}}, now_us) do
+  defp record(state, id, {:rejected_stale, _, {:typed, :retry}}, now_us) do
     state = %{state | head_policy_error: id, method_rejected: false}
     advance(%{state | binding: {:next, :discard_passed_over}}, now_us)
   end
@@ -198,18 +141,17 @@ defmodule LassoCore.Engine do
   defp record(
          %{original: original} = state,
          _id,
-         _role,
          {:missing_block, _, {:success, :null}, _},
          _now_us
        )
        when original != :none,
        do: finish(state, original, :winner)
 
-  defp record(%{original: original} = state, id, _role, {:missing_block, _, _, _}, _now_us)
+  defp record(%{original: original} = state, id, {:missing_block, _, _, _}, _now_us)
        when original != :none,
        do: finish(state, {:attempt, id}, :winner)
 
-  defp record(state, id, _role, {:missing_block, _route, answer, evidence}, now_us) do
+  defp record(state, id, {:missing_block, _route, answer, evidence}, now_us) do
     case Recovery.assess_answer(answer, evidence) do
       {:recover, _height, routes} -> recover(state, id, routes, now_us)
       {:declined, reason} -> finish(state, {:attempt, id}, {:recovery_declined, reason})
@@ -220,35 +162,29 @@ defmodule LassoCore.Engine do
   defp record(
          state,
          id,
-         role,
          {:failure, route, category, action, %{budget_effect: effect} = evidence},
          now_us
        )
        when effect in [:release, :exclude] do
     result = {:failure, route, category, action, %{evidence | budget_effect: :keep}}
-    record(spend(state, effect), id, role, result, now_us)
+    record(spend(state, effect), id, result, now_us)
   end
 
-  defp record(%{original: original} = state, _id, _role, {:failure, _, _, _, _}, _now_us)
+  defp record(%{original: original} = state, _id, {:failure, _, _, _, _}, _now_us)
        when original != :none,
        do: finish(state, original, :winner)
 
-  defp record(%{original: original} = state, _id, _role, {:failure, _, _}, _now_us)
-       when original != :none,
-       do: finish(state, original, :winner)
-
-  defp record(%{original: original} = state, _id, _role, :cancelled, _now_us)
+  defp record(%{original: original} = state, _id, :cancelled, _now_us)
        when original != :none,
        do: finish(state, original, :winner)
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
-  defp record(state, id, _role, {:failure, _, category, :terminal, _}, _now_us),
+  defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
   defp record(
          state,
          id,
-         _role,
          {:failure, _, category, :fallback, %{head_window: {method, heads}}},
          now_us
        ) do
@@ -256,27 +192,23 @@ defmodule LassoCore.Engine do
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
-  defp record(state, id, _role, {:failure, _, category, :fallback, evidence}, now_us) do
-    cap = if category == :log_range_limit and is_map(evidence), do: Map.get(evidence, :range_cap)
+  defp record(state, id, {:failure, _, category, :fallback, evidence}, now_us) do
+    cap = if category == :log_range_limit, do: Map.get(evidence, :range_cap)
     fallback(hold_error(state, id, category, cap), [], now_us)
   end
 
-  defp record(state, id, _role, {:ok, _route}, _now_us),
+  defp record(state, id, {:ok, _route}, _now_us),
     do: finish(state, {:attempt, id}, :winner)
 
-  defp record(state, id, _role, {:app_error, _route}, _now_us),
+  defp record(state, id, {:app_error, _route}, _now_us),
     do: finish(state, {:held, id, :as_is}, :winner)
 
-  defp record(state, id, _role, {:failure, _route, category}, now_us),
-    do: advance(hold_error(state, id, category), now_us)
-
-  defp record(state, id, _role, :cancelled, _now_us),
+  defp record(state, id, :cancelled, _now_us),
     do: finish(state, {:attempt, id}, :winner)
 
   defp record(
          %{sends: 1, original: :none} = state,
          _id,
-         _role,
          {:predispatch, _, :no_candidate, :passed_over},
          now_us
        ) do
@@ -286,7 +218,6 @@ defmodule LassoCore.Engine do
   defp record(
          %{sends: sends} = state,
          _id,
-         _role,
          {:predispatch, {:next, {:fallback, _}}, :no_candidate, nil},
          now_us
        ) do
@@ -294,9 +225,8 @@ defmodule LassoCore.Engine do
     advance(state, now_us)
   end
 
-  defp record(%{sends: sends} = state, _id, role, {:predispatch, _, reason, retry_ms}, now_us) do
+  defp record(%{sends: sends} = state, _id, {:predispatch, _, reason, retry_ms}, now_us) do
     state = blocked(%{state | sends: sends - 1}, reason, retry_ms, now_us)
-    state = if role == :hedge, do: %{state | hedge_at: now_us}, else: state
     advance(state, now_us)
   end
 
@@ -314,10 +244,10 @@ defmodule LassoCore.Engine do
 
   # Non-quota attempt refusals rule out budget-only exhaustion. Candidate skips
   # never reach attempt reporting and leave the retry time alone.
-  defp blocked(%{signed: :none} = state, {:route, {:attempt_refused, _}}, _retry_ms, _now_us),
+  defp blocked(state, {:route, {:attempt_refused, _}}, _retry_ms, _now_us),
     do: attempt_refused(state, :other)
 
-  defp blocked(%{signed: :none, budget_retry_at_us: at} = state, {:quota, _}, retry_ms, now_us)
+  defp blocked(%{budget_retry_at_us: at} = state, {:quota, _}, retry_ms, now_us)
        when is_integer(retry_ms),
        do:
          attempt_refused(
@@ -366,18 +296,6 @@ defmodule LassoCore.Engine do
     end
   end
 
-  defp advance(%{confirmation: {_, _, broadcasts, _}, deadline_us: deadline} = state, now_us)
-       when now_us >= deadline,
-       do: finish(state, rejection(state, :unknown, broadcasts), :deadline)
-
-  defp advance(%{signed: signed, pending: [_], deadline_us: deadline} = state, now_us)
-       when signed != :none and now_us >= deadline,
-       do: finish(state, {:local, :indeterminate_dispatch}, :deadline)
-
-  defp advance(%{signed: signed, pending: [], deadline_us: deadline} = state, now_us)
-       when signed != :none and now_us >= deadline,
-       do: settle(state, {:local, :deadline_exhausted}, now_us)
-
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
        do: finish(state, original, :winner)
@@ -398,14 +316,14 @@ defmodule LassoCore.Engine do
          now_us
        )
        when now_us >= deadline,
-       do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
+       do: settle(state, {:local, :dispatch_budget_exhausted})
 
   defp advance(
          %{pending: [], binding: {:next, {:fallback, _}}, deadline_us: deadline} = state,
          now_us
        )
        when now_us >= deadline,
-       do: dispatch(state, :retry, now_us)
+       do: dispatch(state, :retry)
 
   # A mixed method rejection walks on once more after fallback finds no candidate.
   defp advance(
@@ -426,104 +344,36 @@ defmodule LassoCore.Engine do
   defp advance(
          %{pending: [], stop_dispatch: {:local, :fallback_exhausted}, sends: cap, max_sends: cap} =
            state,
-         now_us
+         _now_us
        ),
-       do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
+       do: settle(state, {:local, :dispatch_budget_exhausted})
 
-  defp advance(%{pending: [], stop_dispatch: {:local, :fallback_exhausted}} = state, now_us),
-    do: settle(state, {:local, :fallback_exhausted}, now_us)
+  defp advance(%{pending: [], stop_dispatch: {:local, :fallback_exhausted}} = state, _now_us),
+    do: settle(state, {:local, :fallback_exhausted})
 
   defp advance(%{deadline_us: deadline} = state, now_us) when now_us >= deadline,
     do: finish(state, choose_error(state, :deadline_exhausted), :deadline)
 
-  defp advance(%{pending: [], stop_dispatch: {:local, _} = stopped} = state, now_us),
-    do: settle(state, stopped, now_us)
+  defp advance(%{pending: [], stop_dispatch: {:local, _} = stopped} = state, _now_us),
+    do: settle(state, stopped)
 
-  defp advance(%{pending: [], sends: sends, max_sends: sends} = state, now_us),
-    do: settle(state, {:local, :dispatch_budget_exhausted}, now_us)
+  defp advance(%{pending: [], sends: sends, max_sends: sends} = state, _now_us),
+    do: settle(state, {:local, :dispatch_budget_exhausted})
 
-  defp advance(%{pending: [], next_id: 1} = state, now_us),
-    do: dispatch(state, :primary, now_us)
+  defp advance(%{pending: [], next_id: 1} = state, _now_us),
+    do: dispatch(state, :primary)
 
-  defp advance(%{pending: []} = state, now_us), do: dispatch(state, :retry, now_us)
+  defp advance(%{pending: []} = state, _now_us), do: dispatch(state, :retry)
 
-  defp advance(
-         %{pending: [_], hedge_at: hedge_at, sends: sends, max_sends: cap, stop_dispatch: :none} =
-           state,
-         now_us
-       )
-       when hedge_at != :none and hedge_at <= now_us and sends < cap,
-       do: dispatch(%{state | hedge_at: :none}, :hedge, now_us)
-
-  defp advance(state, now_us), do: {state, wake(state, now_us)}
-
-  defp dispatch(state, role, now_us) do
-    %{sends: sends, binding: binding, signed: signed} = state
-    state = %{state | sends: sends + 1, binding: :next}
-    {state, command} = launch(state, role, binding, request_kind(signed))
-    {state, [command | wake(state, now_us)]}
-  end
-
-  defp launch(
-         %{next_id: id, pending: pending, deadline_us: deadline} = state,
-         role,
-         binding,
-         kind
-       ),
-       do:
-         {%{state | next_id: id + 1, pending: pending ++ [{id, role}]},
-          {:dispatch, id, role, binding, kind, deadline}}
-
-  defp request_kind(:none), do: :request
-  defp request_kind({_, _, audience}), do: {:signed_send, audience}
-
-  defp wake(%{deadline_us: deadline}, now_us) when now_us >= deadline, do: []
-
-  defp wake(
-         %{
-           hedge_at: at,
-           deadline_us: deadline,
-           sends: sends,
-           max_sends: cap,
-           stop_dispatch: :none
-         },
-         now_us
-       )
-       when at != :none and sends < cap and at < deadline,
-       do: [{:timer, min(deadline, max(now_us + 1, at))}]
-
-  defp wake(%{deadline_us: deadline, hedge_after_us: delay}, _now_us) when delay != :none,
-    do: [{:timer, deadline}]
-
-  # An inline runner delivers its own deadline as a timeout.
-  defp wake(_state, _now_us), do: []
-
-  defp settle(
-         %{signed: {:send_raw, hash, _}, terminal_send: {route, source}} = state,
-         _local,
-         now_us
+  defp dispatch(
+         %{next_id: id, sends: sends, binding: binding, deadline_us: deadline} = state,
+         role
        ) do
-    %{possible: possible} = state
-    broadcasts = Confirmation.broadcasts(possible, route)
-
-    answered = if source == :response, do: [route], else: []
-
-    case Confirmation.lookup_routes(answered, broadcasts) do
-      :select ->
-        finish(state, {:local, :indeterminate_dispatch}, :winner)
-
-      {:routes, _} when hash == :none ->
-        finish(state, rejection(state, :unknown, broadcasts), :winner)
-
-      {:routes, routes} ->
-        lookup(%{state | confirmation: {routes, :absent, broadcasts, false}}, now_us)
-    end
+    state = %{state | next_id: id + 1, pending: [id], sends: sends + 1, binding: :next}
+    {state, [{:dispatch, id, role, binding, :request, deadline}]}
   end
 
-  defp settle(%{last_failure: {:held, _, _} = reply} = state, _local, _now_us),
-    do: finish(state, reply, :winner)
-
-  defp settle(state, {:local, reason}, _now_us),
+  defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
 
   defp hold_error(state, id, category, cap \\ nil) do
@@ -631,42 +481,6 @@ defmodule LassoCore.Engine do
   defp choose_error(_state, :no_candidate), do: {:local, :upstream_attempts_exhausted}
   defp choose_error(_state, reason), do: {:local, reason}
 
-  defp lookup(%{confirmation: {[], evidence, broadcasts, true}} = state, _now_us),
-    do: finish(state, rejection(state, evidence, broadcasts), :winner)
-
-  defp lookup(%{confirmation: {[], _, _, false}} = state, _now_us),
-    do: finish(state, {:local, :indeterminate_dispatch}, :winner)
-
-  defp lookup(%{confirmation: {_, _, broadcasts, _}, deadline_us: deadline} = state, now_us)
-       when deadline - now_us < 1_000,
-       do: finish(state, rejection(state, :unknown, broadcasts), :deadline)
-
-  defp lookup(%{confirmation: {[route | rest], evidence, broadcasts, admitted}} = state, _now_us) do
-    %{signed: {_, hash, audience}} = state
-    state = %{state | confirmation: {rest, evidence, broadcasts, admitted}}
-    {state, command} = launch(state, :confirm, {:route, route}, {:lookup, hash, audience})
-    {state, [command]}
-  end
-
-  defp confirm(state, answer, sent, now_us) do
-    %{confirmation: {routes, evidence, broadcasts, admitted}, signed: {_, hash, _}} = state
-
-    case Confirmation.combine(evidence, answer) do
-      {:halt, :found} ->
-        finish(state, {:synthesized, hash}, :winner)
-
-      {:cont, evidence} ->
-        lookup(%{state | confirmation: {routes, evidence, broadcasts, admitted or sent}}, now_us)
-    end
-  end
-
-  defp rejection(%{last_failure: reply}, evidence, broadcasts) do
-    case Confirmation.verdict(evidence, broadcasts) do
-      :indeterminate -> {:local, :indeterminate_dispatch}
-      :rejected -> reply
-    end
-  end
-
   defp finish(%{pending: pending, sends: sends, method_rejected: rejected} = state, reply, reason) do
     {cancel, ending} =
       case {reason, reply} do
@@ -686,7 +500,7 @@ defmodule LassoCore.Engine do
           {other, other}
       end
 
-    cancels = :lists.map(fn {id, _role} -> {:cancel, id, cancel} end, pending)
+    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, pending)
 
     {%{state | phase: :done, pending: []},
      cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}]}

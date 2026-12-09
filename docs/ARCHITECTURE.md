@@ -367,6 +367,21 @@ On failure: Try next channel (automatic failover)
 Record metrics per provider+transport+method
 ```
 
+### Request Engine
+
+`Lasso.RPC.RequestRunner` walks each request through the pure `LassoCore.Engine`
+(`step(state, event, now_us, now_ms)`, described in
+[the pure request core](verification/core/pure-request/README.md)). The Engine's commands are
+dispatch, cancel, timer and finish, and its events are start, result, timeout and abort.
+
+`start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
+`max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
+`dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
+request map in the start event. A request therefore runs one attempt at a time, every dispatch
+is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
+timer. Any other policy or start fails its function clause. A later budgeted hedge design
+widens the policy again with its own transcripts.
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)
