@@ -65,10 +65,10 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
-    ctx = RequestContext.mark_upstream_start(%{ctx | ledger: ctx.request})
+    ctx = RequestContext.mark_upstream_start(ctx)
 
     policy = %{
-      max_sends: ctx.ledger.budget.dispatch_limit,
+      max_sends: ctx.request.budget.dispatch_limit,
       hedge_after_us: :none,
       settle: :first_accepted,
       dispatched_error: SignedSend.dispatched_error(ctx)
@@ -106,9 +106,13 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
-    %{walk: %{ctx: %{ledger: ledger} = ctx}} = state
-    budget = Budget.cap_deadline(ledger.budget, cap - ctx.started_at_us)
-    state = %{ledger(state, %{ledger | budget: budget}) | recovery: {id, :alternate_unavailable}}
+    %{walk: %{ctx: %{request: request} = ctx}} = state
+    budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
+
+    state = %{
+      request(state, %{request | budget: budget})
+      | recovery: {id, :alternate_unavailable}
+    }
 
     case Shell.recover_missing(routes, state.walk) do
       {:ok, walk} -> candidate(skipped(%{state | walk: walk}), id, binding)
@@ -212,8 +216,8 @@ defmodule Lasso.RPC.RequestRunner do
          not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
       refuse(state, id, binding, {:route, :demote})
     else
-      case Budget.admit_candidate(ctx.ledger.budget, RequestContext.since_start_us(ctx)) do
-        {:ok, budget} -> validate(ledger(state, %{ctx.ledger | budget: budget}), id, binding)
+      case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
+        {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
         {:error, reason} -> refuse(state, id, binding, {:request, reason})
       end
     end
@@ -247,8 +251,8 @@ defmodule Lasso.RPC.RequestRunner do
     with :ok <- Shell.check_chain_identity(channel, ctx),
          {{instance, transport}, now, fallback} = Shell.reservation(walk),
          {:ok, budget, timeout} <-
-           Budget.reserve_dispatch(ctx.ledger.budget, instance, transport, now, fallback) do
-      state = ledger(state, %{ctx.ledger | budget: budget})
+           Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback) do
+      state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout))
     else
       {:error, :chain_identity_rejected = reason} ->
@@ -314,7 +318,7 @@ defmodule Lasso.RPC.RequestRunner do
           not match?(Ending.deadline(), observed.ending) ->
         state = recovered(release(state), :alternate_failed)
         ctx = note_failure(walk.ctx, walk.attempt)
-        state = %{state | walk: %{state.walk | ctx: %{ctx | ledger: state.walk.ctx.ledger}}}
+        state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
 
         case report.refusal do
           {:refused, delay, elapsed} ->
@@ -391,7 +395,7 @@ defmodule Lasso.RPC.RequestRunner do
     {walk, disposition, summary} =
       if report.disposition == :retry do
         ctx = policy_rejected(walk)
-        ctx = %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+        ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
         {category, code} = Request.attempt_error_summary(report.rejection)
 
         {%{walk | ctx: ctx, source: walk.rest, passed_over: []}, :retry,
@@ -450,7 +454,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure_evidence(
-         %{walk: %{ctx: %{ledger: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
+         %{walk: %{ctx: %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
@@ -463,9 +467,9 @@ defmodule Lasso.RPC.RequestRunner do
     if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
   end
 
-  defp excluded(%{walk: %{ctx: %{ledger: ledger}}} = state),
+  defp excluded(%{walk: %{ctx: %{request: request}}} = state),
     do:
-      {ledger(state, %{ledger | budget: Budget.exclude_refused_dispatch(ledger.budget)}),
+      {request(state, %{request | budget: Budget.exclude_refused_dispatch(request.budget)}),
        %{budget_effect: :exclude}}
 
   defp failure_kind(ctx, observed) do
@@ -532,7 +536,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp moved_on(ctx, state) do
     ctx = note_failure(ctx, Map.fetch!(state.attempts, state.fallback))
-    %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+    %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
   end
 
   defp note_failure(ctx, attempt) do
@@ -540,23 +544,23 @@ defmodule Lasso.RPC.RequestRunner do
     Shell.note_failure(ctx, attempt.channel, attempt.outcome.fact, reason)
   end
 
-  defp skipped(%{walk: %{ctx: %{ledger: ledger}}} = state, reason \\ nil),
+  defp skipped(%{walk: %{ctx: %{request: request}}} = state, reason \\ nil),
     do:
-      ledger(state, %{
-        ledger
-        | retries: ledger.retries + 1,
-          terminal_reason: reason || ledger.terminal_reason
+      request(state, %{
+        request
+        | retries: request.retries + 1,
+          terminal_reason: reason || request.terminal_reason
       })
 
-  defp release(%{walk: %{ctx: %{ledger: ledger}, channel: channel}} = state),
+  defp release(%{walk: %{ctx: %{request: request}, channel: channel}} = state),
     do:
-      ledger(state, %{
-        ledger
-        | budget: Budget.release_dispatch(ledger.budget, channel.instance_id, channel.transport)
+      request(state, %{
+        request
+        | budget: Budget.release_dispatch(request.budget, channel.instance_id, channel.transport)
       })
 
-  defp ledger(%{walk: %{ctx: ctx} = walk} = state, ledger),
-    do: %{state | walk: %{walk | ctx: %{ctx | ledger: ledger}}}
+  defp request(%{walk: %{ctx: ctx} = walk} = state, request),
+    do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
   defp refuse(state, id, binding, reason, retry \\ nil) do
     state =

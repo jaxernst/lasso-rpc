@@ -1747,12 +1747,12 @@ defmodule Lasso.RPC.RequestPipeline do
     guard_state = if caller_guard == :unchecked, do: :unchecked, else: :checked
 
     {request, openness} =
-      case Request.error_openness(guard_state, ctx.ledger || ctx.request, jerr.category) do
+      case Request.error_openness(guard_state, ctx.request, jerr.category) do
         {request, :ask} -> Request.completion_guard(request, completion_guard(ctx, caller_guard))
         decision -> decision
       end
 
-    ctx = if ctx.ledger, do: %{ctx | ledger: request}, else: %{ctx | request: request}
+    ctx = %{ctx | request: request}
     {ctx, openness}
   end
 
@@ -2177,7 +2177,6 @@ defmodule Lasso.RPC.RequestPipeline do
         shadow_predictions: %{},
         rpc_request: nil,
         prepared_request: nil,
-        request: ctx.ledger || ctx.request,
         opts: opts
     }
   end
