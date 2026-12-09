@@ -91,6 +91,81 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a send whose third attempt returns an invalid body or times out serves that attempt's error at the cap over HTTP",
     do: cap_attempt_error(:http)
 
+  test "a send whose third attempt returns an invalid body or times out serves that attempt's error at the cap over a batch item",
+    do: cap_attempt_error(:batch)
+
+  test "a send whose third attempt returns an invalid body or times out serves that attempt's error at the cap over a client WebSocket",
+    do: cap_attempt_error(:ws)
+
+  test "a send that reaches its cap with a candidate left counts no pop of that candidate" do
+    journey(4, fn tenant, fleets ->
+      for fleet <- fleets, do: Fleet.script(fleet, @send, [], @underpriced)
+      terminal = Settle.listen([:lasso, :rpc, :request, :terminal])
+
+      try do
+        metered = %{tenant | rpc_url: tenant.rpc_url <> "?include_meta=body"}
+        {body, sends} = send_through(metered, fleets, @send, :http)
+        assert body["error"]["message"] == "replacement transaction underpriced", inspect(body)
+        assert sends == Enum.map(Enum.take(fleets, 3), &{&1.name, @send})
+        assert body["lasso_meta"]["retries"] == 2, inspect(body["lasso_meta"])
+
+        {_, _, metadata} =
+          Settle.event(
+            terminal,
+            &(&1.profile == tenant.profile and &1.method == @send and
+                &1.request_origin == :client),
+            5_000
+          )
+
+        assert {metadata.failovers, metadata.candidate_admission_count, metadata.dispatch_count} ==
+                 {2, 3, 3}
+      after
+        Settle.unlisten(terminal)
+      end
+    end)
+  end
+
+  test "an uncaptured send with no route left serves its last dispatched error with that error's retry flag" do
+    for ingress <- [:http, :batch, :ws] do
+      journey(2, fn tenant, [first, second] = fleets ->
+        Fleet.script(first, @send, [], @underpriced)
+        Fleet.script(second, @send, [], {:status, 200, [], "<html>nope</html>"})
+
+        {body, sends} = send_through(tenant, fleets, @send, ingress)
+
+        assert %{"code" => -32_000, "message" => "Invalid upstream response", "data" => data} =
+                 body["error"],
+               inspect({ingress, body})
+
+        assert data["retryable"] == true, inspect({ingress, body})
+        assert sends == [{first.name, @send}, {second.name, @send}]
+      end)
+    end
+  end
+
+  test "a captured send with no route left serves its last dispatched error with that error's retry flag" do
+    for ingress <- [:http, :batch, :ws] do
+      journey(2, fn tenant, [public, relay] = fleets ->
+        Tenant.replace!(tenant, fleets,
+          providers: %{relay.name => %{"role" => "reserved"}},
+          chain: %{"routes" => %{"sends" => %{"only" => [relay.name]}}}
+        )
+
+        Fleet.script(public, @send, [], {:answer, hash()})
+        Fleet.script(relay, @send, [], {:status, 200, [], "<html>nope</html>"})
+
+        {body, sends} = send_through(tenant, fleets, @send, ingress)
+
+        assert %{"code" => -32_000, "message" => "Invalid upstream response", "data" => data} =
+                 body["error"],
+               inspect({ingress, body})
+
+        assert data["retryable"] == true, inspect({ingress, body})
+        assert sends == [{relay.name, @send}]
+      end)
+    end
+  end
+
   test "a caller that leaves mid-send leaves the send on its one upstream over HTTP",
     do: abandoned(:http)
 
