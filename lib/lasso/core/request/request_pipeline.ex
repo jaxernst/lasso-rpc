@@ -1566,11 +1566,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # An attempt cut off at its deadline answers with its translated timeout, not the owner's
   # expiry reason.
-  defp failure_error(
-         %{outcome: %{fact: %AttemptTerminal.Deadline{}}, error: %JError{} = error},
-         _
-       ),
-       do: error
+  defp failure_error(%{outcome: %{fact: %AttemptTerminal.Deadline{}}, error: error}, _),
+    do: error
 
   defp failure_error(%{channel: channel}, reason),
     do: JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
@@ -1928,9 +1925,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :head_policy, retry}, ctx, _given),
     do: retry_flag(head_policy_error(ctx), retry)
-
-  defp render_error({:held, :last_attempt, retry}, ctx, _given),
-    do: retry_flag(ctx.last_attempt_error, retry)
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
