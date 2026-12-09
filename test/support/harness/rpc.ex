@@ -2,6 +2,7 @@ defmodule Lasso.Test.Harness.Rpc do
   @moduledoc "Real Finch HTTP and Mint WebSocket clients for harness surfaces."
   alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Differential.Recorder
+  alias Lasso.Test.Harness.Settle
 
   def call(credentials, method, params \\ [], opts \\ []) do
     id =
@@ -30,6 +31,19 @@ defmodule Lasso.Test.Harness.Rpc do
 
     Recorder.received(id, {response.status, visible_headers(response.headers), body})
     %{id: id, status: response.status, headers: response.headers, body: body}
+  end
+
+  @doc "Waits for a pinned WebSocket read before a subscription expects a specific upstream."
+  def await_upstream_websocket(credentials, fleet) do
+    query = URI.encode_query(transport: "ws", provider_override: fleet.name)
+    url = credentials.rpc_url |> URI.parse() |> URI.append_query(query) |> URI.to_string()
+
+    Settle.await("#{fleet.name} upstream WebSocket route", fn ->
+      case call(%{rpc_url: url}, "eth_gasPrice") do
+        %{status: 200, body: %{"result" => _}} -> {:ok, :ready}
+        response -> response
+      end
+    end)
   end
 
   # The headers Lasso writes for a client, apart from the per-request identifier.

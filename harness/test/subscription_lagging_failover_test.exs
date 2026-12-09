@@ -473,7 +473,7 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
 
     try do
       # Priority applies to connected upstreams. Begin failover scenarios on the preferred one.
-      await_preferred_websocket(tenant, a)
+      Rpc.await_upstream_websocket(tenant, a)
 
       params = if kind == :logs, do: ["logs", %{"address" => @address}], else: ["newHeads"]
       Rpc.send!(wire, "eth_subscribe", params, 1)
@@ -508,17 +508,6 @@ defmodule Lasso.Harness.SubscriptionLaggingFailoverTest do
       Fleet.stop(b)
       Agent.stop(chain)
     end
-  end
-
-  defp await_preferred_websocket(tenant, fleet) do
-    url = tenant.rpc_url <> "?transport=ws&provider_override=" <> fleet.name
-
-    Settle.await("preferred upstream WebSocket route", fn ->
-      case Rpc.call(%{rpc_url: url}, "eth_gasPrice") do
-        %{body: %{"result" => "0x10"}} -> {:ok, :ready}
-        response -> response
-      end
-    end)
   end
 
   # The client process exits once Lasso closes its socket.
