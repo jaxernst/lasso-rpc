@@ -864,12 +864,8 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_answer({:held, attempt, retry, fallback?}, %{ctx: ctx}) do
     {error, ctx} =
       if retry == :not_retriable do
-        error =
-          if match?(%Lasso.RPC.AttemptTerminal.Deadline{}, attempt.outcome.fact),
-            do: attempt.error,
-            else: ctx.last_attempt_error || attempt.error
-
-        {error, RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)}
+        {ctx.last_attempt_error || attempt.error,
+         RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)}
       else
         ctx =
           if fallback?,
@@ -1552,7 +1548,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc "Records a failed attempt's latency, capacity and credential evidence and its error."
-  def note_failure(ctx, %{channel: channel, outcome: %{fact: fact} = outcome}) do
+  def note_failure(ctx, %{channel: channel, outcome: %{fact: fact} = outcome} = attempt) do
     {reason, _latency_ms} = owner_error(outcome)
     observe_upstream_capacity(channel, fact, reason)
 
@@ -1561,18 +1557,23 @@ defmodule Lasso.RPC.RequestPipeline do
     else
       maybe_observe_credential_failure(ctx, channel, reason)
 
-      ctx
-      |> RequestContext.add_upstream_latency(fact_latency_ms(fact))
-      |> last_attempt_error(channel, reason)
+      %{
+        RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
+        | last_attempt_error: failure_error(attempt, reason)
+      }
     end
   end
 
-  defp last_attempt_error(ctx, channel, reason),
-    do: %{
-      ctx
-      | last_attempt_error:
-          JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
-    }
+  # An attempt cut off at its deadline answers with its translated timeout, not the owner's
+  # expiry reason.
+  defp failure_error(
+         %{outcome: %{fact: %AttemptTerminal.Deadline{}}, error: %JError{} = error},
+         _
+       ),
+       do: error
+
+  defp failure_error(%{channel: channel}, reason),
+    do: JError.from(reason, provider_id: channel.provider_id, transport: channel.transport)
 
   defp maybe_observe_credential_failure(ctx, channel, %JError{
          category: category,
