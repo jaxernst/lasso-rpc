@@ -367,6 +367,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
   test "an unpinned subscription fails over to a source the route allows when its provider is reserved" do
     world(~w(paid own), fn tenant, %{"paid" => paid, "own" => own} = fleets ->
       ws = subscribable(tenant, fleets)
+      Rpc.await_upstream_websocket(tenant, paid)
       wire = wire!(tenant, "priority")
 
       try do
@@ -406,6 +407,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
         chain: %{"routes" => archived}
       )
 
+      Rpc.await_upstream_websocket(tenant, paid)
       wire = wire!(tenant, "priority")
 
       try do
@@ -455,6 +457,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
         chain: %{"routes" => backfill.(~w(archive mirror))}
       )
 
+      Rpc.await_upstream_websocket(tenant, paid)
       wire = wire!(tenant, "priority")
 
       try do

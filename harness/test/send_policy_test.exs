@@ -718,6 +718,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
     backup = Rpc.wire!(URI.to_string(backup_uri))
 
     try do
+      Rpc.await_upstream_websocket(tenant, relay)
       Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
       ref = wire.reference
       assert_receive {:rpc_frame, ^ref, {:text, bytes}}, 5_000
