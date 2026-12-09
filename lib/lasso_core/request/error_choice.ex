@@ -7,7 +7,7 @@ defmodule LassoCore.Request.ErrorChoice do
 
   - `{:held, source, retry}`: an error the request already holds, answered as it is or with
     its retry flag cleared, and with whatever response bytes it retains. `source` is
-    `:head_policy`, `:last_attempt`, `:log_range` or `:given`, the error the caller of the
+    `:head_policy`, `:log_range` or `:given`, the error the caller of the
     rule passed in.
   - `{:bounded, reason}`, `:budget_exhausted`, `{:last_attempt_summary, code, category}` and
     `{:no_upstream_completed, reason}`: an error Lasso makes, with no upstream bytes.
@@ -18,7 +18,7 @@ defmodule LassoCore.Request.ErrorChoice do
   """
 
   @type category :: atom()
-  @type held_source :: :head_policy | :last_attempt | :log_range | :given
+  @type held_source :: :head_policy | :log_range | :given
   @type local_choice ::
           {:bounded,
            :deadline_exhausted | :dispatch_budget_exhausted | :candidate_budget_exhausted}
