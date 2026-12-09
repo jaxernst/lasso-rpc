@@ -12,8 +12,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An upstream's error claim is no longer checked against a second upstream. Lasso returns the upstream's error or continues failover as it would for any error.
 - A `null` block or empty logs answer that arrives in time is now served when Lasso skips the missing-block retry, even if Lasso's own work after it runs past the deadline. Before, it could become a deadline error.
 - After an upstream reports a missing numeric block on a fixed-block state read, Lasso can move candidates whose fresh head is below the block to the end of the next eight candidates. This reorders failover within the same dispatch budget. A read can still use the whole budget.
+- Every request, signed transaction sends included, now runs on one request runner over the pure routing core, and the previous request walk is deleted. Replies and upstream sends match v0.13.0 apart from the items below.
+- When a request ends at its send limit with candidates still unused, `lasso_rpc_failovers_total`, `lasso_meta.retries` and the routing decision's candidate admission count no longer count the candidate the limit blocked. They used to count one failover more than was sent.
+- A request that ends at its send limit answers with its last upstream error, even when the next candidate would also have run out of deadline or candidate budget. Before, Lasso could answer with its own "deadline exhausted" or "candidate budget exhausted" error in that case.
+- When Lasso answers with an error held from an earlier attempt, such as a log range limit or a relay's capacity refusal, `lasso_meta` and the routing decision name the upstream whose error is served. They used to name the last upstream tried.
+- A log read whose last attempt hit a range limit records `log_range_limit` as its exhaustion category, where it recorded the upstream's own category.
 
 ### Fixed
+
+- A signed send that ends at its send limit keeps the upstream's own retry flag and `next_action`. Lasso used to clear them when another route was left, even though the error's `next_action` says the same signed transaction is safe to resend.
+- A signed send that ends at its send limit on an invalid or empty upstream body answers `-32000 Invalid upstream response`, and one whose last attempt times out answers `-32007 Request timeout`. They used to answer `-32700 Invalid JSON-RPC response format`, the code for a malformed client request, and `-32000 Unknown error`.
 
 - HTTP batch items and WebSocket requests have up to five seconds to finish recording abandonment and release resources after the client disconnects. Only an owner stuck past the shutdown bound is killed without a terminal event.
 
