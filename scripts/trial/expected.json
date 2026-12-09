@@ -1,15 +1,40 @@
 {
+  "S1": {
+    "lasso": { "success_after_30s": { "min": 0.99 } },
+    "lasso-fastest": { "success_after_30s": { "min": 0.99 } },
+    "lasso-bf": { "success_after_30s": { "min": 0.99 } }
+  },
   "S2": {
     "lasso": { "success_after_30s": { "min": 0.99 } },
     "lasso-fastest": { "success_after_30s": { "min": 0.99 } }
+  },
+  "S2m": {
+    "lasso": { "success_after_switch_60s": { "min": 0.99 } },
+    "lasso-fastest": { "success_after_switch_60s": { "min": 0.99 } },
+    "lasso-bf": { "success_after_switch_60s": { "min": 0.99 } }
   },
   "S2r": {
     "lasso": { "switched_share_last_120s": { "min": 0.5 } },
     "lasso-fastest": { "switched_share_last_120s": { "min": 0.5 } }
   },
+  "S3": {
+    "lasso": { "success_after_30s": { "min": 0.99 } },
+    "lasso-fastest": { "success_after_30s": { "min": 0.99 } },
+    "lasso-bf": { "success_after_30s": { "min": 0.99 } }
+  },
   "S4": {
     "lasso-fastest": { "stale_rate": { "max": 0.02 } },
     "lasso-bf": { "stale_rate": { "max": 0.02 } }
+  },
+  "S5": {
+    "lasso": { "state_reads_from_up1_after_30s": { "min": 0.9 } },
+    "lasso-fastest": { "state_reads_from_up1_after_30s": { "min": 0.99 } },
+    "lasso-bf": { "state_reads_from_up1_after_30s": { "min": 0.9 } }
+  },
+  "S6": {
+    "lasso": { "success_after_30s": { "min": 0.99 } },
+    "lasso-fastest": { "success_after_30s": { "min": 0.99 } },
+    "lasso-bf": { "success_after_30s": { "min": 0.99 } }
   },
   "S9b": {
     "lasso": { "sends_delivered": { "min": 1 } },
@@ -26,6 +51,11 @@
     "lasso-lb": { "sends_delivered": { "min": 1 } },
     "lasso-learned": { "sends_delivered": { "min": 1 } },
     "lasso-unlearned": { "sends_delivered": { "min": 1 } }
+  },
+  "S9s": {
+    "lasso": { "sends_delivered": { "min": 1 } },
+    "lasso-fastest": { "sends_delivered": { "min": 1 } },
+    "lasso-bf": { "sends_delivered": { "min": 1 } }
   },
   "S12": {
     "lasso-fastest": { "sent_to_hang_after_30s": { "max": 0.02 } },
