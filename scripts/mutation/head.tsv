@@ -1,1 +1,4 @@
-# All valid mutants are killed.
+# Head mutants that survive the core tests and vectors.
+09942f832e68	survived	equivalent: a block timestamp equal to its installation leaves the floor expired only once the head is older than the window, so the reseat then rests on the newer-than-floor test either way
+c7d0246eee43	survived	equivalent: when the block timestamp equals the installation time both expiry clauses compute the same age
+db94fbd11ac7	survived	equivalent: a block timestamp equal to now gives age zero in the first clause and a non-positive age in the second, and neither exceeds the window

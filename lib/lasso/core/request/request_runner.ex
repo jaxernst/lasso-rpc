@@ -4,7 +4,18 @@ defmodule Lasso.RPC.RequestRunner do
   require LassoCore.Ending
 
   alias Lasso.BlockPublication.Admission
-  alias Lasso.RPC.{Channel, MissingBlock, NullRecovery, RequestContext, SignedSend, StaleHedge}
+  alias Lasso.JSONRPC.Error, as: JError
+
+  alias Lasso.RPC.{
+    Channel,
+    ExecutionEnding,
+    MissingBlock,
+    NullRecovery,
+    RequestContext,
+    SignedSend,
+    StaleHedge
+  }
+
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias LassoCore.{Budget, Classify, Ending, Engine, MethodKind, Request}
 
@@ -379,7 +390,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     {walk, disposition, summary} =
       if report.disposition == :retry do
-        {_, ctx} = Shell.policy_rejected(walk)
+        ctx = policy_rejected(walk)
         ctx = %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
         {category, code} = Request.attempt_error_summary(report.rejection)
 
@@ -395,6 +406,13 @@ defmodule Lasso.RPC.RequestRunner do
       record(state, observed, summary),
       {:result, id, {:rejected_stale, observed.route, {:typed, disposition}}}
     )
+  end
+
+  defp policy_rejected(%{attempt: %{channel: channel} = attempt, ctx: ctx}) do
+    %{outcome: %{fact: fact}, decision: {:retry, error}} = attempt
+    latency_ms = fact |> ExecutionEnding.from_fact() |> Ending.latency_ms()
+    error = JError.from(error, provider_id: channel.provider_id, transport: channel.transport)
+    %{RequestContext.add_upstream_latency(ctx, latency_ms) | last_attempt_error: error}
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
@@ -577,10 +595,10 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp finish({:attempt, _}, _, %{recovery: {_, decision}, walk: walk}),
-    do: NullRecovery.restore(decision, walk)
+    do: restore(decision, walk)
 
   defp finish({:stopped, :caller_gone}, _, %{recovery: {_, _}, walk: walk}),
-    do: NullRecovery.restore(:caller_gone, walk)
+    do: restore(:caller_gone, walk)
 
   defp finish(reply, ending, %{recovery: {_, _}, walk: walk} = state) do
     walk = Shell.effect({:release_answer, :held, :null_recovery_discarded}, walk)
@@ -588,7 +606,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp finish({:attempt, id}, {:recovery_declined, reason}, %{walk: walk, attempts: attempts}),
-    do: NullRecovery.decline(reason, %{walk | attempt: Map.fetch!(attempts, id)})
+    do: decline(reason, %{walk | attempt: Map.fetch!(attempts, id)})
 
   defp finish({:attempt, id}, _, %{walk: walk, attempts: attempts}),
     do: Shell.finish(:serve_success, %{walk | attempt: Map.fetch!(attempts, id)})
@@ -709,6 +727,35 @@ defmodule Lasso.RPC.RequestRunner do
         else: ctx
 
     Shell.render_held(attempt, retry, ctx, fallback? and ending != :dispatch_budget_exhausted)
+  end
+
+  # The held original is served after its alternate, unless the caller has left.
+  defp restore(:caller_gone, walk), do: abandon(walk)
+
+  defp restore(decision, %{ctx: ctx} = walk) do
+    :ok = NullRecovery.decision(ctx, decision)
+    walk = Shell.effect({:retire_error, :null_recovery_discarded}, walk)
+    if caller_gone?(walk), do: abandon(walk), else: Shell.finish(:serve_original, walk)
+  end
+
+  # A declined recovery is written first, then the answer is served only if its caller outlived the write.
+  defp decline(decision, %{ctx: ctx} = walk) do
+    :ok = NullRecovery.decision(ctx, decision)
+
+    if caller_gone?(walk) do
+      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, walk)
+      Shell.finish({:stop, :caller_abandoned}, walk)
+    else
+      Shell.finish(:serve_success, walk)
+    end
+  end
+
+  defp caller_gone?(walk),
+    do: Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned
+
+  defp abandon(walk) do
+    walk = Shell.effect({:release_answer, :held, :caller_abandoned}, walk)
+    Shell.finish({:stop, :caller_abandoned}, walk)
   end
 
   # A stale last send at the cap ends as candidate exhaustion when its retry would pop nothing.

@@ -503,8 +503,7 @@ defmodule Lasso.RPC.RequestContext do
                started_at_us,
                deadline_us
              ),
-             ctx.method,
-             if(opts.provider_override, do: :pinned, else: :unpinned)
+             ctx.method
            )}
       end
 

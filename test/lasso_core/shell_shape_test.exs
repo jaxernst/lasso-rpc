@@ -1,25 +1,11 @@
 defmodule LassoCore.ShellShapeTest do
   @moduledoc """
-  The request shell, read from its compiled module, has one loop: it calls the request machine
-  at one site and takes the effects, query and result from the step it returned. A shell
-  that took a decision back from the machine would need a second call site or an action the
-  machine did not return.
+  The request shell, read from its compiled modules: the runner steps the Engine at one site,
+  and the shell completes, renders and accounts for a request at fixed boundaries.
   """
   use ExUnit.Case, async: true
 
   @shell Lasso.RPC.RequestPipeline
-  @machine {LassoCore.Request, :step, 2}
-
-  test "only the shell's loop calls the request machine" do
-    callers =
-      for {module, forms} <- compiled(),
-          {:function, _, name, arity, _} = form <- forms,
-          remote_call <- calls(form),
-          remote_call === @machine,
-          do: {module, name, arity}
-
-    assert callers == [{@shell, :walk, 2}]
-  end
 
   test "the runner has one Engine step call site" do
     engine = {LassoCore.Engine, :step, 4}
@@ -31,50 +17,6 @@ defmodule LassoCore.ShellShapeTest do
           do: {name, arity}
 
     assert sites == [{:step, 2}]
-  end
-
-  test "the loop takes effects, queries and results from the step" do
-    forms = forms(@shell)
-
-    sites =
-      for {:function, _, name, arity, _} = form <- forms,
-          {:local, callee, callee_arity} <- calls(form),
-          {callee, callee_arity} in [query: 2, finish: 2, effect: 2, effects: 2],
-          do: {{callee, callee_arity}, {name, arity}}
-
-    assert Enum.sort(sites) == [
-             {{:effect, 2}, {:effects, 2}},
-             {{:effects, 2}, {:effects, 2}},
-             {{:effects, 2}, {:walk, 2}},
-             {{:effects, 2}, {:walk, 2}},
-             {{:finish, 2}, {:walk, 2}},
-             {{:query, 2}, {:walk, 2}}
-           ]
-
-    [{:function, _, :walk, 2, [walk]}] = for {:function, _, :walk, 2, _} = f <- forms, do: f
-
-    assert {:clause, _, [_observation, _shell], [],
-            [
-              {:case, _,
-               {:call, _, {:remote, _, {:atom, _, LassoCore.Request}, {:atom, _, :step}}, _},
-               [await, done]}
-            ]} = walk
-
-    assert {:clause, _, [{:tuple, _, [{:atom, _, :await}, _, await_effects, query]}], [],
-            await_body} = await
-
-    assert {:clause, _,
-            [{:tuple, _, [{:atom, _, :done}, done_effects, {:tuple, _, [_, result]}]}], [],
-            done_body} = done
-
-    assert [{:local, :query, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
-             calls_with_args(await_body)
-
-    assert [{:local, :finish, 2, [_, _]}, {:local, :effects, 2, [_, _]}] =
-             calls_with_args(done_body)
-
-    assert action_variables(await_body) == [variable(query), variable(await_effects)]
-    assert action_variables(done_body) == [variable(result), variable(done_effects)]
   end
 
   test "the request completes its prepared answer at one boundary" do
@@ -97,21 +39,14 @@ defmodule LassoCore.ShellShapeTest do
   end
 
   test "the missing-block decline reads only caller liveness after the decision writer" do
-    assert [{:function, _, :query, 2, clauses}] =
-             for({:function, _, :query, 2, _} = form <- forms(@shell), do: form)
-
-    assert [body] =
+    assert [{:function, _, :decline, 2, [clause]}] =
              for(
-               {:clause, _, [{:tuple, _, [{:atom, _, :decline_missing}, _]}, _], [], body} <-
-                 clauses,
-               do: body
+               {:function, _, :decline, 2, _} = form <- forms(Lasso.RPC.RequestRunner),
+               do: form
              )
 
-    assert calls(body) == [
-             {Lasso.RPC.NullRecovery, :decision, 2},
-             {:local, :walk, 2},
-             {:local, :caller_status, 1}
-           ]
+    assert [{Lasso.RPC.NullRecovery, :decision, 2}, {:local, :caller_gone?, 1} | _] =
+             calls(clause)
   end
 
   test "the owner terminal renderer consumes the request's choice" do
@@ -135,28 +70,9 @@ defmodule LassoCore.ShellShapeTest do
     refute {Lasso.RPC.RequestContext, :put_terminal_reason, 2} in calls(clauses ++ guard)
   end
 
-  test "exhaustion renders the preliminary, profile and final choices in order" do
-    assert [{:function, _, :prepare_answer, 2, clauses}] =
-             for({:function, _, :prepare_answer, 2, _} = form <- forms(@shell), do: form)
-
-    assert [{choices, body}] =
-             for(
-               {:clause, _, [{:tuple, _, [{:atom, _, :exhausted} | choices]}, _], [], body} <-
-                 clauses,
-               do: {Enum.take(choices, 3), body}
-             )
-
-    assert Enum.map(choices, &variable/1) ==
-             for(
-               {:local, :render_error, 3, [choice | _]} <- calls_with_args(body),
-               do: variable(choice)
-             )
-  end
-
   test "the shell reads request accounting through RequestContext" do
     exceptions = %{
       "lib/lasso/core/request/request_pipeline.ex" => [
-        :walk,
         :error_openness,
         :release_execution_payloads
       ]
@@ -193,22 +109,7 @@ defmodule LassoCore.ShellShapeTest do
     assert reads == []
   end
 
-  defp action_variables(body) do
-    for {:local, callee, _, [argument | _]} <- calls_with_args(body),
-        callee in [:effects, :finish, :query],
-        do: variable(argument)
-  end
-
   defp variable({:var, _, name}), do: name
-
-  defp compiled do
-    for path <- :code.get_path(),
-        to_string(path) =~ "lasso/ebin",
-        file <- Path.wildcard(Path.join(to_string(path), "Elixir.*.beam")),
-        module = file |> Path.basename(".beam") |> String.to_atom(),
-        not String.starts_with?(Atom.to_string(module), "Elixir.LassoCore"),
-        do: {module, forms(module)}
-  end
 
   defp forms(module) do
     {:ok, {^module, [abstract_code: {:raw_abstract_v1, forms}]}} =

@@ -12,6 +12,7 @@
                                  {ok,true}}.
 {'authoritative_not_dispatched?',[{cancelled,not_dispatched,1200}],{ok,true}}.
 {'unrecognized_rejection?',[{some,capacity}],{ok,false}}.
+{'unrecognized_rejection?',[none],{ok,true}}.
 {latency_ms,[{response,application_error,
                        {some,-32000},
                        {some,quota},
