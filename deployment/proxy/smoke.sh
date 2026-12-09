@@ -62,6 +62,11 @@ wait_for_proxy() {
     sleep 1
   done
   echo "Proxy did not enforce authentication at $address (last status $status)" >&2
+  docker ps --all --filter name=lasso- >&2 || true
+  for proxy in lasso-caddy-ci lasso-nginx-ci; do
+    docker logs "$proxy" >&2 2>&1 || true
+  done
+  ss -ltnp 2>/dev/null | grep -E ':(80|443|4080) ' >&2 || true
   return 1
 }
 
