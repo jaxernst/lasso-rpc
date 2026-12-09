@@ -184,13 +184,11 @@ Lasso.Application
 - Per-chain health probe coordinator (one per unique chain)
 - 200ms tick cycle, probes one instance per tick with exponential backoff
 - Writes results to `:lasso_instance_state` ETS
-- Replaces per-(profile, chain) BatchCoordinator (deleted)
 
 **Lasso.Providers.CandidateListing** (Module, not GenServer)
 
 - Pure ETS reads for provider selection
 - 8-stage filter pipeline: transport availability, WS liveness, circuit state, rate limits, lag, min block height filtering, archival, exclusions
-- Replaces ProviderPool.list_candidates (ProviderPool deleted)
 
 **ProfileChainSupervisor** (`Lasso.ProfileChainSupervisor`)
 
@@ -200,7 +198,7 @@ Lasso.Application
 **ChainSupervisor** (`Lasso.RPC.ChainSupervisor`)
 
 - Per-(profile, chain) supervisor providing policy isolation
-- No longer starts per-provider processes (health/CBs/WS/BlockSync are shared at instance level)
+- Starts no per-provider processes; health, circuit breakers, WebSocket connections and BlockSync are shared at instance level
 - Children: TransportRegistry, ClientSubscriptionRegistry, UpstreamSubscriptionPool, StreamSupervisor
 
 **CircuitBreaker** (`Lasso.Core.Support.CircuitBreaker`)
@@ -229,7 +227,6 @@ Lasso.Application
 - Polls via HTTP when its chain's round asks, or subscribes via WS, depending
   on provider capabilities
 - Fan-out broadcasts to all profiles using this instance
-- Replaces per-(profile, provider_id) workers (migrated from profile-scoped to instance-scoped)
 
 **TransportRegistry** (`Lasso.RPC.TransportRegistry`)
 
@@ -242,7 +239,6 @@ Lasso.Application
 - Handles subscription lifecycle (`eth_subscribe`, `eth_unsubscribe`) with the upstream provider
 - Receives events from WSConnection via PubSub topic `ws:subs:instance:{instance_id}`
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry)
-- Replaces per-profile `UpstreamSubscriptionManager` (deleted)
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -351,28 +347,35 @@ have broadcast them, and decorates transaction send errors before terminal proje
 ```
 Client Request
      ↓
-RequestPipeline.execute_via_channels/4
+RequestPipeline.execute_via_channels/4 (execute_owned/5 with an owned scope)
      ↓
-Selection.select_best_http_provider(profile, chain, method)
+RequestRunner.run/1
+     ├─ RequestPipeline.prepare/1, then select_channels/1: ordered candidate channels
+     └─ LassoCore.Engine.step/4 loop: one attempt at a time, failover to the next channel
      ↓
-Returns ordered channels: [
-  %Channel{provider: "alchemy", transport: :http},
-  %Channel{provider: "infura", transport: :ws}
-]
+TransactionConfirmation.confirm/6 (acts only on raw transaction sends)
      ↓
-Attempt request on first channel
-     ↓
-On failure: Try next channel (automatic failover)
-     ↓
-Record metrics per provider+transport+method
+Response; each attempt records metrics per provider, transport and method
 ```
 
 ### Request Engine
 
-`Lasso.RPC.RequestRunner` walks each request through the pure `LassoCore.Engine`
+`Lasso.RPC.RequestRunner` runs every request through the pure `LassoCore.Engine`
 (`step(state, event, now_us, now_ms)`, described in
 [the pure request core](verification/core/pure-request/README.md)). The Engine's commands are
 dispatch, cancel, timer and finish, and its events are start, result, timeout and abort.
+
+- `{:dispatch, id, role, binding, :request, deadline_us}` sends attempt `id` as `:primary`
+  or `:retry`. The binding is `:next` or `{:next, action}`; the runner applies the action
+  (demote, pass over, walk on, discard or retry passed-over candidates, fallback, or
+  missing-block recovery) to its candidate cursor before it pops the next candidate.
+- `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
+- `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
+- `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an
+  attempt to serve, a held error, a stop or a local error), the number of sends and why the
+  request ended.
+- The events are `{:start, %{}, scope, beliefs}`, `{:result, id, result}`, `:timeout` and
+  `{:abort, :caller_gone | {:revoked, binding}}`.
 
 `start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
 `max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
@@ -381,6 +384,60 @@ request map in the start event. A request therefore runs one attempt at a time, 
 is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
 timer. Any other policy or start fails its function clause. A later budgeted hedge design
 widens the policy again with its own transcripts.
+
+A plain read takes two steps: `:start` dispatches the first attempt as `:primary`, or
+finishes at once when the deadline has already passed, and its `{:ok, route}` result finishes
+with that attempt as the answer.
+
+The runner is inline. It calls `Engine.step/4` in the caller's process, and each attempt runs
+in a task under `Lasso.Core.Request.RequestOwner.execute/4` that the runner waits on. Nothing
+else holds the Engine state between steps.
+
+Before each send the runner checks the live gates in order: the caller and deadline
+(`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
+candidate while another remains), the candidate budget (`LassoCore.Budget.admit_candidate/2`),
+admission and the circuit breaker (`RequestPipeline.admit/2`), and the send reservation
+(`LassoCore.Budget.reserve_dispatch/5`). A closed gate comes back as
+`{:result, id, {:predispatch, binding, reason, retry_after_ms}}`, and the Engine returns the
+send it reserved. A route or quota refusal moves to the next candidate without spending an
+attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
+ends the request. An empty cursor reports `:no_candidate`. A sent
+attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
+the send cap by one, up to 16: an archival refusal of a historical state read, a quota answer
+to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`.
+
+**Error choice and settlement.** Settlement is first-accepted: the first success finishes
+the request. The runner reports an upstream error as `{:failure, route, category, kind,
+evidence}`. A failure that is not eligible for fallback, such as a non-retriable
+application or revert error, finishes the request at once with its own error. A
+fallback-eligible failure is held and the next candidate is tried. When the request runs out
+of candidates, sends or time, `choose_error` in the Engine picks, in order:
+
+1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
+2. for candidate or send exhaustion, a held typed head-policy rejection;
+3. the latest held error in a definitive client or revert category (`:execution_revert`,
+   `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);
+4. at the send cap, when a fallback finds no candidate, or when every sent attempt answered
+   method-not-found, the last dispatched upstream error; at the send cap a replay-safe request
+   clears its retry flag;
+5. otherwise a typed local error: `:admission_unavailable` when nothing was sent,
+   `:upstream_attempts_exhausted` when candidates ran out after a send, the deadline, or an
+   upstream request budget exhaustion with the earliest retry time.
+
+The `dispatched_error` policy changes this for transaction sends: `:broadcast` keeps the
+upstream's retry flag at the send cap, and `:captured_broadcast` answers with the last
+dispatched error whenever candidates or sends run out, ahead of steps 2 to 4, unless a mix of
+method-not-found and other answers decides. A held error keeps its attempt ID, and the runner
+renders it from that attempt's original code and data, so upstream error codes and revert data
+reach the caller unchanged. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
+error as it is or with its retry flag cleared, an error Lasso makes, or a log read's range
+advice replacing any error Lasso makes.
+
+After the runner, `TransactionConfirmation` looks the transaction up by hash for a rejected
+raw transaction send (`LassoCore.Request.Confirmation`). A lookup that returns the exact
+submitted hash turns the send into a success with that hash. When no lookup finds it, a lookup
+that could not answer leaves a send that may have broadcast indeterminate; otherwise the error
+stands.
 
 ### Transport Implementations
 
@@ -628,6 +685,14 @@ ProbeCoordinator implements exponential backoff for degraded instances to reduce
 
 - Scale-free relative latency weights with exponential-race permutation
 - Reliable upstreams are weighted on their mean latency, timeouts included; unmeasured ones follow, then unreliable ones
+
+**:priority**
+
+- Tries upstreams in their configured priority order
+
+Each strategy has a URL preset: `/fastest`, `/balanced-fast` (alias `/latency-weighted`),
+`/load-balanced` (alias `/round-robin`) and `/priority`, under both `/rpc/` and
+`/rpc/profile/:profile/` (`LassoWeb.Router`).
 
 ### Selection API
 
@@ -886,6 +951,59 @@ Drop-in replacement for existing RPC URLs.
 - Methods that need node-held keys, such as `eth_sendTransaction`, are rejected.
 
 ---
+
+## Pure Core and Checks
+
+### Purity
+
+The request core lives in `lib/lasso_core/`, under the `LassoCore.` namespace, in the same
+application as the OTP shell. `LassoCore.Purity` (`tools/core_purity.ex`) is a compiler
+tracer, enabled in `mix.exs`, that lets a core module call only other core modules and a
+fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
+telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
+on the list, so a clock reaches the core only as an integer argument. A core module may not
+call a function value, call a module known only at runtime, or dispatch on a protocol, so it
+can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
+modules as well, and requires each file in `lib/lasso_core/` to hold one module. A violation
+fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the build
+refuses it.
+
+### Engine evidence
+
+- `test/lasso_core/vectors/engine.transcripts` holds Engine transcripts: a policy, a deadline
+  and a list of `{now, event, commands}` steps. `test/lasso_core/engine_test.exs` replays each
+  one and compares the commands exactly.
+- The same test runs 4,000 seeded serial walks through `Lasso.Test.EngineSimulation` and
+  checks, on every seed, that the request finishes once by its deadline, every dispatch is
+  reported or cancelled, the send count matches and stays within `max_sends`, no timer is
+  emitted, and the first accepted result is the answer.
+- `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
+  when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
+  `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The
+  sweep runs by hand, outside `mix test` and CI.
+
+### scripts/check
+
+`scripts/check` is the local and CI gate; CI runs `scripts/check --full`. It runs the
+format check, the test compile with warnings as errors, a check that no compile-connected
+cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
+`scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
+suites, the harness and the distribution tests.
+
+`scripts/request-cost` serves read, failover, batch and WebSocket request shapes through the
+harness on one scheduler and counts reductions and allocated words per request. `--check` compares each
+count with `scripts/request_cost/baseline.json` and fails when one exceeds its shape's
+tolerance. When the runtime (OS, architecture, OTP or Elixir version) differs from the
+baseline's, the comparison is printed as advisory and does not fail.
+
+`scripts/certify-request-cost [BASELINE]` measures CPU per request on Linux. It loads the
+baseline and candidate builds in one BEAM pinned to one core, alternates them over eight
+pairs of read and failover blocks, and fails when the candidate's median CPU exceeds the
+baseline's by more than 3 percent or its p99 by more than 5 percent. It runs from the manual
+dispatch of the CI workflow, not on every change, and its header marks the result advisory.
+
+`.agents/uphill/` scores simplicity (source lines, locked dependencies and xref cycles)
+outside the gate.
 
 ## Performance Characteristics
 
