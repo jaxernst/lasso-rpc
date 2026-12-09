@@ -84,6 +84,9 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   test "a send that spends its cap of three reaches no fourth upstream over a client WebSocket",
     do: send_cap(:ws)
 
+  test "a send whose third attempt returns an invalid body or times out serves that attempt's error at the cap over HTTP",
+    do: cap_attempt_error(:http)
+
   test "a caller that leaves mid-send leaves the send on its one upstream over HTTP",
     do: abandoned(:http)
 
@@ -188,6 +191,24 @@ defmodule Lasso.Test.Harness.SignedSendTest do
       assert body["error"]["message"] == "replacement transaction underpriced", inspect(body)
       assert sends == Enum.map(Enum.take(fleets, 3), &{&1.name, @send})
     end)
+  end
+
+  defp cap_attempt_error(ingress) do
+    for {last, code, message} <- [
+          {{:status, 200, [], "<html>nope</html>"}, -32_000, "Invalid upstream response"},
+          {{:hold, :cap_held}, -32_007, "Request timeout"}
+        ] do
+      journey(4, fn tenant, [first, second, third, fourth] = fleets ->
+        Fleet.script(first, @send, [], @underpriced)
+        Fleet.script(second, @send, [], @underpriced)
+        Fleet.script(third, @send, [last])
+        Fleet.script(fourth, @send, [], {:answer, hash()})
+
+        {body, sends} = send_through(tenant, fleets, @send, ingress)
+        assert %{"code" => ^code, "message" => ^message} = body["error"], inspect(body)
+        assert sends == Enum.map(Enum.take(fleets, 3), &{&1.name, @send})
+      end)
+    end
   end
 
   defp abandoned(ingress) do
