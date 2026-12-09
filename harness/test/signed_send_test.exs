@@ -15,7 +15,11 @@ defmodule Lasso.Test.Harness.SignedSendTest do
   @sync "eth_sendRawTransactionSync"
   @signed_only "lasso_fixtureSubmit"
   @lookup "eth_getTransactionByHash"
-  @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
+  # A signed EIP-1559 transfer on chain 31337 from scripts/trial/tx.mjs's test key. Its
+  # complete envelope is what classifies `lasso_fixtureSubmit` as a signed send.
+  @raw "0x02f86d827a6980843b9aca00850df84758008252089400000000000000000000000000000000c0ffee0280" <>
+         "80c080a077259c0963d9a3010b42e879b2c00396770ed3cbf653234834de51402a135ef5a029d91af834" <>
+         "d580356ada8394390e09bf60bfa665fc4ddcf916f2aad4696c5f29"
   @indeterminate "Upstream dispatch outcome is indeterminate"
   @underpriced {:error, -32_000, "replacement transaction underpriced"}
 
