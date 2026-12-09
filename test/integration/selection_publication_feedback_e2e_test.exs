@@ -19,6 +19,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     TransportRegistry
   }
 
+  alias Lasso.Test.RequestTerminals
   alias Lasso.Testing.MockHTTPProvider
 
   test "published-generation quota feedback survives replacement preparation", %{chain: chain} do
@@ -288,6 +289,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
   test "selection exhaustion carries bounded gate observations without provider endpoints", %{
     chain: chain
   } do
+    RequestTerminals.trace()
     setup_providers([%{id: "closed-route", background_observations: false}])
     instance = Catalog.lookup_instance_id("public", chain, "closed-route")
     breaker = {instance, :http}
@@ -316,12 +318,12 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     )
 
     on_exit(fn -> :telemetry.detach(terminal_handler) end)
-    assert {:error, error, ctx} = request(chain)
+    assert {:error, _error, ctx} = request(chain)
     assert ctx.request.budget.dispatch_count == 0
     assert_receive {:terminal_cause, %{exhaustion_cause: :no_candidates}}, 5_000
 
     assert %Lasso.RPC.RequestTerminal.OrdinaryExhaustion{reason: :providers_exhausted} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
 
     assert_receive {:exhausted, evidence}
 

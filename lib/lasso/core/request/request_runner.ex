@@ -3,7 +3,6 @@ defmodule Lasso.RPC.RequestRunner do
   require Logger
   require LassoCore.Ending
 
-  alias Lasso.BlockPublication.Admission
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.RPC.{
@@ -17,58 +16,25 @@ defmodule Lasso.RPC.RequestRunner do
   }
 
   alias Lasso.RPC.RequestPipeline, as: Shell
-  alias LassoCore.{Budget, Classify, Ending, Engine, MethodKind, Request}
+  alias Lasso.RPC.Response.Capacity
+  alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
-  def run(%{ctx: ctx, guard: guard} = walk) do
-    with false <- MethodKind.disallowed?(ctx.method),
-         ctx = Shell.capture_routing(ctx),
-         {:route, :ok, _} <- {:route, Shell.caller_and_deadline(ctx, guard), ctx},
-         {:payload, {:ok, prepared}, _} <- {:payload, Shell.prepare_request(ctx), ctx},
-         ctx = RequestContext.set_prepared_request(ctx, prepared),
-         {:prepared, :ok, _} <- {:prepared, Shell.caller_and_deadline(ctx, guard), ctx},
-         {:pin, :ok, _} <- {:pin, Shell.provider_override(ctx.opts, ctx), ctx},
-         {:declared, :serves, _} <- {:declared, Shell.declared_refusal(ctx, ctx.opts), ctx},
-         {:continue, ctx} <- Admission.choose(ctx, guard),
-         {:admitted, :ok, _} <- {:admitted, Shell.caller_and_deadline(ctx, guard), ctx} do
-      {selected, walk} =
-        Shell.select_channels(Shell.build_channel_source(ctx.opts), %{walk | ctx: ctx})
+  def run(walk) do
+    case Shell.prepare(walk) do
+      {:continue, walk} ->
+        {selected, walk} = Shell.select_channels(walk)
+        selected(selected, walk)
 
-      selected(selected, walk)
-    else
-      true ->
-        Shell.finish(:refuse_method, walk)
-
-      {:payload, {:error, reason}, ctx} ->
-        Shell.finish(:refuse_payload, %{walk | ctx: ctx, local: reason})
-
-      {:pin, :missing, ctx} ->
-        Shell.finish({:refuse_pin, Shell.pin_refusal_for(ctx)}, %{walk | ctx: ctx})
-
-      {:declared, {_refusal, error}, ctx} ->
-        ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
-        Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
-
-      {:ok, result, ctx} ->
-        case Shell.caller_and_deadline(ctx, guard) do
-          :ok -> Shell.finish(:serve_local, %{walk | ctx: ctx, local: result})
-          closed -> Shell.finish({:stop, closed}, %{walk | ctx: ctx})
-        end
-
-      {tag, closed, ctx}
-      when tag in [:route, :prepared, :admitted, :error] and
-             closed in [:caller_abandoned, :deadline_exhausted] ->
-        Shell.finish({:stop, closed}, %{walk | ctx: ctx})
-
-      {:error, error, ctx} ->
-        Shell.finish(:return_local_error, %{walk | ctx: ctx, local: error})
+      finished ->
+        finished
     end
   end
 
   defp selected({:selected, :some, :ok}, %{source: {_, remaining}, ctx: ctx} = walk) do
-    ctx = RequestContext.mark_upstream_start(%{ctx | ledger: ctx.request})
+    ctx = RequestContext.mark_upstream_start(ctx)
 
     policy = %{
-      max_sends: ctx.ledger.budget.dispatch_limit,
+      max_sends: ctx.request.budget.dispatch_limit,
       hedge_after_us: :none,
       settle: :first_accepted,
       dispatched_error: SignedSend.dispatched_error(ctx)
@@ -90,7 +56,7 @@ defmodule Lasso.RPC.RequestRunner do
     result
   end
 
-  defp selected(observation, walk), do: Shell.finish_unselected(observation, walk)
+  defp selected(observation, walk), do: Shell.finish(observation, walk)
 
   defp step(state, event) do
     now = System.monotonic_time(:microsecond)
@@ -106,9 +72,13 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
-    %{walk: %{ctx: %{ledger: ledger} = ctx}} = state
-    budget = Budget.cap_deadline(ledger.budget, cap - ctx.started_at_us)
-    state = %{ledger(state, %{ledger | budget: budget}) | recovery: {id, :alternate_unavailable}}
+    %{walk: %{ctx: %{request: request} = ctx}} = state
+    budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
+
+    state = %{
+      request(state, %{request | budget: budget})
+      | recovery: {id, :alternate_unavailable}
+    }
 
     case Shell.recover_missing(routes, state.walk) do
       {:ok, walk} -> candidate(skipped(%{state | walk: walk}), id, binding)
@@ -145,7 +115,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp action(%{walk: walk} = state, {:next, :demote}),
-    do: %{state | walk: Shell.demote(walk)}
+    do: %{state | walk: Shell.effect(:demote, walk)}
 
   defp action(%{walk: walk} = state, {:next, :pass_over}),
     do: %{state | walk: %{walk | passed_over: walk.passed_over ++ [walk.channel]}}
@@ -155,17 +125,17 @@ defmodule Lasso.RPC.RequestRunner do
        do: %{state | walk: %{walk | passed_over: []}}
 
   defp action(%{walk: walk} = state, {:next, :retry_passed_over}),
-    do: %{state | bypass?: true, walk: Shell.retry_passed_over(walk)}
+    do: %{state | bypass?: true, walk: Shell.effect(:retry_passed_over, walk)}
 
   defp action(%{walk: walk} = state, {:next, {:fallback, {:steered, order, decision}}}) do
     walk = Shell.effect({:steer_missing, order, decision}, walk)
-    %{state | walk: %{walk | source: Shell.fall_back(:source, walk)}}
+    %{state | walk: %{walk | source: Shell.fallback_source(walk)}}
   end
 
   defp action(state, _binding), do: state
 
   defp candidate(%{walk: walk} = state, id, binding) do
-    case pop(walk.source, walk.ctx) do
+    case Shell.take_candidate(walk.source, walk.ctx) do
       {%Channel{} = channel, rest, ctx, _} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
 
@@ -188,19 +158,6 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp pop({channel, rest}, ctx),
-    do: {channel, rest, Shell.track_materialized_candidate(ctx, channel), :done}
-
-  defp pop(source, ctx) do
-    case Shell.next_candidate(source, ctx) do
-      {%Channel{} = channel, rest, ctx, ending} when not is_list(source) ->
-        {channel, rest, Shell.track_materialized_candidate(ctx, channel), ending}
-
-      result ->
-        result
-    end
-  end
-
   defp popped_none(ctx, :stale),
     do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed)
 
@@ -212,25 +169,23 @@ defmodule Lasso.RPC.RequestRunner do
          not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
       refuse(state, id, binding, {:route, :demote})
     else
-      case Budget.admit_candidate(ctx.ledger.budget, RequestContext.since_start_us(ctx)) do
-        {:ok, budget} -> validate(ledger(state, %{ctx.ledger | budget: budget}), id, binding)
+      case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
+        {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
         {:error, reason} -> refuse(state, id, binding, {:request, reason})
       end
     end
   end
 
   defp validate(%{walk: walk} = state, id, binding) do
-    case Shell.validate_candidate(walk, state.bypass?) do
-      :ok -> admit(state, id, binding)
-      {:rejected, :observed} -> refuse(skipped(state), id, binding, {:route, :pass_over})
-      {:rejected, :declared} -> refuse(skipped(state), id, binding, {:route, :declared})
-    end
-  end
-
-  defp admit(state, id, binding) do
-    case Shell.admit_breaker(state.walk) do
+    case Shell.admit(walk, state.bypass?) do
       {:ok, walk} ->
         reserve(%{state | walk: walk}, id, binding)
+
+      {:rejected, :observed} ->
+        refuse(skipped(state), id, binding, {:route, :pass_over})
+
+      {:rejected, :declared} ->
+        refuse(skipped(state), id, binding, {:route, :declared})
 
       {:error, reason} ->
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
@@ -243,12 +198,11 @@ defmodule Lasso.RPC.RequestRunner do
   defp breaker_reason(:unidentified), do: nil
   defp breaker_reason(reason), do: reason
 
-  defp reserve(%{walk: %{ctx: ctx, channel: channel} = walk} = state, id, binding) do
-    with :ok <- Shell.check_chain_identity(channel, ctx),
-         {{instance, transport}, now, fallback} = Shell.reservation(walk),
+  defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
+    with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
-           Budget.reserve_dispatch(ctx.ledger.budget, instance, transport, now, fallback) do
-      state = ledger(state, %{ctx.ledger | budget: budget})
+           Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback) do
+      state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout))
     else
       {:error, :chain_identity_rejected = reason} ->
@@ -266,7 +220,7 @@ defmodule Lasso.RPC.RequestRunner do
     case Shell.activate(deadline, state.walk) do
       # Retiring here keeps the unretired attempts out of send_attempt's frame during the send.
       {:ok, walk} ->
-        {walk, attempts} = Shell.retire_runner_error(walk, state.attempts)
+        {walk, attempts} = retire_runner_error(walk, state.attempts)
         send_attempt(%{state | walk: walk, attempts: attempts}, id, binding)
 
       {:error, walk} ->
@@ -276,15 +230,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(%{walk: walk} = state, id, binding) do
-    {observed, walk} = Shell.send_candidate(walk)
-
-    probe =
-      if observed.breaker_effect == :failure and
-           (observed.timed_out or match?(Ending.deadline(), observed.ending)),
-         do: :probe,
-         else: :no_probe
-
-    {report, walk} = Shell.report(probe, walk)
+    {observed, report, walk} = Shell.send_candidate(walk)
 
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
@@ -298,7 +244,7 @@ defmodule Lasso.RPC.RequestRunner do
         do: :credential_answered,
         else: :no_credential_answer
 
-    walk = Shell.commit_attempt(%{walk | ctx: ctx}, credential)
+    walk = Shell.effect({:commit_attempt, credential}, %{walk | ctx: ctx})
 
     {recovery, walk} =
       if MissingBlock.height(walk.ctx), do: Shell.numeric_missing(walk), else: {nil, walk}
@@ -314,7 +260,7 @@ defmodule Lasso.RPC.RequestRunner do
           not match?(Ending.deadline(), observed.ending) ->
         state = recovered(release(state), :alternate_failed)
         ctx = note_failure(walk.ctx, walk.attempt)
-        state = %{state | walk: %{state.walk | ctx: %{ctx | ledger: state.walk.ctx.ledger}}}
+        state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
 
         case report.refusal do
           {:refused, delay, elapsed} ->
@@ -372,7 +318,7 @@ defmodule Lasso.RPC.RequestRunner do
           state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{walk | source: Shell.fall_back(:source, ordered), passed_over: []}
+            walk: %{walk | source: Shell.fallback_source(ordered), passed_over: []}
         }
 
         state = alternate_failed(state, attempt)
@@ -391,7 +337,7 @@ defmodule Lasso.RPC.RequestRunner do
     {walk, disposition, summary} =
       if report.disposition == :retry do
         ctx = policy_rejected(walk)
-        ctx = %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+        ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
         {category, code} = Request.attempt_error_summary(report.rejection)
 
         {%{walk | ctx: ctx, source: walk.rest, passed_over: []}, :retry,
@@ -416,15 +362,12 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp failure(%{attempt: attempt} = walk, observed, details) do
-    translation =
-      if SignedSend.indeterminate?(walk.ctx, observed),
-        do: :indeterminate_send,
-        else: Shell.range_translation(walk, details)
+    indeterminate? = SignedSend.indeterminate?(walk.ctx, observed)
 
     {attempt, error, kind, evidence} =
-      case translation do
-        :indeterminate_send ->
-          {attempt, Shell.indeterminate_send_error(attempt.outcome, walk.channel), :terminal, %{}}
+      case Shell.translate_failure(walk, indeterminate?, details) do
+        {:indeterminate_send, error} ->
+          {attempt, error, :terminal, %{}}
 
         {:ok, :local, error} ->
           {attempt, error, :terminal, %{}}
@@ -441,16 +384,15 @@ defmodule Lasso.RPC.RequestRunner do
 
           {attempt, error, :fallback, %{}}
 
-        :not_range_limit ->
-          {attempt, Shell.owner_terminal_error(attempt.outcome, walk.channel),
-           failure_kind(walk.ctx, observed), %{}}
+        {:not_range_limit, error} ->
+          {attempt, error, failure_kind(walk.ctx, observed), %{}}
       end
 
     {Map.merge(attempt, %{error: error, kind: kind}), evidence}
   end
 
   defp failure_evidence(
-         %{walk: %{ctx: %{ledger: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
+         %{walk: %{ctx: %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
@@ -463,9 +405,9 @@ defmodule Lasso.RPC.RequestRunner do
     if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
   end
 
-  defp excluded(%{walk: %{ctx: %{ledger: ledger}}} = state),
+  defp excluded(%{walk: %{ctx: %{request: request}}} = state),
     do:
-      {ledger(state, %{ledger | budget: Budget.exclude_refused_dispatch(ledger.budget)}),
+      {request(state, %{request | budget: Budget.exclude_refused_dispatch(request.budget)}),
        %{budget_effect: :exclude}}
 
   defp failure_kind(ctx, observed) do
@@ -532,31 +474,28 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp moved_on(ctx, state) do
     ctx = note_failure(ctx, Map.fetch!(state.attempts, state.fallback))
-    %{ctx | ledger: %{ctx.ledger | retries: ctx.ledger.retries + 1}}
+    %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
   end
 
-  defp note_failure(ctx, attempt) do
-    {reason, _} = Shell.owner_error(attempt.outcome)
-    Shell.note_failure(ctx, attempt.channel, attempt.outcome.fact, reason)
-  end
+  defp note_failure(ctx, attempt), do: Shell.note_failure(ctx, attempt)
 
-  defp skipped(%{walk: %{ctx: %{ledger: ledger}}} = state, reason \\ nil),
+  defp skipped(%{walk: %{ctx: %{request: request}}} = state, reason \\ nil),
     do:
-      ledger(state, %{
-        ledger
-        | retries: ledger.retries + 1,
-          terminal_reason: reason || ledger.terminal_reason
+      request(state, %{
+        request
+        | retries: request.retries + 1,
+          terminal_reason: reason || request.terminal_reason
       })
 
-  defp release(%{walk: %{ctx: %{ledger: ledger}, channel: channel}} = state),
+  defp release(%{walk: %{ctx: %{request: request}, channel: channel}} = state),
     do:
-      ledger(state, %{
-        ledger
-        | budget: Budget.release_dispatch(ledger.budget, channel.instance_id, channel.transport)
+      request(state, %{
+        request
+        | budget: Budget.release_dispatch(request.budget, channel.instance_id, channel.transport)
       })
 
-  defp ledger(%{walk: %{ctx: ctx} = walk} = state, ledger),
-    do: %{state | walk: %{walk | ctx: %{ctx | ledger: ledger}}}
+  defp request(%{walk: %{ctx: ctx} = walk} = state, request),
+    do: %{state | walk: %{walk | ctx: %{ctx | request: request}}}
 
   defp refuse(state, id, binding, reason, retry \\ nil) do
     state =
@@ -641,23 +580,16 @@ defmodule Lasso.RPC.RequestRunner do
         bounded(reason, ctx)
 
       {:upstream_request_budget_exhausted, at} ->
-        {ctx, _} = Shell.prepare_exhaustion(:candidates, walk)
+        %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
         ctx = RequestContext.put_terminal_reason(ctx, :upstream_request_budget_exhausted)
-
-        Shell.render_runner_error(
-          Shell.budget_error(div(at - System.monotonic_time(:microsecond), 1_000)),
-          ctx
-        )
+        retry_in = div(at - System.monotonic_time(:microsecond), 1_000)
+        Shell.finish({:render, {:budget_retry_in, retry_in}}, %{ctx: ctx})
 
       reason when reason in [:admission_unavailable, :upstream_attempts_exhausted] ->
-        {ctx, _} = Shell.prepare_exhaustion(:candidates, walk)
+        %{ctx: ctx} = Shell.effect(:log_exhaustion, walk)
         cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
         ctx = RequestContext.put_terminal_reason(ctx, cause)
-
-        Shell.render_runner_error(
-          Shell.render_error({:no_upstream_completed, reason}, ctx, nil),
-          ctx
-        )
+        Shell.finish({:render, {:no_upstream_completed, reason}}, %{ctx: ctx})
     end
   end
 
@@ -684,9 +616,9 @@ defmodule Lasso.RPC.RequestRunner do
       ctx
       |> RequestContext.put_terminal_reason(reason)
       |> RequestContext.set_executed_channel(attempt.channel)
-      |> Shell.record_public_response_attempt(fact)
+      |> RequestContext.record_public_response_attempt(fact)
 
-    Shell.render_runner_error(attempt.error, ctx)
+    Shell.finish({:render, attempt.error}, %{ctx: ctx})
   end
 
   defp finish_held(%{kind: :head_rejected, error: error}, retry, ending, ctx, _) do
@@ -699,17 +631,17 @@ defmodule Lasso.RPC.RequestRunner do
           RequestContext.put_terminal_reason(ctx, ending)
 
         _exhausted ->
-          {ctx, _} = Shell.prepare_exhaustion(:candidates, %{ctx: ctx})
+          %{ctx: ctx} = Shell.effect(:log_exhaustion, %{ctx: ctx})
           cause = RequestContext.terminal_reason(ctx) || :providers_exhausted
           RequestContext.put_terminal_reason(ctx, cause)
       end
 
-    Shell.finish(:return_local_error, %{ctx: ctx, local: Shell.retry_flag(error, retry)})
+    Shell.finish({:return_local_error, retry}, %{ctx: ctx, local: error})
   end
 
   defp finish_held(%{kind: :guarded} = attempt, :as_is, :winner, ctx, false) do
-    ctx = Shell.record_public_response_attempt(ctx, attempt.outcome.fact)
-    Shell.render_runner_error(attempt.error, ctx)
+    ctx = RequestContext.record_public_response_attempt(ctx, attempt.outcome.fact)
+    Shell.finish({:render, attempt.error}, %{ctx: ctx})
   end
 
   # A walk every upstream rejected answers with the last rejection as the public response.
@@ -726,7 +658,8 @@ defmodule Lasso.RPC.RequestRunner do
         do: RequestContext.put_terminal_reason(ctx, ending),
         else: ctx
 
-    Shell.render_held(attempt, retry, ctx, fallback? and ending != :dispatch_budget_exhausted)
+    fallback? = fallback? and ending != :dispatch_budget_exhausted
+    Shell.finish({:held, attempt, retry, fallback?}, %{ctx: ctx})
   end
 
   # The held original is served after its alternate, unless the caller has left.
@@ -760,7 +693,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A stale last send at the cap ends as candidate exhaustion when its retry would pop nothing.
   defp cap_ending(%{kind: :head_rejected}, :dispatch_budget_exhausted = ending, true, walk) do
-    case pop(walk.source, walk.ctx) do
+    case Shell.take_candidate(walk.source, walk.ctx) do
       {nil, _, ctx, popped} -> {:no_candidate, popped_none(ctx, popped)}
       _candidate -> {ending, walk.ctx}
     end
@@ -778,6 +711,35 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp bounded(reason, ctx) do
     ctx = RequestContext.put_terminal_reason(ctx, reason)
-    Shell.render_runner_error(Shell.render_error({:bounded, reason}, ctx, nil), ctx)
+    Shell.finish({:render, {:bounded, reason}}, %{ctx: ctx})
   end
+
+  # Once a retry starts, the error it supersedes and the attempts holding its capacity let go of
+  # that capacity.
+  defp retire_runner_error(
+         %{ctx: %{last_attempt_error: %JError{capacity_lease: lease}}} = walk,
+         attempts
+       )
+       when not is_nil(lease) do
+    attempts =
+      Map.new(attempts, fn
+        {id, %{error: %JError{} = error, outcome: outcome} = attempt} = entry ->
+          if Capacity.lease(outcome) == lease,
+            do:
+              {id,
+               %{
+                 attempt
+                 | error: %{error | capacity_lease: nil, raw_response: nil},
+                   outcome: %{outcome | result: nil}
+               }},
+            else: entry
+
+        other ->
+          other
+      end)
+
+    {Shell.effect({:retire_error, :retry_started}, walk), attempts}
+  end
+
+  defp retire_runner_error(walk, attempts), do: {walk, attempts}
 end

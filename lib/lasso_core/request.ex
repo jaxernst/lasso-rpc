@@ -211,14 +211,13 @@ defmodule LassoCore.Request do
   def source(_origin, _captured, :some, true), do: {:pinned, :with_failover}
   def source(_origin, _captured, :some, false), do: {:pinned, :alone}
 
-  @doc "Chooses a supplied error or the error from the owner's ending."
-  @spec owner_terminal(boolean(), boolean(), Ending.t()) :: atom()
-  def owner_terminal(true, _unsafe, _ending), do: :given
-  def owner_terminal(false, true, _ending), do: :indeterminate_dispatch
-  def owner_terminal(false, false, Ending.deadline()), do: :attempt_timeout
-  def owner_terminal(false, false, Ending.cancelled()), do: :cancelled
-  def owner_terminal(false, false, Ending.invalid_response()), do: :invalid_response
-  def owner_terminal(false, false, _ending), do: :from_reason
+  @doc "Chooses the error from the owner's ending."
+  @spec owner_terminal(boolean(), Ending.t()) :: atom()
+  def owner_terminal(true, _ending), do: :indeterminate_dispatch
+  def owner_terminal(false, Ending.deadline()), do: :attempt_timeout
+  def owner_terminal(false, Ending.cancelled()), do: :cancelled
+  def owner_terminal(false, Ending.invalid_response()), do: :invalid_response
+  def owner_terminal(false, _ending), do: :from_reason
 
   @doc "Applies held range advice to the selected error."
   @spec error_advice(%{log_read: boolean()}, range_error(), ErrorChoice.choice()) ::

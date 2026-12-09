@@ -14,15 +14,11 @@ defmodule Lasso.RPC.RequestPipelineTest do
   alias Lasso.JSONRPC.Error, as: JError
 
   alias Lasso.RPC.{
-    AttemptIdentity,
-    AttemptTerminal,
     Channel,
-    ExecutionProjector,
     PreparedRequest,
     RequestContext,
     RequestOptions,
     RequestPipeline,
-    RequestTerminal,
     Selection,
     SelectionFilters
   }
@@ -239,93 +235,6 @@ defmodule Lasso.RPC.RequestPipelineTest do
       assert ctx.request.budget.dispatch_count == 0
       assert ctx.prepared_request == nil
       assert ctx.rpc_request == nil
-    end
-  end
-
-  describe "canonical request closure" do
-    test "a stale quota response cannot become the terminal fact after later admission rejection" do
-      ctx = terminal_context(2, 1, :admission_unavailable)
-      prior_identity = attempt_identity(ctx, 1, 1)
-
-      prior =
-        AttemptTerminal.Response.new(prior_identity, :application_error, 10,
-          error_code: -32_005,
-          error_category: :quota,
-          retry_after_ms: 100
-        )
-
-      ctx = %{
-        RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
-        | terminal_attempt_fact: prior,
-          terminal_attempt_projection: ExecutionProjector.project(prior)
-      }
-
-      public_error =
-        JError.new(-32_000, "No channels available",
-          category: :provider_error,
-          retriable?: true
-        )
-
-      assert %RequestTerminal.OrdinaryExhaustion{
-               reason: :admission_unavailable,
-               candidate_admission_count: 2,
-               dispatch_count: 1
-             } = RequestPipeline.build_request_terminal(:error, public_error, ctx)
-    end
-
-    test "a prior provider failure cannot override later ordinary exhaustion" do
-      ctx = terminal_context(2, 1, :providers_exhausted)
-      prior_identity = attempt_identity(ctx, 1, 1)
-
-      prior =
-        AttemptTerminal.Response.new(prior_identity, :application_error, 10,
-          error_code: -32_000,
-          error_category: :provider_failure
-        )
-
-      ctx = %{
-        RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
-        | terminal_attempt_fact: prior,
-          terminal_attempt_projection: ExecutionProjector.project(prior)
-      }
-
-      public_error =
-        JError.new(-32_000, "No channels available",
-          category: :provider_error,
-          retriable?: true
-        )
-
-      assert %RequestTerminal.OrdinaryExhaustion{
-               reason: :providers_exhausted,
-               candidate_admission_count: 2,
-               dispatch_count: 1
-             } = RequestPipeline.build_request_terminal(:error, public_error, ctx)
-    end
-
-    test "only the response returned to the client is embedded" do
-      ctx = terminal_context(2, 2, nil)
-      final = AttemptTerminal.Response.new(attempt_identity(ctx, 2, 2), :success, 10)
-
-      ctx =
-        %{
-          RequestContext.update_request(ctx, &%{&1 | request_dispatch_certainty: :dispatched})
-          | public_response_attempt: final
-        }
-
-      assert %RequestTerminal.UpstreamResponse{
-               attempt: ^final,
-               candidate_admission_count: 2,
-               dispatch_count: 2
-             } = RequestPipeline.build_request_terminal(:ok, %{"ok" => true}, ctx)
-    end
-
-    test "system requests close in the fixed system evidence partition" do
-      ctx = terminal_context(0, 0, nil, :system)
-
-      error = JError.new(-32_000, "No channels", category: :provider_error, retriable?: true)
-
-      assert %RequestTerminal.OrdinaryExhaustion{workload_key: "system_basic"} =
-               RequestPipeline.build_request_terminal(:error, error, ctx)
     end
   end
 
@@ -889,60 +798,5 @@ defmodule Lasso.RPC.RequestPipelineTest do
       assert metadata.provider == "provider_1"
       assert metadata.transport == :http
     end
-  end
-
-  defp terminal_context(
-         candidate_count,
-         dispatch_count,
-         terminal_reason,
-         request_origin \\ :client
-       ) do
-    opts = %RequestOptions{
-      profile: "public",
-      strategy: :load_balanced,
-      timeout_ms: 100,
-      request_origin: request_origin
-    }
-
-    ctx =
-      RequestContext.new(1, "eth_blockNumber", [],
-        strategy: :load_balanced,
-        request_id: "request-terminal-test"
-      )
-
-    rpc_request = %{"jsonrpc" => "2.0", "method" => "eth_blockNumber", "params" => [], "id" => 1}
-    ctx = RequestContext.set_execution_params(ctx, rpc_request, 100, opts)
-
-    RequestContext.update_request(ctx, fn request ->
-      %{
-        request
-        | budget: %{
-            request.budget
-            | candidate_admission_count: candidate_count,
-              dispatch_count: dispatch_count
-          },
-          terminal_reason: terminal_reason
-      }
-    end)
-  end
-
-  defp attempt_identity(ctx, candidate_count, dispatch_count) do
-    AttemptIdentity.new(
-      request_id: ctx.request_id,
-      attempt_id: "terminal-attempt-#{candidate_count}-#{dispatch_count}",
-      profile: ctx.opts.profile,
-      chain_id: ctx.chain_id,
-      upstream_instance_id: "terminal-instance",
-      transport: :http,
-      route_generation: Lasso.Config.ConfigStore.route_generation(),
-      circuit_scope: :broad,
-      circuit_epoch: 1,
-      execution_safety: ctx.request.budget.execution_safety,
-      routing_intent: Atom.to_string(ctx.opts.strategy),
-      workload_key: "client",
-      request_budget_ms: ctx.request.budget.original_timeout_ms,
-      candidate_admission_count: candidate_count,
-      dispatch_count: dispatch_count
-    )
   end
 end

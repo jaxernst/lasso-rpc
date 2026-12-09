@@ -5,9 +5,9 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
   @moduletag timeout: 10_000
 
   alias Lasso.Events.RoutingDecision
-  alias Lasso.Core.Support.{CredentialHealth, ErrorClassifier}
+  alias Lasso.Core.Support.{CircuitBreaker, CredentialHealth, ErrorClassifier}
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, ChainIdentity}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -15,10 +15,12 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     AttemptTerminal,
     RequestOptions,
     RequestPipeline,
+    RequestTerminal,
     Response
   }
 
   alias Lasso.Test.CircuitBreakerHelper
+  alias Lasso.Test.RequestTerminals
   alias Lasso.Testing.MockProviderBehavior
   alias LassoWeb.Dashboard.EventStream
 
@@ -1985,6 +1987,8 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
   end
 
   test "a handler shut down mid-request records caller abandonment and returns", %{chain: chain} do
+    RequestTerminals.trace()
+
     setup_providers([
       %{
         id: "slow_upstream",
@@ -2033,9 +2037,99 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
              ctx.terminal_attempt_fact
 
     assert %Lasso.RPC.RequestTerminal.CallerAbandonment{} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
 
     assert_receive {:DOWN, ^handler_monitor, :process, ^handler, :normal}, 1_000
     Process.exit(connection, :kill)
+  end
+
+  describe "request terminal" do
+    setup do: RequestTerminals.trace()
+
+    test "a stale quota response cannot become the terminal after a later admission rejection",
+         %{chain: chain} do
+      setup_providers([
+        %{id: "quota", priority: 10, behavior: {:error, JError.new(-32_005, "rate limited")}},
+        %{id: "rejected", priority: 20, behavior: :healthy}
+      ])
+
+      id = Catalog.lookup_instance_id("public", chain, "rejected")
+      ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+
+      assert {:error, _error, ctx} = terminal_request(chain, "eth_blockNumber", [])
+      assert %AttemptTerminal.Response{error_category: :quota} = ctx.terminal_attempt_fact
+
+      assert %RequestTerminal.OrdinaryExhaustion{
+               reason: :admission_unavailable,
+               candidate_admission_count: 2,
+               dispatch_count: 1
+             } = RequestTerminals.recorded(ctx)
+    end
+
+    test "a prior provider failure cannot override later ordinary exhaustion", %{chain: chain} do
+      setup_providers([
+        %{id: "failing", priority: 10, behavior: :always_fail},
+        %{
+          id: "bounded",
+          priority: 20,
+          behavior: :healthy,
+          capabilities: %{limits: %{max_block_range: 10}}
+        }
+      ])
+
+      filter = %{"fromBlock" => "0x1", "toBlock" => "0x20"}
+      assert {:error, _error, ctx} = terminal_request(chain, "eth_getLogs", [filter])
+
+      assert %AttemptTerminal.Response{error_category: :provider_failure} =
+               ctx.terminal_attempt_fact
+
+      assert %RequestTerminal.OrdinaryExhaustion{
+               reason: :providers_exhausted,
+               candidate_admission_count: 2,
+               dispatch_count: 1
+             } = RequestTerminals.recorded(ctx)
+    end
+
+    test "only the response returned to the client is embedded", %{chain: chain} do
+      setup_providers([
+        %{id: "failing", priority: 10, behavior: :always_fail},
+        %{id: "serving", priority: 20, behavior: :healthy}
+      ])
+
+      assert {:ok, _response, ctx} = terminal_request(chain, "eth_blockNumber", [])
+
+      assert %RequestTerminal.UpstreamResponse{
+               attempt:
+                 %AttemptTerminal.Response{kind: :success, identity: %{dispatch_count: 2}} =
+                   attempt,
+               candidate_admission_count: 2,
+               dispatch_count: 2
+             } = RequestTerminals.recorded(ctx)
+
+      assert attempt == ctx.public_response_attempt
+    end
+
+    test "system requests close in the fixed system evidence partition", %{chain: chain} do
+      setup_providers([%{id: "closed", priority: 10, behavior: :healthy}])
+      CircuitBreaker.open({Catalog.lookup_instance_id("public", chain, "closed"), :http})
+
+      assert {:error, _error, ctx} =
+               terminal_request(chain, "eth_blockNumber", [], request_origin: :system)
+
+      assert %RequestTerminal.OrdinaryExhaustion{workload_key: "system_basic"} =
+               RequestTerminals.recorded(ctx)
+    end
+  end
+
+  defp terminal_request(chain, method, params, opts \\ []) do
+    RequestPipeline.execute_via_channels(
+      chain,
+      method,
+      params,
+      struct!(
+        %RequestOptions{profile: "public", strategy: :priority, timeout_ms: 2_000},
+        opts
+      )
+    )
   end
 end

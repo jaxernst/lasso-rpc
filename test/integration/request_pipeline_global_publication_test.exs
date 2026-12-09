@@ -6,7 +6,10 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
   alias Lasso.JSONRPC.{Error, Quantity}
   alias Lasso.RPC.{RequestAggregate, RequestOptions, RequestPipeline, RequestTerminal}
   alias Lasso.RPC.Response.Success
+  alias Lasso.Test.RequestTerminals
   require Lasso.Test.Eventually
+
+  setup do: RequestTerminals.trace()
 
   setup %{chain: chain} = context do
     if mode = context[:policy_mode] || (context[:global_mode] && "global") do
@@ -47,7 +50,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
       assert ctx.head_policy.evidence.source == "published_block"
 
       assert %RequestTerminal.LocalSuccess{} =
-               RequestPipeline.build_request_terminal(:ok, response, ctx)
+               RequestTerminals.recorded(ctx)
     end
 
     assert {:ok,
@@ -75,11 +78,11 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     {:ok, config} = ConfigStore.get_chain("public", chain)
     assert config.head_policy == "off"
     prepare_handoff(chain, s, 102)
-    assert {:error, %Error{data: %{reason: "publication_changing"}} = error, ctx} = request(chain)
+    assert {:error, %Error{data: %{reason: "publication_changing"}}, ctx} = request(chain)
     assert ctx.request.budget.dispatch_count == 0
 
     assert %RequestTerminal.LocalFailure{reason: :block_publication, dispatch_count: 0} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
   end
 
   test "handoff wakes a block choice without delaying pinned state or dispatching a head probe",
@@ -205,7 +208,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
     publish(chain, 101)
     set_behavior("publication-upstream", {:conditional, fn _, _, _ -> {:ok, header(100)} end})
 
-    assert {:error, %Error{data: %{reason: "published_block_unavailable"}} = error, ctx} =
+    assert {:error, %Error{data: %{reason: "published_block_unavailable"}}, ctx} =
              request(chain, "eth_getBlockByNumber", ["latest", true])
 
     assert ctx.request.budget.dispatch_count > 0
@@ -227,18 +230,18 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
 
     assert %RequestTerminal.LocalFailure{reason: :block_publication} =
              terminal =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
 
     assert terminal.dispatch_count == ctx.request.budget.dispatch_count
   end
 
   test "freshness expires from the block timestamp and requests cannot renew it", %{chain: chain} do
     publish(chain, 101, System.system_time(:second) - 120)
-    assert {:error, %Error{data: %{reason: "block_stale"}} = error, ctx} = request(chain)
+    assert {:error, %Error{data: %{reason: "block_stale"}}, ctx} = request(chain)
     assert ctx.request.budget.dispatch_count == 0
 
     assert %RequestTerminal.LocalFailure{reason: :block_publication, dispatch_count: 0} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
   end
 
   test "an in-flight unprotected response cannot escape after activation", %{chain: chain} do
@@ -305,11 +308,11 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
               {"eth_getBlockByNumber", ["latest", false]},
               {"eth_getBlockByNumber", ["latest", true]}
             ] do
-          assert {:error, %Error{data: %{reason: "publication_bootstrapping"}} = error, ctx} =
+          assert {:error, %Error{data: %{reason: "publication_bootstrapping"}}, ctx} =
                    request(chain, method, params)
 
           assert %RequestTerminal.LocalFailure{reason: :block_publication, dispatch_count: 0} =
-                   RequestPipeline.build_request_terminal(:error, error, ctx)
+                   RequestTerminals.recorded(ctx)
         end
 
         assert {:ok, response, _} = request(chain, "eth_getBlockByNumber", ["0x64", false])

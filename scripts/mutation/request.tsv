@@ -1,3 +1,3 @@
 # Request mutants that survive the core tests and vectors.
-126ad745dd1a	survived	equivalent: a deadline ending cannot match the cancelled ending pattern
-fb4a9e910b59	survived	equivalent: a cancelled ending cannot match the invalid-response ending pattern
+ab15d864c7e8	survived	equivalent: a deadline ending cannot match the cancelled ending pattern
+0e5361297151	survived	equivalent: a cancelled ending cannot match the invalid-response ending pattern

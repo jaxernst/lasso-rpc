@@ -284,7 +284,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       assert {:ok, response, _ctx} = result
       Capacity.release(response, :test_complete)
 
-      assert [:effect, :order_siblings, :fall_back | _] =
+      assert [:effect, :order_siblings, :fallback_source | _] =
                Enum.drop_while(calls, &(&1 != :effect))
     end)
   end
@@ -343,7 +343,7 @@ defmodule Lasso.Test.Harness.RequestSamplingTest do
       1 = :trace.function(session, {RequestProjection, :record_and_enqueue, 7}, true, [])
       1 = :trace.function(session, {UpstreamAdmission, :release, 2}, true, [])
       1 = :trace.function(session, {RequestPipeline, :order_siblings, 2}, true, [:local])
-      1 = :trace.function(session, {RequestPipeline, :fall_back, 2}, true, [:local])
+      1 = :trace.function(session, {RequestPipeline, :fallback_source, 1}, true, [:local])
       1 = :trace.function(session, {RequestPipeline, :completion_guard, 2}, true, [:local])
 
       1 =
