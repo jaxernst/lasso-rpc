@@ -40,79 +40,34 @@ defmodule LassoCore.EngineTest do
            }
   end
 
-  test "execution laws hold for serial and hedged walks" do
-    for seed <- 1..@law_seeds, hedge <- [:none, 100] do
+  test "execution laws hold for serial walks" do
+    for seed <- 1..@law_seeds do
       :rand.seed(:exsss, {seed, seed * 3, seed * 5})
-      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge_after_us: hedge}
+      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge_after_us: :none}
       count = pick([0, 1, 2, 3, 4, 5])
       fleet = for route <- 0..(count - 1)//1, do: upstream(route)
 
       run =
         EngineSimulation.run(policy, @deadline, fleet, abort_at: pick([nil, nil, 3, 120, 700]))
 
-      context = "seed #{seed}, hedge #{hedge}\n#{inspect(run.log, limit: :infinity)}"
+      context = "seed #{seed}\n#{inspect(run.log, limit: :infinity)}"
       check_laws(run, policy, context)
     end
   end
 
-  test "signed-send laws hold across duplicate candidates, live refusals and lookup results" do
-    hash = "0xabc"
+  test "a start outside the runner's policy fails its clause" do
+    policy = %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
+    deadline = %{deadline_us: 100}
 
-    for seed <- 1..@law_seeds do
-      :rand.seed(:exsss, {seed, seed * 3, seed * 5})
-      audience = pick([:private, :public])
-      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3, 4]), hedge_after_us: 100}
-
-      routes = for id <- ["a", "b", "c", "d"], do: signed_upstream(id, hash)
-      fleet = for _ <- 1..8, do: pick(routes)
-
-      run =
-        EngineSimulation.run(policy, 20_000, fleet,
-          start: %{signed_send: {:send_raw, hash, audience}}
-        )
-
-      context = "seed #{seed}\n#{inspect(run.log, limit: :infinity)}"
-      sent = Enum.map(run.sends, &elem(&1, 1))
-      looked_up = Enum.map(run.lookups, &elem(&1, 0))
-
-      assert sent == Enum.uniq(sent), context
-      assert looked_up == Enum.uniq(looked_up), context
-      assert looked_up -- sent == [], context
-
-      assert Enum.all?(sent, fn route ->
-               Enum.any?(routes, &(&1.route == route and &1.audience == audience))
-             end),
-             context
-
-      refute Enum.any?(run.log, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1)), context
-
-      assert [{_, {:finish, outcome}}] = Enum.filter(run.log, &match?({_, {:finish, _}}, &1))
-      assert outcome.sends == length(sent) and outcome.sends <= min(policy.max_sends, 3), context
-
-      if match?({:synthesized, _}, outcome.reply) do
-        assert outcome.reply == {:synthesized, hash}, context
-        assert {List.last(looked_up), {:hash, hash}} in run.lookups, context
-      end
+    for outside <- [%{policy | max_sends: 0}, %{policy | hedge_after_us: 10}] do
+      assert_raise FunctionClauseError, fn -> Engine.new(outside, deadline) end
     end
-  end
 
-  defp signed_upstream(id, hash) do
-    route = %{profile: "p", provider_id: id}
+    signed = {:start, %{signed_send: {:send_raw, "0xabc", :public}}, [], %{}}
 
-    %{
-      route: route,
-      audience: pick([:private, :public]),
-      gate: pick([:open, :open, :open, {:blocked, {:route, :walk_on}}]),
-      delay: pick([5, 500, 1_500]),
-      lookup: pick([:null, :failed, :refused, {:hash, hash}, {:hash, "0xdead"}]),
-      result:
-        pick([
-          {:ok, route},
-          {:send_error, route, :stop, :response, :rejected},
-          {:send_error, route, :retry, :response, :possible},
-          {:send_error, route, :retry, :transport, :possible}
-        ])
-    }
+    assert_raise FunctionClauseError, fn ->
+      Engine.step(Engine.new(policy, deadline), signed, 0, 0)
+    end
   end
 
   defp upstream(route) do
@@ -131,7 +86,7 @@ defmodule LassoCore.EngineTest do
         pick([
           {:ok, route},
           {:app_error, route},
-          {:failure, route, :network_error},
+          {:failure, route, :network_error, :fallback, %{}},
           {:rejected_stale, route, :retry},
           {:rejected_stale, route, :stop},
           :hang
@@ -167,10 +122,10 @@ defmodule LassoCore.EngineTest do
 
     assert outcome.sends == length(run.sends), context
     assert outcome.sends <= policy.max_sends, context
-    assert Enum.all?(for({at, {:timer, wake}} <- before, do: wake > at)), context
+    refute Enum.any?(before, &match?({_, {:timer, _}}, &1)), context
 
     accepted = for {id, {kind, _}} <- reports, kind in [:ok, :app_error], do: id
-    failures = for {id, {:failure, _, _}} <- reports, do: id
+    failures = for {id, {:failure, _, _, _, _}} <- reports, do: id
     rejected = for {id, {:rejected_stale, _, _}} <- reports, do: {:attempt, id}
 
     refute outcome.reply in rejected, context
@@ -192,37 +147,21 @@ defmodule LassoCore.EngineTest do
         end
     end
 
-    check_authority(before, context)
-    sent_ids = Enum.map(run.sends, &elem(&1, 0))
-    hedges = for {_, id, :hedge, _, _} <- launches, id in sent_ids, do: id
-    assert length(hedges) <= if(policy.hedge_after_us == :none, do: 0, else: 1), context
+    check_no_dispatch_after_abort(before, context)
+    assert Enum.all?(launches, fn {_, _, role, _, _} -> role in [:primary, :retry] end), context
   end
 
-  defp check_authority(entries, context) do
-    Enum.reduce(entries, {MapSet.new(), false}, fn
-      {_, {:event, {:result, _, {kind, route}}}}, {learned, aborted}
-      when kind in [:ok, :app_error] ->
-        {MapSet.put(learned, route), aborted}
+  defp check_no_dispatch_after_abort(entries, context) do
+    Enum.reduce(entries, false, fn
+      {_, {:event, {:abort, _}}}, _aborted ->
+        true
 
-      {_, {:event, {:result, _, {:failure, route, _}}}}, {learned, aborted} ->
-        {MapSet.put(learned, route), aborted}
-
-      {_, {:event, {:abort, _}}}, {learned, _} ->
-        {learned, true}
-
-      {_, {:dispatch, _, _, binding, _, _}}, {learned, aborted} = acc ->
+      {_, {:dispatch, _, _, _, _, _}}, aborted ->
         refute aborted, context
+        aborted
 
-        case binding do
-          :next -> :ok
-          {:next, :discard_passed_over} -> :ok
-          {:route, route} -> assert MapSet.member?(learned, route), context
-        end
-
-        acc
-
-      _, acc ->
-        acc
+      _, aborted ->
+        aborted
     end)
   end
 end

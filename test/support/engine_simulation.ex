@@ -3,9 +3,6 @@ defmodule Lasso.Test.EngineSimulation do
 
   alias LassoCore.Engine
 
-  # A lookup is a small read; the upstream's delay models its send.
-  @lookup_us 1_000
-
   def run(policy, deadline, fleet, options \\ []) do
     abort_at = Keyword.get(options, :abort_at)
     initially_gone = abort_at == 0
@@ -27,23 +24,17 @@ defmodule Lasso.Test.EngineSimulation do
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
-      lookups: [],
       log: []
     }
 
     event =
       if initially_gone,
         do: {:abort, :caller_gone},
-        else: {:start, Keyword.get(options, :start, %{}), %{}, %{}}
+        else: {:start, %{}, %{}, %{}}
 
     sim = sim |> deliver(event) |> drain()
 
-    %{
-      sim
-      | log: Enum.reverse(sim.log),
-        sends: Enum.reverse(sim.sends),
-        lookups: Enum.reverse(sim.lookups)
-    }
+    %{sim | log: Enum.reverse(sim.log), sends: Enum.reverse(sim.sends)}
   end
 
   defp drain(%{timer: nil, events: []} = sim), do: sim
@@ -66,7 +57,6 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp execute(command, sim), do: apply_command(command, note(sim, command))
 
-  defp apply_command({:timer, at}, sim), do: %{sim | timer: at}
   defp apply_command({:finish, _}, sim), do: %{sim | timer: nil}
 
   # Keep the queued report so it can still race with cancellation. Hung attempts have no report.
@@ -75,35 +65,6 @@ defmodule Lasso.Test.EngineSimulation do
   defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
     dispatch(move(sim, binding), id, binding, deadline)
   end
-
-  defp apply_command({:dispatch, id, _, binding, {:signed_send, audience}, deadline}, sim) do
-    cursor =
-      Enum.map(sim.cursor, fn upstream ->
-        if authorized?(upstream, audience) and
-             not Enum.any?(sim.sends, &(elem(&1, 1) == upstream.route)),
-           do: upstream,
-           else: %{upstream | gate: {:blocked, {:route, :walk_on}}}
-      end)
-
-    dispatch(move(%{sim | cursor: cursor}, binding), id, binding, deadline)
-  end
-
-  defp apply_command(
-         {:dispatch, id, :confirm, {:route, route} = binding, {:lookup, _hash, audience},
-          _deadline},
-         sim
-       ) do
-    upstream = Enum.find(sim.fleet, &(&1.route == route))
-
-    if authorized?(upstream, audience) and upstream.lookup != :refused do
-      sim = %{sim | lookups: [{route, upstream.lookup} | sim.lookups]}
-      enqueue(sim, sim.now + @lookup_us, {:result, id, {:lookup, upstream.lookup}})
-    else
-      enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :refused}, nil}})
-    end
-  end
-
-  defp authorized?(upstream, audience), do: upstream.audience == audience
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
   defp move(sim, {:next, :pass_over}), do: %{sim | passed_over: sim.passed_over ++ [sim.current]}
@@ -136,14 +97,12 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp move(sim, _binding), do: sim
 
-  defp dispatch(%{cursor: []} = sim, id, binding, _deadline)
-       when binding == :next or elem(binding, 0) == :next do
+  defp dispatch(%{cursor: []} = sim, id, binding, _deadline) do
     passed_over = if sim.passed_over == [], do: nil, else: :passed_over
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
   end
 
-  defp dispatch(%{cursor: [upstream | rest]} = sim, id, binding, deadline)
-       when binding == :next or elem(binding, 0) == :next do
+  defp dispatch(%{cursor: [upstream | rest]} = sim, id, binding, deadline) do
     sim = %{
       sim
       | cursor: rest,
@@ -153,10 +112,6 @@ defmodule Lasso.Test.EngineSimulation do
     }
 
     admit(sim, id, binding, upstream)
-  end
-
-  defp dispatch(sim, id, {:route, route} = binding, _deadline) do
-    admit(sim, id, binding, Enum.find(sim.fleet, &(&1.route == route)))
   end
 
   defp admit(%{now: now, deadline: deadline} = sim, id, binding, _upstream)
