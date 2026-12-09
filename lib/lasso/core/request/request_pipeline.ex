@@ -179,22 +179,15 @@ defmodule Lasso.RPC.RequestPipeline do
     ctx = HeadPolicy.initialize(ctx)
     walk = new_walk(ctx, caller_guard)
 
-    result =
-      if Lasso.RPC.RequestRunner.plain?(ctx) do
-        Lasso.RPC.RequestRunner.run(walk)
-      else
-        {:method, method}
-        |> walk(walk)
-        |> TransactionConfirmation.confirm(
-          execution_scope,
-          caller_guard,
-          &execute_owned/5,
-          &request_projection_route/1,
-          &transaction_route_channel/2
-        )
-      end
-
-    result
+    walk
+    |> Lasso.RPC.RequestRunner.run()
+    |> TransactionConfirmation.confirm(
+      execution_scope,
+      caller_guard,
+      &execute_owned/5,
+      &request_projection_route/1,
+      &transaction_route_channel/2
+    )
     |> finalize_request_terminal()
   end
 
@@ -1717,17 +1710,7 @@ defmodule Lasso.RPC.RequestPipeline do
   # a send classified only by its signed bytes.
   defp follow_attempt(:owner_error, :indeterminate_send, %{attempt: attempt, ctx: ctx}) do
     %{outcome: outcome, channel: channel} = attempt
-
-    error =
-      TransactionConfirmation.indeterminate_dispatch_error(
-        channel.provider_id,
-        case owner_error(outcome) do
-          {%JError{} = upstream, _} -> %{upstream_message: JError.summary(upstream).message}
-          _ -> nil
-        end
-      )
-
-    handle_owner_terminal(outcome, channel, ctx, error)
+    handle_owner_terminal(outcome, channel, ctx, indeterminate_send_error(outcome, channel))
   end
 
   defp follow_attempt(
@@ -1757,6 +1740,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp follow_attempt(:owner_error, :terminal, %{attempt: attempt, ctx: ctx}),
     do: handle_owner_terminal(attempt.outcome, attempt.channel, ctx)
+
+  @doc false
+  def indeterminate_send_error(outcome, channel) do
+    TransactionConfirmation.indeterminate_dispatch_error(
+      channel.provider_id,
+      case owner_error(outcome) do
+        {%JError{} = upstream, _} -> %{upstream_message: JError.summary(upstream).message}
+        _ -> nil
+      end
+    )
+  end
 
   @doc false
   def policy_rejected(%{attempt: attempt, ctx: ctx}) do
