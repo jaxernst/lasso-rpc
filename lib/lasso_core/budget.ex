@@ -89,15 +89,6 @@ defmodule LassoCore.Budget do
     %{budget | deadline_us: min(current, deadline_us)}
   end
 
-  @spec enter_fallback_phase(t()) :: t()
-  def enter_fallback_phase(%{execution_safety: :replay_safe, dispatch_count: count} = budget) do
-    limit = min(count + @max_replay_safe_dispatches, @max_candidate_admissions)
-
-    %{budget | dispatch_limit: limit}
-  end
-
-  def enter_fallback_phase(budget), do: budget
-
   @spec admit_candidate(t(), integer()) ::
           {:ok, t()} | {:error, :candidate_budget_exhausted | :deadline_exhausted}
   def admit_candidate(%{deadline_us: deadline_us}, now_us) when now_us >= deadline_us,

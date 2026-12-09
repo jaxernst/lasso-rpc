@@ -1,15 +1,15 @@
 # Pure request core
 
-The request path is a pure core that decides and a thin OTP shell that performs. The core is
-one machine with one entry point:
+The request path is a pure core that decides and a thin OTP shell that performs. One request
+is walked by `Lasso.RPC.RequestRunner`, which drives the Engine:
 
 ```elixir
-LassoCore.Request.step(state, observation) :: {:await, state, effects, query} | {:done, effects, result}
+LassoCore.Engine.step(state, event, now_us, now_ms) :: {state, commands}
 ```
 
-The shell applies the effects in order, then either answers one query with an observation or
-finishes with the result. The result carries the phase's final accounting. The state is plain
-data, and the shell never edits it between steps. The machine and the rules it calls live in
+The runner carries out each command against the request's candidates and feeds the outcome
+back as the next event, until the Engine finishes. The state is plain data, and the runner
+never edits it between steps. The Engine and the rules the shell calls live in
 `lib/lasso_core/`: request preparation, analysis and method kinds, eligibility and ranking,
 budgets and the breaker's transitions, an attempt's reply and report, error classification,
 missing-block recovery, the stale hedge and its claim, transaction confirmation and the ending.
@@ -19,11 +19,6 @@ reaches it as an argument or an observation. `tools/core_purity.ex` enforces tha
 time, as a tracer and again over the compiled modules, and a violation fails the build.
 `test/lasso_core/purity_test.exs` plants each kind of violation and checks the build refuses
 it.
-
-The shell may answer several reads in one observation only when every one of them is free of
-effects and the request path made all of them before the split on each path that reaches that
-observation; any other read waits for its own query, so the core decides which reads a request
-makes.
 
 Behaviour on the request path matches what it was before the split, except for the approved
 entries in [Intentional rulings](../rulings/README.md).
@@ -54,8 +49,7 @@ mix test test/lasso_core
 ## Mutation pass
 
 `scripts/mutation/mutate.exs` mutates one core module at a time (comparisons, logic and
-negations, integer and arithmetic offsets, literals, deleted and swapped clauses, and the
-commands and state a step returns), runs the core tests and vectors against each mutant, and
+negations, integer and arithmetic offsets, literals, and deleted and swapped clauses), runs the core tests and vectors against each mutant, and
 reports the mutants nothing kills. Run it after changing a core module:
 
 ```bash

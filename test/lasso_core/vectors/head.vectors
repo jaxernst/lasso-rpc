@@ -102,3 +102,49 @@
          {none,{#{height=>100,epoch=>#{block_timestamp_ms=>104000,installed_at_ms=>100000}},
                 250,2000},60000}],
         {ok,reseat}}.
+
+%% Shell calls into head policy whose outcomes no generated case above reaches.
+%% A latest header acquires the header without transactions.
+{acquisition,[<<"eth_getBlockByNumber">>,[<<"latest">>,false]],
+             {ok,{some,{latest_block,header}}}}.
+%% Only a client request is protected.
+{protected,[client,<<"eth_blockNumber">>,[]],{ok,{some,block_number}}}.
+{protected,[system,<<"eth_blockNumber">>,[]],{ok,none}}.
+%% A first attempt pins nothing, and a retry without a floor pins nothing.
+{target,[first,102200,
+         {#{height => 100,
+            epoch => #{installed_at_ms => 100000,block_timestamp_ms => nil}},
+          200,2000}],
+        {ok,none}}.
+{target,[retry,102200,none],{ok,none}}.
+%% An epoch with no installation time never expires.
+{target,[retry,102200,{#{height => 100,epoch => #{}},200,2000}],
+        {ok,{some,100}}}.
+%% A held floor refuses a lower head, and a head at the floor advances it.
+{header,[1700000000000,{ok,99,1700000000,#{}},{none,{some,100},60000}],
+        {ok,{reject,head_regression}}}.
+{header,[102000,
+         {ok,100,102,#{}},
+         {none,{#{height => 100,
+                  epoch =>
+                      #{installed_at_ms => 100000,block_timestamp_ms => nil}},
+                200,2000},
+               60000}],
+        {ok,advance}}.
+%% An expired floor reseats only to a head newer than the 2,200 ms window.
+{header,[102200,
+         {ok,99,100,#{}},
+         {none,{#{height => 100,
+                  epoch =>
+                      #{installed_at_ms => 99000,block_timestamp_ms => nil}},
+                200,2000},
+               60000}],
+        {ok,{reject,head_regression}}}.
+{header,[102199,
+         {ok,99,100,#{}},
+         {none,{#{height => 100,
+                  epoch =>
+                      #{installed_at_ms => 99000,block_timestamp_ms => nil}},
+                200,2000},
+               60000}],
+        {ok,reseat}}.

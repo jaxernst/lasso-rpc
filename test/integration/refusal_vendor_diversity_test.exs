@@ -229,7 +229,7 @@ defmodule Lasso.RefusalVendorDiversityTest do
         ctx = %{
           ctx
           | started_at_us: started_at_us,
-            request: LassoCore.Request.new(limited, "eth_getBalance", :unpinned)
+            request: LassoCore.Request.new(limited, "eth_getBalance")
         }
 
         assert {:ok, _, completed} =

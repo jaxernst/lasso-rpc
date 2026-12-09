@@ -75,6 +75,7 @@
          {ok,true}}.
 
 %% Values from the request shell's pure policy functions.
+{assess_answer,[{success,null},none],{ok,ordinary}}.
 {assess_answer,
     [{success,empty_array},
      {<<"eth_getLogs">>,client,false,

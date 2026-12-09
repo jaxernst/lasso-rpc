@@ -48,7 +48,7 @@ defmodule LassoCore.Engine do
   input map. The live gate for `{:signed_send, audience}` admits only routes
   allowed by that audience and never sends the payload twice per route.
   A `{:send_error, route, disposition, source, broadcast}` retains the error
-  by attempt ID. The runner projects the legacy attempt facts into disposition
+  by attempt ID. The runner projects the shell's attempt facts into disposition
   (`:retry`, `:stop`, or `:indeterminate`), source (`:response` or `:transport`),
   and broadcast (`:possible` or `:rejected`). A transport of uncertain
   dispatch is a send error, and only a known unsent signed attempt is predispatch.
