@@ -210,7 +210,9 @@ defmodule Lasso.RPC.RequestPipeline do
     with false <- MethodKind.disallowed?(ctx.method),
          ctx = capture_routing(ctx),
          {:route, :ok, _} <- {:route, caller_and_deadline(ctx, guard), ctx},
-         {:payload, {:ok, prepared}, _} <- {:payload, prepare_request(ctx), ctx},
+         nonce = "lasso-" <> RequestContext.execution_nonce(ctx),
+         {:payload, {:ok, prepared}, _} <-
+           {:payload, PreparedRequest.new(ctx.rpc_request, nonce), ctx},
          ctx = RequestContext.set_prepared_request(ctx, prepared),
          {:prepared, :ok, _} <- {:prepared, caller_and_deadline(ctx, guard), ctx},
          {:pin, :ok, _} <- {:pin, provider_override(ctx.opts, ctx), ctx},
@@ -226,7 +228,8 @@ defmodule Lasso.RPC.RequestPipeline do
         finish(:refuse_payload, %{walk | ctx: ctx, local: reason})
 
       {:pin, :missing, ctx} ->
-        finish({:refuse_pin, pin_refusal_for(ctx)}, %{walk | ctx: ctx})
+        refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
+        finish({:refuse_pin, refusal}, %{walk | ctx: ctx})
 
       {:declared, {_refusal, error}, ctx} ->
         ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
@@ -261,23 +264,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp capture_routing(ctx), do: ctx
 
-  defp pin_scope({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
-    do: {:only_route, if(provider_id in route.providers, do: :member, else: :outside)}
+  defp pin_refusal({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
+    do: if(provider_id in route.providers, do: :not_found, else: :outside_route)
 
-  defp pin_scope({:ok, _snapshot, %{routing: routing}}, provider_id),
-    do:
-      {:shared_route,
-       if(ChainConfig.Routing.reserved?(routing, provider_id), do: :reserved, else: :open)}
+  defp pin_refusal({:ok, _snapshot, %{routing: routing}}, provider_id),
+    do: if(ChainConfig.Routing.reserved?(routing, provider_id), do: :reserved, else: :not_found)
 
-  defp pin_scope(_capture, _provider_id), do: :uncaptured
-
-  defp pin_refusal_for(ctx) do
-    case pin_scope(ctx.routing_capture, ctx.opts.provider_override) do
-      {:only_route, :outside} -> :outside_route
-      {:shared_route, :reserved} -> :reserved
-      _ -> :not_found
-    end
-  end
+  defp pin_refusal(_capture, _provider_id), do: :not_found
 
   defp pin_error(refusal, %{chain_id: chain_id} = ctx, opts) do
     provider_id = opts.provider_override
@@ -703,7 +696,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
-    walk = %{walk | attempt: new_attempt(outcome, channel, knowledge_dispatch)}
+    attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
       if observed.breaker_effect == :failure and
@@ -711,13 +704,7 @@ defmodule Lasso.RPC.RequestPipeline do
          do: :probe,
          else: :no_probe
 
-    {report, walk} = report(probe, walk)
-    {observed, report, walk}
-  end
-
-  defp report(probe, %{attempt: attempt, channel: channel} = walk) do
-    %{outcome: outcome} = attempt
-    {decision, ctx} = qualify_response(outcome, walk.ctx, channel)
+    {decision, ctx} = qualify_response(outcome, ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
     projection = ExecutionProjector.qualify(outcome.projection, qualification)
     _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
@@ -749,7 +736,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {disposition, rejection} = disposition(decision)
 
-    {%{
+    {observed,
+     %{
        disposition: disposition,
        rejection: rejection,
        refused_vendor_groups: RequestContext.refused_vendor_groups(marked),
@@ -761,25 +749,18 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
-  def admit(walk, bypass?) do
-    case validate_candidate(walk, bypass?) do
-      :ok -> admit_breaker(walk)
-      rejected -> rejected
-    end
-  end
-
-  defp validate_candidate(%{ctx: ctx, channel: channel}, bypass?) do
+  def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do
     %{"method" => method, "params" => params} = ctx.rpc_request
 
     case AdapterFilter.validate_params(channel, method, params) do
       :ok ->
-        :ok
+        admit_breaker(walk)
 
       {:error, reason} ->
         kind = params_rejection(reason)
 
         if bypass? and kind == :observed do
-          :ok
+          admit_breaker(walk)
         else
           Logger.debug("Parameters invalid for channel, skipping",
             channel: Channel.to_string(channel),
@@ -862,9 +843,16 @@ defmodule Lasso.RPC.RequestPipeline do
     do: prepare_answer({:selection_bounded, picked}, walk)
 
   defp prepare_answer({:selected, :none, :ok}, walk) do
-    {ctx, error} = prepare_exhaustion(:selection, walk)
-    ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
-    prepared_error(error, ctx)
+    %{selection: candidates, source: {nil, remaining}, ctx: ctx} = walk
+
+    {ctx, error} =
+      handle_no_channels(
+        ctx,
+        selection_exhaustion_reason(candidates),
+        exhausted_selection(remaining, candidates)
+      )
+
+    prepared_error(error, RequestContext.put_terminal_reason(ctx, :no_candidates))
   end
 
   defp prepare_answer({:render, %JError{} = error}, %{ctx: ctx}),
@@ -873,8 +861,31 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_answer({:render, choice}, %{ctx: ctx}),
     do: render_runner_error(render_error(choice, ctx, nil), ctx)
 
-  defp prepare_answer({:held, attempt, retry, fallback?}, %{ctx: ctx}),
-    do: render_held(attempt, retry, ctx, fallback?)
+  defp prepare_answer({:held, attempt, retry, fallback?}, %{ctx: ctx}) do
+    {error, ctx} =
+      if retry == :not_retriable do
+        error =
+          if match?(%Lasso.RPC.AttemptTerminal.Deadline{}, attempt.outcome.fact),
+            do: attempt.error,
+            else: ctx.last_attempt_error || attempt.error
+
+        {error, RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)}
+      else
+        ctx =
+          if fallback?,
+            do: RequestContext.put_terminal_reason(ctx, :providers_exhausted),
+            else: ctx
+
+        ctx =
+          ctx
+          |> RequestContext.set_executed_channel(attempt.channel)
+          |> RequestContext.record_public_response_attempt(attempt.outcome.fact)
+
+        {attempt.error, ctx}
+      end
+
+    render_runner_error(retry_flag(error, retry), ctx)
+  end
 
   defp prepare_answer({:return_local_error, retry}, %{ctx: ctx, local: error}),
     do: prepared_error(retry_flag(error, retry), ctx)
@@ -1443,59 +1454,51 @@ defmodule Lasso.RPC.RequestPipeline do
   defp caller_waiting?(caller_guard),
     do: ExecutionScope.caller_alive?(caller_guard) and not RequestOwner.shutdown_requested?()
 
-  @doc false
-  defp range_translation(%{ctx: %{method: "eth_getLogs"}} = walk, details) do
-    case details do
-      %{category: category}
-      when category not in [
-             :local_capacity_rejection,
-             :capability_violation,
-             :invalid_params,
-             :client_error
-           ] ->
-        :not_range_limit
-
-      _ ->
-        translate_range(walk)
-    end
-  end
-
-  defp range_translation(_, _), do: :not_range_limit
-
-  defp translate_range(%{attempt: attempt, channel: channel, ctx: ctx}) do
-    {reason, _latency_ms} = owner_error(attempt.outcome)
-
-    LogRangeLimit.translate(ctx.method, reason,
-      params: ctx.params,
-      context: %{profile: channel.profile, chain_id: ctx.chain_id},
-      capabilities: channel.provider_capabilities,
-      provider_id: channel.provider_id,
-      transport: channel.transport
-    )
-  end
-
   @doc """
   The error a failed attempt answers with: indeterminate for a send that may have gone out,
   a log range translation for `eth_getLogs`, otherwise the owner's terminal error.
   """
-  def translate_failure(%{attempt: %{outcome: outcome}, channel: channel}, true, _details),
-    do: {:indeterminate_send, indeterminate_send_error(outcome, channel)}
-
-  def translate_failure(%{attempt: %{outcome: outcome}, channel: channel} = walk, false, details) do
-    case range_translation(walk, details) do
-      :not_range_limit -> {:not_range_limit, owner_terminal_error(outcome, channel)}
-      translation -> translation
-    end
+  def translate_failure(%{attempt: %{outcome: outcome}, channel: channel}, true, _details) do
+    {:indeterminate_send,
+     TransactionConfirmation.indeterminate_dispatch_error(
+       channel.provider_id,
+       case owner_error(outcome) do
+         {%JError{} = upstream, _} -> %{upstream_message: JError.summary(upstream).message}
+         _ -> nil
+       end
+     )}
   end
 
-  defp indeterminate_send_error(outcome, channel) do
-    TransactionConfirmation.indeterminate_dispatch_error(
-      channel.provider_id,
-      case owner_error(outcome) do
-        {%JError{} = upstream, _} -> %{upstream_message: JError.summary(upstream).message}
-        _ -> nil
-      end
-    )
+  def translate_failure(
+        %{attempt: %{outcome: outcome}, channel: channel, ctx: ctx},
+        false,
+        details
+      ) do
+    with "eth_getLogs" <- ctx.method,
+         false <-
+           match?(
+             %{category: category}
+             when category not in [
+                    :local_capacity_rejection,
+                    :capability_violation,
+                    :invalid_params,
+                    :client_error
+                  ],
+             details
+           ),
+         {reason, _latency_ms} = owner_error(outcome),
+         translation when translation != :not_range_limit <-
+           LogRangeLimit.translate(ctx.method, reason,
+             params: ctx.params,
+             context: %{profile: channel.profile, chain_id: ctx.chain_id},
+             capabilities: channel.provider_capabilities,
+             provider_id: channel.provider_id,
+             transport: channel.transport
+           ) do
+      translation
+    else
+      _ -> {:not_range_limit, owner_terminal_error(outcome, channel)}
+    end
   end
 
   @doc "The candidates a failed attempt leaves, without its provider after a method rejection."
@@ -1514,11 +1517,7 @@ defmodule Lasso.RPC.RequestPipeline do
         Map.get(outcome, :projection)
       )
 
-    case Request.owner_terminal(
-           false,
-           unsafe?,
-           ExecutionEnding.from_fact(Map.get(outcome, :fact))
-         ) do
+    case Request.owner_terminal(unsafe?, ExecutionEnding.from_fact(Map.get(outcome, :fact))) do
       :indeterminate_dispatch ->
         TransactionConfirmation.indeterminate_dispatch_error(channel.provider_id)
 
@@ -1552,14 +1551,9 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # The machine records the failed attempt; the shell observes it and keeps its error.
   @doc "Records a failed attempt's latency, capacity and credential evidence and its error."
   def note_failure(ctx, %{channel: channel, outcome: %{fact: fact} = outcome}) do
     {reason, _latency_ms} = owner_error(outcome)
-    note_failure(ctx, channel, fact, reason)
-  end
-
-  defp note_failure(ctx, channel, fact, reason) do
     observe_upstream_capacity(channel, fact, reason)
 
     if authoritative_not_dispatched?(fact) do
@@ -1718,14 +1712,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp selection_exhaustion_reason(_candidates), do: :no_eligible_providers
 
-  defp prepare_exhaustion(:selection, %{selection: candidates, source: {nil, remaining}, ctx: ctx}),
-       do:
-         handle_no_channels(
-           ctx,
-           selection_exhaustion_reason(candidates),
-           exhausted_selection(remaining, candidates)
-         )
-
   defp handle_no_channels(ctx, reason, candidates) do
     {message, data} =
       reason
@@ -1852,32 +1838,6 @@ defmodule Lasso.RPC.RequestPipeline do
         else: jerr
 
     render_runner_error(jerr, ctx)
-  end
-
-  defp render_held(attempt, retry, ctx, fallback?) do
-    {error, ctx} =
-      if retry == :not_retriable do
-        error =
-          if match?(%Lasso.RPC.AttemptTerminal.Deadline{}, attempt.outcome.fact),
-            do: attempt.error,
-            else: ctx.last_attempt_error || attempt.error
-
-        {error, RequestContext.put_terminal_reason(ctx, :dispatch_budget_exhausted)}
-      else
-        ctx =
-          if fallback?,
-            do: RequestContext.put_terminal_reason(ctx, :providers_exhausted),
-            else: ctx
-
-        ctx =
-          ctx
-          |> RequestContext.set_executed_channel(attempt.channel)
-          |> RequestContext.record_public_response_attempt(attempt.outcome.fact)
-
-        {attempt.error, ctx}
-      end
-
-    render_runner_error(retry_flag(error, retry), ctx)
   end
 
   defp render_runner_error(jerr, ctx) do
@@ -2092,9 +2052,8 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @doc "Materializes the single request terminal from the final public outcome."
   @spec build_request_terminal(:ok | :error, term(), RequestContext.t()) :: RequestTerminal.t()
-  def build_request_terminal(status, value, ctx) do
+  defp build_request_terminal(status, value, ctx) do
     ending =
       ErrorChoice.request_ending(
         status,
@@ -2294,10 +2253,6 @@ defmodule Lasso.RPC.RequestPipeline do
       "params" => params,
       "id" => jsonrpc_id
     }
-  end
-
-  defp prepare_request(ctx) do
-    PreparedRequest.new(ctx.rpc_request, "lasso-" <> RequestContext.execution_nonce(ctx))
   end
 
   defp prepare_payload_error(reason, ctx) do

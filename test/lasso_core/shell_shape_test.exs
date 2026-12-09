@@ -53,7 +53,7 @@ defmodule LassoCore.ShellShapeTest do
     assert [{:function, _, :owner_terminal_error, 2, clauses}] =
              for({:function, _, :owner_terminal_error, 2, _} = form <- forms(@shell), do: form)
 
-    assert {LassoCore.Request, :owner_terminal, 3} in calls(clauses)
+    assert {LassoCore.Request, :owner_terminal, 2} in calls(clauses)
     refute {LassoCore.Request.ErrorChoice, :owner_terminal, 2} in calls(clauses)
   end
 

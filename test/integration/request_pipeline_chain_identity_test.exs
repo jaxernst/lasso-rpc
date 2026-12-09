@@ -6,6 +6,9 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers.{Catalog, ChainIdentity}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, RequestTerminal}
+  alias Lasso.Test.RequestTerminals
+
+  setup do: RequestTerminals.trace()
 
   defmodule PausedSelection do
     @behaviour Lasso.RPC.Strategy
@@ -63,12 +66,12 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     id = Catalog.lookup_instance_id("public", chain, "selected")
     ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
     send(owner, :resume_identity_selection)
-    assert {:error, error, ctx} = Task.await(task)
+    assert {:error, _error, ctx} = Task.await(task)
     assert ctx.request.budget.dispatch_count == 0
     assert ctx.request.terminal_reason == :chain_identity_rejected
 
     assert %RequestTerminal.OrdinaryExhaustion{reason: :admission_unavailable} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
   end
 
   test "never-observed identity preserves admission", %{chain: chain} do
@@ -85,12 +88,12 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     assert {:ok, %{state: :closed} = breaker} = Snapshot.lookup({id, :http})
 
     ChainIdentity.record(ChainIdentity.capture(id, snapshot), :rejected)
-    assert {:error, error, ctx} = request(chain, "identity-provider")
+    assert {:error, _error, ctx} = request(chain, "identity-provider")
     assert ctx.request.budget.dispatch_count == 0
     assert ctx.request.terminal_reason == :chain_identity_rejected
 
     assert %RequestTerminal.OrdinaryExhaustion{reason: :admission_unavailable} =
-             RequestPipeline.build_request_terminal(:error, error, ctx)
+             RequestTerminals.recorded(ctx)
 
     assert Snapshot.lookup({id, :http}) == {:ok, breaker}
 

@@ -41,38 +41,16 @@ defmodule LassoCore.RequestSurfaceTest do
     assert Request.error_advice(request(), {:typed, :invalid_params}, summary) == summary
   end
 
-  test "an owner ending uses a supplied error before its own failure reason" do
-    assert Request.owner_terminal(
-             true,
-             true,
-             Ending.deadline(
-               dispatch_certainty: :dispatched,
-               execution_safety: :replay_safe,
-               censoring_boundary_us: 1
-             )
-           ) == :given
+  test "an unsafe owner ending is an indeterminate dispatch before its own failure reason" do
+    deadline =
+      Ending.deadline(
+        dispatch_certainty: :dispatched,
+        execution_safety: :replay_safe,
+        censoring_boundary_us: 1
+      )
 
-    assert Request.owner_terminal(
-             false,
-             true,
-             Ending.deadline(
-               dispatch_certainty: :dispatched,
-               execution_safety: :replay_safe,
-               censoring_boundary_us: 1
-             )
-           ) ==
-             :indeterminate_dispatch
-
-    assert Request.owner_terminal(
-             false,
-             false,
-             Ending.deadline(
-               dispatch_certainty: :dispatched,
-               execution_safety: :replay_safe,
-               censoring_boundary_us: 1
-             )
-           ) ==
-             :attempt_timeout
+    assert Request.owner_terminal(true, deadline) == :indeterminate_dispatch
+    assert Request.owner_terminal(false, deadline) == :attempt_timeout
   end
 
   test "the completion guard chooses the prepared error, cancellation or deadline" do
