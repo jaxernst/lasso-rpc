@@ -157,16 +157,19 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
 
   # Two refusals and a silent route spend a replay-safe request's three sends, so the silent
   # attempt's error is the answer: the lone route's timeout, not retriable, with its breaker
-  # penalty kept and a censored deadline recorded for the silent route.
+  # penalty kept and a censored deadline recorded for the silent route. A batch item and a
+  # client WebSocket answer the same error object.
   test "a silent third send at the dispatch limit answers with the owner's timeout" do
     for sample <- 1..@samples do
-      {body, attempt, request, sends} = cap_sample(:client, :silent, sample)
+      for surface <- [:client, :batch, :websocket] do
+        {body, attempt, request, sends} = cap_sample(surface, :silent, sample)
 
-      assert {sample, body["error"]} ==
-               {sample, %{"code" => -32_007, "message" => "Request timeout"}}
+        assert {sample, surface, body["error"]} ==
+                 {sample, surface, %{"code" => -32_007, "message" => "Request timeout"}}
 
-      assert {sample, attempt, request.dispatch_count, request.failovers, sends} ==
-               {sample, {:timeout, :timeout}, 3, 2, [1, 1, 1]}
+        assert {sample, surface, attempt, request.dispatch_count, request.failovers, sends} ==
+                 {sample, surface, {:timeout, :timeout}, 3, 2, [1, 1, 1]}
+      end
 
       {answer, attempt, _request, sends} = cap_sample(:pipeline, :silent, sample)
 
@@ -236,6 +239,39 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
 
   defp cap_call(:client, tenant),
     do: Rpc.call(tenant, @method, @params, receive_timeout: 5_000).body
+
+  defp cap_call(:batch, tenant) do
+    item = %{jsonrpc: "2.0", id: 1, method: @method, params: @params}
+
+    response =
+      Finch.build(
+        :post,
+        tenant.rpc_url,
+        [{"content-type", "application/json"}],
+        Jason.encode!([item])
+      )
+      |> Finch.request!(Lasso.Finch, receive_timeout: 5_000)
+
+    [%{"id" => 1} = body] = Jason.decode!(response.body)
+    body
+  end
+
+  defp cap_call(:websocket, tenant) do
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    try do
+      Rpc.send!(wire, @method, @params, 1)
+      reference = wire.reference
+      assert_receive {:rpc_frame, ^reference, {:text, bytes}}, 5_000
+      %{"id" => 1} = Jason.decode!(bytes)
+    after
+      Rpc.close!(wire)
+    end
+  end
 
   defp cap_call(:pipeline, tenant) do
     Lasso.RPC.RequestPipeline.execute_via_channels(
