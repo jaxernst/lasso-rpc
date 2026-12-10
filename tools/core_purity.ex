@@ -4,8 +4,7 @@ defmodule LassoCore.Purity do
 
   A module under `LassoCore.` lives in `lib/lasso_core/`, and every module defined there is
   under `LassoCore.`. A core module may call other core modules and the functions listed
-  below, each by name and arity. Only the public Outcome data type may define a struct.
-  A core module may not name any other module, define a
+  below, each by name and arity. It may not name any other module, define a struct or a
   protocol, call a function value, call a module only known at runtime (including field
   access on a value that might be a module), catch or throw, receive a message, or declare a
   load or compilation hook. A violation fails the build.
@@ -244,11 +243,10 @@ defmodule LassoCore.Purity do
   end
 
   defp forbidden_imports(beam) do
-    {:ok, {core_module, [imports: imports]}} = :beam_lib.chunks(beam, [:imports])
+    {:ok, {_module, [imports: imports]}} = :beam_lib.chunks(beam, [:imports])
 
     for {module, name, arity} = import <- imports,
         not core?(module) and not MapSet.member?(@imports, import),
-        not (core_module == LassoCore.Outcome and import == {Enum, :reduce, 3}),
         do: "compiles to a call to #{inspect(module)}.#{name}/#{arity}#{hint(module, name)}"
   end
 
@@ -271,47 +269,6 @@ defmodule LassoCore.Purity do
     Enum.flat_map(@folders, &Path.wildcard(Path.join(&1, "**/*.ex")))
   end
 
-  defp check({:imported_macro, _, Kernel, :defstruct, 1}, %{module: LassoCore.Outcome}),
-    do: :ok
-
-  # Kernel emits these compile-time calls while defining the public data type.
-  defp check({:alias_reference, _, module}, %{module: LassoCore.Outcome, function: nil})
-       when module in [Kernel.Utils, Protocol],
-       do: :ok
-
-  defp check({:remote_function, _, Kernel.Utils, :defstruct, 4}, %{
-         module: LassoCore.Outcome,
-         function: nil
-       }),
-       do: :ok
-
-  defp check({:remote_function, _, Protocol, :__derive__, 3}, %{
-         module: LassoCore.Outcome,
-         function: nil
-       }),
-       do: :ok
-
-  defp check({:remote_macro, _, :elixir_bootstrap, :def, 2}, %{
-         module: LassoCore.Outcome,
-         function: nil
-       }),
-       do: :ok
-
-  defp check({:remote_function, _, Kernel.Utils, :announce_struct, 1}, %{
-         module: LassoCore.Outcome,
-         function: nil
-       }),
-       do: :ok
-
-  defp check({:alias_reference, _, Enum}, %{module: LassoCore.Outcome, function: {:__struct__, 1}}),
-       do: :ok
-
-  defp check({:remote_function, _, Enum, :reduce, 3}, %{
-         module: LassoCore.Outcome,
-         function: {:__struct__, 1}
-       }),
-       do: :ok
-
   defp check({kind, meta, module, name, arity}, env)
        when kind in [:remote_function, :remote_macro, :imported_function, :imported_macro] do
     if core?(module) or MapSet.member?(@allowed, {module, name, arity}),
@@ -325,9 +282,6 @@ defmodule LassoCore.Purity do
 
   defp check({kind, meta, module, _opts}, env) when kind in [:import, :require],
     do: reference(module, meta, env)
-
-  defp check({:struct_expansion, _, LassoCore.Outcome, _keys}, %{module: LassoCore.Outcome}),
-    do: :ok
 
   defp check({:struct_expansion, meta, module, _keys}, env),
     do: violation("builds a #{inspect(module)} struct" <> @plain_data, meta, env)

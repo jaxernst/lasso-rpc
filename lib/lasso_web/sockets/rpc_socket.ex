@@ -259,12 +259,6 @@ defmodule LassoWeb.RPCSocket do
   end
 
   @impl true
-  def handle_info({:request_outcome, outcome}, state) do
-    RequestOutcome.publish(outcome)
-    {:ok, state}
-  end
-
-  @impl true
   def handle_info({:send_notification, notification_json}, state) do
     # Send metadata notification as separate WebSocket frame
     {:push, {:text, notification_json}, state}
@@ -362,10 +356,10 @@ defmodule LassoWeb.RPCSocket do
 
     Enum.each(state.forwarded_items, fn {_item_ref, item} ->
       release_item_reservation(item)
-      publish_caller_gone(item, state)
+      publish_pending(item, state, :caller_gone, nil)
     end)
 
-    drain_outcomes()
+    :ok
   end
 
   ## JSON-RPC handling
@@ -538,9 +532,13 @@ defmodule LassoWeb.RPCSocket do
        ) do
     item_ref = make_ref()
     subscription_add? = method == "eth_subscribe"
+    op_id = RequestContext.new_request_id()
+    progress = if RequestOutcome.configured?(), do: :atomics.new(2, signed: false)
 
     work = %ItemOwner.Work{
       chain_id: state.chain_id,
+      op_id: op_id,
+      progress: progress,
       method: method,
       params: params,
       profile: state.profile,
@@ -560,6 +558,8 @@ defmodule LassoWeb.RPCSocket do
           pid: owner_pid,
           monitor: monitor,
           id: id,
+          op_id: op_id,
+          progress: progress,
           method: method,
           respond?: respond?,
           subscription_add?: subscription_add?,
@@ -580,7 +580,7 @@ defmodule LassoWeb.RPCSocket do
       {:error, _reason} ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :spawn_failed)
-        capacity_response(id, respond?, state, method)
+        capacity_response(id, respond?, state, method, op_id)
     end
   end
 
@@ -661,7 +661,7 @@ defmodule LassoWeb.RPCSocket do
     {:text, Jason.encode!(response)}
   end
 
-  defp capacity_response(id, respond?, state, method) do
+  defp capacity_response(id, respond?, state, method, op_id \\ nil) do
     error =
       JError.new(-32_008, "Local request capacity unavailable",
         category: :local_capacity_rejection,
@@ -669,7 +669,7 @@ defmodule LassoWeb.RPCSocket do
         breaker_penalty?: false
       )
 
-    note_local_outcome(state, method, :local_error, error)
+    note_local_outcome(state, method, :local_error, error, op_id)
     if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
   end
 
@@ -694,51 +694,57 @@ defmodule LassoWeb.RPCSocket do
       )
 
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error
-    note_local_outcome(state, item[:method], ending, error)
+    publish_pending(item, state, ending, error)
     if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
   end
 
   defp note_context_outcome(status, value, %{outcome: existing} = ctx) do
     outcome = existing || RequestOutcome.finish(status, value, ctx)
-    note_outcome(outcome)
+    RequestOutcome.publish(outcome)
     outcome
   end
 
-  defp note_local_outcome(state, method, ending, error) do
+  defp note_local_outcome(state, method, ending, error, op_id \\ nil) do
     if RequestOutcome.configured?() do
-      note_outcome(local_outcome(state, method, ending, error))
+      RequestOutcome.publish(local_outcome(state, method, ending, error, op_id))
     end
   end
 
-  defp publish_caller_gone(item, state) do
+  defp publish_pending(item, state, ending, error) do
     if RequestOutcome.configured?() do
-      RequestOutcome.publish(local_outcome(state, item[:method], :caller_gone, nil))
+      {attempts, retries} =
+        case item[:progress] do
+          nil ->
+            {nil, nil}
+
+          progress ->
+            case :atomics.get(progress, 1) do
+              0 -> {nil, nil}
+              count -> {count, :atomics.get(progress, 2)}
+            end
+        end
+
+      RequestOutcome.publish(
+        RequestOutcome.local(ending, error, %{
+          op_id: item[:op_id],
+          method: item[:method],
+          chain_id: state.chain_id,
+          ingress_transport: :ws,
+          attempts: attempts,
+          retries: retries,
+          dispatch_certainty: if(attempts, do: :dispatched)
+        })
+      )
     end
   end
 
-  defp local_outcome(state, method, ending, error) do
+  defp local_outcome(state, method, ending, error, op_id) do
     RequestOutcome.local(ending, error, %{
-      op_id: Base.encode16(:crypto.strong_rand_bytes(16), case: :lower),
+      op_id: op_id || RequestContext.new_request_id(),
       method: method,
       chain_id: state.chain_id,
       ingress_transport: :ws
     })
-  end
-
-  # The adapter processes the returned frame before taking the next mailbox message.
-  defp note_outcome(outcome) do
-    if RequestOutcome.configured?(), do: send(self(), {:request_outcome, outcome})
-    :ok
-  end
-
-  defp drain_outcomes do
-    receive do
-      {:request_outcome, outcome} ->
-        RequestOutcome.publish(outcome)
-        drain_outcomes()
-    after
-      0 -> :ok
-    end
   end
 
   defp method_of(%{"method" => method}) when is_binary(method), do: method

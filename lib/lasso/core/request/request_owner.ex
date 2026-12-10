@@ -67,7 +67,14 @@ defmodule Lasso.Core.Request.RequestOwner do
 
   defp do_execute(identity, started_us, deadline_us, fun, opts, previous_trap_exit) do
     attempt_ref = make_ref()
-    context = AttemptProtocol.new_context(self(), attempt_ref, deadline_us)
+
+    context =
+      AttemptProtocol.new_context(
+        self(),
+        attempt_ref,
+        deadline_us,
+        Keyword.get(opts, :outcome_progress)
+      )
 
     caller_guard = Keyword.get(opts, :caller_guard)
     caller_state = caller_state(caller_guard)

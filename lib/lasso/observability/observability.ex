@@ -5,20 +5,37 @@ defmodule Lasso.RPC.Observability do
 
   @doc "Projects an Outcome into the versioned, opt-in client metadata."
   @spec build_client_metadata(Outcome.t() | Lasso.RPC.RequestContext.t()) :: map()
-  def build_client_metadata(%Lasso.RPC.RequestContext{outcome: %Outcome{} = outcome}),
+  def build_client_metadata(%Lasso.RPC.RequestContext{outcome: %{v: 1} = outcome}),
     do: build_client_metadata(outcome)
 
-  def build_client_metadata(%Outcome{client: client, op_id: id, chain_id: chain_id}) do
-    client
+  def build_client_metadata(%{v: 1, op_id: id, chain_id: chain_id} = facts) do
+    facts
+    |> Map.take([
+      :execution_safety,
+      :classified_by,
+      :route,
+      :head_policy,
+      :learning_decision,
+      :selected_provider,
+      :executed_channel,
+      :attempted_channels,
+      :budget_refusals,
+      :selection_latency_ms,
+      :upstream_latency_ms,
+      :end_to_end_latency_ms,
+      :lasso_overhead_ms,
+      :retries
+    ])
     |> Map.merge(%{
       version: "1.0",
       request_id: id,
       chain_id: chain_id,
-      service_profile_id: client.profile_id,
-      strategy: to_string(client.strategy),
-      transport: to_string(client.transport),
-      candidate_providers: format_candidate_providers(client.candidate_providers),
-      circuit_breaker_state: to_string(client.circuit_breaker_state || :unknown)
+      profile_id: facts.service_profile,
+      service_profile_id: facts.service_profile,
+      strategy: to_string(facts.strategy),
+      transport: to_string(facts.transport),
+      candidate_providers: format_candidate_providers(facts.candidate_providers),
+      circuit_breaker_state: to_string(facts.circuit_breaker_state || :unknown)
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()

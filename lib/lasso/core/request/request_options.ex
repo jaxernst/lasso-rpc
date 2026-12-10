@@ -35,6 +35,7 @@ defmodule Lasso.RPC.RequestOptions do
             batch_item?: false,
             batch_position: nil,
             estimated_cu: nil,
+            outcome_progress: nil,
             observation_activity: nil,
             capability_revalidation: nil,
             request_context: nil,
@@ -59,6 +60,7 @@ defmodule Lasso.RPC.RequestOptions do
           batch_item?: boolean(),
           batch_position: non_neg_integer() | nil,
           estimated_cu: non_neg_integer() | nil,
+          outcome_progress: :atomics.atomics_ref() | nil,
           observation_activity:
             :head | :diagnostic_head | :diagnostic_identity | :revalidation | nil,
           capability_revalidation: Lasso.RPC.ProviderKnowledge.Revalidation.t() | nil,

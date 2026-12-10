@@ -109,7 +109,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
     {:error,
      indeterminate_dispatch_error(error.provider_id, %{
        upstream_message: JError.summary(error).message
-     }), ctx}
+     }), %{ctx | public_response_attempt: nil}}
   end
 
   defp confirmed(:rejected, _hash, error, ctx),
@@ -197,6 +197,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
         provider_override: nil,
         transport: channel.transport,
         request_origin: :system,
+        outcome_progress: nil,
         timeout_ms: remaining,
         request_context: nil,
         plug_start_time: nil

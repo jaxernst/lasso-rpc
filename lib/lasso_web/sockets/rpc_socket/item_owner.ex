@@ -20,10 +20,13 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       :jsonrpc_id_present?,
       :started_at_us
     ]
-    defstruct @enforce_keys ++ [:provider_id, :jsonrpc_id, subscription_known?: false]
+    defstruct @enforce_keys ++
+                [:provider_id, :jsonrpc_id, :op_id, :progress, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
+            op_id: binary() | nil,
+            progress: :atomics.atomics_ref() | nil,
             method: String.t(),
             params: list() | map(),
             profile: String.t(),
@@ -61,6 +64,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp execute_item(work, socket_pid) do
     context =
       RequestContext.new(work.chain_id, work.method, work.params,
+        request_id: work.op_id,
         transport: :ws,
         strategy: work.strategy,
         plug_start_time: work.started_at_us
@@ -74,6 +78,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       timeout_ms: timeout_ms,
       ingress_transport: :ws,
       request_context: context,
+      outcome_progress: work.progress,
       provider_override: work.provider_id,
       jsonrpc_id: work.jsonrpc_id,
       jsonrpc_id_present?: work.jsonrpc_id_present?

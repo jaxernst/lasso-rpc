@@ -737,14 +737,16 @@ defmodule Lasso.RPC.RequestContext do
 
   # Private helpers
 
-  defp bounded_request_id(nil), do: generate_request_id()
+  defp bounded_request_id(nil), do: new_request_id()
 
   defp bounded_request_id(request_id) when is_binary(request_id),
     do: BoundedIdentifier.encode(request_id)
 
-  defp bounded_request_id(_request_id), do: generate_request_id()
+  defp bounded_request_id(_request_id), do: new_request_id()
 
-  defp generate_request_id do
+  @doc false
+  @spec new_request_id() :: binary()
+  def new_request_id do
     :crypto.strong_rand_bytes(16)
     |> Base.encode16(case: :lower)
   end

@@ -45,15 +45,6 @@ defmodule LassoWeb.RPCController do
 
   @type transport :: :http | :ws | :both
 
-  @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
-
-  @spec action(Plug.Conn.t(), term()) :: Plug.Conn.t()
-  def action(conn, _opts) do
-    RequestOutcome.after_http(conn, fn ->
-      apply(__MODULE__, action_name(conn), [conn, conn.params])
-    end)
-  end
-
   @doc """
   Handle JSON-RPC requests for any supported chain.
   """
@@ -64,7 +55,7 @@ defmodule LassoWeb.RPCController do
         Logger.error("Missing chain_id parameter", params: inspect(params))
 
         error = JError.new(-32_602, "Missing chain_id parameter")
-        RequestOutcome.reject_http_body(conn, error)
+        RequestOutcome.reject_http_body(put_status(conn, :bad_request), error)
 
         conn
         |> put_status(:bad_request)
@@ -88,7 +79,7 @@ defmodule LassoWeb.RPCController do
         else
           {:error, reason} ->
             error = JError.new(-32_602, "Unsupported chain: #{reason}")
-            RequestOutcome.reject_http_body(conn, error)
+            RequestOutcome.reject_http_body(put_status(conn, :bad_request), error)
 
             conn
             |> put_status(:bad_request)
@@ -138,19 +129,20 @@ defmodule LassoWeb.RPCController do
     rpc(conn, params_with_override)
   end
 
-  defp handle_chain_rpc(conn, chain_name) do
+  defp handle_chain_rpc(conn, chain_id) do
+    conn = assign(conn, :outcome_op_id, RequestOutcome.http_op_id(conn))
     body = Map.get(conn.params, "_json", conn.params)
 
     case body do
       requests when is_list(requests) ->
-        handle_json_rpc_batch(conn, requests, chain_name)
+        handle_json_rpc_batch(conn, requests, chain_id)
 
       request when is_map(request) ->
-        handle_json_rpc(conn, request, chain_name)
+        handle_json_rpc(conn, request, chain_id)
 
       _ ->
         error = JError.new(-32_600, "Invalid Request")
-        RequestOutcome.reject_http_body(conn, error)
+        RequestOutcome.reject_http_body(conn, error, chain_id)
         json(conn, JError.to_response(error, nil))
     end
   end
@@ -266,12 +258,14 @@ defmodule LassoWeb.RPCController do
     cond do
       requests == [] ->
         error = JError.new(-32_600, "Invalid Request")
-        RequestOutcome.reject_http_body(conn, error)
+        RequestOutcome.reject_http_body(conn, error, chain)
         json(conn, JError.to_response(error, nil))
 
-      length(requests) > @max_batch_requests ->
+      length(requests) > RequestOutcome.max_batch_requests() ->
         error = JError.new(-32_600, "Invalid Request: batch too large")
-        RequestOutcome.reject_http_body(conn, error)
+
+        RequestOutcome.reject_http_body(conn, %{error | category: :invalid_request}, chain)
+
         json(conn, JError.to_response(error, nil))
 
       true ->
@@ -313,7 +307,11 @@ defmodule LassoWeb.RPCController do
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
-    Enum.each(responses ++ discarded, &note_batch(conn, chain, &1))
+
+    if RequestOutcome.configured?() do
+      Enum.each(responses ++ discarded, &note_batch(conn, chain, &1))
+    end
+
     conn = ObservabilityPlug.inject_batch_metadata(conn, Enum.map(responses, & &1.context))
 
     if responses == [] do
@@ -479,7 +477,7 @@ defmodule LassoWeb.RPCController do
   end
 
   defp note_single({_, _, %{outcome: outcome}} = result, _conn, _request, _chain) do
-    RequestOutcome.note_http(outcome)
+    RequestOutcome.publish(outcome)
     result
   end
 
@@ -489,7 +487,7 @@ defmodule LassoWeb.RPCController do
   end
 
   defp note_batch(_conn, _chain, %{context: %{outcome: outcome}}),
-    do: RequestOutcome.note_http(outcome)
+    do: RequestOutcome.publish(outcome)
 
   defp note_batch(conn, chain, %{
          method: method,
@@ -499,13 +497,33 @@ defmodule LassoWeb.RPCController do
        do: note_local(conn, method, chain, index, error)
 
   defp note_local(conn, method, chain, index, error) do
-    RequestOutcome.note_local_http(error, %{
-      op_id: RequestOutcome.http_op_id(conn),
-      method: method,
-      chain_id: chain,
-      batch_position: index,
-      ingress_transport: :http
-    })
+    if RequestOutcome.configured?(), do: publish_local(conn, method, chain, index, error)
+    :ok
+  end
+
+  defp publish_local(conn, method, chain, index, error) do
+    {ending, attempts} =
+      case error do
+        %{data: %{reason: :deadline_expired}} ->
+          {:deadline_expired, 0}
+
+        %{data: %{reason: reason}} when reason in [:owner_down, :owner_failed] ->
+          {:local_error, nil}
+
+        _ ->
+          {:local_error, 0}
+      end
+
+    RequestOutcome.publish(
+      RequestOutcome.local(ending, error, %{
+        op_id: RequestOutcome.http_op_id(conn),
+        method: method,
+        chain_id: chain,
+        batch_position: index,
+        attempts: attempts,
+        ingress_transport: :http
+      })
+    )
   end
 
   defp request_method(%{"method" => method}) when is_binary(method), do: method

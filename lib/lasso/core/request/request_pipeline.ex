@@ -1328,9 +1328,19 @@ defmodule Lasso.RPC.RequestPipeline do
           identity,
           ctx.opts.request_origin
         ),
-        caller_guard_options(caller_guard)
+        attempt_owner_options(caller_guard, ctx)
       )
     end)
+  end
+
+  defp attempt_owner_options(guard, %{opts: %{outcome_progress: nil}}),
+    do: caller_guard_options(guard)
+
+  defp attempt_owner_options(guard, ctx) do
+    progress =
+      {ctx.opts.outcome_progress, RequestContext.dispatch_count(ctx), RequestContext.retries(ctx)}
+
+    [{:outcome_progress, progress} | caller_guard_options(guard)]
   end
 
   defp observe_attempt(outcome, channel, ctx) do
@@ -2131,9 +2141,7 @@ defmodule Lasso.RPC.RequestPipeline do
     }
 
     diagnostic = %{
-      fact: request_terminal,
-      route: request_projection_route(ctx),
-      account_id: ctx.account_id,
+      ingress_transport: ctx.opts.ingress_transport,
       requested_profile: ctx.requested_profile,
       service_profile: ctx.service_profile,
       effective_profile: ctx.effective_profile,
@@ -2143,16 +2151,26 @@ defmodule Lasso.RPC.RequestPipeline do
       exhaustion_cause: exhaustion_cause(request_terminal, ctx)
     }
 
+    route = request_projection_route(ctx)
+    account_id = ctx.account_id
     ctx = release_execution_payloads(ctx)
 
     outcome =
       RequestOutcome.finish(status, value, ctx, %{
-        diagnostic: diagnostic,
+        elapsed_us: request_terminal.elapsed_us,
         ending: terminal_ending(request_terminal, status, RequestContext.terminal_reason(ctx))
       })
 
-    RequestProjection.record_outcome(outcome)
-    RequestOutcome.publish_internal(outcome)
+    RequestProjection.record_and_enqueue(
+      request_terminal,
+      outcome.method,
+      route,
+      outcome.retries,
+      outcome.origin,
+      account_id,
+      diagnostic
+    )
+
     {status, value, %{ctx | outcome: outcome}}
   end
 
@@ -2340,7 +2358,8 @@ defmodule Lasso.RPC.RequestPipeline do
         provider_override: bounded_optional(opts.provider_override),
         request_id: bounded_optional(opts.request_id),
         jsonrpc_id: nil,
-        request_context: nil
+        request_context: nil,
+        outcome_progress: nil
     }
   end
 

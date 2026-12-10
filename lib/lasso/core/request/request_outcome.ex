@@ -1,5 +1,12 @@
 defmodule Lasso.RPC.RequestOutcome do
-  @moduledoc false
+  @moduledoc """
+  Builds terminal facts and hands them off through the configured Outcome hook.
+
+  The hook may only do local, non-blocking work (an ETS or atomics write, a cast,
+  or a telemetry event), never I/O or a call.
+  """
+
+  require Logger
 
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{HeadPolicy, RequestContext, RequestProjection}
@@ -10,7 +17,7 @@ defmodule Lasso.RPC.RequestOutcome do
     origin = if ctx.opts, do: ctx.opts.request_origin, else: :client
     ingress = if ctx.opts, do: ctx.opts.ingress_transport, else: ctx.transport
     ending = Map.get(observation, :ending, ending(status, ctx))
-    client = client_facts(ctx)
+    facts = facts(ctx, observation)
     attempts = RequestContext.dispatch_count(ctx) || 0
 
     Outcome.request(
@@ -22,18 +29,11 @@ defmodule Lasso.RPC.RequestOutcome do
         batch_position: ctx.opts && ctx.opts.batch_position,
         estimated_cu: ctx.opts && ctx.opts.estimated_cu,
         attempts: attempts,
-        retries: client.retries,
-        range_receipt: range_receipt(value),
-        diagnostic: Map.get(observation, :diagnostic)
+        retries: facts.retries
       },
-      error_fields(value, attempts, client.attempted_channels),
-      client
+      error_fields(value, attempts, facts.attempted_channels),
+      facts
     )
-  end
-
-  @spec rejection(binary() | nil, integer(), JError.t()) :: Outcome.t()
-  def rejection(op_id, status, %JError{code: code, category: category}) do
-    Outcome.envelope(op_id, status, code, category)
   end
 
   @spec local(atom(), term(), map()) :: Outcome.t()
@@ -46,7 +46,15 @@ defmodule Lasso.RPC.RequestOutcome do
       executed_channel: nil
     }
 
-    Outcome.request(context, status, attrs, error_fields(value, 0, []), nil)
+    facts = Map.take(attrs, [:dispatch_certainty])
+
+    Outcome.request(
+      context,
+      status,
+      Map.put_new(attrs, :attempts, 0),
+      error_fields(value, 0, []),
+      Map.merge(Outcome.defaults(), facts)
+    )
   end
 
   defp ending(_status, %{public_response_attempt: %{kind: :success}}), do: :upstream_success
@@ -62,12 +70,6 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp error_fields(_value, _attempts, _ledger), do: nil
 
-  defp range_receipt(%JError{category: :log_range_limit, data: %{max_block_range: cap}})
-       when is_integer(cap),
-       do: %{max_block_range: cap, limit_fired: true}
-
-  defp range_receipt(_), do: nil
-
   defp capability_exhaustion?(count, ledger) when count > 0 and length(ledger) == count do
     Enum.all?(ledger, fn attempt ->
       attempt[:exhaustion_category] in [:capability_violation, :method_not_found]
@@ -76,7 +78,7 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp capability_exhaustion?(_count, _ledger), do: false
 
-  defp client_facts(ctx) do
+  defp facts(ctx, observation) do
     {{safety, source}, attempts, refusals, retries} =
       case RequestContext.execution_safety(ctx) do
         nil ->
@@ -87,11 +89,17 @@ defmodule Lasso.RPC.RequestOutcome do
            RequestContext.budget_refusals(ctx), RequestContext.retries(ctx)}
       end
 
-    %{
+    Map.merge(Outcome.defaults(), %{
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),
-      profile_id: ctx.opts && ctx.opts.profile,
+      service_profile: ctx.opts && ctx.opts.profile,
+      requested_profile: ctx.requested_profile,
+      effective_profile: ctx.effective_profile,
+      fallback_depth: ctx.fallback_depth,
+      fallback_reason: ctx.fallback_reason,
+      dispatch_certainty: get_in(ctx.request, [:request_dispatch_certainty]),
+      elapsed_us: Map.get(observation, :elapsed_us),
       head_policy: HeadPolicy.metadata(ctx),
       learning_decision:
         RequestProjection.learning_metadata(ctx.learning_decision, ctx.executed_channel),
@@ -108,53 +116,30 @@ defmodule Lasso.RPC.RequestOutcome do
       lasso_overhead_ms: ctx.lasso_overhead_ms,
       retries: retries,
       circuit_breaker_state: ctx.circuit_breaker_state
-    }
+    })
   end
 
-  @spec after_http(Plug.Conn.t(), (-> Plug.Conn.t())) :: Plug.Conn.t()
-  def after_http(conn, respond) do
+  @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
+
+  @spec max_batch_requests() :: pos_integer()
+  def max_batch_requests, do: @max_batch_requests
+
+  @spec reject_http_body(Plug.Conn.t(), JError.t(), pos_integer() | nil) :: :ok
+  def reject_http_body(conn, error, chain_id \\ nil) do
     if configured?() do
-      caller = self()
-      pending = http_items(conn)
-      delivery = spawn(fn -> await_http(caller, pending) end)
-      Process.put({__MODULE__, :http}, {delivery, []})
+      id = http_op_id(conn)
 
-      try do
-        response = respond.()
-        {^delivery, outcomes} = Process.get({__MODULE__, :http})
-        send(delivery, {:sent, outcomes})
-        response
-      after
-        Process.delete({__MODULE__, :http})
+      case Map.get(conn.params, "_json", conn.params) do
+        batch when is_list(batch) and length(batch) > @max_batch_requests ->
+          publish(Outcome.envelope(id, conn.status || 200, error.code, error.category))
+
+        [_ | _] = batch ->
+          for {item, index} <- Enum.with_index(batch),
+              do: publish(local(:local_error, error, http_item(item, id, index, chain_id)))
+
+        item ->
+          publish(local(:local_error, error, http_item(item, id, nil, chain_id)))
       end
-    else
-      respond.()
-    end
-  end
-
-  @spec note_http(Outcome.t()) :: :ok
-  def note_http(outcome) do
-    case Process.get({__MODULE__, :http}) do
-      {delivery, pending} -> Process.put({__MODULE__, :http}, {delivery, [outcome | pending]})
-      nil -> :ok
-    end
-
-    :ok
-  end
-
-  @spec note_local_http(JError.t(), map()) :: :ok
-  def note_local_http(error, attrs) do
-    if Process.get({__MODULE__, :http}) do
-      note_http(local(:local_error, error, attrs))
-    end
-
-    :ok
-  end
-
-  @spec reject_http_body(Plug.Conn.t(), JError.t()) :: :ok
-  def reject_http_body(conn, error) do
-    if Process.get({__MODULE__, :http}) do
-      for attrs <- http_items(conn), do: note_local_http(error, attrs)
     end
 
     :ok
@@ -162,22 +147,17 @@ defmodule Lasso.RPC.RequestOutcome do
 
   @doc false
   @spec http_op_id(Plug.Conn.t()) :: binary() | nil
-  def http_op_id(conn), do: List.first(Plug.Conn.get_resp_header(conn, "x-request-id"))
+  def http_op_id(%Plug.Conn{assigns: %{outcome_op_id: id}}), do: id
 
-  defp http_items(conn) do
-    body = Map.get(conn.params, "_json", conn.params)
-    id = http_op_id(conn)
+  def http_op_id(conn) do
+    id =
+      List.first(Plug.Conn.get_resp_header(conn, "x-request-id")) ||
+        Logger.metadata()[:request_id]
 
-    case body do
-      [_ | _] = batch ->
-        for {item, index} <- Enum.with_index(batch), do: http_item(item, id, index)
-
-      item ->
-        [http_item(item, id, nil)]
-    end
+    Lasso.RPC.BoundedIdentifier.encode_optional(id)
   end
 
-  defp http_item(body, id, index) do
+  defp http_item(body, id, index, chain_id) do
     method =
       case body do
         %{"method" => method} when is_binary(method) -> method
@@ -187,23 +167,10 @@ defmodule Lasso.RPC.RequestOutcome do
     %{
       op_id: id,
       method: method,
-      chain_id: nil,
+      chain_id: chain_id,
       batch_position: index,
       ingress_transport: :http
     }
-  end
-
-  defp await_http(caller, pending) do
-    reference = Process.monitor(caller)
-
-    receive do
-      {:sent, outcomes} ->
-        Process.demonitor(reference, [:flush])
-        Enum.each(outcomes, &publish/1)
-
-      {:DOWN, ^reference, :process, ^caller, _reason} ->
-        Enum.each(pending, fn attrs -> publish(local(:caller_gone, nil, attrs)) end)
-    end
   end
 
   @spec configured?() :: boolean()
@@ -211,31 +178,45 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp callback, do: Application.get_env(:lasso, :outcome_callback)
 
-  @spec publish_internal(Outcome.t()) :: :ok
-  def publish_internal(%Outcome{ingress_transport: transport}) when transport in [:http, :ws],
-    do: :ok
-
-  def publish_internal(outcome), do: publish(outcome)
-
   @spec publish(Outcome.t() | nil) :: :ok
   def publish(nil), do: :ok
-  def publish(%Outcome{origin: :system}), do: :ok
+  def publish(%{origin: :system}), do: :ok
 
-  def publish(%Outcome{} = outcome) do
+  def publish(outcome) do
     case callback() do
       callback when is_function(callback, 1) ->
-        spawn(fn ->
+        started = System.monotonic_time()
+
+        result =
           try do
             callback.(outcome)
+            :ok
+          rescue
+            _error -> hook_failure(:error, outcome.ingress_transport)
           catch
-            _, _ -> :ok
+            kind, _reason -> hook_failure(kind, outcome.ingress_transport)
           end
-        end)
 
-        :ok
+        :telemetry.execute(
+          [:lasso, :rpc, :outcome, :hook],
+          %{duration: System.monotonic_time() - started},
+          %{result: result, ingress_transport: outcome.ingress_transport}
+        )
 
       _disabled ->
         :ok
     end
+  end
+
+  defp hook_failure(kind, transport) do
+    Logger.warning("RPC Outcome hook failed", error_kind: kind)
+
+    :telemetry.execute(
+      [:lasso, :rpc, :outcome, :hook, :failure],
+      %{count: 1},
+      %{kind: kind, ingress_transport: transport}
+    )
+
+    :error
   end
 end

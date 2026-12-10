@@ -4,72 +4,70 @@ defmodule LassoWeb.ErrorJSON do
   """
 
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.RequestOutcome
+  alias LassoCore.Outcome
 
   # Handle parse errors with JSON-RPC format
   @spec render(String.t(), map()) :: map()
-  def render("400.json", _assigns) do
+  def render(
+        template,
+        %{
+          conn: %Plug.Conn{method: "POST", request_path: "/rpc/" <> _} = conn,
+          reason: reason,
+          status: status
+        } = assigns
+      ) do
+    publish_rejection(conn, reason, status)
+    response(template, assigns)
+  end
+
+  def render(template, assigns), do: response(template, assigns)
+
+  defp response("400.json", _assigns) do
     JError.to_response(parse_error(), nil)
   end
 
-  def render("413.json", %{
-        conn: %Plug.Conn{method: "POST", request_path: "/rpc/" <> _rest}
-      }) do
+  defp response("413.json", %{
+         conn: %Plug.Conn{method: "POST", request_path: "/rpc/" <> _rest}
+       }) do
     JError.to_response(size_error(), nil)
   end
 
-  def render("503.json", %{reason: %LassoWeb.Plugs.RequestByteBudget.CapacityError{}}) do
+  defp response("503.json", %{reason: %LassoWeb.Plugs.RequestByteBudget.CapacityError{}}) do
     JError.to_response(capacity_error(), nil)
   end
 
   # By default, Phoenix returns the status message from
   # the template name. For example, "404.json" becomes
   # "Not Found".
-  def render(template, _assigns) do
+  defp response(template, _assigns) do
     %{errors: %{detail: Phoenix.Controller.status_message_from_template(template)}}
   end
 
-  @doc false
-  @spec attach_outcomes() :: :ok | {:error, :already_exists}
-  def attach_outcomes do
-    :telemetry.attach(
-      __MODULE__,
-      [:phoenix, :error_rendered],
-      &__MODULE__.publish_rejection/4,
-      nil
-    )
-  end
+  defp publish_rejection(conn, reason, status) do
+    if RequestOutcome.configured?() do
+      case rejection_error(reason) do
+        nil ->
+          :ok
 
-  @doc false
-  @spec publish_rejection(term(), map(), map(), term()) :: :ok
-  def publish_rejection(
-        _event,
-        _measurements,
-        %{
-          conn: %Plug.Conn{method: "POST", request_path: "/rpc/" <> _} = conn,
-          reason: reason,
-          status: status
-        },
-        _config
-      ) do
-    case rejection_error(reason) do
-      nil ->
-        :ok
-
-      error ->
-        id =
-          List.first(Plug.Conn.get_resp_header(conn, "x-request-id")) ||
-            Logger.metadata()[:request_id]
-
-        Lasso.RPC.RequestOutcome.publish(Lasso.RPC.RequestOutcome.rejection(id, status, error))
+        {code, category} ->
+          id = RequestOutcome.http_op_id(conn)
+          RequestOutcome.publish(Outcome.envelope(id, status, code, category))
+      end
     end
   end
 
-  def publish_rejection(_event, _measurements, _metadata, _config), do: :ok
+  defp rejection_error(%Plug.Parsers.RequestTooLargeError{}), do: {-32_600, :invalid_request}
+  defp rejection_error(%Plug.Parsers.ParseError{}), do: {-32_700, :parse_error}
 
-  defp rejection_error(%Plug.Parsers.RequestTooLargeError{}), do: size_error()
-  defp rejection_error(%Plug.Parsers.ParseError{}), do: parse_error()
-  defp rejection_error(%LassoWeb.Plugs.RequestByteBudget.HeaderError{}), do: parse_error()
-  defp rejection_error(%LassoWeb.Plugs.RequestByteBudget.CapacityError{}), do: capacity_error()
+  defp rejection_error(%LassoWeb.Plugs.RequestByteBudget.HeaderError{}),
+    do: {-32_700, :parse_error}
+
+  defp rejection_error(%LassoWeb.Plugs.RequestByteBudget.CapacityError{}),
+    do: {-32_008, :local_capacity_rejection}
+
+  defp rejection_error(%Plug.Parsers.BadEncodingError{}), do: {-32_700, :parse_error}
+  defp rejection_error(%Phoenix.NotAcceptableError{}), do: {nil, :not_acceptable}
   defp rejection_error(_), do: nil
 
   defp parse_error, do: JError.new(-32_700, "Parse error: Invalid JSON")

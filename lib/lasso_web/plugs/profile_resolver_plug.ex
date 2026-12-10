@@ -61,22 +61,20 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
   defp return_error(conn, error_type, message) do
     {http_status, jsonrpc_code} = error_codes(error_type)
 
-    RequestOutcome.after_http(conn, fn ->
-      RequestOutcome.reject_http_body(
-        conn,
-        JError.new(jsonrpc_code, message, category: error_type)
-      )
+    RequestOutcome.reject_http_body(
+      put_status(conn, http_status),
+      JError.new(jsonrpc_code, message, category: error_type)
+    )
 
-      conn
-      |> put_status(http_status)
-      |> put_resp_content_type("application/json")
-      |> Phoenix.Controller.json(%{
-        jsonrpc: "2.0",
-        error: %{code: jsonrpc_code, message: message, data: %{error_type: error_type}},
-        id: nil
-      })
-      |> halt()
-    end)
+    conn
+    |> put_status(http_status)
+    |> put_resp_content_type("application/json")
+    |> Phoenix.Controller.json(%{
+      jsonrpc: "2.0",
+      error: %{code: jsonrpc_code, message: message, data: %{error_type: error_type}},
+      id: nil
+    })
+    |> halt()
   end
 
   defp error_codes(error_type) do

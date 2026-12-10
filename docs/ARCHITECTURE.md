@@ -828,17 +828,20 @@ transitions. See [Observability](OBSERVABILITY.md) for the supported signals.
 ### Terminal Outcome
 
 `LassoCore.Outcome` records one terminal result per admitted JSON-RPC request and per
-item in a parsed batch. HTTP rejections before admission or parsing record one
-envelope Outcome with the HTTP status and JSON-RPC error code. Envelope Outcomes
+item in a parsed batch. HTTP rejections before item admission or parsing, including batches above the item
+limit, record one envelope Outcome with the HTTP status and JSON-RPC error code. Envelope Outcomes
 have no method or batch item count and are never billable. Version 1 carries the
 operation ID, batch position, method, chain, request origin and ingress transport,
 ending, selected upstream result kind and provider, error code and category,
-capability exhaustion, billable status, attempts, retries, a host-supplied compute-unit estimate, available range
-receipts, and routing and timing facts used by metadata and terminal telemetry.
-It carries neither params nor response bytes. System executions carry a system origin
-for Core telemetry and skip the host callback. Configure `:lasso, :outcome_callback` with a one-argument function to receive
-the Outcome asynchronously after the reply or after termination when no reply
-can be sent.
+capability exhaustion, billable status, attempts, retries, an optional host-supplied
+compute-unit estimate, and normalized routing and timing facts. Execution returns
+the versioned plain map in the response context. Built-in HTTP and WebSocket
+adapters call the configured `:lasso, :outcome_callback` synchronously before
+replying. The hook may only do local, non-blocking work (an ETS or atomics write,
+a cast, or a telemetry event), never I/O or a call. Core emits hook duration and result on
+`[:lasso, :rpc, :outcome, :hook]` and counts hook failures on
+`[:lasso, :rpc, :outcome, :hook, :failure]`. System requests skip the host callback.
+
 
 ### Client-Visible Metadata (Opt-in)
 

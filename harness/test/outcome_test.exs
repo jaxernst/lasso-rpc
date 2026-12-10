@@ -1,8 +1,7 @@
 defmodule Lasso.Harness.OutcomeTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
-  alias LassoCore.Outcome
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-outcome-1"]
@@ -39,7 +38,7 @@ defmodule Lasso.Harness.OutcomeTest do
       provider = fleet.name
 
       assert_receive {:outcome,
-                      %Outcome{
+                      %{
                         v: 1,
                         scope: :request,
                         origin: :client,
@@ -57,14 +56,15 @@ defmodule Lasso.Harness.OutcomeTest do
                         attempts: 1,
                         retries: 0,
                         estimated_cu: nil,
-                        range_receipt: nil,
                         billable?: true
                       } = outcome},
                      1_000
 
+      refute Map.has_key?(outcome, :client)
+      refute Map.has_key?(outcome, :diagnostic)
       refute inspect(outcome) =~ "0x9876"
       refute inspect(outcome) =~ "0x1234"
-      refute_receive {:outcome, %Outcome{op_id: ^id}}
+      refute_receive {:outcome, %{op_id: ^id}}
     end)
   end
 
@@ -74,7 +74,7 @@ defmodule Lasso.Harness.OutcomeTest do
       assert %{status: 400} = post(credentials, id, "[{")
 
       assert_receive {:outcome,
-                      %Outcome{
+                      %{
                         v: 1,
                         scope: :envelope,
                         op_id: ^id,
@@ -94,7 +94,7 @@ defmodule Lasso.Harness.OutcomeTest do
                       }},
                      1_000
 
-      refute_receive {:outcome, %Outcome{op_id: ^id}}
+      refute_receive {:outcome, %{op_id: ^id}}
     end)
   end
 
@@ -115,7 +115,7 @@ defmodule Lasso.Harness.OutcomeTest do
       for {position, method, billable?} <-
             [{0, @method, true}, {1, "eth_chainId", false}, {2, "eth_subscribe", false}] do
         assert_receive {:outcome,
-                        %Outcome{
+                        %{
                           op_id: ^id,
                           batch_position: ^position,
                           method: ^method,
@@ -124,7 +124,7 @@ defmodule Lasso.Harness.OutcomeTest do
                        1_000
       end
 
-      refute_receive {:outcome, %Outcome{op_id: ^id}}
+      refute_receive {:outcome, %{op_id: ^id}}
     end)
   end
 
@@ -138,7 +138,7 @@ defmodule Lasso.Harness.OutcomeTest do
                Rpc.call(credentials, @method, ["0x1", "latest"], id: id)
 
       assert_receive {:outcome,
-                      %Outcome{
+                      %{
                         op_id: ^id,
                         ending: :upstream_error,
                         upstream_kind: :application_error,
@@ -150,12 +150,13 @@ defmodule Lasso.Harness.OutcomeTest do
                       }},
                      1_000
 
-      refute_receive {:outcome, %Outcome{op_id: ^id}}
+      refute_receive {:outcome, %{op_id: ^id}}
     end)
   end
 
   test "a disconnected WebSocket caller settles its pending request exactly once" do
     with_fleet(fn fleet, credentials ->
+      terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
       token = make_ref()
       owner = self()
 
@@ -183,15 +184,24 @@ defmodule Lasso.Harness.OutcomeTest do
         Rpc.close!(wire)
 
         assert_receive {:outcome,
-                        %Outcome{
+                        %{
                           method: @method,
                           ingress_transport: :ws,
                           ending: :caller_gone,
+                          op_id: op_id,
+                          attempts: 1,
+                          dispatch_certainty: :dispatched,
                           billable?: false
                         }},
                        1_000
 
-        refute_receive {:outcome, %Outcome{ingress_transport: :ws}}
+        {_, _, terminal} =
+          Settle.event(terminals, fn metadata ->
+            metadata.method == @method and metadata.ingress_transport == :ws
+          end)
+
+        assert terminal.request_id == op_id
+        refute_receive {:outcome, %{ingress_transport: :ws}}
       after
         Fleet.release(fleet, token, {:answer, "0x0"})
       end
@@ -212,12 +222,11 @@ defmodule Lasso.Harness.OutcomeTest do
         Rpc.send!(wire, @method, ["0x1", "latest"], 1)
         Rpc.send!(wire, "eth_subscribe", ["unsupported"], 2)
 
-        assert_receive {:outcome,
-                        %Outcome{method: @method, ingress_transport: :ws, billable?: true}},
+        assert_receive {:outcome, %{method: @method, ingress_transport: :ws, billable?: true}},
                        1_000
 
         assert_receive {:outcome,
-                        %Outcome{
+                        %{
                           method: "eth_subscribe",
                           ingress_transport: :ws,
                           error_code: -32_602,
@@ -225,11 +234,281 @@ defmodule Lasso.Harness.OutcomeTest do
                         }},
                        1_000
 
-        refute_receive {:outcome, %Outcome{ingress_transport: :ws}}
+        refute_receive {:outcome, %{ingress_transport: :ws}}
       after
         Rpc.close!(wire)
       end
     end)
+  end
+
+  test "the HTTP request process hands off the selected Outcome before the adapter sends" do
+    with_fleet(fn fleet, credentials ->
+      Fleet.script(fleet, @method, [], {:answer, "0x1234"})
+      id = "outcome-before-adapter-send"
+      request_process = self()
+      owner = self()
+
+      Application.put_env(:lasso, :outcome_callback, fn outcome ->
+        send(owner, {:handoff, self(), outcome})
+      end)
+
+      uri = URI.parse(credentials.rpc_url)
+      body = Jason.encode!(%{jsonrpc: "2.0", id: id, method: @method, params: ["0x1", "latest"]})
+
+      conn =
+        Plug.Test.conn(:post, uri.path, body)
+        |> Plug.Conn.put_req_header("content-type", "application/json")
+        |> Plug.Conn.put_req_header("x-request-id", id)
+        |> Plug.Conn.register_before_send(fn conn ->
+          assert_received {:handoff, ^request_process, %{op_id: ^id, billable?: true}}
+          conn
+        end)
+
+      assert %{status: 200} = LassoWeb.Endpoint.call(conn, [])
+    end)
+  end
+
+  test "embedded execution returns its Outcome and leaves publication to its caller" do
+    with_fleet(fn fleet, credentials ->
+      Fleet.script(fleet, @method, [], {:answer, "0x1234"})
+      id = "embedded-outcome-ownership"
+
+      %URI{path: path} = URI.parse(credentials.rpc_url)
+      ["rpc", "profile", profile | _] = String.split(path, "/", trim: true)
+
+      for transport <- [:http, :unavailable] do
+        opts = %Lasso.RPC.RequestOptions{
+          profile: profile,
+          timeout_ms: 1_000,
+          request_id: id,
+          ingress_transport: transport
+        }
+
+        assert {:ok, response, %{outcome: %{op_id: ^id, ingress_transport: ^transport}}} =
+                 Lasso.RPC.RequestPipeline.execute_via_channels(
+                   31_337,
+                   @method,
+                   ["0x1", "latest"],
+                   opts
+                 )
+
+        Lasso.RPC.Response.Capacity.release(response, :consumed)
+        refute_receive {:outcome, %{op_id: ^id}}
+      end
+    end)
+  end
+
+  test "a long HTTP identifier normalizes identically for forwarded, local and refused batch items" do
+    with_fleet(fn fleet, credentials ->
+      Fleet.script(fleet, @method, [], {:answer, "0x1234"})
+      id = String.duplicate("x", 150)
+      normalized = "sha256:" <> Base.url_encode64(:crypto.hash(:sha256, id), padding: false)
+
+      methods = [
+        {@method, ["0x1", "latest"]},
+        {"eth_chainId", []},
+        {"eth_subscribe", ["newHeads"]}
+      ]
+
+      requests =
+        for {{method, params}, index} <- Enum.with_index(methods),
+            do: %{jsonrpc: "2.0", method: method, params: params, id: index}
+
+      assert %{status: 200} = post(credentials, id, Jason.encode!(requests))
+
+      for index <- 0..2 do
+        assert_receive {:outcome, %{op_id: ^normalized, batch_position: ^index}}, 1_000
+      end
+    end)
+  end
+
+  test "bad form encoding and an unacceptable response format publish envelope Outcomes" do
+    with_fleet(fn _fleet, credentials ->
+      for {id, headers, body, status, code} <- [
+            {"bad-encoding-envelope-id", [{"content-type", "application/x-www-form-urlencoded"}],
+             "q=%FF", 400, -32_700},
+            {"not-acceptable-envelope-id",
+             [{"content-type", "application/json"}, {"accept", "text/plain"}],
+             ~s([{"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1}]), 406, nil}
+          ] do
+        assert {:ok, %{status: ^status}} =
+                 Finch.build(:post, credentials.rpc_url, [{"x-request-id", id} | headers], body)
+                 |> Finch.request(Lasso.Finch)
+
+        assert_receive {:outcome,
+                        %{
+                          op_id: ^id,
+                          scope: :envelope,
+                          http_status: ^status,
+                          error_code: ^code,
+                          method: nil,
+                          billable?: false
+                        }},
+                       1_000
+
+        refute_receive {:outcome, %{op_id: ^id}}
+      end
+    end)
+  end
+
+  test "an expired queued batch item keeps the capacity wire error and records its deadline" do
+    with_fleet(fn fleet, credentials ->
+      previous = Application.get_env(:lasso, :method_timeouts, %{})
+
+      Application.put_env(
+        :lasso,
+        :method_timeouts,
+        Map.merge(previous, %{@method => 70, "eth_getLogs" => 2_000})
+      )
+
+      on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
+
+      Fleet.script(
+        fleet,
+        "eth_getLogs",
+        [],
+        {:respond,
+         fn _ ->
+           Process.sleep(180)
+           {:answer, []}
+         end}
+      )
+
+      items =
+        for index <- 0..3,
+            do: %{
+              jsonrpc: "2.0",
+              method: "eth_getLogs",
+              params: [%{"fromBlock" => "0x1", "toBlock" => "0x1"}],
+              id: index
+            }
+
+      id = "queued-deadline-outcome-id"
+      items = items ++ [%{jsonrpc: "2.0", method: @method, params: ["0x1", "latest"], id: 4}]
+
+      assert %{status: 200, body: body} = post(credentials, id, Jason.encode!(items))
+      assert %{"id" => 4, "error" => %{"code" => -32_005}} = List.last(Jason.decode!(body))
+
+      assert_receive {:outcome,
+                      %{
+                        op_id: ^id,
+                        batch_position: 4,
+                        chain_id: 31_337,
+                        ending: :deadline_expired,
+                        attempts: 0,
+                        error_code: -32_005
+                      }},
+                     1_000
+    end)
+  end
+
+  test "a batch over the limit emits one envelope before expanding items" do
+    with_fleet(fn _fleet, credentials ->
+      id = "oversized-batch-envelope"
+      requests = for n <- 0..50, do: %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: n}
+      assert %{status: 200, body: body} = post(credentials, id, Jason.encode!(requests))
+      assert %{"error" => %{"code" => -32_600}, "id" => nil} = Jason.decode!(body)
+
+      assert_receive {:outcome,
+                      %{
+                        op_id: ^id,
+                        scope: :envelope,
+                        method: nil,
+                        item_count: nil,
+                        batch_position: nil,
+                        attempts: nil,
+                        error_code: -32_600,
+                        billable?: false
+                      }},
+                     1_000
+
+      refute_receive {:outcome, %{op_id: ^id}}
+    end)
+  end
+
+  test "a raising hook preserves raw HTTP single, HTTP batch and WebSocket replies" do
+    assert_hook_failure(:error, fn -> raise "private callback payload" end)
+  end
+
+  test "an exiting hook preserves raw HTTP single, HTTP batch and WebSocket replies" do
+    assert_hook_failure(:exit, fn -> exit("private callback payload") end)
+  end
+
+  test "a throwing hook preserves raw HTTP single, HTTP batch and WebSocket replies" do
+    assert_hook_failure(:throw, fn -> throw("private callback payload") end)
+  end
+
+  test "a slow hook reports the time before its own reply" do
+    with_fleet(fn fleet, credentials ->
+      Fleet.script(fleet, @method, [], {:answer, "0x1234"})
+      durations = Settle.listen([:lasso, :rpc, :outcome, :hook])
+      Application.put_env(:lasso, :outcome_callback, fn _ -> Process.sleep(40) end)
+      started = System.monotonic_time()
+      assert %{status: 200} = Rpc.call(credentials, @method, ["0x1", "latest"])
+      replied = System.monotonic_time()
+
+      {_, %{duration: duration}, %{result: :ok}} =
+        Settle.event(durations, &(&1.ingress_transport == :http))
+
+      assert System.convert_time_unit(duration, :native, :millisecond) >= 40
+      assert replied - started >= duration
+    end)
+  end
+
+  defp assert_hook_failure(kind, fail) do
+    with_fleet(fn fleet, credentials ->
+      Fleet.script(fleet, @method, [], {:answer, "0x1234"})
+      failures = Settle.listen([:lasso, :rpc, :outcome, :hook, :failure])
+
+      for {surface, transport, count} <- [{:single, :http, 1}, {:batch, :http, 2}, {:ws, :ws, 1}] do
+        Application.delete_env(:lasso, :outcome_callback)
+        expected = raw_reply(surface, credentials)
+        Application.put_env(:lasso, :outcome_callback, fn _ -> fail.() end)
+
+        log =
+          ExUnit.CaptureLog.capture_log([level: :warning, metadata: [:error_kind]], fn ->
+            assert raw_reply(surface, credentials) == expected
+          end)
+
+        assert length(Regex.scan(~r/RPC Outcome hook failed/, log)) == count
+        assert log =~ "error_kind=#{inspect(kind)}"
+        refute log =~ "private callback payload"
+
+        for _ <- 1..count do
+          assert {_, %{count: 1}, %{kind: ^kind, ingress_transport: ^transport}} =
+                   Settle.event(failures, &(&1.ingress_transport == transport))
+        end
+
+        refute_receive {:surface, _, [:lasso, :rpc, :outcome, :hook, :failure], _, _}, 0
+      end
+    end)
+  end
+
+  defp raw_reply(:ws, credentials) do
+    wire =
+      credentials.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    try do
+      Rpc.send!(wire, @method, ["0x1", "latest"], 1)
+      reference = wire.reference
+      assert_receive {:rpc_frame, ^reference, {:text, raw}}, 1_000
+      raw
+    after
+      Rpc.close!(wire)
+    end
+  end
+
+  defp raw_reply(surface, credentials) do
+    item = %{jsonrpc: "2.0", method: @method, params: ["0x1", "latest"], id: 1}
+    request = if surface == :batch, do: [item, %{item | id: 2}], else: item
+
+    %{status: 200, body: raw} =
+      post(credentials, "hook-failure-wire-check", Jason.encode!(request))
+
+    raw
   end
 
   defp post(credentials, id, body) do
