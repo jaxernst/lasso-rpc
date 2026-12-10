@@ -40,9 +40,19 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
       else
         oldest = Enum.min(rows)
 
-        if row <= oldest or MapSet.member?(rows, row),
-          do: rows,
-          else: rows |> MapSet.delete(oldest) |> MapSet.put(row)
+        case min(row, oldest) do
+          ^row when row <= oldest ->
+            # An older failure can still establish a boundary after a merge.
+            if kind == :failure, do: retain(MapSet.put(rows, row)), else: rows
+
+          {_, :failure, _, _, _} ->
+            retain(MapSet.put(rows, row))
+
+          _ ->
+            if MapSet.member?(rows, row),
+              do: rows,
+              else: rows |> MapSet.delete(oldest) |> MapSet.put(row)
+        end
       end
 
     %{state | observations: observations}
@@ -153,10 +163,57 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   def decode(_), do: {:error, :invalid}
 
   defp retain(observations) do
-    observations
-    |> Enum.sort(:desc)
+    newest = Enum.sort(observations, :desc)
+    failures = Enum.filter(newest, &(elem(&1, 1) == :failure))
+
+    # New samples keep the bracket current. Reserve its boundary witnesses as
+    # well, so traffic far inside the boundary cannot erase what established it.
+    witnesses =
+      Enum.uniq(
+        distinct_witnesses(failures) ++
+          boundary_witnesses(failures, 2, :asc) ++
+          boundary_witnesses(failures, 4, :desc)
+      )
+
+    recoveries = Enum.flat_map(witnesses, &recovery_witnesses(newest, &1))
+
+    (witnesses ++ recoveries)
+    |> Enum.concat(newest)
+    |> Enum.uniq()
     |> Enum.take(@max_observations)
     |> MapSet.new()
+  end
+
+  defp recovery_witnesses(newest, {failure_at, :failure, value, _id, height}) do
+    newer = Enum.take_while(newest, &(elem(&1, 0) >= failure_at))
+
+    age_witness =
+      Enum.find(newer, fn
+        {_, :success, age, _, _} when is_integer(value) and is_integer(age) -> age >= value
+        _ -> false
+      end)
+
+    height_witness =
+      Enum.find(newer, fn
+        {_, :success, _, _, {lo, hi}} when not is_nil(height) ->
+          lo <= elem(height, 0) and hi >= elem(height, 1)
+
+        _ ->
+          false
+      end)
+
+    Enum.reject([age_witness, height_witness], &is_nil/1)
+  end
+
+  defp boundary_witnesses(failures, coordinate, direction) do
+    failures
+    |> Enum.reject(&is_nil(elem(&1, coordinate)))
+    |> Enum.sort_by(&elem(&1, coordinate), direction)
+    |> distinct_witnesses()
+  end
+
+  defp distinct_witnesses(failures) do
+    failures |> Enum.uniq_by(&elem(&1, 3)) |> Enum.take(2)
   end
 
   defp valid_observation?({at_ms, kind, value, id, height}),
