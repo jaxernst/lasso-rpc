@@ -1074,7 +1074,7 @@ defmodule Lasso.RPC.RequestPipeline do
         recapture_candidate(previous, ctx, guard, held)
 
       {:stale, remaining} ->
-        {nil, remaining, ctx, []}
+        {nil, remaining, ctx, held}
     end
   end
 

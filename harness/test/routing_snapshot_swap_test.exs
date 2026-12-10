@@ -356,6 +356,56 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
     observed_last_resort(%{limits: %{max_block_range: 10}, unsupported_methods: ["eth_getLogs"]})
   end
 
+  test "two equivalent publications preserve the observed last-resort channel" do
+    with_tenant(["observed"], fn tenant, [provider] = providers ->
+      method = "eth_getLogs"
+      observation = %{limits: %{max_block_range: 10}}
+      observe_capabilities(tenant, provider, observation)
+      Fleet.script(provider, method, [], {:answer, []})
+      test = self()
+      :ok = :meck.new(RequestPipeline, [:passthrough])
+      :ok = :meck.new(Selection, [:passthrough])
+
+      try do
+        :ok =
+          :meck.expect(RequestPipeline, :admit, fn walk, bypass ->
+            decision = :meck.passthrough([walk, bypass])
+
+            if walk.ctx.opts.profile == tenant.profile and walk.ctx.method == method and
+                 decision == {:rejected, :observed} do
+              Tenant.replace!(tenant, providers)
+              observe_capabilities(tenant, provider, observation)
+              Process.put({__MODULE__, :supersede_recapture}, true)
+            end
+
+            decision
+          end)
+
+        :ok =
+          :meck.expect(Selection, :select_channel_candidates, fn profile, chain, selected, opts ->
+            candidates = :meck.passthrough([profile, chain, selected, opts])
+
+            if profile == tenant.profile and selected == method and
+                 Process.delete({__MODULE__, :supersede_recapture}) do
+              Tenant.replace!(tenant, providers)
+              send(test, :recapture_superseded)
+            end
+
+            candidates
+          end)
+
+        range = [%{"fromBlock" => "0x1", "toBlock" => "0x65"}]
+        response = Rpc.call(tenant, method, range)
+        assert_receive :recapture_superseded
+        assert %{status: 200, body: %{"result" => []}} = response
+        assert wire_calls(provider, method) == 1
+      after
+        :meck.unload(Selection)
+        :meck.unload(RequestPipeline)
+      end
+    end)
+  end
+
   defp observed_last_resort(observation) do
     names = Enum.map(1..8, &"observed-#{&1}")
 
