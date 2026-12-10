@@ -125,18 +125,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_shared_link(instance_id) when is_binary(instance_id) do
     case catalog_get_with_retry(instance_id) do
       {:ok, instance} ->
-        endpoint = %Endpoint{
-          profile: @shared_profile,
-          id: instance_id,
-          name:
-            get_in(instance, [:canonical_config, :name]) ||
-              "Shared WebSocket #{instance_id}",
-          ws_url: instance.ws_url,
-          headers: Map.get(instance, :headers, []),
-          chain_id: instance.chain_id
-        }
-
-        GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+        start_shared_link(instance_id, instance)
 
       {:error, reason} ->
         Logger.warning(
@@ -145,6 +134,21 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
         {:error, reason}
     end
+  end
+
+  @doc false
+  @spec start_shared_link(String.t(), map()) :: GenServer.on_start()
+  def start_shared_link(instance_id, instance) do
+    endpoint = %Endpoint{
+      profile: @shared_profile,
+      id: instance_id,
+      name: get_in(instance, [:canonical_config, :name]) || "Shared WebSocket #{instance_id}",
+      ws_url: instance.ws_url,
+      headers: Map.get(instance, :headers, []),
+      chain_id: instance.chain_id
+    }
+
+    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -174,6 +178,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       instance_id: instance_id,
       connection: nil,
       connected: false,
+      announced_profiles: MapSet.new(),
       subscription_delivery: %{},
       reconnect_attempts: 0,
       pending_requests: %{},
@@ -1030,6 +1035,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
 
+  def handle_info(:fleet_published, %{connected: true} = state),
+    do: {:noreply, announce_connected_profiles(state)}
+
+  def handle_info(:fleet_published, state), do: {:noreply, state}
+
   def handle_info(
         {:ws_connected, connection, connection_generation},
         %{connection: connection, connection_id: connection_generation} = state
@@ -1055,7 +1065,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     # Mark as connected but DON'T reset reconnect_attempts yet.
     # Schedule stability timer - only reset attempts after connection proves stable.
     # This prevents thrashing when providers drop connections immediately after connect.
-    state = %{state | connected: true, subscription_delivery: %{}}
+    state = %{
+      state
+      | connected: true,
+        announced_profiles: MapSet.new(),
+        subscription_delivery: %{}
+    }
 
     # Cancel any pending reconnect timer (stale) now that we're connected
     state =
@@ -1084,11 +1099,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     write_ws_status(state, :connected)
 
-    broadcast_conn_event(state, fn provider_id ->
-      {:ws_connected, provider_id, connection_id}
-    end)
+    InstanceEventBus.broadcast(
+      Lasso.Topics.ws_conn_instance(state.instance_id),
+      {:ws_connected, state.instance_id, connection_id}
+    )
 
-    state = schedule_heartbeat(state)
+    state = state |> announce_connected_profiles() |> schedule_heartbeat()
     {:noreply, state}
   end
 
@@ -2840,6 +2856,19 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
        when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and
               is_binary(provider_id) do
     Catalog.lookup_instance_id(profile, chain_id, provider_id) || "#{chain_id}:#{provider_id}"
+  end
+
+  defp announce_connected_profiles(state) do
+    refs = MapSet.new(profile_provider_refs(state))
+
+    for {profile, provider_id} <- MapSet.difference(refs, state.announced_profiles) do
+      InstanceEventBus.broadcast(
+        Lasso.Topics.ws_connection(profile, state.endpoint.chain_id),
+        {:ws_connected, provider_id, state.connection_id}
+      )
+    end
+
+    %{state | announced_profiles: refs}
   end
 
   defp broadcast_conn_event(state, event_builder) when is_function(event_builder, 1) do

@@ -39,11 +39,11 @@ defmodule Lasso.Config.ConfigStore do
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Fleet
-  alias Lasso.Fleet.Document
+  alias Lasso.Fleet.{Document, Publisher, Reconciler}
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ChainSupervisor, TransportRegistry}
 
-  @persistent_term_key :lasso_config_store_active
+  @persistent_term_key :lasso_catalog_active
   @pending_cleanup_table :lasso_runtime_provider_cleanup
   @default_profile Lasso.Config.ProfileValidator.default_profile()
 
@@ -80,12 +80,16 @@ defmodule Lasso.Config.ConfigStore do
   @type scope :: :system
   @type profile_meta :: ProfileMeta.t()
 
-  defp table do
-    case :persistent_term.get(@persistent_term_key) do
-      {table, generation} when is_integer(generation) and generation >= 0 -> table
-      table -> table
+  @doc false
+  @spec published_table() :: :ets.tid() | nil
+  def published_table do
+    case :persistent_term.get(@persistent_term_key, nil) do
+      %{config_table: table} -> table
+      _ -> nil
     end
   end
+
+  defp table, do: published_table()
 
   ## Public API - Profile Operations
 
@@ -129,23 +133,10 @@ defmodule Lasso.Config.ConfigStore do
   @doc "Returns the generation of the currently published routing configuration."
   @spec route_generation() :: non_neg_integer()
   def route_generation do
-    case :persistent_term.get(@persistent_term_key, :unavailable) do
-      {_table, generation} when is_integer(generation) and generation >= 0 -> generation
-      :unavailable -> 0
-      table -> route_generation_from_table(table)
+    case :persistent_term.get(@persistent_term_key, nil) do
+      %{generation: generation} -> generation
+      _ -> 0
     end
-  end
-
-  defp route_generation_from_table(table) do
-    case :ets.lookup(table, {:route_generation}) do
-      [{{:route_generation}, generation}] when is_integer(generation) and generation >= 0 ->
-        generation
-
-      _other ->
-        0
-    end
-  rescue
-    ArgumentError -> 0
   end
 
   @doc "Returns one provider and the generation atomically published with its route data."
@@ -520,7 +511,7 @@ defmodule Lasso.Config.ConfigStore do
     GenServer.call(
       __MODULE__,
       {:register_provider_runtime, profile_id, chain_id, provider_attrs},
-      15_000
+      :infinity
     )
   end
 
@@ -806,13 +797,14 @@ defmodule Lasso.Config.ConfigStore do
              index
            ),
          {:ok, fleet} <- build_fleet(put_runtime_chain(profile_id, chain_id, updated_chain)) do
-      populate_ets(fleet, false)
+      specs = Enum.filter(fleet.documents, &(&1.profile_id == profile_id))
+      result = publish_changed_profiles(specs, fleet)
 
       Logger.debug(
         "Registered provider #{provider_config.id} for chain #{chain_id} in profile #{profile_id} (runtime)"
       )
 
-      {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
+      {:reply, result, mark_runtime_dirty(state, profile_id, result)}
     else
       {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
       {:error, :already_exists} -> {:reply, {:error, :already_exists}, state}
@@ -839,8 +831,7 @@ defmodule Lasso.Config.ConfigStore do
 
         specs = put_runtime_chain(profile, chain_id, updated)
 
-        with {:ok, fleet} <- build_fleet(specs),
-             :ok <- close_provider_channels_before_update(profile, chain_id, id) do
+        with {:ok, fleet} <- build_fleet(specs) do
           publish_changed_profiles(Enum.filter(specs, &(&1.profile_id == profile)), fleet)
         end
       else
@@ -864,19 +855,25 @@ defmodule Lasso.Config.ConfigStore do
       cleanup_key = {profile_id, chain_id, provider_id}
       old_generation = route_generation()
       old_runtime = catalog_runtime_snapshot()
-      populate_ets(fleet)
-      :ets.insert(@pending_cleanup_table, {cleanup_key, {instance_id, old_generation}})
 
-      publication = rebuild_shared_infrastructure(list_chain_ids(), {:published, old_runtime})
-      runtime_provider_removal_barrier()
-      cleanup = reconcile_provider_cleanup(cleanup_key, {instance_id, old_generation})
+      case populate_ets(fleet) do
+        :ok ->
+          :ets.insert(@pending_cleanup_table, {cleanup_key, {instance_id, old_generation}})
 
-      Logger.debug(
-        "Unregistered provider #{provider_id} from chain #{chain_id} in profile #{profile_id} (runtime)"
-      )
+          publication = rebuild_shared_infrastructure(list_chain_ids(), {:published, old_runtime})
+          runtime_provider_removal_barrier()
+          cleanup = reconcile_provider_cleanup(cleanup_key, {instance_id, old_generation})
 
-      result = runtime_reconcile_status([publication, cleanup])
-      {:reply, result, mark_runtime_dirty(state, profile_id, result)}
+          Logger.debug(
+            "Unregistered provider #{provider_id} from chain #{chain_id} in profile #{profile_id} (runtime)"
+          )
+
+          result = runtime_reconcile_status([publication, cleanup])
+          {:reply, result, mark_runtime_dirty(state, profile_id, result)}
+
+        {:error, _} = error ->
+          {:reply, error, state}
+      end
     else
       {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
       {:error, reason} -> {:reply, {:error, reason}, state}
@@ -921,8 +918,13 @@ defmodule Lasso.Config.ConfigStore do
   def handle_info({:config_store_owner_restarted, _owner}, state) do
     case state.last_good_fleet do
       %Fleet{} = fleet ->
-        populate_ets(fleet)
-        Logger.info("ConfigStore republished its last good snapshot after Owner restart")
+        case populate_ets(fleet) do
+          :ok ->
+            Logger.info("ConfigStore republished its last good snapshot after Owner restart")
+
+          {:error, reason} ->
+            Logger.error("Could not republish configuration: #{inspect(reason)}")
+        end
 
       nil ->
         Logger.warning(
@@ -1218,18 +1220,18 @@ defmodule Lasso.Config.ConfigStore do
 
     old_runtime = catalog_runtime_snapshot()
 
-    populate_ets(fleet)
+    with :ok <- populate_ets(fleet) do
+      publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
+      chains = sync_chain_supervisors(old_pairs)
 
-    publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
-    chains = sync_chain_supervisors(old_pairs)
+      Enum.each(specs, fn spec ->
+        reconcile_transport_channels(spec.profile_id, old_configs[spec.profile_id], spec)
+        broadcast_profile_updated(spec.profile_id)
+      end)
 
-    Enum.each(specs, fn spec ->
-      reconcile_transport_channels(spec.profile_id, old_configs[spec.profile_id], spec)
-      broadcast_profile_updated(spec.profile_id)
-    end)
-
-    notify_inject()
-    runtime_reconcile_status([publication | chains])
+      notify_inject()
+      runtime_reconcile_status([publication | chains])
+    end
   end
 
   defp catalog_coherent? do
@@ -1353,11 +1355,7 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp do_repair_runtime_dependency({:instance, instance}) do
-    ensure_runtime_child(
-      Lasso.Providers.InstanceSupervisor.via_name(instance),
-      Lasso.Providers.InstanceDynamicSupervisor,
-      {Lasso.Providers.InstanceSupervisor, instance}
-    )
+    Reconciler.ensure(instance)
   end
 
   defp do_repair_runtime_dependency({:probe, chain}) do
@@ -1408,8 +1406,8 @@ defmodule Lasso.Config.ConfigStore do
         old_runtime = catalog_runtime_snapshot()
 
         with {:ok, fleet} <-
-               build_fleet(Enum.reject(snapshot_profile_specs(), &(&1.profile_id == profile_id))) do
-          populate_ets(fleet)
+               build_fleet(Enum.reject(snapshot_profile_specs(), &(&1.profile_id == profile_id))),
+             :ok <- populate_ets(fleet) do
           publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
           chain_results = sync_chain_supervisors(old_pairs)
           notify_inject()
@@ -1483,13 +1481,14 @@ defmodule Lasso.Config.ConfigStore do
         |> Enum.reject(&(&1.profile_id in to_remove or Map.has_key?(replacements, &1.profile_id)))
         |> Kernel.++(accepted)
 
-      {:ok, fleet} = build_fleet(specs)
-      populate_ets(fleet)
-      publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
-      chain_results = sync_chain_supervisors(old_pairs)
-      notify_inject()
-      Enum.each(changed_ids, &broadcast_profile_updated/1)
-      runtime_reconcile_status([publication | chain_results])
+      with {:ok, fleet} <- build_fleet(specs),
+           :ok <- populate_ets(fleet) do
+        publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
+        chain_results = sync_chain_supervisors(old_pairs)
+        notify_inject()
+        Enum.each(changed_ids, &broadcast_profile_updated/1)
+        runtime_reconcile_status([publication | chain_results])
+      end
     else
       if map_size(failures) == 0,
         do: :ok,
@@ -1567,13 +1566,10 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp finalize_validated_load(profile_specs, state, backend_state, result) do
-    case build_fleet(profile_specs) do
-      {:ok, fleet} ->
-        {profile_ids, new_state} = finalize_load(fleet, state, backend_state)
-        {result, profile_ids, new_state}
-
-      {:error, _} = error ->
-        error
+    with {:ok, fleet} <- build_fleet(profile_specs),
+         :ok <- populate_ets(fleet) do
+      {profile_ids, new_state} = finalize_load(fleet, state, backend_state)
+      {result, profile_ids, new_state}
     end
   rescue
     error -> {:error, error}
@@ -1582,8 +1578,6 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp finalize_load(fleet, state, backend_state) do
-    populate_ets(fleet)
-
     new_state = %{
       state
       | backend_state: backend_state,
@@ -1610,20 +1604,6 @@ defmodule Lasso.Config.ConfigStore do
       [{_, fleet}] -> fleet
       [] -> nil
     end
-  end
-
-  @doc false
-  @spec log_chain_warning(profile_id(), pos_integer()) :: :ok
-  def log_chain_warning(profile, chain) do
-    warnings = (published_fleet() || %Fleet{}).warnings
-
-    for %{kind: :chain_config, profile: ^profile, chain: ^chain, reason: reason} <- warnings do
-      Logger.warning(
-        "Chain #{chain} validation failed for profile #{profile}: #{inspect(reason)}"
-      )
-    end
-
-    :ok
   end
 
   defp build_fleet(documents) do
@@ -1661,7 +1641,7 @@ defmodule Lasso.Config.ConfigStore do
     {:ok, backend_state}
   end
 
-  defp populate_ets(fleet, publish_catalog? \\ true) do
+  defp populate_ets(fleet) do
     profile_specs = fleet.documents
     route_generation = next_route_generation()
 
@@ -1680,32 +1660,23 @@ defmodule Lasso.Config.ConfigStore do
     :ets.insert(new_table, [{{:route_generation}, route_generation}, {{:fleet}, fleet}])
     build_indices(profile_specs, new_table)
 
-    old_table = active_table(nil)
+    old_table = table()
 
-    commit =
-      if publish_catalog? and Process.whereis(Lasso.Providers.Catalog.Owner),
-        do: &Catalog.build_from_config/0,
-        else: fn -> :ok end
+    case Publisher.publish(fleet, new_table, route_generation, :all) do
+      :ok ->
+        if old_table, do: Owner.schedule_delete(old_table, @grace_period_ms)
+        :ok
 
-    commit_snapshot(new_table, route_generation, old_table, commit)
+      {:error, _} = error ->
+        :ets.delete(new_table)
+        error
+    end
   end
 
   defp safe_lookup(key) do
     :ets.lookup(table(), key)
   rescue
     ArgumentError -> []
-  end
-
-  defp active_table(default) do
-    case :persistent_term.get(@persistent_term_key, default) do
-      {table, generation} when is_integer(generation) and generation >= 0 -> table
-      table -> table
-    end
-  end
-
-  defp publish_snapshot(table, generation)
-       when is_integer(generation) and generation >= 0 do
-    :persistent_term.put(@persistent_term_key, {table, generation})
   end
 
   defp next_route_generation, do: route_generation() + 1
@@ -1733,38 +1704,6 @@ defmodule Lasso.Config.ConfigStore do
     with {:ok, profile_id} <- resolve(scope, slug),
          {:ok, meta} <- get_profile(profile_id) do
       {:ok, profile_id, meta}
-    end
-  end
-
-  defp commit_snapshot(new_table, generation, old_table, commit) do
-    old_generation = route_generation()
-    publish_snapshot(new_table, generation)
-
-    try do
-      :ok = commit.()
-      if old_table, do: Owner.schedule_delete(old_table, @grace_period_ms)
-    catch
-      kind, reason ->
-        stacktrace = __STACKTRACE__
-        publish_snapshot(old_table, old_generation)
-        Owner.schedule_delete(new_table, @grace_period_ms)
-        restore_catalog_controls()
-        :erlang.raise(kind, reason, stacktrace)
-    end
-  end
-
-  defp restore_catalog_controls do
-    case Catalog.snapshot() do
-      %{table: table, generation: generation} ->
-        if :ets.info(table, :size) != :undefined do
-          Lasso.RPC.AttemptProjection.reconcile_routes(
-            generation,
-            Catalog.routing_control_routes(table)
-          )
-        end
-
-      nil ->
-        :ok
     end
   end
 
@@ -1818,15 +1757,6 @@ defmodule Lasso.Config.ConfigStore do
     Enum.each(chain_profiles_map, fn {chain_id, pids} ->
       :ets.insert(t, {{:chain_profiles, chain_id}, pids})
     end)
-  end
-
-  defp close_provider_channels_before_update(profile, chain_id, provider_id) do
-    results =
-      for transport <- [:http, :ws] do
-        TransportRegistry.close_channel_sync(profile, chain_id, provider_id, transport)
-      end
-
-    Enum.find(results, :ok, &match?({:error, _}, &1))
   end
 
   defp put_runtime_chain(profile_id, chain_id, chain) do
@@ -1901,27 +1831,11 @@ defmodule Lasso.Config.ConfigStore do
   defp sync_chain_supervisors(old_pairs) do
     new_pairs = collect_profile_chain_pairs()
 
-    starts =
-      for {profile_id, chain_id} <- new_pairs do
-        case get_chain(profile_id, chain_id) do
-          {:ok, config} ->
-            profile_id
-            |> Lasso.ProfileChainSupervisor.start_profile_chain(chain_id, config)
-            |> track_runtime_reconcile_result(:profile_chain_start)
-
-          _ ->
-            :ok
-        end
-      end
-
-    stops =
-      for {profile_id, chain_id} <- old_pairs -- new_pairs do
-        profile_id
-        |> Lasso.ProfileChainSupervisor.stop_profile_chain(chain_id)
-        |> track_runtime_reconcile_result(:profile_chain_stop)
-      end
-
-    starts ++ stops
+    for {profile_id, chain_id} <- old_pairs -- new_pairs do
+      profile_id
+      |> Lasso.ProfileChainSupervisor.stop_profile_chain(chain_id)
+      |> track_runtime_reconcile_result(:profile_chain_stop)
+    end
   rescue
     e ->
       [track_runtime_reconcile_result({:error, e}, :profile_chain_sync)]
@@ -2051,37 +1965,20 @@ defmodule Lasso.Config.ConfigStore do
         :rebuild -> catalog_runtime_snapshot()
       end
 
-    if publication == :rebuild, do: Catalog.build_from_config()
-
-    new_instances = Catalog.list_all_instance_ids()
+    if publication == :rebuild, do: :ok = Catalog.build_from_config()
     new_chain_ids = list_chain_ids()
-    removed_instances = old_instances -- new_instances
-
-    Enum.each(removed_instances, fn instance_id ->
-      if chain_id = Map.get(old_instance_chain_ids, instance_id) do
-        InstanceEventBus.broadcast(
-          Lasso.Topics.instance_sub_manager_restarted(chain_id),
-          {:instance_sub_manager_restarted, instance_id}
-        )
-      end
-    end)
 
     probe_chain_ids =
       Enum.filter(new_chain_ids, fn chain_id ->
         Catalog.list_instances_for_chain(chain_id) != []
       end)
 
-    {instance_starts, instance_stops} =
-      reconcile_instance_supervisors(new_instances, removed_instances)
-
     {probe_starts, probe_stops} =
       reconcile_probe_coordinators(old_chain_ids, probe_chain_ids)
 
     block_sync = reconcile_block_sync_workers(old_instances, old_instance_chain_ids)
 
-    runtime_reconcile_status(
-      instance_starts ++ instance_stops ++ probe_starts ++ probe_stops ++ block_sync
-    )
+    runtime_reconcile_status(probe_starts ++ probe_stops ++ block_sync)
   rescue
     error ->
       track_runtime_reconcile_result({:error, error}, :shared_infrastructure)
@@ -2090,62 +1987,6 @@ defmodule Lasso.Config.ConfigStore do
     :exit, reason ->
       track_runtime_reconcile_result({:error, reason}, :shared_infrastructure)
       {:error, {:runtime_reconcile_pending, reason}}
-  end
-
-  defp reconcile_instance_supervisors(new_instances, removed_instances) do
-    alias Lasso.Providers.InstanceSupervisor
-
-    case DynamicSupervisorCall.children(Lasso.Providers.InstanceDynamicSupervisor) do
-      {:ok, children} ->
-        running_instances =
-          for {_, pid, _, _} <- children,
-              is_pid(pid),
-              {:instance_supervisor, instance_id} <- Registry.keys(Lasso.Registry, pid),
-              do: instance_id
-
-        stale_instances = Enum.uniq(removed_instances ++ (running_instances -- new_instances))
-
-        starts =
-          bounded_reconcile(new_instances, fn instance_id ->
-            case DynamicSupervisorCall.start_child(
-                   Lasso.Providers.InstanceDynamicSupervisor,
-                   {InstanceSupervisor, instance_id}
-                 ) do
-              {:ok, _} -> :ok
-              :ignore -> :ok
-              {:error, {:already_started, _}} -> :ok
-              {:error, _} = error -> track_runtime_reconcile_result(error, :instance_start)
-            end
-          end)
-
-        stops =
-          if Enum.any?(starts, &match?({:error, _}, &1)) do
-            []
-          else
-            bounded_reconcile(stale_instances, fn instance_id ->
-              result =
-                case GenServer.whereis(InstanceSupervisor.via_name(instance_id)) do
-                  nil ->
-                    :ok
-
-                  pid ->
-                    DynamicSupervisorCall.terminate_child(
-                      Lasso.Providers.InstanceDynamicSupervisor,
-                      pid
-                    )
-                    |> track_runtime_reconcile_result(:instance_stop)
-                end
-
-              Lasso.Providers.InstanceState.clear(instance_id)
-              result
-            end)
-          end
-
-        {starts, stops}
-
-      {:error, _} = error ->
-        {[track_runtime_reconcile_result(error, :instance_supervisor)], []}
-    end
   end
 
   defp reconcile_probe_coordinators(old_chain_ids, desired_chain_ids) do

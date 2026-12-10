@@ -68,22 +68,19 @@ defmodule Lasso.Testing.MockWSProvider do
       ws_url: "ws://mock-#{provider_id}.test",
       type: "test",
       priority: Map.get(spec, :priority, 100),
-      capabilities: Map.get(spec, :capabilities)
+      capabilities: Map.get(spec, :capabilities),
+      background_observations: false
     }
 
+    instance_id = Lasso.Providers.InstanceId.derive(chain_id, provider_config)
+
     with :ok <- ChainHelper.ensure_chain_exists(chain_id, profile: profile),
-         :ok <-
-           Lasso.Config.ConfigStore.register_provider_runtime(profile, chain_id, provider_config) do
-      Lasso.Providers.Catalog.build_from_config()
-      instance_id = instance_id_for(profile, chain_id, provider_id)
-
-      {:ok, mock_pid} =
-        GenServer.start_link(
-          __MODULE__,
-          {chain_id, spec},
-          name: {:via, Registry, {Lasso.Registry, ws_instance_key(instance_id)}}
-        )
-
+         {:ok, mock_pid} <-
+           GenServer.start_link(
+             __MODULE__,
+             {chain_id, spec, instance_id},
+             name: {:via, Registry, {Lasso.Registry, ws_instance_key(instance_id)}}
+           ) do
       Enum.each([:http, :ws], fn transport ->
         Snapshot.put(%Snapshot{
           breaker_id: {instance_id, transport},
@@ -112,29 +109,36 @@ defmodule Lasso.Testing.MockWSProvider do
 
       :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
 
-      start_instance_subscription_manager(chain_id, instance_id)
+      case Lasso.Config.ConfigStore.register_provider_runtime(profile, chain_id, provider_config) do
+        :ok ->
+          start_instance_subscription_manager(chain_id, instance_id)
+          announce_mock_connection(profile, chain_id, provider_id, instance_id)
+          setup_cleanup(profile, chain_id, provider_id)
+          {:ok, provider_id}
 
-      connection_id =
-        "conn_mock_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))
-
-      Lasso.Core.Streaming.InstanceEventBus.broadcast(
-        Lasso.Topics.ws_connection(profile, chain_id),
-        {:ws_connected, provider_id, connection_id}
-      )
-
-      Lasso.Core.Streaming.InstanceEventBus.broadcast(
-        Lasso.Topics.ws_conn_instance(instance_id),
-        {:ws_connected, instance_id, connection_id}
-      )
-
-      setup_cleanup(profile, chain_id, provider_id)
-
-      Logger.debug("Started mock WS provider #{provider_id} for chain_id #{chain_id}")
-      {:ok, provider_id}
+        {:error, reason} ->
+          GenServer.stop(mock_pid)
+          Lasso.Providers.InstanceState.clear(instance_id)
+          {:error, {:registration_failed, reason}}
+      end
     else
       {:error, reason} ->
         {:error, {:registration_failed, reason}}
     end
+  end
+
+  defp announce_mock_connection(profile, chain_id, provider_id, instance_id) do
+    connection_id = "conn_mock_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))
+
+    Lasso.Core.Streaming.InstanceEventBus.broadcast(
+      Lasso.Topics.ws_connection(profile, chain_id),
+      {:ws_connected, provider_id, connection_id}
+    )
+
+    Lasso.Core.Streaming.InstanceEventBus.broadcast(
+      Lasso.Topics.ws_conn_instance(instance_id),
+      {:ws_connected, instance_id, connection_id}
+    )
   end
 
   @doc """
@@ -315,10 +319,7 @@ defmodule Lasso.Testing.MockWSProvider do
   # GenServer callbacks
 
   @impl true
-  def init({chain, spec}) do
-    instance_id =
-      instance_id_for(Map.get(spec, :profile, @test_profile), chain, Map.fetch!(spec, :id))
-
+  def init({chain, spec, instance_id}) do
     # The mock owns this instance's runtime, including its breaker snapshots.
     # Recovery must find that owner instead of starting production breakers.
     {:ok, _} = Registry.register(Lasso.Registry, {:instance_supervisor, instance_id}, nil)

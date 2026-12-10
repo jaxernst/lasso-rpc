@@ -14,6 +14,8 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
     default_profile = "public"
 
     secondary_profile = "shared-ws-#{chain}"
+    Phoenix.PubSub.subscribe(Lasso.PubSub, "ws:conn:#{default_profile}:#{chain}")
+    Phoenix.PubSub.subscribe(Lasso.PubSub, "ws:conn:#{secondary_profile}:#{chain}")
 
     chain_config = %{
       chain_id: chain,
@@ -88,14 +90,7 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
     assert is_binary(default_instance_id)
     assert default_instance_id == secondary_instance_id
 
-    Phoenix.PubSub.subscribe(Lasso.PubSub, "ws:conn:#{ctx.default_profile}:#{ctx.chain}")
-    Phoenix.PubSub.subscribe(Lasso.PubSub, "ws:conn:#{ctx.secondary_profile}:#{ctx.chain}")
-
-    {:ok, supervisor_pid} =
-      DynamicSupervisor.start_child(
-        Lasso.Providers.InstanceDynamicSupervisor,
-        {InstanceSupervisor, default_instance_id}
-      )
+    supervisor_pid = GenServer.whereis(InstanceSupervisor.via_name(default_instance_id))
 
     assert_receive {:ws_connected, ^default_provider_id, _connection_id}, 2_000
     assert_receive {:ws_connected, ^secondary_provider_id, _connection_id}, 2_000

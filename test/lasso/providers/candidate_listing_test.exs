@@ -6,7 +6,7 @@ defmodule Lasso.Providers.CandidateListingTest do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker.{Snapshot, Storage}
   alias Lasso.Providers.{CandidateListing, Catalog}
-  alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
+  alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal, TransportRegistry}
 
   @profile "cl_test"
   @chain 99
@@ -125,254 +125,6 @@ defmodule Lasso.Providers.CandidateListingTest do
 
     test "returns empty list for unknown chain" do
       assert CandidateListing.list_candidates(@profile, 98, %{}) == []
-    end
-
-    test "desired configuration is fail-closed until its catalog generation publishes" do
-      active = Catalog.snapshot()
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "pending",
-                 name: "Pending",
-                 url: "https://pending.example.com",
-                 priority: 10
-               })
-
-      desired_generation = ConfigStore.route_generation()
-      assert desired_generation > active.generation
-      assert Catalog.snapshot() == active
-      assert CandidateListing.list_candidates(@profile, @chain, %{}) == []
-
-      assert :ok = Catalog.build_from_config()
-      assert Catalog.active_generation() == desired_generation
-
-      assert Enum.any?(
-               Catalog.get_profile_providers(@profile, @chain),
-               &(&1.provider_id == "pending")
-             )
-    end
-
-    test "catalog publication exposes no generation before all direct rows exist" do
-      active = Catalog.snapshot()
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "barrier",
-                 name: "Barrier",
-                 url: "https://barrier.example.com",
-                 priority: 11
-               })
-
-      desired_generation = ConfigStore.route_generation()
-      ref = make_ref()
-      Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
-
-      on_exit(fn ->
-        Application.delete_env(:lasso, :catalog_publication_barrier)
-
-        for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap] do
-          send(Process.whereis(Catalog.Owner), {:catalog_publication_continue, ref, phase})
-        end
-      end)
-
-      task = Task.async(&Catalog.build_from_config/0)
-
-      assert_publication_phase(ref, :after_catalog_populate, desired_generation)
-      assert Catalog.snapshot() == active
-      assert CandidateListing.list_candidates(@profile, @chain, %{}) == []
-      continue_publication(ref, :after_catalog_populate)
-
-      assert_publication_phase(ref, :after_control_populate, desired_generation)
-      assert Catalog.snapshot() == active
-
-      [{_, scope}] =
-        :ets.lookup(:lasso_instance_state, {:routing_control_scope, @profile, @chain})
-
-      assert scope.generation == desired_generation
-      continue_publication(ref, :after_control_populate)
-
-      assert_publication_phase(ref, :before_pointer_swap, desired_generation)
-      assert Catalog.snapshot() == active
-      continue_publication(ref, :before_pointer_swap)
-
-      assert :ok = Task.await(task)
-      Application.delete_env(:lasso, :catalog_publication_barrier)
-      assert Catalog.active_generation() == desired_generation
-    end
-
-    test "generation change after catalog population retries without publishing partial control" do
-      active = Catalog.snapshot()
-      owner = Process.whereis(Catalog.Owner)
-      instance_id = Catalog.lookup_instance_id(@profile, @chain, "p1")
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "superseded-one",
-                 name: "Superseded One",
-                 url: "https://superseded-one.example.com",
-                 priority: 12
-               })
-
-      generation_one = ConfigStore.route_generation()
-      ref = make_ref()
-      Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
-
-      on_exit(fn ->
-        Application.delete_env(:lasso, :catalog_publication_barrier)
-
-        for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap] do
-          send(Process.whereis(Catalog.Owner), {:catalog_publication_continue, ref, phase})
-        end
-      end)
-
-      task = Task.async(&Catalog.build_from_config/0)
-      assert_publication_phase(ref, :after_catalog_populate, generation_one)
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "superseding-two",
-                 name: "Superseding Two",
-                 url: "https://superseding-two.example.com",
-                 priority: 13
-               })
-
-      generation_two = ConfigStore.route_generation()
-      assert generation_two > generation_one
-
-      stale_fact =
-        AttemptTerminal.Response.new(
-          attempt_identity(instance_id, active.generation),
-          :success,
-          10
-        )
-
-      stale_event = AttemptProjection.new(stale_fact, "p1", "eth_call")
-      assert :stale = AttemptProjection.apply_control(stale_event)
-
-      [{_, tombstone}] =
-        :ets.lookup(:lasso_instance_state, {:routing_control_scope, @profile, @chain})
-
-      assert tombstone.generation == active.generation
-      assert tombstone.publication_loss_generation == nil
-
-      continue_publication(ref, :after_catalog_populate)
-      assert_publication_phase(ref, :after_catalog_populate, generation_two)
-
-      refute_receive {:catalog_publication_phase, ^owner, ^ref, :after_control_populate,
-                      ^generation_one},
-                     0
-
-      assert Process.whereis(Catalog.Owner) == owner
-      assert Process.alive?(owner)
-      assert Catalog.snapshot() == active
-
-      [{_, unchanged}] =
-        :ets.lookup(:lasso_instance_state, {:routing_control_scope, @profile, @chain})
-
-      assert unchanged.generation == active.generation
-      assert unchanged.publication_loss_generation == nil
-
-      continue_publication(ref, :after_catalog_populate)
-      assert_publication_phase(ref, :after_control_populate, generation_two)
-
-      scope = AttemptProjection.scope_state(@profile, @chain, generation_two)
-      refute scope.degraded?
-      assert scope.publication_loss_generation == nil
-      assert scope.stale_drops == 0
-
-      continue_publication(ref, :after_control_populate)
-      assert_publication_phase(ref, :before_pointer_swap, generation_two)
-      continue_publication(ref, :before_pointer_swap)
-
-      assert :ok = Task.await(task)
-      Application.delete_env(:lasso, :catalog_publication_barrier)
-
-      assert Process.whereis(Catalog.Owner) == owner
-      assert Process.alive?(owner)
-      assert Catalog.active_generation() == generation_two
-    end
-
-    test "a loss tombstone survives a superseded prepared generation" do
-      instance_id = Catalog.lookup_instance_id(@profile, @chain, "p1")
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "generation-one",
-                 name: "Generation One",
-                 url: "https://generation-one.example.com",
-                 priority: 12
-               })
-
-      generation_one = ConfigStore.route_generation()
-      ref = make_ref()
-      Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
-
-      on_exit(fn ->
-        Application.delete_env(:lasso, :catalog_publication_barrier)
-
-        for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap] do
-          send(Process.whereis(Catalog.Owner), {:catalog_publication_continue, ref, phase})
-        end
-      end)
-
-      task = Task.async(&Catalog.build_from_config/0)
-      assert_publication_phase(ref, :after_catalog_populate, generation_one)
-      continue_publication(ref, :after_catalog_populate)
-      assert_publication_phase(ref, :after_control_populate, generation_one)
-
-      stale_fact =
-        AttemptTerminal.Response.new(
-          attempt_identity(instance_id, generation_one + 1),
-          :success,
-          10
-        )
-
-      stale_event = %{AttemptProjection.new(stale_fact, "p1", "eth_call") | emitted_at_us: 100}
-      assert :stale = AttemptProjection.apply_control(stale_event)
-
-      assert :ok =
-               ConfigStore.register_provider_runtime(@profile, @chain, %{
-                 id: "generation-two",
-                 name: "Generation Two",
-                 url: "https://generation-two.example.com",
-                 priority: 13
-               })
-
-      generation_two = ConfigStore.route_generation()
-      assert generation_two > generation_one
-      continue_publication(ref, :after_control_populate)
-
-      assert_publication_phase(ref, :after_catalog_populate, generation_two)
-      continue_publication(ref, :after_catalog_populate)
-      assert_publication_phase(ref, :after_control_populate, generation_two)
-
-      scope = AttemptProjection.scope_state(@profile, @chain, generation_two)
-      assert scope.degraded?
-      assert scope.publication_loss_generation == generation_one
-      assert scope.stale_drops >= 1
-
-      continue_publication(ref, :after_control_populate)
-      assert_publication_phase(ref, :before_pointer_swap, generation_two)
-      continue_publication(ref, :before_pointer_swap)
-
-      assert :ok = Task.await(task)
-      Application.delete_env(:lasso, :catalog_publication_barrier)
-
-      for stamp <- 101..132 do
-        fact =
-          AttemptTerminal.Response.new(
-            attempt_identity(instance_id, generation_two),
-            :success,
-            10
-          )
-
-        event = %{AttemptProjection.new(fact, "p1", "eth_call") | emitted_at_us: stamp}
-        assert :ok = AttemptProjection.apply_control(event)
-      end
-
-      recovered = AttemptProjection.scope_state(@profile, @chain, generation_two)
-      refute recovered.degraded?
-      assert recovered.publication_loss_generation == nil
     end
 
     test "a same-generation catalog rebuild preserves learned control" do
@@ -693,6 +445,7 @@ defmodule Lasso.Providers.CandidateListingTest do
       provider =
         Catalog.get_profile_providers(@profile, @chain) |> Enum.find(&(&1.provider_id == "p2"))
 
+      :ok = TransportRegistry.close_channel_sync(@profile, @chain, "p2", :ws)
       assert :ets.lookup(:transport_channel_cache, {@profile, @chain, "p2", :ws}) == []
       :ets.insert(@instance_table, {{:ws_status, provider.instance_id}, %{status: :connected}})
       {:ok, plan} = Catalog.get_routing_plan(Catalog.snapshot(), @profile, @chain)
@@ -795,14 +548,5 @@ defmodule Lasso.Providers.CandidateListingTest do
       candidate_admission_count: 1,
       dispatch_count: 1
     )
-  end
-
-  defp assert_publication_phase(ref, phase, generation) do
-    assert_receive {:catalog_publication_phase, owner, ^ref, ^phase, ^generation}, 1_000
-    assert owner == Process.whereis(Catalog.Owner)
-  end
-
-  defp continue_publication(ref, phase) do
-    send(Process.whereis(Catalog.Owner), {:catalog_publication_continue, ref, phase})
   end
 end

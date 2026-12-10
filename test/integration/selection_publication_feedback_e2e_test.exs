@@ -56,7 +56,6 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     snapshot = Catalog.snapshot()
     ahead = snapshot.generation + 1
     {task, owner, ref} = hold_replacement(ahead)
-    learning = learning_rows(chain)
 
     assert {:error, %{code: -32_005}, first} = request(chain)
     assert first.request.budget.dispatch_count == 3
@@ -73,7 +72,8 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert next.executed_channel.route_generation == snapshot.generation
     assert next.request.budget.dispatch_count == 1
     refute_receive {:quota_attempt, _}, 0
-    assert learning_rows(chain) == learning
+    assert ConfigStore.route_generation() == snapshot.generation
+    assert Catalog.snapshot() == snapshot
 
     send(owner, {:catalog_publication_continue, ref, :after_control_populate})
     assert_receive {:catalog_publication_phase, ^owner, ^ref, :before_pointer_swap, ^ahead}, 5000
@@ -87,14 +87,14 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     refute_receive {:quota_attempt, _}, 0
   end
 
-  test "published identity and pinned HTTP health polling remain valid while config is ahead", %{
-    chain: chain
-  } do
+  test "published identity and pinned HTTP health polling remain valid after an unrelated edit",
+       %{
+         chain: chain
+       } do
     setup_providers([%{id: "identity", priority: 1, background_observations: false}])
+    assert :ok = advance_config()
     snapshot = Catalog.snapshot()
     instance = Catalog.lookup_instance_id("public", chain, "identity")
-    ahead = snapshot.generation + 1
-    {task, owner, ref} = hold_replacement(ahead)
 
     ChainIdentity.record(ChainIdentity.capture(instance, snapshot), :rejected)
     assert {:error, _, denied} = request(chain, "identity")
@@ -124,10 +124,6 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert {:ok, _, allowed} = request(chain, "identity")
     assert allowed.executed_channel.route_generation == snapshot.generation
     assert allowed.request.budget.dispatch_count == 1
-    send(owner, {:catalog_publication_continue, ref, :after_control_populate})
-    assert_receive {:catalog_publication_phase, ^owner, ^ref, :before_pointer_swap, ^ahead}, 5000
-    send(owner, {:catalog_publication_continue, ref, :before_pointer_swap})
-    assert :ok = Task.await(task)
   end
 
   test "a paused quota attempt cannot cool down a retired and re-added instance", %{chain: chain} do
@@ -373,6 +369,12 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     })
   end
 
+  defp advance_config do
+    chain = 1_800_000_000 + System.unique_integer([:positive])
+    on_exit(fn -> ChainHelper.remove_chain("public", chain) end)
+    ChainHelper.put_chain("public", chain, %{providers: []})
+  end
+
   defp hold_replacement(generation) do
     chain = 1_800_000_000 + System.unique_integer([:positive])
     on_exit(fn -> ChainHelper.remove_chain("public", chain) end)
@@ -404,21 +406,5 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
                    5000
 
     {task, owner, ref}
-  end
-
-  # The shared table also holds wider rows, such as chain identity verdicts.
-  defp learning_rows(chain) do
-    for {key, _} = row <- :ets.tab2list(:lasso_instance_state),
-        elem(key, 0) in [
-          :routing_control_scope,
-          :routing_control,
-          :routing_system_prior,
-          :routing_family,
-          :routing_system_family
-        ],
-        chain in Tuple.to_list(key) do
-      row
-    end
-    |> Enum.sort()
   end
 end

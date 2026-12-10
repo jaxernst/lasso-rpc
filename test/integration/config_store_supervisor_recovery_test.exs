@@ -145,16 +145,13 @@ defmodule Lasso.Config.ConfigStoreSupervisorRecoveryTest do
     assert ConfigStore.route_generation() == before_generation + 1
     assert Catalog.active_generation() == ConfigStore.route_generation()
     snapshot = Catalog.snapshot()
-    config = :persistent_term.get(:lasso_config_store_active)
     assert :ok = ConfigStore.ensure_profiles([first, second])
     assert Catalog.snapshot() == snapshot
-    assert :persistent_term.get(:lasso_config_store_active) == config
     assert :ok = Lasso.ProfileChainSupervisor.stop_profile_chain(first.profile_id, chain)
     refute Lasso.ProfileChainSupervisor.running?(first.profile_id, chain)
     assert :ok = ConfigStore.ensure_profiles([first, second])
     assert Lasso.ProfileChainSupervisor.running?(first.profile_id, chain)
     assert Catalog.snapshot() == snapshot
-    assert :persistent_term.get(:lasso_config_store_active) == config
   end
 
   defp profile_spec do

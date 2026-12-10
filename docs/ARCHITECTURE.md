@@ -141,6 +141,7 @@ Lasso.Application
 ├── Lasso.Benchmarking.BenchmarkStore
 ├── Lasso.Benchmarking.Persistence
 ├── Lasso.Config.ConfigStore
+├── Lasso.Fleet.Publisher
 ├── LassoWeb.Dashboard.MetricsStore (cluster-wide metrics cache)
 ├── Lasso.Dashboard.StreamSupervisor (DynamicSupervisor)
 │   └── EventStream {profile} (real-time dashboard aggregation)
@@ -166,13 +167,16 @@ Lasso.Application
 
 ### Key Components
 
-The validated fleet is the source for ConfigStore's indexes and the provider catalog entries.
-The catalog attaches live request-budget counters and the generation when it publishes.
+The validated fleet supplies ConfigStore indexes and provider catalog entries. The Publisher
+starts missing provider workers and profile transport registries, attaches live request-budget
+counters, then exposes both sets of indexes through one persistent-term snapshot. The Reconciler
+stops removed provider workers after publication. A failed preparation retains the previous
+snapshot and stops the workers it started.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 
 - Maps profiles to shared provider instances
-- Publishes the fleet to ETS and swaps the catalog pointer via persistent_term
+- Reads the catalog tables from the committed fleet snapshot
 - Provides O(1) lookups: instance config, instance refs, profile providers
 
 **Lasso.Providers.InstanceSupervisor**
@@ -214,7 +218,7 @@ The catalog attaches live request-budget counters and the generation when it pub
 **WSConnection** (`Lasso.RPC.Transport.WebSocket.Connection`)
 
 - GenServer managing persistent WebSocket connection
-- Started via `start_shared_link/1` under InstanceSupervisor
+- Started under InstanceSupervisor with the instance configuration supplied by the fleet
 - Shared across all profiles using the same upstream
 
 **BlockSync.Supervisor** (`Lasso.BlockSync.Supervisor`)
@@ -922,8 +926,9 @@ ETS-based configuration cache for fast lookups:
 
 **Two-phase initialization**:
 
-1. ConfigStore.init creates ETS tables
-2. Application calls `load_all_profiles()` after supervision tree is up
+1. The bootstrap process loads and validates profiles after the worker supervisors start.
+2. ConfigStore builds the indexes and hands the fleet to the Publisher. Phoenix starts after
+   publication and bootstrap complete.
 
 **Configuration backend abstraction**:
 
