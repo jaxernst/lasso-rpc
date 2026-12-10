@@ -403,7 +403,7 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an archival refusal of a historical state read, a quota answer
+the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
 to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
@@ -610,10 +610,11 @@ transport means synced; all assessable transports must lag before it reports
 lagging. Circuit, rate-limit, and connection states still affect overall
 provider status.
 
-Historical request age uses a fresh, concrete reference from the requested
-profile's head snapshot. A qualified or single-upstream uncorroborated reference
-can classify a numeric selector; ambiguous or unavailable evidence cannot.
-Another profile's higher head never makes this profile's request archival.
+Declared age limits use a fresh, qualified head from the request's own profile.
+An uncorroborated, ambiguous, missing, or stale head leaves the age unknown.
+Absolute block floors still apply to known block heights. For block-hash reads,
+providers with full or undeclared history for the resource go first within the
+availability tier, with finite-depth providers still eligible as fallbacks.
 
 The older chain-wide `ChainState.consensus_height/1` remains available for
 compatibility callers. It derives a P75 height from fresh observations

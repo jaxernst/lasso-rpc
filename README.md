@@ -59,7 +59,7 @@ and hour, and "compatible" JSON-RPC APIs disagree in the details. A single URL i
 an environment variable makes all of that your application's problem.
 
 Lasso makes it the RPC layer's problem. Different providers excel at different
-work: hot reads, archival queries, log scans, subscriptions. Lasso measures that
+work: hot reads, historical reads, log scans, subscriptions. Lasso measures that
 live and routes each request accordingly. You get redundancy without rewrites,
 and you scale by adding providers instead of replatforming.
 

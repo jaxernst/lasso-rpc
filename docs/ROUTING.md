@@ -2,11 +2,13 @@
 
 Provider selection in Lasso operates as a 4-stage pipeline that transforms a pool of candidate providers into an ordered execution plan. Strategy ranking consumes published recent routing evidence, while live admission remains authoritative.
 
-Numeric historical-request age is measured against a fresh concrete head from
-the requested file profile, not another profile's upstreams. A qualified or
-single-upstream uncorroborated snapshot can provide that height; ambiguous or
-missing evidence cannot establish age. Block-hash selectors still require a
-declared archival provider because their age is unknown before dispatch.
+Lasso enforces a declared `history_from` age against a fresh, qualified head
+from the request's own profile. A stale, uncorroborated, or unavailable head
+leaves the age unknown and keeps providers eligible under age limits. An
+absolute `{block: N}` floor still applies to a known block height without a
+head reference. A block-hash read keeps every otherwise eligible provider.
+Within an availability tier, providers with full or undeclared history for
+the resource go first, followed by providers with finite declared history.
 
 ## Pipeline Overview
 
@@ -49,7 +51,7 @@ request itself, before admission and before any `request_budget` token is spent:
 
 - A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
 - An `eth_getLogs` range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and `data.max_block_range`, the largest declared cap.
-- A block known to predate every candidate's declared `history_from` returns `-32000` with `data.reason: "archive_required"`.
+- A block known to predate the declared `history_from` of every method-capable candidate returns `-32000` with `data.reason: "archive_required"` and `data.upstream_attempts: 0`.
 
 Lasso uses the declared capabilities of the providers the request's route allows, so circuit breakers and budgets do not change the answer. When
 every circuit is open, a request every declaration refuses still gets the
