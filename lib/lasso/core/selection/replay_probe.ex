@@ -269,7 +269,6 @@ defmodule Lasso.RPC.Selection.ReplayProbe do
     }
   end
 
-  defp age(%{requires_archival: true}), do: :archive
   defp age(%{request_facts: nil}), do: :unknown
 
   defp age(%{request_facts: %{block_facts: facts}, reference_height: height}) do

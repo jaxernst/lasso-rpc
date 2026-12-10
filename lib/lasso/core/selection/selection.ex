@@ -169,11 +169,13 @@ defmodule Lasso.RPC.Selection do
   @spec select_channels(String.t(), pos_integer(), String.t(), keyword()) :: [Channel.t()]
   def select_channels(profile, chain_id, method, opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
-    ReplayProbe.note({:path, :eager})
-
     case capture_selection_snapshot(profile, chain_id, method, opts) do
-      {:ok, snapshot, plan} -> select_channels_from_plan(snapshot, plan, method, opts)
-      {:unavailable, _} -> []
+      {:ok, snapshot, plan} ->
+        select_channels_from_plan(snapshot, plan, method, opts)
+
+      {:unavailable, _} ->
+        ReplayProbe.note({:path, :eager})
+        []
     end
   end
 
@@ -226,6 +228,7 @@ defmodule Lasso.RPC.Selection do
         opts,
         {transport, workload_key, filters, _head_snapshot}
       ) do
+    ReplayProbe.note({:path, :eager})
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
     provider_candidates = candidates_from_inputs(plan, filters, :captured_gates)
