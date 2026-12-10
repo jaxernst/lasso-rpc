@@ -129,6 +129,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       chain_id: chain_id,
       keys: %{},
       coordinator_monitors: %{},
+      retirement_waiters: %{},
       dedupe_max_items: Map.get(dedupe_cfg, :max_items, 256),
       dedupe_max_age_ms: Map.get(dedupe_cfg, :max_age_ms, 30_000),
       max_backfill_blocks: max_backfill_blocks,
@@ -210,13 +211,16 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   @impl true
-  def handle_call({:retire_attachment, provider, instance}, _from, state) do
+  def handle_call({:retire_attachment, provider, instance, token}, {pid, _}, state) do
     keys = attachment_keys(state, provider, instance)
-    {:reply, keys, remove_attachment(state, provider, instance)}
-  end
 
-  def handle_call({:retiring_attachment, provider, instance}, _from, state) do
-    {:reply, attachment_keys(state, provider, instance), state}
+    state =
+      state
+      |> put_in([:retirement_waiters, token], {pid, provider, instance})
+      |> remove_attachment(provider, instance)
+      |> notify_detached()
+
+    {:reply, keys, state}
   end
 
   @impl true
@@ -1033,7 +1037,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           "Deferred release of old provider #{old_provider_id} for key #{inspect(pool_key)}"
         )
 
-        {:noreply, new_state}
+        {:noreply, notify_detached(new_state)}
 
       _ ->
         {:noreply, state}
@@ -1046,7 +1050,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         updated = %{entry | retry_token: nil}
         new_state = %{state | keys: Map.put(state.keys, pool_key, updated)}
         GenServer.cast(self(), {:establish_upstream, pool_key, generation, excluded_providers})
-        {:noreply, new_state}
+        {:noreply, notify_detached(new_state)}
 
       _ ->
         {:noreply, state}
@@ -1126,7 +1130,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           )
 
           send(coordinator_pid, {:subscription_failed, :provider_removed})
-          {:noreply, new_state}
+          {:noreply, notify_detached(new_state)}
         else
           settle_resubscribe(
             new_state,
@@ -1149,7 +1153,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           )
         end
 
-        {:noreply, state}
+        {:noreply, notify_detached(state)}
     end
   end
 
@@ -1189,7 +1193,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
               entry.subscription_key
             )
 
-            {:noreply, new_state}
+            {:noreply, notify_detached(new_state)}
 
           nil ->
             case Enum.find(state.coordinator_monitors, fn {_pool_key, monitor} ->
@@ -1291,7 +1295,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         end
       end)
 
-    {:noreply, new_state}
+    {:noreply, notify_detached(new_state)}
   end
 
   def handle_info({:wake_establish, pool_key, generation}, state) do
@@ -1324,7 +1328,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         dispatch_failover(acc, key, provider_id, pick_next_provider(acc, key, provider_id))
       end)
 
-    {:noreply, new_state}
+    {:noreply, notify_detached(new_state)}
   end
 
   # Invalidation from InstanceSubscriptionManager
@@ -1383,16 +1387,13 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         end
       end)
 
-    {:noreply, new_state}
+    {:noreply, notify_detached(new_state)}
   end
 
-  def handle_info({:runtime_provider_removed, profile, provider, instance}, state) do
-    if profile == state.profile do
-      {:noreply, remove_attachment(state, provider, instance)}
-    else
-      {:noreply, state}
-    end
-  end
+  def handle_info({:cancel_retirement, token}, state),
+    do: {:noreply, update_in(state.retirement_waiters, &Map.delete(&1, token))}
+
+  def handle_info(:attachment_released, state), do: {:noreply, notify_detached(state)}
 
   # InstanceSubscriptionManager restarted - schedule async re-establishment for each affected key
   def handle_info({:instance_sub_manager_restarted, instance_id}, state) do
@@ -1432,7 +1433,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           state
       end
 
-    {:noreply, new_state}
+    {:noreply, notify_detached(new_state)}
   end
 
   def handle_info({:ensure_coordinator, key}, state) do
@@ -1446,6 +1447,20 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     do: {:noreply, reconcile_read_membership(Map.put(state, :membership_timer, nil))}
 
   def handle_info(_, state), do: {:noreply, state}
+
+  defp notify_detached(state) do
+    waiters =
+      Map.reject(state.retirement_waiters, fn {token, {pid, provider, instance}} ->
+        if attachment_keys(state, provider, instance) == [] do
+          send(pid, {:attachment_detached, token})
+          true
+        else
+          false
+        end
+      end)
+
+    %{state | retirement_waiters: waiters}
+  end
 
   defp attachment_keys(state, provider, instance) do
     for {_key, entry} <- state.keys,
@@ -1786,6 +1801,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp release_entry_upstreams(state, pool_key, entry) do
+    if map_size(state.retirement_waiters) > 0, do: send(self(), :attachment_released)
+
     entry_instances(entry)
     |> Enum.reject(&is_nil/1)
     |> Enum.uniq()
@@ -1959,7 +1976,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       )
     end
 
-    {:noreply, new_state}
+    {:noreply, notify_detached(new_state)}
   end
 
   defp settle_resubscribe(

@@ -171,9 +171,9 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     assert {:error, {:runtime_reconcile_pending, _}} =
              Providers.remove_provider(chain_id, provider_id)
 
-    cleanup_key = {"public", chain_id, provider_id}
+    cleanup_key = {"public", chain_id, provider_id, instance_id}
 
-    assert [{^cleanup_key, {^instance_id, ^old_generation}}] =
+    assert [{^cleanup_key, {^old_generation, []}}] =
              :ets.lookup(:lasso_runtime_provider_cleanup, cleanup_key)
 
     assert Catalog.lookup_instance_id("public", chain_id, provider_id) == nil
@@ -387,10 +387,6 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
       assert :ok = Task.await(removal, 7_000)
       assert ConfigStore.get_provider("public", chain_id, removed_id) == {:error, :not_found}
       assert ConfigStore.status().runtime_reconcile_pending
-
-      # Join the queued cleanup now, regardless of the retry backoff.
-      state = :sys.get_state(ConfigStore)
-      Process.cancel_timer(state.runtime_reconcile_timer)
     after
       Application.delete_env(:lasso, :catalog_publication_barrier)
 
@@ -400,8 +396,6 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
       :sys.resume(supervisor)
       Task.shutdown(removal, :brutal_kill)
     end
-
-    send(ConfigStore, :retry_runtime_reconcile)
 
     Lasso.Test.Eventually.assert_eventually(
       fn -> GenServer.whereis(InstanceSupervisor.via_name(instance_id)) == nil end,

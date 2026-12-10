@@ -318,11 +318,13 @@ defmodule Lasso.Fleet do
           scope: :system,
           profile_id: profile_id,
           slug: slug,
+          name: name,
           chains: chains
         },
         global_publication?
       )
-      when is_binary(profile_id) and is_binary(slug) and is_map(chains) do
+      when is_binary(profile_id) and is_binary(slug) and is_binary(name) and
+             byte_size(name) > 0 and is_map(chains) do
     ids = Enum.map(chains, fn {_name, chain} -> Map.get(chain, :chain_id) end)
 
     cond do

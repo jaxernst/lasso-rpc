@@ -201,7 +201,10 @@ documents before changing the committed snapshot. It starts missing workers befo
 the ConfigStore read view and catalog through one pointer, then retires removed attachments.
 A source can wait for an acknowledgement after teardown, with a timeout if retirement does
 not finish in time. Identical documents build the same fleet independently of source revisions.
-WebSocket workers connect asynchronously, so publication depends on local worker startup.
+The source and Publisher have separate restart budgets outside the routing workers' restart
+budget. The committed tables survive a Publisher exit, so routing can continue even if either
+control subtree stops. WebSocket workers connect asynchronously, so publication depends on
+local worker startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 
@@ -983,9 +986,10 @@ ETS-based configuration cache for fast lookups:
 
 **Two-phase initialization**:
 
-1. The bootstrap process loads and validates profiles after the worker supervisors start.
-2. ConfigStore builds the indexes and hands the fleet to the Publisher. Phoenix starts after
-   publication and bootstrap complete.
+1. After the worker supervisors start, bootstrap asks the built-in source to load the profile
+   documents and submit a revision.
+2. The Publisher validates the documents, builds the fleet and indexes, and commits the
+   snapshot. Phoenix starts after publication and bootstrap complete.
 
 **Configuration backend abstraction**:
 

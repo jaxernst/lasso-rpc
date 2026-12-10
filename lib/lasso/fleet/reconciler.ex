@@ -102,10 +102,10 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
-  def retire(stops, nil), do: stop(stops)
+  @spec retire(running(), Catalog.snapshot() | nil, integer() | nil) :: :ok | {:error, term()}
+  def retire(stops, nil, deadline), do: stop(stops, deadline)
 
-  def retire(stops, previous) do
+  def retire(stops, previous, deadline) do
     for {id, _pid} <- stops, {:ok, instance} <- [Catalog.get_instance(previous, id)] do
       InstanceEventBus.broadcast(
         Lasso.Topics.instance_sub_manager_restarted(instance.chain_id),
@@ -113,20 +113,30 @@ defmodule Lasso.Fleet.Reconciler do
       )
     end
 
-    stop(stops)
+    stop(stops, deadline)
   end
 
-  @spec stop(running()) :: :ok | {:error, term()}
-  def stop(instances) do
-    results = Enum.map(instances, fn {id, _pid} -> stop_instance(id) end)
+  @spec stop(running(), integer() | nil) :: :ok | {:error, term()}
+  def stop(instances, deadline \\ nil) do
+    results = Enum.map(instances, fn {id, _pid} -> stop_instance(id, deadline) end)
     Enum.find(results, :ok, &match?({:error, _}, &1))
   end
 
-  defp stop_instance(id) do
+  defp stop_instance(id, deadline) do
     result =
       case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-        nil -> :ok
-        pid -> DynamicSupervisorCall.terminate_child(@supervisor, pid)
+        nil ->
+          :ok
+
+        pid when is_integer(deadline) ->
+          DynamicSupervisorCall.terminate_child(
+            @supervisor,
+            pid,
+            max(deadline - System.monotonic_time(:millisecond), 0)
+          )
+
+        pid ->
+          DynamicSupervisorCall.terminate_child(@supervisor, pid)
       end
 
     case {result, GenServer.whereis(InstanceSupervisor.via_name(id))} do
@@ -135,14 +145,8 @@ defmodule Lasso.Fleet.Reconciler do
         :ok
 
       {failure, _pid} ->
-        schedule_retirement()
         {:error, {:instance_retirement_pending, id, failure}}
     end
-  end
-
-  defp schedule_retirement do
-    if store = Process.whereis(Lasso.Config.ConfigStore),
-      do: send(store, {:runtime_reconcile_needed, :instance_stop})
   end
 
   defp start(id, instance) do

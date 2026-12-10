@@ -14,37 +14,17 @@ defmodule Lasso.Fleet.Source.Core do
       list_profiles: 0,
       profile_content_published?: 1,
       published_fleet: 0,
-      resolve: 2,
-      route_generation: 0
+      resolve: 2
     ]
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Config.{Backend, ChainConfig, FileSchema}
   alias Lasso.Config.ChainConfig.Provider
-  alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Fleet
-  alias Lasso.Fleet.{Document, Reconciler, Source}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Fleet.{Document, Publisher, Source}
 
   @impl Lasso.Fleet.Source
   def start_link(opts), do: GenServer.start_link(__MODULE__, opts, name: ConfigStore)
-
-  import Lasso.Fleet.Runtime,
-    only: [
-      track_runtime_reconcile_result: 2,
-      runtime_reconcile_status: 1,
-      reconcile_pending_provider_cleanup: 0,
-      reconcile_profile_channels: 1
-    ]
-
-  @pending_cleanup_table :lasso_runtime_provider_cleanup
-  @runtime_reconcile_retry_ms 1_000
-  @runtime_supervisors [
-    Lasso.BlockSync.DynamicSupervisor,
-    Lasso.Providers.InstanceDynamicSupervisor,
-    Lasso.Providers.ProbeSupervisor,
-    Lasso.ProfileChainSupervisor
-  ]
 
   ## GenServer Implementation
 
@@ -64,15 +44,8 @@ defmodule Lasso.Fleet.Source.Core do
       retry_task_ref: nil,
       retry_task_snapshot: nil,
       db_degraded: false,
-      runtime_dirty_profiles: MapSet.new(),
-      runtime_reconcile_timer: nil,
-      runtime_reconcile_attempt: 0,
-      runtime_supervisor_monitors: monitor_runtime_supervisors(%{})
+      runtime_dirty_profiles: MapSet.new()
     }
-
-    if :ets.first(@pending_cleanup_table) != :"$end_of_table" do
-      send(self(), {:runtime_reconcile_needed, :pending_provider_cleanup})
-    end
 
     {:ok, state}
   end
@@ -261,7 +234,7 @@ defmodule Lasso.Fleet.Source.Core do
       total_providers: total_providers,
       last_loaded: state.last_loaded,
       backend: state.backend_module,
-      runtime_reconcile_pending: not is_nil(state.runtime_reconcile_timer)
+      runtime_reconcile_pending: Publisher.recovery_pending?()
     }
 
     {:reply, status, state}
@@ -285,7 +258,7 @@ defmodule Lasso.Fleet.Source.Core do
           backend_module = state.backend_module
 
           task =
-            Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
+            Task.Supervisor.async_nolink(Source.Tasks, fn ->
               backend_module.load_all(backend_state)
             end)
 
@@ -343,58 +316,7 @@ defmodule Lasso.Fleet.Source.Core do
     {:noreply, schedule_retry(%{state | retry_task_ref: nil, retry_task_snapshot: nil})}
   end
 
-  @impl true
-  def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
-    case Map.pop(state.runtime_supervisor_monitors, ref) do
-      {nil, _monitors} ->
-        {:noreply, state}
-
-      {supervisor, monitors} ->
-        send(self(), {:runtime_reconcile_needed, {:supervisor_down, supervisor}})
-        {:noreply, %{state | runtime_supervisor_monitors: monitors}}
-    end
-  end
-
-  @impl true
-  def handle_info({:runtime_reconcile_needed, operation}, %{runtime_reconcile_timer: nil} = state) do
-    emit_runtime_reconcile_telemetry(:scheduled, operation)
-
-    timer =
-      Process.send_after(
-        self(),
-        :retry_runtime_reconcile,
-        runtime_retry_delay(state.runtime_reconcile_attempt)
-      )
-
-    {:noreply,
-     %{
-       state
-       | runtime_reconcile_timer: timer,
-         runtime_reconcile_attempt: state.runtime_reconcile_attempt + 1
-     }}
-  end
-
-  def handle_info({:runtime_reconcile_needed, _operation}, state), do: {:noreply, state}
-
-  @impl true
-  def handle_info(:retry_runtime_reconcile, state) do
-    emit_runtime_reconcile_telemetry(:attempted, :all)
-
-    monitors = monitor_runtime_supervisors(state.runtime_supervisor_monitors)
-    publication = Lasso.Fleet.Runtime.rebuild(list_chain_ids())
-    cleanup = reconcile_pending_provider_cleanup()
-    chain_results = ensure_all_profile_chain_supervisors()
-    result = runtime_reconcile_status([publication, cleanup | chain_results])
-    attempt = if result == :ok, do: 0, else: state.runtime_reconcile_attempt
-
-    {:noreply,
-     %{
-       state
-       | runtime_reconcile_timer: nil,
-         runtime_reconcile_attempt: attempt,
-         runtime_supervisor_monitors: monitors
-     }}
-  end
+  def handle_info({:DOWN, _ref, :process, _pid, _reason}, state), do: {:noreply, state}
 
   ## Private Functions
 
@@ -466,7 +388,7 @@ defmodule Lasso.Fleet.Source.Core do
     runtime_specs = Enum.reject(specs, &Map.has_key?(failures, &1.profile_id))
 
     with :ok <- census_publication_result(publish_changed_profiles(accepted)),
-         {:ok, runtime_failures} <- verify_profile_runtime(runtime_specs) do
+         {:ok, runtime_failures} <- Publisher.verify_profile_runtime(runtime_specs) do
       failures = Map.merge(failures, runtime_failures)
 
       if map_size(failures) == 0,
@@ -526,144 +448,6 @@ defmodule Lasso.Fleet.Source.Core do
     result = publish_documents(documents, :committed)
     if result == :ok, do: notify_inject()
     result
-  end
-
-  defp catalog_coherent? do
-    case Catalog.snapshot() do
-      %{table: table, generation: generation} ->
-        Catalog.ready?() and generation == route_generation() and
-          Lasso.RPC.AttemptProjection.routes_ready?(
-            generation,
-            Catalog.routing_control_routes(table)
-          )
-
-      nil ->
-        false
-    end
-  end
-
-  defp verify_profile_runtime(specs) do
-    # Require a coherent global catalog before inspecting per-profile workers.
-    rebuild =
-      if catalog_coherent?(),
-        do: :ok,
-        else: Lasso.Fleet.Runtime.rebuild(list_chain_ids())
-
-    with :ok <- rebuild,
-         true <- Enum.all?(@runtime_supervisors, &is_pid(Process.whereis(&1))),
-         true <- catalog_coherent?() do
-      runtimes = Map.new(specs, &{&1.profile_id, profile_runtime([&1])})
-
-      # Shared physical workers can appear in many tenant profiles. Attempt each
-      # dependency once per census, including failures, then attribute that same
-      # result to every referencing profile instead of repeating bounded timeouts.
-      repairs =
-        runtimes
-        |> Map.values()
-        |> Enum.flat_map(&runtime_dependencies/1)
-        |> Enum.uniq()
-        |> Map.new(&{&1, repair_runtime_dependency(&1)})
-
-      failures =
-        Map.new(
-          Enum.flat_map(runtimes, fn {id, runtime} ->
-            repaired = Enum.map(runtime_dependencies(runtime), &Map.fetch!(repairs, &1))
-
-            if runtime_reconcile_status(repaired) == :ok and profile_runtime_ready?(runtime),
-              do: [],
-              else: [{id, :profile_runtime_unavailable}]
-          end)
-        )
-
-      # Transport cleanup records background convergence; it is not a worker proof.
-      runtimes
-      |> Map.values()
-      |> Enum.flat_map(& &1.profile_chains)
-      |> Enum.uniq()
-      |> reconcile_profile_channels()
-
-      if catalog_coherent?(),
-        do: {:ok, failures},
-        else: {:error, :profile_runtime_unavailable}
-    else
-      _ -> {:error, :profile_runtime_unavailable}
-    end
-  end
-
-  defp profile_runtime(specs) do
-    pairs =
-      for spec <- specs, {_alias, chain} <- spec.chains, do: {spec.profile_id, chain.chain_id}
-
-    profile_chains = Enum.uniq(pairs)
-
-    instances =
-      for {profile, chain} <- profile_chains,
-          provider <- Catalog.get_profile_providers(profile, chain),
-          instance <- [provider.instance_id],
-          do: {chain, instance}
-
-    %{
-      profile_chains: profile_chains,
-      chain_ids: pairs |> Enum.map(&elem(&1, 1)) |> Enum.uniq(),
-      instances: Enum.uniq(instances)
-    }
-  end
-
-  defp profile_runtime_ready?(runtime) do
-    Enum.all?(runtime.profile_chains, fn {profile, chain} ->
-      match?({:ok, _}, Catalog.get_routing_plan(Catalog.snapshot(), profile, chain)) and
-        Lasso.ProfileChainSupervisor.running?(profile, chain)
-    end) and
-      Enum.all?(runtime.chain_ids, fn chain ->
-        is_pid(GenServer.whereis(Lasso.Providers.ProbeCoordinator.via_name(chain)))
-      end) and
-      Enum.all?(runtime.instances, fn {_chain, instance} ->
-        is_pid(GenServer.whereis(Lasso.Providers.InstanceSupervisor.via_name(instance)))
-      end)
-  end
-
-  # Runtime-only recovery never retires instances or republishes persistent_term.
-  # A fault outside the warmed profiles is not part of this readiness decision.
-  defp runtime_dependencies(runtime) do
-    Enum.map(runtime.profile_chains, &{:profile_chain, &1}) ++
-      Enum.map(runtime.chain_ids, &{:probe, &1}) ++
-      Enum.map(runtime.instances, fn {_chain, instance} -> {:instance, instance} end)
-  end
-
-  defp repair_runtime_dependency(dependency) do
-    do_repair_runtime_dependency(dependency)
-  rescue
-    _error -> {:error, :profile_runtime_unavailable}
-  catch
-    _kind, _reason -> {:error, :profile_runtime_unavailable}
-  end
-
-  defp do_repair_runtime_dependency({:profile_chain, {profile, chain}}) do
-    if Lasso.ProfileChainSupervisor.running?(profile, chain) do
-      :ok
-    else
-      with {:ok, config} <- get_chain(profile, chain) do
-        Lasso.ProfileChainSupervisor.start_profile_chain(profile, chain, config)
-      end
-    end
-  end
-
-  defp do_repair_runtime_dependency({:instance, instance}) do
-    Reconciler.ensure(instance)
-  end
-
-  defp do_repair_runtime_dependency({:probe, chain}) do
-    ensure_runtime_child(
-      Lasso.Providers.ProbeCoordinator.via_name(chain),
-      Lasso.Providers.ProbeSupervisor,
-      {Lasso.Providers.ProbeCoordinator, chain}
-    )
-  end
-
-  defp ensure_runtime_child(name, supervisor, spec) do
-    if is_pid(GenServer.whereis(name)),
-      do: :ok,
-      else: DynamicSupervisorCall.start_child(supervisor, spec)
   end
 
   defp do_inject_profile(profile_spec) do
@@ -953,25 +737,6 @@ defmodule Lasso.Fleet.Source.Core do
     {:invalid_profile_config, _, _} = reason -> {:error, reason}
   end
 
-  defp start_profile_chain_supervisors(profile_id) do
-    chain_ids = list_chains_for_profile(profile_id)
-
-    for chain_id <- chain_ids do
-      case get_chain(profile_id, chain_id) do
-        {:ok, chain_config} ->
-          profile_id
-          |> Lasso.ProfileChainSupervisor.start_profile_chain(chain_id, chain_config)
-          |> track_runtime_reconcile_result(:profile_chain_start)
-
-        _ ->
-          :ok
-      end
-    end
-  rescue
-    e ->
-      [track_runtime_reconcile_result({:error, e}, :profile_chain_start)]
-  end
-
   defp validate_provider_not_exists(chain_config, provider_id) do
     if Enum.any?(chain_config.providers, &(&1.id == provider_id)) do
       {:error, :already_exists}
@@ -992,45 +757,5 @@ defmodule Lasso.Fleet.Source.Core do
     else
       {:ok, %{chain_config | providers: updated_providers}}
     end
-  end
-
-  # Reconciles Catalog + InstanceSupervisors + ProbeCoordinators + BlockSync
-  # workers against current ConfigStore state.
-  #
-  # `old_chains` is the chain set captured BEFORE any mutations the caller
-  # has made. Chains present in `old_chains` but absent from the new state
-  # get their ProbeCoordinators torn down via `old_chains -- new_chains`.
-  #
-  # Caller contract:
-  #   - Inject path (no chains removed): pass `list_chains()` (post-mutation
-  #     list — equivalent to the pre-mutation set plus the just-added chains).
-  #   - Update / remove / reload paths: pass the chain list captured BEFORE
-  #     the mutation so removed chains tear down cleanly.
-  defp ensure_all_profile_chain_supervisors do
-    Enum.flat_map(list_profiles(), &start_profile_chain_supervisors/1)
-  end
-
-  defp monitor_runtime_supervisors(monitors) do
-    monitored = Map.values(monitors)
-
-    Enum.reduce(@runtime_supervisors -- monitored, monitors, fn supervisor, acc ->
-      case Process.whereis(supervisor) do
-        pid when is_pid(pid) -> Map.put(acc, Process.monitor(pid), supervisor)
-        nil -> acc
-      end
-    end)
-  end
-
-  defp runtime_retry_delay(attempt) do
-    base = min(@runtime_reconcile_retry_ms * Integer.pow(2, min(attempt, 5)), 30_000)
-    base + jitter(base)
-  end
-
-  defp emit_runtime_reconcile_telemetry(event, operation) do
-    :telemetry.execute(
-      [:lasso, :config, :runtime_reconcile, event],
-      %{count: 1},
-      %{operation: operation}
-    )
   end
 end

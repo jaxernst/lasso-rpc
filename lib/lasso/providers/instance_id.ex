@@ -106,7 +106,7 @@ defmodule Lasso.Providers.InstanceId do
   def normalize_url(url) do
     uri = URI.parse(url)
     scheme = String.downcase(uri.scheme || "https")
-    port = normalize_port(scheme, explicit_port(uri.authority))
+    port = normalize_port(scheme, explicit_port(url))
     host = String.downcase(uri.host || "")
     host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
     authority = if port, do: host <> ":" <> Integer.to_string(port), else: host
@@ -152,8 +152,10 @@ defmodule Lasso.Providers.InstanceId do
 
   defp canonical_auth_value(value), do: value
 
-  defp explicit_port(authority) do
-    case Regex.run(~r/:(\d+)\z/, authority || "", capture: :all_but_first) do
+  defp explicit_port(url) do
+    pattern = ~r{\A(?:[a-z][a-z0-9+.-]*:)?//[^/?#]*:(\d+)(?=[/?#]|\z)}i
+
+    case Regex.run(pattern, url, capture: :all_but_first) do
       [port] -> String.to_integer(port)
       nil -> nil
     end

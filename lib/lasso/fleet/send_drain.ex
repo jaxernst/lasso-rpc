@@ -24,32 +24,25 @@ defmodule Lasso.Fleet.SendDrain do
     end
   end
 
-  @spec await(list(), non_neg_integer()) :: :ok | {:error, :send_drain_timeout}
-  def await(removals, timeout_ms) do
-    keys =
-      Enum.map(removals, fn {{profile, chain, provider}, {instance, _generation}} ->
-        {profile, chain, provider, instance}
+  @spec await([{String.t(), pos_integer(), String.t(), String.t()}], integer()) ::
+          :ok | {:error, :timeout}
+  def await(keys, deadline) do
+    monitors =
+      for key <- keys, {pid, _} <- Registry.lookup(__MODULE__, key), uniq: true do
+        pid
+      end
+      |> Enum.map(&Process.monitor/1)
+
+    try do
+      Enum.reduce_while(monitors, :ok, fn ref, :ok ->
+        receive do
+          {:DOWN, ^ref, :process, _, _} -> {:cont, :ok}
+        after
+          max(deadline - System.monotonic_time(:millisecond), 0) -> {:halt, {:error, :timeout}}
+        end
       end)
-
-    await_keys(keys, System.monotonic_time(:millisecond) + timeout_ms)
-  end
-
-  defp await_keys(keys, deadline) do
-    pending =
-      Enum.filter(keys, fn key ->
-        Enum.any?(Registry.lookup(__MODULE__, key), fn {pid, _} -> Process.alive?(pid) end)
-      end)
-
-    cond do
-      pending == [] ->
-        :ok
-
-      System.monotonic_time(:millisecond) >= deadline ->
-        {:error, :send_drain_timeout}
-
-      true ->
-        Process.sleep(5)
-        await_keys(pending, deadline)
+    after
+      Enum.each(monitors, &Process.demonitor(&1, [:flush]))
     end
   end
 end

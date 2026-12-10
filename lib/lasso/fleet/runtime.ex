@@ -4,7 +4,7 @@ defmodule Lasso.Fleet.Runtime do
   require Logger
 
   import Lasso.Config.ConfigStore,
-    only: [get_provider: 3, list_chain_ids: 0]
+    only: [get_chain: 2, list_chain_ids: 0, route_generation: 0]
 
   alias Lasso.Core.Streaming.{
     InstanceEventBus,
@@ -13,22 +13,47 @@ defmodule Lasso.Fleet.Runtime do
   }
 
   alias Lasso.Core.Support.DynamicSupervisorCall
+  alias Lasso.Fleet.{Reconciler, SendDrain}
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.ChainSupervisor
+  alias Lasso.RPC.TransportRegistry
+
+  @runtime_supervisors [
+    Lasso.BlockSync.DynamicSupervisor,
+    Lasso.Providers.InstanceDynamicSupervisor,
+    Lasso.Providers.ProbeSupervisor,
+    Lasso.ProfileChainSupervisor
+  ]
+
+  @spec supervisors() :: [module()]
+  def supervisors, do: @runtime_supervisors
 
   @pending_cleanup_table :lasso_runtime_provider_cleanup
 
-  @spec reconcile(Catalog.snapshot() | nil, Lasso.Fleet.t(), :committed | :reload | :retired) ::
-          :ok | {:error, term()}
-  def reconcile(previous, fleet, ack) do
-    previous_fleet = previous && previous.fleet
+  @type cleanup_key :: {String.t(), pos_integer(), String.t(), String.t()}
+  @type cleanup :: {cleanup_key(), {non_neg_integer(), [term()]}}
+
+  @spec record_withdrawals(Catalog.snapshot() | nil, Lasso.Fleet.t()) :: [cleanup()]
+  def record_withdrawals(previous, fleet) do
+    previous_fleet = (previous || %{})[:fleet]
+
+    removals =
+      for {{:provider_instance_id, profile, chain, provider} = key, instance} <-
+            (previous_fleet && previous_fleet.rows) || %{},
+          Map.get(fleet.rows, key) != instance do
+        {{profile, chain, provider, instance}, {previous.generation, []}}
+      end
+
+    :ets.insert(@pending_cleanup_table, removals)
+    removals
+  end
+
+  @spec reconcile(Catalog.snapshot() | nil, Lasso.Fleet.t(), boolean()) :: :ok | {:error, term()}
+  def reconcile(previous, fleet, notify_all?) do
+    previous_fleet = (previous || %{})[:fleet]
     old_profiles = if previous_fleet, do: previous_fleet.profiles, else: %{}
 
     old_pairs =
       for {profile, chains} <- old_profiles, chain <- Map.keys(chains), do: {profile, chain}
-
-    new_pairs =
-      for {profile, chains} <- fleet.profiles, chain <- Map.keys(chains), do: {profile, chain}
 
     old_instances =
       if previous_fleet do
@@ -39,42 +64,10 @@ defmodule Lasso.Fleet.Runtime do
         %{}
       end
 
-    removals =
-      for {{:provider_instance_id, profile, chain, provider} = key, old} <-
-            (previous_fleet && previous_fleet.rows) || %{},
-          Map.get(fleet.rows, key) != old do
-        {{profile, chain, provider}, {old, previous.generation}}
-      end
-
-    pending =
-      if ack == :retired do
-        Enum.map(removals, fn {key, {instance, generation}} ->
-          {key, {instance, generation, []}}
-        end)
-      else
-        removals
-      end
-
-    :ets.insert(@pending_cleanup_table, pending)
-    if removals != [], do: runtime_provider_removal_barrier()
-    drain = if ack == :retired, do: Lasso.Fleet.SendDrain.await(removals, 5_000), else: :ok
-
-    cleanup =
-      pending
-      |> Enum.map(fn {key, work} -> reconcile_provider_cleanup(key, work) end)
-      |> runtime_reconcile_status()
-
-    chains =
-      for {profile, chain} <- old_pairs -- new_pairs do
-        profile
-        |> Lasso.ProfileChainSupervisor.stop_profile_chain(chain)
-        |> track_runtime_reconcile_result(:profile_chain_stop)
-      end
-
     shared = reconcile_shared(Enum.uniq(Enum.map(old_pairs, &elem(&1, 1))), old_instances)
 
     for profile <- Map.keys(Map.merge(old_profiles, fleet.profiles)),
-        ack == :reload or old_profiles[profile] != fleet.profiles[profile] do
+        notify_all? or old_profiles[profile] != fleet.profiles[profile] do
       Phoenix.PubSub.broadcast(
         Lasso.PubSub,
         Lasso.Topics.config_profile_updated(profile),
@@ -82,20 +75,142 @@ defmodule Lasso.Fleet.Runtime do
       )
     end
 
-    runtime_reconcile_status([drain, shared, cleanup | chains])
+    shared
   rescue
-    error ->
-      runtime_reconcile_status([track_runtime_reconcile_result({:error, error}, :publication)])
+    error -> runtime_reconcile_status([{:error, error}])
   catch
-    :exit, reason ->
-      runtime_reconcile_status([track_runtime_reconcile_result({:error, reason}, :publication)])
+    :exit, reason -> runtime_reconcile_status([{:error, reason}])
   end
 
-  @spec rebuild([pos_integer()]) :: :ok | {:error, term()}
-  def rebuild(old_chain_ids) do
-    case Catalog.build_from_config() do
-      :ok -> reconcile_shared(old_chain_ids, %{})
-      {:error, _} = error -> track_runtime_reconcile_result(error, :catalog_rebuild)
+  defp catalog_coherent? do
+    case Catalog.snapshot() do
+      %{table: table, generation: generation} ->
+        Catalog.ready?() and generation == route_generation() and
+          Lasso.RPC.AttemptProjection.routes_ready?(
+            generation,
+            Catalog.routing_control_routes(table)
+          )
+
+      nil ->
+        false
+    end
+  end
+
+  @spec verify_profile_runtime([map()]) :: {:ok, map()} | {:error, term()}
+  def verify_profile_runtime(specs) do
+    with true <- Enum.all?(@runtime_supervisors, &is_pid(Process.whereis(&1))),
+         true <- catalog_coherent?() do
+      runtimes = Map.new(specs, &{&1.profile_id, profile_runtime([&1])})
+
+      # Shared physical workers can appear in many tenant profiles. Attempt each
+      # dependency once per census, including failures, then attribute that same
+      # result to every referencing profile instead of repeating bounded timeouts.
+      repairs =
+        runtimes
+        |> Map.values()
+        |> Enum.flat_map(&runtime_dependencies/1)
+        |> Enum.uniq()
+        |> Map.new(&{&1, repair_runtime_dependency(&1)})
+
+      failures =
+        Map.new(
+          Enum.flat_map(runtimes, fn {id, runtime} ->
+            repaired = Enum.map(runtime_dependencies(runtime), &Map.fetch!(repairs, &1))
+
+            if runtime_reconcile_status(repaired) == :ok and profile_runtime_ready?(runtime),
+              do: [],
+              else: [{id, :profile_runtime_unavailable}]
+          end)
+        )
+
+      if catalog_coherent?(),
+        do: {:ok, failures},
+        else: {:error, :profile_runtime_unavailable}
+    else
+      _ -> {:error, :profile_runtime_unavailable}
+    end
+  end
+
+  defp profile_runtime(specs) do
+    pairs =
+      for spec <- specs, {_alias, chain} <- spec.chains, do: {spec.profile_id, chain.chain_id}
+
+    profile_chains = Enum.uniq(pairs)
+
+    instances =
+      for {profile, chain} <- profile_chains,
+          provider <- Catalog.get_profile_providers(profile, chain),
+          instance <- [provider.instance_id],
+          do: {chain, instance}
+
+    %{
+      profile_chains: profile_chains,
+      chain_ids: pairs |> Enum.map(&elem(&1, 1)) |> Enum.uniq(),
+      instances: Enum.uniq(instances)
+    }
+  end
+
+  defp profile_runtime_ready?(runtime) do
+    Enum.all?(runtime.profile_chains, fn {profile, chain} ->
+      match?({:ok, _}, Catalog.get_routing_plan(Catalog.snapshot(), profile, chain)) and
+        Lasso.ProfileChainSupervisor.running?(profile, chain)
+    end) and
+      Enum.all?(runtime.chain_ids, fn chain ->
+        is_pid(GenServer.whereis(Lasso.Providers.ProbeCoordinator.via_name(chain)))
+      end) and
+      Enum.all?(runtime.instances, fn {_chain, instance} ->
+        is_pid(GenServer.whereis(Lasso.Providers.InstanceSupervisor.via_name(instance)))
+      end)
+  end
+
+  # Runtime-only recovery never retires instances or republishes persistent_term.
+  # A fault outside the warmed profiles is not part of this readiness decision.
+  defp runtime_dependencies(runtime) do
+    Enum.map(runtime.profile_chains, &{:profile_chain, &1}) ++
+      Enum.map(runtime.chain_ids, &{:probe, &1}) ++
+      Enum.map(runtime.instances, fn {_chain, instance} -> {:instance, instance} end)
+  end
+
+  defp repair_runtime_dependency(dependency) do
+    do_repair_runtime_dependency(dependency)
+  rescue
+    _error -> {:error, :profile_runtime_unavailable}
+  catch
+    _kind, _reason -> {:error, :profile_runtime_unavailable}
+  end
+
+  defp do_repair_runtime_dependency({:profile_chain, {profile, chain}}) do
+    if Lasso.ProfileChainSupervisor.running?(profile, chain) do
+      :ok
+    else
+      with {:ok, config} <- get_chain(profile, chain) do
+        Lasso.ProfileChainSupervisor.start_profile_chain(profile, chain, config)
+      end
+    end
+  end
+
+  defp do_repair_runtime_dependency({:instance, instance}) do
+    Reconciler.ensure(instance)
+  end
+
+  defp do_repair_runtime_dependency({:probe, chain}) do
+    ensure_runtime_child(
+      Lasso.Providers.ProbeCoordinator.via_name(chain),
+      Lasso.Providers.ProbeSupervisor,
+      {Lasso.Providers.ProbeCoordinator, chain}
+    )
+  end
+
+  defp ensure_runtime_child(name, supervisor, spec) do
+    if is_pid(GenServer.whereis(name)),
+      do: :ok,
+      else: DynamicSupervisorCall.start_child(supervisor, spec)
+  end
+
+  @spec repair(Lasso.Fleet.t()) :: :ok | {:error, term()}
+  def repair(fleet) do
+    with {:ok, _} <- Reconciler.prepare_chains(fleet, :all) do
+      reconcile_shared(list_chain_ids(), %{})
     end
   end
 
@@ -192,8 +307,6 @@ defmodule Lasso.Fleet.Runtime do
   end
 
   defp reconcile_block_sync_workers(old_instances, old_instance_chain_ids, running_keys) do
-    alias Lasso.Providers.Catalog
-
     new_instances = Catalog.list_all_instance_ids()
     added = new_instances -- old_instances
     retained = new_instances -- added
@@ -263,152 +376,185 @@ defmodule Lasso.Fleet.Runtime do
       reason: inspect(reason)
     )
 
-    if source = Process.whereis(Lasso.Config.ConfigStore),
-      do: send(source, {:runtime_reconcile_needed, operation})
-
     error
   end
 
   def track_runtime_reconcile_result(result, _operation), do: result
 
-  @spec reconcile_profile_channels([{String.t(), pos_integer()}]) :: :ok | {:error, term()}
-  def reconcile_profile_channels(profile_chains) do
-    pairs = MapSet.new(profile_chains)
+  @spec pending_cleanups() :: [cleanup()]
+  def pending_cleanups, do: :ets.tab2list(@pending_cleanup_table)
 
-    @pending_cleanup_table
-    |> :ets.tab2list()
-    |> Enum.flat_map(fn {{profile, chain, _provider} = key, pending} ->
-      if MapSet.member?(pairs, {profile, chain}),
-        do: [reconcile_provider_cleanup(key, pending)],
-        else: []
+  @spec close_attachments([cleanup()], integer()) :: {:ok | {:error, term()}, [cleanup()]}
+  def close_attachments(records, deadline) do
+    {results, closed} =
+      Enum.map_reduce(records, [], fn {{profile, chain, provider, instance}, {generation, _}} =
+                                        record,
+                                      closed ->
+        result =
+          if Catalog.lookup_instance_id(profile, chain, provider) == instance do
+            :ok
+          else
+            InstanceEventBus.broadcast(
+              Lasso.Topics.instance_sub_manager_restarted(chain),
+              {:runtime_provider_removed, profile, provider, instance}
+            )
+
+            close_channels(profile, chain, provider, generation, deadline)
+          end
+
+        case result do
+          :ok -> {:ok, [record | closed]}
+          error -> {track_runtime_reconcile_result(error, :provider_channel_cleanup), closed}
+        end
+      end)
+
+    {runtime_reconcile_status(results), Enum.reverse(closed)}
+  rescue
+    error -> {runtime_reconcile_status([{:error, error}]), []}
+  catch
+    :exit, reason -> {runtime_reconcile_status([{:error, reason}]), []}
+  end
+
+  defp close_channels(profile, chain, provider, generation, deadline) do
+    Enum.reduce_while([:http, :ws], :ok, fn transport, :ok ->
+      case TransportRegistry.close_channel_sync(
+             profile,
+             chain,
+             provider,
+             transport,
+             generation,
+             remaining(deadline)
+           ) do
+        :ok -> {:cont, :ok}
+        error -> {:halt, error}
+      end
     end)
-    |> runtime_reconcile_status()
   end
 
-  @spec reconcile_pending_provider_cleanup() :: :ok | {:error, term()}
-  def reconcile_pending_provider_cleanup do
-    @pending_cleanup_table
-    |> :ets.tab2list()
-    |> Enum.map(fn {key, pending} -> reconcile_provider_cleanup(key, pending) end)
-    |> runtime_reconcile_status()
+  @spec retire_attachments([cleanup()], integer()) :: :ok | {:error, term()}
+  def retire_attachments(records, deadline) do
+    withdrawn =
+      for {{profile, chain, provider, instance} = key, _} <- records,
+          Catalog.lookup_instance_id(profile, chain, provider) != instance,
+          do: key
+
+    with :ok <- SendDrain.await(withdrawn, deadline) do
+      records
+      |> Enum.map(&retire_attachment(&1, deadline))
+      |> Enum.find(:ok, &match?({:error, _}, &1))
+    end
   end
 
-  defp reconcile_provider_cleanup(key, {instance, generation}),
-    do: reconcile_provider_cleanup(key, {instance, generation, []}, :committed)
-
-  defp reconcile_provider_cleanup(key, {_instance, _generation, _keys} = pending),
-    do: reconcile_provider_cleanup(key, pending, :retired)
-
-  defp reconcile_provider_cleanup(
-         {profile, chain, provider} = key,
-         {instance, generation, remembered},
-         ack
+  defp retire_attachment(
+         {{profile, chain, provider, instance} = key, {generation, _}} = record,
+         deadline
        ) do
     result =
       if Catalog.lookup_instance_id(profile, chain, provider) == instance do
         :ok
       else
-        with :ok <- close_attachment(ack, key, instance, generation) do
-          retire_attachment(ack, key, instance, generation, remembered)
+        with {:ok, keys} <- detach(record, deadline) do
+          retire_subscriptions(instance, keys, deadline)
         end
       end
 
-    complete_provider_cleanup(result, key)
+    if result == :ok, do: clear_cleanup(key, generation)
+    result
   end
 
-  defp close_attachment(ack, {profile, chain, provider} = key, instance, generation) do
-    with :ok <- if(ack == :committed, do: notify_removed_provider_alias(key, instance), else: :ok) do
-      ChainSupervisor.remove_provider(profile, chain, provider, instance, generation)
+  defp clear_cleanup(key, generation) do
+    :ets.select_delete(@pending_cleanup_table, [{{key, {generation, :_}}, [], [true]}])
+  end
+
+  defp detach({{profile, chain, provider, instance} = key, {generation, remembered}}, deadline) do
+    case GenServer.whereis(UpstreamSubscriptionPool.via(profile, chain)) do
+      nil ->
+        {:ok, remembered}
+
+      pool ->
+        ref = Process.monitor(pool)
+
+        try do
+          with {:ok, keys} <-
+                 retirement_call(
+                   pool,
+                   {:retire_attachment, provider, instance, ref},
+                   deadline,
+                   []
+                 ),
+               keys = Enum.uniq(remembered ++ keys),
+               true <- remember_subscriptions(key, generation, remembered, keys) do
+            receive do
+              {:attachment_detached, ^ref} -> {:ok, keys}
+              {:DOWN, ^ref, :process, ^pool, _} -> {:ok, keys}
+            after
+              remaining(deadline) -> {:error, :timeout}
+            end
+          else
+            false -> {:error, :retirement_superseded}
+            {:error, _} = error -> error
+          end
+        after
+          send(pool, {:cancel_retirement, ref})
+          Process.demonitor(ref, [:flush])
+        end
     end
   end
 
-  defp retire_attachment(:committed, _key, _instance, _generation, _remembered), do: :ok
-
-  defp retire_attachment(
-         :retired,
-         {profile, chain, provider} = key,
-         instance,
-         generation,
-         remembered
-       ) do
-    pool = UpstreamSubscriptionPool.via(profile, chain)
-
-    with {:ok, keys} <- retirement_call(pool, {:retire_attachment, provider, instance}, []),
-         keys = Enum.uniq(remembered ++ keys),
-         true <- :ets.insert(@pending_cleanup_table, {key, {instance, generation, keys}}),
-         :ok <- await_subscription_detach(pool, provider, instance, 200) do
-      retire_subscriptions(instance, keys)
-    end
+  defp remember_subscriptions(key, generation, remembered, keys) do
+    record = {key, {generation, remembered}}
+    updated = {key, {generation, keys}}
+    :ets.select_replace(@pending_cleanup_table, [{record, [], [{:const, updated}]}]) == 1
   end
 
-  defp await_subscription_detach(pool, provider, instance, remaining) do
-    case retirement_call(pool, {:retiring_attachment, provider, instance}, []) do
-      {:ok, []} ->
-        :ok
-
-      {:ok, _keys} when remaining > 0 ->
-        Process.sleep(10)
-        await_subscription_detach(pool, provider, instance, remaining - 1)
-
-      {:ok, _keys} ->
-        {:error, :subscription_detach_timeout}
-
-      {:error, _} = error ->
-        error
-    end
-  end
-
-  defp retire_subscriptions(instance, keys) do
+  defp retire_subscriptions(instance, keys, deadline) do
     manager = InstanceSubscriptionManager.via(instance)
 
     Enum.reduce_while(keys, :ok, fn key, :ok ->
-      case retirement_call(manager, {:retire_subscription, key}, :ok) do
+      case retirement_call(manager, {:retire_subscription, key, deadline}, deadline, :ok) do
         {:ok, :ok} -> {:cont, :ok}
         {:error, _} = error -> {:halt, error}
       end
     end)
   end
 
-  defp retirement_call(server, request, absent) do
-    case GenServer.call(server, request, 2_500) do
+  defp retirement_call(server, request, deadline, absent) do
+    case GenServer.call(server, request, remaining(deadline)) do
       {:error, _} = error -> error
       result -> {:ok, result}
     end
   catch
     :exit, {:noproc, _} -> {:ok, absent}
+    :exit, {:timeout, _} -> {:error, :timeout}
     :exit, reason -> {:error, {:retirement_unavailable, reason}}
   end
 
-  defp notify_removed_provider_alias({profile_id, chain_id, provider_id}, old_instance_id) do
-    current_instance_id =
-      Lasso.Providers.Catalog.lookup_instance_id(profile_id, chain_id, provider_id)
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 0)
 
-    case {get_provider(profile_id, chain_id, provider_id), current_instance_id} do
-      {{:error, :not_found}, nil} ->
-        broadcast_removed_provider_alias(profile_id, chain_id, provider_id, old_instance_id)
+  @spec stop_withdrawn_chains(integer()) :: :ok | {:error, term()}
+  def stop_withdrawn_chains(deadline) do
+    protected =
+      MapSet.new(pending_cleanups(), fn {{profile, chain, _, _}, _} -> {profile, chain} end)
 
-      {{:ok, _provider}, instance_id} when is_binary(instance_id) ->
-        if instance_id == old_instance_id do
-          :ok
-        else
-          broadcast_removed_provider_alias(profile_id, chain_id, provider_id, old_instance_id)
-        end
-
-      _ ->
-        {:error, {:provider_alias_publication_pending, profile_id, chain_id, provider_id}}
+    with {:ok, children} <-
+           DynamicSupervisorCall.children(Lasso.ProfileChainSupervisor, remaining(deadline)) do
+      for {_, pid, _, _} <- children,
+          is_pid(pid),
+          {:chain_supervisor, profile, chain} <- Registry.keys(Lasso.Registry, pid),
+          not MapSet.member?(protected, {profile, chain}),
+          get_chain(profile, chain) == {:error, :not_found} do
+        DynamicSupervisorCall.terminate_child(
+          Lasso.ProfileChainSupervisor,
+          pid,
+          remaining(deadline)
+        )
+      end
+      |> runtime_reconcile_status()
     end
   end
 
-  defp broadcast_removed_provider_alias(profile_id, chain_id, provider_id, instance_id) do
-    InstanceEventBus.broadcast(
-      Lasso.Topics.instance_sub_manager_restarted(chain_id),
-      {:runtime_provider_removed, profile_id, provider_id, instance_id}
-    )
-
-    :ok
-  end
-
-  defp runtime_provider_removal_barrier do
+  @spec runtime_provider_removal_barrier() :: :ok
+  def runtime_provider_removal_barrier do
     case Application.get_env(:lasso, :runtime_provider_removal_barrier) do
       {observer, ref} when is_pid(observer) and is_reference(ref) ->
         send(observer, {:runtime_provider_removal_published, self(), ref})
@@ -420,15 +566,6 @@ defmodule Lasso.Fleet.Runtime do
       _ ->
         :ok
     end
-  end
-
-  defp complete_provider_cleanup(:ok, key) do
-    :ets.delete(@pending_cleanup_table, key)
-    :ok
-  end
-
-  defp complete_provider_cleanup({:error, _reason} = error, _key) do
-    track_runtime_reconcile_result(error, :provider_channel_cleanup)
   end
 
   defp bounded_reconcile(items, operation) do

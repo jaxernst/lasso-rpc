@@ -175,12 +175,16 @@ defmodule Lasso.Supervisor do
       # Profile-scoped chain supervisor for (profile, chain) pairs
       Lasso.ProfileChainSupervisor,
 
-      # Stable owners retain ETS snapshots across ConfigStore/Catalog restarts.
-      Lasso.Providers.Catalog.Owner,
+      # Retain the committed routing tables when control workers stop.
       Lasso.Config.ConfigStore.Owner,
-
-      # Start configuration store for centralized config caching
-      {Lasso.Config.ConfigStore, get_config_store_opts()},
+      {Lasso.Fleet.ControlSupervisor,
+       {Lasso.Fleet.Publisher.Supervisor, [Lasso.Providers.Catalog.Owner]}},
+      {Lasso.Fleet.ControlSupervisor,
+       {Lasso.Fleet.Source.Supervisor,
+        [
+          {Task.Supervisor, name: Lasso.Fleet.Source.Tasks},
+          {Lasso.Config.ConfigStore, get_config_store_opts()}
+        ]}},
 
       # Supervised bootstrap loads profiles and starts shared infrastructure.
       Lasso.Boot.InfrastructureStarter,

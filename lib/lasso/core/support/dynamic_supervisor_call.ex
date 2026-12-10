@@ -18,9 +18,9 @@ defmodule Lasso.Core.Support.DynamicSupervisorCall do
   @call_timeout_ms 2_000
 
   @doc "Lists running children with a bound suitable for reconciliation."
-  @spec children(supervisor()) :: {:ok, [tuple()]} | {:error, call_error()}
-  def children(supervisor) do
-    {:ok, GenServer.call(supervisor, :which_children, @call_timeout_ms)}
+  @spec children(supervisor(), timeout()) :: {:ok, [tuple()]} | {:error, call_error()}
+  def children(supervisor, timeout \\ @call_timeout_ms) do
+    {:ok, GenServer.call(supervisor, :which_children, timeout)}
   catch
     :exit, reason -> {:error, {:supervisor_exit, reason}}
   end
@@ -31,12 +31,12 @@ defmodule Lasso.Core.Support.DynamicSupervisorCall do
     bounded_call(fn -> DynamicSupervisor.start_child(supervisor, child_spec) end)
   end
 
-  @spec terminate_child(supervisor(), pid()) :: :ok | {:error, term()}
-  def terminate_child(supervisor, pid) when is_pid(pid) do
-    bounded_call(fn -> DynamicSupervisor.terminate_child(supervisor, pid) end)
+  @spec terminate_child(supervisor(), pid(), timeout()) :: :ok | {:error, term()}
+  def terminate_child(supervisor, pid, timeout \\ @call_timeout_ms) when is_pid(pid) do
+    bounded_call(fn -> DynamicSupervisor.terminate_child(supervisor, pid) end, timeout)
   end
 
-  defp bounded_call(operation) do
+  defp bounded_call(operation, timeout \\ @call_timeout_ms) do
     caller = self()
     token = make_ref()
 
@@ -60,7 +60,7 @@ defmodule Lasso.Core.Support.DynamicSupervisorCall do
       {:DOWN, ^monitor, :process, ^pid, reason} ->
         {:error, {:supervisor_exit, reason}}
     after
-      @call_timeout_ms ->
+      timeout ->
         Process.demonitor(monitor, [:flush])
         Process.exit(pid, :kill)
 

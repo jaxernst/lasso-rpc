@@ -235,10 +235,10 @@ defmodule Lasso.RPC.TransportRegistry do
   end
 
   defp reusable_after_pending_cleanup?(profile, chain_id, provider_id, channel) do
-    key = {profile, chain_id, provider_id}
+    key = {profile, chain_id, provider_id, channel.instance_id}
 
     case :ets.lookup(:lasso_runtime_provider_cleanup, key) do
-      [{^key, {_instance_id, removal_generation}}] ->
+      [{^key, {removal_generation, _subscriptions}}] ->
         channel.route_generation > removal_generation
 
       [] ->
@@ -418,10 +418,24 @@ defmodule Lasso.RPC.TransportRegistry do
           :ok | {:error, {:channel_close_exit, term()}}
   def close_channel_sync(profile, chain_id, provider_id, transport, max_generation)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
+    close_channel_sync(profile, chain_id, provider_id, transport, max_generation, 2_000)
+  end
+
+  @doc false
+  @spec close_channel_sync(
+          profile,
+          chain_id,
+          provider_id,
+          transport,
+          non_neg_integer() | :infinity,
+          timeout()
+        ) ::
+          :ok | {:error, {:channel_close_exit, term()}}
+  def close_channel_sync(profile, chain_id, provider_id, transport, max_generation, timeout) do
     GenServer.call(
       via_name(profile, chain_id),
       {:close_channel, provider_id, transport, max_generation},
-      2_000
+      timeout
     )
   catch
     :exit, {:noproc, _} -> :ok

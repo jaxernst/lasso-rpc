@@ -20,8 +20,8 @@ defmodule Lasso.Fleet.ConfigView do
       slug: spec.slug,
       name: spec.name,
       logo: Map.get(spec, :logo),
-      rps_limit: spec.rps_limit,
-      burst_limit: spec.burst_limit,
+      rps_limit: Map.get(spec, :rps_limit),
+      burst_limit: Map.get(spec, :burst_limit),
       unlisted: Map.get(spec, :unlisted, false)
     }
 

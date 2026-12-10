@@ -15,7 +15,7 @@ defmodule Lasso.Fleet.Source do
   @callback start_link(keyword()) :: GenServer.on_start()
 
   @spec push(snapshot(), non_neg_integer()) :: :ok | {:error, term()}
-  def push(snapshot, timeout \\ 5_000) when is_integer(timeout) and timeout >= 0 do
+  def push(snapshot, timeout \\ 10_000) when is_integer(timeout) and timeout >= 0 do
     Publisher.push(snapshot, timeout)
   catch
     :exit, {:timeout, _} -> {:error, :timeout}

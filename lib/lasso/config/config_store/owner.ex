@@ -12,10 +12,13 @@ defmodule Lasso.Config.ConfigStore.Owner do
   end
 
   @impl true
-  def init(state), do: {:ok, state, {:continue, :notify_config_store}}
+  def init(state) do
+    Lasso.Providers.RestartCounter.init_table()
+    {:ok, state, {:continue, :notify_publisher}}
+  end
 
   @impl true
-  def handle_continue(:notify_config_store, state) do
+  def handle_continue(:notify_publisher, state) do
     if pid = Process.whereis(Lasso.Providers.Catalog.Owner) do
       send(pid, :config_view_owner_ready)
     end

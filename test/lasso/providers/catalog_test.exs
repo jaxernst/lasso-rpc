@@ -44,8 +44,8 @@ defmodule Lasso.Providers.CatalogTest do
     instance_id = Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider")
     assert is_binary(instance_id)
     owner = Process.whereis(Catalog.Owner)
-    :ok = Supervisor.terminate_child(Lasso.Supervisor, Catalog.Owner)
-    {:ok, _restarted} = Supervisor.restart_child(Lasso.Supervisor, Catalog.Owner)
+    :ok = Supervisor.terminate_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
+    {:ok, _restarted} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
 
     recovered =
       Enum.reduce_while(1..100, false, fn _, _ ->
@@ -73,11 +73,11 @@ defmodule Lasso.Providers.CatalogTest do
     snapshot = Catalog.snapshot()
     original_barrier = Application.get_env(:lasso, :catalog_publication_barrier)
     ref = make_ref()
-    :ok = Supervisor.terminate_child(Lasso.Supervisor, Catalog.Owner)
+    :ok = Supervisor.terminate_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
     Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
 
     try do
-      {:ok, owner} = Supervisor.restart_child(Lasso.Supervisor, Catalog.Owner)
+      {:ok, owner} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
       assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate, _}, 1_000
 
       [unpublished] =
@@ -91,10 +91,12 @@ defmodule Lasso.Providers.CatalogTest do
       :sys.get_state(owner)
       assert :ets.info(unpublished, :size) == :undefined
       assert Catalog.snapshot().table == snapshot.table
+      assert Catalog.snapshot().config_table == snapshot.config_table
 
       recovered =
         Enum.reduce_while(1..200, false, fn _, _ ->
-          if is_binary(Catalog.lookup_instance_id(@profile_a, @chain_id, "retry-provider")) do
+          if Catalog.snapshot().table != snapshot.table and
+               is_binary(Catalog.lookup_instance_id(@profile_a, @chain_id, "retry-provider")) do
             {:halt, true}
           else
             Process.sleep(10)
@@ -103,6 +105,7 @@ defmodule Lasso.Providers.CatalogTest do
         end)
 
       assert recovered
+      assert Catalog.snapshot().config_table == snapshot.config_table
       assert Process.whereis(Catalog.Owner) == owner
     after
       Application.put_env(:lasso, :catalog_publication_barrier, original_barrier)

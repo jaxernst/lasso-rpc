@@ -334,13 +334,10 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     original_state = :sys.get_state(ConfigStore)
     on_exit(fn -> TestHelper.restore_config_store_backend(original_state) end)
 
-    completed_timer = Process.send_after(ConfigStore, :retry_runtime_reconcile, 30_000)
-    Process.cancel_timer(completed_timer)
-    stale_snapshot = %{original_state | runtime_reconcile_timer: completed_timer}
+    pending = Lasso.Fleet.Publisher.recovery_pending?()
+    restored = TestHelper.restore_config_store_backend(original_state)
 
-    restored = TestHelper.restore_config_store_backend(stale_snapshot)
-
-    refute restored.runtime_reconcile_timer == completed_timer
+    assert Lasso.Fleet.Publisher.recovery_pending?() == pending
     assert restored.backend_module == original_state.backend_module
   end
 
