@@ -877,6 +877,11 @@ defmodule Lasso.RPC.TransportRegistry do
   @doc "Returns the configured learning identity for a route without opening its channel."
   @spec learning_subject_for(binary(), pos_integer(), :http | :ws, map()) ::
           Lasso.RPC.Learning.Subject.t() | nil
+  def learning_subject_for(profile, chain_id, transport, %{
+        learning_subjects: {profile, chain_id, subjects}
+      }),
+      do: Map.get(subjects, transport)
+
   def learning_subject_for(profile, chain_id, transport, config) do
     scope = if sharing_mode(config) == :isolated, do: {:profile, profile}, else: :curated
 

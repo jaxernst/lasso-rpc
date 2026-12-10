@@ -185,12 +185,19 @@ defmodule Lasso.RPC.Selection do
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
     case capture_selection_snapshot(profile, chain_id, method, opts) do
       {:ok, _, _} = capture ->
-        select_channel_candidates_from_phase(
-          capture,
-          method,
-          opts,
-          capture_phase(capture, method, opts)
-        )
+        case Keyword.get(opts, :strategy, :load_balanced) do
+          strategy when strategy in [:priority, :load_balanced] ->
+            {:ok, snapshot, plan} = capture
+            CandidateCursor.new(snapshot, plan, method, opts)
+
+          _strategy ->
+            select_channel_candidates_from_phase(
+              capture,
+              method,
+              opts,
+              capture_phase(capture, method, opts)
+            )
+        end
 
       {:unavailable, _} = failure ->
         failure

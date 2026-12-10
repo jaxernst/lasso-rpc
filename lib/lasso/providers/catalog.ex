@@ -36,7 +36,7 @@ defmodule Lasso.Providers.Catalog do
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ObservationConfig}
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
-  alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
+  alias Lasso.RPC.{BoundedIdentifier, RoutingPlan, TransportRegistry}
 
   @persistent_term_key :lasso_catalog_active
 
@@ -549,6 +549,16 @@ defmodule Lasso.Providers.Catalog do
             name: provider.name || provider.provider_id
           })
 
+        transports = available_transports(config)
+
+        subjects =
+          Map.new(transports, fn transport ->
+            {transport,
+             TransportRegistry.learning_subject_for(profile, chain_id, transport, config)}
+          end)
+
+        config = Map.put(config, :learning_subjects, {profile, chain_id, subjects})
+
         %{
           id: provider.provider_id,
           instance_id: provider.instance_id,
@@ -560,7 +570,7 @@ defmodule Lasso.Providers.Catalog do
           subscribe_new_heads: provider.subscribe_new_heads,
           observes_heads?: provider.observes_heads?,
           head_freshness_ms: route_head_freshness_ms(chain_config),
-          transports: available_transports(config)
+          transports: transports
         }
       end)
 

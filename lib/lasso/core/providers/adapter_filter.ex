@@ -112,13 +112,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
     caps = lookup_capabilities(channel)
 
     try do
-      scope = ProviderKnowledge.capability_scope(channel, caps, method)
-
-      case ProviderKnowledge.method_refusal(scope, method) do
-        {:ok, %{value: true, source: :declared}} -> :declared
-        {:ok, %{value: true}} -> :observed
-        _ -> nil
-      end
+      ProviderKnowledge.capability_method_refusal(caps, method)
     rescue
       error ->
         Logger.error("Capabilities crash in supports_method?: #{id}, #{Exception.message(error)}")

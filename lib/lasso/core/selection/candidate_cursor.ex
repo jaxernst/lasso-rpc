@@ -545,7 +545,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       ReplayProbe.read {:learned_refusal, ReplayProbe.route(channel)} do
         provider &&
           Effects.method_refused?(
-            {provider, channel.transport},
+            provider,
+            channel,
             cursor.plan,
             cursor.method,
             cursor.effect_context

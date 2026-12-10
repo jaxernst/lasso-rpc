@@ -180,6 +180,19 @@ defmodule Lasso.RPC.ProviderKnowledge do
 
   def retained_method_refusals(_scope), do: []
 
+  @doc "Whether a declaration or an active probe observation refuses the method."
+  @spec capability_method_refusal(map() | nil, String.t()) :: :declared | :observed | nil
+  def capability_method_refusal(capabilities, method) do
+    category = MethodKind.method_category(method)
+    declared = if is_map(capabilities), do: capabilities, else: %{}
+
+    cond do
+      refuses_method?(declared, method, category) -> :declared
+      refuses_method?(CapabilityObservation.active(declared), method, category) -> :observed
+      true -> nil
+    end
+  end
+
   @spec method_refusal(map(), binary()) :: {:ok, map()} | :unknown
   def method_refusal(scope, method), do: read_hint(scope, :method_refusal, method)
 
@@ -317,8 +330,18 @@ defmodule Lasso.RPC.ProviderKnowledge do
   defp read_hint(scope, kind, dimension) do
     declared = get_in(scope, [:declared, kind, dimension])
     probe = get_in(scope, [:probe, kind, dimension])
-    learner = Map.get(scope, :learner) || Map.get(hint_learners(), kind)
 
+    hint =
+      tagged(declared, :declared, kind, dimension) ||
+        preferred_hint(probe, scope, kind, dimension)
+
+    if hint, do: {:ok, hint}, else: :unknown
+  end
+
+  defp preferred_hint(probe, %{allow_learned?: false}, kind, dimension),
+    do: tagged(probe, :observed_by_probe, kind, dimension)
+
+  defp preferred_hint(probe, scope, kind, dimension) do
     learning_dimension =
       if kind == :method_refusal and is_binary(dimension),
         do: BoundedIdentifier.encode(dimension),
@@ -332,20 +355,17 @@ defmodule Lasso.RPC.ProviderKnowledge do
         _ -> learning_dimension
       end
 
-    key = {Map.get(scope, :subject), Map.get(scope, :partition, :client), key_dimension}
-    learned = allowed_learning?(scope, kind, learning_dimension)
-
-    first_hint([
-      fn -> tagged(declared, :declared, kind, dimension) end,
-      fn ->
-        hint = if learned, do: learned_hint(learner, key, kind, learning_dimension, scope)
-
-        case hint do
-          %{source: :local} -> hint
-          _ -> tagged(probe, :observed_by_probe, kind, dimension) || hint
-        end
+    hint =
+      if allowed_learning?(scope, kind, learning_dimension) do
+        learner = Map.get(scope, :learner) || Map.get(hint_learners(), kind)
+        key = {Map.get(scope, :subject), Map.get(scope, :partition, :client), key_dimension}
+        learned_hint(learner, key, kind, learning_dimension, scope)
       end
-    ])
+
+    case hint do
+      %{source: :local} -> hint
+      _ -> tagged(probe, :observed_by_probe, kind, dimension) || hint
+    end
   end
 
   defp allowed_learning?(scope, kind, dimension) do
@@ -369,14 +389,17 @@ defmodule Lasso.RPC.ProviderKnowledge do
   end
 
   defp capability_hints(capabilities, limits, method, category) do
-    methods = Map.get(capabilities, :unsupported_methods) || []
-    categories = Map.get(capabilities, :unsupported_categories) || []
-
     %{
       method_refusal:
-        if(method in methods or category in categories, do: %{method => true}, else: %{}),
+        if(refuses_method?(capabilities, method, category), do: %{method => true}, else: %{}),
       span_limit: limit_hint(limits, :max_block_range, :logs)
     }
+  end
+
+  defp refuses_method?(capabilities, method, category) do
+    methods = Map.get(capabilities, :unsupported_methods) || []
+    categories = Map.get(capabilities, :unsupported_categories) || []
+    method in methods or category in categories
   end
 
   defp limit_hint(limits, key, dimension) do
@@ -421,11 +444,4 @@ defmodule Lasso.RPC.ProviderKnowledge do
 
   defp tagged(value, source, kind, dimension),
     do: %{kind: kind, dimension: dimension, value: value, source: source}
-
-  defp first_hint(readers) do
-    case Enum.find_value(readers, & &1.()) do
-      nil -> :unknown
-      hint -> {:ok, hint}
-    end
-  end
 end

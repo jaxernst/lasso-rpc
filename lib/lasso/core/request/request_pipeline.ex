@@ -1091,18 +1091,32 @@ defmodule Lasso.RPC.RequestPipeline do
   # dispatch from that phase, including a delayed retry, evaluates the same
   # reference. A head-policy acquisition selects and dispatches a rewritten head
   # request rather than the client's selector, so it records no client facts.
+  defp capture_cursor_decisions(
+         %CandidateCursor{learning_decision: decision, shadow_proposals: []} = cursor,
+         ctx
+       )
+       when decision in [nil, []],
+       do: {cursor, capture_request_facts(ctx, cursor)}
+
   defp capture_cursor_decisions(cursor, ctx) do
     {decisions, cursor} = CandidateCursor.take_learning_decisions(cursor)
     {proposals, cursor} = CandidateCursor.take_shadow_proposals(cursor)
-    ctx = ShadowAgreement.prepare(ctx, %{shadow_proposals: proposals})
+
+    ctx =
+      ctx
+      |> ShadowAgreement.prepare(%{shadow_proposals: proposals})
+      |> capture_request_facts(cursor)
 
     {cursor,
-     %{
-       ctx
-       | learning_decision: retain_learning_decision(ctx.learning_decision, decisions),
-         request_facts: if(is_nil(ctx.head_policy), do: CandidateCursor.request_facts(cursor))
-     }}
+     %{ctx | learning_decision: retain_learning_decision(ctx.learning_decision, decisions)}}
   end
+
+  defp capture_request_facts(%{head_policy: nil} = ctx, cursor) do
+    facts = CandidateCursor.request_facts(cursor)
+    if ctx.request_facts == facts, do: ctx, else: %{ctx | request_facts: facts}
+  end
+
+  defp capture_request_facts(ctx, _cursor), do: ctx
 
   defp track_materialized_candidate(ctx, channel) do
     label = "#{channel.provider_id}:#{channel.transport}"
