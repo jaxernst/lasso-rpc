@@ -42,7 +42,7 @@ defmodule SelectorReplay do
 
   alias Lasso.RPC.{RoutingPlan, SelectionFilters}
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Selection.{CandidateCursor, ReplayProbe}
+  alias Lasso.RPC.Selection.{CandidateCursor, Ranking, ReplayProbe}
   alias LassoCore.Rank
 
   defmodule Current do
@@ -229,54 +229,29 @@ defmodule SelectorReplay do
   defp step(_event, acc, _selector, _context), do: acc
 
   defp rank(phase, ranks, selector, context) do
-    {precedence, strategy} = Enum.split_with(ranks, fn {rule, _} -> rule == :precedence end)
+    {knowledge, strategy} = Enum.split_with(ranks, &match?({:precedence, _}, &1))
 
-    ordered =
+    rank = fn ->
       case strategy do
-        [{rule, arguments}] ->
-          ranked = selector.rank(rule, arguments, context) |> resolve_ranked_aliases(phase)
-          plan = struct(RoutingPlan, route: route(phase.listed))
-          RoutingPlan.route_first(plan, ranked, &elem(&1, 0))
+        [{rule, arguments}] -> {selector.rank(rule, arguments, context), nil}
+        [] -> {phase.before_effects, nil}
+      end
+    end
 
-        [] ->
-          # Selection bypasses the ranker for zero or one eligible candidate.
-          phase.before_effects
+    aliases =
+      if phase.ranked_cursor do
+        Map.new(phase.before_effects, fn {_, transport, instance} = item ->
+          {{instance, transport}, item}
+        end)
       end
 
-    case precedence do
-      [{:precedence, [entries]}] ->
-        inputs = Map.new(entries, fn {item, class, learned?} -> {item, {class, learned?}} end)
+    plan = struct(RoutingPlan, route: phase.listed && %{providers: phase.listed})
 
-        {ordered, deferred, _} =
-          Rank.precedence(
-            Enum.map(ordered, fn item ->
-              {class, learned?} = Map.fetch!(inputs, item)
-              {item, class, learned?}
-            end)
-          )
+    {_, order, nil} =
+      Ranking.prepare(plan, rank, aliases, &ReplayProbe.recorded_knowledge(knowledge, &1, &2))
 
-        {ordered, MapSet.new(deferred, fn {_, transport, instance} -> {instance, transport} end)}
-
-      [] ->
-        {ordered, MapSet.new()}
-    end
+    order
   end
-
-  # The ranked constructor resolves aliases by physical instance and transport before
-  # applying the route's provider preference.
-  defp resolve_ranked_aliases(ordered, %{ranked_cursor: true, before_effects: descriptors}) do
-    aliases =
-      Map.new(descriptors, fn {_, transport, instance} = item -> {{instance, transport}, item} end)
-
-    Enum.map(ordered, fn {_, transport, instance} ->
-      Map.fetch!(aliases, {instance, transport})
-    end)
-  end
-
-  defp resolve_ranked_aliases(ordered, _phase), do: ordered
-
-  defp route(nil), do: nil
-  defp route(providers), do: %{providers: providers}
 
   defp cursor(phase, ordered, deferred, method) do
     descriptors =

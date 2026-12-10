@@ -23,7 +23,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   alias Lasso.RPC.ProviderKnowledge.{Decision, Effects}
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RoutingEvidence.Workload
-  alias Lasso.RPC.Selection.{HeadSuitability, SiblingLast}
+  alias Lasso.RPC.Selection.{HeadSuitability, Ranking, SiblingLast}
   alias Lasso.RPC.Strategies.LoadBalanced
 
   # Each availability tier scans its ordinary routes before the routes deferred
@@ -105,9 +105,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
           RoutingPlan.t(),
           String.t(),
           keyword(),
-          [
-            {map(), :http | :ws}
-          ],
+          (-> {list(), Channel.t() | nil}),
+          map(),
           SelectionFilters.t(),
           HeadSnapshot.t() | :unavailable
         ) :: t()
@@ -116,31 +115,31 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         %RoutingPlan{} = plan,
         method,
         opts,
-        ranked_candidates,
+        rank,
+        aliases,
         %SelectionFilters{} = filters,
         head_snapshot
       )
-      when is_list(ranked_candidates) and
-             (is_struct(head_snapshot, HeadSnapshot) or head_snapshot == :unavailable) do
-    descriptors =
-      plan
-      |> RoutingPlan.route_first(ranked_candidates, fn {candidate, _transport} -> candidate.id end)
-      |> Enum.map(fn {candidate, transport} -> {:ranked, candidate, transport} end)
-
+      when is_struct(head_snapshot, HeadSnapshot) or head_snapshot == :unavailable do
     limit = Keyword.get(opts, :limit, 1000)
 
-    candidate_labels =
-      descriptors
-      |> Enum.take(max(limit, 0))
-      |> Enum.map(&descriptor_label(plan.profile, &1))
+    {descriptors, {candidate_labels, effect_context, {ordered, deferred_routes, decisions}},
+     hedge} =
+      Ranking.prepare(plan, rank, aliases, fn preferred, precedence ->
+        labels =
+          preferred
+          |> Enum.take(max(limit, 0))
+          |> Enum.map(&descriptor_label(plan.profile, &1))
 
-    effect_context = effect_context(opts, method, plan, filters)
+        context = effect_context(opts, method, plan, filters)
 
-    {ordered, deferred_routes, decisions} =
-      Effects.order_with_decision(descriptors, plan, method, effect_context)
+        {labels, context,
+         Effects.order_with_decision(preferred, plan, method, context, precedence)}
+      end)
 
     cursor = %__MODULE__{
       snapshot: snapshot,
+      hedge: hedge,
       plan: plan,
       method: method,
       filters: filters,
@@ -181,20 +180,23 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         workload_key: Workload.for_request(Keyword.get(opts, :request_origin, :client), method)
       )
 
-    descriptors =
-      if MethodConstraints.disallowed?(method) do
-        []
-      else
-        build_descriptors(plan, strategy, transport, filters, learned_scope)
-      end
+    rank = fn ->
+      descriptors =
+        if MethodConstraints.disallowed?(method),
+          do: [],
+          else: order_descriptors(plan, strategy, transport, filters, learned_scope)
+
+      {descriptors, nil}
+    end
+
+    {descriptors, {effect_context, {ordered, deferred_routes, decisions}}, nil} =
+      Ranking.prepare(plan, rank, nil, fn preferred, precedence ->
+        context = effect_context(opts, method, plan, filters)
+        {context, Effects.order_with_decision(preferred, plan, method, context, precedence)}
+      end)
 
     request_facts = filters.request_facts
-
     limit = Keyword.get(opts, :limit, 1000)
-    effect_context = effect_context(opts, method, plan, filters)
-
-    {ordered, deferred_routes, decisions} =
-      Effects.order_with_decision(descriptors, plan, method, effect_context)
 
     cursor = %__MODULE__{
       plan: plan,
@@ -814,12 +816,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     queues = Map.fetch!(cursor, field)
     queue = :queue.in(channel, Map.fetch!(queues, key))
     Map.put(cursor, field, Map.put(queues, key, queue))
-  end
-
-  # A route's listed providers lead in the order written; the strategy orders the rest.
-  defp build_descriptors(plan, strategy, transport, filters, learned_scope) do
-    descriptors = order_descriptors(plan, strategy, transport, filters, learned_scope)
-    RoutingPlan.route_first(plan, descriptors, fn {provider, _transport} -> provider.id end)
   end
 
   defp order_descriptors(plan, strategy, transport, filters, learned_scope) do

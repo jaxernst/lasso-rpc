@@ -78,11 +78,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   follow; the returned set names them so they can wait behind the rest of their
   availability tier. Shadow-mode effects never change the order.
   """
-  @spec order_with_decision(list(), term(), binary(), map()) ::
+  @spec order_with_decision(list(), term(), binary(), map(), (list() -> tuple())) ::
           {list(), MapSet.t(HeadSuitability.route()), [map()]}
-  def order_with_decision([], _plan, _method, _context), do: {[], MapSet.new(), []}
+  def order_with_decision([], _plan, _method, _context, _precedence), do: {[], MapSet.new(), []}
 
-  def order_with_decision(descriptors, plan, method, context) do
+  def order_with_decision(descriptors, plan, method, context, precedence) do
     historical_mode = mode(:historical_depth, plan.profile)
     head = Map.get(context, :head_suitability)
 
@@ -123,7 +123,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         {descriptor, class, is_map(learned?)}
       end)
 
-    {applied, deferred, head_only} = ReplayProbe.rank(:precedence, [entries])
+    ReplayProbe.note({:rank, :precedence, ReplayProbe.rank_inputs(:precedence, [entries])})
+    {applied, deferred, head_only} = precedence.(entries)
 
     deferred = for descriptor <- deferred, into: MapSet.new(), do: Decision.route(descriptor)
     order = %{baseline: descriptors, applied: applied}

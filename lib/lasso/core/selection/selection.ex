@@ -262,13 +262,16 @@ defmodule Lasso.RPC.Selection do
         {_transport, workload_key, filters, head_snapshot} = routing_inputs(plan, method, opts)
         opts = Keyword.put(opts, :head_suitability, filters.head_suitability)
 
-        {ranked, hedge} =
-          ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters)
-
-        cursor =
-          CandidateCursor.new_ranked(snapshot, plan, method, opts, ranked, filters, head_snapshot)
-
-        %{cursor | hedge: hedge}
+        ranked_cursor(
+          snapshot,
+          plan,
+          method,
+          opts,
+          strategy_mod,
+          workload_key,
+          filters,
+          head_snapshot
+        )
 
       {:unavailable, _} = failure ->
         failure
@@ -319,7 +322,16 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters) do
+  defp ranked_cursor(
+         snapshot,
+         plan,
+         method,
+         opts,
+         strategy_mod,
+         workload_key,
+         filters,
+         head_snapshot
+       ) do
     candidates = candidates_from_inputs(plan, filters, :deferred_gates)
 
     entries =
@@ -329,10 +341,10 @@ defmodule Lasso.RPC.Selection do
 
     entries_by_key =
       Map.new(entries, fn {channel, candidate, transport} ->
-        {{channel.instance_id, transport}, {candidate, transport}}
+        {{channel.instance_id, transport}, {:ranked, candidate, transport}}
       end)
 
-    {ranked, hedge} =
+    rank = fn ->
       entries
       |> Enum.map(&elem(&1, 0))
       |> filter_capable_channels(method)
@@ -345,20 +357,18 @@ defmodule Lasso.RPC.Selection do
         workload_key,
         strategy_mod
       )
+    end
 
-    entry = &Map.fetch!(entries_by_key, {&1.instance_id, &1.transport})
-
-    hedge =
-      case hedge do
-        %Channel{} ->
-          {candidate, transport} = entry.(hedge)
-          {:ranked, candidate, transport}
-
-        none ->
-          none
-      end
-
-    {Enum.map(ranked, entry), hedge}
+    CandidateCursor.new_ranked(
+      snapshot,
+      plan,
+      method,
+      opts,
+      rank,
+      entries_by_key,
+      filters,
+      head_snapshot
+    )
   end
 
   defp ranking_channel(plan, candidate, transport) do

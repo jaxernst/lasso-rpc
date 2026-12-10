@@ -228,6 +228,21 @@ defmodule Lasso.RPC.Selection.ReplayProbe do
   def rank_inputs(_function, [items]), do: [entries(items)]
   defp entries(items), do: Enum.map(items, fn {item, a, b} -> {route(item), a, b} end)
 
+  def recorded_knowledge([], descriptors, _precedence), do: {descriptors, MapSet.new()}
+
+  def recorded_knowledge([{:precedence, [entries]}], descriptors, precedence) do
+    facts = Map.new(entries, fn {route, class, learned?} -> {route, {class, learned?}} end)
+
+    entries =
+      Enum.map(descriptors, fn route ->
+        {class, learned?} = Map.fetch!(facts, route)
+        {route, class, learned?}
+      end)
+
+    {ordered, deferred, _head_only} = precedence.(entries)
+    {ordered, MapSet.new(deferred, fn {_, transport, instance} -> {instance, transport} end)}
+  end
+
   def initialization(cursor, strategy, before_effects) do
     filters = cursor.filters
     plan = cursor.plan
