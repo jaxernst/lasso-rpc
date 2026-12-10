@@ -12,76 +12,73 @@ defmodule LassoCore.Outcome do
           optional(atom()) => term()
         }
 
+  @defaults [
+    origin: :client,
+    op_id: nil,
+    batch_position: nil,
+    method: nil,
+    chain_id: nil,
+    ingress_transport: nil,
+    ending: :local_error,
+    served_provider: nil,
+    attempts: nil,
+    retries: nil,
+    estimated_cu: nil,
+    requested_profile: nil,
+    effective_profile: nil,
+    fallback_depth: nil,
+    fallback_reason: nil,
+    dispatch_certainty: nil,
+    elapsed_us: nil
+  ]
+
   @doc false
   @spec request(map()) :: t()
-  def request(input) do
-    {kind, provider, code, category, exhausted?} =
-      provenance(
-        Map.get(input, :selected_response),
-        Map.get(input, :served_provider),
-        Map.get(input, :final_error)
-      )
-
-    origin = Map.get(input, :origin, :client)
+  def request(%{
+        facts:
+          %{origin: origin, ending: ending, served_provider: selected, estimated_cu: estimate} =
+            facts,
+        selected_response: response,
+        final_error: error
+      }) do
+    {kind, provider, code, category, exhausted?} = provenance(response, selected, error)
 
     %{
-      v: 1,
-      scope: Map.get(input, :scope, :request),
-      origin: origin,
-      op_id: Map.get(input, :op_id),
-      batch_position: Map.get(input, :batch_position),
-      item_count: nil,
-      method: Map.get(input, :method),
-      chain_id: Map.get(input, :chain_id),
-      ingress_transport: Map.get(input, :ingress_transport),
-      http_status: Map.get(input, :http_status),
-      ending: classify_ending(Map.get(input, :ending, :local_error), code, category),
-      upstream_kind: kind,
-      served_provider: provider,
-      error_code: code,
-      error_category: category,
-      capability_exhaustion: exhausted?,
-      billable?: origin == :client and kind == :success and code == nil,
-      attempts: Map.get(input, :attempts),
-      retries: Map.get(input, :retries),
-      estimated_cu: estimated_cu(Map.get(input, :estimated_cu)),
-      requested_profile: Map.get(input, :requested_profile),
-      effective_profile: Map.get(input, :effective_profile),
-      fallback_depth: Map.get(input, :fallback_depth),
-      fallback_reason: Map.get(input, :fallback_reason),
-      dispatch_certainty: Map.get(input, :dispatch_certainty),
-      elapsed_us: Map.get(input, :elapsed_us),
-      execution_safety: Map.get(input, :execution_safety),
-      classified_by: Map.get(input, :classified_by),
-      route: Map.get(input, :route),
-      service_profile: Map.get(input, :service_profile),
-      head_policy: Map.get(input, :head_policy),
-      learning_decision: Map.get(input, :learning_decision),
-      strategy: Map.get(input, :strategy),
-      transport: Map.get(input, :transport),
-      candidate_providers: Map.get(input, :candidate_providers),
-      selected_provider: Map.get(input, :selected_provider),
-      executed_channel: Map.get(input, :executed_channel),
-      attempted_channels: Map.get(input, :attempted_channels),
-      budget_refusals: Map.get(input, :budget_refusals),
-      selection_latency_ms: Map.get(input, :selection_latency_ms),
-      upstream_latency_ms: Map.get(input, :upstream_latency_ms),
-      end_to_end_latency_ms: Map.get(input, :end_to_end_latency_ms),
-      lasso_overhead_ms: Map.get(input, :lasso_overhead_ms),
-      circuit_breaker_state: Map.get(input, :circuit_breaker_state)
+      facts
+      | ending: classify_ending(ending, code, category),
+        served_provider: provider,
+        estimated_cu: estimated_cu(estimate)
     }
+    |> Map.put(:v, 1)
+    |> Map.put(:scope, :request)
+    |> Map.put(:item_count, nil)
+    |> Map.put(:http_status, nil)
+    |> Map.put(:upstream_kind, kind)
+    |> Map.put(:error_code, code)
+    |> Map.put(:error_category, category)
+    |> Map.put(:capability_exhaustion, exhausted?)
+    |> Map.put(:billable?, origin == :client and kind == :success and code == nil)
+  end
+
+  def request(%{facts: facts} = input) do
+    request(%{
+      facts: :lists.foldl(&default/2, facts, @defaults),
+      selected_response: nil,
+      final_error: Map.get(input, :final_error)
+    })
+  end
+
+  defp default({key, value}, facts) do
+    if Map.has_key?(facts, key), do: facts, else: Map.put(facts, key, value)
   end
 
   @doc false
   @spec envelope(binary() | nil, integer(), integer() | nil, atom() | nil) :: t()
   def envelope(op_id, status, code, category) do
-    request(%{
-      scope: :envelope,
-      op_id: op_id,
-      ingress_transport: :http,
-      http_status: status,
-      final_error: {code, category, nil}
-    })
+    %{facts: %{op_id: op_id, ingress_transport: :http}, final_error: {code, category, nil}}
+    |> request()
+    |> Map.put(:scope, :envelope)
+    |> Map.put(:http_status, status)
   end
 
   defp estimated_cu(value) when is_integer(value) and value >= 0, do: value

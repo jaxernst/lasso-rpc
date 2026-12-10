@@ -20,23 +20,24 @@ defmodule Lasso.RPC.RequestOutcome do
 
   @spec finish(:ok | :error, term(), RequestContext.t(), map()) :: Outcome.t()
   def finish(status, value, ctx, observation \\ %{}) do
-    Outcome.request(
+    facts =
       facts(
         ctx,
-        value,
         Map.get_lazy(observation, :ending, fn -> ending(status, ctx) end),
-        observation[:elapsed_us]
+        Map.get(observation, :elapsed_us)
       )
-    )
+
+    Outcome.request(%{
+      facts: facts,
+      selected_response: ctx.public_response_attempt,
+      final_error: error_fields(value, facts.attempts, facts.attempted_channels)
+    })
   end
 
   @spec local(atom(), term(), map()) :: Outcome.t()
   def local(ending, error, attrs) do
-    attrs
-    |> Map.put_new(:attempts, 0)
-    |> Map.put(:ending, ending)
-    |> Map.put(:final_error, error_fields(error, 0, []))
-    |> Outcome.request()
+    facts = attrs |> Map.put_new(:attempts, 0) |> Map.put(:ending, ending)
+    Outcome.request(%{facts: facts, final_error: error_fields(error, 0, [])})
   end
 
   defp ending(_status, %{public_response_attempt: %{kind: :success}}), do: :upstream_success
@@ -60,7 +61,7 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp capability_exhaustion?(_count, _ledger), do: false
 
-  defp facts(ctx, value, ending, elapsed_us) do
+  defp facts(ctx, ending, elapsed_us) do
     {{safety, source}, attempts, refusals, retries} =
       case RequestContext.execution_safety(ctx) do
         nil ->
@@ -83,9 +84,7 @@ defmodule Lasso.RPC.RequestOutcome do
       estimated_cu: ctx.opts && ctx.opts.estimated_cu,
       attempts: count,
       ending: ending,
-      selected_response: ctx.public_response_attempt,
       served_provider: ctx.executed_channel && ctx.executed_channel.provider_id,
-      final_error: error_fields(value, count, attempts),
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),
