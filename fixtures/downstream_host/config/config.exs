@@ -3,7 +3,6 @@ import Config
 config :logger, level: :warning
 
 config :lasso,
-  standalone_web: false,
   node_id: "downstream-host",
   http_pool: [size: 256, count: 1],
   backend_config: [

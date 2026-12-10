@@ -23,8 +23,9 @@ Add `{:lasso, path: "../lasso-rpc"}` to the host's Mix dependencies and add
 `:lasso` to the host's `included_applications`. In the host's application
 callback, start Lasso's dependencies with
 `Application.ensure_all_started(Application.spec(:lasso, :applications))`.
-Start `Lasso.Supervisor` before the host's endpoint in its supervision tree.
-Configure `:lasso` in the host with `standalone_web: false`, a `node_id`, an `http_pool: [size: 256, count: 1]`
+Including `:lasso` lets the host start `Lasso.Supervisor` in its own tree
+before its endpoint, bypassing the standalone application callback.
+Configure `:lasso` with a `node_id`, an `http_pool: [size: 256, count: 1]`
 (or values sized for the host), and a `backend_config` pointing
 `Lasso.Config.Backend.File` at a `profiles_dir` that contains a `public`
 profile. Lasso starts its own `Lasso.PubSub`. Use one engine per BEAM node.
@@ -36,9 +37,9 @@ Require `LassoWeb.RPCIngress` in a Phoenix router and call `http_routes()`
 on it to mount HTTP and batch under `/rpc`. Import `Phoenix.Controller.accepts/2`
 in the router. In the endpoint, require the same module and call
 `websocket_routes()` to mount `/ws/rpc`. The host endpoint runs
-`Plug.RequestId`, `LassoWeb.Plugs.RequestTimingPlug` and
-`LassoWeb.Plugs.RequestByteBudget` with the JSON parser and
-`Lasso.JSON.Decoder` before routing HTTP requests. Set the endpoint's JSON
+`Plug.RequestId` and `LassoWeb.Plugs.PrepareRequest` before routing HTTP
+requests. Pass the endpoint's parser options, such as `parsers: [:json]` and
+`pass: ["*/*"]`, to `PrepareRequest`. Set the endpoint's JSON
 error renderer to `LassoWeb.ErrorJSON`.
 
 The [downstream fixture](../fixtures/downstream_host) shows the host config,

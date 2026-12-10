@@ -5,7 +5,21 @@ defmodule Lasso.Application do
   require Logger
 
   @impl true
-  def start(_type, _args), do: Lasso.Supervisor.start_link([])
+  def start(_type, _args) do
+    children = [
+      Lasso.Supervisor,
+      LassoWeb.Dashboard.TrafficCounters,
+      Lasso.VMMetricsCollector,
+      {Registry, keys: :unique, name: Lasso.Dashboard.StreamRegistry},
+      {DynamicSupervisor, name: Lasso.Dashboard.StreamSupervisor, strategy: :one_for_one},
+      LassoWeb.Dashboard.MetricsStore,
+      LassoWeb.Endpoint,
+      # Start after the endpoint so the drainer stops before it.
+      {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000}
+    ]
+
+    Supervisor.start_link(children, strategy: :rest_for_one)
+  end
 
   @impl true
   def prep_stop(state) do

@@ -44,15 +44,7 @@ defmodule LassoWeb.Endpoint do
   plug(Plug.RequestId)
 
   # Capture request start time for accurate E2E latency measurement
-  plug(LassoWeb.Plugs.RequestTimingPlug)
-
-  # plug(Plug.Telemetry, event_prefix: [:phoenix, :endpoint])
-
-  plug(LassoWeb.Plugs.RequestByteBudget,
-    parsers: [:urlencoded, :multipart, :json],
-    pass: ["*/*"],
-    json_decoder: Lasso.JSON.Decoder
-  )
+  plug(LassoWeb.Plugs.PrepareRequest, parsers: [:urlencoded, :multipart, :json], pass: ["*/*"])
 
   # JSON parse error handling is now handled by LassoWeb.ErrorJSON
   # which returns proper JSON-RPC error responses instead of HTML error pages.

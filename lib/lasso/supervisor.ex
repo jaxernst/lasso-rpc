@@ -1,8 +1,5 @@
 defmodule Lasso.Supervisor do
-  @moduledoc """
-  Supervises one Lasso engine per node. Set `:lasso, :standalone_web`
-  to `false` to leave the endpoint and dashboard to the host application.
-  """
+  @moduledoc "Supervises one Lasso routing engine per node."
 
   use Supervisor
 
@@ -72,7 +69,7 @@ defmodule Lasso.Supervisor do
 
     Lasso.Core.Streaming.Ingress.create_tables!()
 
-    Supervisor.init(publication_storage_children() ++ engine_children() ++ web_children(),
+    Supervisor.init(publication_storage_children() ++ engine_children(),
       strategy: :one_for_one
     )
   end
@@ -188,34 +185,6 @@ defmodule Lasso.Supervisor do
       Lasso.BlockPublication.Supervisor,
       Lasso.RPC.HeadRecovery
     ]
-  end
-
-  defp web_children do
-    if Application.get_env(:lasso, :standalone_web, true) do
-      [
-        LassoWeb.Dashboard.TrafficCounters,
-        # Start centralized VM metrics collector for dashboard
-        Lasso.VMMetricsCollector,
-
-        # Registry for dashboard event stream lookup
-        {Registry, keys: :unique, name: Lasso.Dashboard.StreamRegistry},
-
-        # DynamicSupervisor for per-profile event stream processes
-        {DynamicSupervisor, name: Lasso.Dashboard.StreamSupervisor, strategy: :one_for_one},
-
-        # Metrics store for cached cluster-wide metrics
-        LassoWeb.Dashboard.MetricsStore,
-
-        # Start Phoenix endpoint
-        LassoWeb.Endpoint,
-
-        # Drain in-flight HTTP requests on shutdown (SIGTERM during deploys).
-        # Must be AFTER the endpoint so it starts after and stops before it.
-        {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000}
-      ]
-    else
-      []
-    end
   end
 
   defp publication_storage_children do

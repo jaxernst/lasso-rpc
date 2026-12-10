@@ -5,13 +5,7 @@ defmodule DownstreamHost.Endpoint do
   LassoWeb.RPCIngress.websocket_routes()
 
   plug(Plug.RequestId)
-  plug(LassoWeb.Plugs.RequestTimingPlug)
-
-  plug(LassoWeb.Plugs.RequestByteBudget,
-    parsers: [:json],
-    pass: ["*/*"],
-    json_decoder: Lasso.JSON.Decoder
-  )
+  plug(LassoWeb.Plugs.PrepareRequest, parsers: [:json], pass: ["*/*"])
 
   plug(DownstreamHost.Router)
 end
