@@ -75,13 +75,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   end
 
   @impl true
-  def observe(%__MODULE__{} = state, %Evidence{} = evidence) do
+  def observe(%__MODULE__{} = state, %Evidence{} = evidence, now_ms) do
     cond do
       evidence.epoch < state.epoch ->
         state
 
       evidence.epoch > state.epoch ->
-        observe(%{init(state.key) | epoch: evidence.epoch}, evidence)
+        observe(%{init(state.key) | epoch: evidence.epoch}, evidence, now_ms)
 
       true ->
         observe_current(state, evidence)
@@ -156,20 +156,25 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   end
 
   @impl true
-  def merge(%__MODULE__{epoch: left_epoch} = left, %__MODULE__{
-        epoch: right_epoch
-      })
+  def merge(
+        %__MODULE__{epoch: left_epoch} = left,
+        %__MODULE__{
+          epoch: right_epoch
+        },
+        _now_ms
+      )
       when left_epoch > right_epoch,
       do: left
 
   def merge(
         %__MODULE__{epoch: left_epoch},
-        %__MODULE__{epoch: right_epoch} = right
+        %__MODULE__{epoch: right_epoch} = right,
+        _now_ms
       )
       when left_epoch < right_epoch,
       do: right
 
-  def merge(%__MODULE__{key: {_, _, :quota} = key} = left, %__MODULE__{key: key} = right) do
+  def merge(%__MODULE__{key: {_, _, :quota} = key} = left, %__MODULE__{key: key} = right, _now_ms) do
     %{
       left
       | samples: retain_quota(MapSet.union(left.samples, right.samples)),
@@ -177,7 +182,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
     }
   end
 
-  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right, _now_ms) do
     %{
       left
       | refusals: DecayedCounter.merge(left.refusals, right.refusals),
@@ -188,11 +193,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   end
 
   @impl true
-  def hints(%__MODULE__{key: {_, _, :quota}} = state, {:quota_exhaustion, :quota}) do
+  def hints(%__MODULE__{key: {_, _, :quota}} = state, {:quota_exhaustion, :quota}, now_ms) do
     failures = Enum.filter(state.samples, &(elem(&1, 1) == :refusal))
 
-    if length(failures) == 2 and state.observed_at_ms <= System.system_time(:millisecond) and
-         System.system_time(:millisecond) - state.observed_at_ms < :timer.hours(24) do
+    if length(failures) == 2 and state.observed_at_ms <= now_ms and
+         now_ms - state.observed_at_ms < :timer.hours(24) do
       [
         %{
           kind: :quota_exhaustion,
@@ -209,13 +214,16 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
     end
   end
 
-  def hints(%__MODULE__{refusals: %DecayedCounter{mass: mass}}, {:method_refusal, _})
+  def hints(%__MODULE__{refusals: %DecayedCounter{mass: mass}}, {:method_refusal, _}, _now_ms)
       when mass == 0.0,
       do: []
 
-  def hints(%__MODULE__{key: {_subject, _partition, method}} = state, {:method_refusal, method})
+  def hints(
+        %__MODULE__{key: {_subject, _partition, method}} = state,
+        {:method_refusal, method},
+        now_ms
+      )
       when is_binary(method) do
-    now_ms = System.system_time(:millisecond)
     refusals = DecayedCounter.value(state.refusals, max(now_ms, state.refusals.as_of_ms))
     successes = DecayedCounter.value(state.successes, max(now_ms, state.successes.as_of_ms))
     denominator = refusals + successes
@@ -263,26 +271,25 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
     end
   end
 
-  def hints(_, _), do: []
+  def hints(_, _, _), do: []
 
   @impl true
-  def publication(%__MODULE__{key: {_, _, :quota}} = state) do
-    deferral = hints(state, {:quota_exhaustion, :quota}) != []
+  def publication(%__MODULE__{key: {_, _, :quota}} = state, now_ms) do
+    deferral = hints(state, {:quota_exhaustion, :quota}, now_ms) != []
     {{state.samples, deferral}, if(deferral, do: :timer.minutes(30))}
   end
 
-  def publication(%__MODULE__{key: {_, _, method}} = state) do
+  def publication(%__MODULE__{key: {_, _, method}} = state, now_ms) do
     recovery = Enum.any?(state.samples, &(elem(&1, 1) == :success))
-    deferral = hints(state, {:method_refusal, method}) != []
+    deferral = hints(state, {:method_refusal, method}, now_ms) != []
     {{recovery, deferral}, if(deferral, do: :timer.minutes(30))}
   end
 
   @doc "Fresh answered/refused evidence, including facts below the deferral threshold."
-  @spec fact(t()) :: map() | nil
-  def fact(%__MODULE__{key: {_, _, :quota}}), do: nil
+  @spec fact(t(), non_neg_integer()) :: map() | nil
+  def fact(%__MODULE__{key: {_, _, :quota}}, _now_ms), do: nil
 
-  def fact(%__MODULE__{key: {_subject, _partition, method}} = state) do
-    now_ms = System.system_time(:millisecond)
+  def fact(%__MODULE__{key: {_subject, _partition, method}} = state, now_ms) do
     samples = fresh_samples(state.samples, now_ms)
 
     if MapSet.size(samples) > 0 do
@@ -295,7 +302,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
         },
         observed_at_ms: state.observed_at_ms,
         expires_at_ms: state.observed_at_ms + @half_life_ms,
-        deferral?: hints(state, {:method_refusal, method}) != []
+        deferral?: hints(state, {:method_refusal, method}, now_ms) != []
       }
     end
   end
@@ -314,20 +321,23 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
   end
 
   @impl true
-  def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
+  def decode(payload, now_ms)
+      when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
     case :erlang.binary_to_term(payload, [:safe]) do
       {@quota_version, %__MODULE__{key: {subject, partition, :quota}} = state}
       when is_binary(subject) and partition == :client ->
-        if valid_state?(state) and valid_quota?(state), do: {:ok, state}, else: {:error, :invalid}
+        if valid_state?(state, now_ms) and valid_quota?(state),
+          do: {:ok, state},
+          else: {:error, :invalid}
 
       {@version, %__MODULE__{key: {subject, partition, method}} = state}
       when is_binary(subject) and is_atom(partition) ->
-        if BoundedIdentifier.valid?(method) and valid_state?(state),
+        if BoundedIdentifier.valid?(method) and valid_state?(state, now_ms),
           do: {:ok, state},
           else: {:error, :invalid}
 
       {1, %__MODULE__{key: {_subject, _partition, method}} = state} when method in @methods ->
-        if valid_state?(state), do: {:ok, state}, else: {:error, :invalid}
+        if valid_state?(state, now_ms), do: {:ok, state}, else: {:error, :invalid}
 
       {1, %__MODULE__{}} ->
         {:error, {:unsupported_version, 1}}
@@ -339,7 +349,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
     _ -> {:error, :invalid}
   end
 
-  def decode(_), do: {:error, :invalid}
+  def decode(_, _), do: {:error, :invalid}
 
   defp quota_kind(%Evidence{
          outcome: :application_error,
@@ -376,19 +386,22 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
 
   # Keep serialized struct tags from bypassing the serving-state contract. Counter
   # masses are bounded well below floating-point overflow even after writer merges.
-  defp valid_state?(%__MODULE__{
-         key: {subject, partition, dimension},
-         epoch: epoch,
-         observed_at_ms: observed,
-         refusals: refusals,
-         successes: successes,
-         samples: %MapSet{} = samples
-       }) do
+  defp valid_state?(
+         %__MODULE__{
+           key: {subject, partition, dimension},
+           epoch: epoch,
+           observed_at_ms: observed,
+           refusals: refusals,
+           successes: successes,
+           samples: %MapSet{} = samples
+         },
+         now_ms
+       ) do
     is_binary(subject) and byte_size(subject) in 1..128 and
       partition in Workload.partitions() and is_integer(epoch) and epoch >= 0 and
-      is_integer(observed) and observed >= 0 and observed <= System.system_time(:millisecond) and
-      DecayedCounter.valid?(refusals, @half_life_ms) and
-      DecayedCounter.valid?(successes, @half_life_ms) and
+      is_integer(observed) and observed >= 0 and observed <= now_ms and
+      DecayedCounter.valid?(refusals, @half_life_ms, now_ms) and
+      DecayedCounter.valid?(successes, @half_life_ms, now_ms) and
       MapSet.size(samples) in 1..@sample_limit and
       Enum.all?(samples, fn
         {at, kind, nonce}
@@ -400,11 +413,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
           false
       end) and
       (dimension == :quota or
-         (refusals.as_of_ms <= System.system_time(:millisecond) and
-            successes.as_of_ms <= System.system_time(:millisecond)))
+         (refusals.as_of_ms <= now_ms and
+            successes.as_of_ms <= now_ms))
   end
 
-  defp valid_state?(_), do: false
+  defp valid_state?(_, _), do: false
 
   defp valid_quota?(state),
     do: MapSet.size(state.samples) <= 3 and retain_quota(state.samples) == state.samples

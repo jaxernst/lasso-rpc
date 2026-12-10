@@ -218,7 +218,7 @@ defmodule Lasso.RPC.ProviderKnowledge.State do
         loss(:checkpoint_fenced)
 
       true ->
-        ReadModel.apply(evidence)
+        ReadModel.apply_at(evidence, System.system_time(:millisecond))
         update_entry(key, &%{&1 | version: fresh_version()})
     end
 

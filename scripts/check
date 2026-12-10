@@ -4,8 +4,9 @@ cd "$(dirname "$0")/.."
 
 usage="Usage: scripts/check [--full]
   Runs format, test compile, the lasso_core cycle check, credo, the lasso_core
-  tests and the request-cost check. --full adds the dev compile, Dialyzer, the
-  full suite, the tagged suites, the harness and the distribution tests."
+  tests, the closed-loop learning gate and the request-cost check. --full adds
+  the dev compile, Dialyzer, the full suite, the tagged suites, the harness and
+  the distribution tests."
 
 full=false
 case "${1:-}" in
@@ -23,7 +24,7 @@ if [[ "$cycles" == *lib/lasso_core/* ]]; then
   exit 1
 fi
 mix credo --strict
-mix test test/lasso_core
+mix test test/lasso_core test/lasso/core/provider_knowledge
 scripts/request-cost --check
 
 if "$full"; then
