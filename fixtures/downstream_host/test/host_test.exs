@@ -36,6 +36,36 @@ defmodule DownstreamHostTest do
     end
   end
 
+  test "the host's HTTP endpoint hands off one Outcome" do
+    owner = self()
+    previous = Application.fetch_env(:lasso, :outcome_callback)
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
+
+    on_exit(fn ->
+      case previous do
+        {:ok, callback} -> Application.put_env(:lasso, :outcome_callback, callback)
+        :error -> Application.delete_env(:lasso, :outcome_callback)
+      end
+    end)
+
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    request = %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: "host-outcome"}
+
+    assert post(port, "/rpc/fixture", request) ==
+             %{"jsonrpc" => "2.0", "result" => "0x2a", "id" => "host-outcome"}
+
+    assert_receive {:outcome,
+                    %{
+                      scope: :request,
+                      ingress_transport: :http,
+                      method: "eth_blockNumber",
+                      upstream_kind: :success,
+                      billable?: true
+                    }}
+
+    refute_receive {:outcome, _}
+  end
+
   defp post(port, path, body) do
     assert {:ok, %Finch.Response{status: 200, body: response}} =
              Finch.build(

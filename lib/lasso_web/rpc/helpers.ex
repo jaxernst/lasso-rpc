@@ -46,6 +46,23 @@ defmodule LassoWeb.RPC.Helpers do
   end
 
   @doc false
+  @spec reject_http_envelope(Plug.Conn.t(), pos_integer(), integer() | nil, atom()) :: :ok
+  def reject_http_envelope(
+        %Plug.Conn{method: "POST", request_path: "/rpc/" <> _} = conn,
+        status,
+        code,
+        category
+      ) do
+    if RequestOutcome.configured?() do
+      RequestOutcome.publish(Outcome.envelope(http_op_id(conn), status, code, category))
+    else
+      :ok
+    end
+  end
+
+  def reject_http_envelope(_conn, _status, _code, _category), do: :ok
+
+  @doc false
   @spec http_op_id(Plug.Conn.t()) :: binary() | nil
   def http_op_id(%Plug.Conn{assigns: %{outcome_op_id: id}}), do: id
 
