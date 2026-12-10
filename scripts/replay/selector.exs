@@ -29,13 +29,13 @@ defmodule SelectorReplay do
   A candidate module implements `rank(rule, arguments, context)`, returning route IDs
   in rank order. Route IDs are `{provider_id, transport, instance_id}`. Rules and
   arguments match the pure LassoCore.Rank calls. Context contains method, family, chain,
-  block_age, strategy, and the earlier successful current-block means by route.
+  block age and strategy.
   Optionally pass a .exs file defining the module before the module name.
 
   The recorder never opens extra channels. The comparison preserves the live runner's
-  operation sequence. A different order uses same-operation observations first,
-  then the earliest applicable observation from the phase, then an available-route
-  assumption. The report counts records that needed an assumed channel lookup.
+  operation sequence. At the first missing input in a recorded operation, the
+  alternative's remaining cursor operations are unknown. The report counts these
+  requests separately from observed prefix changes.
   Recorded steering and exclusion actions are held fixed. A replay is a comparison of
   route order and cursor decisions, with no simulated RPC responses or latency claims.
   """
@@ -92,15 +92,13 @@ defmodule SelectorReplay do
 
     failures =
       Enum.map(paths, fn path ->
-        {stats, _means} =
+        stats =
           path
           |> File.stream!()
           |> Stream.map(fn line ->
             line |> String.trim_trailing() |> Base.decode64!() |> :erlang.binary_to_term([:safe])
           end)
-          |> Enum.reduce({%{}, %{}}, fn record, {stats, means} ->
-            analyze(record, selector, stats, means)
-          end)
+          |> Enum.reduce(%{}, &analyze(&1, selector, &2))
 
         report(path, stats)
         get(stats, :baseline_mismatch)
@@ -109,17 +107,12 @@ defmodule SelectorReplay do
     if Enum.any?(failures, &(&1 > 0)), do: System.halt(1)
   end
 
-  defp analyze(
-         %{version: 1, strategy: strategy, method: method, events: events},
-         selector,
-         stats,
-         means
-       ) do
+  defp analyze(%{version: 1, strategy: strategy, method: method, events: events}, selector, stats) do
     stats = bump(stats, :requests)
 
     cond do
       {:path, :eager} in events ->
-        {bump(stats, :eager), means}
+        bump(stats, :eager)
 
       Enum.any?(events, &match?({:initial, _}, &1)) ->
         context = %{method: method, family: Workload.family(method)}
@@ -129,16 +122,15 @@ defmodule SelectorReplay do
           ranks: [],
           phases: [],
           popped: false,
-          assumed: false,
-          baseline_mismatch: false,
-          observations: observations(events)
+          unknown: false,
+          baseline_mismatch: false
         }
 
         {result, stats} =
           Enum.reduce(
             events,
             {result, bump(stats, :replayed)},
-            &step(&1, &2, selector, context, means)
+            &step(&1, &2, selector, context)
           )
 
         stats =
@@ -146,44 +138,32 @@ defmodule SelectorReplay do
           |> maybe_bump(:first, Enum.any?(result.phases, & &1.first))
           |> maybe_bump(:order, Enum.any?(result.phases, & &1.order))
           |> maybe_bump(:popped, result.popped)
-          |> maybe_bump(:assumed, result.assumed)
+          |> maybe_bump(:unknown, result.unknown)
           |> maybe_bump(:baseline_mismatch, result.baseline_mismatch)
           |> breakdown(:strategy, strategy, result.phases)
           |> breakdown(:family, context.family, result.phases)
 
-        stats =
-          result.phases
-          |> Enum.group_by(& &1.block_age)
-          |> Enum.reduce(stats, fn {age, phases}, acc ->
-            breakdown(acc, :block_age, age, phases)
-          end)
-
-        {stats, add_samples(means, events, context.family)}
+        result.phases
+        |> Enum.group_by(& &1.block_age)
+        |> Enum.reduce(stats, fn {age, phases}, acc ->
+          breakdown(acc, :block_age, age, phases)
+        end)
 
       true ->
-        {bump(stats, :no_cursor), means}
+        bump(stats, :no_cursor)
     end
   end
 
-  defp step({:rank, rule, arguments}, {result, stats}, _selector, _context, _means),
+  defp step({:rank, rule, arguments}, {result, stats}, _selector, _context),
     do: {%{result | ranks: [{rule, arguments} | result.ranks]}, stats}
 
-  defp step({:initial, phase}, {result, stats}, selector, context, means) do
+  defp step({:initial, phase}, {result, stats}, selector, context) do
     method = Map.get(phase, :method, context.method)
 
     context =
       context
       |> Map.merge(Map.take(phase, [:chain, :strategy, :block_age]))
       |> Map.merge(%{method: method, family: Workload.family(method)})
-
-    prior = Map.get(means, {phase.chain, context.family}, %{})
-
-    context =
-      Map.put(
-        context,
-        :current_block_means,
-        Map.new(prior, fn {route, {sum, n}} -> {route, sum / n} end)
-      )
 
     old = phase.ranked
     {baseline, deferred} = rank(phase, result.ranks, Current, context)
@@ -219,18 +199,20 @@ defmodule SelectorReplay do
   end
 
   defp step(
-         {:operation, name, phase, from, to, args, inputs, expected},
+         {:operation, name, _phase, from, to, args, inputs, expected},
          {result, stats},
          _selector,
-         _context,
-         _means
+         _context
        ) do
     {baseline, alternative} = Map.fetch!(result.states, from)
-    {baseline, baseline_mismatch, _} = operation(baseline, name, args, inputs, expected, nil)
-    available = Map.fetch!(result.observations, phase)
+    {baseline, baseline_status} = operation(baseline, name, args, inputs, expected, :exact)
 
-    {alternative, mismatch, assumed} =
-      operation(alternative, name, args, inputs, expected, available)
+    {alternative, status} =
+      if result.unknown do
+        {alternative, :unknown}
+      else
+        operation(alternative, name, args, inputs, expected, :alternative)
+      end
 
     popped = match?({:ok, _}, expected) or expected in [:done, :stale, :unavailable]
     states = if to, do: Map.put(result.states, to, {baseline, alternative}), else: result.states
@@ -238,24 +220,13 @@ defmodule SelectorReplay do
     {%{
        result
        | states: states,
-         baseline_mismatch: result.baseline_mismatch or baseline_mismatch,
-         popped: result.popped or (popped and mismatch),
-         assumed: result.assumed or assumed
+         baseline_mismatch: result.baseline_mismatch or baseline_status != :same,
+         popped: result.popped or (popped and status == :changed),
+         unknown: result.unknown or status == :unknown
      }, stats}
   end
 
-  defp step(_event, acc, _selector, _context, _means), do: acc
-
-  defp observations(events) do
-    Enum.reduce(events, %{}, fn
-      {:operation, _, phase, _, _, _, inputs, _}, phases ->
-        current = Map.new(Enum.reverse(inputs))
-        Map.update(phases, phase, current, &Map.merge(current, &1))
-
-      _event, phases ->
-        phases
-    end)
-  end
+  defp step(_event, acc, _selector, _context), do: acc
 
   defp rank(phase, ranks, selector, context) do
     {precedence, strategy} = Enum.split_with(ranks, fn {rule, _} -> rule == :precedence end)
@@ -327,20 +298,16 @@ defmodule SelectorReplay do
     )
   end
 
-  defp operation(cursor, name, args, inputs, expected, available) do
-    # The tape contains only cursor inputs. It has no channels that can dispatch.
-    case ReplayProbe.offline(inputs, available, fn ->
+  defp operation(cursor, name, args, inputs, expected, mode) do
+    case ReplayProbe.offline(inputs, mode, fn ->
            apply(CandidateCursor, name, [cursor | args])
          end) do
-      {:ok, result, remaining, assumptions} ->
-        outcome = ReplayProbe.outcome(result)
-        mismatch = outcome != expected or (is_nil(available) and remaining != [])
+      {:ok, result, remaining} ->
+        same? = ReplayProbe.outcome(result) == expected and (mode != :exact or remaining == [])
+        {remaining_cursor(result, cursor), if(same?, do: :same, else: :changed)}
 
-        {remaining_cursor(result, cursor), mismatch,
-         Enum.any?(assumptions, &match?({:channel, _, _}, &1))}
-
-      {:unreached, _key} ->
-        {cursor, true, false}
+      :unknown ->
+        {cursor, :unknown}
     end
   end
 
@@ -348,28 +315,6 @@ defmodule SelectorReplay do
   defp remaining_cursor({terminal, next}, _prior) when terminal in [:done, :stale], do: next
   defp remaining_cursor(%CandidateCursor{} = next, _prior), do: next
   defp remaining_cursor(_result, prior), do: prior
-
-  defp add_samples(means, events, family) do
-    phase =
-      Enum.find_value(Enum.reverse(events), fn
-        {:initial, phase} -> phase
-        _ -> nil
-      end)
-
-    if phase.block_age in [:latest, :current] do
-      Enum.reduce(events, means, fn
-        {:success, route, ms}, acc when is_number(ms) and ms > 0 ->
-          Map.update(acc, {phase.chain, family}, %{route => {ms, 1}}, fn routes ->
-            Map.update(routes, route, {ms, 1}, fn {sum, count} -> {sum + ms, count + 1} end)
-          end)
-
-        _, acc ->
-          acc
-      end)
-    else
-      means
-    end
-  end
 
   defp breakdown(stats, dimension, value, phases) do
     stats
@@ -399,8 +344,8 @@ defmodule SelectorReplay do
     Records replayed: #{replayed}
     First choice changed: #{share(get(stats, :first), replayed)}
     Full order changed: #{share(get(stats, :order), replayed)}
-    Reached prefix changed: #{share(get(stats, :popped), replayed)}
-    Unobserved channel assumed available: #{share(get(stats, :assumed), replayed)}
+    Observed prefix changed: #{share(get(stats, :popped), replayed)}
+    Reached prefix unknown: #{share(get(stats, :unknown), replayed)}
     Current-selector determinism mismatches: #{get(stats, :baseline_mismatch)}
     """)
 

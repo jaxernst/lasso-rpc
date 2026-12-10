@@ -180,70 +180,38 @@ defmodule Lasso.RPC.Selection.ReplayProbe do
 
         result
 
-      {[{^key, value} | rest], nil, []} ->
-        Process.put({__MODULE__, :offline}, {rest, nil, []})
+      {:exact, [{^key, value} | rest]} ->
+        Process.put({__MODULE__, :offline}, {:exact, rest})
         value
 
-      {_inputs, nil, _assumed} ->
-        throw({:unreached, key})
-
-      {inputs, available, assumed} ->
+      {:alternative, inputs} ->
         case List.keytake(inputs, key, 0) do
           {{^key, value}, rest} ->
-            Process.put({__MODULE__, :offline}, {rest, available, assumed})
+            Process.put({__MODULE__, :offline}, {:alternative, rest})
             value
 
           nil ->
-            fallback(key, inputs, available, assumed)
+            throw(:unobserved)
         end
+
+      {:exact, _inputs} ->
+        throw(:unobserved)
     end
   end
 
-  defp fallback(key, inputs, available, assumed) do
-    case Map.fetch(available, key) do
-      {:ok, value} ->
-        value
-
-      :error ->
-        Process.put({__MODULE__, :offline}, {inputs, available, [key | assumed]})
-        assume(key)
-    end
-  end
-
-  def offline(inputs, available, run) do
-    previous = Process.put({__MODULE__, :offline}, {inputs, available, []})
+  def offline(inputs, mode, run) do
+    previous = Process.put({__MODULE__, :offline}, {mode, inputs})
 
     try do
       result = run.()
-      {remaining, _, assumed} = Process.get({__MODULE__, :offline})
-      {:ok, result, remaining, assumed}
+      {^mode, remaining} = Process.get({__MODULE__, :offline})
+      {:ok, result, remaining}
     catch
-      {:unreached, key} -> {:unreached, key}
+      :unobserved -> :unknown
     after
       restore({__MODULE__, :offline}, previous)
     end
   end
-
-  # A different rank can reach a route the live walk never assessed.
-  # Evaluate it as available while retaining every actual observation in the tape.
-  defp assume({:channel, _, {id, transport, instance}}),
-    do: {:ok, %{provider_id: id, transport: transport, instance_id: instance}}
-
-  defp assume({:candidate, {id, transport, instance}}),
-    do: %{
-      id: id,
-      instance_id: instance,
-      circuit_state: %{transport => :closed},
-      rate_limited: %{transport => false}
-    }
-
-  defp assume({:gate, _}), do: {:closed, false}
-  defp assume({:half_open_tier, _}), do: 2
-  defp assume(:catalog_current), do: true
-  defp assume({:learned_refusal, _}), do: false
-  defp assume({:adapter_refusal, _}), do: nil
-  defp assume({:vendor, _}), do: nil
-  defp assume({:head_class, _}), do: 0
 
   defp restore(key, nil), do: Process.delete(key)
   defp restore(key, value), do: Process.put(key, value)
