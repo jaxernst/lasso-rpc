@@ -11,6 +11,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   alias Lasso.RPC.{
     AttemptProjection,
+    BoundedIdentifier,
     Channel,
     ExecutionEnvelope,
     HistoryFrom,
@@ -379,6 +380,23 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
+  @doc "Removes dispatched provider and transport pairs from a freshly built cursor."
+  @spec exclude_dispatched_routes(t(), MapSet.t({String.t(), :http | :ws})) :: t()
+  def exclude_dispatched_routes(cursor, dispatched) do
+    excluded? = fn provider, transport ->
+      MapSet.member?(dispatched, {BoundedIdentifier.encode(provider), transport})
+    end
+
+    %{
+      cursor
+      | pinned: Enum.reject(cursor.pinned, &excluded?.(&1.provider_id, &1.transport)),
+        descriptors:
+          Enum.reject(cursor.descriptors, fn descriptor ->
+            excluded?.(descriptor_provider_id(descriptor), descriptor_transport(descriptor))
+          end)
+    }
+  end
+
   @doc "Rebinds previously admitted routes and removes them from the fresh cursor's first pass."
   @spec retain_passed_over(t(), [Channel.t()]) :: {t(), [Channel.t()]}
   def retain_passed_over(cursor, channels) do
@@ -399,8 +417,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
             {[], [descriptor | _]} ->
               case materialize(cursor, descriptor) do
-                {:ok, channel, _tier, nil} -> [channel | kept]
-                _ -> kept
+                {:ok, channel, _tier, refusal} when refusal in [nil, :observed] ->
+                  [channel | kept]
+
+                _ ->
+                  kept
               end
 
             {[], []} ->

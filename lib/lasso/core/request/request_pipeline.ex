@@ -1083,8 +1083,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            excluded = dispatched_provider_ids(ctx, previous.excluded_provider_ids)
-            pop_refreshed(source, ctx, guard, held, excluded)
+            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
 
           {:capture_refused, refusal, ctx} ->
             if RequestContext.dispatch_count(ctx) == 0,
@@ -1097,27 +1096,29 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp dispatched_provider_ids(ctx, excluded) do
-    ledger = RequestContext.dispatched_provider_ids(ctx)
-
-    Enum.reduce(Selection.providers(ctx.routing_capture), excluded, fn provider, excluded ->
-      if MapSet.member?(ledger, BoundedIdentifier.encode(provider.id)),
-        do: MapSet.put(excluded, provider.id),
-        else: excluded
-    end)
-  end
-
   defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do
-    cursor = Enum.reduce(excluded, cursor, &CandidateCursor.exclude_provider(&2, &1))
+    cursor =
+      excluded
+      |> Enum.reduce(cursor, &CandidateCursor.exclude_provider(&2, &1))
+      |> CandidateCursor.exclude_dispatched_routes(RequestContext.dispatched_provider_routes(ctx))
+
     {cursor, held} = CandidateCursor.retain_passed_over(cursor, held)
     cursor = order_siblings(cursor, ctx)
     pop_cursor(cursor, ctx, guard, held, &CandidateCursor.next_fresh/1)
   end
 
   defp pop_refreshed(source, ctx, guard, _held, excluded) when is_list(source) do
+    dispatched = RequestContext.dispatched_provider_routes(ctx)
+
     source =
       source
-      |> Enum.reject(&MapSet.member?(excluded, &1.provider_id))
+      |> Enum.reject(fn channel ->
+        MapSet.member?(excluded, channel.provider_id) or
+          MapSet.member?(
+            dispatched,
+            {BoundedIdentifier.encode(channel.provider_id), channel.transport}
+          )
+      end)
       |> deduplicate_attempted_instances(ctx)
 
     next_candidate(source, ctx, guard, [])

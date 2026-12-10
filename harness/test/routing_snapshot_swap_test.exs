@@ -2,7 +2,6 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.Catalog
   alias Lasso.RPC.Providers.CapabilityObservation
   alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
   alias Lasso.Test.Harness.{Fleet, Rpc, Tenant, Unique}
@@ -180,60 +179,112 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
     end)
   end
 
-  test "the first pop dispatches even if every currency check sees a swap" do
+  test "every captured route may be superseded and the request still sends once" do
     with_tenant(["changing"], fn tenant, [provider] ->
       Fleet.script(provider, @method, [], {:answer, "0x1"})
-      path = "lib/lasso/core/selection/candidate_cursor.ex"
-      original = File.read!(path)
-      snapshot = Catalog.snapshot()
 
-      patched =
-        String.replace(
-          original,
-          "defp current?(cursor) do",
-          "defp current?(cursor) do\n  #{inspect(__MODULE__)}.swap_on_check()"
+      :ok =
+        Phoenix.PubSub.subscribe(
+          Lasso.PubSub,
+          Lasso.Topics.config_profile_updated(tenant.profile)
         )
 
-      assert patched != original
-      Code.compile_string(patched, path)
-      Process.put({__MODULE__, :checks}, 0)
+      :ok = :meck.new(Selection, [:passthrough])
 
       try do
-        opts = %RequestOptions{profile: tenant.profile, timeout_ms: 250, strategy: :priority}
+        :ok =
+          :meck.expect(Selection, :select_channel_candidates, fn profile, chain, method, opts ->
+            candidates = :meck.passthrough([profile, chain, method, opts])
 
-        assert {:ok, response, ctx} =
-                 RequestPipeline.execute_via_channels(@chain, @method, [], opts)
+            if profile == tenant.profile and method == @method do
+              # Keep the fixture bounded even when routing repeatedly recaptures.
+              forced = Process.get({__MODULE__, :forced_publications}, 0)
 
-        assert {:ok, "0x1"} = Response.Success.decode_result(response)
-        assert RequestContext.dispatch_count(ctx) == 1
-        assert Process.get({__MODULE__, :checks}) == 1
+              if forced < 3 do
+                Process.put({__MODULE__, :forced_publications}, forced + 1)
+                Tenant.replace!(tenant, [provider])
+              end
+            end
+
+            candidates
+          end)
+
+        assert %{status: 200, body: %{"result" => "0x1"}} = Rpc.call(tenant, @method)
+        assert wire_calls(provider, @method) == 1
+        assert published_updates(tenant.profile, 0) in 1..2
       after
-        Process.delete({__MODULE__, :checks})
-        :persistent_term.put(Catalog.persistent_term_key(), snapshot)
-        Code.compile_string(original, path)
+        :meck.unload(Selection)
+
+        Phoenix.PubSub.unsubscribe(
+          Lasso.PubSub,
+          Lasso.Topics.config_profile_updated(tenant.profile)
+        )
       end
     end)
   end
 
-  @doc false
-  def swap_on_check do
-    case Process.get({__MODULE__, :checks}) do
-      nil ->
-        :ok
-
-      count ->
-        Process.put({__MODULE__, :checks}, count + 1)
-        snapshot = Map.put(Catalog.snapshot(), :fixture_revision, count + 1)
-        :persistent_term.put(Catalog.persistent_term_key(), snapshot)
+  defp published_updates(profile, count) do
+    receive do
+      {:profile_config_updated, ^profile} -> published_updates(profile, count + 1)
+    after
+      0 -> count
     end
   end
 
-  test "refreshing the cursor retains observed-limit candidates for a single last-resort send" do
+  test "a dispatched HTTP route leaves the same provider's WS route available after a swap" do
+    with_tenant(["dual-transport"], fn tenant, [provider] ->
+      config = [providers: %{provider.name => %{"ws_url" => provider.ws_url}}]
+      Tenant.replace!(tenant, [provider], config)
+      :ok = Tenant.connected!(tenant, provider)
+
+      token = make_ref()
+
+      Fleet.script(
+        provider,
+        @method,
+        [],
+        {:respond,
+         fn
+           _request, :http -> {:hold, token}
+           _request, :ws -> {:answer, "0x2"}
+         end}
+      )
+
+      request = Task.async(fn -> Rpc.call(tenant, @method) end)
+
+      try do
+        assert_receive {:fleet, _, %{transport: :http, action: {:hold, ^token}}}, 5_000
+        Tenant.replace!(tenant, [provider], config)
+        :ok = Fleet.release(provider, token, {:status, 503, [], "unavailable"})
+
+        assert %{status: 200, body: %{"result" => "0x2"}} = Task.await(request)
+
+        assert for(
+                 call <- Fleet.drain(provider),
+                 call.request["method"] == @method,
+                 do: call.transport
+               ) ==
+                 [:http, :ws]
+      after
+        Task.shutdown(request, :brutal_kill)
+      end
+    end)
+  end
+
+  test "refreshing retains observed span refusals for a single last-resort send" do
+    observed_last_resort(%{limits: %{max_block_range: 10}})
+  end
+
+  test "refreshing retains a last-resort channel with both observed span and method refusals" do
+    observed_last_resort(%{limits: %{max_block_range: 10}, unsupported_methods: ["eth_getLogs"]})
+  end
+
+  defp observed_last_resort(observation) do
     names = Enum.map(1..8, &"observed-#{&1}")
 
     with_tenant(names, fn tenant, providers ->
       for provider <- providers do
-        observe_span(tenant, provider)
+        observe_capabilities(tenant, provider, observation)
         Fleet.script(provider, "eth_getLogs", [], {:answer, []})
       end
 
@@ -250,7 +301,7 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
                  Process.get({__MODULE__, :swapped}) != true do
               Process.put({__MODULE__, :swapped}, true)
               Tenant.replace!(tenant, providers)
-              Enum.each(providers, &observe_span(tenant, &1))
+              Enum.each(providers, &observe_capabilities(tenant, &1, observation))
             end
 
             decision
@@ -272,9 +323,9 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
     end)
   end
 
-  defp observe_span(tenant, provider) do
+  defp observe_capabilities(tenant, provider, observation) do
     assert {:ok, current} = ConfigStore.get_provider(tenant.profile, @chain, provider.name)
-    observed = CapabilityObservation.capture(%{limits: %{max_block_range: 10}})
+    observed = CapabilityObservation.capture(observation)
     replacement = %{current | capabilities: Map.merge(current.capabilities || %{}, observed)}
 
     assert :ok =
