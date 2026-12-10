@@ -1,6 +1,7 @@
 defmodule Lasso.URLCredentialsTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.{ChainConfig, ConfigStore, ConfigValidator}
   alias Lasso.Test.Harness.Rpc
   import ExUnit.CaptureLog
@@ -114,7 +115,7 @@ defmodule Lasso.URLCredentialsTest do
       logs =
         capture_log(fn ->
           :ok =
-            ConfigStore.register_chain_runtime("public", chain, %{
+            ChainHelper.put_chain("public", chain, %{
               providers: [],
               websocket: %{subscribe_new_heads: true}
             })
@@ -185,7 +186,7 @@ defmodule Lasso.URLCredentialsTest do
   test "malformed runtime URL fields return errors without crashing or logging credentials", %{
     chain: chain
   } do
-    :ok = ConfigStore.register_chain_runtime("public", chain, %{providers: []})
+    :ok = ChainHelper.put_chain("public", chain, %{providers: []})
     owner = Process.whereis(ConfigStore)
 
     logs =

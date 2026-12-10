@@ -34,7 +34,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolIntegrationTest do
         })
 
       :ok =
-        Lasso.Config.ConfigStore.register_chain_runtime(test_profile, test_chain, chain_config)
+        ChainHelper.put_chain(test_profile, test_chain, chain_config)
     end
 
     {:ok, ^test_provider} =
@@ -49,7 +49,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolIntegrationTest do
     on_exit(fn ->
       MockWSProvider.stop_mock(test_chain, test_provider)
       Lasso.ProfileChainSupervisor.stop_profile_chain(@default_profile, test_chain)
-      Lasso.Config.ConfigStore.unregister_chain_runtime(@default_profile, test_chain)
+      ChainHelper.remove_chain(@default_profile, test_chain)
       Process.sleep(100)
     end)
 

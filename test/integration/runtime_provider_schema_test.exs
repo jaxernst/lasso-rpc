@@ -1,7 +1,7 @@
 defmodule Lasso.Integration.RuntimeProviderSchemaTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Providers
   alias Lasso.Test.Harness.Fleet
 
@@ -16,12 +16,12 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
     on_exit(fn ->
       Providers.remove_provider(chain_id, "metered")
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
       Application.put_env(:lasso, :http_client, client)
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                providers: [],
                monitoring: %{probe_interval_ms: 1_000}
              })

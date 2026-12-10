@@ -3,7 +3,7 @@ defmodule Lasso.Providers.CatalogTest do
 
   @moduletag capture_log: true
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.BoundedIdentifier
 
@@ -13,8 +13,8 @@ defmodule Lasso.Providers.CatalogTest do
 
   setup do
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime(@profile_a, @chain_id)
-      ConfigStore.unregister_chain_runtime(@profile_b, @chain_id)
+      ChainHelper.remove_chain(@profile_a, @chain_id)
+      ChainHelper.remove_chain(@profile_b, @chain_id)
       Catalog.build_from_config()
     end)
 
@@ -22,7 +22,7 @@ defmodule Lasso.Providers.CatalogTest do
   end
 
   defp register_chain(profile, chain_id, providers) do
-    ConfigStore.register_chain_runtime(profile, chain_id, %{
+    ChainHelper.put_chain(profile, chain_id, %{
       chain_id: chain_id,
       display_name: "Test Chain #{chain_id}",
       providers: providers
@@ -311,7 +311,7 @@ defmodule Lasso.Providers.CatalogTest do
 
   describe "compiled routing plans" do
     test "publishes immutable provider and selection data with the catalog generation" do
-      ConfigStore.register_chain_runtime(@profile_a, @chain_id, %{
+      ChainHelper.put_chain(@profile_a, @chain_id, %{
         chain_id: @chain_id,
         display_name: "Compiled Plan Chain",
         providers: [

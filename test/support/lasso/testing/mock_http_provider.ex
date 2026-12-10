@@ -75,6 +75,7 @@ defmodule Lasso.Testing.MockHTTPProvider do
          :ok <- Lasso.RPC.ChainSupervisor.ensure_provider(profile, chain, provider_config),
          instance_id when is_binary(instance_id) <-
            Lasso.Providers.Catalog.lookup_instance_id(profile, chain, provider_id),
+         :ok <- GenServer.call(pid, {:own_instance, instance_id}),
          {:ok, _channel} <-
            Lasso.RPC.TransportRegistry.get_channel(profile, chain, provider_id, :http) do
       ensure_circuit_breaker(instance_id, :http)
@@ -130,8 +131,6 @@ defmodule Lasso.Testing.MockHTTPProvider do
   def stop_mock(chain, provider_id), do: stop_mock("public", chain, provider_id)
 
   def stop_mock(profile, chain, provider_id) do
-    removal_result = Lasso.Providers.remove_provider(profile, chain, provider_id)
-
     case Registry.lookup(Lasso.Registry, {:http_provider, provider_id}) do
       [{pid, _}] ->
         if Process.alive?(pid) do
@@ -148,7 +147,7 @@ defmodule Lasso.Testing.MockHTTPProvider do
         :ok
     end
 
-    removal_result
+    Lasso.Providers.remove_provider(profile, chain, provider_id)
   end
 
   defp ensure_circuit_breaker(instance_id, transport) do
@@ -196,6 +195,12 @@ defmodule Lasso.Testing.MockHTTPProvider do
   end
 
   @impl true
+  def handle_call({:own_instance, instance_id}, _from, state) do
+    # Profile publication must leave the mock’s breaker under test ownership.
+    {:ok, _} = Registry.register(Lasso.Registry, {:instance_supervisor, instance_id}, nil)
+    {:reply, :ok, state}
+  end
+
   def handle_call({:execute_request, method, params}, _from, state) do
     # Increment call count
     state = %{state | call_count: state.call_count + 1}

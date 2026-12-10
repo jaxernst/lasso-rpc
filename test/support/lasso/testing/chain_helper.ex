@@ -8,6 +8,10 @@ defmodule Lasso.Testing.ChainHelper do
 
   require Logger
 
+  alias Lasso.Config.{ChainConfig, ConfigStore, HistoryCompatibility}
+  alias Lasso.Config.ChainConfig.{Provider, Routing}
+  alias Lasso.Fleet.Document
+
   @test_profile "public"
 
   @doc """
@@ -30,16 +34,7 @@ defmodule Lasso.Testing.ChainHelper do
       {:error, :not_found} ->
         Logger.info("Chain #{chain_id} not found, creating for mock provider")
 
-        with :ok <- create_chain(profile, chain_id),
-             {:ok, chain_config} <- Lasso.Config.ConfigStore.get_chain(profile, chain_id),
-             :ok <- start_chain_supervisors(profile, chain_id, chain_config) do
-          Logger.info("Successfully started chain supervisor for #{chain_id}")
-          :ok
-        else
-          {:error, reason} = error ->
-            Logger.error("Failed to start chain #{chain_id}: #{inspect(reason)}")
-            error
-        end
+        put_chain(profile, chain_id, default_chain_config(chain_id))
     end
   end
 
@@ -73,11 +68,88 @@ defmodule Lasso.Testing.ChainHelper do
     Lasso.ProfileChainSupervisor.running?(profile, chain_id)
   end
 
-  # Private helpers
+  @doc "Publishes a test chain through its profile document."
+  def put_chain(profile, name, %{chain_id: chain_id} = attrs) when is_binary(name) do
+    attrs = Map.update(attrs, :url_aliases, [name], &[name | &1])
+    put_chain(profile, chain_id, attrs)
+  end
 
-  defp create_chain(profile, chain_id) do
-    config = default_chain_config(chain_id)
-    Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, config)
+  def put_chain(profile, chain_id, attrs) when is_integer(chain_id) do
+    document = profile_document(profile)
+
+    name =
+      Enum.find_value(document.chains, Integer.to_string(chain_id), fn {name, chain} ->
+        if chain.chain_id == chain_id, do: name
+      end)
+
+    data = Document.stringify(attrs)
+    providers = Enum.map(Map.get(attrs, :providers, []), &provider(&1, attrs[:selection]))
+
+    with {:ok, routing} <- Routing.from_chain(Map.put_new(data, "providers", []), providers) do
+      display_name = data["display_name"] || data["name"]
+
+      chain = %ChainConfig{
+        chain_id: chain_id,
+        display_name: display_name,
+        name: display_name,
+        url_aliases: data["url_aliases"] || [],
+        head_policy: data["head_policy"] || "off",
+        block_time_ms: data["block_time_ms"],
+        providers: providers,
+        routing: routing,
+        websocket: Document.websocket(data["websocket"], data),
+        monitoring: Document.monitoring(data["monitoring"] || %{}, data["block_time_ms"])
+      }
+
+      publish(document, Map.put(document.chains, name, chain))
+    end
+  end
+
+  @doc "Removes a test chain through its profile document."
+  def remove_chain(profile, chain_id) do
+    with {:ok, chain} <- ConfigStore.get_chain(profile, chain_id) do
+      document = profile_document(profile)
+
+      chains =
+        Map.reject(document.chains, fn {_, config} -> config.chain_id == chain.chain_id end)
+
+      if chains == %{} and Map.get(document, :test_fixture?) do
+        ConfigStore.remove_profile(profile)
+      else
+        publish(document, chains)
+      end
+    end
+  end
+
+  defp profile_document(profile) do
+    Enum.find(ConfigStore.published_fleet().documents, &(&1.profile_id == profile)) ||
+      %{
+        profile_id: profile,
+        scope: :system,
+        slug: profile,
+        name: profile,
+        rps_limit: 100,
+        burst_limit: 500,
+        test_fixture?: true,
+        chains: %{}
+      }
+  end
+
+  defp publish(document, chains) do
+    spec = %{document | chains: chains}
+
+    case ConfigStore.get_profile(document.profile_id) do
+      {:ok, _} -> ConfigStore.update_profile(spec)
+      {:error, :not_found} -> ConfigStore.inject_profile(spec)
+    end
+  end
+
+  defp provider(%Provider{} = provider, _selection), do: provider
+
+  defp provider(attrs, selection) do
+    data = HistoryCompatibility.provider(attrs, selection)
+    capabilities = Map.get(data, :capabilities, Map.get(data, "capabilities"))
+    data |> Document.stringify() |> Map.put("capabilities", capabilities) |> Document.provider()
   end
 
   defp ensure_chain_supervisors_running(profile, chain_id) do

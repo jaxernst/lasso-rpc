@@ -3,6 +3,7 @@ defmodule Lasso.SubscriptionReconnectTest do
 
   @moduletag feature: ["core-websocket-4"]
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
@@ -79,7 +80,7 @@ defmodule Lasso.SubscriptionReconnectTest do
       end
 
       assert :ok =
-               ConfigStore.register_chain_runtime("public", chain, %{
+               ChainHelper.put_chain("public", chain, %{
                  block_time_ms: 1_000,
                  websocket: %{subscribe_new_heads: true},
                  providers: []

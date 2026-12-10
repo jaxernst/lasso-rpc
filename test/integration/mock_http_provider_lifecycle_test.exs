@@ -1,6 +1,7 @@
 defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.{Catalog, ProbeCoordinator}
   alias Lasso.RPC.TransportRegistry
@@ -93,7 +94,7 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
 
   defp stop_chain(profile, chain_id) do
     Lasso.ProfileChainSupervisor.stop_profile_chain(profile, chain_id)
-    ConfigStore.unregister_chain_runtime(profile, chain_id)
+    ChainHelper.remove_chain(profile, chain_id)
   end
 
   defp unique_chain_id do

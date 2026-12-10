@@ -1,7 +1,7 @@
 defmodule Lasso.Providers.AuthenticatedProbeTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceState}
   require Lasso.Test.Eventually
@@ -62,11 +62,11 @@ defmodule Lasso.Providers.AuthenticatedProbeTest do
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
       Plug.Cowboy.shutdown(ref)
     end)
 
-    :ok = ConfigStore.register_chain_runtime("public", chain_id, %{providers: []})
+    :ok = ChainHelper.put_chain("public", chain_id, %{providers: []})
 
     assert {:ok, ^provider_id} =
              Providers.add_provider(
@@ -109,12 +109,12 @@ defmodule Lasso.Providers.AuthenticatedProbeTest do
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
       Plug.Cowboy.shutdown(ref)
     end)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain_id, %{
+      ChainHelper.put_chain("public", chain_id, %{
         display_name: "Authenticated Probe",
         url_aliases: ["authenticated-probe-#{chain_id}"],
         providers: []

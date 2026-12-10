@@ -1,7 +1,7 @@
 defmodule Lasso.Providers.InstanceSupervisorTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.{Catalog, InstanceSupervisor}
 
@@ -10,7 +10,7 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
 
   setup do
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime(@profile, @chain)
+      ChainHelper.remove_chain(@profile, @chain)
       Catalog.build_from_config()
     end)
 
@@ -26,15 +26,11 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       Catalog.build_from_config()
       instance_id = Catalog.lookup_instance_id(@profile, @chain, "http_only")
 
-      on_exit(fn ->
-        stop_instance_supervisor(instance_id)
-      end)
-
       %{instance_id: instance_id}
     end
 
     test "starts with HTTP circuit breaker only", %{instance_id: instance_id} do
-      {:ok, pid} = InstanceSupervisor.start_link(instance_id)
+      pid = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
       assert Process.alive?(pid)
 
       children = Supervisor.which_children(pid)
@@ -65,15 +61,11 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       Catalog.build_from_config()
       instance_id = Catalog.lookup_instance_id(@profile, @chain, "http_ws")
 
-      on_exit(fn ->
-        stop_instance_supervisor(instance_id)
-      end)
-
       %{instance_id: instance_id}
     end
 
     test "starts with HTTP CB, WS CB, and WS connection", %{instance_id: instance_id} do
-      {:ok, pid} = InstanceSupervisor.start_link(instance_id)
+      pid = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
       assert Process.alive?(pid)
 
       children = Supervisor.which_children(pid)
@@ -118,20 +110,14 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       Catalog.build_from_config()
       instance_id = Catalog.lookup_instance_id(@profile, @chain, "reg_test")
 
-      on_exit(fn ->
-        stop_instance_supervisor(instance_id)
-      end)
-
       %{instance_id: instance_id}
     end
 
     test "registers via Registry on start", %{instance_id: instance_id} do
-      {:ok, pid} = InstanceSupervisor.start_link(instance_id)
-      assert GenServer.whereis(InstanceSupervisor.via_name(instance_id)) == pid
+      assert is_pid(GenServer.whereis(InstanceSupervisor.via_name(instance_id)))
     end
 
     test "returns error if already started", %{instance_id: instance_id} do
-      {:ok, _pid} = InstanceSupervisor.start_link(instance_id)
       assert {:error, {:already_started, _}} = InstanceSupervisor.start_link(instance_id)
     end
   end
@@ -139,19 +125,10 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
   # Helpers
 
   defp register_chain(profile, chain, providers) do
-    ConfigStore.register_chain_runtime(profile, chain, %{
+    ChainHelper.put_chain(profile, chain, %{
       chain_id: chain,
       name: "is_test_chain",
       providers: providers
     })
-  end
-
-  defp stop_instance_supervisor(instance_id) do
-    case GenServer.whereis(InstanceSupervisor.via_name(instance_id)) do
-      nil -> :ok
-      pid -> Supervisor.stop(pid, :normal, 1_000)
-    end
-  catch
-    :exit, _ -> :ok
   end
 end

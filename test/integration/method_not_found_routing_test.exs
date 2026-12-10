@@ -3,6 +3,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
 
   @moduletag timeout: 20_000
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{AttemptTerminal, Response}
   alias Lasso.Testing.MockProviderBehavior
@@ -20,7 +21,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
 
       on_exit(fn ->
         Lasso.ProfileChainSupervisor.stop_profile_chain(@profile, control_chain)
-        Lasso.Config.ConfigStore.unregister_chain_runtime(@profile, control_chain)
+        ChainHelper.remove_chain(@profile, control_chain)
         Lasso.Providers.Catalog.build_from_config()
       end)
 

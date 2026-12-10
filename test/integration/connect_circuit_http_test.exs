@@ -1,8 +1,8 @@
 defmodule Lasso.ConnectCircuitHTTPTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Strategies.HttpStrategy
-  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.GapFiller
@@ -48,7 +48,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain, %{
+      ChainHelper.put_chain("public", chain, %{
         providers: [],
         head_policy: "off",
         monitoring: %{background_observations: false}
@@ -87,7 +87,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
       end
 
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-      ConfigStore.unregister_chain_runtime("public", chain)
+      ChainHelper.remove_chain("public", chain)
     end)
 
     %{chain: chain, a: hd(upstreams), hold: hold}

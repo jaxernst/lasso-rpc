@@ -3,6 +3,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
 
   @moduletag :integration
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceSupervisor}
@@ -20,14 +21,14 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     }
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Provider startup test",
                providers: []
              })
 
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     assert {:ok, ^provider_id} = Providers.add_provider(chain_id, provider, validate: false)
@@ -63,14 +64,14 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     }
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Lifecycle test",
                providers: []
              })
 
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     assert {:ok, ^provider_id} = Providers.add_provider(chain_id, provider, validate: false)
@@ -112,14 +113,14 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     }
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Cleanup restart test",
                providers: []
              })
 
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     assert {:ok, ^provider_id} = Providers.add_provider(chain_id, provider, validate: false)
@@ -187,14 +188,14 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     new_url = "http://127.0.0.1:2/#{suffix}"
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Update timeout test",
                providers: []
              })
 
     on_exit(fn ->
       Providers.remove_provider(chain_id, provider_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     assert {:ok, ^provider_id} =
@@ -296,7 +297,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     survivors = for n <- 1..2, do: "survivor-#{n}-#{suffix}"
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Supervisor recovery test",
                providers: []
              })
@@ -304,7 +305,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     on_exit(fn ->
       Providers.remove_provider(chain_id, removed_id)
       Enum.each(survivors, &Providers.remove_provider(chain_id, &1))
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     for {provider_id, n} <- Enum.with_index([removed_id | survivors], 1) do
@@ -366,14 +367,14 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     assert :ok = Lasso.Testing.ChainHelper.ensure_chain_exists(chain_id, profile: other_profile)
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Alias recovery test",
                providers: []
              })
 
     on_exit(fn ->
       ConfigStore.remove_profile(other_profile)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
     end)
 
     provider = %{

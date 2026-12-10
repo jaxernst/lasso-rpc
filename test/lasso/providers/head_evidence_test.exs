@@ -1,6 +1,7 @@
 defmodule Lasso.Providers.HeadEvidenceTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.{Observation, Registry}
   alias Lasso.BlockSync.Strategies.HttpStrategy
   alias Lasso.Config.ConfigStore
@@ -15,12 +16,12 @@ defmodule Lasso.Providers.HeadEvidenceTest do
 
     on_exit(fn ->
       Registry.clear_chain(chain_id)
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain_id, %{
+             ChainHelper.put_chain(profile, chain_id, %{
                block_time_ms: 1_000,
                providers: Enum.map(["a", "b", "c", "d"], &provider/1)
              })
@@ -76,19 +77,19 @@ defmodule Lasso.Providers.HeadEvidenceTest do
 
     on_exit(fn ->
       Registry.clear_chain(chain_id)
-      ConfigStore.unregister_chain_runtime(profile_a, chain_id)
-      ConfigStore.unregister_chain_runtime(profile_b, chain_id)
+      ChainHelper.remove_chain(profile_a, chain_id)
+      ChainHelper.remove_chain(profile_b, chain_id)
       Catalog.build_from_config()
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile_a, chain_id, %{
+             ChainHelper.put_chain(profile_a, chain_id, %{
                block_time_ms: 1_000,
                providers: [provider("a"), provider("b")]
              })
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile_b, chain_id, %{
+             ChainHelper.put_chain(profile_b, chain_id, %{
                block_time_ms: 1_000,
                providers: [provider("other")]
              })
@@ -162,12 +163,12 @@ defmodule Lasso.Providers.HeadEvidenceTest do
 
     on_exit(fn ->
       Registry.clear_chain(chain_id)
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain_id, %{
+             ChainHelper.put_chain(profile, chain_id, %{
                block_time_ms: 1_000,
                providers: [provider("ahead-a"), provider("ahead-b"), provider("behind")]
              })
@@ -236,19 +237,19 @@ defmodule Lasso.Providers.HeadEvidenceTest do
 
     on_exit(fn ->
       Registry.clear_chain(chain_id)
-      ConfigStore.unregister_chain_runtime(profile_a, chain_id)
-      ConfigStore.unregister_chain_runtime(profile_b, chain_id)
+      ChainHelper.remove_chain(profile_a, chain_id)
+      ChainHelper.remove_chain(profile_b, chain_id)
       Catalog.build_from_config()
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile_a, chain_id, %{
+             ChainHelper.put_chain(profile_a, chain_id, %{
                block_time_ms: 1_000,
                providers: [provider("shared"), provider("peer-a")]
              })
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile_b, chain_id, %{
+             ChainHelper.put_chain(profile_b, chain_id, %{
                block_time_ms: 1_000,
                providers: [provider("shared"), provider("peer-b")]
              })

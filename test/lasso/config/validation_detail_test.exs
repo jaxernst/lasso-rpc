@@ -1,6 +1,7 @@
 defmodule Lasso.Config.ValidationDetailTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Operator.Commands
 
@@ -148,8 +149,8 @@ defmodule Lasso.Config.ValidationDetailTest do
 
   test "runtime registration returns the same safe field diagnostic" do
     chain = System.unique_integer([:positive])
-    assert :ok = ConfigStore.register_chain_runtime("public", chain, %{providers: []})
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain) end)
+    assert :ok = ChainHelper.put_chain("public", chain, %{providers: []})
+    on_exit(fn -> ChainHelper.remove_chain("public", chain) end)
 
     assert {:error, {:invalid_profile_config, path, reason}} =
              ConfigStore.register_provider_runtime("public", chain, %{id: "primary", url: 123})

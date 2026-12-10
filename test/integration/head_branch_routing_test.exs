@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.HeadBranchRoutingTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Registry
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
@@ -13,7 +14,7 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
     profile = "public"
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain, %{
+             ChainHelper.put_chain(profile, chain, %{
                block_time_ms: 1_000,
                providers: []
              })
@@ -234,7 +235,7 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
     profile = "public"
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain, %{
+             ChainHelper.put_chain(profile, chain, %{
                block_time_ms: 1_000,
                providers: []
              })

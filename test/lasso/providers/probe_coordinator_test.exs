@@ -1,7 +1,7 @@
 defmodule Lasso.Providers.ProbeCoordinatorTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers.{Catalog, ProbeCoordinator}
 
@@ -20,18 +20,8 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
     Catalog.build_from_config()
 
     on_exit(fn ->
-      # Stop any test probe coordinators (catch exits from already-dead processes)
-      try do
-        case GenServer.whereis(ProbeCoordinator.via_name(@chain)) do
-          nil -> :ok
-          pid -> GenServer.stop(pid, :normal, 1_000)
-        end
-      catch
-        :exit, _ -> :ok
-      end
-
-      ConfigStore.unregister_chain_runtime(@profile, @chain)
-      ConfigStore.unregister_chain_runtime("pc_test_b", @chain)
+      ChainHelper.remove_chain(@profile, @chain)
+      ChainHelper.remove_chain("pc_test_b", @chain)
       clean_instance_state()
       Catalog.build_from_config()
     end)
@@ -88,16 +78,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       {:ok, pid} = start_coordinator(chain)
 
       on_exit(fn ->
-        try do
-          case GenServer.whereis(ProbeCoordinator.via_name(chain)) do
-            nil -> :ok
-            proc -> GenServer.stop(proc, :normal, 1_000)
-          end
-        catch
-          :exit, _ -> :ok
-        end
-
-        ConfigStore.unregister_chain_runtime(profile, chain)
+        ChainHelper.remove_chain(profile, chain)
         Catalog.build_from_config()
       end)
 
@@ -196,16 +177,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
         :telemetry.detach(handler)
         Plug.Cowboy.shutdown(ref)
 
-        try do
-          case GenServer.whereis(ProbeCoordinator.via_name(chain)) do
-            nil -> :ok
-            proc -> GenServer.stop(proc, :normal, 1_000)
-          end
-        catch
-          :exit, _ -> :ok
-        end
-
-        ConfigStore.unregister_chain_runtime(profile, chain)
+        ChainHelper.remove_chain(profile, chain)
         Catalog.build_from_config()
       end)
 
@@ -511,7 +483,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
 
     port = :ranch.get_port(ref)
 
-    ConfigStore.unregister_chain_runtime(@profile, @chain)
+    ChainHelper.remove_chain(@profile, @chain)
 
     register_chain(@profile, @chain, [
       %{
@@ -635,7 +607,7 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
   end
 
   defp register_chain(profile, chain, providers) do
-    ConfigStore.register_chain_runtime(profile, chain, %{
+    ChainHelper.put_chain(profile, chain, %{
       chain_id: chain,
       name: "pc_test_chain",
       providers: providers

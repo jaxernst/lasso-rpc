@@ -15,6 +15,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Testing.MockWSProvider
 
@@ -49,7 +50,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     on_exit(fn ->
       MockWSProvider.stop_mock(test_chain, test_provider)
       Lasso.ProfileChainSupervisor.stop_profile_chain(@default_profile, test_chain)
-      Lasso.Config.ConfigStore.unregister_chain_runtime(@default_profile, test_chain)
+      ChainHelper.remove_chain(@default_profile, test_chain)
       Process.sleep(50)
     end)
 

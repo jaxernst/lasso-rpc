@@ -3,6 +3,7 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
 
   import Phoenix.ConnTest
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.{CandidateListing, Catalog}
@@ -16,7 +17,7 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
     assert %{"status" => "healthy"} = build_conn() |> get("/api/health") |> json_response(200)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain, %{
+      ChainHelper.put_chain("public", chain, %{
         chain_id: chain,
         providers: []
       })
@@ -106,23 +107,38 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
     profile = "readiness-generation-#{chain}"
 
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime(profile, chain)
+      ChainHelper.remove_chain(profile, chain)
       Catalog.build_from_config()
     end)
 
-    :ok = ConfigStore.register_chain_runtime(profile, chain, %{chain_id: chain, providers: []})
-    assert Catalog.active_generation() != ConfigStore.route_generation()
+    barrier = :catalog_publication_barrier
+    ref = make_ref()
+    Application.put_env(:lasso, barrier, {self(), ref})
 
-    assert %{"reason" => "catalog_not_published"} =
-             build_conn() |> get("/api/ready") |> json_response(503)
+    publication =
+      Task.async(fn ->
+        ChainHelper.put_chain(profile, chain, %{providers: []})
+      end)
 
-    assert %{"checks" => [%{"reason" => "no_eligible_upstream"}]} =
-             build_conn() |> get(scoped) |> json_response(503)
+    assert_receive {:catalog_publication_phase, owner, ^ref, phase, _generation}, 1_000
 
-    assert %{"status" => "healthy"} = build_conn() |> get("/api/health") |> json_response(200)
-    assert Enum.map([ConfigStore, Catalog.Owner], &Process.whereis/1) == owners
+    try do
+      assert Catalog.active_generation() != ConfigStore.route_generation()
 
-    :ok = Catalog.build_from_config()
+      assert %{"reason" => "catalog_not_published"} =
+               build_conn() |> get("/api/ready") |> json_response(503)
+
+      assert %{"checks" => [%{"reason" => "no_eligible_upstream"}]} =
+               build_conn() |> get(scoped) |> json_response(503)
+
+      assert %{"status" => "healthy"} = build_conn() |> get("/api/health") |> json_response(200)
+      assert Enum.map([ConfigStore, Catalog.Owner], &Process.whereis/1) == owners
+    after
+      Application.delete_env(:lasso, barrier)
+      send(owner, {:catalog_publication_continue, ref, phase})
+    end
+
+    assert :ok = Task.await(publication)
     :ok = BlockSyncRegistry.put_height(chain, instance_id, 100, :http)
     assert %{"status" => "ready"} = build_conn() |> get("/api/ready") |> json_response(200)
     assert %{"status" => "ready"} = build_conn() |> get(scoped) |> json_response(200)
