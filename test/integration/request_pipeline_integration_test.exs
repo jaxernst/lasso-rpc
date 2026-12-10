@@ -2111,7 +2111,9 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
 
     test "system requests close in the fixed system evidence partition", %{chain: chain} do
       setup_providers([%{id: "closed", priority: 10, behavior: :healthy}])
-      CircuitBreaker.open({Catalog.lookup_instance_id("public", chain, "closed"), :http})
+      breaker_id = {Catalog.lookup_instance_id("public", chain, "closed"), :http}
+      :ok = CircuitBreaker.open(breaker_id)
+      assert %{state: :open} = CircuitBreaker.get_state(breaker_id)
 
       assert {:error, _error, ctx} =
                terminal_request(chain, "eth_blockNumber", [], request_origin: :system)
