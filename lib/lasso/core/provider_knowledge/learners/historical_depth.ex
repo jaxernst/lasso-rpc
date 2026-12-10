@@ -1,7 +1,8 @@
 defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   @moduledoc """
   Retained history observations classified off path as an age cutoff, a height
-  floor, or non-monotone evidence withheld from routing. Age wins monotone ties.
+  floor, or non-monotone evidence withheld from routing. Fresh successes can
+  veto a cutoff. Age wins monotone ties.
   One state per provider, partition and resource class: an `eth_call` refusal
   and an `eth_getBalance` refusal at the same depth describe the same pruned
   state. `method` is the latest observed method, kept as a revalidation fixture.
@@ -238,7 +239,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
 
   defp classify_failures(state, bracket, now_ms) do
     {failures, successes} = Enum.split_with(bracket.observations, &(elem(&1, 1) == :failure))
-    fresh = Enum.filter(failures, &(now_ms - elem(&1, 0) < @freshness_ms))
+    fresh? = fn {at, _, _, _, _} -> now_ms - at < @freshness_ms end
+    fresh = Enum.filter(failures, fresh?)
+    fresh_successes = Enum.filter(successes, fresh?)
 
     age_failures =
       Enum.filter(fresh, fn {at, _, age, _, _} ->
@@ -261,13 +264,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
 
     age_monotone? =
       is_map(age_bound) and
-        Enum.all?(successes, fn {_, _, age, _, _} ->
+        Enum.all?(fresh_successes, fn {_, _, age, _, _} ->
           is_integer(age) and Enum.all?(age_failures, &(age < elem(&1, 2)))
         end)
 
     height_monotone? =
       is_map(height_bound) and
-        Enum.all?(successes, fn {_, _, _, _, height} ->
+        Enum.all?(fresh_successes, fn {_, _, _, _, height} ->
           not is_nil(height) and
             Enum.all?(height_failures, &(elem(elem(&1, 4), 1) < elem(height, 0)))
         end)
