@@ -96,7 +96,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   @impl true
   def decay(%__MODULE__{} = state, now_ms) do
     state = classify(state, now_ms)
-    if MapSet.size(state.bracket.observations) == 0, do: :expired, else: state
+    if MapSet.size(Bracket.visible(state.bracket)) == 0, do: :expired, else: state
   end
 
   @impl true
@@ -130,7 +130,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     hints = hints(state, {:historical_depth, resource})
 
     recovery =
-      for {at, :success, age, _request, height} <- state.bracket.observations,
+      for {at, :success, age, _request, height} <- Bracket.visible(state.bracket),
           do: {at, age, height}
 
     fingerprint =
@@ -212,7 +212,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
       {@version, %__MODULE__{} = state} ->
         state = struct(__MODULE__, Map.from_struct(state))
         state = update_in(state.bracket.observations, &MapSet.new(&1, fn row -> row end))
-        state = %{state | bracket: Bracket.restore(state.bracket)}
+        state = %{state | bracket: state.bracket |> Bracket.checkpoint() |> Bracket.normalize()}
 
         if valid_state?(state),
           do: {:ok, classify(state, System.system_time(:millisecond))},
@@ -233,7 +233,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   defp classify(state, now_ms) do
     bracket = Bracket.decay(state.bracket, now_ms)
 
-    if Bracket.has_failure?(bracket) and not Bracket.incomplete?(bracket, now_ms, @retention_ms) do
+    if Bracket.has_failure?(bracket) do
       classify_failures(state, bracket, now_ms)
     else
       %{state | bracket: bracket, classification: :unknown, hint: nil, memory: nil}
@@ -241,7 +241,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   defp classify_failures(state, bracket, now_ms) do
-    {failures, successes} = Enum.split_with(bracket.observations, &(elem(&1, 1) == :failure))
+    {failures, successes} = Enum.split_with(Bracket.visible(bracket), &(elem(&1, 1) == :failure))
     fresh = Enum.filter(failures, &(now_ms - elem(&1, 0) < @freshness_ms))
 
     age_failures =
@@ -413,9 +413,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
       is_integer(state.epoch) and state.epoch >= 0 and
       (is_nil(state.observed_at_ms) or
          (is_integer(state.observed_at_ms) and state.observed_at_ms >= 0)) and
-      (is_nil(state.bracket.overflow_at_ms) or
-         (is_integer(state.observed_at_ms) and
-            state.bracket.overflow_at_ms <= state.observed_at_ms)) and
       with {:ok, payload} <- Bracket.encode(state.bracket),
            {:ok, _} <- Bracket.decode(payload),
            do: true,

@@ -104,8 +104,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
     now_ms = System.system_time(:millisecond)
     fresh = Bracket.decay(state.bracket, now_ms)
 
-    with false <- Bracket.incomplete?(fresh, now_ms, @freshness_ms),
-         witness when is_map(witness) <- supported_failure(fresh, now_ms) do
+    if witness = supported_failure(fresh, now_ms) do
       [
         %{
           kind: :span_limit,
@@ -114,7 +113,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
           support: %{
             largest_success: Bracket.bounds(fresh).largest_success,
             smallest_failure: witness.value,
-            observations: MapSet.size(fresh.observations)
+            observations: MapSet.size(Bracket.visible(fresh))
           },
           learner: __MODULE__,
           version: @version,
@@ -123,7 +122,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
         }
       ]
     else
-      _ -> []
+      []
     end
   end
 
@@ -131,7 +130,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   def publication(%__MODULE__{} = state) do
     hints = hints(state, {:span_limit, :logs})
 
-    {{Enum.sort(state.bracket.observations),
+    {{Enum.sort(Bracket.visible(state.bracket)),
       Enum.map(hints, &Map.take(&1, [:value, :observed_at_ms, :expires_at_ms]))},
      if(hints != [], do: :timer.minutes(15))}
   end
@@ -184,7 +183,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
          true <- MapSet.size(rows) in 1..128,
          {:ok, payload} <- Bracket.encode(bracket),
          {:ok, normalized} <- Bracket.decode(payload),
-         true <- is_nil(normalized.overflow_at_ms) or normalized.overflow_at_ms <= observed,
          true <-
            Enum.all?(normalized.observations, fn {at, _, value, _, height} ->
              at <= observed and is_integer(value) and value >= 0 and
@@ -206,10 +204,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   defp observation_kind(_), do: :skip
 
   defp supported_failure(bracket, now_ms) do
-    successes = Enum.filter(bracket.observations, &(elem(&1, 1) == :success))
+    successes = Enum.filter(Bracket.visible(bracket), &(elem(&1, 1) == :success))
 
     failures =
-      Enum.filter(bracket.observations, fn
+      Enum.filter(Bracket.visible(bracket), fn
         {at, :failure, span, <<"request:", _hash::binary-size(43)>>, _} ->
           now_ms - at < @freshness_ms and
             not Enum.any?(successes, fn {s_at, _, s_span, _, _} ->
