@@ -2,6 +2,7 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
   use ExUnit.Case, async: false
   alias Lasso.Config.MethodPolicy
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias LassoWeb.Dashboard.{EventStream, MetricsStore, TrafficCounters}
   @moduletag :harness
   @moduletag feature: ["core-websocket-7"]
 
@@ -99,7 +100,7 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
     end)
   end
 
-  test "a dashboard crash leaves HTTP and an in-flight WebSocket read available" do
+  test "dashboard worker crashes preserve the live stream and RPC ingress" do
     journey(fn tenant, fleet ->
       token = make_ref()
       Fleet.script(fleet, @long_method, [{:hold, token}])
@@ -110,25 +111,36 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
         Rpc.send!(wire, @long_method, ["0x" <> String.duplicate("ab", 32)], 1)
         assert held(fleet) == token
 
-        store = Process.whereis(LassoWeb.Dashboard.MetricsStore)
-        monitor = Process.monitor(store)
-        Process.exit(store, :kill)
-        assert_receive {:DOWN, ^monitor, :process, ^store, :killed}, 5_000
+        assert :ok = EventStream.subscribe(tenant.profile)
+        assert {:ok, stream} = EventStream.ensure_started(tenant.profile)
 
-        Settle.await("dashboard metrics store restarted", fn ->
-          case Process.whereis(LassoWeb.Dashboard.MetricsStore) do
-            pid when is_pid(pid) and pid != store -> {:ok, pid}
-            _ -> :restarting
-          end
-        end)
+        for worker <- [MetricsStore, TrafficCounters] do
+          crash_and_await_restart(worker)
+          assert {:ok, ^stream} = EventStream.ensure_started(tenant.profile)
 
-        assert %{status: 200, body: %{"result" => "0x10"}} =
-                 Rpc.call(tenant, @short_method, ["0x1", "latest"])
+          assert %{status: 200, body: %{"result" => "0x10"}} =
+                   Rpc.call(tenant, @short_method, ["0x1", "latest"])
+        end
 
         assert :ok = Fleet.release(fleet, token, {:answer, "0x7"})
         assert %{"id" => 1, "result" => "0x7"} = frame(wire)
       after
+        EventStream.unsubscribe(tenant.profile)
         Rpc.close!(wire)
+      end
+    end)
+  end
+
+  defp crash_and_await_restart(worker) do
+    pid = Process.whereis(worker)
+    monitor = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5_000
+
+    Settle.await("#{inspect(worker)} restarted", fn ->
+      case Process.whereis(worker) do
+        replacement when is_pid(replacement) and replacement != pid -> {:ok, replacement}
+        _ -> :restarting
       end
     end)
   end
