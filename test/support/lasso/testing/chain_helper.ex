@@ -105,6 +105,15 @@ defmodule Lasso.Testing.ChainHelper do
     end
   end
 
+  @doc "Adds a test provider through the published chain's profile document."
+  def add_provider(profile, chain_id, attrs) do
+    document = profile_document(profile)
+    {name, chain} = Enum.find(document.chains, fn {_, chain} -> chain.chain_id == chain_id end)
+    provider = provider(attrs, nil)
+    chain = %{chain | providers: chain.providers ++ [provider]}
+    publish(document, Map.put(document.chains, name, chain))
+  end
+
   @doc "Removes a test chain through its profile document."
   def remove_chain(profile, chain_id) do
     with {:ok, chain} <- ConfigStore.get_chain(profile, chain_id) do

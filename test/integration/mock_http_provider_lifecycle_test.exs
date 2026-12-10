@@ -3,7 +3,7 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.{Catalog, ProbeCoordinator}
+  alias Lasso.Providers.{Catalog, InstanceSupervisor, ProbeCoordinator}
   alias Lasso.RPC.TransportRegistry
   alias Lasso.Testing.MockHTTPProvider
 
@@ -51,7 +51,8 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
 
     assert {:ok, %{mock?: true}} = Catalog.get_instance(instance_id)
 
-    probe_pid = start_supervised!({ProbeCoordinator, chain_id})
+    probe_pid = GenServer.whereis(ProbeCoordinator.via_name(chain_id))
+    assert is_pid(probe_pid)
     ProbeCoordinator.reload_instances(chain_id)
     Process.sleep(25)
     send(probe_pid, :tick)
@@ -75,7 +76,14 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
 
   defp assert_provider_ready(profile, chain_id, provider_id) do
     assert {:ok, _provider} = ConfigStore.get_provider(profile, chain_id, provider_id)
-    assert is_binary(Catalog.lookup_instance_id(profile, chain_id, provider_id))
+    instance_id = Catalog.lookup_instance_id(profile, chain_id, provider_id)
+    assert is_binary(instance_id)
+    supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
+
+    assert {{:circuit, :http}, breaker, :worker, _} =
+             List.keyfind(Supervisor.which_children(supervisor), {:circuit, :http}, 0)
+
+    assert Process.alive?(breaker)
     assert {:ok, _channel} = TransportRegistry.get_channel(profile, chain_id, provider_id, :http)
     assert [{pid, _}] = Registry.lookup(Lasso.Registry, {:http_provider, provider_id})
     assert Process.alive?(pid)
