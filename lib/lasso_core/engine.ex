@@ -399,6 +399,8 @@ defmodule LassoCore.Engine do
     %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
   end
 
+  # A profile rule can make a shared instance's error definitive for that profile
+  # while the shared classification still allows fallback.
   defp error_priority(category)
        when category in [
               :execution_revert,

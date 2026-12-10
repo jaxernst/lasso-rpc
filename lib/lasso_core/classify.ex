@@ -66,8 +66,9 @@ defmodule LassoCore.Classify do
   @invalid_params -32_602
   @internal_error -32_603
 
-  # Geth-compatible EVM execution error. Returned for reverts, out-of-gas,
-  # invalid opcodes, and related deterministic application failures.
+  # Code 3 means an EVM revert in geth (revertError), Erigon (RevertError), Nethermind
+  # (ErrorCodes.ExecutionReverted), Besu (REVERT_ERROR) and reth (ExecutionError).
+  # Geth and Nethermind return -32000 for other execution failures such as out-of-gas.
   @evm_execution_error 3
 
   # Server error range: -32_000 to -32_099 (reserved by spec)
@@ -947,6 +948,10 @@ defmodule LassoCore.Classify do
 
   defp classify_ethereum_extension(code) do
     case code do
+      # Recognized wording, including rate limits, is checked before this code fallback.
+      # Unmatched -32001 reads as block-not-available here based on reth's HeaderNotFound.
+      # EIP-1474 defines it as "Resource not found". Besu uses -32000 with "Block not found".
+      # Geth and Erigon also signal missing blocks by wording such as "header not found".
       -32_001 -> :block_not_available
       -32_006 -> :capability_violation
       @rate_limit_error -> :rate_limit
