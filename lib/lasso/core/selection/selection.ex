@@ -16,6 +16,7 @@ defmodule Lasso.RPC.Selection do
   """
 
   require Logger
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Observations.HeadSnapshot
@@ -167,6 +168,8 @@ defmodule Lasso.RPC.Selection do
   @spec select_channels(String.t(), pos_integer(), String.t(), keyword()) :: [Channel.t()]
   def select_channels(profile, chain_id, method, opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
+    ReplayProbe.note({:path, :eager})
+
     case capture_selection_snapshot(profile, chain_id, method, opts) do
       {:ok, snapshot, plan} -> select_channels_from_plan(snapshot, plan, method, opts)
       {:unavailable, _} -> []
@@ -259,13 +262,16 @@ defmodule Lasso.RPC.Selection do
         {_transport, workload_key, filters, head_snapshot} = routing_inputs(plan, method, opts)
         opts = Keyword.put(opts, :head_suitability, filters.head_suitability)
 
-        {ranked, hedge} =
-          ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters)
-
-        cursor =
-          CandidateCursor.new_ranked(snapshot, plan, method, opts, ranked, filters, head_snapshot)
-
-        %{cursor | hedge: hedge}
+        ranked_cursor(
+          snapshot,
+          plan,
+          method,
+          opts,
+          strategy_mod,
+          workload_key,
+          filters,
+          head_snapshot
+        )
 
       {:unavailable, _} = failure ->
         failure
@@ -316,7 +322,16 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp ranked_candidates(plan, method, opts, strategy_mod, workload_key, filters) do
+  defp ranked_cursor(
+         snapshot,
+         plan,
+         method,
+         opts,
+         strategy_mod,
+         workload_key,
+         filters,
+         head_snapshot
+       ) do
     candidates = candidates_from_inputs(plan, filters, :deferred_gates)
 
     entries =
@@ -326,10 +341,10 @@ defmodule Lasso.RPC.Selection do
 
     entries_by_key =
       Map.new(entries, fn {channel, candidate, transport} ->
-        {{channel.instance_id, transport}, {candidate, transport}}
+        {{channel.instance_id, transport}, {:ranked, candidate, transport}}
       end)
 
-    {ranked, hedge} =
+    ranked =
       entries
       |> Enum.map(&elem(&1, 0))
       |> filter_capable_channels(method)
@@ -343,19 +358,16 @@ defmodule Lasso.RPC.Selection do
         strategy_mod
       )
 
-    entry = &Map.fetch!(entries_by_key, {&1.instance_id, &1.transport})
-
-    hedge =
-      case hedge do
-        %Channel{} ->
-          {candidate, transport} = entry.(hedge)
-          {:ranked, candidate, transport}
-
-        none ->
-          none
-      end
-
-    {Enum.map(ranked, entry), hedge}
+    CandidateCursor.new_ranked(
+      snapshot,
+      plan,
+      method,
+      opts,
+      ranked,
+      entries_by_key,
+      filters,
+      head_snapshot
+    )
   end
 
   defp ranking_channel(plan, candidate, transport) do
@@ -502,7 +514,8 @@ defmodule Lasso.RPC.Selection do
 
     if Enum.any?(candidates, & &1.learned_feedback_degraded?) and
          strategy in [:fastest, :balanced_fast] do
-      {channels |> Enum.map(&{&1, &1.provider_id, &1.transport}) |> Rank.by_name(), nil}
+      entries = Enum.map(channels, &{&1, &1.provider_id, &1.transport})
+      {ReplayProbe.rank(:by_name, [entries]), nil}
     else
       ranked =
         strategy_mod.rank_channels(

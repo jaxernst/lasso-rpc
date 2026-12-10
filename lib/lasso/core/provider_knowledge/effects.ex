@@ -8,7 +8,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   alias Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth
   alias Lasso.RPC.Selection.HeadSuitability
   alias Lasso.RPC.TransportRegistry
-  alias LassoCore.Rank
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @kinds [:method_refusal, :span_limit, :historical_depth]
   @max_head_evidence 2
@@ -78,11 +78,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   follow; the returned set names them so they can wait behind the rest of their
   availability tier. Shadow-mode effects never change the order.
   """
-  @spec order_with_decision(list(), term(), binary(), map()) ::
+  @spec order_with_decision(list(), term(), binary(), map(), (list() -> tuple())) ::
           {list(), MapSet.t(HeadSuitability.route()), [map()]}
-  def order_with_decision([], _plan, _method, _context), do: {[], MapSet.new(), []}
+  def order_with_decision([], _plan, _method, _context, _precedence), do: {[], MapSet.new(), []}
 
-  def order_with_decision(descriptors, plan, method, context) do
+  def order_with_decision(descriptors, plan, method, context, precedence) do
     historical_mode = mode(:historical_depth, plan.profile)
     head = Map.get(context, :head_suitability)
 
@@ -117,12 +117,14 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
       end
 
-    {applied, deferred, head_only} =
+    entries =
       [descriptors, classes, learned]
       |> Enum.zip_with(fn [descriptor, class, learned?] ->
         {descriptor, class, is_map(learned?)}
       end)
-      |> Rank.precedence()
+
+    ReplayProbe.note({:rank, :precedence, ReplayProbe.rank_inputs(:precedence, [entries])})
+    {applied, deferred, head_only} = precedence.(entries)
 
     deferred = for descriptor <- deferred, into: MapSet.new(), do: Decision.route(descriptor)
     order = %{baseline: descriptors, applied: applied}
