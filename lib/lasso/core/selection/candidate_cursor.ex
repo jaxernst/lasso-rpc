@@ -301,6 +301,18 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
+  @doc "Pops a just-captured cursor without another currency check."
+  @spec next_fresh(t()) :: {:ok, Channel.t(), t()} | {:done, t()}
+  def next_fresh(%__MODULE__{returned: returned, limit: limit} = cursor) when returned >= limit,
+    do: {:done, cursor}
+
+  def next_fresh(%__MODULE__{snapshot: snapshot} = cursor) do
+    case scan(%{cursor | snapshot: :fresh}) do
+      {:ok, channel, rest} -> {:ok, channel, %{rest | snapshot: snapshot}}
+      {:done, rest} -> {:done, %{rest | snapshot: snapshot}}
+    end
+  end
+
   @doc "Assesses remaining cached channels without opening uncached routes."
   @spec next_cached(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
   def next_cached(%__MODULE__{} = cursor),
@@ -339,6 +351,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
+  defp current?(%__MODULE__{snapshot: :fresh}), do: true
+
   defp current?(cursor) do
     ReplayProbe.read :catalog_current do
       Catalog.snapshot() == cursor.snapshot
@@ -364,6 +378,49 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       }
     end
   end
+
+  @doc "Rebinds previously admitted routes and removes them from the fresh cursor's first pass."
+  @spec retain_passed_over(t(), [Channel.t()]) :: {t(), [Channel.t()]}
+  def retain_passed_over(cursor, channels) do
+    {cursor, kept} =
+      Enum.reduce(channels, {cursor, []}, fn held, {cursor, kept} ->
+        identity = channel_identity(held)
+
+        {pinned, pinned_rest} =
+          Enum.split_with(cursor.pinned, &(channel_identity(&1) == identity))
+
+        {descriptors, descriptor_rest} =
+          Enum.split_with(cursor.descriptors, &(descriptor_identity(&1) == identity))
+
+        rebound =
+          case {pinned, descriptors} do
+            {[channel | _], _} ->
+              [channel | kept]
+
+            {[], [descriptor | _]} ->
+              case materialize(cursor, descriptor) do
+                {:ok, channel, _tier, nil} -> [channel | kept]
+                _ -> kept
+              end
+
+            {[], []} ->
+              kept
+          end
+
+        {%{cursor | pinned: pinned_rest, descriptors: descriptor_rest}, rebound}
+      end)
+
+    {cursor, Enum.reverse(kept)}
+  end
+
+  defp channel_identity(channel),
+    do: {channel.provider_id, channel.instance_id, channel.transport}
+
+  defp descriptor_identity({provider, transport}),
+    do: {provider.id, provider.instance_id, transport}
+
+  defp descriptor_identity({:ranked, provider, transport}),
+    do: {provider.id, provider.instance_id, transport}
 
   defp exclude_preview(%{steer_preview: channels} = context, provider_id),
     do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}

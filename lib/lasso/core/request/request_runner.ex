@@ -135,13 +135,20 @@ defmodule Lasso.RPC.RequestRunner do
   defp action(state, _binding), do: state
 
   defp candidate(%{walk: walk} = state, id, binding) do
-    case Shell.take_candidate(walk.source, walk.ctx, walk.guard) do
-      {%Channel{} = channel, rest, ctx} ->
+    case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
+      {%Channel{} = channel, rest, ctx, held} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
 
         state = %{
           state
-          | walk: %{walk | ctx: ctx, channel: channel, source: rest, rest: rest},
+          | walk: %{
+              walk
+              | ctx: ctx,
+                channel: channel,
+                source: rest,
+                rest: rest,
+                passed_over: held
+            },
             fallback: nil
         }
 
@@ -151,9 +158,18 @@ defmodule Lasso.RPC.RequestRunner do
           :ok -> gate(state, id, binding)
         end
 
-      {nil, _, ctx} ->
-        state = %{state | walk: %{walk | ctx: ctx}}
-        retry = if walk.passed_over == [], do: nil, else: :passed_over
+      {nil, {:capture_refused, refusal}, ctx, _held} ->
+        case Shell.caller_and_deadline(ctx, walk.guard) do
+          :ok -> Shell.finish({:capture_refused, refusal}, %{walk | ctx: ctx})
+          closed -> refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, closed})
+        end
+
+      {nil, {:capture_closed, reason}, ctx, _held} ->
+        refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
+
+      {nil, rest, ctx, held} ->
+        state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
+        retry = if held == [], do: nil, else: :passed_over
         refuse(state, id, binding, :no_candidate, retry)
     end
   end
@@ -688,8 +704,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A stale last send at the cap ends as candidate exhaustion when its retry would pop nothing.
   defp cap_ending(%{kind: :head_rejected}, :dispatch_budget_exhausted = ending, true, walk) do
-    case Shell.take_candidate(walk.source, walk.ctx, walk.guard) do
-      {nil, _, ctx} -> {:no_candidate, ctx}
+    case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
+      {nil, _, ctx, _held} -> {:no_candidate, ctx}
       _candidate -> {ending, walk.ctx}
     end
   end

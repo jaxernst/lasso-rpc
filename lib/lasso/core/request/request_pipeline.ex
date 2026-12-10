@@ -220,8 +220,7 @@ defmodule Lasso.RPC.RequestPipeline do
            {:payload, PreparedRequest.new(ctx.rpc_request, nonce), ctx},
          ctx = RequestContext.set_prepared_request(ctx, prepared),
          {:prepared, :ok, _} <- {:prepared, caller_and_deadline(ctx, guard), ctx},
-         {:pin, :ok, _} <- {:pin, provider_override(ctx.opts, ctx), ctx},
-         {:declared, :serves, _} <- {:declared, declared_refusal(ctx, ctx.opts), ctx},
+         :ok <- validate_capture(ctx),
          {:continue, ctx} <- Admission.choose(ctx, guard),
          {:admitted, :ok, _} <- {:admitted, caller_and_deadline(ctx, guard), ctx} do
       {:continue, %{walk | ctx: ctx}}
@@ -232,13 +231,8 @@ defmodule Lasso.RPC.RequestPipeline do
       {:payload, {:error, reason}, ctx} ->
         finish(:refuse_payload, %{walk | ctx: ctx, local: reason})
 
-      {:pin, :missing, ctx} ->
-        refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
-        finish({:refuse_pin, refusal}, %{walk | ctx: ctx})
-
-      {:declared, {_refusal, error}, ctx} ->
-        ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
-        finish(:return_local_error, %{walk | ctx: ctx, local: error})
+      {:capture_refused, refusal, ctx} ->
+        finish({:capture_refused, refusal}, %{walk | ctx: ctx})
 
       {:ok, result, ctx} ->
         case caller_and_deadline(ctx, guard) do
@@ -267,6 +261,20 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp capture_routing(ctx), do: ctx
+
+  defp validate_capture(ctx) do
+    case provider_override(ctx.opts, ctx) do
+      :ok ->
+        case declared_refusal(ctx, ctx.opts) do
+          :serves -> :ok
+          {_refusal, error} -> {:capture_refused, {:declared, error}, ctx}
+        end
+
+      :missing ->
+        refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
+        {:capture_refused, {:refuse_pin, refusal}, ctx}
+    end
+  end
 
   defp pin_refusal({:ok, _snapshot, %{route: %{mode: :only} = route}}, provider_id),
     do: if(provider_id in route.providers, do: :not_found, else: :outside_route)
@@ -328,26 +336,13 @@ defmodule Lasso.RPC.RequestPipeline do
 
   @doc "Selects the request's candidates and pops the first; the observation says what it found."
   def select_channels(%{ctx: ctx, guard: caller_guard} = walk) do
-    channel_source = build_channel_source(ctx.opts)
     ctx = if ctx.request_start_ms, do: ctx, else: RequestContext.mark_request_start(ctx)
 
-    # Facts belong to one selection phase. Only this phase's cursor may supply
-    # them, so list, override and unavailable phases carry none.
-    ctx = %{ctx | request_facts: nil}
-
-    # Get channels from the source
     ctx = RequestContext.mark_selection_start(ctx)
-
-    source = get_channels_from_source(channel_source, ctx)
-
-    candidates =
-      case source do
-        {:unavailable, _} -> []
-        candidates -> candidates
-      end
+    {source, ctx} = selection_source(ctx)
 
     {selected, remaining, candidate_labels, ctx} =
-      prepare_candidates(candidates, ctx, caller_guard)
+      prepare_candidates(source, ctx, caller_guard)
 
     ctx =
       RequestContext.mark_selection_end(ctx,
@@ -359,8 +354,11 @@ defmodule Lasso.RPC.RequestPipeline do
      %{walk | ctx: ctx, source: {selected, remaining}, selection: source}}
   end
 
-  @spec get_channels_from_source(channel_source(), RequestContext.t()) :: selection_source()
-  defp get_channels_from_source(channel_source, ctx), do: channel_source.(ctx)
+  defp selection_source(ctx) do
+    # Ranked facts belong to the cursor that selected them.
+    ctx = %{ctx | request_facts: nil}
+    {build_channel_source(ctx.opts).(ctx), ctx}
+  end
 
   defp retain_learning_decision(existing, decision),
     do: LearningDecision.retain(existing, decision)
@@ -876,18 +874,26 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_answer({:selected, picked, :deadline_exhausted}, walk),
     do: prepare_answer({:selection_bounded, picked}, walk)
 
+  defp prepare_answer(
+         {:selected, :none, :ok},
+         %{source: {nil, {:capture_refused, refusal}}} = walk
+       ),
+       do: prepare_answer({:capture_refused, refusal}, walk)
+
   defp prepare_answer({:selected, :none, :ok}, walk) do
-    %{selection: candidates, source: {nil, remaining}, ctx: ctx} = walk
-
-    {ctx, error} =
-      handle_no_channels(
-        ctx,
-        selection_exhaustion_reason(candidates),
-        exhausted_selection(remaining, candidates)
-      )
-
+    %{selection: original, source: {nil, remaining}, ctx: ctx} = walk
+    selection = exhausted_selection(remaining, original)
+    {ctx, error} = handle_no_channels(ctx, selection_exhaustion_reason(selection), selection)
     prepared_error(error, RequestContext.put_terminal_reason(ctx, :no_candidates))
   end
+
+  defp prepare_answer({:capture_refused, {:declared, error}}, %{ctx: ctx} = walk) do
+    ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
+    prepare_answer(:return_local_error, %{walk | ctx: ctx, local: error})
+  end
+
+  defp prepare_answer({:capture_refused, {:refuse_pin, _} = refusal}, walk),
+    do: prepare_answer(refusal, walk)
 
   defp prepare_answer({:render, %JError{} = error}, %{ctx: ctx}),
     do: render_runner_error(error, ctx)
@@ -973,8 +979,9 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_answer({:stop, reason}, %{ctx: ctx}),
     do: prepare_bounded_error(ctx, reason)
 
-  defp exhausted_selection(%CandidateCursor{} = cursor, _candidates), do: cursor
-  defp exhausted_selection(_remaining, candidates), do: candidates
+  defp exhausted_selection(%CandidateCursor{} = cursor, _original), do: cursor
+  defp exhausted_selection({:unavailable, _} = source, _original), do: source
+  defp exhausted_selection(_remaining, original), do: original
 
   defp log_selection_deadline(:none, {:error, _, %{selected_provider: nil}}, ctx, source),
     do: Exhaustion.log_failure(ctx, source, :deadline_exhausted)
@@ -1001,106 +1008,123 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp prepare_candidates(channels, ctx, guard) when is_list(channels) do
     channels = deduplicate_attempted_instances(channels, ctx)
-    {selected, remaining, ctx} = next_candidate(channels, ctx, guard)
-
-    labels =
-      Enum.map(channels, &"#{&1.provider_id}:#{&1.transport}")
-
+    {selected, remaining, ctx, _held} = next_candidate(channels, ctx, guard, [])
+    labels = Enum.map(channels, &"#{&1.provider_id}:#{&1.transport}")
     {selected, remaining, labels, ctx}
   end
 
   defp prepare_candidates(%CandidateCursor{} = cursor, ctx, guard) do
     cursor = order_siblings(cursor, ctx)
-    {selected, remaining, ctx} = next_candidate(cursor, ctx, guard)
+    {selected, remaining, ctx, _held} = next_candidate(cursor, ctx, guard, [])
 
     labels =
       case {cursor.candidate_labels, selected} do
-        {[_ | _] = candidate_labels, _selected} ->
-          candidate_labels
-
-        {[], %Channel{} = channel} ->
-          ["#{channel.provider_id}:#{channel.transport}"]
-
-        {[], nil} ->
-          []
+        {[_ | _] = candidate_labels, _selected} -> candidate_labels
+        {[], %Channel{} = channel} -> ["#{channel.provider_id}:#{channel.transport}"]
+        {[], nil} -> []
       end
 
     {selected, remaining, labels, ctx}
   end
 
-  @doc """
-  Pops the walk's next candidate, listing a channel the cursor materializes among the
-  request's candidates.
-  """
-  def take_candidate({channel, rest}, ctx, _guard),
-    do: {channel, rest, track_materialized_candidate(ctx, channel)}
+  defp prepare_candidates({:unavailable, _} = source, ctx, _guard),
+    do: {nil, source, [], ctx}
 
-  def take_candidate(source, ctx, guard) do
-    case next_candidate(source, ctx, guard) do
-      {%Channel{} = channel, rest, ctx} when not is_list(source) ->
-        {channel, rest, track_materialized_candidate(ctx, channel)}
+  @doc "Pops the next candidate and retains any admissions held for last resort."
+  def take_candidate({channel, rest}, ctx, _guard, held),
+    do: {channel, rest, track_materialized_candidate(ctx, channel), held}
+
+  def take_candidate(source, ctx, guard, held) do
+    case next_candidate(source, ctx, guard, held) do
+      {%Channel{} = channel, rest, ctx, held} when not is_list(source) ->
+        {channel, rest, track_materialized_candidate(ctx, channel), held}
 
       result ->
         result
     end
   end
 
-  defp next_candidate([%Channel{} = channel | rest], ctx, _guard), do: {channel, rest, ctx}
-  defp next_candidate([], ctx, _guard), do: {nil, [], ctx}
+  defp next_candidate([%Channel{} = channel | rest], ctx, _guard, held),
+    do: {channel, rest, ctx, held}
 
-  defp next_candidate(%CandidateCursor{} = cursor, ctx, guard) do
+  defp next_candidate(%CandidateCursor{} = cursor, ctx, guard, held) do
+    pop_cursor(cursor, ctx, guard, held, &CandidateCursor.next_with_evidence/1)
+  end
+
+  defp next_candidate(source, ctx, _guard, held), do: {nil, source, ctx, held}
+
+  defp pop_cursor(cursor, ctx, guard, held, pop) do
     {cursor, ctx} = capture_cursor_decisions(cursor, ctx)
 
-    case CandidateCursor.next_with_evidence(cursor) do
+    case pop.(cursor) do
       {:ok, channel, remaining} ->
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
 
         if RequestContext.attempted_instance?(ctx, channel.instance_id, channel.transport) do
-          next_candidate(remaining, ctx, guard)
+          pop_cursor(remaining, ctx, guard, held, pop)
         else
-          {channel, remaining, ctx}
+          {channel, remaining, ctx, held}
         end
 
       {:done, remaining} ->
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
-        {nil, remaining, ctx}
+        {nil, remaining, ctx, held}
 
-      {:stale, remaining} ->
-        recapture_candidate(remaining, ctx, guard)
+      {:stale, previous} ->
+        recapture_candidate(previous, ctx, guard, held)
     end
   end
 
-  defp recapture_candidate(previous, ctx, guard) do
+  defp recapture_candidate(previous, ctx, guard, held) do
     case caller_and_deadline(ctx, guard) do
       :ok ->
         ctx = capture_routing(%{ctx | routing_capture: nil})
-        source = get_channels_from_source(build_channel_source(ctx.opts), ctx)
-        source = refresh_candidate_source(source, previous, ctx)
-        next_candidate(source, ctx, guard)
 
-      _closed ->
-        {nil, previous, ctx}
+        case validate_capture(ctx) do
+          :ok ->
+            {source, ctx} = selection_source(ctx)
+            excluded = dispatched_provider_ids(ctx, previous.excluded_provider_ids)
+            pop_refreshed(source, ctx, guard, held, excluded)
+
+          {:capture_refused, refusal, ctx} ->
+            if RequestContext.dispatch_count(ctx) == 0,
+              do: {nil, {:capture_refused, refusal}, ctx, []},
+              else: {nil, [], ctx, []}
+        end
+
+      closed ->
+        {nil, {:capture_closed, closed}, ctx, []}
     end
   end
 
-  defp refresh_candidate_source(%CandidateCursor{} = cursor, previous, ctx) do
-    cursor =
-      Enum.reduce(
-        previous.excluded_provider_ids,
-        cursor,
-        &CandidateCursor.exclude_provider(&2, &1)
-      )
+  defp dispatched_provider_ids(ctx, excluded) do
+    ledger = RequestContext.dispatched_provider_ids(ctx)
 
-    order_siblings(cursor, ctx)
+    Enum.reduce(Selection.providers(ctx.routing_capture), excluded, fn provider, excluded ->
+      if MapSet.member?(ledger, BoundedIdentifier.encode(provider.id)),
+        do: MapSet.put(excluded, provider.id),
+        else: excluded
+    end)
   end
 
-  defp refresh_candidate_source({:unavailable, _}, _previous, _ctx), do: []
-
-  defp refresh_candidate_source(channels, previous, ctx) when is_list(channels) do
-    channels
-    |> Enum.reject(&MapSet.member?(previous.excluded_provider_ids, &1.provider_id))
-    |> deduplicate_attempted_instances(ctx)
+  defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do
+    cursor = Enum.reduce(excluded, cursor, &CandidateCursor.exclude_provider(&2, &1))
+    {cursor, held} = CandidateCursor.retain_passed_over(cursor, held)
+    cursor = order_siblings(cursor, ctx)
+    pop_cursor(cursor, ctx, guard, held, &CandidateCursor.next_fresh/1)
   end
+
+  defp pop_refreshed(source, ctx, guard, _held, excluded) when is_list(source) do
+    source =
+      source
+      |> Enum.reject(&MapSet.member?(excluded, &1.provider_id))
+      |> deduplicate_attempted_instances(ctx)
+
+    next_candidate(source, ctx, guard, [])
+  end
+
+  defp pop_refreshed({:unavailable, _} = source, ctx, _guard, _held, _excluded),
+    do: {nil, source, ctx, []}
 
   # Each selection phase records the facts and head reference it used, so every
   # dispatch from that phase, including a delayed retry, evaluates the same
@@ -1749,13 +1773,13 @@ defmodule Lasso.RPC.RequestPipeline do
   defp steer_window([], _ctx, _count, channels), do: {Enum.reverse(channels), []}
 
   defp alternate(cursor, ctx, guard, routes) do
-    case next_candidate(cursor, ctx, guard) do
-      {%Channel{} = channel, rest, ctx} ->
+    case next_candidate(cursor, ctx, guard, []) do
+      {%Channel{} = channel, rest, ctx, _held} ->
         if MapSet.member?(routes, {channel.instance_id, channel.transport}),
           do: {channel, rest, ctx},
           else: alternate(rest, ctx, guard, routes)
 
-      {nil, rest, ctx} ->
+      {nil, rest, ctx, _held} ->
         {nil, rest, ctx}
     end
   end
