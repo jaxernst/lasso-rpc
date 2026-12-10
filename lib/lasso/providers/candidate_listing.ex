@@ -7,7 +7,7 @@ defmodule Lasso.Providers.CandidateListing do
   2. WS liveness (shared upstream connection state)
   3. Circuit breaker state
   4. Rate limit state
-  5. Archival filtering
+  5. Declared history filtering
   6. `subscribe_new_heads` capability filtering (newHeads-only)
   7. Exclude list
   8. Method capability filtering across eligible routes
@@ -17,7 +17,16 @@ defmodule Lasso.Providers.CandidateListing do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.{Catalog, InstanceState}
-  alias Lasso.RPC.{AttemptProjection, Channel, RoutingPlan, Selection, SelectionFilters}
+
+  alias Lasso.RPC.{
+    AttemptProjection,
+    Channel,
+    HistoryFrom,
+    RoutingPlan,
+    Selection,
+    SelectionFilters
+  }
+
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RoutingEvidence.Workload
   alias LassoCore.Eligibility
@@ -139,10 +148,9 @@ defmodule Lasso.Providers.CandidateListing do
       learned_scope || AttemptProjection.scope_state(plan.profile, plan.chain_id, plan.generation)
 
     observed_candidates =
-      Enum.map(
-        plan.providers,
-        &build_candidate(&1, learned_scope, plan, protocol, workload_key, mode)
-      )
+      plan.providers
+      |> with_history(Map.get(filters, :history))
+      |> Enum.map(&build_candidate(&1, learned_scope, plan, protocol, workload_key, mode))
 
     gate_candidates = Eligibility.gate(observed_candidates, eligibility(filters), mode)
     candidates = filter_by_method(gate_candidates, plan, Map.get(filters, :method))
@@ -156,6 +164,11 @@ defmodule Lasso.Providers.CandidateListing do
 
     if capture_rejection and result == [], do: {:error, observed_candidates}, else: result
   end
+
+  defp with_history(providers, {_resource, _height, _head} = history),
+    do: Enum.filter(providers, &HistoryFrom.serves?(Map.get(&1, :history_from, %{}), history))
+
+  defp with_history(providers, _history), do: providers
 
   defp filter_by_method(candidates, _plan, method) when not is_binary(method),
     do: candidates
@@ -192,7 +205,6 @@ defmodule Lasso.Providers.CandidateListing do
       transport: transport_filter(Map.get(filters, :protocol)),
       include_half_open: Map.get(filters, :include_half_open, false) not in [nil, false],
       exclude_rate_limited: Map.get(filters, :exclude_rate_limited, false) not in [nil, false],
-      requires_archival: Map.get(filters, :requires_archival) == true,
       requires_subscribe_new_heads: Map.get(filters, :requires_subscribe_new_heads) == true,
       exclude: exclusions(Map.get(filters, :exclude))
     }
@@ -277,6 +289,7 @@ defmodule Lasso.Providers.CandidateListing do
       instance_id: instance_id,
       route_generation: plan.generation,
       config: provider.config,
+      history_from: Map.get(provider, :history_from, %{}),
       head_freshness_ms: Map.get(provider, :head_freshness_ms),
       transports: transports,
       routing_states: %{http: http_routing, ws: ws_routing},

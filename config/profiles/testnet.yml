@@ -12,9 +12,6 @@ chains:
       # Testnets have less reliable validators - use lenient threshold
       lag_alert_threshold_blocks: 5
 
-    selection:
-      archival_threshold: 128 # ~25 minutes (128 * 12s blocks)
-
     websocket:
       subscribe_new_heads: true
       # Testnets have unstable conditions - use longer threshold
@@ -36,7 +33,9 @@ chains:
         priority: 1
         url: "https://ethereum-sepolia-rpc.publicnode.com"
         ws_url: "wss://ethereum-sepolia-rpc.publicnode.com"
-        archival: false # PHE: Returns blocks but not historical logs (inverted index error)
+        capabilities:
+          limits:
+            history_from: {blocks: {age: 128}, logs: {age: 128}, state: {age: 128}}
 
       # Removed: 0xRPC - domain (0xrpc.io) does not resolve DNS
       # - id: "0xrpc_ethereum_sepolia"
@@ -49,32 +48,30 @@ chains:
         name: "1RPC Ethereum Sepolia"
         priority: 2
         url: "https://1rpc.io/sepolia"
-        archival: false # PHE: Returns blocks but returns empty array for historical logs
+        capabilities:
+          limits:
+            history_from: {age: 128}
 
       - id: "ethereum_sepolia_nodies"
         name: "Nodies Ethereum Sepolia"
         priority: 3
         url: "https://ethereum-sepolia-public.nodies.app"
-        archival: true
 
       - id: "ethereum_sepolia_onfinality"
         name: "OnFinality Ethereum Sepolia"
         priority: 4
         url: "https://eth-sepolia.api.onfinality.io/public"
-        archival: true
 
       # Removed: Tatum - rate limit too restrictive (5 requests per minute)
       # - id: "ethereum_sepolia_tatum"
       #   name: "Tatum Ethereum Sepolia"
       #   priority: 5
       #   url: "https://ethereum-sepolia.gateway.tatum.io"
-      #   archival: false
 
       - id: "ethereum_sepolia_tenderly"
         name: "Tenderly Ethereum Sepolia"
         priority: 6
         url: "https://gateway.tenderly.co/public/sepolia"
-        archival: true
 
   base_sepolia:
     chain_id: 84532
@@ -84,9 +81,6 @@ chains:
       probe_interval_ms: 3000 # 3s - probe every 1.5 blocks (2s block time)
       # L2 testnet - even more lenient for unstable conditions
       lag_alert_threshold_blocks: 5
-
-    selection:
-      archival_threshold: 750 # ~25 minutes (750 * 2s blocks)
 
     websocket:
       subscribe_new_heads: true
@@ -107,27 +101,23 @@ chains:
         name: "Base Official Sepolia"
         priority: 1
         url: "https://sepolia.base.org"
-        archival: true
 
       - id: "base_sepolia_publicnode"
         name: "Base Sepolia PublicNode"
         priority: 2
         url: "https://base-sepolia-rpc.publicnode.com"
         ws_url: "wss://base-sepolia-rpc.publicnode.com"
-        archival: true
 
       - id: "base_sepolia_drpc"
         name: "dRPC Base Sepolia"
         priority: 3
         url: "https://base-sepolia.drpc.org"
         ws_url: "wss://base-sepolia.drpc.org"
-        archival: true
 
       - id: "base_sepolia_nodies"
         name: "Nodies Base Sepolia"
         priority: 4
         url: "https://base-sepolia-public.nodies.app"
-        archival: true
         capabilities:
           limits:
             max_block_range: 500
@@ -141,9 +131,6 @@ chains:
       probe_interval_ms: 2000 # 2s - probe every 8 blocks
       # L2 testnet - lenient threshold for unstable conditions
       lag_alert_threshold_blocks: 20
-
-    selection:
-      archival_threshold: 6000 # ~25 minutes (6000 * 0.25s blocks)
 
     websocket:
       subscribe_new_heads: true
@@ -165,23 +152,19 @@ chains:
         priority: 1
         url: "https://arbitrum-sepolia-rpc.publicnode.com"
         ws_url: "wss://arbitrum-sepolia-rpc.publicnode.com"
-        archival: true
 
       - id: "arbitrum_sepolia_official"
         name: "Arbitrum Sepolia Official"
         priority: 2
         url: "https://sepolia-rollup.arbitrum.io/rpc"
-        archival: true
 
       - id: "arbitrum_sepolia_drpc"
         name: "dRPC Arbitrum Sepolia"
         priority: 3
         url: "https://arbitrum-sepolia.drpc.org"
         ws_url: "wss://arbitrum-sepolia.drpc.org"
-        archival: true
 
       - id: "arbitrum_sepolia_tenderly"
         name: "Tenderly Arbitrum Sepolia"
         priority: 4
         url: "https://arbitrum-sepolia.gateway.tenderly.co"
-        archival: true

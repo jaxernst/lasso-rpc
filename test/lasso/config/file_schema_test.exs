@@ -63,6 +63,26 @@ defmodule Lasso.Config.FileSchemaTest do
     end
   end
 
+  test "explicit history wins over legacy fields and validation names the provider", ctx do
+    legacy =
+      "url: https://rpc.example.com\n        archival: false\n        capabilities:\n          limits:\n            max_block_age: 64\n            block_age_methods: [eth_getBalance]\n            history_from: "
+
+    write_profile(ctx, body(legacy <> "{logs: genesis, blocks: {block: 45}}"))
+    assert {:ok, profile} = FileBackend.load(ctx.backend, "public")
+    assert [provider] = profile.chains["local"].providers
+
+    assert Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities) ==
+             %{logs: :genesis, blocks: {:block, 45}}
+
+    write_profile(ctx, body(legacy <> "{state: {age: -1}}"))
+
+    assert {:error, {:invalid_profile_config, path, reason}} =
+             FileBackend.load(ctx.backend, "public")
+
+    assert path =~ "primary.capabilities.limits.history_from"
+    assert reason =~ "state"
+  end
+
   test "validates tester limits and duplicate provider IDs", ctx do
     for limit <- ["0", "-1", "false", "\"100\""] do
       write_profile(ctx, body(), "name: Public\nslug: public\nrps_limit: #{limit}")
@@ -89,7 +109,7 @@ defmodule Lasso.Config.FileSchemaTest do
     assert chain.monitoring.probe_interval_ms == 12_000
     assert [provider] = chain.providers
     assert provider.name == "primary"
-    refute provider.archival
+    assert Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities).state == {:age, 128}
     assert provider.url == nil
   end
 

@@ -172,16 +172,6 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
     assert AdapterHelpers.estimate_current_block(%{profile: other_slug, chain_id: chain_id}) ==
              200
 
-    assert :ok =
-             AdapterHelpers.validate_block_age(["0x64"], %{profile: slug, chain_id: chain_id}, 5)
-
-    assert {:error, {:max_block_age, 5}} =
-             AdapterHelpers.validate_block_age(
-               ["0x64"],
-               %{profile: other_slug, chain_id: chain_id},
-               5
-             )
-
     # The other profile is at 200. Its head must not make block 100 archival
     # for this profile, whose own qualified reference is 100.
     assert_routed_to_at(slug, chain_id, "peer-a", "0x64")

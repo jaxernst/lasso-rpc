@@ -61,7 +61,7 @@ Config flows `Source → ConfigDoc → Fleet.build → Publisher → Reconciler`
 | Learner | Learns | Precedence |
 |---|---|---|
 | `SpanBracket` | Maximum `eth_getLogs` block range | Declared > fresh local > probe > peer; decays and revalidates |
-| `HistoricalDepth` | Archival or pruning cutoff | Same |
+| `HistoricalDepth` | Historical retention cutoff | Same |
 | `MethodRefusal` | Unsupported methods | Same; declared refusals are final |
 | `OutcomeStatistics` | Latency and failure rate per endpoint, transport and workload | Local to the node and region only; ignores cancelled hedge losers |
 

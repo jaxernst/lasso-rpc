@@ -188,7 +188,7 @@ Lasso.Application
 **Lasso.Providers.CandidateListing** (Module, not GenServer)
 
 - Pure ETS reads for provider selection
-- 8-stage filter pipeline: transport availability, WS liveness, circuit state, rate limits, lag, min block height filtering, archival, exclusions
+- Candidate listing checks declared history, transport availability, WebSocket liveness, circuit and rate-limit state, subscription requirements, explicit exclusions and method support
 
 **ProfileChainSupervisor** (`Lasso.ProfileChainSupervisor`)
 
@@ -403,7 +403,7 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an archival refusal of a historical state read, a quota answer
+the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
 to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
@@ -610,10 +610,13 @@ transport means synced; all assessable transports must lag before it reports
 lagging. Circuit, rate-limit, and connection states still affect overall
 provider status.
 
-Historical request age uses a fresh, concrete reference from the requested
-profile's head snapshot. A qualified or single-upstream uncorroborated reference
-can classify a numeric selector; ambiguous or unavailable evidence cannot.
-Another profile's higher head never makes this profile's request archival.
+Declared age limits use a fresh, qualified head from the request's own profile.
+An uncorroborated, ambiguous, missing, or stale head leaves the age unknown.
+Absolute block floors still apply to known block heights. For block-hash reads,
+providers with full or undeclared history for the resource go first within the
+availability tier, with finite-depth providers still eligible as fallbacks.
+An explicit provider pin still goes first when eligible, including when the pin
+allows failover.
 
 The older chain-wide `ChainState.consensus_height/1` remains available for
 compatibility callers. It derives a P75 height from fresh observations
@@ -845,7 +848,13 @@ When `capabilities` is omitted, defaults to permissive behavior (only `:local_on
 
 The capabilities engine handles:
 - **Method filtering**: `unsupported_categories` and `unsupported_methods`
-- **Parameter validation**: `max_block_range` (eth_getLogs), `max_block_age` (state methods)
+- **Parameter validation** uses `max_block_range` for `eth_getLogs`.
+- **Declared history** uses `limits.history_from` to exclude requests known to
+  predate the resource's depth. Selection captures the block selector and one
+  qualified head reference per phase. Hash reads keep every otherwise eligible
+  provider and use the existing deferred tier for finite depths. A resource
+  declaration takes precedence over learned refusal evidence. Without one,
+  learned refusals can move a provider back in the order.
 - **Error classification**: `error_rules` evaluated top-to-bottom, first match wins
 
 ---

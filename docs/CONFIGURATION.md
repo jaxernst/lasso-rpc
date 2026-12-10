@@ -54,8 +54,6 @@ chains:
       probe_interval_ms: 12000
       lag_alert_threshold_blocks: 5
 
-    selection:
-      archival_threshold: 128
 
     websocket:
       subscribe_new_heads: true
@@ -161,19 +159,6 @@ but not this default, so it keeps observing and its polls and probes spend the
 budget another profile declared. Declare the same budget on every reference, or
 set `background_observations: false` on the others, to keep the upstream idle.
 
-### Selection
-
-Controls archival routing.
-
-| Field | Type | Default | Description |
-|-------|------|---------|-------------|
-| `archival_threshold` | integer | 128 | Blocks before data is considered "archival". Requests for blocks older than `head - threshold` are only routed to archival providers |
-
-Requests that need the latest block prefer providers with a current head; see
-[Head freshness](ROUTING.md#head-freshness). The retired `max_lag_blocks` field
-still loads, has no effect and logs a warning naming the profile and chains.
-Remove it.
-
 ### WebSocket
 
 Controls upstream WebSocket subscription behavior.
@@ -254,7 +239,6 @@ providers:
     priority: 2
     url: "https://eth.llamarpc.com"
     ws_url: "wss://eth.llamarpc.com"
-    archival: true
     subscribe_new_heads: true
     capabilities:
       limits:
@@ -268,7 +252,6 @@ providers:
 | `priority` | integer | No | Lower = higher priority. Used by `:priority` strategy and as tiebreaker |
 | `url` | string | Yes* | HTTP RPC endpoint URL |
 | `ws_url` | string | No | WebSocket RPC endpoint URL. Required for subscriptions |
-| `archival` | boolean | No | Whether this provider serves historical data (default: true) |
 | `subscribe_new_heads` | boolean | No | Override chain-level `subscribe_new_heads` for this provider |
 | `request_budget` | map | No | Per-node outbound JSON-RPC token bucket: `requests_per_second` is a number from 1/86400 (one request a day) to 1000000, such as `5` or `0.0833` (one request every 12 s); optional `burst` is an integer from 1 to 1000000 and defaults to the rate rounded up. Values outside these bounds fail the load or reload with an error naming the field. Shared by HTTP, WebSocket, client attempts and background work; omitted means unlimited unless another reference to the same upstream declares a budget. Below one request per second, this reference gets no background observations by default; see [Small request budgets](#small-request-budgets) |
 | `background_observations` | boolean | No | `false` removes this provider reference's periodic identity checks, block-height polls, and `newHeads` demand (default: true). Shared upstreams may still observe for another enabled reference; client requests and subscriptions remain available, and a routed request that times out still schedules one probe of that upstream |
@@ -394,11 +377,9 @@ Capabilities declare what a provider supports and its limits. Validated at boot 
 ```yaml
 capabilities:
   unsupported_categories: [debug, trace]
-  unsupported_methods: [eth_getLogs]
   limits:
     max_block_range: 10000
-    max_block_age: 1000
-    block_age_methods: [eth_call, eth_getBalance]
+    history_from: {state: {age: 1000}, logs: genesis}
   error_rules:
     - code: 35
       category: capability_violation
@@ -411,8 +392,7 @@ capabilities:
 | `unsupported_categories` | list | Method categories this provider doesn't support (e.g., `debug`, `trace`) |
 | `unsupported_methods` | list | Specific methods this provider doesn't support |
 | `limits.max_block_range` | integer | Max block range for `eth_getLogs` |
-| `limits.max_block_age` | integer | Max block age for state methods (pruned provider) |
-| `limits.block_age_methods` | list | Methods subject to `max_block_age` limit; only methods with a block number parameter (such as `eth_call`, `eth_getBalance`, `eth_getStorageAt`, `eth_getBlockByNumber`) |
+| `limits.history_from` | depth or map | Earliest available history for each declared resource |
 | `error_rules` | list | Provider-specific error classification overrides (first match wins) |
 
 When `capabilities` is omitted, defaults to permissive (only `local_only` methods blocked, no limits).
@@ -423,8 +403,30 @@ the request itself without sending it upstream or spending a `request_budget`
 token, and the error names the declared fact; see
 [declared capabilities](ROUTING.md#declared-capabilities). A wrong declaration
 refuses requests the provider could serve, so correct the declaration rather
-than relying on a fallback. `max_block_age` reads the request's block number parameter, so
-it has no effect on `eth_getLogs`; use `max_block_range` for log queries. Startup and reload now reject `block_age_methods` entries without a readable block number parameter, including previously accepted `eth_getLogs` entries.
+than relying on a fallback.
+
+`history_from` accepts one depth for every resource, or a map with entries for
+`state` (including proofs), `logs`, `blocks` (including receipts), `trace`, and
+`debug`. Use `genesis` for full history, `{block: N}` for block N onward,
+or `{age: N}` for a window extending N blocks behind the qualified head.
+
+An explicit depth excludes reads known to be older than that depth. For a
+block-hash selector, the age is unknown. Within each availability tier,
+history ranking defers providers with finite history behind otherwise
+equivalent peers with full or undeclared history. An explicit provider pin
+still goes first when eligible, including when the pin allows failover. For
+an undeclared resource, refusals can move a provider behind its peers.
+
+Existing YAML can still use `selection.archival_threshold`, `archival`, and
+`max_block_age` with `block_age_methods`. At config load, an explicit
+`history_from` takes precedence for the whole provider. Otherwise,
+`archival: false` sets an age limit on every resource using the chain's
+`selection.archival_threshold` (default 128 blocks). A true or omitted flag
+leaves history undeclared unless a method limit supplies a depth. When
+`block_age_methods` covers every legacy method for a resource, the loader
+applies `max_block_age` or the chain cutoff, whichever is stricter. Partial
+coverage clears even the chain cutoff for that resource and logs a warning
+showing how to declare the depth explicitly.
 
 ## Provider Credentials
 
@@ -476,7 +478,7 @@ Other chains use the same token with their `<protocol>-<network>` host, for exam
 | Setting | Template value | When to change |
 |---------|----------------|----------------|
 | `limits.max_block_range` | `100` (Developer plan `eth_getLogs` cap) | Set `10000` on Growth and higher plans |
-| `archival` | `false` | Set `true` when the attached node runs in Archive mode |
+| `limits.history_from` | Ethereum uses `{age: 128}` and Base uses `{age: 750}` for all resources. Arbitrum uses `{age: 6000}` for blocks, logs and state. | Set each resource to the depth verified for the attached node. Omit unverified resources. |
 | `error_rules` | `-32612` → `capability_violation` | Keep: Chainstack returns it for disabled tracers, so the request fails over to another provider when one supports it |
 
 For a Dedicated Node, use the node's own HTTPS and WSS URLs from its connection details; the multichain token works in the same URL position when the node is attached.

@@ -39,6 +39,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionEnding,
     ExecutionProjector,
     HeadPolicy,
+    HistoryFrom,
     MissingBlock,
     NullRecovery,
     PreparedRequest,
@@ -411,53 +412,78 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  defp channel_source(
-         {:pinned, failover},
-         %RequestOptions{provider_override: provider_id, profile: profile} = opts
-       ) do
-    fn %RequestContext{chain_id: chain_id} = ctx ->
-      {method, params} = HeadPolicy.selection_request(ctx)
-      deadline_us = RequestContext.deadline_us(ctx)
-
-      primary_channels =
+  defp channel_source({:pinned, :alone}, %RequestOptions{provider_override: id} = opts) do
+    fn ctx ->
+      with {:ok, _, provider, _} <- Selection.provider(ctx.routing_capture, id),
+           true <- strict_pin_serves_history?(provider.history_from, ctx) do
         get_provider_channels(
-          provider_id,
+          id,
           opts.transport,
-          deadline_us,
+          RequestContext.deadline_us(ctx),
           ctx.routing_capture
         )
-
-      case failover do
-        :with_failover ->
-          failover_channels =
-            Selection.select_channels(
-              profile,
-              chain_id,
-              method,
-              routing_selection_options(ctx) ++
-                captured_block_options(ctx) ++
-                [
-                  strategy: opts.strategy,
-                  transport: :both,
-                  exclude: [provider_id],
-                  request_origin: opts.request_origin,
-                  limit: @max_channel_candidates,
-                  attempted_instances:
-                    Enum.map(
-                      Map.keys(RequestContext.attempted_instance_transports(ctx)),
-                      &elem(&1, 0)
-                    ),
-                  deadline_us: deadline_us,
-                  params: params
-                ]
-            )
-
-          declared_serving(primary_channels, method) ++ failover_channels
-
-        :alone ->
-          primary_channels
+      else
+        _ -> []
       end
     end
+  end
+
+  defp channel_source(
+         {:pinned, :with_failover},
+         %RequestOptions{provider_override: provider_id} = opts
+       ) do
+    fn ctx ->
+      {method, params} = HeadPolicy.selection_request(ctx)
+      deadline_us = RequestContext.deadline_us(ctx)
+      capture = ctx.routing_capture
+
+      selection_opts =
+        captured_block_options(ctx) ++
+          [
+            strategy: opts.strategy,
+            transport: :both,
+            exclude: [provider_id],
+            request_origin: opts.request_origin,
+            limit: @max_channel_candidates,
+            attempted_instances:
+              Enum.map(Map.keys(RequestContext.attempted_instance_transports(ctx)), &elem(&1, 0)),
+            deadline_us: deadline_us,
+            params: params
+          ]
+
+      case Selection.provider(capture, provider_id) do
+        {:ok, _, provider, _} ->
+          phase = Selection.capture_phase(capture, method, selection_opts)
+          {_transport, _workload, filters, _snapshot} = phase
+
+          primary_channels =
+            if HistoryFrom.serves?(provider.history_from, filters.history) do
+              get_provider_channels(provider_id, opts.transport, deadline_us, capture)
+            else
+              []
+            end
+
+          declared_serving(primary_channels, method) ++
+            Selection.select_channels_from_phase(capture, method, selection_opts, phase)
+
+        {:error, :not_found} ->
+          []
+      end
+    end
+  end
+
+  defp strict_pin_serves_history?(declaration, _ctx) when map_size(declaration) == 0, do: true
+
+  defp strict_pin_serves_history?(declaration, %{routing_capture: {:ok, _, plan}} = ctx) do
+    {method, params} = HeadPolicy.selection_request(ctx)
+
+    facts =
+      case ctx.head_policy do
+        nil -> ctx.block_facts
+        _ -> Analysis.block_facts(method, params)
+      end
+
+    HistoryFrom.serves?(declaration, Selection.history_requirement(plan, facts, method))
   end
 
   # A pin with failover goes on to its peers when its own declaration refuses the method.
@@ -1084,30 +1110,40 @@ defmodule Lasso.RPC.RequestPipeline do
   # may reach, Lasso answers it before selection: a provider passed over for its breaker or
   # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
   # provider that serves the request. A limit refusal names the widest declared limit.
-  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts) do
+  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts),
+    do: declared_refusal_for_params(ctx, opts, method, params)
+
+  defp declared_refusal(_ctx, _opts), do: :serves
+
+  defp declared_refusal_for_params(ctx, opts, method, params) do
     case declared_refusal_providers(ctx, opts) do
       [] -> :serves
       providers -> declared_refusal(providers, method, params, ctx, opts)
     end
   end
 
-  defp declared_refusal(_ctx, _opts), do: :serves
-
   defp declared_refusal(providers, method, params, ctx, opts) do
+    history = declared_history(providers, ctx, method)
+
     providers
     |> Enum.reduce_while([], fn provider, limits ->
-      with :ok <- Capabilities.supports_method?(method, provider.capabilities),
-           {:error, {_kind, _value} = limit} <-
-             Capabilities.validate_params(
-               method,
-               params,
-               provider.capabilities,
-               provider_ctx(ctx, opts, provider)
-             ) do
-        {:cont, [limit | limits]}
-      else
-        {:error, :method_unsupported} -> {:cont, limits}
-        _serves -> {:halt, :serves}
+      cond do
+        Capabilities.supports_method?(method, provider.capabilities) != :ok ->
+          {:cont, limits}
+
+        not HistoryFrom.serves?(provider.history_from, history) ->
+          {:cont, [{:history_from, 0} | limits]}
+
+        true ->
+          case Capabilities.validate_params(
+                 method,
+                 params,
+                 provider.capabilities,
+                 provider_ctx(ctx, opts, provider)
+               ) do
+            :ok -> {:halt, :serves}
+            {:error, limit} -> {:cont, [limit | limits]}
+          end
       end
     end)
     |> case do
@@ -1118,9 +1154,21 @@ defmodule Lasso.RPC.RequestPipeline do
         {:unsupported_method, %{product_policy_error() | data: %{reason: :unsupported_method}}}
 
       limits ->
-        {:declared_limit, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
+        {:declared_limit,
+         limits
+         |> Enum.max_by(fn {kind, value} -> {kind != :history_from, value} end)
+         |> declared_limit_error(method)}
     end
   end
+
+  defp declared_history(providers, %{routing_capture: {:ok, _, plan}, block_facts: facts}, method)
+       when not is_nil(facts) do
+    if Enum.any?(providers, &(map_size(&1.history_from) > 0)) do
+      Selection.history_requirement(plan, facts, method)
+    end
+  end
+
+  defp declared_history(_providers, _ctx, _method), do: nil
 
   defp declared_refusal_providers(ctx, %{provider_override: id, failover_on_override: false})
        when is_binary(id),
@@ -1134,14 +1182,14 @@ defmodule Lasso.RPC.RequestPipeline do
   defp declared_limit_error({:max_block_range, cap}, _method),
     do: LogRangeLimit.declared_refusal(cap)
 
-  defp declared_limit_error({:max_block_age, depth}, method) do
+  defp declared_limit_error({:history_from, _}, method) do
     JError.new(
       -32_000,
-      "No eligible upstream for #{method}: the requested block is older than every provider's declared max_block_age",
+      "No eligible upstream for #{method}: the requested block is older than the history served by the remaining providers.",
       category: :provider_error,
       retriable?: false,
       breaker_penalty?: false,
-      data: %{reason: :archive_required, max_block_age: depth, upstream_attempts: 0}
+      data: %{reason: :archive_required, upstream_attempts: 0}
     )
   end
 
@@ -1741,7 +1789,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp no_candidates_message(:archive_required, ctx, _wait),
     do:
-      {"No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it.",
+      {"No eligible upstream for #{ctx.method}: the requested block is older than the history served by the remaining providers on the requested transport.",
        %{}}
 
   defp no_candidates_message(:transport_unavailable, ctx, _wait),

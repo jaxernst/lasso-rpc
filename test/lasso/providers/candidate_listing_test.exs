@@ -522,14 +522,16 @@ defmodule Lasso.Providers.CandidateListingTest do
   end
 
   describe "archival filtering" do
-    test "requires_archival: true excludes non-archival providers" do
-      candidates = CandidateListing.list_candidates(@profile, @chain, %{requires_archival: true})
+    test "history: {:state, 1, 1_000} excludes non-archival providers" do
+      candidates =
+        CandidateListing.list_candidates(@profile, @chain, %{history: {:state, 1, 1_000}})
+
       ids = Enum.map(candidates, & &1.id)
       refute "p3" in ids
       assert "p1" in ids
     end
 
-    test "without requires_archival includes all providers" do
+    test "without a history requirement includes all providers" do
       candidates = CandidateListing.list_candidates(@profile, @chain, %{})
       assert length(candidates) == 3
     end
@@ -560,7 +562,7 @@ defmodule Lasso.Providers.CandidateListingTest do
         CandidateListing.list_candidates(@profile, @chain, %{
           protocol: :http,
           exclude_rate_limited: true,
-          requires_archival: true
+          history: {:state, 1, 1_000}
         })
 
       # p1 is circuit-open, p2 is rate-limited, p3 is non-archival → none pass

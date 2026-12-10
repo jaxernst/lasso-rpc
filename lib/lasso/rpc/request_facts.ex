@@ -145,7 +145,9 @@ defmodule Lasso.RPC.RequestFacts do
 
   def before_reference?(_facts), do: false
 
-  defp lowest_fixed_height(%{range: {from, to}}) do
+  @doc "Lowest fixed height of a point read or a well-formed range."
+  @spec lowest_fixed_height(LassoCore.Analysis.block_facts()) :: {:ok, non_neg_integer()} | term()
+  def lowest_fixed_height(%{range: {from, to}}) do
     with {:ok, lo} <- fixed_height(%{block: from}),
          true <- range_end?(to, lo) do
       {:ok, lo}
@@ -154,7 +156,7 @@ defmodule Lasso.RPC.RequestFacts do
     end
   end
 
-  defp lowest_fixed_height(facts), do: fixed_height(facts)
+  def lowest_fixed_height(facts), do: fixed_height(facts)
 
   defp range_end?({:number, hi}, lo), do: hi >= lo
   defp range_end?({:tag, :earliest, 0}, lo), do: lo == 0

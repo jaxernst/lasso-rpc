@@ -46,7 +46,7 @@ defmodule Lasso.Config.ChainstackTemplateTest do
       assert provider.id == "#{chain}_chainstack"
       assert provider.url == "https://#{host}/#{@token}"
       assert provider.ws_url == "wss://#{host}/#{@token}"
-      assert provider.archival == false
+      assert {:age, _} = Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities)[:state]
     end
   end
 
@@ -66,7 +66,10 @@ defmodule Lasso.Config.ChainstackTemplateTest do
         refute fallback.url =~ @token, "#{chain}/#{fallback.id}: fallback must be keyless"
       end
 
-      assert Enum.any?(fallbacks, & &1.archival), "#{chain}: no archival fallback"
+      assert Enum.any?(fallbacks, fn p ->
+               not Map.has_key?(Lasso.RPC.HistoryFrom.of_capabilities(p.capabilities), :state)
+             end),
+             "#{chain}: no archival fallback"
     end
   end
 

@@ -32,7 +32,7 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
       background_observations: false,
       block_poll_interval_ms: 1_000,
       request_budget: %{requests_per_second: 1, burst: 2},
-      capabilities: %{limits: %{max_block_age: 100, block_age_methods: ["eth_getBalance"]}}
+      capabilities: %{limits: %{history_from: %{state: %{age: 100}}}}
     }
 
     assert {:error, {:invalid_profile_config, "providers.metered.typo", _}} =
@@ -48,7 +48,7 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
     assert {:ok, provider} = Providers.get_provider(chain_id, "metered")
     assert provider.name == "metered"
     assert provider.priority == 100
-    assert provider.capabilities.limits.max_block_age == 100
+    assert Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities).state == {:age, 100}
 
     # Wait past the configured head-poll interval before spending any client capacity.
     Process.sleep(1_200)

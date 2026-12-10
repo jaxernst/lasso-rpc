@@ -4,10 +4,9 @@ defmodule Lasso.RPC.RequestAnalysis do
 
   Capability analysis runs at selection time for config-based provider
   filtering, keeping parameter parsing out of per-provider adapters. The rules
-  are `LassoCore.Analysis`; this module supplies the configured archival threshold.
+  are `LassoCore.Analysis`. The historical evidence cutoff is local to request analysis.
   """
 
-  alias Lasso.Config.ChainConfig
   alias LassoCore.Analysis
 
   @type requirements :: %{
@@ -27,7 +26,7 @@ defmodule Lasso.RPC.RequestAnalysis do
       does not establish an archival requirement for numeric selectors. EIP-1898
       state selectors by hash require an archival provider because their age cannot
       be established before dispatch.
-    * `:archival_threshold` - Blocks older than this require archival (default: #{ChainConfig.Selection.default_archival_threshold()})
+    * `:historical_evidence_cutoff` - Blocks older than this require archival (default: 128)
   """
   @spec analyze(String.t(), list() | map(), keyword()) :: requirements()
   def analyze(method, params, opts \\ []) do
@@ -38,7 +37,7 @@ defmodule Lasso.RPC.RequestAnalysis do
       end
 
     threshold =
-      Keyword.get(opts, :archival_threshold, ChainConfig.Selection.default_archival_threshold())
+      Keyword.get(opts, :historical_evidence_cutoff, 128)
 
     Analysis.analyze(method, params, head, threshold)
   end

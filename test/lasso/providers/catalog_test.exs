@@ -314,7 +314,6 @@ defmodule Lasso.Providers.CatalogTest do
       ConfigStore.register_chain_runtime(@profile_a, @chain_id, %{
         chain_id: @chain_id,
         display_name: "Compiled Plan Chain",
-        selection: %{archival_threshold: 64},
         providers: [
           %{
             id: "compiled",
@@ -322,7 +321,7 @@ defmodule Lasso.Providers.CatalogTest do
             url: "https://compiled.example.com",
             api_key: "secret",
             priority: 3,
-            capabilities: %{methods: ["eth_blockNumber"]}
+            capabilities: %{methods: ["eth_blockNumber"], limits: %{history_from: %{age: 64}}}
           }
         ]
       })
@@ -332,15 +331,15 @@ defmodule Lasso.Providers.CatalogTest do
 
       assert {:ok, plan} = Catalog.get_routing_plan(snapshot, @profile_a, @chain_id)
       assert plan.generation == snapshot.generation
-      assert plan.archival_threshold == 64
       assert plan.provider_priorities == %{"compiled" => 3}
 
       assert [provider] = plan.providers
       assert provider.id == "compiled"
+      assert provider.history_from.state == {:age, 64}
       assert provider.routing_instance_id == BoundedIdentifier.encode(provider.instance_id)
       assert provider.priority == 3
       assert provider.transports == [:http]
-      assert provider.config.capabilities == %{methods: ["eth_blockNumber"]}
+      assert provider.config.capabilities.methods == ["eth_blockNumber"]
       assert {"authorization", "Bearer secret"} in provider.config.headers
     end
 

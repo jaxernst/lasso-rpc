@@ -312,7 +312,8 @@ defmodule Lasso.Config.Backend.File do
   end
 
   defp parse_chain_config(chain_name, chain_data) do
-    providers = parse_providers(chain_data["providers"] || [])
+    providers =
+      Enum.map(chain_data["providers"] || [], &parse_provider(&1, chain_data["selection"]))
 
     %ChainConfig{
       chain_id: chain_data["chain_id"],
@@ -323,14 +324,11 @@ defmodule Lasso.Config.Backend.File do
       head_policy: Map.get(chain_data, "head_policy", "off"),
       providers: providers,
       routing: parse_routing!(chain_name, chain_data, providers),
-      selection: parse_selection(chain_data["selection"]),
       monitoring: parse_monitoring(chain_data["monitoring"] || %{}, chain_data["block_time_ms"]),
       websocket: parse_websocket(chain_data["websocket"], chain_data),
       topology: parse_topology(chain_data["ui-topology"])
     }
   end
-
-  defp parse_providers(providers_data), do: Enum.map(providers_data, &parse_provider/1)
 
   defp parse_routing!(chain_name, chain_data, providers) do
     case ChainConfig.Routing.from_chain(chain_data, providers) do
@@ -343,8 +341,10 @@ defmodule Lasso.Config.Backend.File do
   end
 
   @doc false
-  @spec parse_provider(map()) :: ChainConfig.Provider.t()
-  def parse_provider(provider_data) do
+  @spec parse_provider(map(), map() | nil) :: ChainConfig.Provider.t()
+  def parse_provider(provider_data, selection \\ nil) do
+    provider_data = Lasso.Config.HistoryCompatibility.provider(provider_data, selection)
+
     provider = %ChainConfig.Provider{
       id: provider_data["id"],
       name: provider_data["name"] || provider_data["id"],
@@ -360,7 +360,6 @@ defmodule Lasso.Config.Backend.File do
       observation_overrides: provider_data["observation_overrides"],
       chain_identity_interval_ms: provider_data["chain_identity_interval_ms"],
       block_poll_interval_ms: provider_data["block_poll_interval_ms"],
-      archival: parse_archival(provider_data["archival"]),
       sharing_mode: parse_sharing_mode(provider_data["sharing_mode"]),
       api_key: ChainConfig.substitute_env_vars(provider_data["api_key"]),
       credentials: provider_data["credentials"],
@@ -390,12 +389,6 @@ defmodule Lasso.Config.Backend.File do
   defp parse_subscribe_new_heads(_), do: nil
 
   defp parse_background_observations(value) when is_boolean(value) or is_nil(value), do: value
-
-  defp parse_archival(nil), do: true
-  defp parse_archival(value) when is_boolean(value), do: value
-  defp parse_archival("true"), do: true
-  defp parse_archival("false"), do: false
-  defp parse_archival(_), do: true
 
   defp parse_sharing_mode("isolated"), do: :isolated
   defp parse_sharing_mode(_), do: :auto
@@ -455,12 +448,7 @@ defmodule Lasso.Config.Backend.File do
   end
 
   defp maybe_parse_limits(%{limits: limits} = map) when is_map(limits) do
-    parsed =
-      limits
-      |> atomize_keys()
-      |> maybe_stringify_list(:block_age_methods)
-
-    Map.put(map, :limits, parsed)
+    Map.put(map, :limits, atomize_keys(limits))
   end
 
   defp maybe_parse_limits(map), do: map
@@ -520,18 +508,6 @@ defmodule Lasso.Config.Backend.File do
     }
   end
 
-  defp parse_selection(nil), do: nil
-
-  defp parse_selection(selection_data) when is_map(selection_data) do
-    default_threshold = ChainConfig.Selection.default_archival_threshold()
-
-    %ChainConfig.Selection{
-      archival_threshold: Map.get(selection_data, "archival_threshold", default_threshold)
-    }
-  end
-
-  # Head polls follow block time and identity rechecks are rare; liveness comes from head
-  # polls and from the probe a timed-out request schedules.
   defp parse_monitoring(monitoring_data, block_time_ms) when is_map(monitoring_data) do
     defaults = ObservationConfig.new_defaults(block_time_ms)
 

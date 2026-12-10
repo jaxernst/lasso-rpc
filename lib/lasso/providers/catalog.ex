@@ -8,9 +8,9 @@ defmodule Lasso.Providers.Catalog do
   ## ETS Key Structure
 
       {:instance, instance_id}                                   -> %{chain_id, url, ws_url, canonical_config}
-      {:profile_providers, profile, chain_id}                    -> [%{instance_id, provider_id, priority, capabilities, archival, subscribe_new_heads}]
+      {:profile_providers, profile, chain_id}                    -> [%{instance_id, provider_id, priority, capabilities, subscribe_new_heads}]
 
-  Capabilities (archival, subscribe_new_heads, etc.) are profile-scoped and
+  Capabilities (history, subscribe_new_heads, etc.) are profile-scoped and
   live only on `{:profile_providers, p, chain_id}`. The same upstream URL can be
   classified differently by different profiles, so capabilities must never
   be read from the shared `{:instance, id}` entry.
@@ -504,7 +504,6 @@ defmodule Lasso.Providers.Catalog do
           name: provider.name,
           priority: provider.priority,
           capabilities: provider.capabilities,
-          archival: provider.archival,
           subscribe_new_heads: subscribe_new_heads,
           observes_heads?:
             ObservationConfig.resolve(chain_config, provider).background_observations
@@ -546,7 +545,6 @@ defmodule Lasso.Providers.Catalog do
             id: provider.provider_id,
             priority: provider.priority,
             capabilities: provider.capabilities,
-            archival: provider.archival,
             subscribe_new_heads: provider.subscribe_new_heads,
             name: provider.name || provider.provider_id
           })
@@ -558,15 +556,13 @@ defmodule Lasso.Providers.Catalog do
           config: config,
           priority: provider.priority,
           capabilities: provider.capabilities,
-          archival: provider.archival,
+          history_from: Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities),
           subscribe_new_heads: provider.subscribe_new_heads,
           observes_heads?: provider.observes_heads?,
           head_freshness_ms: route_head_freshness_ms(chain_config),
           transports: available_transports(config)
         }
       end)
-
-    selection = chain_config.selection || %ChainConfig.Selection{}
 
     head_scope =
       Lasso.Observations.HeadScope.new(
@@ -584,9 +580,7 @@ defmodule Lasso.Providers.Catalog do
       providers: providers,
       routing: chain_config.routing,
       provider_priorities: Map.new(providers, &{&1.id, &1.priority}),
-      head_scope: head_scope,
-      archival_threshold:
-        selection.archival_threshold || ChainConfig.Selection.default_archival_threshold()
+      head_scope: head_scope
     }
   end
 

@@ -14,18 +14,17 @@ hosted control plane.
 Inventory the behavior your application depends on before changing traffic:
 
 - chain IDs, chain aliases, HTTP methods, WebSocket subscriptions, and batch use;
-- latest-state, pending-state, archival, trace/debug, log-range, and proof reads;
+- latest-state, pending-state, historical, trace/debug, log-range, and proof reads;
 - transaction submission and any provider-local filter methods;
 - upstream URLs, credential scopes, headers, quotas, concurrency limits, and
   regional restrictions;
 - client timeouts, retry behavior, error handling, and health checks; and
 - latency, error-rate, head-lag, subscription-gap, and quota baselines.
 
-Test the real method and block-range distribution. A successful
-`eth_blockNumber` call does not establish archival, trace, large-log-range, or
-WebSocket support. Mark `archival: true` only for upstreams you have qualified
-against the history your application needs, and declare provider capability
-limits instead of relying on failover to discover them in production.
+Test the real method and block-range distribution. Probe historical state, trace, large log ranges, and WebSocket support separately
+from `eth_blockNumber`. Declare `capabilities.limits.history_from` for the
+resources whose retention you have established, and leave unverified depths
+undeclared.
 
 ## Map the existing configuration
 
@@ -39,12 +38,13 @@ limits instead of relying on failover to discover them in production.
 | Even/random pool | `/rpc/load-balanced/:chain` | This is bounded randomized ordering, not exact traffic shares or quota-aware weighting. |
 | Latency routing | `/rpc/fastest/:chain` or `/rpc/balanced-fast/:chain` | Rankings use successful-attempt evidence and still apply health/capability filtering. |
 | Per-backend method restrictions | `capabilities.unsupported_methods`, `unsupported_categories`, and `limits` | Declare known restrictions before canary traffic. |
-| Historical-data backend | `archival: true` and chain `selection.archival_threshold` | The flag is an operator assertion, not an automatic proof of retained history. |
+| Historical-data backend | `capabilities.limits.history_from` | Declare full history with `genesis`, a first served block with `{block: N}`, or a depth behind a qualified head with `{age: N}`. |
 | Client API keys, tenant policy, or inbound RPS limits | External ingress proxy or private network | Profiles and `rps_limit` are not authorization or ingress quota boundaries. |
 | Gateway health endpoint | `/api/health` plus bounded RPC probes | Application health alone does not verify upstream availability. |
 
-A minimal production profile can start with the same upstream as the current
-application, then add a separately qualified fallback:
+This example starts with the application's current upstream, verified to
+serve state from genesis, and adds a fallback verified to retain 128 blocks
+of state:
 
 ```yaml
 ---
@@ -54,23 +54,24 @@ slug: production
 chains:
   ethereum:
     chain_id: 1
-    selection:
-      archival_threshold: 128
     providers:
       - id: current-primary
         url: ${PRIMARY_RPC_URL}
         ws_url: ${PRIMARY_RPC_WS_URL}
         auth_headers:
           Authorization: ${PRIMARY_RPC_AUTHORIZATION}
-        archival: true
         priority: 1
+        capabilities:
+          limits:
+            history_from: {state: genesis}
       - id: qualified-fallback
         url: ${FALLBACK_RPC_URL}
         ws_url: ${FALLBACK_RPC_WS_URL}
-        archival: false
         priority: 2
         capabilities:
           unsupported_categories: [debug, trace]
+          limits:
+            history_from: {state: {age: 128}}
 ```
 
 Unresolved environment variables reject the profile. A failed reload preserves
@@ -129,7 +130,7 @@ Exercise at least:
 
 - `/api/health` and an actual RPC call for each configured chain;
 - the application's top methods, batch shapes, error paths, and response sizes;
-- recent, early, and boundary historical blocks for every archival workload;
+- recent, early, and boundary historical blocks for every historical workload;
 - the largest expected `eth_getLogs` ranges and any trace/debug methods;
 - WebSocket connect, subscribe, notification flow, reconnect, and bounded gap
   recovery; and
@@ -325,7 +326,7 @@ Rollback immediately when any agreed threshold is crossed, including:
 - latency beyond the client deadline or the agreed percentile budget;
 - incorrect chain identity, unacceptable head lag, or inconsistent pinned-block
   results;
-- archival, trace, log-range, or proof failures for required workloads;
+- historical state, trace, log-range, or proof failures for required workloads;
 - unexpected provider-rate-limit exhaustion or quota burn;
 - subscription disconnects, gaps, duplicates, or recovery outside the agreed
   window; or
@@ -366,7 +367,7 @@ After the canary passes, increase traffic in recorded steps. At each step, retai
 the exact Core version, profile revision, upstream credential scopes, ingress
 configuration, and rollback target. Complete one full peak window before removing
 the old route. Keep the old configuration available until quota reconciliation,
-WebSocket stability, and the required archival/method matrix remain clean at the
+WebSocket stability, and the required history and method matrix remain clean at the
 intended load.
 
 See [Routing](ROUTING.md) for selection and retry semantics,

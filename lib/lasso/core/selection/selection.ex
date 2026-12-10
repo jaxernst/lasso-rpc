@@ -25,6 +25,7 @@ defmodule Lasso.RPC.Selection do
   alias Lasso.RPC.{
     AttemptProjection,
     Channel,
+    HistoryFrom,
     RoutingEvidence,
     RoutingPlan,
     Selection.CandidateCursor,
@@ -168,11 +169,13 @@ defmodule Lasso.RPC.Selection do
   @spec select_channels(String.t(), pos_integer(), String.t(), keyword()) :: [Channel.t()]
   def select_channels(profile, chain_id, method, opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
-    ReplayProbe.note({:path, :eager})
-
     case capture_selection_snapshot(profile, chain_id, method, opts) do
-      {:ok, snapshot, plan} -> select_channels_from_plan(snapshot, plan, method, opts)
-      {:unavailable, _} -> []
+      {:ok, snapshot, plan} ->
+        select_channels_from_plan(snapshot, plan, method, opts)
+
+      {:unavailable, _} ->
+        ReplayProbe.note({:path, :eager})
+        []
     end
   end
 
@@ -209,11 +212,26 @@ defmodule Lasso.RPC.Selection do
     do: select_channels_from_plan(Catalog.snapshot(), plan, method, opts)
 
   defp select_channels_from_plan(snapshot, %RoutingPlan{} = plan, method, opts) do
+    capture = {:ok, snapshot, plan}
+    select_channels_from_phase(capture, method, opts, capture_phase(capture, method, opts))
+  end
+
+  @doc false
+  @spec capture_phase(tuple(), String.t(), keyword()) :: tuple()
+  def capture_phase({:ok, _, plan}, method, opts), do: routing_inputs(plan, method, opts)
+
+  @doc false
+  @spec select_channels_from_phase(tuple(), String.t(), keyword(), tuple()) :: [Channel.t()]
+  def select_channels_from_phase(
+        {:ok, snapshot, %RoutingPlan{} = plan},
+        method,
+        opts,
+        {transport, workload_key, filters, _head_snapshot}
+      ) do
+    ReplayProbe.note({:path, :eager})
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
-
-    {provider_candidates, transport, workload_key, filters, _head_snapshot} =
-      routing_candidates(plan, method, opts)
+    provider_candidates = candidates_from_inputs(plan, filters, :captured_gates)
 
     head = filters.head_suitability
 
@@ -248,7 +266,7 @@ defmodule Lasso.RPC.Selection do
         plan,
         Keyword.get(opts, :timeout, 30_000),
         workload_key,
-        Keyword.put(opts, :head_suitability, head)
+        Keyword.merge(opts, head_suitability: head, history: filters.history)
       )
 
     if selection_snapshot_current?(snapshot, provider_candidates),
@@ -276,15 +294,6 @@ defmodule Lasso.RPC.Selection do
       {:unavailable, _} = failure ->
         failure
     end
-  end
-
-  defp routing_candidates(plan, method, opts, gate_mode \\ :captured_gates) do
-    {transport, workload_key, pool_filters, head_snapshot} =
-      routing_inputs(plan, method, opts)
-
-    candidates = candidates_from_inputs(plan, pool_filters, gate_mode)
-
-    {candidates, transport, workload_key, pool_filters, head_snapshot}
   end
 
   defp routing_inputs(plan, method, opts) do
@@ -465,12 +474,26 @@ defmodule Lasso.RPC.Selection do
 
     # Load-balanced diversity orders within each suitability class, as the
     # cursor does within each tier bucket, so it never lifts a deferred route.
+    history = Keyword.get(opts, :history)
+
+    finite =
+      if match?({_resource, :hash}, history) do
+        for provider <- candidates,
+            HistoryFrom.defer_hash?(provider.history_from, history),
+            into: MapSet.new(),
+            do: provider.id
+      end
+
     tier_channels(ordered_channels, circuit_state_map, rate_limit_map, fn tier, seen ->
       seen = if load_balanced?, do: MapSet.union(seen, attempted), else: seen
 
       tier
-      |> Enum.map(&{&1, HeadSuitability.class(head, {&1.instance_id, &1.transport})})
-      |> Rank.class_groups()
+      |> Enum.map(fn channel ->
+        class = HeadSuitability.class(head, {channel.instance_id, channel.transport})
+        deferred? = not is_nil(finite) and MapSet.member?(finite, channel.provider_id)
+        {channel, class, deferred?}
+      end)
+      |> Rank.precedence_groups()
       |> Enum.flat_map_reduce(seen, &order_class_group(&1, load_balanced?, method, &2))
     end)
   end
@@ -759,6 +782,21 @@ defmodule Lasso.RPC.Selection do
   defp selection_snapshot_current?(snapshot, candidates) do
     Catalog.snapshot() == snapshot and
       Enum.all?(candidates, &(&1.route_generation == snapshot.generation))
+  end
+
+  @doc false
+  @spec history_requirement(RoutingPlan.t(), LassoCore.Analysis.block_facts(), String.t()) ::
+          tuple() | nil
+  def history_requirement(%RoutingPlan{} = plan, facts, method) do
+    case HistoryFrom.request(facts, method, nil) do
+      {resource, height, nil} ->
+        snapshot = get_head_snapshot(plan)
+        head = HeadSnapshot.declared_history_height(snapshot, System.system_time(:millisecond))
+        {resource, height, head}
+
+      other ->
+        other
+    end
   end
 
   defp get_head_snapshot(%RoutingPlan{} = plan) do

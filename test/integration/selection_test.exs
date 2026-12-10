@@ -522,14 +522,26 @@ defmodule Lasso.RPC.SelectionTest do
     end
   end
 
-  describe "select_channels/4 - archival filtering" do
+  describe "select_channels/4 - history filtering" do
     test "excludes non-archival providers for historical eth_getLogs requests", %{chain: chain} do
       profile = "public"
 
-      # Setup providers with archival: false
+      # Declare a fixed first block so this test does not depend on head observations.
       setup_providers([
-        %{id: "provider_1", priority: 10, behavior: :healthy, profile: profile, archival: false},
-        %{id: "provider_2", priority: 20, behavior: :healthy, profile: profile, archival: false}
+        %{
+          id: "provider_1",
+          priority: 10,
+          behavior: :healthy,
+          profile: profile,
+          capabilities: %{limits: %{history_from: %{block: 128}}}
+        },
+        %{
+          id: "provider_2",
+          priority: 20,
+          behavior: :healthy,
+          profile: profile,
+          capabilities: %{limits: %{history_from: %{block: 128}}}
+        }
       ])
 
       params = [%{"fromBlock" => "earliest", "toBlock" => "earliest"}]
@@ -546,7 +558,13 @@ defmodule Lasso.RPC.SelectionTest do
       # Setup one archival and one non-archival provider
       setup_providers([
         %{id: "archival", priority: 10, behavior: :healthy, profile: profile, archival: true},
-        %{id: "non_archival", priority: 20, behavior: :healthy, profile: profile, archival: false}
+        %{
+          id: "non_archival",
+          priority: 20,
+          behavior: :healthy,
+          profile: profile,
+          capabilities: %{limits: %{history_from: %{block: 128}}}
+        }
       ])
 
       params = [%{"fromBlock" => "earliest", "toBlock" => "earliest"}]
@@ -563,7 +581,13 @@ defmodule Lasso.RPC.SelectionTest do
       profile = "public"
 
       setup_providers([
-        %{id: "provider_1", priority: 10, behavior: :healthy, profile: profile, archival: false},
+        %{
+          id: "provider_1",
+          priority: 10,
+          behavior: :healthy,
+          profile: profile,
+          capabilities: %{limits: %{history_from: %{block: 128}}}
+        },
         %{id: "provider_2", priority: 20, behavior: :healthy, profile: profile, archival: true}
       ])
 
@@ -579,7 +603,7 @@ defmodule Lasso.RPC.SelectionTest do
       assert "provider_2" in provider_ids
     end
 
-    test "routes EIP-234 log hashes to archive-capable providers", %{chain: chain} do
+    test "tries full-history providers first for EIP-234 log hashes", %{chain: chain} do
       profile = "public"
       block_hash = "0x" <> String.duplicate("ab", 32)
 
@@ -589,7 +613,7 @@ defmodule Lasso.RPC.SelectionTest do
           priority: 10,
           behavior: :healthy,
           profile: profile,
-          archival: false
+          capabilities: %{limits: %{history_from: %{block: 128}}}
         },
         %{id: "archival", priority: 20, behavior: :healthy, profile: profile, archival: true}
       ])
@@ -599,10 +623,10 @@ defmodule Lasso.RPC.SelectionTest do
           params: [%{"blockHash" => block_hash}]
         )
 
-      assert Enum.map(channels, & &1.provider_id) == ["archival"]
+      assert Enum.map(channels, & &1.provider_id) == ["archival", "non_archival"]
     end
 
-    test "requires archival capability for EIP-1898 state selectors by hash", %{chain: chain} do
+    test "tries full-history providers first for EIP-1898 hash selectors", %{chain: chain} do
       profile = "public"
       block_hash = "0x" <> String.duplicate("ab", 32)
 
@@ -612,7 +636,7 @@ defmodule Lasso.RPC.SelectionTest do
           priority: 10,
           behavior: :healthy,
           profile: profile,
-          archival: false
+          capabilities: %{limits: %{history_from: %{block: 128}}}
         },
         %{id: "archival", priority: 20, behavior: :healthy, profile: profile, archival: true}
       ])
@@ -622,7 +646,7 @@ defmodule Lasso.RPC.SelectionTest do
           params: ["0xabc", %{"blockHash" => block_hash}]
         )
 
-      assert Enum.map(channels, & &1.provider_id) == ["archival"]
+      assert Enum.map(channels, & &1.provider_id) == ["archival", "non_archival"]
     end
   end
 

@@ -10,4 +10,4 @@ In standalone Core, run `scripts/verify-harness harness/test/learned_declaration
 
 Set `capabilities.limits.max_block_range` or the `capabilities.unsupported_methods` list in the owned profile YAML, then publish the replacement with `Lasso.Diagnostics.reload_profiles/0`. Malformed capability lists are rejected by file-profile validation; the previous live configuration keeps serving through its healthy higher-priority provider.
 
-Historical-depth declarations use `capabilities.limits.max_block_age` and `capabilities.limits.block_age_methods` in the separate file-profile depth journey.
+The [file-profile depth journey](core-depth-declarations-1.md) declares state retention with `capabilities.limits.history_from`.

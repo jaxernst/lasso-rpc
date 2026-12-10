@@ -236,7 +236,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
 
     {seed, order} =
       find_order(snapshot, plan, params, :http, fn order ->
-        length(order) == 3 and List.last(order) == {"capable", :http}
+        length(order) == 5 and Enum.at(order, 2) == {"capable", :http}
       end)
 
     :rand.seed(:exsss, {seed, seed + 1, seed + 2})
@@ -245,7 +245,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     assert ctx.request.budget.dispatch_count == 3
     assert ctx.request.budget.dispatch_limit == 3
     assert ctx.request.budget.deadline_us == 2_000_000
-    assert dispatched(3) == order
+    assert dispatched(3) == Enum.take(order, 3)
     refute_receive {:dispatched, "recent-a", _}, 10
     refute_receive {:dispatched, "recent-b", _}, 10
 
@@ -253,7 +253,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     assert recovered.request.budget.dispatch_count == 1
   end
 
-  test "block-hash log filters dispatch only to archive-capable providers" do
+  test "block-hash log filters try the archive-capable provider first" do
     {chain, _snapshot, _plan} =
       fixture([{"recent-a", false, [:http]}, {"capable", true, [:http]}])
 

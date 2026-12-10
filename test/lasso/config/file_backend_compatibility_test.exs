@@ -65,8 +65,6 @@ defmodule Lasso.Config.FileBackendCompatibilityTest do
     assert chain.display_name == "Ethereum Mainnet"
     assert chain.url_aliases == ["ethereum"]
     assert chain.block_time_ms == 12_000
-    refute Map.has_key?(chain.selection, :max_lag_blocks)
-    assert chain.selection.archival_threshold == 256
     assert chain.monitoring.probe_interval_ms == 15_000
     assert chain.websocket.subscribe_new_heads == false
     assert chain.websocket.failover.max_backfill_blocks == 55
@@ -74,7 +72,7 @@ defmodule Lasso.Config.FileBackendCompatibilityTest do
     assert [provider] = chain.providers
     assert provider.id == "primary"
     assert provider.priority == 7
-    assert provider.archival == false
+    assert Lasso.RPC.HistoryFrom.of_capabilities(provider.capabilities).state == {:age, 256}
     assert provider.sharing_mode == :isolated
     assert provider.capabilities.unsupported_methods == ["eth_getLogs"]
   end

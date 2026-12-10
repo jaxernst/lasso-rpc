@@ -20,9 +20,12 @@ defmodule LassoCore.Analysis do
 
   # EIP-1898 objects follow ingress validation's method table. The execution-apis
   # BlockNumberOrTagOrHash parameters of those methods and of eth_getBlockReceipts also accept a
-  # bare block hash; every other block parameter takes only a number or tag.
+  # bare block hash. Geth debug methods and Reth trace methods also expose hash selectors.
   @eip1898_methods ~w(eth_getBalance eth_getStorageAt eth_getTransactionCount eth_getCode eth_call eth_getProof)
-  @bare_hash_methods ["eth_getBlockReceipts" | @eip1898_methods]
+  @trace_block_id_methods ~w(debug_traceCall trace_call trace_callMany trace_rawTransaction trace_block trace_replayBlockTransactions)
+  @bare_hash_methods ~w(eth_getBlockReceipts debug_storageRangeAt) ++
+                       @trace_block_id_methods ++ @eip1898_methods
+  @object_methods @eip1898_methods ++ @trace_block_id_methods
 
   @blocks ~w(eth_feeHistory eth_getBlockByNumber eth_getBlockTransactionCountByNumber eth_getTransactionByBlockNumberAndIndex eth_getUncleByBlockNumberAndIndex eth_getUncleCountByBlockNumber eth_getBlockByHash eth_getBlockTransactionCountByHash eth_getTransactionByBlockHashAndIndex eth_getUncleByBlockHashAndIndex eth_getUncleCountByBlockHash)
 
@@ -194,7 +197,7 @@ defmodule LassoCore.Analysis do
 
   # Trace positions for block facts only; `extract/2` and the archival requirement keep theirs.
   defp facts_position(method) when method in ["debug_traceCall", "trace_callMany"], do: 1
-  defp facts_position("trace_call"), do: 2
+  defp facts_position(method) when method in ["trace_call", "trace_rawTransaction"], do: 2
   defp facts_position("debug_storageRangeAt"), do: 0
   defp facts_position(method), do: position(method)
 
@@ -233,7 +236,7 @@ defmodule LassoCore.Analysis do
   end
 
   defp selector(method, object) when is_map(object) do
-    if method in @eip1898_methods, do: eip1898_selector(object), else: :unusable
+    if method in @object_methods, do: eip1898_selector(object), else: :unusable
   end
 
   defp selector(method, "0x" <> hex = value) when byte_size(hex) == 64 do
@@ -293,13 +296,15 @@ defmodule LassoCore.Analysis do
   defp canonical?("0" <> _rest), do: false
   defp canonical?(hex), do: hex?(hex)
 
-  defp resource("eth_getLogs"), do: :logs
-  defp resource("eth_getBlockReceipts"), do: :receipts
-  defp resource("eth_getProof"), do: :proofs
-  defp resource("debug_" <> _), do: :traces
-  defp resource("trace_" <> _), do: :traces
-  defp resource(method) when method in @blocks, do: :blocks
-  defp resource(_method), do: :state
+  @doc "The historical resource read by a method."
+  @spec resource(term()) :: resource()
+  def resource("eth_getLogs"), do: :logs
+  def resource("eth_getBlockReceipts"), do: :receipts
+  def resource("eth_getProof"), do: :proofs
+  def resource("debug_" <> _), do: :traces
+  def resource("trace_" <> _), do: :traces
+  def resource(method) when method in @blocks, do: :blocks
+  def resource(_method), do: :state
 
   defp requires_archival?("eth_getLogs", [filter], head, threshold) when is_map(filter) do
     case Map.get(filter, "blockHash") do

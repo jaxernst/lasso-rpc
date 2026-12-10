@@ -36,6 +36,7 @@ defmodule Lasso.Config.FileSchema do
     "unsupported_methods" => {:list, :string},
     "limits" => %{
       "max_block_range" => :nonnegative,
+      "history_from" => :history_from,
       "max_block_age" => :nonnegative,
       "block_age_methods" => {:list, :block_age_method}
     },
@@ -264,10 +265,17 @@ defmodule Lasso.Config.FileSchema do
   defp validate!(value, :boolean, _) when is_boolean(value), do: :ok
   defp validate!(value, :string, _) when is_binary(value) and byte_size(value) > 0, do: :ok
 
+  defp validate!(value, :history_from, path) do
+    case Lasso.RPC.HistoryFrom.parse(value) do
+      {:ok, _} -> :ok
+      {:error, reason} -> invalid!(path, reason)
+    end
+  end
+
   defp validate!(value, :block_age_method, path) do
     validate!(value, :string, path)
 
-    if is_nil(LassoCore.Analysis.position(value)),
+    unless Lasso.Config.HistoryCompatibility.legacy_method?(value),
       do:
         invalid!(
           path,

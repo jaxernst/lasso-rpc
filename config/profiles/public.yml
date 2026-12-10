@@ -31,10 +31,6 @@ chains:
       probe_interval_ms: 12000 # Health check frequency (~1x block time for L1)
       lag_alert_threshold_blocks: 5 # Dashboard lag status threshold
 
-    # Provider selection: archival detection
-    selection:
-      archival_threshold: 128 # Blocks before considering data "archival" (~25 min on Ethereum)
-
     # WebSocket subscriptions: newHeads tracking and failover
     websocket:
       subscribe_new_heads: true # Subscribe to newHeads for real-time block tracking
@@ -56,7 +52,6 @@ chains:
         priority: 2
         url: "https://eth.drpc.org"
         ws_url: "wss://eth.drpc.org"
-        archival: true
         subscribe_new_heads: true
         capabilities:
           limits:
@@ -79,19 +74,10 @@ chains:
         url: "https://ethereum-rpc.publicnode.com"
         ws_url: "wss://ethereum-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, eip4844, filters]
           limits:
-            max_block_age: 1000
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {age: 128}
           error_rules:
             - code: -32701
               category: capability_violation
@@ -102,34 +88,33 @@ chains:
         name: "Merkle Ethereum"
         priority: 4
         url: "https://eth.merkle.io"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 1000
 
       - id: "ethereum_1rpc"
         name: "1RPC Ethereum"
         priority: 4
         url: "https://1rpc.io/eth"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 10000
 
       - id: "ethereum_llamarpc"
         name: "LlamaRPC Ethereum"
         priority: 5
         url: "https://eth.llamarpc.com"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 1000
 
       - id: "ethereum_blockpi"
         name: "BlockPI Ethereum"
         priority: 7
         url: "https://ethereum.public.blockpi.network/v1/rpc/public"
-        archival: true
         capabilities:
           limits:
             max_block_range: 1024
@@ -138,7 +123,6 @@ chains:
         name: "Nodies Ethereum"
         priority: 8
         url: "https://ethereum-public.nodies.app"
-        archival: true
         capabilities:
           limits:
             max_block_range: 500
@@ -147,13 +131,11 @@ chains:
         name: "OnFinality Ethereum"
         priority: 10
         url: "https://eth.api.onfinality.io/public"
-        archival: true
 
       - id: "ethereum_flashbots"
         name: "Flashbots Ethereum"
         priority: 11
         url: "https://rpc.flashbots.net"
-        archival: true
         capabilities:
           unsupported_categories:
             [debug, trace, txpool, filters, subscriptions, eip4844]
@@ -164,25 +146,24 @@ chains:
       #   name: "Tatum Ethereum"
       #   priority: 12
       #   url: "https://ethereum-mainnet.gateway.tatum.io"
-      #   archival: false
 
       - id: "ethereum_bloxroute"
         name: "bloXroute Ethereum"
         priority: 13
         url: "https://eth.rpc.blxrbdn.com"
-        archival: false # PHE: eth_getLogs method not available for historical blocks
+        capabilities:
+          limits:
+            history_from: {age: 128}
 
       - id: "ethereum_nownodes"
         name: "NOWNodes Ethereum"
         priority: 14
         url: "https://public-eth.nownodes.io"
-        archival: true
 
       - id: "ethereum_mevblocker"
         name: "MEV Blocker"
         priority: 16
         url: "https://rpc.mevblocker.io"
-        archival: true
         capabilities:
           unsupported_categories: [debug, trace, txpool, eip4844, subscriptions]
           unsupported_methods: ["eth_newPendingTransactionFilter"]
@@ -198,9 +179,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 5
 
-    selection:
-      archival_threshold: 750 # ~25 min on Base (2s blocks)
-
     websocket:
       subscribe_new_heads: true
       new_heads_timeout_ms: 20000 # Shorter for L2
@@ -212,7 +190,6 @@ chains:
       color: "#0052FF"
       size: lg
 
-    # archival: true marks endpoints that served account state at genesis in
     # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "base_publicnode"
@@ -221,27 +198,26 @@ chains:
         url: "https://base-rpc.publicnode.com"
         ws_url: "wss://base-rpc.publicnode.com"
         subscribe_new_heads: false
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
           limits:
+            history_from: {age: 750}
             max_block_range: 42496
 
       - id: "base_bloxroute"
         name: "bloXroute Base"
         priority: 3
         url: "https://base.rpc.blxrbdn.com"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 750}
             max_block_range: 65536
 
       - id: "base_tenderly"
         name: "Tenderly Base"
         priority: 4
         url: "https://base.gateway.tenderly.co"
-        archival: true
         capabilities:
           limits:
             max_block_range: 976
@@ -250,7 +226,6 @@ chains:
         name: "Sentio Base"
         priority: 5
         url: "https://base.rpc.sentio.xyz"
-        archival: true
         capabilities:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
@@ -262,7 +237,6 @@ chains:
         name: "Pocket Base"
         priority: 6
         url: "https://base.api.pocket.network"
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -273,7 +247,6 @@ chains:
         url: "https://base.drpc.org"
         ws_url: "wss://base.drpc.org"
         subscribe_new_heads: false
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -286,19 +259,18 @@ chains:
         name: "BlockReq Base"
         priority: 8
         url: "https://base-rpc.blockreq.com/v1/rpc/public"
-        archival: false
         request_budget:
           requests_per_second: 5
           burst: 5
         capabilities:
           limits:
+            history_from: {age: 750}
             max_block_range: 256
 
       - id: "base_thirdweb"
         name: "thirdweb Base"
         priority: 9
         url: "https://base.rpc.thirdweb.com"
-        archival: true
         request_budget:
           requests_per_second: 2
           burst: 2
@@ -317,9 +289,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 50
 
-    selection:
-      archival_threshold: 128 # ~13 s at 100 ms blocks
-
     websocket:
       subscribe_new_heads: false
       new_heads_timeout_ms: 15000
@@ -331,23 +300,21 @@ chains:
       color: "#CCFF00"
       size: md
 
-    # archival: true marks endpoints that served account state at genesis in
     # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "robinhood_globalstake"
         name: "GlobalStake Robinhood"
         priority: 2
         url: "https://rpc-robinhood.globalstake.io"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 4096
 
       - id: "robinhood_drpc"
         name: "dRPC Robinhood"
         priority: 3
         url: "https://robinhood.drpc.org"
-        archival: true
         capabilities:
           limits:
             max_block_range: 98
@@ -356,8 +323,9 @@ chains:
         name: "PublicNode Robinhood"
         priority: 4
         url: "https://robinhood-rpc.publicnode.com"
-        archival: false
         capabilities:
+          limits:
+            history_from: {age: 128}
           unsupported_categories: [debug, trace, txpool, filters]
           # Log queries require a personal token on this endpoint.
           unsupported_methods: ["eth_getLogs"]
@@ -366,7 +334,6 @@ chains:
         name: "Pocket Robinhood"
         priority: 5
         url: "https://robinhood.api.pocket.network"
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -378,11 +345,12 @@ chains:
         name: "bloXroute Robinhood"
         priority: 6
         url: "https://robinhood.rpc.blxrbdn.com"
-        archival: false
         request_budget:
           requests_per_second: 5
           burst: 5
         capabilities:
+          limits:
+            history_from: {age: 128}
           # This endpoint does not serve log queries.
           unsupported_methods: ["eth_getLogs"]
 
@@ -390,12 +358,12 @@ chains:
         name: "BlockMachine Robinhood"
         priority: 7
         url: "https://rpc-robinhood.blockmachine.io"
-        archival: false
         request_budget:
           requests_per_second: 2
           burst: 2
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 3136
 
   # ──────────────────────────────────────────────────────────────────────────
@@ -408,9 +376,6 @@ chains:
 
     monitoring:
       lag_alert_threshold_blocks: 15
-
-    selection:
-      archival_threshold: 6000 # ~25 min on Arbitrum (0.25s blocks)
 
     websocket:
       subscribe_new_heads: true
@@ -430,24 +395,22 @@ chains:
         url: "https://arbitrum.drpc.org"
         ws_url: "wss://arbitrum.drpc.org"
         # Serves headers at full depth but refuses historical state (HTTP 400 code 27).
-        archival: false
         subscribe_new_heads: false
         capabilities:
           limits:
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
             max_block_range: 10000
 
       - id: "arbitrum_thirdweb"
         name: "thirdweb Arbitrum"
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
-        archival: true
         subscribe_new_heads: false
 
       - id: "arbitrum_blast"
         name: "Blast Arbitrum"
         priority: 4
         url: "https://arbitrum-one.public.blastapi.io"
-        archival: true
         subscribe_new_heads: false
 
       - id: "arbitrum_publicnode"
@@ -456,9 +419,10 @@ chains:
         url: "https://arbitrum-one-rpc.publicnode.com"
         ws_url: "wss://arbitrum-one-rpc.publicnode.com"
         # Serves headers at full depth but refuses historical state (HTTP 403).
-        archival: false
         subscribe_new_heads: true
         capabilities:
+          limits:
+            history_from: {age: 6000}
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
 
@@ -466,15 +430,19 @@ chains:
         name: "Tenderly Arbitrum"
         priority: 6
         url: "https://arbitrum.gateway.tenderly.co"
-        archival: false
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            history_from: {age: 6000}
 
       - id: "arbitrum_nodies"
         name: "Nodies Arbitrum"
         priority: 7
         url: "https://arb-pokt.nodies.app"
-        archival: false
         subscribe_new_heads: false
+        capabilities:
+          limits:
+            history_from: {age: 6000}
 
   # ──────────────────────────────────────────────────────────────────────────
   # OPTIMISM (L2)
@@ -487,9 +455,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 5
 
-    selection:
-      archival_threshold: 750 # ~25 min at 2 s blocks
-
     websocket:
       subscribe_new_heads: false
       new_heads_timeout_ms: 20000
@@ -501,17 +466,16 @@ chains:
       color: "#FF0421"
       size: lg
 
-    # archival: true marks endpoints that served account state at genesis in
     # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "optimism_publicnode"
         name: "PublicNode Optimism"
         priority: 2
         url: "https://optimism-rpc.publicnode.com"
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           limits:
+            history_from: {age: 750}
             max_block_range: 4096
 
       # Served every log span we measured, so no range limit is declared.
@@ -519,13 +483,11 @@ chains:
         name: "Tenderly Optimism"
         priority: 3
         url: "https://optimism.gateway.tenderly.co"
-        archival: true
 
       - id: "optimism_sentio"
         name: "Sentio Optimism"
         priority: 4
         url: "https://optimism.rpc.sentio.xyz"
-        archival: true
         capabilities:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
@@ -536,7 +498,6 @@ chains:
         name: "dRPC Optimism"
         priority: 5
         url: "https://optimism.drpc.org"
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -549,16 +510,17 @@ chains:
         name: "Pocket Optimism"
         priority: 6
         url: "https://op.api.pocket.network"
-        archival: false
         request_budget:
           requests_per_second: 5
           burst: 5
+        capabilities:
+          limits:
+            history_from: {age: 750}
 
       - id: "optimism_thirdweb"
         name: "thirdweb Optimism"
         priority: 7
         url: "https://10.rpc.thirdweb.com"
-        archival: true
         request_budget:
           requests_per_second: 2
           burst: 2
@@ -571,11 +533,12 @@ chains:
         name: "BlockVectra Optimism"
         priority: 8
         url: "https://api.blockvectra.com/v1/op_mainnet/public"
-        archival: false
         request_budget:
           requests_per_second: 3
           burst: 3
         capabilities:
+          limits:
+            history_from: {age: 750}
           # This endpoint does not serve log or block receipt queries.
           unsupported_methods: ["eth_getLogs", "eth_getBlockReceipts"]
 
@@ -590,9 +553,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 10
 
-    selection:
-      archival_threshold: 1500 # ~25 min at 1 s blocks
-
     websocket:
       subscribe_new_heads: false
       new_heads_timeout_ms: 15000
@@ -604,17 +564,16 @@ chains:
       color: "#F50DB4"
       size: md
 
-    # archival: true marks endpoints that served account state at genesis in
     # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "unichain_publicnode"
         name: "PublicNode Unichain"
         priority: 2
         url: "https://unichain-rpc.publicnode.com"
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           limits:
+            history_from: {age: 1500}
             max_block_range: 4096
 
       # Served every log span we measured, so no range limit is declared.
@@ -622,13 +581,11 @@ chains:
         name: "Tenderly Unichain"
         priority: 3
         url: "https://unichain.gateway.tenderly.co"
-        archival: true
 
       - id: "unichain_sentio"
         name: "Sentio Unichain"
         priority: 4
         url: "https://unichain-mainnet.rpc.sentio.xyz"
-        archival: true
         capabilities:
           # Raw transaction submissions did not return a valid response.
           unsupported_methods: ["eth_sendRawTransaction"]
@@ -639,12 +596,12 @@ chains:
         name: "BlockReq Unichain"
         priority: 5
         url: "https://unichain-rpc.blockreq.com/v1/rpc/public"
-        archival: false
         request_budget:
           requests_per_second: 5
           burst: 5
         capabilities:
           limits:
+            history_from: {age: 1500}
             max_block_range: 736
 
       # Recent-blocks fallback within its published request budget.
@@ -652,11 +609,12 @@ chains:
         name: "BlockVectra Unichain"
         priority: 6
         url: "https://api.blockvectra.com/v1/unichain_mainnet/public"
-        archival: false
         request_budget:
           requests_per_second: 3
           burst: 3
         capabilities:
+          limits:
+            history_from: {age: 1500}
           # This endpoint does not serve log or block receipt queries.
           unsupported_methods: ["eth_getLogs", "eth_getBlockReceipts"]
 
@@ -671,9 +629,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 5
 
-    selection:
-      archival_threshold: 750 # ~25 min at 2 s blocks
-
     websocket:
       subscribe_new_heads: false
       new_heads_timeout_ms: 20000
@@ -685,14 +640,12 @@ chains:
       color: "#3FDBED"
       size: md
 
-    # archival: true marks endpoints that served account state at genesis in
     # both qualification passes; false marks endpoints with pruned history.
     providers:
       - id: "world_alchemy"
         name: "Alchemy World Chain"
         priority: 2
         url: "https://worldchain-mainnet.g.alchemy.com/public"
-        archival: true
         capabilities:
           # Block receipt queries are refused on this endpoint.
           unsupported_methods: ["eth_getBlockReceipts"]
@@ -704,7 +657,6 @@ chains:
         name: "QuickNode World Chain"
         priority: 3
         url: "https://sparkling-autumn-dinghy.worldchain-mainnet.quiknode.pro"
-        archival: true
         request_budget:
           requests_per_second: 1
           burst: 1
@@ -714,11 +666,12 @@ chains:
         name: "BlockVectra World Chain"
         priority: 4
         url: "https://api.blockvectra.com/v1/world_mainnet/public"
-        archival: false
         request_budget:
           requests_per_second: 3
           burst: 3
         capabilities:
+          limits:
+            history_from: {age: 750}
           # This endpoint does not serve log or block receipt queries.
           unsupported_methods: ["eth_getLogs", "eth_getBlockReceipts"]
 
@@ -732,11 +685,6 @@ chains:
 
     monitoring:
       lag_alert_threshold_blocks: 20
-
-    selection:
-      # No BSC endpoint here is archival, so the cutoff is the deepest measured
-      # state window (PublicNode, 10,000 blocks, ~75 min).
-      archival_threshold: 10000
 
     websocket:
       subscribe_new_heads: true
@@ -758,20 +706,11 @@ chains:
         url: "https://bsc-rpc.publicnode.com"
         ws_url: "wss://bsc-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           limits:
+            history_from: {age: 10000}
             max_block_range: 496
-            max_block_age: 10000
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
 
       # The BNB Chain dataseed nodes serve state for about the last 64 blocks and
       # answer every log query with a -32005 "limit exceeded" error.
@@ -779,55 +718,28 @@ chains:
         name: "BNB Chain Dataseed"
         priority: 3
         url: "https://bsc-dataseed2.bnbchain.org"
-        archival: false
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            max_block_age: 64
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
       - id: "bsc_defibit"
         name: "Defibit Dataseed"
         priority: 4
         url: "https://bsc-dataseed1.defibit.io"
-        archival: false
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            max_block_age: 64
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
       - id: "bsc_ninicoin"
         name: "Ninicoin Dataseed"
         priority: 5
         url: "https://bsc-dataseed1.ninicoin.io"
-        archival: false
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            max_block_age: 64
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
   # ──────────────────────────────────────────────────────────────────────────
   # TEMPO
@@ -840,9 +752,6 @@ chains:
     monitoring:
       lag_alert_threshold_blocks: 10
 
-    selection:
-      archival_threshold: 2250 # ~20 min at 540 ms blocks
-
     websocket:
       subscribe_new_heads: true
       new_heads_timeout_ms: 10000
@@ -854,7 +763,6 @@ chains:
       color: "#FF6B35"
       size: md
 
-    # archival: true marks endpoints that served state at block 1 in two
     # separate checks; false marks endpoints with pruned history.
     providers:
       # Served every log span we measured, so no range limit is declared.
@@ -864,13 +772,11 @@ chains:
         url: "https://rpc.mainnet.tempo.xyz"
         ws_url: "wss://rpc.mainnet.tempo.xyz"
         subscribe_new_heads: true
-        archival: true
 
       - id: "tempo_drpc"
         name: "dRPC Tempo"
         priority: 3
         url: "https://tempo.drpc.org"
-        archival: true
         capabilities:
           limits:
             max_block_range: 98
@@ -883,19 +789,10 @@ chains:
         url: "https://tempo-rpc.publicnode.com"
         ws_url: "wss://tempo-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           limits:
-            max_block_age: 64
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {blocks: {age: 2250}, debug: {age: 2250}, logs: {age: 2250}, state: {age: 64}, trace: {age: 2250}}
 
   # ──────────────────────────────────────────────────────────────────────────
   # ETHEREUM SEPOLIA (Testnet)
@@ -908,9 +805,6 @@ chains:
     monitoring:
       probe_interval_ms: 15000
       lag_alert_threshold_blocks: 5
-
-    selection:
-      archival_threshold: 128
 
     websocket:
       subscribe_new_heads: true
@@ -930,7 +824,6 @@ chains:
         url: "https://sepolia.drpc.org"
         ws_url: "wss://sepolia.drpc.org"
         subscribe_new_heads: true
-        archival: true
         capabilities:
           limits:
             max_block_range: 10000
@@ -941,41 +834,30 @@ chains:
         url: "https://ethereum-sepolia-rpc.publicnode.com"
         ws_url: "wss://ethereum-sepolia-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, eip4844, filters]
           unsupported_methods: ["eth_protocolVersion"]
           limits:
-            max_block_age: 1000
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {age: 128}
 
       - id: "sepolia_1rpc"
         name: "1RPC Sepolia"
         priority: 4
         url: "https://1rpc.io/sepolia"
-        archival: false
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 10000
 
       - id: "sepolia_onfinality"
         name: "OnFinality Sepolia"
         priority: 5
         url: "https://eth-sepolia.api.onfinality.io/public"
-        archival: true
 
       - id: "sepolia_nodies"
         name: "Nodies Sepolia"
         priority: 6
         url: "https://ethereum-sepolia-public.nodies.app"
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
@@ -991,9 +873,6 @@ chains:
 
     monitoring:
       lag_alert_threshold_blocks: 5
-
-    selection:
-      archival_threshold: 750
 
     websocket:
       subscribe_new_heads: true
@@ -1013,7 +892,6 @@ chains:
         url: "https://base-sepolia.drpc.org"
         ws_url: "wss://base-sepolia.drpc.org"
         subscribe_new_heads: true
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
@@ -1025,7 +903,6 @@ chains:
         url: "https://base-sepolia-rpc.publicnode.com"
         ws_url: "wss://base-sepolia-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: true
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
@@ -1034,7 +911,6 @@ chains:
         name: "Base Official Sepolia"
         priority: 4
         url: "https://sepolia.base.org"
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
 
@@ -1042,7 +918,6 @@ chains:
         name: "Nodies Base Sepolia"
         priority: 6
         url: "https://base-sepolia-public.nodies.app"
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
           limits:
@@ -1058,9 +933,6 @@ chains:
 
     monitoring:
       lag_alert_threshold_blocks: 15
-
-    selection:
-      archival_threshold: 6000
 
     websocket:
       subscribe_new_heads: true
@@ -1080,7 +952,6 @@ chains:
         url: "https://arbitrum-sepolia.drpc.org"
         ws_url: "wss://arbitrum-sepolia.drpc.org"
         subscribe_new_heads: true
-        archival: true
         capabilities:
           limits:
             max_block_range: 10000
@@ -1091,7 +962,6 @@ chains:
         url: "https://arbitrum-sepolia-rpc.publicnode.com"
         ws_url: "wss://arbitrum-sepolia-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: true
         capabilities:
           unsupported_categories: [debug, trace, txpool, filters]
           unsupported_methods: ["eth_protocolVersion"]
@@ -1100,7 +970,6 @@ chains:
         name: "Arbitrum Official Sepolia"
         priority: 4
         url: "https://sepolia-rollup.arbitrum.io/rpc"
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]
 
@@ -1108,6 +977,5 @@ chains:
         name: "OnFinality Arbitrum Sepolia"
         priority: 5
         url: "https://arbitrum-sepolia.api.onfinality.io/public"
-        archival: true
         capabilities:
           unsupported_methods: ["eth_protocolVersion"]

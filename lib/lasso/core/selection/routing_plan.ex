@@ -7,7 +7,6 @@ defmodule Lasso.RPC.RoutingPlan do
     :generation,
     :providers,
     :provider_priorities,
-    :archival_threshold,
     :head_scope
   ]
   defstruct @enforce_keys ++ [routing: nil, route: nil]
@@ -23,7 +22,7 @@ defmodule Lasso.RPC.RoutingPlan do
           required(:config) => map(),
           required(:priority) => non_neg_integer(),
           required(:capabilities) => map() | nil,
-          required(:archival) => boolean(),
+          required(:history_from) => Lasso.RPC.HistoryFrom.t(),
           required(:subscribe_new_heads) => boolean(),
           required(:observes_heads?) => boolean(),
           required(:transports) => [:http | :ws],
@@ -36,7 +35,6 @@ defmodule Lasso.RPC.RoutingPlan do
           generation: non_neg_integer(),
           providers: [provider()],
           provider_priorities: %{String.t() => non_neg_integer()},
-          archival_threshold: non_neg_integer(),
           head_scope: Lasso.Observations.HeadScope.t(),
           routing: Routing.t() | nil,
           route: Routing.route() | nil

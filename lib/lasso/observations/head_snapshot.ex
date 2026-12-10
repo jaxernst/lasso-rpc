@@ -95,6 +95,17 @@ defmodule Lasso.Observations.HeadSnapshot do
 
   def archive_reference_height(_snapshot, _now_ms), do: nil
 
+  @doc "A qualified, fresh height for enforcing a provider's declared age limit."
+  @spec declared_history_height(t() | :unavailable, integer()) :: non_neg_integer() | nil
+  def declared_history_height(
+        %__MODULE__{qualification: :qualified, computed_at_ms: computed_at_ms} = snapshot,
+        now_ms
+      )
+      when computed_at_ms <= now_ms,
+      do: archive_reference_height(snapshot, now_ms)
+
+  def declared_history_height(_snapshot, _now_ms), do: nil
+
   @spec reference(t()) :: {:ok, HeadReference.t()} | {:error, :unqualified}
   def reference(%__MODULE__{
         chain_id: chain_id,
