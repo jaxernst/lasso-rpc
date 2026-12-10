@@ -7,6 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Hosts can supervise the routing engine as a Mix dependency and mount Lasso's
+  HTTP, batch and WebSocket ingress in their own Phoenix endpoint.
+
 ### Security
 
 - Updated Phoenix to 1.8.18 for EEF-CVE-2026-121807, and Cowboy, Cowlib and Ranch to releases that fix EEF-CVE-2026-115701, EEF-CVE-2026-113431, EEF-CVE-2026-43966 and EEF-CVE-2026-43969. `mix hex.audit` no longer ignores any advisory, and a public node no longer needs an HTTP/1.1 proxy to avoid them.

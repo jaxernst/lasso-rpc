@@ -5,7 +5,7 @@ cd "$(dirname "$0")/.."
 usage="Usage: scripts/check [--full]
   Runs format, test compile, the lasso_core cycle check, credo, the lasso_core
   tests, the closed-loop learning gate and the request-cost check. --full adds
-  the dev compile, Dialyzer, the full suite, the tagged suites, the harness and
+  the dev compile, Dialyzer, the full suite, the tagged suites, the harness, the downstream host and
   the distribution tests."
 
 full=false
@@ -34,5 +34,6 @@ if "$full"; then
   mix test
   mix test --only integration --only publication_db --only anvil
   scripts/verify-harness
+  (cd fixtures/downstream_host && MIX_ENV=test mix compile --warnings-as-errors && MIX_ENV=test mix test --warnings-as-errors)
   python3 -m unittest discover -s scripts/distribution -p 'test_*.py'
 fi
