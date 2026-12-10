@@ -258,9 +258,15 @@ defmodule SelectorReplay do
   end
 
   defp cursor(phase, ordered, deferred, method) do
+    providers = Map.new(phase.providers, &{&1.id, &1})
+
     descriptors =
       Enum.map(ordered, fn {id, transport, instance} ->
-        provider = %{id: id, instance_id: instance, config: %{}}
+        provider =
+          providers
+          |> Map.fetch!(id)
+          |> Map.merge(%{instance_id: instance, config: %{}})
+
         if phase.ranked_cursor, do: {:ranked, provider, transport}, else: {provider, transport}
       end)
 
