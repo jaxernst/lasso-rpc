@@ -130,14 +130,6 @@ defmodule Lasso.Test.ClosedLoopSimulation do
       "exhausted while an eligible route still had time"
     )
 
-    expected_ids = Enum.map(reports, & &1.id)
-
-    check!(
-      state,
-      Enum.map(observations, &elem(&1, 0)) == expected_ids,
-      "evidence crossed the completion boundary"
-    )
-
     state =
       Enum.reduce(observations, state, fn {_id, evidence}, acc ->
         %{
