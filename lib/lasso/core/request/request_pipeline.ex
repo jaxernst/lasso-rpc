@@ -463,10 +463,7 @@ defmodule Lasso.RPC.RequestPipeline do
               []
             end
 
-          pinned =
-            primary_channels
-            |> declared_serving(method)
-            |> deduplicate_attempted_instances(ctx)
+          pinned = declared_serving(primary_channels, method)
 
           case Selection.select_channel_candidates_from_phase(
                  capture,

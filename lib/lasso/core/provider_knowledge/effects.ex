@@ -88,7 +88,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
 
     method_refusal? = mode(:method_refusal, plan.profile) == :on
     span_limit? = method == "eth_getLogs" and mode(:span_limit, plan.profile) == :on
-    historical? = historical_mode == :on and not is_nil(Map.get(context, :historical_resource))
+
+    historical? =
+      historical_mode == :on and not is_nil(Map.get(context, :historical_resource)) and
+        (is_integer(Map.get(context, :historical_age)) or
+           match?({_, _}, Map.get(context, :historical_height)))
 
     {predictions, learned} =
       Enum.map(descriptors, fn descriptor ->
@@ -111,26 +115,19 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
       end)
       |> Enum.unzip()
 
-    {classes, verdicts} =
-      if head do
-        descriptors
-        |> Enum.map(fn descriptor ->
-          {class, verdict, reason} = HeadSuitability.classify(head, Decision.route(descriptor))
-          {class, {verdict, reason}}
-        end)
-        |> Enum.unzip()
-      else
-        {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
-      end
+    rows =
+      Enum.zip_with(descriptors, learned, fn descriptor, deferral ->
+        {class, verdict, reason} = HeadSuitability.classify(head, Decision.route(descriptor))
+        {descriptor, class, deferral, {verdict, reason}}
+      end)
 
     history = Map.get(context, :history)
     hash? = match?({_resource, :hash}, history)
 
     entries =
-      [descriptors, classes, learned]
-      |> Enum.zip_with(fn [descriptor, class, learned?] ->
+      Enum.map(rows, fn {descriptor, class, deferral, _verdict} ->
         {descriptor, class,
-         is_map(learned?) or (hash? and defer_history_hash?(descriptor, history))}
+         is_map(deferral) or (hash? and defer_history_hash?(descriptor, history))}
       end)
 
     ReplayProbe.note({:rank, :precedence, ReplayProbe.rank_inputs(:precedence, [entries])})
@@ -148,7 +145,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
          [
            historical_decision(predictions, historical_mode, plan, method, context, order),
            quota_decision(plan, method, context, order),
-           head_decision(head, Enum.zip([descriptors, classes, learned, verdicts]), plan, order)
+           head_decision(head, rows, plan, order)
          ])
       |> Enum.reject(&is_nil/1)
       |> Enum.map(&Decision.capture/1)
