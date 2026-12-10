@@ -33,7 +33,7 @@ defmodule LassoWeb.RPCController do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
   alias Lasso.RPC.RequestOptions.Builder, as: RequestOptionsBuilder
-  alias Lasso.RPC.RequestPipeline
+  alias Lasso.RPC.{RequestOutcome, RequestPipeline}
   alias Lasso.RPC.Response
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
   alias LassoWeb.Plugs.ObservabilityPlug
@@ -47,6 +47,13 @@ defmodule LassoWeb.RPCController do
 
   @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
 
+  @spec action(Plug.Conn.t(), term()) :: Plug.Conn.t()
+  def action(conn, _opts) do
+    RequestOutcome.after_http(conn, fn ->
+      apply(__MODULE__, action_name(conn), [conn, conn.params])
+    end)
+  end
+
   @doc """
   Handle JSON-RPC requests for any supported chain.
   """
@@ -57,6 +64,7 @@ defmodule LassoWeb.RPCController do
         Logger.error("Missing chain_id parameter", params: inspect(params))
 
         error = JError.new(-32_602, "Missing chain_id parameter")
+        RequestOutcome.reject_http_body(conn, error)
 
         conn
         |> put_status(:bad_request)
@@ -80,6 +88,7 @@ defmodule LassoWeb.RPCController do
         else
           {:error, reason} ->
             error = JError.new(-32_602, "Unsupported chain: #{reason}")
+            RequestOutcome.reject_http_body(conn, error)
 
             conn
             |> put_status(:bad_request)
@@ -141,13 +150,15 @@ defmodule LassoWeb.RPCController do
 
       _ ->
         error = JError.new(-32_600, "Invalid Request")
+        RequestOutcome.reject_http_body(conn, error)
         json(conn, JError.to_response(error, nil))
     end
   end
 
   defp handle_json_rpc(conn, params, chain) do
     with {:ok, request} <- validate_json_rpc_request(params),
-         {:ok, result, ctx} <- process_json_rpc_request(request, chain, conn) do
+         {:ok, result, ctx} <-
+           request |> process_json_rpc_request(chain, conn) |> note_single(conn, request, chain) do
       # Inject observability metadata to headers if requested
       conn = maybe_inject_observability_metadata(conn, ctx)
 
@@ -184,6 +195,7 @@ defmodule LassoWeb.RPCController do
         end
 
       {:invalid, error, response_id} ->
+        note_single({:error, error}, conn, params, chain)
         # Inject observability metadata even for errors (no context available)
         conn = maybe_inject_observability_metadata(conn, nil)
 
@@ -254,10 +266,12 @@ defmodule LassoWeb.RPCController do
     cond do
       requests == [] ->
         error = JError.new(-32_600, "Invalid Request")
+        RequestOutcome.reject_http_body(conn, error)
         json(conn, JError.to_response(error, nil))
 
       length(requests) > @max_batch_requests ->
         error = JError.new(-32_600, "Invalid Request: batch too large")
+        RequestOutcome.reject_http_body(conn, error)
         json(conn, JError.to_response(error, nil))
 
       true ->
@@ -299,6 +313,7 @@ defmodule LassoWeb.RPCController do
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
+    Enum.each(responses ++ discarded, &note_batch(conn, chain, &1))
     conn = ObservabilityPlug.inject_batch_metadata(conn, Enum.map(responses, & &1.context))
 
     if responses == [] do
@@ -335,6 +350,7 @@ defmodule LassoWeb.RPCController do
       {:ok, normalized} ->
         item = %{
           index: index,
+          method: normalized["method"],
           request_id: Map.get(normalized, "id"),
           respond?: Map.has_key?(normalized, "id")
         }
@@ -344,6 +360,7 @@ defmodule LassoWeb.RPCController do
       {:invalid, error, response_id} ->
         item = %{
           index: index,
+          method: request_method(request),
           request_id: response_id,
           respond?: not notification_request?(request)
         }
@@ -357,7 +374,7 @@ defmodule LassoWeb.RPCController do
 
     cond do
       method == "eth_chainId" and params == [] and not provider_override_requested?(conn) ->
-        {:immediate, item, local_chain_id_result(item.request_id, chain, conn)}
+        {:immediate, item, local_chain_id_result(item.request_id, chain, conn, index: item.index)}
 
       MethodConstraints.ws_only?(method) ->
         ws_path = "/ws" <> conn.request_path
@@ -383,7 +400,7 @@ defmodule LassoWeb.RPCController do
            chain: chain,
            deadline_us: started_at_us + opts.timeout_ms * 1_000,
            method: method,
-           opts: %{opts | batch_item?: true},
+           opts: %{opts | batch_item?: true, batch_position: item.index},
            params: params
          })}
     end
@@ -399,7 +416,7 @@ defmodule LassoWeb.RPCController do
     )
   end
 
-  defp local_chain_id_result(request_id, chain_id, conn)
+  defp local_chain_id_result(request_id, chain_id, conn, opts \\ [])
        when is_integer(chain_id) and chain_id > 0 do
     raw_bytes =
       Jason.encode!(%{
@@ -408,17 +425,19 @@ defmodule LassoWeb.RPCController do
         "result" => Lasso.JSONRPC.Quantity.encode(chain_id)
       })
 
-    opts = RequestOptionsBuilder.from_conn(conn, "eth_chainId")
-    ctx = Lasso.RPC.RequestContext.new(chain_id, "eth_chainId", [], opts)
-    ctx = %{ctx | opts: opts}
+    request_opts = RequestOptionsBuilder.from_conn(conn, "eth_chainId")
+    request_opts = %{request_opts | batch_position: opts[:index]}
+    ctx = Lasso.RPC.RequestContext.new(chain_id, "eth_chainId", [], request_opts)
+    ctx = %{ctx | opts: request_opts, status: :success}
+    ctx = %{ctx | outcome: RequestOutcome.finish(:ok, nil, ctx)}
 
-    {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes},
-     %{ctx | status: :success}}
+    {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes}, ctx}
   end
 
   defp finish_batch_item(item, {:ok, result, context}) do
     %{
       index: item.index,
+      method: item.method,
       request_id: item.request_id,
       respond?: item.respond?,
       response: result,
@@ -429,6 +448,7 @@ defmodule LassoWeb.RPCController do
   defp finish_batch_item(item, {:error, error, context}) do
     %{
       index: item.index,
+      method: item.method,
       request_id: item.request_id,
       respond?: item.respond?,
       response: response_error(item.request_id, error),
@@ -439,6 +459,7 @@ defmodule LassoWeb.RPCController do
   defp finish_batch_item(item, {:error, %JError{} = error}) do
     %{
       index: item.index,
+      method: item.method,
       request_id: item.request_id,
       respond?: item.respond?,
       response: response_error(item.request_id, error),
@@ -449,12 +470,46 @@ defmodule LassoWeb.RPCController do
   defp finish_batch_item(item, {:error, error}) do
     %{
       index: item.index,
+      method: item.method,
       request_id: item.request_id,
       respond?: item.respond?,
       response: response_error(item.request_id, batch_owner_error(error)),
       context: nil
     }
   end
+
+  defp note_single({_, _, %{outcome: outcome}} = result, _conn, _request, _chain) do
+    RequestOutcome.note_http(outcome)
+    result
+  end
+
+  defp note_single({:error, error} = result, conn, request, chain) do
+    note_local(conn, request_method(request), chain, nil, JError.from(error))
+    result
+  end
+
+  defp note_batch(_conn, _chain, %{context: %{outcome: outcome}}),
+    do: RequestOutcome.note_http(outcome)
+
+  defp note_batch(conn, chain, %{
+         method: method,
+         index: index,
+         response: %Response.Error{error: error}
+       }),
+       do: note_local(conn, method, chain, index, error)
+
+  defp note_local(conn, method, chain, index, error) do
+    RequestOutcome.note_local_http(error, %{
+      op_id: RequestOutcome.http_op_id(conn),
+      method: method,
+      chain_id: chain,
+      batch_position: index,
+      ingress_transport: :http
+    })
+  end
+
+  defp request_method(%{"method" => method}) when is_binary(method), do: method
+  defp request_method(_), do: nil
 
   defp response_error(request_id, error) do
     %Response.Error{

@@ -11,6 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Hosts can supervise the routing engine as a Mix dependency and mount Lasso's
   HTTP, batch and WebSocket ingress in their own Phoenix endpoint.
+- Expose body-free terminal request and HTTP envelope Outcomes through an optional host callback.
 
 ### Security
 

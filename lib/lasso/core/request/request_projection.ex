@@ -166,6 +166,20 @@ defmodule Lasso.RPC.RequestProjection do
     enqueue_lazy(event, dispatcher, fn -> encode_validated(event) end)
   end
 
+  @doc false
+  @spec record_outcome(LassoCore.Outcome.t()) :: term()
+  def record_outcome(%LassoCore.Outcome{diagnostic: diagnostic} = outcome) do
+    record_and_enqueue(
+      diagnostic.fact,
+      outcome.method,
+      diagnostic.route,
+      outcome.retries,
+      outcome.origin,
+      diagnostic.account_id,
+      Map.put(diagnostic, :ingress_transport, outcome.ingress_transport)
+    )
+  end
+
   @spec record_and_enqueue(
           RequestTerminal.t(),
           binary(),

@@ -17,9 +17,7 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
   alias Lasso.Core.Benchmarking.Metrics
   alias Lasso.Core.Support.ErrorClassification
   alias Lasso.Events.Provider
-  alias Lasso.Events.RoutingDecision
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{Channel, RateLimitState, RequestContext, RoutingEvidence}
   alias Lasso.RPC.RoutingEvidence.AttemptEvent
 
@@ -75,107 +73,6 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       )
 
       :ok
-  end
-
-  @doc """
-  Records a successful channel request with all observability concerns.
-  """
-  @spec record_success(RequestContext.t(), Channel.t(), String.t(), atom(), non_neg_integer()) ::
-          :ok
-  def record_success(
-        ctx,
-        %Channel{provider_id: provider_id, transport: transport},
-        method,
-        strategy,
-        duration_ms
-      ) do
-    profile = ctx.opts.profile
-
-    publish_routing_decision(
-      request_id: ctx.request_id,
-      profile: profile,
-      chain_id: ctx.chain_id,
-      method: method,
-      strategy: strategy,
-      provider_id: provider_id,
-      transport: transport,
-      duration_ms: duration_ms,
-      result: :success,
-      failovers: RequestContext.retries(ctx)
-    )
-
-    emit_request_telemetry(
-      ctx.chain_id,
-      method,
-      strategy,
-      provider_id,
-      transport,
-      duration_ms,
-      :success,
-      RequestContext.retries(ctx)
-    )
-
-    :ok
-  end
-
-  @doc """
-  Records a failed channel request with all observability concerns.
-  """
-  @spec record_failure(
-          RequestContext.t(),
-          Channel.t() | String.t(),
-          String.t(),
-          atom(),
-          term(),
-          non_neg_integer()
-        ) :: :ok
-  def record_failure(ctx, channel_or_provider_id, method, strategy, reason, duration_ms)
-
-  def record_failure(
-        ctx,
-        %Channel{provider_id: provider_id, transport: transport} = _channel,
-        method,
-        strategy,
-        _reason,
-        duration_ms
-      ) do
-    profile = ctx.opts.profile
-
-    publish_routing_decision(
-      request_id: ctx.request_id,
-      profile: profile,
-      chain_id: ctx.chain_id,
-      method: method,
-      strategy: strategy,
-      provider_id: provider_id,
-      transport: transport,
-      duration_ms: duration_ms,
-      result: :error,
-      failovers: RequestContext.retries(ctx)
-    )
-
-    emit_request_telemetry(
-      ctx.chain_id,
-      method,
-      strategy,
-      provider_id,
-      transport,
-      duration_ms,
-      :error,
-      RequestContext.retries(ctx)
-    )
-
-    :ok
-  end
-
-  def record_failure(ctx, provider_id, _method, _strategy, _reason, _duration_ms)
-      when is_binary(provider_id) do
-    Logger.warning("record_failure called with bare provider_id, skipping metrics",
-      provider_id: provider_id,
-      chain_id: ctx.chain_id
-    )
-
-    :ok
   end
 
   @doc """
@@ -500,70 +397,6 @@ defmodule Lasso.RPC.RequestPipeline.Observability do
       end
 
     Phoenix.PubSub.broadcast(Lasso.PubSub, Lasso.Topics.provider_event(profile, chain_id), typed)
-  end
-
-  # Private helpers
-
-  @spec publish_routing_decision(keyword()) :: :ok | {:error, term()}
-  defp publish_routing_decision(opts) do
-    instance_id =
-      Catalog.lookup_instance_id(opts[:profile], opts[:chain_id], opts[:provider_id])
-
-    event =
-      RoutingDecision.new(
-        request_id: opts[:request_id],
-        profile: opts[:profile],
-        chain_id: opts[:chain_id],
-        method: opts[:method],
-        strategy: opts[:strategy],
-        provider_id: opts[:provider_id],
-        instance_id: instance_id,
-        transport: opts[:transport],
-        duration_ms: opts[:duration_ms],
-        result: opts[:result],
-        failover_count: opts[:failovers]
-      )
-
-    Phoenix.PubSub.broadcast(
-      Lasso.PubSub,
-      Lasso.Topics.routing_decision(opts[:profile]),
-      event
-    )
-  end
-
-  @spec emit_request_telemetry(
-          pos_integer(),
-          String.t(),
-          atom(),
-          String.t(),
-          atom(),
-          non_neg_integer(),
-          atom(),
-          non_neg_integer()
-        ) :: :ok
-  defp emit_request_telemetry(
-         chain_id,
-         method,
-         strategy,
-         provider_id,
-         transport,
-         duration_ms,
-         result,
-         failovers
-       ) do
-    :telemetry.execute(
-      [:lasso, :rpc, :request, :stop],
-      %{duration: duration_ms},
-      %{
-        chain_id: chain_id,
-        method: method,
-        strategy: strategy,
-        provider_id: provider_id,
-        transport: transport,
-        result: result,
-        failovers: failovers
-      }
-    )
   end
 
   @spec extract_error_category(term()) :: atom()

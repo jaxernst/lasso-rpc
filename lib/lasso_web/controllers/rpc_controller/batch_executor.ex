@@ -5,7 +5,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
-  @retained_item_keys [:index, :request_id, :respond?]
+  @retained_item_keys [:index, :request_id, :respond?, :method]
 
   defmodule Result do
     @moduledoc false

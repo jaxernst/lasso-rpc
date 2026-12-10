@@ -118,6 +118,7 @@ defmodule Lasso.RPC.RequestContext do
           # The budget and what the attempts have established; see `LassoCore.Request`.
           request: LassoCore.Request.t() | nil,
           opts: RequestOptions.t() | nil,
+          outcome: LassoCore.Outcome.t() | nil,
           terminal_attempt_fact: struct() | nil,
           terminal_attempt_channel: channel_identity() | nil,
           terminal_attempt_projection: struct() | nil,
@@ -158,6 +159,7 @@ defmodule Lasso.RPC.RequestContext do
 
   @derive {Inspect, except: [:routing_capture]}
   defstruct request_id: nil,
+            outcome: nil,
             routing_capture: nil,
             account_id: nil,
             chain_id: nil,

@@ -45,6 +45,7 @@ defmodule Lasso.RPC.RequestPipeline do
     PreparedRequest,
     ProviderKnowledge,
     RequestContext,
+    RequestOutcome,
     RequestProjection,
     RequestTerminal,
     RoutingPlan,
@@ -2129,36 +2130,39 @@ defmodule Lasso.RPC.RequestPipeline do
           )
     }
 
-    _enqueue_result =
-      RequestProjection.record_and_enqueue(
-        request_terminal,
-        ctx.method,
-        request_projection_route(ctx),
-        RequestContext.retries(ctx),
-        ctx.opts.request_origin,
-        ctx.account_id,
-        %{
-          ingress_transport: ctx.opts.ingress_transport,
-          requested_profile: ctx.requested_profile,
-          service_profile: ctx.service_profile,
-          effective_profile: ctx.effective_profile,
-          fallback_depth: ctx.fallback_depth,
-          fallback_reason: ctx.fallback_reason,
-          learning_decision: ctx.learning_decision,
-          exhaustion_cause: exhaustion_cause(request_terminal, ctx),
-          selector: selector_cell(ctx)
-        }
-      )
+    diagnostic = %{
+      fact: request_terminal,
+      route: request_projection_route(ctx),
+      account_id: ctx.account_id,
+      requested_profile: ctx.requested_profile,
+      service_profile: ctx.service_profile,
+      effective_profile: ctx.effective_profile,
+      fallback_depth: ctx.fallback_depth,
+      fallback_reason: ctx.fallback_reason,
+      learning_decision: ctx.learning_decision,
+      exhaustion_cause: exhaustion_cause(request_terminal, ctx)
+    }
 
-    {status, value, release_execution_payloads(ctx)}
+    ctx = release_execution_payloads(ctx)
+
+    outcome =
+      RequestOutcome.finish(status, value, ctx, %{
+        diagnostic: diagnostic,
+        ending: terminal_ending(request_terminal, status, RequestContext.terminal_reason(ctx))
+      })
+
+    RequestProjection.record_outcome(outcome)
+    RequestOutcome.publish_internal(outcome)
+    {status, value, %{ctx | outcome: outcome}}
   end
 
-  defp selector_cell(%RequestContext{opts: %{request_origin: :client} = opts} = ctx) do
-    strategy = if is_binary(opts.provider_override), do: :override, else: opts.strategy
-    {Analysis.selector_class(ctx.method, ctx.block_facts), strategy}
-  end
-
-  defp selector_cell(_ctx), do: nil
+  defp terminal_ending(%RequestTerminal.CallerAbandonment{}, _status, _reason), do: :caller_gone
+  defp terminal_ending(%RequestTerminal.Deadline{}, _status, _reason), do: :deadline
+  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :ok, _reason), do: :upstream_success
+  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :error, _reason), do: :upstream_error
+  defp terminal_ending(_fact, :ok, :transaction_found), do: :synthesized
+  defp terminal_ending(_fact, :ok, _reason), do: :local_success
+  defp terminal_ending(_fact, :error, _reason), do: :local_error
 
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 

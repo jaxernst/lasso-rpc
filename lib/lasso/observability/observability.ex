@@ -1,55 +1,26 @@
 defmodule Lasso.RPC.Observability do
   @moduledoc "Builds opt-in client metadata and enforces the encoded header size limit."
 
-  alias Lasso.RPC.RequestContext
+  alias LassoCore.Outcome
 
-  @doc """
-  Builds client-visible metadata (subset of log event).
+  @doc "Projects an Outcome into the versioned, opt-in client metadata."
+  @spec build_client_metadata(Outcome.t() | Lasso.RPC.RequestContext.t()) :: map()
+  def build_client_metadata(%Lasso.RPC.RequestContext{outcome: %Outcome{} = outcome}),
+    do: build_client_metadata(outcome)
 
-  Returns a map suitable for inclusion in HTTP headers or JSON-RPC response body.
-  Respects size limits and redaction rules.
-  """
-  def build_client_metadata(%RequestContext{} = ctx) do
-    {{safety, source}, attempts, refusals, retries} =
-      case RequestContext.execution_safety(ctx) do
-        nil ->
-          {LassoCore.MethodKind.classify(ctx.method, ctx.params), [], [], 0}
-
-        safety ->
-          {{safety, RequestContext.classified_by(ctx)}, RequestContext.attempted_channels(ctx),
-           RequestContext.budget_refusals(ctx), RequestContext.retries(ctx)}
-      end
-
-    metadata = %{
-      execution_safety: safety,
-      classified_by: source,
-      route: RequestContext.route_metadata(ctx),
+  def build_client_metadata(%Outcome{client: client, op_id: id, chain_id: chain_id}) do
+    client
+    |> Map.merge(%{
       version: "1.0",
-      request_id: ctx.request_id,
-      profile_id: ctx.opts && ctx.opts.profile,
-      service_profile_id: ctx.opts && ctx.opts.profile,
-      head_policy: Lasso.RPC.HeadPolicy.metadata(ctx),
-      learning_decision:
-        Lasso.RPC.RequestProjection.learning_metadata(ctx.learning_decision, ctx.executed_channel),
-      strategy: to_string(ctx.strategy),
-      chain_id: ctx.chain_id,
-      transport: to_string(ctx.transport),
-      candidate_providers: format_candidate_providers(ctx.candidate_providers),
-      selected_provider: ctx.selected_provider,
-      executed_channel: ctx.executed_channel,
-      attempted_channels: attempts,
-      budget_refusals: refusals,
-      selection_latency_ms: ctx.selection_latency_ms,
-      upstream_latency_ms: ctx.upstream_latency_ms,
-      end_to_end_latency_ms: ctx.end_to_end_latency_ms,
-      lasso_overhead_ms: ctx.lasso_overhead_ms,
-      retries: retries,
-      circuit_breaker_state: to_string(ctx.circuit_breaker_state || :unknown)
-    }
-
-    # Filter out nil values
-    metadata
-    |> Enum.reject(fn {_k, v} -> is_nil(v) end)
+      request_id: id,
+      chain_id: chain_id,
+      service_profile_id: client.profile_id,
+      strategy: to_string(client.strategy),
+      transport: to_string(client.transport),
+      candidate_providers: format_candidate_providers(client.candidate_providers),
+      circuit_breaker_state: to_string(client.circuit_breaker_state || :unknown)
+    })
+    |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
   end
 
