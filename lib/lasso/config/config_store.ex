@@ -2385,9 +2385,9 @@ defmodule Lasso.Config.ConfigStore do
 
   defp normalize_chain_config(chain_id, attrs) when is_integer(chain_id) and is_map(attrs) do
     websocket_attrs = Map.get(attrs, :websocket) || Map.get(attrs, "websocket") || %{}
-    selection_attrs = Map.get(attrs, :selection) || Map.get(attrs, "selection")
     monitoring_attrs = Map.get(attrs, :monitoring) || Map.get(attrs, "monitoring") || %{}
     providers_attrs = Map.get(attrs, :providers) || Map.get(attrs, "providers") || []
+    selection = Map.get(attrs, :selection, Map.get(attrs, "selection"))
     block_time_ms = Map.get(attrs, :block_time_ms, Map.get(attrs, "block_time_ms"))
 
     display_name =
@@ -2404,9 +2404,8 @@ defmodule Lasso.Config.ConfigStore do
         attrs
         |> Map.get(:url_aliases, Map.get(attrs, "url_aliases"))
         |> normalize_url_aliases(),
-      providers: Enum.map(providers_attrs, &normalize_provider_config/1),
+      providers: Enum.map(providers_attrs, &normalize_provider_config(&1, selection)),
       websocket: normalize_websocket_config(websocket_attrs),
-      selection: normalize_selection_config(selection_attrs),
       monitoring: normalize_monitoring_config(monitoring_attrs, block_time_ms)
     }
   end
@@ -2439,16 +2438,6 @@ defmodule Lasso.Config.ConfigStore do
     }
   end
 
-  defp normalize_selection_config(nil), do: nil
-
-  defp normalize_selection_config(attrs) when is_map(attrs) do
-    %ChainConfig.Selection{
-      archival_threshold:
-        Map.get(attrs, :archival_threshold) || Map.get(attrs, "archival_threshold") ||
-          ChainConfig.Selection.default_archival_threshold()
-    }
-  end
-
   defp normalize_monitoring_config(attrs, block_time_ms) when is_map(attrs) do
     Lasso.Config.ObservationConfig.monitoring(attrs, %ChainConfig.Monitoring{
       probe_interval_ms:
@@ -2463,20 +2452,17 @@ defmodule Lasso.Config.ConfigStore do
     })
   end
 
-  defp normalize_provider_config(%Provider{} = provider), do: provider
+  defp normalize_provider_config(attrs, selection \\ nil)
+  defp normalize_provider_config(%Provider{} = provider, _selection), do: provider
 
-  defp normalize_provider_config(attrs) when is_map(attrs) do
+  defp normalize_provider_config(attrs, selection) when is_map(attrs) do
+    attrs = Lasso.Config.HistoryCompatibility.provider(attrs, selection)
+
     sharing_mode =
       case Map.get(attrs, :sharing_mode) || Map.get(attrs, "sharing_mode") do
         :isolated -> :isolated
         "isolated" -> :isolated
         _ -> :auto
-      end
-
-    archival =
-      case Map.get(attrs, :archival, Map.get(attrs, "archival")) do
-        nil -> true
-        val -> val
       end
 
     %Provider{
@@ -2486,7 +2472,6 @@ defmodule Lasso.Config.ConfigStore do
       ws_url: Map.get(attrs, :ws_url) || Map.get(attrs, "ws_url"),
       priority: Map.get(attrs, :priority) || Map.get(attrs, "priority") || 100,
       capabilities: Map.get(attrs, :capabilities) || Map.get(attrs, "capabilities"),
-      archival: archival,
       subscribe_new_heads:
         Map.get(attrs, :subscribe_new_heads, Map.get(attrs, "subscribe_new_heads")),
       request_budget:

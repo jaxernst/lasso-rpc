@@ -25,6 +25,7 @@ defmodule Lasso.RPC.Selection do
   alias Lasso.RPC.{
     AttemptProjection,
     Channel,
+    HistoryFrom,
     RoutingEvidence,
     RoutingPlan,
     Selection.CandidateCursor,
@@ -248,7 +249,7 @@ defmodule Lasso.RPC.Selection do
         plan,
         Keyword.get(opts, :timeout, 30_000),
         workload_key,
-        Keyword.put(opts, :head_suitability, head)
+        Keyword.merge(opts, head_suitability: head, history: filters.history)
       )
 
     if selection_snapshot_current?(snapshot, provider_candidates),
@@ -465,14 +466,35 @@ defmodule Lasso.RPC.Selection do
 
     # Load-balanced diversity orders within each suitability class, as the
     # cursor does within each tier bucket, so it never lifts a deferred route.
+    history = Keyword.get(opts, :history)
+
+    finite =
+      if match?({_resource, :hash}, history) do
+        for provider <- candidates,
+            HistoryFrom.defer_hash?(provider.history_from, history),
+            into: MapSet.new(),
+            do: provider.id
+      end
+
     tier_channels(ordered_channels, circuit_state_map, rate_limit_map, fn tier, seen ->
       seen = if load_balanced?, do: MapSet.union(seen, attempted), else: seen
 
       tier
-      |> Enum.map(&{&1, HeadSuitability.class(head, {&1.instance_id, &1.transport})})
-      |> Rank.class_groups()
+      |> history_groups(finite)
+      |> Enum.flat_map(fn channels ->
+        channels
+        |> Enum.map(&{&1, HeadSuitability.class(head, {&1.instance_id, &1.transport})})
+        |> Rank.class_groups()
+      end)
       |> Enum.flat_map_reduce(seen, &order_class_group(&1, load_balanced?, method, &2))
     end)
+  end
+
+  defp history_groups(tier, nil), do: [tier]
+
+  defp history_groups(tier, finite) do
+    {first, deferred} = Enum.split_with(tier, &(!MapSet.member?(finite, &1.provider_id)))
+    [first, deferred]
   end
 
   defp order_class_group(group, true, method, seen) do
@@ -760,6 +782,22 @@ defmodule Lasso.RPC.Selection do
     Catalog.snapshot() == snapshot and
       Enum.all?(candidates, &(&1.route_generation == snapshot.generation))
   end
+
+  @doc false
+  @spec pin_serves_history?(term(), String.t(), String.t(), term()) :: boolean()
+  def pin_serves_history?({:ok, _snapshot, %RoutingPlan{} = plan}, provider_id, method, params) do
+    case Enum.find(plan.providers, &(&1.id == provider_id)) do
+      %{history_from: declaration} when map_size(declaration) > 0 ->
+        head = HeadSnapshot.archive_reference_height(get_head_snapshot(plan))
+        facts = LassoCore.Analysis.block_facts(method, params)
+        HistoryFrom.serves?(declaration, HistoryFrom.request(facts, method, head))
+
+      _ ->
+        true
+    end
+  end
+
+  def pin_serves_history?(_capture, _provider_id, _method, _params), do: true
 
   defp get_head_snapshot(%RoutingPlan{} = plan) do
     case BlockSyncRegistry.get_head_snapshot(

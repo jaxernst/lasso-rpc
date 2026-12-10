@@ -188,7 +188,7 @@ Lasso.Application
 **Lasso.Providers.CandidateListing** (Module, not GenServer)
 
 - Pure ETS reads for provider selection
-- 8-stage filter pipeline: transport availability, WS liveness, circuit state, rate limits, lag, min block height filtering, archival, exclusions
+- 8-stage filter pipeline: transport availability, WS liveness, circuit state, rate limits, lag, min block height filtering, declared history, exclusions
 
 **ProfileChainSupervisor** (`Lasso.ProfileChainSupervisor`)
 
@@ -845,7 +845,13 @@ When `capabilities` is omitted, defaults to permissive behavior (only `:local_on
 
 The capabilities engine handles:
 - **Method filtering**: `unsupported_categories` and `unsupported_methods`
-- **Parameter validation**: `max_block_range` (eth_getLogs), `max_block_age` (state methods)
+- **Parameter validation** uses `max_block_range` for `eth_getLogs`.
+- **Declared history** uses `limits.history_from` to exclude requests known to
+  predate the resource's depth. Selection captures the block selector and one
+  qualified head reference per phase. Hash reads keep every otherwise eligible
+  provider and use the existing deferred tier for finite depths. A resource
+  declaration takes precedence over learned refusal evidence. Without one,
+  learned refusals can move a provider back in the order.
 - **Error classification**: `error_rules` evaluated top-to-bottom, first match wins
 
 ---

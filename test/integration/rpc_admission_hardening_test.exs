@@ -54,7 +54,7 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
   end
 
   test "known historical exclusion reports archive admission without dispatch", %{chain: chain} do
-    setup_non_archival()
+    setup_non_archival(%{block: 128})
 
     for strategy <- @strategies do
       assert {:error, error, ctx} =
@@ -62,7 +62,7 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
 
       assert error.data.reason == :archive_required
       assert error.data.upstream_attempts == 0
-      assert error.message =~ "archival support"
+      assert error.message =~ "older than the history"
       refute error.retriable?
       refute error.breaker_penalty?
       refute Map.has_key?(error.data, :retry_after_ms)
@@ -115,19 +115,19 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
     end
   end
 
-  defp setup_non_archival do
+  defp setup_non_archival(depth \\ %{age: 128}) do
     setup_providers([
       %{
         id: "primary",
         priority: 1,
-        archival: false,
+        capabilities: %{limits: %{history_from: depth}},
         background_observations: false,
         behavior: :healthy
       },
       %{
         id: "backup",
         priority: 2,
-        archival: false,
+        capabilities: %{limits: %{history_from: depth}},
         background_observations: false,
         behavior: :healthy
       }

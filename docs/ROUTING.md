@@ -49,10 +49,9 @@ request itself, before admission and before any `request_budget` token is spent:
 
 - A method every provider declares unsupported returns `-32601` (`Method not supported by proxy`).
 - An `eth_getLogs` range above every `max_block_range` returns `-32005` with `data.reason: "log_range_too_large"`, `data.action: "reduce_block_range"` and `data.max_block_range`, the largest declared cap.
-- A block older than every declared `max_block_age` returns `-32000` with `data.reason: "archive_required"` and `data.max_block_age`, the largest declared age.
+- A block known to predate every candidate's declared `history_from` returns `-32000` with `data.reason: "archive_required"`.
 
-Lasso decides this once, before selection, from the providers the request's
-route allows, so circuit breakers and budgets do not change the answer. When
+Lasso uses the declared capabilities of the providers the request's route allows, so circuit breakers and budgets do not change the answer. When
 every circuit is open, a request every declaration refuses still gets the
 declared refusal. A provider with no declaration against the request that is
 passed over for an open circuit breaker or an empty `request_budget` keeps the

@@ -6,7 +6,6 @@ defmodule Lasso.Config.ProviderPlaceholderAdmissionTest do
   alias Lasso.Config.ChainConfig.Provider
   alias Lasso.Config.ChainConfig.Websocket
   alias Lasso.Config.ChainConfig.Monitoring
-  alias Lasso.Config.ChainConfig.Selection
 
   test "runtime chain registration rejects unresolved endpoints and credentials without exposing values" do
     chain_id = System.unique_integer([:positive])
@@ -78,8 +77,7 @@ defmodule Lasso.Config.ProviderPlaceholderAdmissionTest do
       chain_id: chain_id,
       providers: [provider],
       websocket: %Websocket{subscribe_new_heads: false},
-      monitoring: %Monitoring{},
-      selection: %Selection{}
+      monitoring: %Monitoring{}
     }
 
     spec = %{

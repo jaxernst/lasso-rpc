@@ -69,16 +69,14 @@ defmodule Lasso.Config.CapabilitiesIntegrationTest do
       end
     end
 
-    test "all PublicNode providers block filters category" do
+    test "PublicNode providers with category declarations block filters, debug and trace" do
       for profile_slug <- list_profile_slugs() do
         {:ok, profile} = load_profile(profile_slug)
 
         for {chain, chain_config} <- profile.chains,
             provider <- chain_config.providers,
             String.contains?(provider.id, "publicnode"),
-            provider.capabilities != nil do
-          categories = Map.get(provider.capabilities, :unsupported_categories, [])
-
+            %{unsupported_categories: categories} <- [provider.capabilities] do
           assert :filters in categories,
                  "#{profile_slug}/#{chain}/#{provider.id}: PublicNode must block :filters category, " <>
                    "got: #{inspect(categories)}"

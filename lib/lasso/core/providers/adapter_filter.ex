@@ -190,9 +190,7 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   end
 
   defp validate_knowledge_limits(method, params, scope, ctx) do
-    with :ok <- validate_span_limit(method, params, scope, ctx) do
-      validate_historical_depth(method, params, scope, ctx)
-    end
+    validate_span_limit(method, params, scope, ctx)
   end
 
   defp validate_span_limit("eth_getLogs", params, scope, ctx) do
@@ -206,16 +204,6 @@ defmodule Lasso.RPC.Providers.AdapterFilter do
   end
 
   defp validate_span_limit(_method, _params, _scope, _ctx), do: :ok
-
-  defp validate_historical_depth(method, params, scope, ctx) do
-    case ProviderKnowledge.historical_depth(scope, :state) do
-      {:ok, %{value: limit}} when is_integer(limit) ->
-        AdapterHelpers.validate_block_age(method, validation_params(params), ctx, limit)
-
-      _ ->
-        :ok
-    end
-  end
 
   defp validation_params(params) when is_map(params), do: [params]
   defp validation_params(params), do: params

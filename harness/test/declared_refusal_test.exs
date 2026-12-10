@@ -39,23 +39,32 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     end)
   end
 
-  test "a block older than every declared max_block_age is answered locally" do
-    age = %{"limits" => %{"max_block_age" => 100, "block_age_methods" => ["eth_getBalance"]}}
+  test "a declared state window skips old reads and still serves the tip" do
+    declaration = %{
+      "capabilities" => %{"limits" => %{"history_from" => %{"state" => %{"age" => 128}}}}
+    }
 
-    world(
-      ~w(pruned-a pruned-b),
-      Map.new(~w(pruned-a pruned-b), &{&1, %{"capabilities" => age}}),
-      fn tenant, fleets ->
-        observe_qualified_head(tenant, fleets, 1_000)
+    world(~w(primary peer), %{"primary" => declaration}, fn tenant, fleets ->
+      observe_qualified_head(tenant, fleets, 1_000)
 
-        assert {%{"error" => error}, []} =
-                 call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
+      assert {%{"result" => "0x10"}, ["peer"]} =
+               call(tenant, fleets, "eth_getBalance", [@address, "0x0"])
 
-        assert error["data"]["reason"] == "archive_required"
-        assert error["data"]["max_block_age"] == 100
-        assert {%{"result" => "0x10"}, [_]} = call(tenant, fleets, "eth_getBalance", balance())
+      assert {%{"result" => "0x10"}, ["primary"]} =
+               call(tenant, fleets, "eth_getBalance", balance())
+
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=primary"}
+
+      assert {%{"error" => %{"data" => %{"reason" => "archive_required"}}}, []} =
+               call(pinned, fleets, "eth_getBalance", [@address, "0x0"])
+
+      hash = "0x" <> String.duplicate("ab", 32)
+
+      for selector <- [hash, %{"blockHash" => hash}] do
+        assert {%{"result" => "0x10"}, ["peer"]} =
+                 call(tenant, fleets, "eth_getBalance", [@address, selector])
       end
-    )
+    end)
   end
 
   test "a method every provider declares unsupported is refused without a send" do
@@ -119,20 +128,6 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
 
       Fleet.script(fleets["capped"], "eth_getLogs", [], {:answer, []})
       assert {%{"result" => []}, ["capped"]} = call(pinned, fleets, "eth_getLogs", logs(5))
-    end)
-  end
-
-  test "a probe's method scope does not widen a declared max_block_age" do
-    names = ~w(declared-a declared-b)
-    declared = %{"capabilities" => %{"limits" => %{"max_block_age" => 100}}}
-
-    world(names, Map.new(names, &{&1, declared}), fn tenant, fleets ->
-      observe_qualified_head(tenant, fleets, 1_000)
-      probed = %{limits: %{max_block_age: 100, block_age_methods: ["eth_getBalance"]}}
-      Enum.each(fleets.ordered, &observe!(tenant, &1, probed))
-
-      assert {%{"result" => "0x10"}, [_]} =
-               call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
     end)
   end
 

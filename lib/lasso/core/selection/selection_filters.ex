@@ -9,7 +9,7 @@ defmodule Lasso.RPC.SelectionFilters do
   @type circuit_state_filter :: :closed | :half_open | :open
 
   alias Lasso.Observations.HeadSnapshot
-  alias Lasso.RPC.{RequestAnalysis, RequestFacts}
+  alias Lasso.RPC.{HistoryFrom, RequestFacts}
   alias Lasso.RPC.RoutingEvidence.Workload
 
   @type t :: %__MODULE__{
@@ -18,9 +18,7 @@ defmodule Lasso.RPC.SelectionFilters do
           exclude: [String.t()],
           include_half_open: boolean(),
           exclude_rate_limited: boolean(),
-          requires_archival: boolean(),
-          historical_resource: LassoCore.Analysis.resource(),
-          historical_height: non_neg_integer() | nil,
+          history: tuple() | nil,
           reference_height: non_neg_integer() | nil,
           request_facts: Lasso.RPC.RequestFacts.t() | nil,
           head_suitability: Lasso.RPC.Selection.HeadSuitability.t() | nil,
@@ -34,13 +32,7 @@ defmodule Lasso.RPC.SelectionFilters do
             include_half_open: false,
             exclude_rate_limited: false,
             head_snapshot: nil,
-            requires_archival: false,
-            historical_resource: nil,
-            historical_height: nil,
-            # The phase's single head reading: the archive reference height
-            # that set archival permission and the request facts captured at
-            # the same instant. Candidate eligibility never reads them, so
-            # to_map/1 and from_map/1 omit them.
+            history: nil,
             reference_height: nil,
             request_facts: nil,
             head_suitability: nil,
@@ -57,7 +49,7 @@ defmodule Lasso.RPC.SelectionFilters do
     * `:exclude` - List of provider IDs to exclude
     * `:include_half_open` - Include half-open circuit breaker providers (default: false)
     * `:exclude_rate_limited` - Exclude rate-limited providers (default: false)
-    * `:requires_archival` - Request requires archival data support (default: false)
+    * `:history` - History requirement captured for the request
     * `:requires_subscribe_new_heads` - Request is an `eth_subscribe newHeads`
       and excludes providers with current explicit rejection evidence (default: false)
 
@@ -66,8 +58,8 @@ defmodule Lasso.RPC.SelectionFilters do
       iex> SelectionFilters.new(protocol: :http)
       %SelectionFilters{protocol: :http, ...}
 
-      iex> SelectionFilters.new(requires_archival: true)
-      %SelectionFilters{requires_archival: true, ...}
+      iex> SelectionFilters.new(exclude: ["primary"])
+      %SelectionFilters{exclude: ["primary"], ...}
   """
   @spec new(keyword()) :: t()
   def new(opts \\ []) do
@@ -78,9 +70,7 @@ defmodule Lasso.RPC.SelectionFilters do
       include_half_open: Keyword.get(opts, :include_half_open, false),
       exclude_rate_limited: Keyword.get(opts, :exclude_rate_limited, false),
       head_snapshot: Keyword.get(opts, :head_snapshot),
-      requires_archival: Keyword.get(opts, :requires_archival, false),
-      historical_resource: Keyword.get(opts, :historical_resource),
-      historical_height: Keyword.get(opts, :historical_height),
+      history: Keyword.get(opts, :history),
       reference_height: Keyword.get(opts, :reference_height),
       request_facts: Keyword.get(opts, :request_facts),
       head_suitability: Keyword.get(opts, :head_suitability),
@@ -93,8 +83,8 @@ defmodule Lasso.RPC.SelectionFilters do
   Filters for one selection phase.
 
   One clock reading, `:now_ms` in `selection_opts` or the current time, yields
-  one archive reference height. Archival permission comes from that height,
-  and the phase's request facts and head suitability are captured at the same instant, so every
+  one history reference height. The phase's history requirement, request facts,
+  and head suitability use that same instant, so every
   reader of the phase agrees on whether the head was usable. `filter_opts`
   carries the caller's routing filters, as for `new/1`.
   """
@@ -116,19 +106,11 @@ defmodule Lasso.RPC.SelectionFilters do
 
     reference_height = HeadSnapshot.archive_reference_height(head_snapshot, now_ms)
 
-    requirements =
-      RequestAnalysis.analyze(method, params,
-        consensus_height: reference_height,
-        archival_threshold: plan.archival_threshold
-      )
-
     filter_opts
     |> Keyword.merge(
       method: method,
       head_snapshot: head_snapshot,
-      requires_archival: requirements.requires_archival,
-      historical_resource: requirements.historical_resource,
-      historical_height: requirements.historical_height,
+      history: HistoryFrom.request(block_facts, method, reference_height),
       reference_height: reference_height,
       head_suitability:
         Lasso.RPC.Selection.HeadSuitability.capture(
@@ -166,9 +148,7 @@ defmodule Lasso.RPC.SelectionFilters do
       exclude_rate_limited:
         to_boolean(map[:exclude_rate_limited] || Map.get(map, "exclude_rate_limited")),
       head_snapshot: map[:head_snapshot],
-      requires_archival: to_boolean(map[:requires_archival] || Map.get(map, "requires_archival")),
-      historical_resource: map[:historical_resource] || Map.get(map, "historical_resource"),
-      historical_height: map[:historical_height] || Map.get(map, "historical_height"),
+      history: Map.get(map, :history),
       requires_subscribe_new_heads:
         to_boolean(
           map[:requires_subscribe_new_heads] || Map.get(map, "requires_subscribe_new_heads")
@@ -189,9 +169,7 @@ defmodule Lasso.RPC.SelectionFilters do
       include_half_open: filters.include_half_open,
       exclude_rate_limited: filters.exclude_rate_limited,
       head_snapshot: filters.head_snapshot,
-      requires_archival: filters.requires_archival,
-      historical_resource: filters.historical_resource,
-      historical_height: filters.historical_height,
+      history: filters.history,
       requires_subscribe_new_heads: filters.requires_subscribe_new_heads,
       workload_key: filters.workload_key
     }

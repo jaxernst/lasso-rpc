@@ -1,7 +1,7 @@
 defmodule LassoCore.Eligibility do
   @moduledoc """
   Which listed providers a selection may consider: the requested transport,
-  ready circuit and rate-limit gates, archival and newHeads support, the request's exclusions,
+  ready circuit and rate-limit gates, newHeads support, the request's exclusions,
   and the method capability fallback.
 
   A candidate is a map with `:id`, `:transports`, `:config` (with `:archival` and
@@ -17,7 +17,6 @@ defmodule LassoCore.Eligibility do
           transport: transport_filter(),
           include_half_open: boolean(),
           exclude_rate_limited: boolean(),
-          requires_archival: boolean(),
           requires_subscribe_new_heads: boolean(),
           exclude: :none | {:some, [term()]}
         }
@@ -86,8 +85,7 @@ defmodule LassoCore.Eligibility do
   # first rule that reads it.
   defp admit(candidates, %{exclude: exclude} = filters, mode) do
     offered = :lists.filter(fn candidate -> offered?(candidate, filters, mode) end, candidates)
-    archival = :lists.filter(fn candidate -> archival?(candidate, filters) end, offered)
-    subscribed = :lists.filter(fn candidate -> subscribes?(candidate, filters) end, archival)
+    subscribed = :lists.filter(fn candidate -> subscribes?(candidate, filters) end, offered)
     :lists.filter(fn candidate -> not excluded?(candidate, exclude) end, subscribed)
   end
 
@@ -136,9 +134,6 @@ defmodule LassoCore.Eligibility do
 
   defp limits_ok?(limited, %{transport: :any}),
     do: not Map.fetch!(limited, :http) or not Map.fetch!(limited, :ws)
-
-  defp archival?(_candidate, %{requires_archival: false}), do: true
-  defp archival?(%{config: config}, _filters), do: Map.fetch!(config, :archival) != false
 
   defp subscribes?(_candidate, %{requires_subscribe_new_heads: false}), do: true
 

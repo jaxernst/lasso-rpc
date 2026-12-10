@@ -97,7 +97,6 @@ defmodule Lasso.RPC.Providers.Capabilities do
 
   Checks:
   - `max_block_range` for eth_getLogs
-  - `max_block_age` + `block_age_methods` for state methods
   """
   @spec validate_params(String.t(), term(), map() | nil, map()) :: :ok | {:error, term()}
   def validate_params(_method, _params, nil, _ctx), do: :ok
@@ -154,9 +153,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
   # --- Private ---
 
   defp validate_limits(method, params, limits, ctx) do
-    with :ok <- maybe_validate_block_range(method, params, limits, ctx) do
-      maybe_validate_block_age(method, params, limits, ctx)
-    end
+    maybe_validate_block_range(method, params, limits, ctx)
   end
 
   defp validation_params(params) when is_map(params), do: [params]
@@ -168,17 +165,6 @@ defmodule Lasso.RPC.Providers.Capabilities do
   end
 
   defp maybe_validate_block_range(_method, _params, _limits, _ctx), do: :ok
-
-  defp maybe_validate_block_age(method, params, limits, ctx) do
-    max_age = Map.get(limits, :max_block_age)
-    age_methods = Map.get(limits, :block_age_methods) || []
-
-    if max_age && method in age_methods do
-      AdapterHelpers.validate_block_age(method, params, ctx, max_age)
-    else
-      :ok
-    end
-  end
 
   defp evaluate_error_rules([], _code, _message, _index), do: :default
 
@@ -371,7 +357,7 @@ defmodule Lasso.RPC.Providers.Capabilities do
   defp validate_limits!(provider_id, capabilities) do
     limits = Map.get(capabilities, :limits, %{})
 
-    for {key, value} <- limits, key in [:max_block_range, :max_block_age] do
+    for {key, value} <- limits, key in [:max_block_range] do
       if value != nil and (not is_integer(value) or value < 0) do
         raise """
         Provider "#{provider_id}": limits.#{key} must be a non-negative integer or null, \
@@ -380,11 +366,15 @@ defmodule Lasso.RPC.Providers.Capabilities do
       end
     end
 
-    validate_method_list!(
-      provider_id,
-      "limits.block_age_methods",
-      Map.get(limits, :block_age_methods, [])
-    )
+    if Map.has_key?(limits, :history_from) do
+      case Lasso.RPC.HistoryFrom.parse(limits.history_from) do
+        {:ok, _} ->
+          :ok
+
+        {:error, reason} ->
+          raise "Provider #{inspect(provider_id)}: limits.history_from #{reason}"
+      end
+    end
   end
 
   defp validate_method_list!(provider_id, field, methods) do

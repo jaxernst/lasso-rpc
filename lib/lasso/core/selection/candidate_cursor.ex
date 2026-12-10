@@ -13,6 +13,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     AttemptProjection,
     Channel,
     ExecutionEnvelope,
+    HistoryFrom,
     RequestAnalysis,
     RequestFacts,
     RoutingPlan,
@@ -247,8 +248,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       transport_providers == [] ->
         :transport_unavailable
 
-      cursor.filters.requires_archival and
-          Enum.all?(transport_providers, &(&1.archival == false)) ->
+      Enum.all?(transport_providers, fn provider ->
+        not HistoryFrom.serves?(Map.get(provider, :history_from, %{}), cursor.filters.history)
+      end) ->
         :archive_required
 
       true ->
@@ -417,7 +419,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp diversity_seen(_strategy, _method, _opts), do: nil
 
   # The historical age uses the same reference height that set the phase's
-  # archival permission, so the two never disagree about an expiring head.
+  # declared eligibility, so they agree when a head expires.
   defp effect_context(opts, method, plan, filters) do
     span =
       if method == "eth_getLogs" and Effects.mode(:span_limit, plan.profile) != :off,
@@ -435,10 +437,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     %{
       partition: Workload.for_request(Keyword.get(opts, :request_origin, :client), method),
       span: span,
-      historical_resource:
-        if(historical?, do: (facts && facts.resource) || filters.historical_resource),
+      historical_resource: if(historical?, do: facts && facts.resource),
       historical_height: height,
       historical_age: age,
+      history: filters.history,
       head_suitability: Keyword.get(opts, :head_suitability, filters.head_suitability)
     }
   end
@@ -821,7 +823,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     descriptors =
       for provider <- plan.providers,
           not MapSet.member?(exclude, provider.id),
-          not filters.requires_archival or provider.archival != false,
+          HistoryFrom.serves?(Map.get(provider, :history_from, %{}), filters.history),
           not filters.requires_subscribe_new_heads or
             if(Map.get(provider.config, :subscribe_new_heads, false),
               do: :ok,

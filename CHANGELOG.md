@@ -9,6 +9,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Declare provider history by resource with `limits.history_from`. Legacy YAML
+  still loads. Legacy method-specific limits now use the strictest age for the
+  resource, so other methods reading that resource can be excluded at that age.
+  The shipped profiles retain undeclared trace or debug history where probes
+  could not establish coverage, and Sepolia PublicNode declares the observed
+  129-block trace window.
+- Both block-hash selector forms keep providers with finite history eligible
+  behind providers with full or undeclared history. This restores fallback for
+  hash-object reads and changes the order for bare hashes.
+
 - An upstream's error claim is no longer checked against a second upstream. Lasso returns the upstream's error or continues failover as it would for any error.
 - A `null` block or empty logs answer that arrives in time is now served when Lasso skips the missing-block retry, even if Lasso's own work after it runs past the deadline. Before, it could become a deadline error.
 - After an upstream reports a missing numeric block on a fixed-block state read, Lasso can move candidates whose fresh head is below the block to the end of the next eight candidates. This reorders failover within the same dispatch budget. A read can still use the whole budget.

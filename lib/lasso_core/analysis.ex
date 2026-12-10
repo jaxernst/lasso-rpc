@@ -293,13 +293,15 @@ defmodule LassoCore.Analysis do
   defp canonical?("0" <> _rest), do: false
   defp canonical?(hex), do: hex?(hex)
 
-  defp resource("eth_getLogs"), do: :logs
-  defp resource("eth_getBlockReceipts"), do: :receipts
-  defp resource("eth_getProof"), do: :proofs
-  defp resource("debug_" <> _), do: :traces
-  defp resource("trace_" <> _), do: :traces
-  defp resource(method) when method in @blocks, do: :blocks
-  defp resource(_method), do: :state
+  @doc "The historical resource read by a method."
+  @spec resource(term()) :: resource()
+  def resource("eth_getLogs"), do: :logs
+  def resource("eth_getBlockReceipts"), do: :receipts
+  def resource("eth_getProof"), do: :proofs
+  def resource("debug_" <> _), do: :traces
+  def resource("trace_" <> _), do: :traces
+  def resource(method) when method in @blocks, do: :blocks
+  def resource(_method), do: :state
 
   defp requires_archival?("eth_getLogs", [filter], head, threshold) when is_map(filter) do
     case Map.get(filter, "blockHash") do

@@ -322,7 +322,7 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
     end
 
     test "accepts null limits" do
-      caps = %{limits: %{max_block_range: nil, max_block_age: nil}}
+      caps = %{limits: %{max_block_range: nil}}
       assert :ok = Capabilities.validate!("test_provider", caps)
     end
 
@@ -352,19 +352,18 @@ defmodule Lasso.RPC.Providers.CapabilitiesTest do
       assert :ok = Capabilities.validate!("test_provider", caps)
     end
 
-    test "raises on non-list block_age_methods" do
-      caps = %{limits: %{max_block_age: 1000, block_age_methods: "eth_call"}}
+    test "rejects a negative declared depth" do
+      caps = %{limits: %{history_from: %{state: %{age: -1}}}}
 
-      assert_raise RuntimeError, ~r/must be a list of strings/, fn ->
+      assert_raise RuntimeError, ~r/test_provider.*history_from.*state/, fn ->
         Capabilities.validate!("test_provider", caps)
       end
     end
 
-    test "accepts valid block_age_methods" do
+    test "accepts per-resource depths" do
       caps = %{
         limits: %{
-          max_block_age: 1000,
-          block_age_methods: ["eth_call", "eth_getBalance"]
+          history_from: %{state: %{age: 1000}, logs: :genesis}
         }
       }
 

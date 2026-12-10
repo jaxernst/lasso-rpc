@@ -52,7 +52,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
           "eth_getLogs",
           [%{"fromBlock" => "0x64"}],
           consensus_height: 20_000_000,
-          archival_threshold: 1000
+          historical_evidence_cutoff: 1000
         )
 
       assert result.requires_archival
@@ -64,7 +64,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
           "eth_getLogs",
           [%{"fromBlock" => "0xBEBC20"}],
           consensus_height: 12_500_000,
-          archival_threshold: 1000
+          historical_evidence_cutoff: 1000
         )
 
       refute result.requires_archival
@@ -133,7 +133,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
           "eth_call",
           [%{}, "0x64"],
           consensus_height: 20_000_000,
-          archival_threshold: 1000
+          historical_evidence_cutoff: 1000
         )
 
       assert result.requires_archival
@@ -324,7 +324,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
   end
 
   describe "archival threshold configuration" do
-    test "uses custom archival_threshold when provided" do
+    test "uses custom historical_evidence_cutoff when provided" do
       # Block 1100 with threshold 1000 and height 20_000_000
       # Age = 20_000_000 - 1100 = 19_998_900 > 1000 → archival
       result =
@@ -332,7 +332,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
           "eth_call",
           [%{}, "0x44C"],
           consensus_height: 20_000_000,
-          archival_threshold: 1000
+          historical_evidence_cutoff: 1000
         )
 
       assert result.requires_archival
@@ -344,7 +344,7 @@ defmodule Lasso.RPC.RequestAnalysisTest do
           "eth_call",
           [%{}, "0x44C"],
           consensus_height: 20_000_000,
-          archival_threshold: 20_000_000
+          historical_evidence_cutoff: 20_000_000
         )
 
       refute result.requires_archival

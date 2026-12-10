@@ -45,7 +45,7 @@ defmodule Lasso.Harness.DepthDeclarationsTest do
           providers: %{
             primary.name => %{
               "capabilities" => %{
-                "limits" => %{"max_block_age" => 10_000, "block_age_methods" => [method]}
+                "limits" => %{"history_from" => %{"state" => %{"age" => 10_000}}}
               }
             }
           }

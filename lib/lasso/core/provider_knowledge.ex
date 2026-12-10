@@ -205,16 +205,9 @@ defmodule Lasso.RPC.ProviderKnowledge do
     capabilities = if is_map(capabilities), do: capabilities, else: %{}
     observed = CapabilityObservation.active(capabilities)
     category = MethodKind.method_category(method)
-    resource = Map.get(channel, :historical_resource, :state)
     declared_limits = capability_limits(capabilities)
     observed_limits = capability_limits(observed)
     probe_limits = Map.drop(observed_limits, Map.keys(declared_limits))
-
-    age_methods =
-      observed_limits
-      |> Map.merge(declared_limits)
-      |> Map.get(:block_age_methods)
-      |> Kernel.||([])
 
     %{
       subject:
@@ -226,9 +219,8 @@ defmodule Lasso.RPC.ProviderKnowledge do
       chain_id: Map.get(channel, :chain_id),
       partition: :client,
       allow_learned?: false,
-      declared:
-        capability_hints(capabilities, declared_limits, method, category, age_methods, resource),
-      probe: capability_hints(observed, probe_limits, method, category, age_methods, resource)
+      declared: capability_hints(capabilities, declared_limits, method, category),
+      probe: capability_hints(observed, probe_limits, method, category)
     }
   end
 
@@ -370,7 +362,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
     end
   end
 
-  defp capability_hints(capabilities, limits, method, category, age_methods, resource) do
+  defp capability_hints(capabilities, limits, method, category) do
     methods = Map.get(capabilities, :unsupported_methods) || []
     categories = Map.get(capabilities, :unsupported_categories) || []
 
@@ -379,10 +371,9 @@ defmodule Lasso.RPC.ProviderKnowledge do
         if(method in methods or category in categories, do: %{method => true}, else: %{}),
       span_limit: limit_hint(limits, :max_block_range, :logs),
       historical_depth:
-        if(method in age_methods,
-          do: limit_hint(limits, :max_block_age, resource),
-          else: %{}
-        )
+        limits
+        |> then(&Lasso.RPC.HistoryFrom.of_capabilities(%{limits: &1}))
+        |> Lasso.RPC.HistoryFrom.hints(method)
     }
   end
 
@@ -422,6 +413,9 @@ defmodule Lasso.RPC.ProviderKnowledge do
   end
 
   defp tagged(nil, _source, _kind, _dimension), do: nil
+
+  defp tagged(%{coordinate: _} = hint, source, kind, dimension),
+    do: Map.merge(hint, %{kind: kind, dimension: dimension, source: source})
 
   defp tagged(value, source, kind, dimension),
     do: %{kind: kind, dimension: dimension, value: value, source: source}

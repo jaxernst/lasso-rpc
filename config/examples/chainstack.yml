@@ -33,7 +33,6 @@ slug: chainstack
 # Chainstack capabilities:
 # - max_block_range: 100 matches the Developer plan eth_getLogs cap. Growth and
 #   higher plans allow 10000; raise it to match your plan.
-# - archival: false unless the attached node runs in Archive mode.
 # - -32612 is returned for tracers Chainstack disables (custom JavaScript
 #   tracers and non-default native tracers); the request fails over to another
 #   provider when one supports it.
@@ -50,9 +49,6 @@ chains:
     monitoring:
       probe_interval_ms: 12000
       lag_alert_threshold_blocks: 5
-
-    selection:
-      archival_threshold: 128
 
     websocket:
       subscribe_new_heads: true
@@ -71,10 +67,10 @@ chains:
         priority: 1
         url: "https://ethereum-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
         ws_url: "wss://ethereum-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
-        archival: false
         subscribe_new_heads: true
         capabilities:
           limits:
+            history_from: {age: 128}
             max_block_range: 100
           error_rules:
             - code: -32612
@@ -85,7 +81,6 @@ chains:
         priority: 2
         url: "https://eth.drpc.org"
         ws_url: "wss://eth.drpc.org"
-        archival: true
         subscribe_new_heads: true
         capabilities:
           limits:
@@ -108,19 +103,10 @@ chains:
         url: "https://ethereum-rpc.publicnode.com"
         ws_url: "wss://ethereum-rpc.publicnode.com"
         subscribe_new_heads: true
-        archival: false
         capabilities:
           unsupported_categories: [debug, trace, txpool, eip4844, filters]
           limits:
-            max_block_age: 1000
-            block_age_methods:
-              [
-                eth_call,
-                eth_getBalance,
-                eth_getCode,
-                eth_getStorageAt,
-                eth_getTransactionCount,
-              ]
+            history_from: {age: 128}
           error_rules:
             - code: -32701
               category: capability_violation
@@ -135,9 +121,6 @@ chains:
     monitoring:
       probe_interval_ms: 5000
       lag_alert_threshold_blocks: 5
-
-    selection:
-      archival_threshold: 750
 
     websocket:
       subscribe_new_heads: true
@@ -156,10 +139,10 @@ chains:
         priority: 1
         url: "https://base-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
         ws_url: "wss://base-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
-        archival: false
         subscribe_new_heads: true
         capabilities:
           limits:
+            history_from: {age: 750}
             max_block_range: 100
           error_rules:
             - code: -32612
@@ -171,7 +154,6 @@ chains:
         url: "https://base.drpc.org"
         ws_url: "wss://base.drpc.org"
         subscribe_new_heads: false
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -184,7 +166,6 @@ chains:
         name: "Pocket Base"
         priority: 3
         url: "https://base.api.pocket.network"
-        archival: true
         request_budget:
           requests_per_second: 5
           burst: 5
@@ -197,9 +178,6 @@ chains:
     monitoring:
       probe_interval_ms: 5000
       lag_alert_threshold_blocks: 15
-
-    selection:
-      archival_threshold: 6000
 
     websocket:
       subscribe_new_heads: true
@@ -218,10 +196,10 @@ chains:
         priority: 1
         url: "https://arbitrum-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
         ws_url: "wss://arbitrum-mainnet.core.chainstack.com/${CHAINSTACK_MULTICHAIN_TOKEN}"
-        archival: false
         subscribe_new_heads: true
         capabilities:
           limits:
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
             max_block_range: 100
           error_rules:
             - code: -32612
@@ -233,15 +211,14 @@ chains:
         url: "https://arbitrum.drpc.org"
         ws_url: "wss://arbitrum.drpc.org"
         # Serves headers at full depth but refuses historical state (HTTP 400 code 27).
-        archival: false
         subscribe_new_heads: false
         capabilities:
           limits:
+            history_from: {blocks: {age: 6000}, logs: {age: 6000}, state: {age: 6000}}
             max_block_range: 10000
 
       - id: "arbitrum_thirdweb"
         name: "thirdweb Arbitrum"
         priority: 3
         url: "https://arbitrum.rpc.thirdweb.com"
-        archival: true
         subscribe_new_heads: false

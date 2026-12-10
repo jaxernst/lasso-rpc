@@ -9,7 +9,7 @@ defmodule Lasso.RPC.Providers.CapabilityObservation do
   @ttl_seconds 86_400
   @restriction_keys [:unsupported_methods, :unsupported_categories, :limits]
   @category_names ~w(core state network node_admin eip1559 eip4844 mempool filters extended_reads batch debug trace txpool other unknown)a
-  @limit_keys [:max_block_range, :max_block_age, :max_batch_size, :block_age_methods]
+  @limit_keys [:max_block_range, :max_batch_size]
 
   @spec capture(map(), integer()) :: map()
   def capture(capabilities, now \\ System.system_time(:second)) do
@@ -125,8 +125,6 @@ defmodule Lasso.RPC.Providers.CapabilityObservation do
       end)
   end
 
-  defp valid_limit?(:block_age_methods, value), do: is_list(value)
-  defp valid_limit?(:max_block_age, value), do: is_integer(value) and value >= 0
   defp valid_limit?(_key, value), do: is_integer(value) and value > 0
 
   defp map(container, key) do

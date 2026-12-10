@@ -6,7 +6,7 @@ defmodule Lasso.Config.ConfigStoreSupervisorRecoveryTest do
 
   alias Lasso.BlockSync.Worker
   alias Lasso.Config.{ChainConfig, ConfigStore}
-  alias Lasso.Config.ChainConfig.{Monitoring, Provider, Selection, Websocket}
+  alias Lasso.Config.ChainConfig.{Monitoring, Provider, Websocket}
   alias Lasso.Providers.Catalog
 
   test "published profile survives BlockSync supervisor outage and restores its worker" do
@@ -176,7 +176,6 @@ defmodule Lasso.Config.ConfigStoreSupervisorRecoveryTest do
         }
       ],
       monitoring: %Monitoring{probe_interval_ms: 60_000},
-      selection: %Selection{},
       websocket: %Websocket{subscribe_new_heads: false}
     }
 

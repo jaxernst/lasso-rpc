@@ -16,7 +16,6 @@ defmodule Lasso.Config.ChainConfig do
           block_time_ms: non_neg_integer() | nil,
           head_policy: String.t(),
           providers: [__MODULE__.Provider.t()],
-          selection: __MODULE__.Selection.t() | nil,
           routing: __MODULE__.Routing.t() | nil,
           monitoring: __MODULE__.Monitoring.t(),
           websocket: __MODULE__.Websocket.t(),
@@ -29,7 +28,6 @@ defmodule Lasso.Config.ChainConfig do
     :display_name,
     :block_time_ms,
     :providers,
-    :selection,
     :routing,
     :monitoring,
     :websocket,
@@ -55,7 +53,6 @@ defmodule Lasso.Config.ChainConfig do
                :ws_url,
                :capabilities,
                :subscribe_new_heads,
-               :archival,
                :background_observations,
                :request_budget,
                :observation_overrides,
@@ -143,37 +140,6 @@ defmodule Lasso.Config.ChainConfig do
     defstruct subscribe_new_heads: true,
               new_heads_timeout_ms: 42_000,
               failover: %WebsocketFailover{}
-  end
-
-  defmodule Selection do
-    @moduledoc """
-    Provider selection configuration: when a block is considered "archival"
-    (requiring historical data support).
-
-    ## Archival Threshold
-
-    The archival threshold determines how many blocks behind the current head
-    a request must target before it's considered "archival" (requiring historical
-    data support). Default is 128 blocks (~25 minutes on Ethereum), which represents
-    a reasonable boundary between recent and historical data.
-
-    For comparison:
-    - Ethereum mainnet: ~25 min at 12s blocks
-    - Base/Optimism: ~4 min at 2s blocks
-    - Polygon: ~4 min at 2s blocks
-    """
-
-    @default_archival_threshold 128
-
-    @type t :: %__MODULE__{
-            archival_threshold: non_neg_integer()
-          }
-
-    defstruct archival_threshold: @default_archival_threshold
-
-    @doc "Returns the default archival threshold (blocks behind head to consider archival)."
-    @spec default_archival_threshold() :: non_neg_integer()
-    def default_archival_threshold, do: @default_archival_threshold
   end
 
   defmodule Monitoring do

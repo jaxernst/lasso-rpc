@@ -8,7 +8,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.{ChainConfig, ConfigStore, ProfileId}
-  alias Lasso.Config.ChainConfig.{Monitoring, Provider, Selection, Websocket, WebsocketFailover}
+  alias Lasso.Config.ChainConfig.{Monitoring, Provider, Websocket, WebsocketFailover}
 
   @reads 200
 
@@ -483,7 +483,6 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
         }
       ],
       monitoring: %Monitoring{probe_interval_ms: 60_000, lag_alert_threshold_blocks: 5},
-      selection: %Selection{archival_threshold: 64},
       websocket: %Websocket{
         subscribe_new_heads: false,
         new_heads_timeout_ms: 30_000,

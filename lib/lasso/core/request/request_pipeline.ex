@@ -420,12 +420,11 @@ defmodule Lasso.RPC.RequestPipeline do
       deadline_us = RequestContext.deadline_us(ctx)
 
       primary_channels =
-        get_provider_channels(
-          provider_id,
-          opts.transport,
-          deadline_us,
-          ctx.routing_capture
-        )
+        if Selection.pin_serves_history?(ctx.routing_capture, provider_id, method, params) do
+          get_provider_channels(provider_id, opts.transport, deadline_us, ctx.routing_capture)
+        else
+          []
+        end
 
       case failover do
         :with_failover ->
@@ -1084,14 +1083,37 @@ defmodule Lasso.RPC.RequestPipeline do
   # may reach, Lasso answers it before selection: a provider passed over for its breaker or
   # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
   # provider that serves the request. A limit refusal names the widest declared limit.
-  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts) do
+  defp declared_refusal(
+         %{rpc_request: %{"method" => method, "params" => params}} = ctx,
+         %{provider_override: id, failover_on_override: false} = opts
+       )
+       when is_binary(id) do
+    if Selection.pin_serves_history?(ctx.routing_capture, id, method, params) do
+      declared_refusal_for_params(ctx, opts, method, params)
+    else
+      {:declared_limit,
+       JError.new(
+         -32_000,
+         "The requested block is older than the pinned provider's declared history",
+         category: :provider_error,
+         retriable?: false,
+         breaker_penalty?: false,
+         data: %{reason: :archive_required, upstream_attempts: 0}
+       )}
+    end
+  end
+
+  defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts),
+    do: declared_refusal_for_params(ctx, opts, method, params)
+
+  defp declared_refusal(_ctx, _opts), do: :serves
+
+  defp declared_refusal_for_params(ctx, opts, method, params) do
     case declared_refusal_providers(ctx, opts) do
       [] -> :serves
       providers -> declared_refusal(providers, method, params, ctx, opts)
     end
   end
-
-  defp declared_refusal(_ctx, _opts), do: :serves
 
   defp declared_refusal(providers, method, params, ctx, opts) do
     providers
@@ -1133,17 +1155,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp declared_limit_error({:max_block_range, cap}, _method),
     do: LogRangeLimit.declared_refusal(cap)
-
-  defp declared_limit_error({:max_block_age, depth}, method) do
-    JError.new(
-      -32_000,
-      "No eligible upstream for #{method}: the requested block is older than every provider's declared max_block_age",
-      category: :provider_error,
-      retriable?: false,
-      breaker_penalty?: false,
-      data: %{reason: :archive_required, max_block_age: depth, upstream_attempts: 0}
-    )
-  end
 
   defp check_chain_identity(%Channel{transport: :http}, %{
          method: "eth_chainId",
@@ -1741,7 +1752,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp no_candidates_message(:archive_required, ctx, _wait),
     do:
-      {"No eligible upstream for #{ctx.method}: the requested block requires archival support, but no remaining provider on the requested transport declares it.",
+      {"No eligible upstream for #{ctx.method}: the requested block is older than the history served by the remaining providers on the requested transport.",
        %{}}
 
   defp no_candidates_message(:transport_unavailable, ctx, _wait),

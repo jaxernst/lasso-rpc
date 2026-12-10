@@ -117,10 +117,14 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
       end
 
+    history = Map.get(context, :history)
+    hash? = match?({_resource, :hash}, history)
+
     entries =
       [descriptors, classes, learned]
       |> Enum.zip_with(fn [descriptor, class, learned?] ->
-        {descriptor, class, is_map(learned?)}
+        {descriptor, class,
+         is_map(learned?) or (hash? and defer_history_hash?(descriptor, history))}
       end)
 
     ReplayProbe.note({:rank, :precedence, ReplayProbe.rank_inputs(:precedence, [entries])})
@@ -144,6 +148,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
       |> Enum.map(&Decision.capture/1)
 
     {applied, deferred, decisions}
+  end
+
+  defp defer_history_hash?(descriptor, history) do
+    {provider, _transport} = route(descriptor)
+    Lasso.RPC.HistoryFrom.defer_hash?(Map.get(provider, :history_from, %{}), history)
   end
 
   defp learned_deferrals(entries, historical_mode, plan, method, context) do
