@@ -372,6 +372,9 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   or `:retry`. The binding is `:next` or `{:next, action}`; the runner applies the action
   (demote, pass over, walk on, discard or retry passed-over candidates, fallback, or
   missing-block recovery) to its candidate cursor before it pops the next candidate.
+  If a catalog swap invalidates that cursor, the request shell captures the route again
+  against the new catalog and skips attempts already in the request ledger. Its deadline
+  and remaining dispatch budget still apply.
 - `{:cancel, id, reason}` gives `:winner`, `:deadline`, `:caller` or `:revoked`.
 - `{:timer, at_us}` stays in the vocabulary; the Engine never emits it.
 - `{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}` names the answer (an

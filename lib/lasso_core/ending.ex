@@ -45,7 +45,6 @@ defmodule LassoCore.Ending do
           | :breaker_receipt_stale
           | :breaker_admission_timeout
           | :breaker_unavailable
-          | :routing_configuration_changed
           | :circuit_open
           | :invalid_request
           | :transaction_found

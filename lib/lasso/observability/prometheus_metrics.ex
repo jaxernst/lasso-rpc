@@ -45,7 +45,7 @@ defmodule Lasso.Observability.PrometheusMetrics do
     no_candidates providers_exhausted candidate_budget_exhausted dispatch_budget_exhausted
     admission_unavailable chain_identity_rejected breaker_receipt_stale
     breaker_admission_timeout breaker_unavailable
-    routing_configuration_changed no_providers_configured providers_excluded
+    no_providers_configured providers_excluded
     transport_unavailable archive_required no_eligible_providers
     recovery_deadline boundary_unreached)
 

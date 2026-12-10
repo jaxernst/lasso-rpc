@@ -135,8 +135,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp action(state, _binding), do: state
 
   defp candidate(%{walk: walk} = state, id, binding) do
-    case Shell.take_candidate(walk.source, walk.ctx) do
-      {%Channel{} = channel, rest, ctx, _} ->
+    case Shell.take_candidate(walk.source, walk.ctx, walk.guard) do
+      {%Channel{} = channel, rest, ctx} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
 
         state = %{
@@ -151,17 +151,12 @@ defmodule Lasso.RPC.RequestRunner do
           :ok -> gate(state, id, binding)
         end
 
-      {nil, _, ctx, ending} ->
-        state = %{state | walk: %{walk | ctx: popped_none(ctx, ending)}}
+      {nil, _, ctx} ->
+        state = %{state | walk: %{walk | ctx: ctx}}
         retry = if walk.passed_over == [], do: nil, else: :passed_over
         refuse(state, id, binding, :no_candidate, retry)
     end
   end
-
-  defp popped_none(ctx, :stale),
-    do: RequestContext.put_terminal_reason(ctx, :routing_configuration_changed)
-
-  defp popped_none(ctx, :done), do: ctx
 
   defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
@@ -693,8 +688,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A stale last send at the cap ends as candidate exhaustion when its retry would pop nothing.
   defp cap_ending(%{kind: :head_rejected}, :dispatch_budget_exhausted = ending, true, walk) do
-    case Shell.take_candidate(walk.source, walk.ctx) do
-      {nil, _, ctx, popped} -> {:no_candidate, popped_none(ctx, popped)}
+    case Shell.take_candidate(walk.source, walk.ctx, walk.guard) do
+      {nil, _, ctx} -> {:no_candidate, ctx}
       _candidate -> {ending, walk.ctx}
     end
   end
