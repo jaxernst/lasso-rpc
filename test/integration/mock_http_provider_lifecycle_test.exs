@@ -46,7 +46,9 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
     chain_id = unique_chain_id()
     provider_id = "probe-isolated-provider"
 
-    assert {:ok, ^provider_id} = start_mock("public", chain_id, provider_id)
+    assert {:ok, ^provider_id} =
+             start_mock("public", chain_id, provider_id, %{background_observations: true})
+
     instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
 
     assert {:ok, %{mock?: true}} = Catalog.get_instance(instance_id)
@@ -65,13 +67,11 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
     stop_chain("public", chain_id)
   end
 
-  defp start_mock(profile, chain_id, provider_id) do
-    MockHTTPProvider.start_mock(chain_id, %{
-      id: provider_id,
-      profile: profile,
-      behavior: :healthy,
-      priority: 1
-    })
+  defp start_mock(profile, chain_id, provider_id, spec \\ %{}) do
+    MockHTTPProvider.start_mock(
+      chain_id,
+      Map.merge(%{id: provider_id, profile: profile, behavior: :healthy, priority: 1}, spec)
+    )
   end
 
   defp assert_provider_ready(profile, chain_id, provider_id) do
