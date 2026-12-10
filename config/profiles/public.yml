@@ -721,7 +721,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            history_from: {blocks: {age: 10000}, logs: {age: 10000}, state: {age: 64}}
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
       - id: "bsc_defibit"
         name: "Defibit Dataseed"
@@ -730,7 +730,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            history_from: {blocks: {age: 10000}, logs: {age: 10000}, state: {age: 64}}
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
       - id: "bsc_ninicoin"
         name: "Ninicoin Dataseed"
@@ -739,7 +739,7 @@ chains:
         capabilities:
           unsupported_methods: ["eth_getLogs"]
           limits:
-            history_from: {blocks: {age: 10000}, logs: {age: 10000}, state: {age: 64}}
+            history_from: {blocks: {age: 10000}, debug: {age: 10000}, logs: {age: 10000}, state: {age: 64}, trace: {age: 10000}}
 
   # ──────────────────────────────────────────────────────────────────────────
   # TEMPO
