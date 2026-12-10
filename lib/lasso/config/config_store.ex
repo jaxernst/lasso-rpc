@@ -66,6 +66,10 @@ defmodule Lasso.Config.ConfigStore do
   # × ~100 profiles, sub-megabyte).
   @grace_period_ms 30_000
   @resolve_or_load_timeout_ms 5_000
+  @provider_start_call_timeout_ms 3_000
+  @provider_removal_call_timeout_ms 10_000
+  @provider_start_timeout {:error,
+                           {:instance_supervisor_start_failed, {:supervisor_exit, :timeout}}}
   @runtime_reconcile_retry_ms 1_000
   @runtime_supervisors [
     Lasso.BlockSync.DynamicSupervisor,
@@ -508,10 +512,9 @@ defmodule Lasso.Config.ConfigStore do
   @spec register_provider_runtime(profile_id(), pos_integer(), map()) :: :ok | {:error, term()}
   def register_provider_runtime(profile_id, chain_id, provider_attrs)
       when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
-    GenServer.call(
-      __MODULE__,
+    call_provider_edit(
       {:register_provider_runtime, profile_id, chain_id, provider_attrs},
-      :infinity
+      @provider_start_call_timeout_ms
     )
   end
 
@@ -533,10 +536,9 @@ defmodule Lasso.Config.ConfigStore do
         ) ::
           :ok | {:error, term()}
   def update_provider_runtime(profile, chain, id, expected, provider) do
-    GenServer.call(
-      __MODULE__,
+    call_provider_edit(
       {:update_provider_runtime, profile, chain, id, expected, provider},
-      :infinity
+      @provider_start_call_timeout_ms
     )
   end
 
@@ -545,10 +547,9 @@ defmodule Lasso.Config.ConfigStore do
           :ok | {:error, term()}
   def unregister_provider_runtime(profile_id, chain_id, provider_id)
       when is_binary(profile_id) and is_integer(chain_id) and is_binary(provider_id) do
-    GenServer.call(
-      __MODULE__,
+    call_provider_edit(
       {:unregister_provider_runtime, profile_id, chain_id, provider_id},
-      :infinity
+      @provider_removal_call_timeout_ms
     )
   end
 
@@ -558,6 +559,20 @@ defmodule Lasso.Config.ConfigStore do
       {:ok, chain_id} -> unregister_provider_runtime(profile_id, chain_id, provider_id)
       :not_found -> {:error, :chain_not_found}
     end
+  end
+
+  # Timing out the caller leaves the serialized edit queued or in progress.
+  defp call_provider_edit(message, timeout) do
+    case GenServer.call(__MODULE__, message, timeout) do
+      {:error, {:supervisor_exit, {:timeout, _}}}
+      when elem(message, 0) in [:register_provider_runtime, :update_provider_runtime] ->
+        @provider_start_timeout
+
+      result ->
+        result
+    end
+  catch
+    :exit, {:timeout, {GenServer, :call, _}} -> @provider_start_timeout
   end
 
   @doc """

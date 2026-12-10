@@ -69,7 +69,7 @@ defmodule Lasso.Testing.MockWSProvider do
       type: "test",
       priority: Map.get(spec, :priority, 100),
       capabilities: Map.get(spec, :capabilities),
-      background_observations: false
+      background_observations: Map.get(spec, :background_observations, false)
     }
 
     instance_id = Lasso.Providers.InstanceId.derive(chain_id, provider_config)
