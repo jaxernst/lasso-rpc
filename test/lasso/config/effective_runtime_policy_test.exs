@@ -3,7 +3,6 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Streaming.StreamCoordinator
-  alias Lasso.Testing.MockWSProvider
 
   test "supervised instance circuit breakers consume application thresholds" do
     previous = Application.get_env(:lasso, :circuit_breaker)
@@ -22,19 +21,23 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
         do: Application.put_env(:lasso, :circuit_breaker, previous),
         else: Application.delete_env(:lasso, :circuit_breaker)
 
-      MockWSProvider.stop_mock(chain, provider)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
       ChainHelper.remove_chain("public", chain)
     end)
 
-    assert {:ok, ^provider} =
-             MockWSProvider.start_mock(chain, %{id: provider, auto_confirm: true})
+    assert :ok =
+             ChainHelper.put_chain("public", chain, %{
+               providers: [
+                 %{
+                   id: provider,
+                   url: "http://policy.test",
+                   ws_url: "ws://policy.test",
+                   background_observations: false
+                 }
+               ]
+             })
 
     instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, provider)
-
-    {:ok, {_flags, children}} = Lasso.Providers.InstanceSupervisor.init(instance)
-    child = Enum.find(children, &(&1.id == {:circuit, :ws}))
-    start_supervised!(child)
 
     state =
       :sys.get_state({:via, Registry, {Lasso.Registry, {:circuit_breaker, "#{instance}:ws"}}})

@@ -133,6 +133,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
       ws_url: "ws://authenticated-dynamic.test/ws",
       priority: 10,
       archival: true,
+      background_observations: false,
       api_key: "secret-scope",
       headers: %{"x-tenant" => "tenant-a"},
       sharing_mode: :isolated,
@@ -148,6 +149,15 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
     expected = Lasso.Providers.Catalog.lookup_instance_id("public", chain, provider_id)
     assert is_binary(expected)
     assert {:ok, snapshot_config} = Lasso.Providers.Catalog.get_instance(snapshot, expected)
+
+    assert :ok =
+             Supervisor.terminate_child(
+               Lasso.Providers.InstanceSupervisor.via_name(expected),
+               {:ws_connection, expected}
+             )
+
+    assert :ok =
+             Lasso.RPC.TransportRegistry.close_channel_sync("public", chain, provider_id, :ws)
 
     {:ok, ws_pid} = DummyWebSocketConnection.start_link(expected)
 

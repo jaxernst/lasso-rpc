@@ -9,7 +9,6 @@ defmodule Lasso.Providers do
   require Logger
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.{Catalog, InstanceState}
-  alias Lasso.RPC.ChainSupervisor
 
   @default_profile Lasso.Config.ProfileValidator.default_profile()
 
@@ -41,21 +40,15 @@ defmodule Lasso.Providers do
 
   @spec add_provider(String.t(), chain_identifier(), map(), keyword()) ::
           {:ok, String.t()} | {:error, term()}
-  def add_provider(profile, chain_identifier, provider_attrs, opts) do
-    persist? = Keyword.get(opts, :persist, false)
-    start_ws = Keyword.get(opts, :start_ws, :auto)
-
+  def add_provider(profile, chain_identifier, provider_attrs, _opts) do
     provider_id = Map.get(provider_attrs, :id, Map.get(provider_attrs, "id"))
 
     result =
       with {:ok, provider_config} <- normalize_provider_config(provider_attrs),
            {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
         with_provider_lifecycle(chain_id, fn ->
-          with :ok <- ensure_chain_started(profile, chain_id),
-               :ok <- check_not_duplicate(profile, chain_id, provider_id),
-               :ok <- ConfigStore.register_provider_runtime(profile, chain_id, provider_config) do
-            finish_provider_add(profile, chain_id, provider_config, start_ws, persist?)
-          end
+          with :ok <- check_not_duplicate(profile, chain_id, provider_id),
+               do: ConfigStore.register_provider_runtime(profile, chain_id, provider_config)
         end)
       end
 
@@ -253,41 +246,6 @@ defmodule Lasso.Providers do
 
   defp resolve_chain_id(_profile, _chain_identifier), do: {:error, :chain_not_found}
 
-  defp ensure_chain_started(profile, chain_id) when is_integer(chain_id) and chain_id > 0 do
-    case ConfigStore.get_chain(profile, chain_id) do
-      {:ok, chain_config} ->
-        if Lasso.ProfileChainSupervisor.running?(profile, chain_id) do
-          :ok
-        else
-          case Lasso.ProfileChainSupervisor.start_profile_chain(profile, chain_id, chain_config) do
-            {:ok, _pid} -> :ok
-            {:error, {:already_started, _pid}} -> :ok
-            {:error, reason} -> {:error, reason}
-          end
-        end
-
-      {:error, :not_found} ->
-        {:error, :chain_not_found}
-    end
-  end
-
-  defp finish_provider_add(profile, chain_id, provider_config, start_ws, persist?) do
-    result =
-      case ChainSupervisor.ensure_provider(profile, chain_id, provider_config, start_ws: start_ws) do
-        :ok -> maybe_persist_add(chain_id, provider_config, persist?)
-        {:error, _reason} = error -> error
-      end
-
-    case result do
-      :ok ->
-        :ok
-
-      {:error, _reason} = error ->
-        _ = ConfigStore.unregister_provider_runtime(profile, chain_id, provider_config.id)
-        error
-    end
-  end
-
   defp normalize_provider_config(attrs) when is_map(attrs) do
     data = stringify(attrs)
     {mock, data} = Map.pop(data, "__mock__")
@@ -355,8 +313,6 @@ defmodule Lasso.Providers do
       {:error, reason} -> {:error, reason}
     end
   end
-
-  defp maybe_persist_add(_chain_name, _provider_config, _persist?), do: :ok
 
   defp maybe_persist_remove(_chain_name, _provider_id, _persist?), do: :ok
 end

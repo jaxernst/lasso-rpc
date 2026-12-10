@@ -448,13 +448,11 @@ defmodule Lasso.RPC.AttemptProjection do
   @spec prepare_routes(non_neg_integer(), [map()]) :: :ok
   def prepare_routes(generation, routes)
       when is_integer(generation) and generation >= 0 and is_list(routes) do
-    if ConfigStore.route_generation() == generation do
-      {scope_keys, route_keys, system_prior_keys} = route_keys(routes)
+    {scope_keys, route_keys, system_prior_keys} = route_keys(routes)
 
-      Enum.each(scope_keys, &publish_scope(&1, generation))
-      Enum.each(route_keys, &publish_route(&1, generation))
-      Enum.each(system_prior_keys, &publish_system_prior(&1, generation))
-    end
+    Enum.each(scope_keys, &publish_scope(&1, generation))
+    Enum.each(route_keys, &publish_route(&1, generation))
+    Enum.each(system_prior_keys, &publish_system_prior(&1, generation))
 
     :ok
   rescue

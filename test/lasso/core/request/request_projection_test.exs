@@ -156,16 +156,19 @@ defmodule Lasso.RPC.RequestProjectionTest do
       assert :ok = RequestProjection.deliver(event)
     end
 
+    request_id = event.fact.request_id
+
     decisions =
       for _index <- 1..256 do
-        assert_receive %RoutingDecision{}
+        assert_receive %RoutingDecision{request_id: ^request_id}
       end
 
     assert length(decisions) == 256
-    refute_receive %RoutingDecision{}
+    refute_receive %RoutingDecision{request_id: ^request_id}
 
     for _index <- 1..258 do
-      assert_receive {[:lasso, :rpc, :request, :terminal], %{count: 1, elapsed_us: _}, _}
+      assert_receive {[:lasso, :rpc, :request, :terminal], %{count: 1, elapsed_us: _},
+                      %{request_id: ^request_id}}
     end
 
     for _index <- 1..2 do

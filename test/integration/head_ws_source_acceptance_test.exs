@@ -29,9 +29,9 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
 
     setup_providers(
       [
-        %{id: minority, priority: 1},
-        %{id: majority_a, priority: 2},
-        %{id: majority_b, priority: 3}
+        %{id: minority, priority: 1, background_observations: true},
+        %{id: majority_a, priority: 2, background_observations: true},
+        %{id: majority_b, priority: 3, background_observations: true}
       ],
       provider_type: :ws
     )

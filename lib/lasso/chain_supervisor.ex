@@ -24,10 +24,8 @@ defmodule Lasso.RPC.ChainSupervisor do
   use Supervisor
   require Logger
 
-  alias Lasso.BlockSync
-  alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Core.Streaming.{ClientSubscriptionRegistry, UpstreamSubscriptionPool}
-  alias Lasso.Providers.{Catalog, InstanceState, ProbeCoordinator}
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.Transport.WebSocket.Connection, as: WSConnection
   alias Lasso.RPC.TransportRegistry
 
@@ -108,39 +106,12 @@ defmodule Lasso.RPC.ChainSupervisor do
   @spec ensure_provider(String.t(), pos_integer(), map(), keyword()) :: :ok | {:error, term()}
   def ensure_provider(profile, chain_id, provider_config, _opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
-    case TransportRegistry.initialize_provider_channels(
-           profile,
-           chain_id,
-           provider_config.id,
-           provider_config
-         ) do
-      :ok ->
-        Catalog.build_from_config()
-
-        case Catalog.lookup_instance_id(profile, chain_id, provider_config.id) do
-          instance_id when is_binary(instance_id) ->
-            if Map.get(provider_config, :__mock__) == true do
-              :ok
-            else
-              with :ok <- start_instance_supervisor(instance_id),
-                   :ok <- ensure_probe_coordinator(chain_id),
-                   :ok <- start_block_sync_worker(chain_id, instance_id) do
-                ProbeCoordinator.reload_instances(chain_id)
-                :ok
-              end
-            end
-
-          nil ->
-            {:error, :catalog_registration_failed}
-        end
-
-      {:error, reason} = error ->
-        Logger.error(
-          "Failed to add provider #{provider_config.id} to chain #{chain_id}: #{inspect(reason)}"
-        )
-
-        error
-    end
+    TransportRegistry.initialize_provider_channels(
+      profile,
+      chain_id,
+      provider_config.id,
+      provider_config
+    )
   end
 
   @doc """
@@ -201,7 +172,7 @@ defmodule Lasso.RPC.ChainSupervisor do
     children = [
       {TransportRegistry, {profile, chain_id, chain_config}},
       {ClientSubscriptionRegistry, {profile, chain_id}},
-      {UpstreamSubscriptionPool, {profile, chain_id}},
+      {UpstreamSubscriptionPool, {profile, chain_id, chain_config}},
       {Lasso.Core.Streaming.StreamSupervisor, {profile, chain_id}}
     ]
 
@@ -210,43 +181,9 @@ defmodule Lasso.RPC.ChainSupervisor do
 
   # Private functions
 
-  defp via_name(profile, chain_id) do
+  @doc false
+  def via_name(profile, chain_id) do
     {:via, Registry, {Lasso.Registry, {:chain_supervisor, profile, chain_id}}}
-  end
-
-  defp start_block_sync_worker(chain_id, instance_id) do
-    case BlockSync.Supervisor.start_worker(chain_id, instance_id) do
-      {:ok, _pid} -> :ok
-      {:error, reason} -> {:error, {:block_sync_start_failed, reason}}
-    end
-  end
-
-  defp ensure_probe_coordinator(chain_id) do
-    case DynamicSupervisorCall.start_child(
-           Lasso.Providers.ProbeSupervisor,
-           {ProbeCoordinator, chain_id}
-         ) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      {:error, reason} -> {:error, {:probe_coordinator_start_failed, reason}}
-    end
-  end
-
-  defp start_instance_supervisor(instance_id) do
-    case DynamicSupervisorCall.start_child(
-           Lasso.Providers.InstanceDynamicSupervisor,
-           {Lasso.Providers.InstanceSupervisor, instance_id}
-         ) do
-      {:ok, _pid} ->
-        :ok
-
-      {:error, {:already_started, _pid}} ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning("Failed to start InstanceSupervisor: #{inspect(reason)}")
-        {:error, {:instance_supervisor_start_failed, reason}}
-    end
   end
 
   defp collect_ws_connection_status(profile, chain_id, providers) when is_list(providers) do

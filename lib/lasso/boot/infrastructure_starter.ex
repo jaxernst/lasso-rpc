@@ -28,7 +28,7 @@ defmodule Lasso.Boot.InfrastructureStarter do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Config.ProfileValidator
-  alias Lasso.Providers.{Catalog, InstanceSupervisor, ProbeCoordinator}
+  alias Lasso.Providers.ProbeCoordinator
 
   @max_retries 5
   @base_retry_delay_ms 2_000
@@ -70,10 +70,8 @@ defmodule Lasso.Boot.InfrastructureStarter do
 
   defp do_initialize do
     with {:ok, _profile_slugs} <- load_profiles(),
-         :ok <- validate_public_profile(),
-         :ok <- build_catalog(),
-         :ok <- start_shared_infrastructure() do
-      start_all_chains()
+         :ok <- validate_public_profile() do
+      start_probe_coordinators_and_block_sync()
     end
   end
 
@@ -101,55 +99,6 @@ defmodule Lasso.Boot.InfrastructureStarter do
         Logger.error("The 'public' profile must be configured at startup")
         Logger.error("Ensure config/profiles/public.yml exists and is valid")
         {:error, {:public_profile_missing, message}}
-    end
-  end
-
-  defp build_catalog do
-    Catalog.build_from_config()
-
-    Logger.info("Provider catalog built: #{Catalog.instance_count()} unique instances")
-
-    :ok
-  end
-
-  defp start_shared_infrastructure do
-    instance_ids = Catalog.list_all_instance_ids()
-
-    instance_failures =
-      Enum.reduce(instance_ids, 0, fn instance_id, failures ->
-        case DynamicSupervisor.start_child(
-               Lasso.Providers.InstanceDynamicSupervisor,
-               {InstanceSupervisor, instance_id}
-             ) do
-          {:ok, _} ->
-            failures
-
-          {:error, {:already_started, _}} ->
-            failures
-
-          {:error, reason} ->
-            Logger.warning(
-              "Failed to start InstanceSupervisor for #{instance_id}: #{inspect(reason)}"
-            )
-
-            failures + 1
-        end
-      end)
-
-    cond do
-      instance_ids == [] ->
-        Logger.info("No instances configured - skipping instance supervisor startup")
-        :ok
-
-      instance_failures == length(instance_ids) ->
-        {:error, :all_instance_supervisors_failed}
-
-      true ->
-        Logger.info(
-          "Started #{length(instance_ids) - instance_failures}/#{length(instance_ids)} instance supervisors"
-        )
-
-        start_probe_coordinators_and_block_sync()
     end
   end
 
@@ -196,65 +145,5 @@ defmodule Lasso.Boot.InfrastructureStarter do
         Logger.info("Started BlockSync workers for #{length(chains)} chains")
         :ok
     end
-  end
-
-  defp start_all_chains do
-    profiles = ConfigStore.list_profiles()
-
-    if Enum.empty?(profiles) do
-      Logger.warning("No profiles loaded - skipping chain startup")
-      :ok
-    else
-      results =
-        Enum.flat_map(profiles, fn profile ->
-          case ConfigStore.get_profile_chains(profile) do
-            {:ok, chains} ->
-              Enum.map(chains, fn {chain_id, chain_config} ->
-                result = start_profile_chain(profile, chain_id, chain_config)
-                {profile, chain_id, result}
-              end)
-
-            {:error, :not_found} ->
-              Logger.warning("Profile #{profile} not found during chain startup")
-              []
-          end
-        end)
-
-      successful_count =
-        results
-        |> Enum.filter(fn {_, _, result} -> match?({:ok, _}, result) end)
-        |> length()
-
-      cond do
-        results == [] ->
-          Logger.info("No chains configured - starting in minimal mode")
-          :ok
-
-        successful_count == 0 ->
-          {:error, :no_chains_started}
-
-        true ->
-          Logger.info("Started #{successful_count}/#{length(results)} chain supervisors")
-          :ok
-      end
-    end
-  end
-
-  defp start_profile_chain(profile, chain_id, chain_config) do
-    ConfigStore.log_chain_warning(profile, chain_id)
-
-    result = Lasso.ProfileChainSupervisor.start_profile_chain(profile, chain_id, chain_config)
-
-    case result do
-      {:ok, _pid} ->
-        Logger.info("Started chain supervisor: #{profile}/#{chain_id}")
-
-      {:error, reason} ->
-        Logger.error(
-          "Failed to start chain supervisor: #{profile}/#{chain_id} - #{inspect(reason)}"
-        )
-    end
-
-    result
   end
 end

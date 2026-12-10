@@ -54,7 +54,7 @@ defmodule Lasso.Providers.Catalog do
   Creates a fresh ETS table, populates it fully, swaps the persistent_term
   reference, and schedules deletion of the old table after a grace period.
   """
-  @spec build_from_config() :: :ok
+  @spec build_from_config() :: :ok | {:error, term()}
   def build_from_config do
     Lasso.Providers.Catalog.Owner.rebuild()
   end

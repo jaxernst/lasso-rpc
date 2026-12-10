@@ -5,50 +5,86 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceSupervisor}
   alias Lasso.RPC.TransportRegistry
+  alias Lasso.Test.Harness.{Fleet, Rpc}
 
-  test "a stalled instance supervisor returns a bounded provider-start error" do
+  test "a provider edit waits for its stalled worker while the previous provider serves" do
     suffix = System.unique_integer([:positive])
     chain_id = 900_000_000 + rem(suffix, 90_000_000)
     provider_id = "start-stall-#{suffix}"
+    previous = Fleet.start!(self(), "previous-#{suffix}")
+    replacement = Fleet.start!(self(), "replacement-#{suffix}")
+    method = "eth_gasPrice"
+    Fleet.script(previous, method, [], {:answer, "0x1"})
+    Fleet.script(replacement, method, [], {:answer, "0x2"})
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    rpc = %{rpc_url: "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain_id}"}
 
-    provider = %{
-      id: provider_id,
-      name: provider_id,
-      url: "http://127.0.0.1:1/#{suffix}"
-    }
-
-    assert :ok =
-             ChainHelper.put_chain("public", chain_id, %{
-               display_name: "Provider startup test",
-               providers: []
-             })
+    original_client = Application.fetch_env!(:lasso, :http_client)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
 
     on_exit(fn ->
-      Providers.remove_provider(chain_id, provider_id)
+      Application.put_env(:lasso, :http_client, original_client)
       ChainHelper.remove_chain("public", chain_id)
     end)
 
-    assert {:ok, ^provider_id} = Providers.add_provider(chain_id, provider, validate: false)
-    instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
-    assert is_pid(GenServer.whereis(InstanceSupervisor.via_name(instance_id)))
+    assert :ok =
+             ChainHelper.put_chain("public", chain_id, %{
+               providers: [
+                 %{
+                   id: provider_id,
+                   name: provider_id,
+                   url: previous.url,
+                   background_observations: false
+                 }
+               ]
+             })
 
-    supervisor = Process.whereis(Lasso.Providers.InstanceDynamicSupervisor)
-    :sys.suspend(supervisor)
-    on_exit(fn -> if Process.alive?(supervisor), do: :sys.resume(supervisor) end)
+    assert %{body: %{"result" => "0x1"}} = Rpc.call(rpc, method)
 
-    task =
-      Task.async(fn ->
-        Lasso.RPC.ChainSupervisor.ensure_provider("public", chain_id, provider)
+    test = self()
+    gate = make_ref()
+    url = replacement.url
+    :ok = :meck.new(InstanceSupervisor, [:passthrough])
+
+    :ok =
+      :meck.expect(InstanceSupervisor, :init, fn
+        {_, %{url: ^url}} = args ->
+          send(test, {:starting_replacement, self()})
+
+          receive do
+            ^gate -> :meck.passthrough([args])
+          after
+            10_000 -> exit(:test_start_gate_timeout)
+          end
+
+        args ->
+          :meck.passthrough([args])
       end)
 
-    result = Task.yield(task, 4_000)
-    if is_nil(result), do: Task.shutdown(task, :brutal_kill)
+    try do
+      edit = Task.async(fn -> Providers.update_provider(chain_id, provider_id, %{url: url}) end)
 
-    assert {:ok, {:error, {:instance_supervisor_start_failed, {:supervisor_exit, :timeout}}}} =
-             result
+      assert_receive {:starting_replacement, worker}, 5_000
+
+      try do
+        assert Task.yield(edit, 3_200) == nil
+        assert %{body: %{"result" => "0x1"}} = Rpc.call(rpc, method)
+      after
+        send(worker, gate)
+      end
+
+      assert :ok = Task.await(edit)
+      assert {:ok, %{url: ^url}} = ConfigStore.get_provider("public", chain_id, provider_id)
+      assert %{body: %{"result" => "0x2"}} = Rpc.call(rpc, method)
+      assert Enum.count(Fleet.drain(previous), &(&1.request["method"] == method)) == 2
+      assert Enum.count(Fleet.drain(replacement), &(&1.request["method"] == method)) == 1
+    after
+      :meck.unload(InstanceSupervisor)
+    end
   end
 
   test "replacement waits for the removed provider's channels to close" do
@@ -180,7 +216,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     assert after_cleanup.raw_channel == replacement.raw_channel
   end
 
-  test "a channel-close timeout leaves the original provider configured during update" do
+  test "failed replacement preparation leaves the original provider configured" do
     suffix = System.unique_integer([:positive])
     chain_id = 900_000_000 + rem(suffix, 90_000_000)
     provider_id = "update-timeout-#{suffix}"
@@ -205,15 +241,21 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
                validate: false
              )
 
-    registry = GenServer.whereis(TransportRegistry.via_name("public", chain_id))
-    :sys.suspend(registry)
-    on_exit(fn -> if Process.alive?(registry), do: :sys.resume(registry) end)
+    instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
+    replacement = Lasso.Providers.InstanceId.derive(chain_id, %{url: new_url})
+    {:via, Registry, {Lasso.Registry, key}} = CircuitBreaker.via_name({replacement, :http})
+    assert {:ok, _} = Registry.register(Lasso.Registry, key, nil)
 
-    assert {:error, _reason} = Providers.update_provider(chain_id, provider_id, %{url: new_url})
-    assert {:ok, %{url: ^old_url}} = ConfigStore.get_provider("public", chain_id, provider_id)
-    assert Catalog.lookup_instance_id("public", chain_id, provider_id) != nil
+    try do
+      assert {:error, {:provider_start_failed, ^replacement, _}} =
+               Providers.update_provider(chain_id, provider_id, %{url: new_url})
 
-    :sys.resume(registry)
+      assert {:ok, %{url: ^old_url}} = ConfigStore.get_provider("public", chain_id, provider_id)
+      assert Catalog.lookup_instance_id("public", chain_id, provider_id) == instance_id
+    after
+      Registry.unregister(Lasso.Registry, key)
+    end
+
     assert :ok = Providers.update_provider(chain_id, provider_id, %{url: new_url})
     assert {:ok, %{url: ^new_url}} = ConfigStore.get_provider("public", chain_id, provider_id)
   end
@@ -324,20 +366,41 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     instance_id = Catalog.lookup_instance_id("public", chain_id, removed_id)
     assert is_pid(GenServer.whereis(InstanceSupervisor.via_name(instance_id)))
     supervisor = Process.whereis(Lasso.Providers.InstanceDynamicSupervisor)
-    :sys.suspend(supervisor)
-    on_exit(fn -> if Process.alive?(supervisor), do: :sys.resume(supervisor) end)
+    publisher = Process.whereis(Catalog.Owner)
+    ref = make_ref()
+    Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
 
     removal = Task.async(fn -> Providers.remove_provider(chain_id, removed_id) end)
-    assert {:error, {:runtime_reconcile_pending, _}} = Task.await(removal, 5_000)
-    assert ConfigStore.get_provider("public", chain_id, removed_id) == {:error, :not_found}
 
-    # A previous integration case may have raised ConfigStore's global retry
-    # backoff above this test's deadline. Exercise the pending reconciliation
-    # directly after the supervisor is available again.
-    assert ConfigStore.status().runtime_reconcile_pending
-    state = :sys.get_state(ConfigStore)
-    Process.cancel_timer(state.runtime_reconcile_timer)
-    :sys.resume(supervisor)
+    try do
+      for phase <- [:after_catalog_populate, :after_control_populate] do
+        assert_receive {:catalog_publication_phase, ^publisher, ^ref, ^phase, _}, 5_000
+        send(publisher, {:catalog_publication_continue, ref, phase})
+      end
+
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, :before_pointer_swap, _},
+                     5_000
+
+      assert :ok = :sys.suspend(supervisor)
+      send(publisher, {:catalog_publication_continue, ref, :before_pointer_swap})
+
+      assert :ok = Task.await(removal, 7_000)
+      assert ConfigStore.get_provider("public", chain_id, removed_id) == {:error, :not_found}
+      assert ConfigStore.status().runtime_reconcile_pending
+
+      # Join the queued cleanup now, regardless of the retry backoff.
+      state = :sys.get_state(ConfigStore)
+      Process.cancel_timer(state.runtime_reconcile_timer)
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      :sys.resume(supervisor)
+      Task.shutdown(removal, :brutal_kill)
+    end
+
     send(ConfigStore, :retry_runtime_reconcile)
 
     Lasso.Test.Eventually.assert_eventually(

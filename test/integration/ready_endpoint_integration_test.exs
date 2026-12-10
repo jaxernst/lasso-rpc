@@ -94,12 +94,13 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
              build_conn() |> get("/api/ready?profile=public") |> json_response(503)
   end
 
-  test "readiness rejects a stale catalog until the current configuration is published",
+  test "readiness continues serving the committed generation while preparation is paused",
        %{chain: chain} do
     setup_providers([%{id: "generation-upstream", profile: "public", behavior: :healthy}])
     instance_id = Catalog.lookup_instance_id("public", chain, "generation-upstream")
     :ok = BlockSyncRegistry.put_height(chain, instance_id, 100, :http)
     scoped = "/api/ready?profile=public&chain=#{chain}"
+    generation = ConfigStore.route_generation()
     owners = Enum.map([ConfigStore, Catalog.Owner], &Process.whereis/1)
 
     assert %{"status" => "ready"} = build_conn() |> get(scoped) |> json_response(200)
@@ -123,13 +124,12 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
     assert_receive {:catalog_publication_phase, owner, ^ref, phase, _generation}, 1_000
 
     try do
-      assert Catalog.active_generation() != ConfigStore.route_generation()
+      assert Catalog.active_generation() == generation
+      assert ConfigStore.route_generation() == generation
+      assert ConfigStore.get_chain(profile, chain) == {:error, :not_found}
 
-      assert %{"reason" => "catalog_not_published"} =
-               build_conn() |> get("/api/ready") |> json_response(503)
-
-      assert %{"checks" => [%{"reason" => "no_eligible_upstream"}]} =
-               build_conn() |> get(scoped) |> json_response(503)
+      assert %{"status" => "ready"} = build_conn() |> get("/api/ready") |> json_response(200)
+      assert %{"status" => "ready"} = build_conn() |> get(scoped) |> json_response(200)
 
       assert %{"status" => "healthy"} = build_conn() |> get("/api/health") |> json_response(200)
       assert Enum.map([ConfigStore, Catalog.Owner], &Process.whereis/1) == owners
@@ -139,6 +139,9 @@ defmodule LassoWeb.ReadyEndpointIntegrationTest do
     end
 
     assert :ok = Task.await(publication)
+    assert {:ok, _} = ConfigStore.get_chain(profile, chain)
+    assert Catalog.active_generation() == generation + 1
+    assert ConfigStore.route_generation() == generation + 1
     :ok = BlockSyncRegistry.put_height(chain, instance_id, 100, :http)
     assert %{"status" => "ready"} = build_conn() |> get("/api/ready") |> json_response(200)
     assert %{"status" => "ready"} = build_conn() |> get(scoped) |> json_response(200)

@@ -6,7 +6,7 @@ defmodule Lasso.Fleet do
   publication generations are attached by the catalog owner.
   """
 
-  alias Lasso.Config.{ChainConfig, ObservationConfig}
+  alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
@@ -351,7 +351,8 @@ defmodule Lasso.Fleet do
       true ->
         with :ok <- validate_chain_aliases(chains, MapSet.new(ids)),
              :ok <- validate_profile_routing(chains),
-             :ok <- validate_profile_provider_placeholders(chains) do
+             :ok <- validate_profile_provider_placeholders(chains),
+             :ok <- validate_profile_provider_urls(chains) do
           validate_profile_provider_headers(chains)
         end
     end
@@ -379,6 +380,22 @@ defmodule Lasso.Fleet do
 
         {:error, {:unresolved_env_vars, providers}} ->
           {:halt, {:error, {:unresolved_env_vars, [{chain_name, providers}]}}}
+      end
+    end)
+  end
+
+  defp validate_profile_provider_urls(chains) do
+    endpoints =
+      for {chain_name, chain} <- chains,
+          provider <- chain.providers,
+          url <- [provider.url, provider.ws_url],
+          not is_nil(url),
+          do: {chain_name, provider.id, url}
+
+    Enum.reduce_while(endpoints, :ok, fn {chain, provider, url}, :ok ->
+      case ConfigValidator.validate_provider_url(url) do
+        :ok -> {:cont, :ok}
+        {:error, reason} -> {:halt, {:error, {:invalid_provider_url, chain, provider, reason}}}
       end
     end)
   end

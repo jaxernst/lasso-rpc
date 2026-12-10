@@ -44,10 +44,15 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   @type provider_id :: String.t()
   @type key :: {:newHeads} | {:logs, map()}
 
-  @spec start_link({String.t(), pos_integer()}) :: GenServer.on_start()
+  @spec start_link({String.t(), pos_integer()} | {String.t(), pos_integer(), map()}) ::
+          GenServer.on_start()
   def start_link({profile, chain_id})
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
     GenServer.start_link(__MODULE__, {profile, chain_id}, name: via(profile, chain_id))
+  end
+
+  def start_link({profile, chain_id, _config} = args) do
+    GenServer.start_link(__MODULE__, args, name: via(profile, chain_id))
   end
 
   @spec via(String.t(), pos_integer()) :: {:via, Registry, {atom(), tuple()}}
@@ -102,29 +107,22 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   @impl true
   def init({profile, chain_id}) do
+    config =
+      case ConfigStore.get_chain(profile, chain_id) do
+        {:ok, config} -> config
+        _ -> nil
+      end
+
+    init({profile, chain_id, config})
+  end
+
+  def init({profile, chain_id, config}) do
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.provider_event(profile, chain_id))
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
     InstanceEventBus.subscribe(Lasso.Topics.ws_connection(profile, chain_id))
     InstanceEventBus.subscribe(Lasso.Topics.instance_sub_manager_restarted(chain_id))
 
-    {dedupe_cfg, max_backfill_blocks, backfill_timeout} =
-      case ConfigStore.get_chain(profile, chain_id) do
-        {:ok, cfg} ->
-          failover = get_in(cfg, [Access.key(:websocket), Access.key(:failover)]) || %{}
-          timeout = Map.get(failover, :backfill_timeout_ms, 30_000)
-
-          effective_blocks =
-            ReplayWindow.effective_blocks(
-              Map.get(failover, :max_backfill_blocks),
-              Map.get(cfg, :block_time_ms),
-              timeout
-            )
-
-          {Map.get(cfg, :dedupe, %{}), effective_blocks, timeout}
-
-        _ ->
-          {%{}, 32, 30_000}
-      end
+    {dedupe_cfg, max_backfill_blocks, backfill_timeout} = replay_options(config)
 
     state = %{
       profile: profile,
@@ -138,6 +136,22 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     }
 
     {:ok, state}
+  end
+
+  defp replay_options(nil), do: {%{}, 32, 30_000}
+
+  defp replay_options(cfg) do
+    failover = get_in(cfg, [Access.key(:websocket), Access.key(:failover)]) || %{}
+    timeout = Map.get(failover, :backfill_timeout_ms, 30_000)
+
+    effective_blocks =
+      ReplayWindow.effective_blocks(
+        Map.get(failover, :max_backfill_blocks),
+        Map.get(cfg, :block_time_ms),
+        timeout
+      )
+
+    {Map.get(cfg, :dedupe, %{}), effective_blocks, timeout}
   end
 
   @impl true
