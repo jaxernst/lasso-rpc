@@ -993,9 +993,8 @@ suites, the harness and the distribution tests.
 `scripts/request-cost` serves read, failover, batch and WebSocket request shapes through the
 harness on one scheduler and counts reductions and allocated words per request. `--check` compares each
 count with `scripts/request_cost/baseline.json` and fails when one exceeds its shape's
-tolerance. The check also sets a budget of 11,130 reductions per warm success observation
-through all four provider learners. When the runtime (OS, architecture, OTP or Elixir
-version) differs from the baseline's, the comparison is printed as advisory and does not fail.
+tolerance. When the runtime (OS, architecture, OTP or Elixir version) differs from the
+baseline's, the comparison is printed as advisory and does not fail.
 
 `scripts/certify-request-cost [BASELINE]` measures CPU per request on Linux. It loads the
 baseline and candidate builds in one BEAM pinned to one core, alternates them over eight
