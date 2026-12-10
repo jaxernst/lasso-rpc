@@ -35,6 +35,17 @@ defmodule Lasso.Fleet.Document do
   end
 
   @spec stringify(term()) :: term()
+  def stringify(%module{} = config)
+      when module in [
+             ChainConfig,
+             ChainConfig.Provider,
+             ChainConfig.Websocket,
+             ChainConfig.WebsocketFailover,
+             ChainConfig.Monitoring,
+             ChainConfig.Topology
+           ],
+      do: config |> Map.from_struct() |> stringify()
+
   def stringify(map) when is_map(map) and not is_struct(map),
     do: Map.new(map, fn {key, value} -> {stringify_key(key), stringify(value)} end)
 

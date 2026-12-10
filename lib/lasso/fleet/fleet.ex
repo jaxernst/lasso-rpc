@@ -1,7 +1,9 @@
 defmodule Lasso.Fleet do
   @moduledoc """
   Validates loaded profile documents and derives the immutable routing fleet.
-  Budget counters and publication generations are attached by the catalog owner.
+  The builder uses no processes, clock, logging, or mutable application state.
+  Identity derivation reads the VM's URI scheme defaults. Budget counters and
+  publication generations are attached by the catalog owner.
   """
 
   alias Lasso.Config.{ChainConfig, ObservationConfig}
@@ -12,16 +14,8 @@ defmodule Lasso.Fleet do
   defstruct [:documents, :profiles, :rows, :budgets, :head_scopes, warnings: []]
 
   @type t :: %__MODULE__{}
-  @type violation :: %{
-          profile: term(),
-          chain: term(),
-          provider: term(),
-          field: term(),
-          reason: term()
-        }
-
-  @spec build(term()) :: {:ok, t(), map()} | {:error, [violation()]}
-  @doc "Builds a fleet from documents, optionally comparing it to a previous fleet."
+  @spec build(term()) :: {:ok, t()} | {:error, [term()]}
+  @doc "Validates profile documents and builds a fleet."
   def build(documents) when is_list(documents), do: build(%{documents: documents})
 
   def build(%{documents: documents} = input) when is_list(documents) do
@@ -32,119 +26,21 @@ defmodule Lasso.Fleet do
           {spec.profile_id, Map.new(spec.chains, fn {_, chain} -> {chain.chain_id, chain} end)}
         end)
 
-      fleet = derive(documents, profiles)
-      {:ok, fleet, diff(Map.get(input, :previous), fleet)}
+      {:ok, derive(documents, profiles)}
     else
-      {:error, reason} -> {:error, [violation(nil, reason)]}
+      {:error, reason} -> {:error, [reason]}
       failures -> {:error, failures}
     end
   rescue
-    error -> {:error, [violation(nil, {error.__struct__, Exception.message(error)})]}
-  catch
-    {:fleet_violation, violation} -> {:error, [violation]}
+    error -> {:error, [{error.__struct__, Exception.message(error)}]}
   end
 
-  def build(_input), do: {:error, [violation(nil, :invalid_profile_specs)]}
+  def build(_input), do: {:error, [:invalid_profile_specs]}
 
   defp violations(documents, global_publication?) do
     for spec <- documents,
         {:error, reason} <- [validate_profile_spec(spec, global_publication?)],
-        do: locate_violation(spec, reason)
-  end
-
-  defp locate_violation(spec, reason) do
-    result = violation(Map.get(spec, :profile_id), reason)
-    chains = Map.get(spec, :chains, %{})
-
-    case reason do
-      :invalid_chain_id ->
-        {name, _} =
-          Enum.find(chains, fn {_, chain} ->
-            chain_id = Map.get(chain, :chain_id)
-            not (is_integer(chain_id) and chain_id > 0)
-          end)
-
-        %{result | chain: name}
-
-      :duplicate_chain_id ->
-        {id, _} =
-          chains
-          |> Enum.frequencies_by(fn {_, chain} -> chain.chain_id end)
-          |> Enum.find(fn {_, count} -> count > 1 end)
-
-        %{result | chain: id}
-
-      :duplicate_provider_id ->
-        Enum.find_value(chains, result, fn {name, chain} ->
-          case Enum.find(Enum.frequencies_by(chain.providers, & &1.id), fn {_, count} ->
-                 count > 1
-               end) do
-            {provider, _} -> %{result | chain: name, provider: provider}
-            nil -> nil
-          end
-        end)
-
-      :invalid_head_policy ->
-        {name, _} =
-          Enum.find(chains, fn {_, chain} ->
-            not Lasso.RPC.HeadPolicy.valid_mode?(Map.get(chain, :head_policy, "off"))
-          end)
-
-        %{result | chain: name}
-
-      :global_publication_unconfigured ->
-        {name, _} =
-          Enum.find(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end)
-
-        %{result | chain: name}
-
-      _ ->
-        result
-    end
-  end
-
-  defp violation(profile, reason) do
-    {chain, provider, field} =
-      case reason do
-        {:invalid_provider_headers, chain, provider} ->
-          {chain, provider, :headers}
-
-        {:invalid_routing, path, _} ->
-          {chain, field} = List.to_tuple(String.split(path, ".", parts: 2))
-          {chain, nil, field}
-
-        {:unresolved_env_vars, [{chain, [{provider, _} | _]}]} ->
-          {chain, provider, :environment}
-
-        {:invalid_chain_alias, chain, _} ->
-          {chain, nil, :url_aliases}
-
-        {:chain_alias_collides_with_chain_id, chain, _} ->
-          {chain, nil, :url_aliases}
-
-        :duplicate_provider_id ->
-          {nil, nil, :provider_id}
-
-        :invalid_chain_id ->
-          {nil, nil, :chain_id}
-
-        :duplicate_chain_id ->
-          {nil, nil, :chain_id}
-
-        :invalid_head_policy ->
-          {nil, nil, :head_policy}
-
-        :global_publication_unconfigured ->
-          {nil, nil, :head_policy}
-
-        {ArgumentError, "conflicting request_budget" <> _} ->
-          {nil, nil, :request_budget}
-
-        _ ->
-          {nil, nil, nil}
-      end
-
-    %{profile: profile, chain: chain, provider: provider, field: field, reason: reason}
+        do: reason
   end
 
   defp derive(documents, profiles) do
@@ -185,55 +81,8 @@ defmodule Lasso.Fleet do
       do: :invalid_provider
   end
 
-  defp diff(previous, fleet) do
-    before =
-      if previous, do: entities(previous), else: %{profiles: %{}, chains: %{}, providers: %{}}
-
-    Map.new(entities(fleet), fn {kind, current} ->
-      {kind, changes(Map.fetch!(before, kind), current)}
-    end)
-  end
-
-  defp entities(fleet) do
-    %{
-      profiles: Map.new(fleet.documents, &{&1.profile_id, Map.delete(&1, :chains)}),
-      chains:
-        for(
-          {profile, chains} <- fleet.profiles,
-          {id, chain} <- chains,
-          into: %{},
-          do: {{profile, id}, chain}
-        ),
-      providers:
-        for(
-          {profile, chains} <- fleet.profiles,
-          {id, chain} <- chains,
-          provider <- chain.providers,
-          into: %{},
-          do: {{profile, id, provider.id}, provider}
-        )
-    }
-  end
-
-  defp changes(before, current) do
-    previous_keys = Map.keys(before)
-    current_keys = Map.keys(current)
-
-    %{
-      added: Enum.sort(current_keys -- previous_keys),
-      removed: Enum.sort(previous_keys -- current_keys),
-      changed:
-        Enum.sort(
-          for {key, value} <- current,
-              Map.has_key?(before, key),
-              Map.fetch!(before, key) != value,
-              do: key
-        )
-    }
-  end
-
   defp budgets(profiles) do
-    for {profile, chains} <- profiles,
+    for {_profile, chains} <- profiles,
         {chain_id, chain} <- chains,
         provider <- chain.providers,
         config = UpstreamAdmission.normalize_budget(provider.request_budget),
@@ -247,16 +96,7 @@ defmodule Lasso.Fleet do
             acc
 
           {:ok, _other} ->
-            throw(
-              {:fleet_violation,
-               %{
-                 profile: profile,
-                 chain: chain_id,
-                 provider: provider.id,
-                 field: :request_budget,
-                 reason: {ArgumentError, "conflicting request_budget for upstream #{identity}"}
-               }}
-            )
+            raise ArgumentError, "conflicting request_budget for upstream #{identity}"
 
           :error ->
             Map.put(acc, identity, config)

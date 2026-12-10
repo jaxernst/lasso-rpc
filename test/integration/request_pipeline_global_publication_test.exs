@@ -9,6 +9,22 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
   alias Lasso.Test.RequestTerminals
   require Lasso.Test.Eventually
 
+  setup_all do
+    previous = Application.get_env(:lasso, :block_publication)
+
+    Application.put_env(
+      :lasso,
+      :block_publication,
+      Keyword.put(previous || [], :members, [node_id()])
+    )
+
+    on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :block_publication, previous),
+        else: Application.delete_env(:lasso, :block_publication)
+    end)
+  end
+
   setup do: RequestTerminals.trace()
 
   setup %{chain: chain} = context do

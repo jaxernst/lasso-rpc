@@ -166,10 +166,13 @@ Lasso.Application
 
 ### Key Components
 
+The validated fleet is the source for ConfigStore's indexes and the provider catalog entries.
+The catalog attaches live request-budget counters and the generation when it publishes.
+
 **Lasso.Providers.Catalog** (Module, not GenServer)
 
 - Maps profiles to shared provider instances
-- Builds ETS catalog from ConfigStore, swaps via persistent_term atomically
+- Publishes the fleet to ETS and swaps the catalog pointer via persistent_term
 - Provides O(1) lookups: instance config, instance refs, profile providers
 
 **Lasso.Providers.InstanceSupervisor**

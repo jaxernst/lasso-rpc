@@ -822,7 +822,8 @@ defmodule Lasso.Config.ConfigStore do
         {:reply, {:error, :already_exists}, state}
 
       {:error, :not_found} ->
-        with {:ok, chain} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
+        with :ok <- validate_runtime_chain_key(profile_id, chain_id),
+             {:ok, chain} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
              documents = put_runtime_chain(profile_id, chain_id, chain),
              {:ok, fleet} <- build_fleet(documents) do
           populate_ets(fleet, false)
@@ -1702,11 +1703,10 @@ defmodule Lasso.Config.ConfigStore do
   defp build_fleet(documents) do
     case Fleet.build(%{
            documents: documents,
-           previous: published_fleet(),
            global_publication?: Lasso.BlockPublication.Runtime.configured?()
          }) do
-      {:ok, fleet, _diff} -> {:ok, fleet}
-      {:error, [%{reason: reason} | _]} -> {:error, reason}
+      {:ok, _fleet} = result -> result
+      {:error, [reason | _]} -> {:error, reason}
     end
   end
 
@@ -1768,6 +1768,7 @@ defmodule Lasso.Config.ConfigStore do
       {:ok, %{chain_config | routing: routing}}
     else
       {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
+      {:error, reason} -> {:error, reason}
     end
   end
 
@@ -1957,6 +1958,21 @@ defmodule Lasso.Config.ConfigStore do
     Enum.find(results, :ok, &match?({:error, _}, &1))
   end
 
+  defp validate_runtime_chain_key(profile_id, chain_id) do
+    key = Integer.to_string(chain_id)
+
+    Enum.find_value(snapshot_profile_specs(), :ok, fn
+      %{profile_id: ^profile_id, chains: chains} ->
+        case Map.fetch(chains, key) do
+          {:ok, chain} -> {:error, {:chain_alias_collides_with_chain_id, chain.chain_id, key}}
+          :error -> nil
+        end
+
+      _ ->
+        nil
+    end)
+  end
+
   defp put_runtime_chain(profile_id, chain_id, chain) do
     documents = snapshot_profile_specs()
     existing = Enum.find(documents, &(&1.profile_id == profile_id))
@@ -1970,6 +1986,7 @@ defmodule Lasso.Config.ConfigStore do
           name: profile_id,
           rps_limit: 100,
           burst_limit: 500,
+          runtime_created?: true,
           chains: %{}
         }
 
@@ -1981,13 +1998,18 @@ defmodule Lasso.Config.ConfigStore do
     chains = if chain, do: Map.put(spec.chains, name, chain), else: Map.delete(spec.chains, name)
     updated = %{spec | chains: chains}
 
-    if existing do
-      Enum.map(documents, fn
-        %{profile_id: ^profile_id} -> updated
-        spec -> spec
-      end)
-    else
-      [updated | documents]
+    cond do
+      chains == %{} and Map.get(spec, :runtime_created?, false) ->
+        Enum.reject(documents, &(&1.profile_id == profile_id))
+
+      existing ->
+        Enum.map(documents, fn
+          %{profile_id: ^profile_id} -> updated
+          spec -> spec
+        end)
+
+      true ->
+        [updated | documents]
     end
   end
 

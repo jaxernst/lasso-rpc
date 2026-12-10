@@ -50,7 +50,7 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     :ok =
       ConfigStore.register_chain_runtime("public", chain, %{
         providers: [],
-        head_policy: :off,
+        head_policy: "off",
         monitoring: %{background_observations: false}
       })
 
