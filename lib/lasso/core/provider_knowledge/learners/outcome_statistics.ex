@@ -70,7 +70,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
         do: put_recent(recent, class, evidence.request_nonce, now_ms),
         else: {recent, 0}
 
-    counter = Map.get(state.decayed, class, DecayedCounter.new(@half_life_ms, now_ms))
+    counter =
+      Map.get_lazy(state.decayed, class, fn -> DecayedCounter.new(@half_life_ms, now_ms) end)
 
     decayed =
       Map.put(state.decayed, class, DecayedCounter.observe(counter, 1, now_ms))
@@ -369,12 +370,17 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
     |> maybe_increment(:replay_safe_non_quota_failures, comparable_failure?(class, evidence))
     |> maybe_increment(:within_request_repeats, repeat == :within)
     |> maybe_increment(:across_request_repeats, repeat == :across)
-    |> Map.update!(:comparison_evictions, &saturating_add(&1, comparison_evictions))
+    |> add_comparison_evictions(comparison_evictions)
     |> Map.update!(:elapsed_us, &saturating_add(&1, evidence.latency_us))
     |> update_nested(:classes, class)
     |> maybe_update_nested(:within_classes, class, repeat == :within)
     |> maybe_update_nested(:across_classes, class, repeat == :across)
   end
+
+  defp add_comparison_evictions(bucket, 0), do: bucket
+
+  defp add_comparison_evictions(bucket, evicted),
+    do: Map.update!(bucket, :comparison_evictions, &saturating_add(&1, evicted))
 
   defp empty_bucket do
     %{
@@ -432,6 +438,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
     {Map.put(recent, class, Enum.take(entries, @recent_limit)),
      max(length(entries) - @recent_limit, 0)}
   end
+
+  defp prune_recent(recent, _now_ms) when map_size(recent) == 0, do: recent
 
   defp prune_recent(recent, now_ms) do
     recent

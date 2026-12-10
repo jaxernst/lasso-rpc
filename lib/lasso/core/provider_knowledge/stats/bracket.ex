@@ -31,17 +31,26 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
       when kind in [:success, :failure] and (is_nil(value) or (is_integer(value) and value >= 0)) and
              is_integer(at_ms) and at_ms >= 0 and is_binary(observation_id) and
              byte_size(observation_id) in 1..64 do
-    %{
-      state
-      | observations:
-          retain(
-            MapSet.put(
-              normalize(state).observations,
-              {at_ms, kind, value, observation_id, height}
-            )
-          )
-    }
+    rows = normalize(state).observations
+    row = {at_ms, kind, value, observation_id, height}
+
+    observations =
+      if MapSet.size(rows) < @max_observations do
+        MapSet.put(rows, row)
+      else
+        oldest = Enum.min(rows)
+
+        if row <= oldest or MapSet.member?(rows, row),
+          do: rows,
+          else: rows |> MapSet.delete(oldest) |> MapSet.put(row)
+      end
+
+    %{state | observations: observations}
   end
+
+  @spec has_failure?(t()) :: boolean()
+  def has_failure?(%__MODULE__{observations: rows}),
+    do: Enum.any?(rows, &(elem(&1, 1) == :failure))
 
   @spec merge(t(), t()) :: t()
   def merge(%__MODULE__{ttl_ms: ttl_ms} = left, %__MODULE__{ttl_ms: ttl_ms} = right),
@@ -53,14 +62,12 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
   @spec decay(t(), non_neg_integer()) :: t()
   def decay(%__MODULE__{} = state, now_ms) when is_integer(now_ms) and now_ms >= 0 do
-    observations =
-      normalize(state).observations
-      |> Enum.filter(fn {at_ms, _, _, _, _} ->
-        at_ms <= now_ms and now_ms - at_ms < state.ttl_ms
-      end)
-      |> MapSet.new()
+    state = normalize(state)
+    fresh? = fn {at_ms, _, _, _, _} -> at_ms <= now_ms and now_ms - at_ms < state.ttl_ms end
 
-    %{state | observations: observations}
+    if Enum.all?(state.observations, fresh?),
+      do: state,
+      else: %{state | observations: MapSet.filter(state.observations, fresh?)}
   end
 
   @spec bounds(t()) :: %{
@@ -99,14 +106,18 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   @doc "Normalize older four-tuples before every observation union."
   @spec normalize(t()) :: t()
   def normalize(%__MODULE__{} = state) do
-    %{
+    if Enum.any?(state.observations, &(tuple_size(&1) == 4)) do
+      %{
+        state
+        | observations:
+            MapSet.new(state.observations, fn
+              {at, kind, value, id} -> {at, kind, value, id, nil}
+              {_, _, _, _, _} = observation -> observation
+            end)
+      }
+    else
       state
-      | observations:
-          MapSet.new(state.observations, fn
-            {at, kind, value, id} -> {at, kind, value, id, nil}
-            {_, _, _, _, _} = observation -> observation
-          end)
-    }
+    end
   end
 
   @spec encode(t()) :: {:ok, binary()} | {:error, :too_large}

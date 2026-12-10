@@ -95,19 +95,23 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
 
   @impl true
   def hints(%__MODULE__{key: {_subject, _partition, :logs}} = state, {:span_limit, :logs}) do
+    if Bracket.has_failure?(state.bracket), do: span_hints(state), else: []
+  end
+
+  def hints(_, _), do: []
+
+  defp span_hints(state) do
     now_ms = System.system_time(:millisecond)
     fresh = Bracket.decay(state.bracket, now_ms)
-    bounds = Bracket.bounds(fresh)
-    witness = supported_failure(fresh, now_ms)
 
-    if witness do
+    if witness = supported_failure(fresh, now_ms) do
       [
         %{
           kind: :span_limit,
           dimension: :logs,
           value: witness.value,
           support: %{
-            largest_success: bounds.largest_success,
+            largest_success: Bracket.bounds(fresh).largest_success,
             smallest_failure: witness.value,
             observations: MapSet.size(fresh.observations)
           },
@@ -121,8 +125,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
       []
     end
   end
-
-  def hints(_, _), do: []
 
   @impl true
   def publication(%__MODULE__{} = state) do

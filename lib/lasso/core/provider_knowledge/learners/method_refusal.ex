@@ -113,8 +113,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
         %{
           state
           | refusals: DecayedCounter.observe(state.refusals, 1, now_ms),
-            samples:
-              retain(MapSet.put(state.samples, {now_ms, :refusal, evidence.request_nonce})),
+            samples: retain_sample(state.samples, {now_ms, :refusal, evidence.request_nonce}),
             observed_at_ms: max_optional(state.observed_at_ms, now_ms)
         }
 
@@ -122,8 +121,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
         %{
           state
           | successes: DecayedCounter.observe(state.successes, 1, now_ms),
-            samples:
-              retain(MapSet.put(state.samples, {now_ms, :success, evidence.request_nonce})),
+            samples: retain_sample(state.samples, {now_ms, :success, evidence.request_nonce}),
             observed_at_ms: max_optional(state.observed_at_ms, now_ms)
         }
 
@@ -210,6 +208,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
       []
     end
   end
+
+  def hints(%__MODULE__{refusals: %DecayedCounter{mass: mass}}, {:method_refusal, _})
+      when mass == 0.0,
+      do: []
 
   def hints(%__MODULE__{key: {_subject, _partition, method}} = state, {:method_refusal, method})
       when is_binary(method) do
@@ -418,6 +420,18 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.MethodRefusal do
       at_ms <= now_ms and now_ms - at_ms < @half_life_ms
     end)
     |> MapSet.new()
+  end
+
+  defp retain_sample(samples, sample) do
+    if MapSet.size(samples) < @sample_limit do
+      MapSet.put(samples, sample)
+    else
+      oldest = Enum.min(samples)
+
+      if sample <= oldest or MapSet.member?(samples, sample),
+        do: samples,
+        else: samples |> MapSet.delete(oldest) |> MapSet.put(sample)
+    end
   end
 
   defp retain(samples),
