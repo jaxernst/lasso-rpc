@@ -106,16 +106,16 @@ defmodule Lasso.Providers.InstanceId do
   def normalize_url(url) do
     uri = URI.parse(url)
     scheme = String.downcase(uri.scheme || "https")
+    port = normalize_port(scheme, explicit_port(uri.authority))
+    host = String.downcase(uri.host || "")
+    host = if String.contains?(host, ":"), do: "[" <> host <> "]", else: host
+    authority = if port, do: host <> ":" <> Integer.to_string(port), else: host
+    authority = if uri.userinfo, do: uri.userinfo <> "@" <> authority, else: authority
+    path = strip_trailing_slash(uri.path || "/")
+    query = if uri.query, do: "?" <> normalize_query(uri.query), else: ""
+    fragment = if uri.fragment, do: "#" <> uri.fragment, else: ""
 
-    %{
-      uri
-      | scheme: scheme,
-        host: String.downcase(uri.host || ""),
-        port: normalize_port(scheme, uri.port),
-        path: strip_trailing_slash(uri.path || "/"),
-        query: normalize_query(uri.query)
-    }
-    |> URI.to_string()
+    scheme <> "://" <> authority <> path <> query <> fragment
   end
 
   @doc """
@@ -151,6 +151,13 @@ defmodule Lasso.Providers.InstanceId do
   end
 
   defp canonical_auth_value(value), do: value
+
+  defp explicit_port(authority) do
+    case Regex.run(~r/:(\d+)\z/, authority || "", capture: :all_but_first) do
+      [port] -> String.to_integer(port)
+      nil -> nil
+    end
+  end
 
   defp normalize_port("https", 443), do: nil
   defp normalize_port("https", nil), do: nil

@@ -2,8 +2,7 @@ defmodule Lasso.Fleet do
   @moduledoc """
   Validates loaded profile documents and derives the immutable routing fleet.
   The builder uses no processes, clock, logging, or mutable application state.
-  Identity derivation reads the VM's URI scheme defaults. Budget counters and
-  publication generations are attached by the catalog owner.
+  Budget counters and publication generations are attached by the Publisher.
   """
 
   alias Lasso.Config.{ChainConfig, ConfigValidator, ObservationConfig}

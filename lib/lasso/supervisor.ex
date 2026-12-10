@@ -150,6 +150,8 @@ defmodule Lasso.Supervisor do
 
       # Add a local Registry for dynamic process names (high-cardinality)
       {Registry, keys: :unique, name: Lasso.Registry, partitions: System.schedulers_online()},
+      {Registry,
+       keys: :duplicate, name: Lasso.Fleet.SendDrain, partitions: System.schedulers_online()},
 
       # Start block cache for real-time block data from WebSocket subscriptions
       Lasso.Core.BlockCache,

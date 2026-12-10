@@ -409,7 +409,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     )
   end
 
-  test "ConfigStore recovery replays a shared alias removal notification" do
+  test "Publisher recovery replays a shared alias removal notification" do
     suffix = System.unique_integer([:positive])
     chain_id = 900_000_000 + rem(suffix, 90_000_000)
     provider_id = "alias-recovery-#{suffix}"
@@ -466,18 +466,18 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     {_remover, remover_ref} =
       spawn_monitor(fn -> Providers.remove_provider(chain_id, provider_id) end)
 
-    assert_receive {:runtime_provider_removal_published, config_store, ^barrier_ref}, 5_000
+    assert_receive {:runtime_provider_removal_published, publisher, ^barrier_ref}, 5_000
     assert ConfigStore.get_provider("public", chain_id, provider_id) == {:error, :not_found}
     assert Catalog.get_instance_refs(instance_id) == [other_profile]
     refute_receive {:runtime_provider_removed, "public", ^provider_id, ^instance_id}, 50
 
     Application.delete_env(:lasso, :runtime_provider_removal_barrier)
-    Process.exit(config_store, :kill)
+    Process.exit(publisher, :kill)
     assert_receive {:DOWN, ^remover_ref, :process, _pid, _reason}, 5_000
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      restarted = Process.whereis(ConfigStore)
-      is_pid(restarted) and restarted != config_store
+      restarted = Process.whereis(Catalog.Owner)
+      is_pid(restarted) and restarted != publisher
     end)
 
     assert_receive {:runtime_provider_removed, "public", ^provider_id, ^instance_id}, 5_000

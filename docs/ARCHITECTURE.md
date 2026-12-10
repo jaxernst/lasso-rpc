@@ -195,13 +195,13 @@ Lasso.Application
 
 ### Key Components
 
-The validated fleet supplies ConfigStore indexes and provider catalog entries. The Publisher
-starts missing provider workers and profile transport registries, attaches live request-budget
-counters, then exposes both sets of indexes through one persistent-term snapshot. The Reconciler
-stops removed provider workers after publication. A failed preparation retains the previous
-snapshot and stops the workers it started. Fleet validation checks endpoint syntax before
-preparation. WebSocket workers connect asynchronously, so publication depends on local worker
-startup.
+A fleet source loads documents off the request path and pushes a complete snapshot with its
+source identity and an ordered revision. The Publisher rejects stale revisions and invalid
+documents before changing the committed snapshot. It starts missing workers before exposing
+the ConfigStore read view and catalog through one pointer, then retires removed attachments.
+A source can wait for an acknowledgement after teardown, with a timeout if retirement does
+not finish in time. Identical documents build the same fleet independently of source revisions.
+WebSocket workers connect asynchronously, so publication depends on local worker startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 

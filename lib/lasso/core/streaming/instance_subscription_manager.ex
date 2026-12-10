@@ -141,6 +141,26 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   @impl true
+  def handle_call({:retire_subscription, sub_key}, _from, state) do
+    with %{upstream_id: upstream_id} = info <- state.active_subscriptions[sub_key],
+         false <- InstanceSubscriptionRegistry.has_consumers?(state.instance_id, sub_key),
+         :ok <- unsubscribe_retired(state.instance_id, upstream_id) do
+      if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
+      emit_telemetry(:subscription_destroyed, state, sub_key)
+
+      {:reply, :ok,
+       %{
+         state
+         | active_subscriptions: Map.delete(state.active_subscriptions, sub_key),
+           upstream_index: Map.delete(state.upstream_index, upstream_id)
+       }}
+    else
+      {:error, _} = error -> {:reply, error, state}
+      _ -> {:reply, :ok, state}
+    end
+  end
+
+  @impl true
   def handle_call(:get_status, _from, state) do
     status = %{
       instance_id: state.instance_id,
@@ -575,6 +595,19 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   defp subscription_params({:newHeads}), do: ["newHeads"]
   defp subscription_params({:logs, filter}), do: ["logs", filter]
+
+  defp unsubscribe_retired(instance, upstream_id) do
+    case Connection.request(instance, "eth_unsubscribe", [upstream_id], 2_000) do
+      {:ok, %Response.Success{} = success} ->
+        case Response.Success.decode_result(success) do
+          {:ok, true} -> :ok
+          _ -> {:error, :invalid_unsubscribe_result}
+        end
+
+      {:error, reason} = error ->
+        if connection_dead_error?(reason), do: :ok, else: error
+    end
+  end
 
   defp teardown_upstream_subscription(instance_id, sub_key, upstream_id) do
     Task.start(fn ->

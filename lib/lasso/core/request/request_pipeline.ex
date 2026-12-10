@@ -1403,7 +1403,11 @@ defmodule Lasso.RPC.RequestPipeline do
         timeout_ms
       )
       when is_integer(timeout_ms) do
-    fn -> Channel.request(channel, prepared_request, timeout_ms) end
+    fn ->
+      Lasso.Fleet.SendDrain.request(channel, fn ->
+        Channel.request(channel, prepared_request, timeout_ms)
+      end)
+    end
   end
 
   defp build_transport_task(
@@ -1414,7 +1418,9 @@ defmodule Lasso.RPC.RequestPipeline do
        )
        when activity in [:head, :diagnostic_head, :diagnostic_identity, :revalidation] do
     fn ->
-      Channel.request(channel, prepared_request, timeout_ms, observation_activity: activity)
+      Lasso.Fleet.SendDrain.request(channel, fn ->
+        Channel.request(channel, prepared_request, timeout_ms, observation_activity: activity)
+      end)
     end
   end
 

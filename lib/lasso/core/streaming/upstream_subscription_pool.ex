@@ -210,6 +210,16 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   @impl true
+  def handle_call({:retire_attachment, provider, instance}, _from, state) do
+    keys = attachment_keys(state, provider, instance)
+    {:reply, keys, remove_attachment(state, provider, instance)}
+  end
+
+  def handle_call({:retiring_attachment, provider, instance}, _from, state) do
+    {:reply, attachment_keys(state, provider, instance), state}
+  end
+
+  @impl true
   def handle_call({:unsubscribe, subscription_id}, _from, state) do
     {_removed?, state} = remove_client_subscription(state, subscription_id)
     {:reply, :ok, state}
@@ -1376,22 +1386,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     {:noreply, new_state}
   end
 
-  def handle_info({:runtime_provider_removed, profile, provider_id, instance_id}, state) do
+  def handle_info({:runtime_provider_removed, profile, provider, instance}, state) do
     if profile == state.profile do
-      state = invalidate_establishing_attempts(state, instance_id)
-      state = invalidate_resubscribe_attempts(state, provider_id, instance_id)
-
-      new_state =
-        Enum.reduce(state.keys, state, fn {key, entry}, acc ->
-          if entry.status == :active and entry.primary_provider_id == provider_id and
-               entry.instance_id == instance_id do
-            dispatch_failover(acc, key, provider_id, pick_next_provider(acc, key, provider_id))
-          else
-            acc
-          end
-        end)
-
-      {:noreply, new_state}
+      {:noreply, remove_attachment(state, provider, instance)}
     else
       {:noreply, state}
     end
@@ -1449,6 +1446,31 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     do: {:noreply, reconcile_read_membership(Map.put(state, :membership_timer, nil))}
 
   def handle_info(_, state), do: {:noreply, state}
+
+  defp attachment_keys(state, provider, instance) do
+    for {_key, entry} <- state.keys,
+        (entry.primary_provider_id == provider and entry.instance_id == instance) or
+          (Map.get(entry, :transitioning_from) == provider and
+             Map.get(entry, :transitioning_from_instance_id) == instance) or
+          entry.establishment_attempt_instance_id == instance or
+          (entry.resubscribe_provider_id == provider and entry.resubscribe_instance_id == instance),
+        uniq: true,
+        do: entry.subscription_key
+  end
+
+  defp remove_attachment(state, provider, instance) do
+    state = invalidate_establishing_attempts(state, instance)
+    state = invalidate_resubscribe_attempts(state, provider, instance)
+
+    Enum.reduce(state.keys, state, fn {key, entry}, acc ->
+      if entry.status == :active and entry.primary_provider_id == provider and
+           entry.instance_id == instance do
+        dispatch_failover(acc, key, provider, pick_next_provider(acc, key, provider))
+      else
+        acc
+      end
+    end)
+  end
 
   defp invalidate_establishing_attempts(state, instance_id, only_key \\ :all) do
     Enum.reduce(state.keys, state, fn

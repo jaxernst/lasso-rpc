@@ -5,7 +5,7 @@ defmodule Lasso.Fleet.Publisher do
   require Logger
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Fleet.Reconciler
+  alias Lasso.Fleet.{ConfigView, Reconciler, Runtime, Source}
   alias Lasso.Providers.{Catalog, RestartCounter}
   alias Lasso.RPC.{AttemptProjection, RequestAggregate}
   alias Lasso.RPC.Transport.WebSocket.Connection
@@ -16,10 +16,13 @@ defmodule Lasso.Fleet.Publisher do
   @spec start_link(keyword()) :: GenServer.on_start()
   def start_link(_opts), do: GenServer.start_link(__MODULE__, nil, name: @owner)
 
-  @spec publish(Lasso.Fleet.t(), :ets.tid(), non_neg_integer(), :all | :instances) ::
-          :ok | {:error, term()}
-  def publish(fleet, config, generation, workers),
-    do: GenServer.call(@owner, {:publish, fleet, config, generation, workers}, :infinity)
+  @spec push(Source.snapshot(), timeout()) :: :ok | {:error, term()}
+  def push(snapshot, timeout),
+    do: GenServer.call(@owner, {:push, snapshot, :retired}, timeout)
+
+  @doc false
+  @spec push_core(Source.snapshot(), :committed | :reload) :: :ok | {:error, term()}
+  def push_core(snapshot, mode), do: GenServer.call(@owner, {:push, snapshot, mode}, :infinity)
 
   @spec rebuild() :: :ok | {:error, term()}
   def rebuild, do: GenServer.call(@owner, :rebuild, :infinity)
@@ -45,8 +48,48 @@ defmodule Lasso.Fleet.Publisher do
   @impl true
   def handle_call(:rebuild, _from, state), do: {:reply, rebuild_current(), state}
 
-  def handle_call({:publish, fleet, config, generation, workers}, _from, state) do
-    {:reply, publish_fleet(fleet, config, generation, workers), state}
+  def handle_call({:push, {source, revision, documents}, ack}, _from, state) do
+    revisions = revisions()
+
+    result =
+      with :ok <- check_revision(revisions, source, revision),
+           {:ok, fleet} <- Lasso.Fleet.build(%{documents: documents, global_publication?: true}),
+           :ok <- Source.validate_publication_mode(fleet) do
+        generation = ConfigStore.route_generation() + 1
+        config = :ets.new(:lasso_config_store, [:protected, :set, read_concurrency: true])
+        ConfigView.populate(config, fleet, generation)
+
+        previous = Catalog.snapshot()
+
+        case publish_fleet(fleet, config, generation, :all, Map.put(revisions, source, revision)) do
+          {:ok, retirement} ->
+            runtime = Runtime.reconcile(previous, fleet, ack)
+
+            if ack == :retired,
+              do: Runtime.runtime_reconcile_status([retirement, runtime]),
+              else: runtime
+
+          {:error, _} = error ->
+            :ets.delete(config)
+            error
+        end
+      end
+
+    {:reply, result, state}
+  end
+
+  defp revisions do
+    case Catalog.snapshot() do
+      %{source_revisions: revisions} -> revisions
+      _ -> %{}
+    end
+  end
+
+  defp check_revision(revisions, source, revision) do
+    case Map.fetch(revisions, source) do
+      {:ok, committed} when revision <= committed -> {:error, {:stale_revision, committed}}
+      _ -> :ok
+    end
   end
 
   @impl true
@@ -57,22 +100,55 @@ defmodule Lasso.Fleet.Publisher do
     {:noreply, state}
   end
 
+  def handle_info(:config_view_owner_ready, state) do
+    case ConfigStore.published_table() do
+      table when not is_nil(table) ->
+        if :ets.info(table, :owner) == self(), do: set_heir(table)
+
+      nil ->
+        :ok
+    end
+
+    {:noreply, state}
+  end
+
   def handle_info({:catalog_publication_continue, _ref, _phase}, state), do: {:noreply, state}
 
   defp rebuild_current do
+    previous = Catalog.snapshot()
     {:ok, empty} = Lasso.Fleet.build([])
-    fleet = ConfigStore.published_fleet() || empty
-    config = ConfigStore.published_table()
-    publish_fleet(fleet, config, ConfigStore.route_generation(), :instances)
+    fleet = if previous, do: Map.get(previous, :fleet, empty), else: empty
+    generation = ConfigStore.route_generation()
+
+    config =
+      case ConfigStore.published_table() do
+        nil ->
+          nil
+
+        table ->
+          if :ets.info(table, :owner) == self() do
+            table
+          else
+            replacement =
+              :ets.new(:lasso_config_store, [:protected, :set, read_concurrency: true])
+
+            ConfigView.populate(replacement, fleet, generation)
+            replacement
+          end
+      end
+
+    with {:ok, retirement} <- publish_fleet(fleet, config, generation, :instances, revisions()) do
+      retirement
+    end
   end
 
-  defp publish_fleet(fleet, config, generation, workers) do
+  defp publish_fleet(fleet, config, generation, workers, revisions) do
     with {:ok, started, stopped} <- Reconciler.prepare(fleet) do
       case Reconciler.prepare_chains(fleet, workers) do
         {:ok, chains} ->
-          case commit(fleet, config, generation, stopped) do
-            :ok ->
-              :ok
+          case commit(fleet, config, generation, stopped, revisions) do
+            {:ok, _retirement} = committed ->
+              committed
 
             {:error, _} = error ->
               Reconciler.stop_chains(chains)
@@ -87,10 +163,12 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp commit(fleet, config, generation, stopped) do
+  defp commit(fleet, config, generation, stopped, revisions) do
     previous = Catalog.snapshot()
 
-    with {:ok, snapshot, routes} <- prepare_snapshot(fleet, config, generation, previous) do
+    with {:ok, snapshot, routes} <-
+           prepare_snapshot(fleet, config, generation, previous, revisions) do
+      if config, do: set_heir(config)
       :persistent_term.put(Catalog.persistent_term_key(), snapshot)
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
@@ -100,7 +178,17 @@ defmodule Lasso.Fleet.Publisher do
       if previous,
         do: Process.send_after(self(), {:delete_table, previous.table}, @catalog_grace_ms)
 
-      Reconciler.retire(stopped, previous)
+      if previous && previous[:config_table] && previous[:config_table] != config do
+        Lasso.Config.ConfigStore.Owner.schedule_delete(previous[:config_table], 30_000)
+      end
+
+      {:ok, Reconciler.retire(stopped, previous)}
+    end
+  end
+
+  defp set_heir(table) do
+    if owner = Process.whereis(Lasso.Config.ConfigStore.Owner) do
+      :ets.setopts(table, {:heir, owner, :config_store})
     end
   end
 
@@ -112,7 +200,7 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp prepare_snapshot(fleet, config, generation, previous) do
+  defp prepare_snapshot(fleet, config, generation, previous, revisions) do
     table = :ets.new(:lasso_provider_catalog, [:public, :set, read_concurrency: true])
 
     try do
@@ -125,6 +213,8 @@ defmodule Lasso.Fleet.Publisher do
 
       snapshot = %{
         table: table,
+        fleet: fleet,
+        source_revisions: revisions,
         config_table: config,
         generation: generation,
         routing_plans: plans,

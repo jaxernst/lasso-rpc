@@ -102,7 +102,7 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @spec retire(running(), Catalog.snapshot() | nil) :: :ok
+  @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)
 
   def retire(stops, previous) do
@@ -116,30 +116,28 @@ defmodule Lasso.Fleet.Reconciler do
     stop(stops)
   end
 
-  @spec stop(running()) :: :ok
+  @spec stop(running()) :: :ok | {:error, term()}
   def stop(instances) do
-    Enum.each(instances, fn {id, _pid} ->
-      result =
-        case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-          nil -> :ok
-          pid -> DynamicSupervisorCall.terminate_child(@supervisor, pid)
-        end
+    results = Enum.map(instances, fn {id, _pid} -> stop_instance(id) end)
+    Enum.find(results, :ok, &match?({:error, _}, &1))
+  end
 
-      case result do
-        :ok ->
-          InstanceState.clear(id)
-
-        {:error, :not_found} ->
-          if GenServer.whereis(InstanceSupervisor.via_name(id)),
-            do: schedule_retirement(),
-            else: InstanceState.clear(id)
-
-        {:error, _} ->
-          schedule_retirement()
+  defp stop_instance(id) do
+    result =
+      case GenServer.whereis(InstanceSupervisor.via_name(id)) do
+        nil -> :ok
+        pid -> DynamicSupervisorCall.terminate_child(@supervisor, pid)
       end
-    end)
 
-    :ok
+    case {result, GenServer.whereis(InstanceSupervisor.via_name(id))} do
+      {_, nil} ->
+        InstanceState.clear(id)
+        :ok
+
+      {failure, _pid} ->
+        schedule_retirement()
+        {:error, {:instance_retirement_pending, id, failure}}
+    end
   end
 
   defp schedule_retirement do

@@ -16,8 +16,8 @@ defmodule Lasso.Config.ConfigStore.Owner do
 
   @impl true
   def handle_continue(:notify_config_store, state) do
-    if pid = Process.whereis(Lasso.Config.ConfigStore) do
-      send(pid, {:config_store_owner_restarted, self()})
+    if pid = Process.whereis(Lasso.Providers.Catalog.Owner) do
+      send(pid, :config_view_owner_ready)
     end
 
     {:noreply, state}
@@ -35,7 +35,7 @@ defmodule Lasso.Config.ConfigStore.Owner do
   def handle_info({:delete, table}, state) do
     case :ets.info(table, :owner) do
       owner when owner == self() -> :ets.delete(table)
-      owner when is_pid(owner) -> send(owner, {:delete_old_table, table})
+      owner when is_pid(owner) -> send(owner, {:delete_table, table})
       _ -> :ok
     end
 
