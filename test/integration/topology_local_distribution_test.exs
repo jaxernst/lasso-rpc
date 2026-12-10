@@ -14,7 +14,6 @@ defmodule Lasso.Cluster.TopologyLocalDistributionTest do
 
       import Lasso.Test.Eventually, only: [assert_eventually: 1]
       alias Lasso.Cluster.Topology
-      alias Lasso.Test.LocalPeers
 
       test "counts local distribution once and tracks the peer lifecycle" do
         Application.load(:lasso)
@@ -39,10 +38,25 @@ defmodule Lasso.Cluster.TopologyLocalDistributionTest do
         assert node() == :nonode@nohost
         assert %{connected: 1, responding: 1, expected: 1} = Topology.get_coverage()
 
-        # LocalPeers registers its shutdown callback after this assertion, so it runs first.
-        on_exit(fn -> assert_eventually(fn -> Topology.get_coverage().connected == 1 end) end)
-        [_peer] = LocalPeers.start(1, "topology")
-        assert_eventually(fn -> Topology.get_coverage().connected == 2 end)
+        {:ok, _} = Node.start(name, :longnames)
+
+        # Use a named BEAM peer without claiming the runner's LocalCluster boot port.
+        {:ok, peer, peer_node} =
+          :peer.start_link(%{
+            name: :peer.random_name(~c"topology"),
+            host: ~c"127.0.0.1",
+            longnames: true,
+            connection: :standard_io
+          })
+
+        try do
+          assert Node.connect(peer_node)
+          assert_eventually(fn -> Topology.get_coverage().connected == 2 end)
+        after
+          :ok = :peer.stop(peer)
+        end
+
+        assert_eventually(fn -> Topology.get_coverage().connected == 1 end)
       end
     end
     """
