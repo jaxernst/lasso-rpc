@@ -19,12 +19,6 @@ if mode == "--check":
                 f"({delta:+.2%}, limit +{tolerance:.1%})"
             )
             failed |= delta > tolerance
-    if measured["runtime"] != baseline["runtime"]:
-        print(
-            f"advisory: runtime differs from baseline "
-            f"({baseline['runtime']} vs {measured['runtime']})"
-        )
-        failed = False
     warm = observations["all_warm"]["reductions"]
     budget = baseline["warm_success_reductions_budget"]
     print(
@@ -32,6 +26,12 @@ if mode == "--check":
         f"(range {warm['min']:.2f}–{warm['max']:.2f}, limit {budget})"
     )
     failed |= warm["median"] > budget
+    if measured["runtime"] != baseline["runtime"]:
+        print(
+            f"advisory: runtime differs from baseline "
+            f"({baseline['runtime']} vs {measured['runtime']})"
+        )
+        failed = False
     sys.exit(int(failed))
 else:
     print(json.dumps({**measured, "observations": observations}, indent=2, sort_keys=True))
