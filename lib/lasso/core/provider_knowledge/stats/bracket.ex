@@ -127,7 +127,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   @doc "Validate and compact observations at the encoding boundary."
   @spec restore(t()) :: t()
   def restore(%__MODULE__{ttl_ms: ttl_ms} = state) do
-    overflow_at_ms = Map.get(state, :overflow_at_ms)
+    overflow_at_ms = Map.get(state, :overflow_at_ms, Map.get(state, :observed_at_ms))
     true = is_nil(overflow_at_ms) or (is_integer(overflow_at_ms) and overflow_at_ms >= 0)
     rows = normalize_rows(state.observations)
     true = MapSet.size(rows) <= @max_observations and Enum.all?(rows, &valid_observation?/1)
@@ -147,13 +147,17 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   def checkpoint(%__MODULE__{overflow_at_ms: at} = state) when is_integer(at) do
     # Older readers do not understand the marker. A single real observation
     # cannot establish a routing hint there, even if the checkpoint is restored.
-    case Enum.max(state.observations, fn -> nil end) do
-      nil ->
-        state
+    {rows, at} =
+      case Enum.max(state.observations, fn -> nil end) do
+        nil -> {state.observations, at}
+        row -> {MapSet.new([row]), max(at, elem(row, 0))}
+      end
 
-      row ->
-        %{state | observations: MapSet.new([row]), overflow_at_ms: max(at, elem(row, 0))}
-    end
+    # Use an existing wire atom so safe decoding also works on older readers.
+    state
+    |> Map.delete(:overflow_at_ms)
+    |> Map.put(:observed_at_ms, at)
+    |> Map.put(:observations, rows)
   end
 
   def checkpoint(%__MODULE__{} = state), do: Map.delete(state, :overflow_at_ms)
