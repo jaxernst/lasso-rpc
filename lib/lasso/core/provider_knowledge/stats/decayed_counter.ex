@@ -76,13 +76,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.DecayedCounter do
   def decode(_), do: {:error, :invalid}
 
   @doc "Finite, bounded counter state admitted from a checkpoint."
-  @spec valid?(term(), pos_integer()) :: boolean()
-  def valid?(%__MODULE__{half_life_ms: half_life, as_of_ms: at, mass: mass}, half_life),
+  @spec valid?(term(), pos_integer(), non_neg_integer()) :: boolean()
+  def valid?(%__MODULE__{half_life_ms: half_life, as_of_ms: at, mass: mass}, half_life, now_ms),
     do:
-      is_integer(at) and at >= 0 and at <= System.system_time(:millisecond) and
+      is_integer(at) and at >= 0 and at <= now_ms and
         is_float(mass) and mass >= 0 and mass <= 1.0e15
 
-  def valid?(_, _), do: false
+  def valid?(_, _, _), do: false
 
   defp decay_factor(half_life_ms, from_ms, to_ms),
     do: :math.pow(0.5, (to_ms - from_ms) / half_life_ms)

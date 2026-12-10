@@ -46,27 +46,27 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   def lifecycle, do: %{retention_ms: @retention_ms, freshness_ms: @freshness_ms}
 
   @doc "Cached retained diagnostics and recovery target, independent of serving freshness."
-  @spec retained(t()) :: map() | nil
-  def retained(%__MODULE__{memory: nil}), do: nil
+  @spec retained(t(), non_neg_integer()) :: map() | nil
+  def retained(%__MODULE__{memory: nil}, _now_ms), do: nil
 
-  def retained(%__MODULE__{memory: memory} = state) do
-    if memory.retained_until_ms > System.system_time(:millisecond),
+  def retained(%__MODULE__{memory: memory} = state, now_ms) do
+    if memory.retained_until_ms > now_ms,
       do:
         Map.put(
           memory,
           :qualified?,
-          memory.qualified? and hints(state, {:historical_depth, memory.dimension}) != []
+          memory.qualified? and hints(state, {:historical_depth, memory.dimension}, now_ms) != []
         )
   end
 
   @impl true
-  def observe(%__MODULE__{} = state, %Evidence{} = evidence) do
+  def observe(%__MODULE__{} = state, %Evidence{} = evidence, now_ms) do
     cond do
       evidence.epoch < state.epoch ->
         state
 
       evidence.epoch > state.epoch ->
-        observe(%{init(state.key) | epoch: evidence.epoch}, evidence)
+        observe(%{init(state.key) | epoch: evidence.epoch}, evidence, now_ms)
 
       true ->
         case observation_kind(evidence) do
@@ -88,7 +88,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
                 method: evidence.method,
                 observed_at_ms: max_optional(state.observed_at_ms, evidence.observed_at_ms)
             }
-            |> classify(System.system_time(:millisecond))
+            |> classify(now_ms)
         end
     end
   end
@@ -100,10 +100,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   @impl true
-  def merge(%__MODULE__{epoch: l} = left, %__MODULE__{epoch: r}) when l > r, do: left
-  def merge(%__MODULE__{epoch: l}, %__MODULE__{epoch: r} = right) when l < r, do: right
+  def merge(%__MODULE__{epoch: l} = left, %__MODULE__{epoch: r}, _now_ms) when l > r, do: left
+  def merge(%__MODULE__{epoch: l}, %__MODULE__{epoch: r} = right, _now_ms) when l < r, do: right
 
-  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right, now_ms) do
     %{
       left
       | bracket: Bracket.merge(left.bracket, right.bracket),
@@ -114,20 +114,20 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
           ),
         observed_at_ms: max_optional(left.observed_at_ms, right.observed_at_ms)
     }
-    |> classify(System.system_time(:millisecond))
+    |> classify(now_ms)
   end
 
   @impl true
-  def hints(%__MODULE__{key: {_, _, resource}, hint: hint}, {:historical_depth, resource})
+  def hints(%__MODULE__{key: {_, _, resource}, hint: hint}, {:historical_depth, resource}, now_ms)
       when is_map(hint) do
-    if hint.expires_at_ms > System.system_time(:millisecond), do: [hint], else: []
+    if hint.expires_at_ms > now_ms, do: [hint], else: []
   end
 
-  def hints(_, _), do: []
+  def hints(_, _, _), do: []
 
   @impl true
-  def publication(%__MODULE__{key: {_, _, resource}} = state) do
-    hints = hints(state, {:historical_depth, resource})
+  def publication(%__MODULE__{key: {_, _, resource}} = state, now_ms) do
+    hints = hints(state, {:historical_depth, resource}, now_ms)
 
     recovery =
       for {at, :success, age, _request, height} <- state.bracket.observations,
@@ -142,21 +142,21 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   @doc "Off-path local/imported reconciliation shared by serving projection and retained explanation."
-  @spec reconcile(t() | nil, t() | nil, atom()) :: map() | nil
-  def reconcile(local, imported, resource) do
+  @spec reconcile(t() | nil, t() | nil, atom(), non_neg_integer()) :: map() | nil
+  def reconcile(local, imported, resource, now_ms) do
     state =
       case {local, imported} do
         {nil, nil} -> nil
         {nil, imported} -> imported
         {local, nil} -> local
-        {local, imported} -> merge(local, imported)
+        {local, imported} -> merge(local, imported, now_ms)
       end
 
     with state when not is_nil(state) <- state,
-         hint when not is_nil(hint) <- reconciled_hint(state, resource) do
+         hint when not is_nil(hint) <- reconciled_hint(state, resource, now_ms) do
       local_hint =
         if local && local.epoch == state.epoch,
-          do: reconciled_hint(local, resource)
+          do: reconciled_hint(local, resource, now_ms)
 
       source =
         if local_hint && local_hint.coordinate == hint.coordinate &&
@@ -171,12 +171,12 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     end
   end
 
-  defp reconciled_hint(state, resource) do
+  defp reconciled_hint(state, resource, now_ms) do
     if Bracket.has_failure?(state.bracket) do
-      case decay(state, System.system_time(:millisecond)) do
+      case decay(state, now_ms) do
         :expired -> nil
-        current when resource == :retained -> retained(current)
-        current -> List.first(hints(current, {:historical_depth, resource}))
+        current when resource == :retained -> retained(current, now_ms)
+        current -> List.first(hints(current, {:historical_depth, resource}, now_ms))
       end
     end
   end
@@ -203,7 +203,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   @impl true
-  def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
+  def decode(payload, now_ms)
+      when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
     case :erlang.binary_to_term(payload, [:safe]) do
       {@version, %__MODULE__{} = state} ->
         state = struct(__MODULE__, Map.from_struct(state))
@@ -211,7 +212,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
         state = %{state | bracket: Bracket.normalize(state.bracket)}
 
         if valid_state?(state),
-          do: {:ok, classify(state, System.system_time(:millisecond))},
+          do: {:ok, classify(state, now_ms)},
           else: {:error, :invalid}
 
       {version, %__MODULE__{}} when is_integer(version) ->
@@ -224,7 +225,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     _ -> {:error, :invalid}
   end
 
-  def decode(_), do: {:error, :invalid}
+  def decode(_, _), do: {:error, :invalid}
 
   defp classify(state, now_ms) do
     bracket = Bracket.decay(state.bracket, now_ms)

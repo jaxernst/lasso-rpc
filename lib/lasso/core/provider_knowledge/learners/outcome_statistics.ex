@@ -46,13 +46,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
   end
 
   @impl true
-  def observe(%__MODULE__{} = state, %Evidence{} = evidence) do
+  def observe(%__MODULE__{} = state, %Evidence{} = evidence, now_ms) do
     cond do
       evidence.epoch < state.epoch ->
         state
 
       evidence.epoch > state.epoch ->
-        observe(%{init(state.key) | epoch: evidence.epoch}, evidence)
+        observe(%{init(state.key) | epoch: evidence.epoch}, evidence, now_ms)
 
       true ->
         observe_current(state, evidence)
@@ -133,19 +133,21 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
   @impl true
   def merge(
         %__MODULE__{epoch: left_epoch} = left,
-        %__MODULE__{epoch: right_epoch}
+        %__MODULE__{epoch: right_epoch},
+        _now_ms
       )
       when left_epoch > right_epoch,
       do: left
 
   def merge(
         %__MODULE__{epoch: left_epoch},
-        %__MODULE__{epoch: right_epoch} = right
+        %__MODULE__{epoch: right_epoch} = right,
+        _now_ms
       )
       when left_epoch < right_epoch,
       do: right
 
-  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right, _now_ms) do
     decayed =
       Map.merge(left.decayed, right.decayed, fn _class, a, b -> DecayedCounter.merge(a, b) end)
 
@@ -171,10 +173,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
   end
 
   @impl true
-  def hints(%__MODULE__{} = state, {:outcome_stats, dimension}) do
+  def hints(%__MODULE__{} = state, {:outcome_stats, dimension}, now_ms) do
     if dimension_matches?(elem(state.key, 2), dimension) and is_integer(state.observed_at_ms) do
-      now_ms = System.system_time(:millisecond)
-
       rates =
         Map.new(state.decayed, fn {class, counter} ->
           {class, DecayedCounter.value(counter, max(now_ms, counter.as_of_ms))}
@@ -200,7 +200,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
     end
   end
 
-  def hints(_state, _query), do: []
+  def hints(_state, _query, _now_ms), do: []
 
   defp dimension_matches?({_, method, shape}, {method, shape}), do: true
   defp dimension_matches?(_, _), do: false
@@ -216,10 +216,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
   end
 
   @impl true
-  def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
+  def decode(payload, now_ms)
+      when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
     case :erlang.binary_to_term(payload, [:safe]) do
       {@version, %__MODULE__{} = state} ->
-        if valid_state?(state), do: {:ok, state}, else: {:error, :invalid}
+        if valid_state?(state, now_ms), do: {:ok, state}, else: {:error, :invalid}
 
       # Version 2 could name a separate :balance class, now part of :state.
       # Those rows retire; every other version-2 row is unchanged.
@@ -227,7 +228,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
         {:error, {:unsupported_version, 2}}
 
       {2, %__MODULE__{} = state} ->
-        if valid_state?(state), do: {:ok, state}, else: {:error, :invalid}
+        if valid_state?(state, now_ms), do: {:ok, state}, else: {:error, :invalid}
 
       {1, %__MODULE__{}} ->
         {:error, {:unsupported_version, 1}}
@@ -239,43 +240,44 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
     _ -> {:error, :invalid}
   end
 
-  def decode(_), do: {:error, :invalid}
+  def decode(_, _), do: {:error, :invalid}
 
-  defp valid_state?(%__MODULE__{
-         key: {subject, partition, {profile, method, shape}},
-         epoch: epoch,
-         observed_at_ms: observed,
-         decayed: decayed,
-         latency: latency,
-         buckets: buckets,
-         recent: recent,
-         profile: profile,
-         profile_class: profile_class,
-         chain_id: chain,
-         method_family: family
-       }) do
-    now = System.system_time(:millisecond)
-
+  defp valid_state?(
+         %__MODULE__{
+           key: {subject, partition, {profile, method, shape}},
+           epoch: epoch,
+           observed_at_ms: observed,
+           decayed: decayed,
+           latency: latency,
+           buckets: buckets,
+           recent: recent,
+           profile: profile,
+           profile_class: profile_class,
+           chain_id: chain,
+           method_family: family
+         },
+         now_ms
+       ) do
     is_binary(subject) and byte_size(subject) in 1..128 and
       partition in Workload.partitions() and is_binary(profile) and byte_size(profile) in 1..128 and
       method in [:other | LassoCore.MethodKind.all_methods()] and
       valid_shape?(shape) and
       is_integer(epoch) and epoch >= 0 and
-      is_integer(observed) and observed >= 0 and observed <= now and
+      is_integer(observed) and observed >= 0 and observed <= now_ms and
       profile_class in [:custom, :managed] and
       is_integer(chain) and chain > 0 and is_atom(family) and
-      valid_counters?(decayed) and
-      valid_latency?(latency) and
-      valid_buckets?(buckets, now) and valid_recent?(recent, observed)
+      valid_counters?(decayed, now_ms) and
+      valid_latency?(latency, now_ms) and
+      valid_buckets?(buckets, now_ms) and valid_recent?(recent, observed)
   end
 
-  defp valid_state?(_), do: false
+  defp valid_state?(_, _), do: false
 
-  defp valid_counters?(counters),
+  defp valid_counters?(counters, now_ms),
     do:
       is_map(counters) and map_size(counters) <= 32 and
         Enum.all?(counters, fn {class, counter} ->
-          is_atom(class) and DecayedCounter.valid?(counter, @half_life_ms)
+          is_atom(class) and DecayedCounter.valid?(counter, @half_life_ms, now_ms)
         end)
 
   defp valid_buckets?(buckets, now) do
@@ -314,14 +316,15 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.OutcomeStatistics do
   defp valid_shape?(_), do: false
   defp valid_band?(band), do: band == :unknown or (is_integer(band) and band in 0..63)
 
-  defp valid_latency?(%LatencyHistogram{half_life_ms: @half_life_ms, buckets: buckets}),
+  defp valid_latency?(%LatencyHistogram{half_life_ms: @half_life_ms, buckets: buckets}, now_ms),
     do:
       is_map(buckets) and map_size(buckets) <= 32 and
         Enum.all?(buckets, fn {bucket, counter} ->
-          is_integer(bucket) and bucket in 0..31 and DecayedCounter.valid?(counter, @half_life_ms)
+          is_integer(bucket) and bucket in 0..31 and
+            DecayedCounter.valid?(counter, @half_life_ms, now_ms)
         end)
 
-  defp valid_latency?(_), do: false
+  defp valid_latency?(_, _), do: false
 
   defp valid_bucket?(bucket) when is_map(bucket) do
     Map.keys(bucket) |> Enum.sort() == Enum.sort(Map.keys(empty_bucket())) and

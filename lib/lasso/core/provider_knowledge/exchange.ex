@@ -220,7 +220,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Exchange do
           Learner.exchangeable?(learner),
           fresh = learner.decay(state, now),
           fresh != :expired,
-          {fingerprint, refresh_ms} = learner.publication(fresh),
+          {fingerprint, refresh_ms} = learner.publication(fresh, now),
           do: {{learner, key, fingerprint}, refresh_ms}
 
     {entries, refreshes} = Enum.unzip(publications)
