@@ -11,6 +11,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   alias Lasso.RPC.{
     AttemptProjection,
+    BoundedIdentifier,
     Channel,
     ExecutionEnvelope,
     HistoryFrom,
@@ -364,6 +365,69 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       }
     end
   end
+
+  @doc "Removes dispatched provider and transport pairs from a freshly built cursor."
+  @spec exclude_dispatched_routes(t(), MapSet.t({String.t(), :http | :ws})) :: t()
+  def exclude_dispatched_routes(cursor, dispatched) do
+    excluded? = fn provider, transport ->
+      MapSet.member?(dispatched, {BoundedIdentifier.encode(provider), transport})
+    end
+
+    %{
+      cursor
+      | pinned: Enum.reject(cursor.pinned, &excluded?.(&1.provider_id, &1.transport)),
+        descriptors:
+          Enum.reject(cursor.descriptors, fn descriptor ->
+            excluded?.(descriptor_provider_id(descriptor), descriptor_transport(descriptor))
+          end)
+    }
+  end
+
+  @doc "Rebinds previously admitted routes and removes them from the fresh cursor's first pass."
+  @spec retain_passed_over(t(), [Channel.t()]) :: {t(), [Channel.t()]}
+  def retain_passed_over(cursor, channels) do
+    {cursor, kept} =
+      Enum.reduce(channels, {cursor, []}, fn held, {cursor, kept} ->
+        identity = channel_identity(held)
+
+        {pinned, pinned_rest} =
+          Enum.split_with(cursor.pinned, &(channel_identity(&1) == identity))
+
+        {descriptors, descriptor_rest} =
+          Enum.split_with(cursor.descriptors, &(descriptor_identity(&1) == identity))
+
+        rebound =
+          case {pinned, descriptors} do
+            {[channel | _], _} ->
+              [channel | kept]
+
+            {[], [descriptor | _]} ->
+              case materialize(cursor, descriptor) do
+                {:ok, channel, _tier, refusal} when refusal in [nil, :observed] ->
+                  [channel | kept]
+
+                _ ->
+                  kept
+              end
+
+            {[], []} ->
+              kept
+          end
+
+        {%{cursor | pinned: pinned_rest, descriptors: descriptor_rest}, rebound}
+      end)
+
+    {cursor, Enum.reverse(kept)}
+  end
+
+  defp channel_identity(channel),
+    do: {channel.provider_id, channel.instance_id, channel.transport}
+
+  defp descriptor_identity({provider, transport}),
+    do: {provider.id, provider.instance_id, transport}
+
+  defp descriptor_identity({:ranked, provider, transport}),
+    do: {provider.id, provider.instance_id, transport}
 
   defp exclude_preview(%{steer_preview: channels} = context, provider_id),
     do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}

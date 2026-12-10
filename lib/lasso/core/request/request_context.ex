@@ -717,6 +717,15 @@ defmodule Lasso.RPC.RequestContext do
     end
   end
 
+  @doc "Provider and transport pairs that spent a dispatch in the request ledger."
+  @spec dispatched_provider_routes(t()) :: MapSet.t({String.t(), :http | :ws})
+  def dispatched_provider_routes(%__MODULE__{request: request}) do
+    for %{channel: channel} <- request.attempted_channels,
+        {channel.instance_id, channel.transport} in request.budget.dispatched_channels,
+        into: MapSet.new(),
+        do: {channel.provider_id, channel.transport}
+  end
+
   @doc "Reports whether a physical instance and transport were already attempted."
   @spec attempted_instance?(t(), String.t() | nil, :http | :ws) :: boolean()
   def attempted_instance?(%__MODULE__{}, nil, _transport), do: false

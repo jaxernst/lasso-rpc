@@ -497,12 +497,10 @@ This is useful for debugging, testing specific provider behavior, or implementin
 ## Routes
 
 When a chain declares [`routes` or reserved providers](CONFIGURATION.md#routes-and-reserved-providers),
-each request is narrowed once, when it is classified, to the providers its one
-route lets it reach: an `only` route's listed providers, a `prefer` route's
+routing narrows the request at capture and reapplies the current route if a catalog swap invalidates its cursor.
+The route determines which providers the request can reach: an `only` route's listed providers, a `prefer` route's
 listed providers and then the general pool, or the general pool when no route
-applies. A reserved provider is never in the general pool. Every later step,
-including cursors, pins, retries, the stale-route hedge, the hash lookup after a
-failed send and the retry hint, works on that set alone.
+applies. A reserved provider is never in the general pool.
 
 Listed providers are tried in the order written, ahead of the pool, which the URL
 strategy orders. Availability tiers and learned effects still move a degraded or
