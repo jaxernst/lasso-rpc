@@ -1701,13 +1701,10 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp build_fleet(documents) do
-    case Fleet.build(%{
-           documents: documents,
-           global_publication?: Lasso.BlockPublication.Runtime.configured?()
-         }) do
-      {:ok, _fleet} = result -> result
-      {:error, [reason | _]} -> {:error, reason}
-    end
+    Fleet.build(%{
+      documents: documents,
+      global_publication?: Lasso.BlockPublication.Runtime.configured?()
+    })
   end
 
   defp validate_profile_batch(specs) do

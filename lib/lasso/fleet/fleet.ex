@@ -14,33 +14,33 @@ defmodule Lasso.Fleet do
   defstruct [:documents, :profiles, :rows, :budgets, :head_scopes, warnings: []]
 
   @type t :: %__MODULE__{}
-  @spec build(term()) :: {:ok, t()} | {:error, [term()]}
+  @spec build(term()) :: {:ok, t()} | {:error, term()}
   @doc "Validates profile documents and builds a fleet."
   def build(documents) when is_list(documents), do: build(%{documents: documents})
 
   def build(%{documents: documents} = input) when is_list(documents) do
     with :ok <- validate_unique_profile_ids(documents),
-         [] <- violations(documents, Map.get(input, :global_publication?, false)) do
+         :ok <- validate_documents(documents, Map.get(input, :global_publication?, false)) do
       profiles =
         Map.new(documents, fn spec ->
           {spec.profile_id, Map.new(spec.chains, fn {_, chain} -> {chain.chain_id, chain} end)}
         end)
 
       {:ok, derive(documents, profiles)}
-    else
-      {:error, reason} -> {:error, [reason]}
-      failures -> {:error, failures}
     end
   rescue
-    error -> {:error, [{error.__struct__, Exception.message(error)}]}
+    error -> {:error, {error.__struct__, Exception.message(error)}}
   end
 
-  def build(_input), do: {:error, [:invalid_profile_specs]}
+  def build(_input), do: {:error, :invalid_profile_specs}
 
-  defp violations(documents, global_publication?) do
-    for spec <- documents,
-        {:error, reason} <- [validate_profile_spec(spec, global_publication?)],
-        do: reason
+  defp validate_documents(documents, global_publication?) do
+    Enum.reduce_while(documents, :ok, fn spec, :ok ->
+      case validate_profile_spec(spec, global_publication?) do
+        :ok -> {:cont, :ok}
+        {:error, _reason} = error -> {:halt, error}
+      end
+    end)
   end
 
   defp derive(documents, profiles) do
