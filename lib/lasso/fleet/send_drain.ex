@@ -11,7 +11,7 @@ defmodule Lasso.Fleet.SendDrain do
   def request(channel, send_request) do
     %{profile: profile, chain_id: chain, provider_id: provider, instance_id: instance} = channel
     key = {profile, chain, provider, instance}
-    {:ok, _} = Registry.register(__MODULE__, key, nil)
+    {:ok, _} = Registry.register(__MODULE__, key, channel.route_generation)
 
     try do
       if Catalog.lookup_instance_id(profile, chain, provider) == instance do
@@ -24,11 +24,14 @@ defmodule Lasso.Fleet.SendDrain do
     end
   end
 
-  @spec await([{String.t(), pos_integer(), String.t(), String.t()}], integer()) ::
+  @spec await([Lasso.Fleet.Runtime.cleanup()], integer()) ::
           :ok | {:error, :timeout}
-  def await(keys, deadline) do
+  def await(records, deadline) do
     monitors =
-      for key <- keys, {pid, _} <- Registry.lookup(__MODULE__, key), uniq: true do
+      for {key, retired} <- records,
+          {pid, generation} <- Registry.lookup(__MODULE__, key),
+          generation <= retired,
+          uniq: true do
         pid
       end
       |> Enum.map(&Process.monitor/1)

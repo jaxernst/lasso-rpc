@@ -222,7 +222,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
              ConfigStore.get_chain(profile_id, chain_slug)
   end
 
-  test "ConfigStore and Owner restarts republish a readable last-good snapshot" do
+  test "ConfigStore and Publisher restarts retain a readable committed snapshot" do
     slug = "owner-restart-#{:rand.uniform(999_999_999)}"
     chain_id = 799_999
     spec = alias_spec(slug, chain_id, "owner-restart-chain")
@@ -253,13 +253,13 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     assert {:ok, chain_with_runtime_provider} = ConfigStore.get_chain(profile_id, chain_id)
     assert Enum.any?(chain_with_runtime_provider.providers, &(&1.id == "runtime-provider"))
 
-    owner = Process.whereis(Lasso.Config.ConfigStore.Owner)
+    owner = Process.whereis(Lasso.Providers.Catalog.Owner)
     owner_monitor = Process.monitor(owner)
     Process.exit(owner, :kill)
     assert_receive {:DOWN, ^owner_monitor, :process, ^owner, :killed}, 1_000
 
     assert eventually(fn ->
-             Process.whereis(Lasso.Config.ConfigStore.Owner) not in [nil, owner]
+             Process.whereis(Lasso.Providers.Catalog.Owner) not in [nil, owner]
            end)
 
     assert eventually(fn -> ConfigStore.get_profile(profile_id) == {:ok, profile} end)

@@ -160,37 +160,49 @@ Each `(profile, chain)` pair owns its routing configuration and profile metrics.
 The supervision tree is profile-scoped. Upstream instances, with their health, circuit breakers and transports, are shared by every profile that references them:
 
 ```
-Lasso.Application
-├── Phoenix.PubSub
-├── Finch (HTTP pool)
-├── Cluster.Supervisor (libcluster node discovery)
-├── Task.Supervisor (async operations)
-├── Lasso.Cluster.Topology (cluster membership & health)
-├── Lasso.Benchmarking.BenchmarkStore
-├── Lasso.Benchmarking.Persistence
-├── Lasso.Config.ConfigStore
-├── Lasso.Fleet.Publisher
-├── LassoWeb.Dashboard.MetricsStore (cluster-wide metrics cache)
-├── Lasso.Dashboard.StreamSupervisor (DynamicSupervisor)
-│   └── EventStream {profile} (real-time dashboard aggregation)
-├── Lasso.Providers.InstanceDynamicSupervisor (shared provider infrastructure)
-│   └── InstanceSupervisor {instance_id} (one per unique upstream)
-│       ├── CircuitBreaker {instance_id, :http}
-│       ├── CircuitBreaker {instance_id, :ws}
-│       ├── WSConnection {instance_id}
-│       └── InstanceSubscriptionManager {instance_id}
-├── Lasso.Providers.ProbeSupervisor (DynamicSupervisor)
-│   └── ProbeCoordinator {chain} (one per unique chain)
-├── Lasso.BlockSync.DynamicSupervisor
-│   └── BlockSync.Worker {chain, instance_id} (one per unique instance per chain)
-├── ProfileChainSupervisor (DynamicSupervisor)
-│   └── ChainSupervisor {profile, chain}
-│       ├── TransportRegistry
-│       ├── ClientSubscriptionRegistry
-│       ├── UpstreamSubscriptionPool
-│       └── StreamSupervisor
-│           └── StreamCoordinator (per subscription key)
-└── LassoWeb.Endpoint
+Lasso.Application (:rest_for_one)
+├── Lasso.Supervisor (:one_for_one, also started directly by hosts)
+│   ├── Phoenix.PubSub
+│   ├── Finch (HTTP pool)
+│   ├── Cluster.Supervisor (libcluster node discovery)
+│   ├── Task.Supervisor (async operations)
+│   ├── Lasso.Cluster.Topology (cluster membership & health)
+│   ├── Lasso.Benchmarking.BenchmarkStore
+│   ├── Lasso.Benchmarking.Persistence
+│   ├── Lasso.Providers.InstanceDynamicSupervisor
+│   │   └── InstanceSupervisor {instance_id}
+│   │       ├── CircuitBreaker {instance_id, :http}
+│   │       ├── CircuitBreaker {instance_id, :ws}
+│   │       ├── WSConnection {instance_id}
+│   │       └── InstanceSubscriptionManager {instance_id}
+│   ├── Lasso.Providers.ProbeSupervisor
+│   │   └── ProbeCoordinator {chain}
+│   ├── Lasso.BlockSync.DynamicSupervisor
+│   │   └── BlockSync.Worker {chain, instance_id}
+│   ├── Lasso.ProfileChainSupervisor
+│   │   └── ChainSupervisor {profile, chain}
+│   │       ├── TransportRegistry
+│   │       ├── ClientSubscriptionRegistry
+│   │       ├── UpstreamSubscriptionPool
+│   │       └── StreamSupervisor
+│   │           └── StreamCoordinator (per subscription key)
+│   ├── Lasso.Fleet.Tables (committed snapshot storage)
+│   ├── ControlSupervisor (publication)
+│   │   └── Publisher.Supervisor
+│   │       └── Fleet.Publisher
+│   └── ControlSupervisor (source)
+│       └── Source.Supervisor
+│           ├── Source.Tasks
+│           └── ConfigStore
+├── LassoWeb.Endpoint
+├── Plug.Cowboy.Drainer
+└── LassoWeb.Dashboard.Supervisor
+    ├── TrafficCounters
+    ├── MetricsStore
+    ├── StreamRegistry
+    ├── StreamSupervisor
+    │   └── EventStream {profile}
+    └── VMMetricsCollector
 ```
 
 ### Key Components
@@ -202,8 +214,12 @@ the ConfigStore read view and catalog through one pointer, then retires removed 
 A source can wait for an acknowledgement after teardown, with a timeout if retirement does
 not finish in time. Identical documents build the same fleet independently of source revisions.
 The source and Publisher have separate restart budgets outside the routing workers' restart
-budget. The committed tables survive a Publisher exit, so routing can continue even if either
-control subtree stops. WebSocket workers connect asynchronously, so publication depends on
+budget. A stable table owner keeps the committed snapshot throughout control restarts. If a
+control subtree exhausts its budget, it restarts after a delay and health reports configuration
+availability while readiness and routing continue. Withdrawal covers the attachment's consumers
+and any upstream subscription they alone held. An already idle subscription on an instance
+that another profile still uses belongs to that instance for its 60-second grace period before
+periodic cleanup. WebSocket workers connect asynchronously, so publication depends on
 local worker startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)

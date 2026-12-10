@@ -211,16 +211,23 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   @impl true
-  def handle_call({:retire_attachment, provider, instance, token}, {pid, _}, state) do
+  def handle_call({:retire_attachment, provider, instance, token, deadline}, {pid, _}, state) do
+    attachment = {state.profile, state.chain_id, provider, instance}
     keys = attachment_keys(state, provider, instance)
 
-    state =
-      state
-      |> put_in([:retirement_waiters, token], {pid, provider, instance})
-      |> remove_attachment(provider, instance)
-      |> notify_detached()
+    case mark_retirement(instance, attachment, keys, deadline) do
+      :ok ->
+        state =
+          state
+          |> put_in([:retirement_waiters, token], {pid, provider, instance})
+          |> remove_attachment(provider, instance)
+          |> notify_detached()
 
-    {:reply, keys, state}
+        {:reply, :ok, state}
+
+      error ->
+        {:reply, error, state}
+    end
   end
 
   @impl true
@@ -1015,6 +1022,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
                  old_instance_id,
                  entry.subscription_key
                ) do
+          mark_withdrawn_release(state, old_provider_id, old_instance_id, entry.subscription_key)
+
           InstanceSubscriptionRegistry.unregister_consumer(
             old_instance_id,
             entry.subscription_key
@@ -1448,6 +1457,29 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   def handle_info(_, state), do: {:noreply, state}
 
+  defp mark_withdrawn_release(state, provider, instance, key) do
+    if Lasso.Providers.Catalog.lookup_instance_id(state.profile, state.chain_id, provider) !=
+         instance do
+      attachment = {state.profile, state.chain_id, provider, instance}
+
+      GenServer.cast(
+        InstanceSubscriptionManager.via(instance),
+        {:mark_retirement, attachment, [key]}
+      )
+    end
+  end
+
+  defp mark_retirement(instance, attachment, keys, deadline) do
+    GenServer.call(
+      InstanceSubscriptionManager.via(instance),
+      {:mark_retirement, attachment, keys},
+      max(deadline - System.monotonic_time(:millisecond), 0)
+    )
+  catch
+    :exit, {:noproc, _} -> :ok
+    :exit, _ -> {:error, :timeout}
+  end
+
   defp notify_detached(state) do
     waiters =
       Map.reject(state.retirement_waiters, fn {token, {pid, provider, instance}} ->
@@ -1802,6 +1834,15 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   defp release_entry_upstreams(state, pool_key, entry) do
     if map_size(state.retirement_waiters) > 0, do: send(self(), :attachment_released)
+
+    if entry.primary_provider_id && entry.instance_id do
+      mark_withdrawn_release(
+        state,
+        entry.primary_provider_id,
+        entry.instance_id,
+        entry.subscription_key
+      )
+    end
 
     entry_instances(entry)
     |> Enum.reject(&is_nil/1)

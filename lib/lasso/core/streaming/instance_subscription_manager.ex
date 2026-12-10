@@ -43,7 +43,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :instance_id,
     :chain_id,
     active_subscriptions: %{},
-    retiring: MapSet.new(),
+    retiring: %{},
+    retirements: %{},
+    retirement_waiters: %{},
     upstream_index: %{},
     connection_state: nil,
     new_heads_staleness_threshold_ms: nil,
@@ -142,27 +144,27 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   @impl true
-  def handle_call({:retire_subscription, sub_key, deadline}, from, state) do
-    info = state.active_subscriptions[sub_key]
+  def handle_call({:mark_retirement, attachment, keys}, _from, state) do
+    {:reply, :ok, mark_retirement(state, attachment, keys)}
+  end
 
-    cond do
-      is_nil(info) or InstanceSubscriptionRegistry.has_consumers?(state.instance_id, sub_key) ->
-        {:reply, :ok, state}
+  def handle_call({:await_retirement, attachment, deadline}, from, state) do
+    subscriptions = Map.get(state.retirements, attachment, [])
+    state = put_in(state.retirement_waiters[attachment], from)
 
-      MapSet.member?(state.retiring, sub_key) ->
-        {:reply, {:error, :subscription_retiring}, state}
+    state =
+      Enum.reduce(subscriptions, state, fn {key, upstream_id} = subscription, acc ->
+        active? = match?(%{upstream_id: ^upstream_id}, acc.active_subscriptions[key])
 
-      true ->
-        teardown_upstream_subscription(
-          state.instance_id,
-          sub_key,
-          info.upstream_id,
-          deadline,
-          {self(), from, info}
-        )
+        if Map.has_key?(acc.retiring, subscription) or
+             (active? and not InstanceSubscriptionRegistry.has_consumers?(state.instance_id, key)) do
+          start_teardown(acc, subscription, deadline)
+        else
+          update_in(acc.retirements[attachment], &List.delete(&1, subscription))
+        end
+      end)
 
-        {:noreply, %{state | retiring: MapSet.put(state.retiring, sub_key)}}
-    end
+    {:noreply, notify_retired(state)}
   end
 
   @impl true
@@ -191,14 +193,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   defp handle_subscription_call(state, sub_key, timeout_ms) do
-    if MapSet.member?(state.retiring, sub_key) do
-      {:reply, {:error, :subscription_retiring}, state}
-    else
-      handle_connected_subscription(state, sub_key, timeout_ms)
-    end
-  end
-
-  defp handle_connected_subscription(state, sub_key, timeout_ms) do
     case state.connection_state do
       nil ->
         {:reply, {:error, :connection_unknown}, state}
@@ -220,6 +214,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       _ -> {:noreply, state}
     end
   end
+
+  def handle_cast({:mark_retirement, attachment, keys}, state),
+    do: {:noreply, mark_retirement(state, attachment, keys)}
 
   def handle_cast({:check_teardown, sub_key}, state) do
     case Map.get(state.active_subscriptions, sub_key) do
@@ -307,54 +304,36 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:noreply, state}
   end
 
-  def handle_info({:subscription_teardown, from, sub_key, info, result}, state) do
-    state = %{state | retiring: MapSet.delete(state.retiring, sub_key)}
+  def handle_info({:subscription_teardown, subscription, ref, result}, state) do
+    case state.retiring[subscription] do
+      ^ref ->
+        {:noreply, state |> complete_teardown(subscription, result) |> notify_retired()}
 
-    state =
-      if result == :ok and
-           match?(
-             %{upstream_id: id} when id == info.upstream_id,
-             state.active_subscriptions[sub_key]
-           ) do
-        if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
-        emit_telemetry(:subscription_destroyed, state, sub_key)
-
-        %{
-          state
-          | active_subscriptions: Map.delete(state.active_subscriptions, sub_key),
-            upstream_index: Map.delete(state.upstream_index, info.upstream_id)
-        }
-      else
-        state
-      end
-
-    GenServer.reply(from, result)
-    {:noreply, state}
+      _ ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(:cleanup_check, state) do
     now = System.monotonic_time(:millisecond)
 
-    {to_teardown, to_keep} =
-      Enum.split_with(state.active_subscriptions, fn {key, sub_info} ->
-        sub_info.marked_for_teardown_at != nil and
-          now - sub_info.marked_for_teardown_at >= @teardown_grace_period_ms and
-          not MapSet.member?(state.retiring, key)
-      end)
+    expired =
+      for {key, info} <- state.active_subscriptions,
+          info.marked_for_teardown_at != nil,
+          now - info.marked_for_teardown_at >= @teardown_grace_period_ms,
+          do: {key, info.upstream_id}
 
-    new_upstream_index =
-      Enum.reduce(to_teardown, state.upstream_index, fn {sub_key, sub_info}, acc ->
-        if sub_info.staleness_timer_ref, do: Process.cancel_timer(sub_info.staleness_timer_ref)
+    state =
+      Enum.reduce(
+        expired ++ Map.keys(state.retiring),
+        state,
+        &start_teardown(&2, &1, now + 5_000)
+      )
 
-        teardown_upstream_subscription(state.instance_id, sub_key, sub_info.upstream_id)
-        emit_telemetry(:subscription_destroyed, state, sub_key)
-        Map.delete(acc, sub_info.upstream_id)
-      end)
-
-    new_connection_state =
+    connection =
       case state.connection_state do
-        %{status: :disconnected, disconnected_at: disconnected_at}
-        when now - disconnected_at >= @stale_connection_cleanup_ms ->
+        %{status: :disconnected, disconnected_at: at}
+        when now - at >= @stale_connection_cleanup_ms ->
           nil
 
         other ->
@@ -362,14 +341,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       end
 
     Process.send_after(self(), :cleanup_check, @cleanup_interval_ms)
-
-    {:noreply,
-     %{
-       state
-       | active_subscriptions: Map.new(to_keep),
-         upstream_index: new_upstream_index,
-         connection_state: new_connection_state
-     }}
+    {:noreply, %{state | connection_state: connection}}
   end
 
   # Connection established - track state and invalidate stale subscriptions
@@ -475,8 +447,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
           {:instance_subscription_invalidated, state.instance_id, sub_key, :ingress_refused}
         )
 
-        teardown_upstream_subscription(state.instance_id, sub_key, upstream_id)
-        remove_subscription(state, sub_key, upstream_id)
+        start_teardown(state, {sub_key, upstream_id})
     end
   end
 
@@ -487,7 +458,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       disconnected_at: System.monotonic_time(:millisecond)
     }
 
-    state = %{state | connection_state: conn_state}
+    state =
+      notify_retired(%{state | connection_state: conn_state, retiring: %{}, retirements: %{}})
 
     affected = Map.to_list(state.active_subscriptions)
 
@@ -635,32 +607,90 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   defp subscription_params({:newHeads}), do: ["newHeads"]
   defp subscription_params({:logs, filter}), do: ["logs", filter]
 
-  defp teardown_upstream_subscription(
-         instance,
-         sub_key,
-         upstream_id,
-         deadline \\ System.monotonic_time(:millisecond) + 5_000,
-         reply \\ nil
+  defp mark_retirement(state, attachment, keys) do
+    subscriptions =
+      for key <- keys, info = state.active_subscriptions[key], do: {key, info.upstream_id}
+
+    update_in(
+      state.retirements,
+      &Map.update(&1, attachment, subscriptions, fn old ->
+        Enum.uniq(old ++ subscriptions)
+      end)
+    )
+  end
+
+  defp start_teardown(
+         state,
+         {key, upstream_id} = subscription,
+         deadline \\ System.monotonic_time(:millisecond) + 5_000
        ) do
-    Task.start(fn ->
-      result =
-        case deadline - System.monotonic_time(:millisecond) do
-          remaining when remaining > 0 -> unsubscribe_upstream(instance, upstream_id, remaining)
-          _ -> {:error, :timeout}
+    case Map.fetch(state.retiring, subscription) do
+      {:ok, ref} when is_reference(ref) ->
+        state
+
+      pending ->
+        ref = make_ref()
+        manager = self()
+        instance = state.instance_id
+
+        Task.start(fn ->
+          result =
+            case deadline - System.monotonic_time(:millisecond) do
+              remaining when remaining > 0 ->
+                unsubscribe_upstream(instance, upstream_id, remaining)
+
+              _ ->
+                {:error, :timeout}
+            end
+
+          send(manager, {:subscription_teardown, subscription, ref, result})
+        end)
+
+        state =
+          if pending == :error, do: remove_subscription(state, key, upstream_id), else: state
+
+        put_in(state.retiring[subscription], ref)
+    end
+  end
+
+  defp complete_teardown(state, {key, _} = subscription, :ok) do
+    emit_telemetry(:subscription_destroyed, state, key)
+
+    retirements =
+      Map.new(state.retirements, fn {attachment, keys} ->
+        {attachment, List.delete(keys, subscription)}
+      end)
+
+    %{state | retiring: Map.delete(state.retiring, subscription), retirements: retirements}
+  end
+
+  defp complete_teardown(state, subscription, error) do
+    waiters =
+      Map.reject(state.retirement_waiters, fn {attachment, from} ->
+        if subscription in Map.get(state.retirements, attachment, []) do
+          GenServer.reply(from, error)
+          true
+        else
+          false
         end
+      end)
 
-      if result == :ok do
-        Logger.info("Tore down upstream subscription",
-          instance_id: instance,
-          sub_key: inspect(sub_key),
-          upstream_id: upstream_id
-        )
-      end
+    %{put_in(state.retiring[subscription], nil) | retirement_waiters: waiters}
+  end
 
-      with {manager, from, info} <- reply do
-        send(manager, {:subscription_teardown, from, sub_key, info, result})
-      end
-    end)
+  defp notify_retired(state) do
+    {done, pending} = Enum.split_with(state.retirements, fn {_, keys} -> keys == [] end)
+    empty = Map.keys(state.retirement_waiters) -- Map.keys(state.retirements)
+
+    waiters =
+      Enum.reduce(empty ++ Enum.map(done, &elem(&1, 0)), state.retirement_waiters, fn attachment,
+                                                                                      waiters ->
+        {from, waiters} = Map.pop(waiters, attachment)
+        if from, do: GenServer.reply(from, :ok)
+        waiters
+      end)
+
+    %{state | retirements: Map.new(pending), retirement_waiters: waiters}
   end
 
   defp unsubscribe_upstream(instance, upstream_id, timeout) do
@@ -784,22 +814,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     # Fan out Subscription.Stale to all profiles referencing this instance
     broadcast_stale_to_profiles(state, sub_key, stale_duration_ms)
 
-    if sub_info.staleness_timer_ref do
-      Process.cancel_timer(sub_info.staleness_timer_ref)
-    end
-
-    teardown_upstream_subscription(state.instance_id, sub_key, sub_info.upstream_id)
-
     InstanceSubscriptionRegistry.dispatch(
       state.instance_id,
       sub_key,
       {:instance_subscription_invalidated, state.instance_id, sub_key, :subscription_stale}
     )
 
-    new_subs = Map.delete(state.active_subscriptions, sub_key)
-    new_index = Map.delete(state.upstream_index, sub_info.upstream_id)
-
-    {:noreply, %{state | active_subscriptions: new_subs, upstream_index: new_index}}
+    {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
   end
 
   defp semantically_live_event?(state, {:newHeads}, payload) when is_map(payload) do

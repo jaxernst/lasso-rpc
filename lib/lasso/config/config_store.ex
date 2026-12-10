@@ -83,14 +83,11 @@ defmodule Lasso.Config.ConfigStore do
   @spec get_provider_with_route_generation(profile_id(), pos_integer(), String.t()) ::
           {:ok, Provider.t(), non_neg_integer()} | {:error, :not_found}
   def get_provider_with_route_generation(profile_id, chain_id, provider_id) do
-    rows =
-      :ets.select(table(), [
-        {{{:profile, profile_id, :chains}, :"$1"}, [], [{{:chains, :"$1"}}]},
-        {{{:route_generation}, :"$1"}, [], [{{:generation, :"$1"}}]}
-      ])
+    key = {:profile, profile_id, :chains}
 
-    with {:chains, chains} <- List.keyfind(rows, :chains, 0),
-         {:generation, generation} <- List.keyfind(rows, :generation, 0),
+    with %{config_table: table, generation: generation} <-
+           :persistent_term.get(@persistent_term_key, nil),
+         [{^key, chains}] <- :ets.lookup(table, key),
          %{providers: providers} <- Map.get(chains, chain_id),
          %Provider{} = provider <- Enum.find(providers, &(&1.id == provider_id)) do
       {:ok, provider, generation}
@@ -445,22 +442,16 @@ defmodule Lasso.Config.ConfigStore do
   @doc """
   Registers a provider configuration in-memory for a `profile_id` (runtime only).
   """
-  @spec register_provider_runtime(profile_id(), pos_integer(), map()) :: :ok | {:error, term()}
+  @spec register_provider_runtime(profile_id(), pos_integer() | String.t(), map()) ::
+          :ok | {:error, term()}
   def register_provider_runtime(profile_id, chain_id, provider_attrs)
-      when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
+      when is_binary(profile_id) and
+             ((is_integer(chain_id) and chain_id > 0) or is_binary(chain_id)) do
     GenServer.call(
       __MODULE__,
       {:register_provider_runtime, profile_id, chain_id, provider_attrs},
       :infinity
     )
-  end
-
-  def register_provider_runtime(profile_id, legacy_alias, provider_attrs)
-      when is_binary(profile_id) and is_binary(legacy_alias) do
-    case lookup_chain_id_in_profile(profile_id, legacy_alias) do
-      {:ok, chain_id} -> register_provider_runtime(profile_id, chain_id, provider_attrs)
-      :not_found -> {:error, :chain_not_found}
-    end
   end
 
   @doc "Publishes a validated replacement only if the provider still matches the expected row."
@@ -481,23 +472,16 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   @doc "Unregisters a provider from in-memory configuration (runtime only)."
-  @spec unregister_provider_runtime(profile_id(), pos_integer(), String.t()) ::
+  @spec unregister_provider_runtime(profile_id(), pos_integer() | String.t(), String.t()) ::
           :ok | {:error, term()}
   def unregister_provider_runtime(profile_id, chain_id, provider_id)
-      when is_binary(profile_id) and is_integer(chain_id) and is_binary(provider_id) do
+      when is_binary(profile_id) and (is_integer(chain_id) or is_binary(chain_id)) and
+             is_binary(provider_id) do
     GenServer.call(
       __MODULE__,
       {:unregister_provider_runtime, profile_id, chain_id, provider_id},
       :infinity
     )
-  end
-
-  def unregister_provider_runtime(profile_id, legacy_alias, provider_id)
-      when is_binary(profile_id) and is_binary(legacy_alias) and is_binary(provider_id) do
-    case lookup_chain_id_in_profile(profile_id, legacy_alias) do
-      {:ok, chain_id} -> unregister_provider_runtime(profile_id, chain_id, provider_id)
-      :not_found -> {:error, :chain_not_found}
-    end
   end
 
   @doc """
@@ -588,12 +572,7 @@ defmodule Lasso.Config.ConfigStore do
 
   @doc false
   @spec published_fleet() :: Fleet.t() | nil
-  def published_fleet do
-    case safe_lookup({:fleet}) do
-      [{_, fleet}] -> fleet
-      [] -> nil
-    end
-  end
+  def published_fleet, do: (:persistent_term.get(@persistent_term_key, nil) || %{})[:fleet]
 
   defp safe_lookup(key) do
     :ets.lookup(table(), key)

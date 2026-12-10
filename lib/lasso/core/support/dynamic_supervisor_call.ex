@@ -31,6 +31,16 @@ defmodule Lasso.Core.Support.DynamicSupervisorCall do
     bounded_call(fn -> DynamicSupervisor.start_child(supervisor, child_spec) end)
   end
 
+  @spec child_current?(Supervisor.supervisor(), pid()) :: boolean()
+  def child_current?(supervisor, child) do
+    with pid when is_pid(pid) <- GenServer.whereis(supervisor),
+         {:links, links} <- Process.info(child, :links) do
+      pid in links
+    else
+      _ -> false
+    end
+  end
+
   @spec terminate_child(supervisor(), pid(), timeout()) :: :ok | {:error, term()}
   def terminate_child(supervisor, pid, timeout \\ @call_timeout_ms) when is_pid(pid) do
     bounded_call(fn -> DynamicSupervisor.terminate_child(supervisor, pid) end, timeout)

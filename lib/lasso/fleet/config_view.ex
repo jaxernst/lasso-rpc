@@ -3,14 +3,26 @@ defmodule Lasso.Fleet.ConfigView do
 
   alias Lasso.Config.ProfileMeta
 
-  @spec populate(:ets.tid(), Lasso.Fleet.t(), non_neg_integer()) :: :ok
-  def populate(table, fleet, generation) do
-    Enum.each(fleet.documents, fn spec ->
+  @spec populate(:ets.tid(), Lasso.Fleet.t()) :: :ok
+  def populate(table, fleet) do
+    for spec <- fleet.documents do
       store_profile(spec, Map.fetch!(fleet.profiles, spec.profile_id), table)
-    end)
+    end
 
-    :ets.insert(table, [{{:route_generation}, generation}, {{:fleet}, fleet}])
-    build_indices(fleet.documents, table)
+    chain_profiles =
+      for %{profile_id: profile} <- fleet.documents,
+          id <- Map.keys(fleet.profiles[profile]),
+          do: {id, profile}
+
+    indices = Enum.group_by(chain_profiles, &elem(&1, 0), &elem(&1, 1))
+
+    :ets.insert(table, [
+      {{:profile_list}, Enum.map(fleet.documents, & &1.profile_id)},
+      {{:all_chain_ids}, Map.keys(indices)}
+      | Enum.map(indices, fn {chain, profiles} -> {{:chain_profiles, chain}, profiles} end)
+    ])
+
+    :ok
   end
 
   defp store_profile(spec, integer_chains, t) do
@@ -25,43 +37,10 @@ defmodule Lasso.Fleet.ConfigView do
       unlisted: Map.get(spec, :unlisted, false)
     }
 
-    # The three rows for one profile are inserted as a single :ets.insert/2
-    # call with a list — :ets.insert/2 is atomic on a :set table, so a
-    # concurrent reader cannot observe meta+chains without the resolution
-    # index entry (the partial-snapshot case the redesign forbids).
-    # Resolution index lives in the same table as the profile data so an
-    # atomic-swap reload (populate_ets) never exposes one without the other.
     :ets.insert(t, [
       {{:profile, spec.profile_id, :meta}, meta},
       {{:profile, spec.profile_id, :chains}, integer_chains},
       {{:resolve, spec.scope, spec.slug}, spec.profile_id}
     ])
-  end
-
-  defp build_indices(profile_specs, t) do
-    profile_ids = Enum.map(profile_specs, & &1.profile_id)
-    :ets.insert(t, {{:profile_list}, profile_ids})
-
-    # Chains are already integer-keyed after store_profile converts them.
-    # Read back the integer-keyed chains from ETS to build the indices.
-    chain_profiles_map =
-      profile_ids
-      |> Enum.flat_map(fn profile_id ->
-        case :ets.lookup(t, {:profile, profile_id, :chains}) do
-          [{{:profile, ^profile_id, :chains}, chains}] ->
-            Enum.map(Map.keys(chains), fn chain_id -> {chain_id, profile_id} end)
-
-          _ ->
-            []
-        end
-      end)
-      |> Enum.group_by(fn {chain_id, _} -> chain_id end, fn {_, pid} -> pid end)
-
-    all_chain_ids = Map.keys(chain_profiles_map)
-    :ets.insert(t, {{:all_chain_ids}, all_chain_ids})
-
-    Enum.each(chain_profiles_map, fn {chain_id, pids} ->
-      :ets.insert(t, {{:chain_profiles, chain_id}, pids})
-    end)
   end
 end

@@ -173,7 +173,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
 
     cleanup_key = {"public", chain_id, provider_id, instance_id}
 
-    assert [{^cleanup_key, {^old_generation, []}}] =
+    assert [{^cleanup_key, ^old_generation}] =
              :ets.lookup(:lasso_runtime_provider_cleanup, cleanup_key)
 
     assert Catalog.lookup_instance_id("public", chain_id, provider_id) == nil

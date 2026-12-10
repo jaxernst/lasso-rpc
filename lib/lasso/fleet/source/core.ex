@@ -132,38 +132,36 @@ defmodule Lasso.Fleet.Source.Core do
         _from,
         state
       ) do
-    with {:ok, chain_config} <- get_chain(profile_id, chain_id),
-         index = length(chain_config.providers) + 1,
-         :ok <-
-           FileSchema.validate_provider_shape(
-             provider_attrs,
-             profile_id,
-             chain_id,
-             index
-           ),
-         {:ok, provider_config} <- normalize_provider_config(provider_attrs),
-         :ok <- validate_provider_not_exists(chain_config, provider_config.id),
-         updated_chain <- add_provider_to_chain(chain_config, provider_config),
-         :ok <- ChainConfig.validate_no_unresolved_placeholders(updated_chain),
-         :ok <-
-           FileSchema.validate_provider(
-             provider_config,
-             profile_id,
-             chain_id,
-             index
-           ) do
-      result = publish_and_notify(put_runtime_chain(profile_id, chain_id, updated_chain))
+    reply =
+      publish_edit(fn documents ->
+        with {:ok, %{chain_id: resolved_chain} = chain_config} <- get_chain(profile_id, chain_id),
+             index = length(chain_config.providers) + 1,
+             :ok <-
+               FileSchema.validate_provider_shape(
+                 provider_attrs,
+                 profile_id,
+                 resolved_chain,
+                 index
+               ),
+             {:ok, provider_config} <- normalize_provider_config(provider_attrs),
+             :ok <- validate_provider_not_exists(chain_config, provider_config.id),
+             updated_chain <- add_provider_to_chain(chain_config, provider_config),
+             :ok <- ChainConfig.validate_no_unresolved_placeholders(updated_chain),
+             :ok <-
+               FileSchema.validate_provider(
+                 provider_config,
+                 profile_id,
+                 resolved_chain,
+                 index
+               ) do
+          {:ok, put_runtime_chain(documents, profile_id, resolved_chain, updated_chain), nil}
+        else
+          {:error, :not_found} -> {:error, :chain_not_found}
+          error -> error
+        end
+      end)
 
-      Logger.debug(
-        "Registered provider #{provider_config.id} for chain #{chain_id} in profile #{profile_id} (runtime)"
-      )
-
-      {:reply, result, mark_runtime_dirty(state, profile_id, result)}
-    else
-      {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
-      {:error, :already_exists} -> {:reply, {:error, :already_exists}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
+    {:reply, reply, mark_runtime_dirty(state, profile_id, reply)}
   end
 
   @impl true
@@ -173,21 +171,23 @@ defmodule Lasso.Fleet.Source.Core do
         state
       ) do
     reply =
-      with {:ok, chain} <- get_chain(profile, chain_id),
-           true <- Enum.find(chain.providers, &(&1.id == id)) == expected do
-        updated = %{
-          chain
-          | providers:
-              Enum.map(chain.providers, fn existing ->
-                if existing.id == id, do: provider, else: existing
-              end)
-        }
+      publish_edit(fn documents ->
+        with {:ok, chain} <- get_chain(profile, chain_id),
+             true <- Enum.find(chain.providers, &(&1.id == id)) == expected do
+          updated = %{
+            chain
+            | providers:
+                Enum.map(chain.providers, fn existing ->
+                  if existing.id == id, do: provider, else: existing
+                end)
+          }
 
-        publish_and_notify(put_runtime_chain(profile, chain_id, updated))
-      else
-        false -> {:error, :provider_changed}
-        error -> error
-      end
+          {:ok, put_runtime_chain(documents, profile, chain_id, updated), nil}
+        else
+          false -> {:error, :provider_changed}
+          error -> error
+        end
+      end)
 
     {:reply, reply, mark_runtime_dirty(state, profile, reply)}
   end
@@ -198,15 +198,22 @@ defmodule Lasso.Fleet.Source.Core do
         _from,
         state
       ) do
-    with {:ok, chain_config} <- get_chain(profile_id, chain_id),
-         {:ok, updated_chain} <- remove_provider_from_chain(chain_config, provider_id) do
-      documents = put_runtime_chain(profile_id, chain_id, updated_chain)
-      result = publish_documents(documents, :committed)
-      {:reply, result, mark_runtime_dirty(state, profile_id, result)}
-    else
-      {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
+    reply =
+      publish_edit(
+        fn documents ->
+          with {:ok, %{chain_id: resolved_chain} = chain_config} <-
+                 get_chain(profile_id, chain_id),
+               {:ok, updated_chain} <- remove_provider_from_chain(chain_config, provider_id) do
+            {:ok, put_runtime_chain(documents, profile_id, resolved_chain, updated_chain), nil}
+          else
+            {:error, :not_found} -> {:error, :chain_not_found}
+            error -> error
+          end
+        end,
+        false
+      )
+
+    {:reply, reply, mark_runtime_dirty(state, profile_id, reply)}
   end
 
   @impl true
@@ -379,16 +386,18 @@ defmodule Lasso.Fleet.Source.Core do
   defp normalize_failure(reason), do: inspect(reason)
 
   defp do_ensure_profiles(specs) do
-    changed = Enum.reject(specs, &profile_content_published?/1)
-    {accepted, failures} = accepted_profile_changes(changed)
+    result =
+      Publisher.mutate(fn documents ->
+        changed = Enum.reject(specs, &profile_content_published?/1)
+        {accepted, failures} = accepted_profile_changes(changed, documents)
+        {:ok, merge_documents(documents, accepted), {failures, accepted != []}}
+      end)
 
-    # Once the config/catalog commit succeeds, runtime reconciliation is
-    # background convergence. Verify global infrastructure and each profile's
-    # workers below instead of letting one post-commit failure gate the census.
-    runtime_specs = Enum.reject(specs, &Map.has_key?(failures, &1.profile_id))
-
-    with :ok <- census_publication_result(publish_changed_profiles(accepted)),
+    with {publication, {failures, changed?}} when is_map(failures) <- result,
+         :ok <- census_publication_result(publication),
+         runtime_specs = Enum.reject(specs, &Map.has_key?(failures, &1.profile_id)),
          {:ok, runtime_failures} <- Publisher.verify_profile_runtime(runtime_specs) do
+      if publication == :ok and changed?, do: notify_inject()
       failures = Map.merge(failures, runtime_failures)
 
       if map_size(failures) == 0,
@@ -405,9 +414,9 @@ defmodule Lasso.Fleet.Source.Core do
   defp census_publication_result({:error, {:runtime_reconcile_pending, _}}), do: :ok
   defp census_publication_result(error), do: error
 
-  defp accepted_profile_changes([]), do: {[], %{}}
+  defp accepted_profile_changes([], _), do: {[], %{}}
 
-  defp accepted_profile_changes(specs) do
+  defp accepted_profile_changes(specs, documents) do
     # Structural failures never trigger a full catalog validation for each
     # valid neighbour. Only shared catalog invariants need isolation.
     {valid, structural_failures} =
@@ -420,7 +429,7 @@ defmodule Lasso.Fleet.Source.Core do
 
     valid = Enum.reverse(valid)
 
-    validation = if valid == [], do: :ok, else: validate_profile_batch(valid)
+    validation = if valid == [], do: :ok, else: validate_profile_batch(documents, valid)
 
     case validation do
       :ok ->
@@ -428,7 +437,7 @@ defmodule Lasso.Fleet.Source.Core do
 
       {:error, _} ->
         Enum.reduce(valid, {[], structural_failures}, fn spec, {accepted, failures} ->
-          case validate_profile_batch(accepted ++ [spec]) do
+          case validate_profile_batch(documents, accepted ++ [spec]) do
             :ok ->
               {accepted ++ [spec], failures}
 
@@ -440,54 +449,39 @@ defmodule Lasso.Fleet.Source.Core do
     end
   end
 
-  defp publish_changed_profiles([]), do: :ok
+  defp publish_edit(edit, notify? \\ true) do
+    case Publisher.mutate(edit) do
+      {:ok, nil} ->
+        if notify?, do: notify_inject()
+        :ok
 
-  defp publish_changed_profiles(specs), do: publish_and_notify(merge_documents(specs))
+      {error, nil} ->
+        error
 
-  defp publish_and_notify(documents) do
-    result = publish_documents(documents, :committed)
-    if result == :ok, do: notify_inject()
-    result
-  end
-
-  defp do_inject_profile(profile_spec) do
-    validate_and_publish_profile(profile_spec)
-  end
-
-  defp do_update_profile(profile_spec) do
-    case get_profile(profile_spec.profile_id) do
-      {:error, :not_found} -> {:error, :profile_not_found}
-      {:ok, _meta} -> validate_and_publish_profile(profile_spec)
+      error ->
+        error
     end
   end
 
-  defp validate_and_publish_profile(profile_spec) do
-    publish_changed_profiles([profile_spec])
-  catch
-    kind, reason -> {:error, {:profile_publication_failed, {kind, normalize_failure(reason)}}}
+  defp do_inject_profile(spec) do
+    publish_edit(fn documents -> {:ok, merge_documents(documents, [spec]), nil} end)
+  end
+
+  defp do_update_profile(spec) do
+    publish_edit(fn documents ->
+      if Enum.any?(documents, &(&1.profile_id == spec.profile_id)),
+        do: {:ok, merge_documents(documents, [spec]), nil},
+        else: {:error, :profile_not_found}
+    end)
   end
 
   defp do_remove_profile(profile_id) do
-    case get_profile(profile_id) do
-      {:error, :not_found} ->
-        {:error, :profile_not_found}
-
-      {:ok, meta} ->
-        Logger.info(
-          "Removing profile from ConfigStore",
-          Lasso.Logging.profile_metadata(meta)
-        )
-
-        documents = Enum.reject(snapshot_profile_specs(), &(&1.profile_id == profile_id))
-
-        publish_and_notify(documents)
-    end
-  rescue
-    e ->
-      Logger.error("Failed to remove profile: #{inspect(e)}")
-      {:error, e}
-  catch
-    kind, reason -> {:error, {:profile_publication_failed, {kind, normalize_failure(reason)}}}
+    publish_edit(fn documents ->
+      case Enum.split_with(documents, &(&1.profile_id == profile_id)) do
+        {[], _} -> {:error, :profile_not_found}
+        {_, remaining} -> {:ok, remaining, nil}
+      end
+    end)
   end
 
   # Schedule eager-load retry and spread retries across nodes with jitter.
@@ -506,67 +500,61 @@ defmodule Lasso.Fleet.Source.Core do
   # Apply a completed retry as deltas. Snapshot bounds removals so runtime
   # updates made while the backend read was running are preserved.
   defp apply_retry_deltas(loaded_specs, spawn_snapshot, runtime_dirty_profiles) do
-    spawn_snapshot = spawn_snapshot || %{}
-    spawn_ids = MapSet.new(Map.keys(spawn_snapshot))
-    loaded_by_id = Map.new(loaded_specs, &{&1.profile_id, &1})
-    loaded_ids = MapSet.new(Map.keys(loaded_by_id))
+    publish_edit(fn documents ->
+      spawn_snapshot = spawn_snapshot || %{}
+      spawn_ids = MapSet.new(Map.keys(spawn_snapshot))
+      loaded_by_id = Map.new(loaded_specs, &{&1.profile_id, &1})
+      loaded_ids = MapSet.new(Map.keys(loaded_by_id))
 
-    current_ids = current_file_profile_ids()
-    current_fingerprints = current_profile_fingerprints()
+      current_ids = MapSet.new(documents, & &1.profile_id)
+      current_fingerprints = fingerprints(documents)
 
-    to_remove =
-      spawn_ids
-      |> MapSet.intersection(current_ids)
-      |> MapSet.difference(loaded_ids)
-      |> Enum.filter(fn profile_id ->
-        not MapSet.member?(runtime_dirty_profiles, profile_id) and
-          Map.get(current_fingerprints, profile_id) == Map.get(spawn_snapshot, profile_id)
-      end)
+      to_remove =
+        spawn_ids
+        |> MapSet.intersection(current_ids)
+        |> MapSet.difference(loaded_ids)
+        |> Enum.filter(fn profile_id ->
+          not MapSet.member?(runtime_dirty_profiles, profile_id) and
+            Map.get(current_fingerprints, profile_id) == Map.get(spawn_snapshot, profile_id)
+        end)
 
-    changed =
-      Enum.filter(loaded_specs, fn spec ->
-        not MapSet.member?(runtime_dirty_profiles, spec.profile_id) and
-          (not MapSet.member?(current_ids, spec.profile_id) or
-             Map.get(current_fingerprints, spec.profile_id) ==
-               Map.get(spawn_snapshot, spec.profile_id)) and
-          not profile_content_published?(spec)
-      end)
+      changed =
+        Enum.filter(loaded_specs, fn spec ->
+          not MapSet.member?(runtime_dirty_profiles, spec.profile_id) and
+            (not MapSet.member?(current_ids, spec.profile_id) or
+               Map.get(current_fingerprints, spec.profile_id) ==
+                 Map.get(spawn_snapshot, spec.profile_id)) and
+            not profile_content_published?(spec)
+        end)
 
-    {accepted, failures} = accepted_profile_changes(changed)
-    changed_ids = Enum.map(accepted, & &1.profile_id) ++ to_remove
+      {accepted, failures} = accepted_profile_changes(changed, documents)
+      changed_ids = Enum.map(accepted, & &1.profile_id) ++ to_remove
 
-    if changed_ids != [] do
-      replacements = Map.new(accepted, &{&1.profile_id, &1})
+      if changed_ids != [] do
+        replacements = Map.new(accepted, &{&1.profile_id, &1})
 
-      specs =
-        snapshot_profile_specs()
-        |> Enum.reject(&(&1.profile_id in to_remove or Map.has_key?(replacements, &1.profile_id)))
-        |> Kernel.++(accepted)
+        specs =
+          documents
+          |> Enum.reject(
+            &(&1.profile_id in to_remove or Map.has_key?(replacements, &1.profile_id))
+          )
+          |> Kernel.++(accepted)
 
-      publish_and_notify(specs)
-    else
-      if map_size(failures) == 0,
-        do: :ok,
-        else: {:error, {:profile_publication_failed, failures}}
-    end
+        {:ok, specs, nil}
+      else
+        if map_size(failures) == 0,
+          do: {:ok, documents, nil},
+          else: {:error, {:profile_publication_failed, failures}}
+      end
+    end)
   rescue
     error -> {:error, error}
   catch
     kind, reason -> {:error, {:profile_publication_failed, {kind, normalize_failure(reason)}}}
   end
 
-  # Set of file-backed profile IDs currently in ETS.
-  defp current_file_profile_ids, do: list_profiles() |> MapSet.new()
-
-  defp current_profile_fingerprints do
-    case snapshot_profile_specs() do
-      specs when is_list(specs) ->
-        Map.new(specs, fn spec -> {spec.profile_id, :erlang.phash2(spec)} end)
-
-      _ ->
-        %{}
-    end
-  end
+  defp current_profile_fingerprints, do: fingerprints(snapshot_profile_specs())
+  defp fingerprints(specs), do: Map.new(specs, &{&1.profile_id, :erlang.phash2(&1)})
 
   # Resolution order: keyword option -> app env -> default.
   defp retry_opt(opts, _key, app_key, default) when is_binary(opts) do
@@ -644,16 +632,16 @@ defmodule Lasso.Fleet.Source.Core do
     {profile_ids, new_state}
   end
 
-  defp validate_profile_batch(specs) do
-    with {:ok, _fleet} <- build_fleet(merge_documents(specs)), do: :ok
+  defp validate_profile_batch(documents, specs) do
+    with {:ok, _fleet} <- build_fleet(merge_documents(documents, specs)), do: :ok
   end
 
   defp validate_profile_spec(spec),
     do: Fleet.validate_profile_spec(spec, Lasso.BlockPublication.Runtime.configured?())
 
-  defp merge_documents(specs) do
+  defp merge_documents(documents, specs) do
     overrides = MapSet.new(specs, & &1.profile_id)
-    Enum.reject(snapshot_profile_specs(), &MapSet.member?(overrides, &1.profile_id)) ++ specs
+    Enum.reject(documents, &MapSet.member?(overrides, &1.profile_id)) ++ specs
   end
 
   defp safe_backend_load_all(backend_module, backend_state) do
@@ -703,8 +691,8 @@ defmodule Lasso.Fleet.Source.Core do
     end
   end
 
-  defp put_runtime_chain(profile_id, chain_id, chain) do
-    Enum.map(snapshot_profile_specs(), fn
+  defp put_runtime_chain(documents, profile_id, chain_id, chain) do
+    Enum.map(documents, fn
       %{profile_id: ^profile_id} = spec ->
         {name, _} = Enum.find(spec.chains, fn {_, config} -> config.chain_id == chain_id end)
         %{spec | chains: Map.put(spec.chains, name, chain)}

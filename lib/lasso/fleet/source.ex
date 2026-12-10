@@ -5,6 +5,10 @@ defmodule Lasso.Fleet.Source do
   Revisions are strictly increasing per source under Erlang term ordering.
   A successful reply acknowledges publication and retirement. A timeout leaves
   the caller without an acknowledgement and the Publisher may still finish.
+
+  Withdrawal covers the attachment's consumers and any upstream subscription they alone
+  held. A subscription already idle on an instance another profile still uses belongs to
+  that instance for its 60-second grace period before periodic cleanup.
   """
 
   alias Lasso.Fleet.Publisher

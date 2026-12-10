@@ -238,7 +238,7 @@ defmodule Lasso.RPC.TransportRegistry do
     key = {profile, chain_id, provider_id, channel.instance_id}
 
     case :ets.lookup(:lasso_runtime_provider_cleanup, key) do
-      [{^key, {removal_generation, _subscriptions}}] ->
+      [{^key, removal_generation}] ->
         channel.route_generation > removal_generation
 
       [] ->

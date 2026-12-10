@@ -77,19 +77,26 @@ defmodule Lasso.Providers.CatalogTest do
     Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
 
     try do
+      existing = :ets.all()
       {:ok, owner} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
       assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate, _}, 1_000
 
       [unpublished] =
         Enum.filter(:ets.all(), fn table ->
-          :ets.info(table, :owner) == owner and :ets.info(table, :name) == :lasso_provider_catalog
+          table not in existing and
+            :ets.info(table, :owner) == Process.whereis(Lasso.Fleet.Tables) and
+            :ets.info(table, :name) == :lasso_provider_catalog
         end)
 
       :ets.insert(unpublished, {{:routing_plan, "invalid-test-plan", @chain_id}, :invalid})
       Application.put_env(:lasso, :catalog_publication_barrier, original_barrier)
       send(owner, {:catalog_publication_continue, ref, :after_catalog_populate})
       :sys.get_state(owner)
-      assert :ets.info(unpublished, :size) == :undefined
+
+      Lasso.Test.Eventually.assert_eventually(fn ->
+        :ets.info(unpublished, :size) == :undefined
+      end)
+
       assert Catalog.snapshot().table == snapshot.table
       assert Catalog.snapshot().config_table == snapshot.config_table
 

@@ -30,7 +30,7 @@ defmodule Lasso.Fleet.Runtime do
   @pending_cleanup_table :lasso_runtime_provider_cleanup
 
   @type cleanup_key :: {String.t(), pos_integer(), String.t(), String.t()}
-  @type cleanup :: {cleanup_key(), {non_neg_integer(), [term()]}}
+  @type cleanup :: {cleanup_key(), non_neg_integer()}
 
   @spec record_withdrawals(Catalog.snapshot() | nil, Lasso.Fleet.t()) :: [cleanup()]
   def record_withdrawals(previous, fleet) do
@@ -40,7 +40,7 @@ defmodule Lasso.Fleet.Runtime do
       for {{:provider_instance_id, profile, chain, provider} = key, instance} <-
             (previous_fleet && previous_fleet.rows) || %{},
           Map.get(fleet.rows, key) != instance do
-        {{profile, chain, provider, instance}, {previous.generation, []}}
+        {{profile, chain, provider, instance}, previous.generation}
       end
 
     :ets.insert(@pending_cleanup_table, removals)
@@ -205,13 +205,6 @@ defmodule Lasso.Fleet.Runtime do
     if is_pid(GenServer.whereis(name)),
       do: :ok,
       else: DynamicSupervisorCall.start_child(supervisor, spec)
-  end
-
-  @spec repair(Lasso.Fleet.t()) :: :ok | {:error, term()}
-  def repair(fleet) do
-    with {:ok, _} <- Reconciler.prepare_chains(fleet, :all) do
-      reconcile_shared(list_chain_ids(), %{})
-    end
   end
 
   defp reconcile_shared(old_chain_ids, old_instance_chain_ids) do
@@ -387,7 +380,7 @@ defmodule Lasso.Fleet.Runtime do
   @spec close_attachments([cleanup()], integer()) :: {:ok | {:error, term()}, [cleanup()]}
   def close_attachments(records, deadline) do
     {results, closed} =
-      Enum.map_reduce(records, [], fn {{profile, chain, provider, instance}, {generation, _}} =
+      Enum.map_reduce(records, [], fn {{profile, chain, provider, instance}, generation} =
                                         record,
                                       closed ->
         result =
@@ -433,89 +426,60 @@ defmodule Lasso.Fleet.Runtime do
 
   @spec retire_attachments([cleanup()], integer()) :: :ok | {:error, term()}
   def retire_attachments(records, deadline) do
-    withdrawn =
-      for {{profile, chain, provider, instance} = key, _} <- records,
-          Catalog.lookup_instance_id(profile, chain, provider) != instance,
-          do: key
+    results = Enum.map(records, &{&1, retire_attachment(&1, deadline)})
 
-    with :ok <- SendDrain.await(withdrawn, deadline) do
-      records
-      |> Enum.map(&retire_attachment(&1, deadline))
-      |> Enum.find(:ok, &match?({:error, _}, &1))
+    with :ok <- SendDrain.await(records, deadline) do
+      for {record, :ok} <- results, do: :ets.delete_object(@pending_cleanup_table, record)
+      results |> Enum.map(&elem(&1, 1)) |> Enum.find(:ok, &match?({:error, _}, &1))
     end
   end
 
-  defp retire_attachment(
-         {{profile, chain, provider, instance} = key, {generation, _}} = record,
-         deadline
-       ) do
-    result =
-      if Catalog.lookup_instance_id(profile, chain, provider) == instance do
-        :ok
-      else
-        with {:ok, keys} <- detach(record, deadline) do
-          retire_subscriptions(instance, keys, deadline)
-        end
-      end
+  defp retire_attachment({{profile, chain, provider, instance} = key, _}, deadline) do
+    detach_result =
+      if Catalog.lookup_instance_id(profile, chain, provider) == instance,
+        do: :ok,
+        else: detach(key, deadline)
 
-    if result == :ok, do: clear_cleanup(key, generation)
-    result
+    with :ok <- detach_result,
+         {:ok, :ok} <-
+           retirement_call(
+             InstanceSubscriptionManager.via(instance),
+             {:await_retirement, key, deadline},
+             deadline,
+             :ok
+           ) do
+      :ok
+    end
   end
 
-  defp clear_cleanup(key, generation) do
-    :ets.select_delete(@pending_cleanup_table, [{{key, {generation, :_}}, [], [true]}])
-  end
-
-  defp detach({{profile, chain, provider, instance} = key, {generation, remembered}}, deadline) do
+  defp detach({profile, chain, provider, instance}, deadline) do
     case GenServer.whereis(UpstreamSubscriptionPool.via(profile, chain)) do
       nil ->
-        {:ok, remembered}
+        :ok
 
       pool ->
         ref = Process.monitor(pool)
 
         try do
-          with {:ok, keys} <-
+          with {:ok, :ok} <-
                  retirement_call(
                    pool,
-                   {:retire_attachment, provider, instance, ref},
+                   {:retire_attachment, provider, instance, ref, deadline},
                    deadline,
-                   []
-                 ),
-               keys = Enum.uniq(remembered ++ keys),
-               true <- remember_subscriptions(key, generation, remembered, keys) do
+                   :ok
+                 ) do
             receive do
-              {:attachment_detached, ^ref} -> {:ok, keys}
-              {:DOWN, ^ref, :process, ^pool, _} -> {:ok, keys}
+              {:attachment_detached, ^ref} -> :ok
+              {:DOWN, ^ref, :process, ^pool, _} -> :ok
             after
               remaining(deadline) -> {:error, :timeout}
             end
-          else
-            false -> {:error, :retirement_superseded}
-            {:error, _} = error -> error
           end
         after
           send(pool, {:cancel_retirement, ref})
           Process.demonitor(ref, [:flush])
         end
     end
-  end
-
-  defp remember_subscriptions(key, generation, remembered, keys) do
-    record = {key, {generation, remembered}}
-    updated = {key, {generation, keys}}
-    :ets.select_replace(@pending_cleanup_table, [{record, [], [{:const, updated}]}]) == 1
-  end
-
-  defp retire_subscriptions(instance, keys, deadline) do
-    manager = InstanceSubscriptionManager.via(instance)
-
-    Enum.reduce_while(keys, :ok, fn key, :ok ->
-      case retirement_call(manager, {:retire_subscription, key, deadline}, deadline, :ok) do
-        {:ok, :ok} -> {:cont, :ok}
-        {:error, _} = error -> {:halt, error}
-      end
-    end)
   end
 
   defp retirement_call(server, request, deadline, absent) do

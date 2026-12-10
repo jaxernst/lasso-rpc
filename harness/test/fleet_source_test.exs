@@ -6,6 +6,7 @@ defmodule Lasso.Harness.FleetSourceTest do
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
+  @moduletag feature: ["core-routing-13"]
   @method "eth_gasPrice"
 
   test "rejected pushes preserve traffic and a crashing source leaves the fleet serving" do
@@ -64,63 +65,12 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
-  for {owner, supervisor} <- [
-        {ConfigStore, Lasso.Fleet.Source.Supervisor},
-        {Lasso.Providers.Catalog.Owner, Lasso.Fleet.Publisher.Supervisor}
-      ] do
-    test "#{inspect(owner)} restart exhaustion leaves the committed fleet serving" do
-      owner = unquote(owner)
-      supervisor = unquote(supervisor)
-      provider = Fleet.start!(self(), "restart-exhaustion")
-      tenant = Tenant.open!([provider])
-      root = Process.whereis(Lasso.Supervisor)
-      root_monitor = Process.monitor(root)
-      child_spec = :supervisor.get_childspec(root, supervisor)
+  test "source restart exhaustion leaves the committed fleet serving" do
+    assert_control_restarts(ConfigStore, Lasso.Fleet.Source.Supervisor)
+  end
 
-      try do
-        for attempt <- 1..4 do
-          pid = Process.whereis(owner)
-          monitor = Process.monitor(pid)
-          Process.exit(pid, :kill)
-          assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 1_000
-
-          if attempt < 4 do
-            Settle.await("control worker restart", fn ->
-              case Process.whereis(owner) do
-                new when is_pid(new) and new != pid -> {:ok, new}
-                current -> current
-              end
-            end)
-          else
-            Settle.await("control subtree exhausted its restart budget", fn ->
-              if Process.whereis(owner) == nil and Process.whereis(supervisor) == nil,
-                do: {:ok, :stopped},
-                else: :restarting
-            end)
-
-            assert %{active: active} = Supervisor.count_children(root)
-            assert active > 0
-            refute_received {:DOWN, ^root_monitor, :process, ^root, _}
-          end
-
-          assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(tenant, @method)
-          assert Process.whereis(Lasso.Supervisor) == root
-        end
-      after
-        Process.demonitor(root_monitor, [:flush])
-
-        if Process.alive?(root) do
-          with {:ok, spec} <- child_spec, nil <- Process.whereis(supervisor) do
-            assert {:ok, _} = Supervisor.start_child(root, spec)
-          end
-
-          if Process.whereis(ConfigStore) && Process.whereis(Lasso.Providers.Catalog.Owner),
-            do: Tenant.close!(tenant)
-        end
-
-        Fleet.stop(provider)
-      end
-    end
+  test "Publisher restart exhaustion leaves the committed fleet serving" do
+    assert_control_restarts(Lasso.Providers.Catalog.Owner, Lasso.Fleet.Publisher.Supervisor)
   end
 
   test "withdrawal acknowledges after a held HTTP send and an upstream socket are retired" do
@@ -279,6 +229,258 @@ defmodule Lasso.Harness.FleetSourceTest do
       Fleet.stop(old)
       Fleet.stop(replacement)
     end
+  end
+
+  test "a compatibility edit uses the documents after a queued withdrawal" do
+    provider = Fleet.start!(self(), "concurrent-edit")
+    withdrawn = Tenant.open!([provider])
+    other = Tenant.open!([provider])
+    docs = without_profile(withdrawn)
+    ref = make_ref()
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
+
+    try do
+      withdrawal = Task.async(fn -> Source.push({make_ref(), 1, docs}) end)
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, phase, _}, 3_000
+
+      edit =
+        Task.async(fn ->
+          ConfigStore.unregister_provider_runtime(other.profile, 31_337, provider.name)
+        end)
+
+      Settle.await("compatibility edit queued behind withdrawal", fn ->
+        {:messages, messages} = Process.info(publisher, :messages)
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:mutate, _}}, &1)), do: {:ok, :queued}
+      end)
+
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+      send(publisher, {:catalog_publication_continue, ref, phase})
+      assert :ok = Task.await(withdrawal)
+      assert :ok = Task.await(edit)
+      assert %{status: 404} = Rpc.call(withdrawn, @method)
+      assert {:ok, []} = ConfigStore.get_providers(other.profile, 31_337)
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      Tenant.close!(withdrawn)
+      Tenant.close!(other)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "control recovery retains the table owner and restores lost profile chains" do
+    provider = Fleet.start!(self(), "snapshot-recovery")
+    tenant = Tenant.open!([provider])
+    table = ConfigStore.published_table()
+    storage = Process.whereis(Lasso.Fleet.Tables)
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    chains = Process.whereis(Lasso.ProfileChainSupervisor)
+
+    try do
+      assert :ok = :sys.suspend(publisher)
+      Process.exit(chains, :kill)
+
+      Settle.await("profile-chain supervisor restarted", fn ->
+        if Process.whereis(Lasso.ProfileChainSupervisor) not in [nil, chains],
+          do: {:ok, :restarted}
+      end)
+
+      Process.exit(publisher, :kill)
+
+      Settle.await("new Publisher restored committed profile chains", fn ->
+        if Process.whereis(Lasso.Providers.Catalog.Owner) not in [nil, publisher] do
+          case Rpc.call(tenant, @method) do
+            %{status: 200, body: %{"result" => "0x10"}} -> {:ok, :serving}
+            response -> response
+          end
+        end
+      end)
+
+      source = Process.whereis(ConfigStore)
+      Process.exit(source, :kill)
+
+      Settle.await("new source", fn ->
+        if Process.whereis(ConfigStore) not in [nil, source], do: {:ok, :restarted}
+      end)
+
+      assert ConfigStore.published_table() == table
+      assert :ets.info(table, :owner) == storage
+      assert :ets.info(table, :heir) == :none
+      assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(tenant, @method)
+    after
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "withdrawal leaves a previously released subscription in shared instance grace" do
+    provider = Fleet.start!(self(), "idle-shared")
+    options = ws_options([provider])
+    tenant = Tenant.open!([provider], options)
+    survivor = Tenant.open!([provider], options)
+    wire = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      id = subscribe(wire, ["logs", %{}])
+      Rpc.send!(wire, "eth_unsubscribe", [id], 2)
+      ref = wire.reference
+      assert_receive {:rpc_frame, ^ref, {:text, reply}}, 3_000
+      assert %{"result" => true} = Jason.decode!(reply)
+
+      assert :ok = Source.push({make_ref(), 1, without_profile(tenant)})
+      refute Enum.any?(Fleet.drain(provider), &(&1.request["method"] == "eth_unsubscribe"))
+      Rpc.await_upstream_websocket(survivor, provider)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "re-add joins an unsubscribe from a logs transition while its HTTP send is held" do
+    old = Fleet.start!(self(), "logs-old")
+    new = Fleet.start!(self(), "logs-new")
+    tenant = Tenant.open!([old, new], ws_options([old, new]))
+    survivor = Tenant.open!([old], ws_options([old]))
+    wire = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, old)
+      Rpc.await_upstream_websocket(tenant, new)
+      subscribe(wire, ["logs", %{}])
+      old_pid = old.pid
+      assert_receive {:fleet, ^old_pid, %{request: %{"method" => "eth_subscribe"}}}, 3_000
+
+      token = make_ref()
+      Fleet.script(old, @method, [{:hold, token}], {:answer, "0x11"})
+      send_request = Task.async(fn -> Rpc.call(tenant, @method, [], receive_timeout: 12_000) end)
+      assert_receive {:fleet, ^old_pid, %{action: {:hold, ^token}}}, 3_000
+      Fleet.script(old, "eth_unsubscribe", [], {:answer, false})
+
+      original = ConfigStore.published_fleet().documents
+      source = make_ref()
+      docs = update_providers(tenant, fn [_, replacement] -> [replacement] end)
+      withdrawal = Task.async(fn -> Source.push({source, 1, docs}, 7_000) end)
+      assert_receive {:fleet, ^old_pid, %{request: %{"method" => "eth_unsubscribe"}}}, 6_800
+      assert Task.yield(send_request, 0) == nil
+      :ok = Fleet.release(old, token, {:answer, "0x11"})
+      assert %{body: %{"result" => "0x11"}} = Task.await(send_request)
+      assert {:error, :timeout} = Task.await(withdrawal, 8_000)
+
+      readd = Task.async(fn -> Source.push({source, 2, original}) end)
+      assert Task.yield(readd, 200) == nil
+      Fleet.script(old, "eth_unsubscribe", [], {:answer, true})
+      assert :ok = Task.await(readd, 10_000)
+      Rpc.await_upstream_websocket(survivor, old)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(old)
+      Fleet.stop(new)
+    end
+  end
+
+  defp assert_control_restarts(owner, supervisor) do
+    provider = Fleet.start!(self(), "restart-exhaustion")
+    tenant = Tenant.open!([provider])
+    root = Process.whereis(Lasso.Supervisor)
+    root_monitor = Process.monitor(root)
+    signal = Settle.listen([:lasso, :fleet, :configuration_unavailable])
+    previous_subtree = Process.whereis(supervisor)
+
+    try do
+      result =
+        Enum.reduce_while(1..4, :running, fn _, _ ->
+          pid = Process.whereis(owner)
+          monitor = Process.monitor(pid)
+          Process.exit(pid, :kill)
+          assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 1_000
+
+          case Settle.await(
+                 "control worker or subtree exit",
+                 fn ->
+                   case {Process.whereis(supervisor), Process.whereis(owner)} do
+                     {^previous_subtree, new} when is_pid(new) and new != pid ->
+                       {:ok, :worker_restarted}
+
+                     {subtree, _} when subtree != previous_subtree ->
+                       {:ok, :subtree_exhausted}
+
+                     _ ->
+                       :restarting
+                   end
+                 end,
+                 1_000
+               ) do
+            :worker_restarted ->
+              assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(tenant, @method)
+              {:cont, :running}
+
+            :subtree_exhausted ->
+              {:halt, :exhausted}
+          end
+        end)
+
+      assert result == :exhausted
+      Settle.event(signal, &(&1.subtree == supervisor))
+      assert %{"configuration_changes_available" => false} = health(tenant)
+      assert {:ok, %{status: 200}} = endpoint(tenant, "/api/ready")
+      assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(tenant, @method)
+      refute_received {:DOWN, ^root_monitor, :process, ^root, _}
+      assert Process.whereis(Lasso.Supervisor) == root
+
+      Settle.await("control subtree restarted automatically", fn ->
+        if health(tenant)["configuration_changes_available"] and
+             Process.whereis(supervisor) != previous_subtree,
+           do: {:ok, :restored}
+      end)
+
+      assert %{status: 200} = Rpc.call(tenant, @method)
+    after
+      Process.demonitor(root_monitor, [:flush])
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  defp health(tenant) do
+    {:ok, %{status: 200, body: body}} = endpoint(tenant, "/api/health")
+    Jason.decode!(body)
+  end
+
+  defp endpoint(tenant, path) do
+    url = URI.merge(tenant.rpc_url, path) |> URI.to_string()
+    Finch.build(:get, url) |> Finch.request(Lasso.Finch)
+  end
+
+  defp without_profile(tenant),
+    do: Enum.reject(ConfigStore.published_fleet().documents, &(&1.profile_id == tenant.profile))
+
+  defp ws_options(providers) do
+    [
+      providers:
+        Map.new(providers, &{&1.name, %{"ws_url" => &1.ws_url, "subscribe_new_heads" => true}})
+    ]
+  end
+
+  defp wire(tenant) do
+    url = URI.parse(tenant.rpc_url)
+    Rpc.wire!(URI.to_string(%{url | scheme: "ws", path: "/ws" <> url.path}))
+  end
+
+  defp subscribe(wire, params) do
+    Rpc.send!(wire, "eth_subscribe", params, 1)
+    ref = wire.reference
+    assert_receive {:rpc_frame, ^ref, {:text, reply}}, 3_000
+    assert %{"result" => id} = Jason.decode!(reply)
+    id
   end
 
   defp update_providers(tenant, update) do

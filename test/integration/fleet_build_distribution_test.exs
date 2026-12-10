@@ -28,6 +28,8 @@ defmodule Lasso.FleetBuildDistributionTest do
     {:ok, peer, _node} =
       :peer.start_link(%{
         name: :peer.random_name(~c"fleet"),
+        host: ~c"127.0.0.1",
+        longnames: true,
         connection: :standard_io,
         args: [~c"+S", ~c"2"]
       })

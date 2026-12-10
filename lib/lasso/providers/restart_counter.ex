@@ -22,7 +22,7 @@ defmodule Lasso.Providers.RestartCounter do
   ## Ownership
 
   The ETS table `:lasso_restart_counts` is owned by
-  `Lasso.Config.ConfigStore.Owner` (the committed snapshot table heir). Owning ETS from a
+  `Lasso.Fleet.Tables` (the committed snapshot table owner). Owning ETS from a
   process that outlives every worker means counters survive worker
   restarts but die cleanly with the application.
 

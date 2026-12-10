@@ -176,7 +176,7 @@ defmodule Lasso.Supervisor do
       Lasso.ProfileChainSupervisor,
 
       # Retain the committed routing tables when control workers stop.
-      Lasso.Config.ConfigStore.Owner,
+      Lasso.Fleet.Tables,
       {Lasso.Fleet.ControlSupervisor,
        {Lasso.Fleet.Publisher.Supervisor, [Lasso.Providers.Catalog.Owner]}},
       {Lasso.Fleet.ControlSupervisor,
