@@ -6,8 +6,7 @@ defmodule Lasso.RPC.Selection.Ranking do
 
   # The strategy ranks the original routes. Resolve physical aliases before applying the
   # configured route's provider order. Knowledge then orders within that preferred list.
-  def prepare(plan, rank, aliases, knowledge) do
-    {ranked, hedge} = rank.()
+  def prepare(plan, {ranked, hedge}, aliases, knowledge) do
     hedge = hedge && resolve(aliases, hedge)
     descriptors = if aliases, do: Enum.map(ranked, &resolve(aliases, &1)), else: ranked
     preferred = RoutingPlan.route_first(plan, descriptors, &provider_id/1)

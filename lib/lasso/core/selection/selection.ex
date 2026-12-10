@@ -344,7 +344,7 @@ defmodule Lasso.RPC.Selection do
         {{channel.instance_id, transport}, {:ranked, candidate, transport}}
       end)
 
-    rank = fn ->
+    ranked =
       entries
       |> Enum.map(&elem(&1, 0))
       |> filter_capable_channels(method)
@@ -357,14 +357,13 @@ defmodule Lasso.RPC.Selection do
         workload_key,
         strategy_mod
       )
-    end
 
     CandidateCursor.new_ranked(
       snapshot,
       plan,
       method,
       opts,
-      rank,
+      ranked,
       entries_by_key,
       filters,
       head_snapshot

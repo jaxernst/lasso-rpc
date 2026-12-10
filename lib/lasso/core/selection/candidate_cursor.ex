@@ -105,7 +105,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
           RoutingPlan.t(),
           String.t(),
           keyword(),
-          (-> {list(), Channel.t() | nil}),
+          {[Channel.t()], Channel.t() | nil},
           map(),
           SelectionFilters.t(),
           HeadSnapshot.t() | :unavailable
@@ -115,7 +115,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         %RoutingPlan{} = plan,
         method,
         opts,
-        rank,
+        ranked,
         aliases,
         %SelectionFilters{} = filters,
         head_snapshot
@@ -125,7 +125,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     {descriptors, {candidate_labels, effect_context, {ordered, deferred_routes, decisions}},
      hedge} =
-      Ranking.prepare(plan, rank, aliases, fn preferred, precedence ->
+      Ranking.prepare(plan, ranked, aliases, fn preferred, precedence ->
         labels =
           preferred
           |> Enum.take(max(limit, 0))
@@ -180,17 +180,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         workload_key: Workload.for_request(Keyword.get(opts, :request_origin, :client), method)
       )
 
-    rank = fn ->
-      descriptors =
-        if MethodConstraints.disallowed?(method),
-          do: [],
-          else: order_descriptors(plan, strategy, transport, filters, learned_scope)
-
-      {descriptors, nil}
-    end
+    ranked =
+      if MethodConstraints.disallowed?(method),
+        do: [],
+        else: order_descriptors(plan, strategy, transport, filters, learned_scope)
 
     {descriptors, {effect_context, {ordered, deferred_routes, decisions}}, nil} =
-      Ranking.prepare(plan, rank, nil, fn preferred, precedence ->
+      Ranking.prepare(plan, {ranked, nil}, nil, fn preferred, precedence ->
         context = effect_context(opts, method, plan, filters)
         {context, Effects.order_with_decision(preferred, plan, method, context, precedence)}
       end)

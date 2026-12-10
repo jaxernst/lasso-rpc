@@ -231,12 +231,11 @@ defmodule SelectorReplay do
   defp rank(phase, ranks, selector, context) do
     {knowledge, strategy} = Enum.split_with(ranks, &match?({:precedence, _}, &1))
 
-    rank = fn ->
+    ranked =
       case strategy do
-        [{rule, arguments}] -> {selector.rank(rule, arguments, context), nil}
-        [] -> {phase.before_effects, nil}
+        [{rule, arguments}] -> selector.rank(rule, arguments, context)
+        [] -> phase.before_effects
       end
-    end
 
     aliases =
       if phase.ranked_cursor do
@@ -248,7 +247,12 @@ defmodule SelectorReplay do
     plan = struct(RoutingPlan, route: phase.listed && %{providers: phase.listed})
 
     {_, order, nil} =
-      Ranking.prepare(plan, rank, aliases, &ReplayProbe.recorded_knowledge(knowledge, &1, &2))
+      Ranking.prepare(
+        plan,
+        {ranked, nil},
+        aliases,
+        &ReplayProbe.recorded_knowledge(knowledge, &1, &2)
+      )
 
     order
   end
