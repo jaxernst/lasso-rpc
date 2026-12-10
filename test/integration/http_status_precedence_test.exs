@@ -1,7 +1,7 @@
 defmodule Lasso.HTTPStatusPrecedenceTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Providers
 
   @moduletag :integration
@@ -94,12 +94,12 @@ defmodule Lasso.HTTPStatusPrecedenceTest do
       on_exit(fn ->
         Application.put_env(:lasso, :http_client, previous)
         Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-        ConfigStore.unregister_chain_runtime("public", chain)
+        ChainHelper.remove_chain("public", chain)
         Providers.Catalog.build_from_config()
       end)
 
       :ok =
-        ConfigStore.register_chain_runtime("public", chain, %{
+        ChainHelper.put_chain("public", chain, %{
           display_name: "HTTP status precedence",
           providers: []
         })
@@ -191,14 +191,14 @@ defmodule Lasso.HTTPStatusPrecedenceTest do
     chain = 31337
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain, %{
+      ChainHelper.put_chain("public", chain, %{
         display_name: "review384",
         providers: []
       })
 
     on_exit(fn ->
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-      ConfigStore.unregister_chain_runtime("public", chain)
+      ChainHelper.remove_chain("public", chain)
       Providers.Catalog.build_from_config()
     end)
 

@@ -60,25 +60,20 @@ defmodule Lasso.Testing.MockHTTPProvider do
       id: provider_id,
       name: "Mock HTTP Provider #{provider_id}",
       url: "http://mock-#{provider_id}.test",
-      type: "test",
       priority: Map.get(spec, :priority, 100),
       archival: Map.get(spec, :archival, true),
       capabilities: Map.get(spec, :capabilities),
-      background_observations: Map.get(spec, :background_observations, true),
+      background_observations: Map.get(spec, :background_observations, false),
       # Mark as mock for routing
       __mock__: true
     }
 
     with :ok <- ChainHelper.ensure_chain_exists(chain, profile: profile),
-         :ok <-
-           Lasso.Config.ConfigStore.register_provider_runtime(profile, chain, provider_config),
-         :ok <- Lasso.RPC.ChainSupervisor.ensure_provider(profile, chain, provider_config),
+         :ok <- ChainHelper.add_provider(profile, chain, provider_config),
          instance_id when is_binary(instance_id) <-
            Lasso.Providers.Catalog.lookup_instance_id(profile, chain, provider_id),
          {:ok, _channel} <-
            Lasso.RPC.TransportRegistry.get_channel(profile, chain, provider_id, :http) do
-      ensure_circuit_breaker(instance_id, :http)
-
       :ets.insert(:lasso_instance_state, {
         {:health_probe, instance_id},
         %{
@@ -130,8 +125,6 @@ defmodule Lasso.Testing.MockHTTPProvider do
   def stop_mock(chain, provider_id), do: stop_mock("public", chain, provider_id)
 
   def stop_mock(profile, chain, provider_id) do
-    removal_result = Lasso.Providers.remove_provider(profile, chain, provider_id)
-
     case Registry.lookup(Lasso.Registry, {:http_provider, provider_id}) do
       [{pid, _}] ->
         if Process.alive?(pid) do
@@ -148,28 +141,7 @@ defmodule Lasso.Testing.MockHTTPProvider do
         :ok
     end
 
-    removal_result
-  end
-
-  defp ensure_circuit_breaker(instance_id, transport) do
-    breaker_id = {instance_id, transport}
-
-    try do
-      case Lasso.Core.Support.CircuitBreaker.get_state(breaker_id) do
-        %{} -> :ok
-        _ -> start_circuit_breaker(breaker_id)
-      end
-    catch
-      :exit, _ -> start_circuit_breaker(breaker_id)
-    end
-  end
-
-  defp start_circuit_breaker(breaker_id) do
-    case Lasso.Core.Support.CircuitBreaker.start_link({breaker_id, %{}}) do
-      {:ok, _pid} -> :ok
-      {:error, {:already_started, _pid}} -> :ok
-      _ -> :ok
-    end
+    Lasso.Providers.remove_provider(profile, chain, provider_id)
   end
 
   # GenServer callbacks
@@ -259,14 +231,6 @@ defmodule Lasso.Testing.MockHTTPProvider do
       stop_mock(profile, chain, provider_id)
 
       if instance_id do
-        for transport <- [:http, :ws] do
-          try do
-            Lasso.Core.Support.CircuitBreaker.close({instance_id, transport})
-          catch
-            :exit, _ -> :ok
-          end
-        end
-
         :ets.delete(:lasso_instance_state, {:health_probe, instance_id})
         :ets.delete(:lasso_instance_state, {:health_block_sync, instance_id})
         :ets.delete(:lasso_instance_state, {:health_routing, instance_id})

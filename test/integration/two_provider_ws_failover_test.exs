@@ -1,6 +1,7 @@
 defmodule Lasso.TwoProviderWsFailoverTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Test.Harness.{Fleet, Rpc}
 
@@ -102,7 +103,7 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     end
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain, %{
+             ChainHelper.put_chain("public", chain, %{
                block_time_ms: 1_000,
                websocket: %{subscribe_new_heads: true},
                providers: []
@@ -139,10 +140,9 @@ defmodule Lasso.TwoProviderWsFailoverTest do
     if context[:reserved_relay] do
       relay = List.last(fleets).name
       {:ok, config} = ConfigStore.get_chain("public", chain)
-      :ok = ConfigStore.unregister_chain_runtime("public", chain)
 
       :ok =
-        ConfigStore.register_chain_runtime(
+        ChainHelper.put_chain(
           "public",
           chain,
           Map.merge(Map.from_struct(config), %{

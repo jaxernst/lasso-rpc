@@ -1,8 +1,9 @@
 defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.{Catalog, ProbeCoordinator}
+  alias Lasso.Providers.{Catalog, InstanceSupervisor, ProbeCoordinator}
   alias Lasso.RPC.TransportRegistry
   alias Lasso.Testing.MockHTTPProvider
 
@@ -45,12 +46,15 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
     chain_id = unique_chain_id()
     provider_id = "probe-isolated-provider"
 
-    assert {:ok, ^provider_id} = start_mock("public", chain_id, provider_id)
+    assert {:ok, ^provider_id} =
+             start_mock("public", chain_id, provider_id, %{background_observations: true})
+
     instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
 
     assert {:ok, %{mock?: true}} = Catalog.get_instance(instance_id)
 
-    probe_pid = start_supervised!({ProbeCoordinator, chain_id})
+    probe_pid = GenServer.whereis(ProbeCoordinator.via_name(chain_id))
+    assert is_pid(probe_pid)
     ProbeCoordinator.reload_instances(chain_id)
     Process.sleep(25)
     send(probe_pid, :tick)
@@ -63,18 +67,23 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
     stop_chain("public", chain_id)
   end
 
-  defp start_mock(profile, chain_id, provider_id) do
-    MockHTTPProvider.start_mock(chain_id, %{
-      id: provider_id,
-      profile: profile,
-      behavior: :healthy,
-      priority: 1
-    })
+  defp start_mock(profile, chain_id, provider_id, spec \\ %{}) do
+    MockHTTPProvider.start_mock(
+      chain_id,
+      Map.merge(%{id: provider_id, profile: profile, behavior: :healthy, priority: 1}, spec)
+    )
   end
 
   defp assert_provider_ready(profile, chain_id, provider_id) do
     assert {:ok, _provider} = ConfigStore.get_provider(profile, chain_id, provider_id)
-    assert is_binary(Catalog.lookup_instance_id(profile, chain_id, provider_id))
+    instance_id = Catalog.lookup_instance_id(profile, chain_id, provider_id)
+    assert is_binary(instance_id)
+    supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
+
+    assert {{:circuit, :http}, breaker, :worker, _} =
+             List.keyfind(Supervisor.which_children(supervisor), {:circuit, :http}, 0)
+
+    assert Process.alive?(breaker)
     assert {:ok, _channel} = TransportRegistry.get_channel(profile, chain_id, provider_id, :http)
     assert [{pid, _}] = Registry.lookup(Lasso.Registry, {:http_provider, provider_id})
     assert Process.alive?(pid)
@@ -93,7 +102,7 @@ defmodule Lasso.Testing.MockHTTPProviderLifecycleTest do
 
   defp stop_chain(profile, chain_id) do
     Lasso.ProfileChainSupervisor.stop_profile_chain(profile, chain_id)
-    ConfigStore.unregister_chain_runtime(profile, chain_id)
+    ChainHelper.remove_chain(profile, chain_id)
   end
 
   defp unique_chain_id do

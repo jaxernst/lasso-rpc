@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.HeadRealWsUpstreamTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.{Registry, Worker}
   alias Lasso.Config.ConfigStore
   alias Lasso.Events.HeadObserved
@@ -86,7 +87,7 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
     on_exit(fn -> Application.put_env(:lasso, :ws_client_module, original_ws_client) end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain, %{
+             ChainHelper.put_chain(profile, chain, %{
                block_time_ms: 1_000,
                websocket: %{subscribe_new_heads: true, new_heads_timeout_ms: 5_000},
                providers: []

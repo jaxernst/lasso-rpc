@@ -3,8 +3,8 @@ defmodule Lasso.BlockPublication.ProbeCapacityTest do
 
   @moduletag :integration
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockPublication.Probe
-  alias Lasso.Config.ConfigStore
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Providers
 
@@ -49,12 +49,12 @@ defmodule Lasso.BlockPublication.ProbeCapacityTest do
       Application.put_env(:lasso, :http_client, prior_http_client)
       Providers.remove_provider(chain, provider_id)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-      ConfigStore.unregister_chain_runtime("public", chain)
+      ChainHelper.remove_chain("public", chain)
       Plug.Cowboy.shutdown(ref)
     end)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain, %{
+      ChainHelper.put_chain("public", chain, %{
         display_name: "Publication probe integration",
         providers: []
       })

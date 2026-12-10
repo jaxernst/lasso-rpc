@@ -4,8 +4,8 @@ defmodule LassoWeb.DashboardProfileScopeTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Registry
-  alias Lasso.Config.ConfigStore
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.{Catalog, HeadEvidence}
 
@@ -15,8 +15,8 @@ defmodule LassoWeb.DashboardProfileScopeTest do
 
   setup %{chain: chain} do
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime(@profile, chain)
-      ConfigStore.unregister_chain_runtime(@other_profile, chain)
+      ChainHelper.remove_chain(@profile, chain)
+      ChainHelper.remove_chain(@other_profile, chain)
       Catalog.build_from_config()
     end)
 
@@ -26,7 +26,7 @@ defmodule LassoWeb.DashboardProfileScopeTest do
 
     for profile <- [@profile, @other_profile] do
       assert :ok =
-               ConfigStore.register_chain_runtime(profile, chain, %{
+               ChainHelper.put_chain(profile, chain, %{
                  block_time_ms: 1_000,
                  monitoring: %{lag_alert_threshold_blocks: 3},
                  providers: []

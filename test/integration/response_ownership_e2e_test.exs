@@ -1,7 +1,7 @@
 defmodule Lasso.BackgroundResponseOwnershipE2ETest do
   use ExUnit.Case, async: false
   @moduletag :integration
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.Providers.{Catalog, InstanceState}
@@ -85,29 +85,26 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
     old = Application.get_env(:lasso, :http_client)
     Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
 
-    ConfigStore.register_chain_runtime(profile, chain, %{
-      chain_id: chain,
-      name: "Background error ownership",
-      providers: [
-        %{id: "primary", name: "Primary", priority: 1, url: "http://127.0.0.1:#{port}/primary"},
-        %{id: "backup", name: "Backup", priority: 2, url: "http://127.0.0.1:#{port}/backup"}
-      ]
-    })
-
-    Catalog.build_from_config()
-    start_supervised!({Lasso.RPC.TransportRegistry, {profile, chain, %{}}})
+    :ok =
+      ChainHelper.put_chain(profile, chain, %{
+        chain_id: chain,
+        name: "Background error ownership",
+        providers: [
+          %{id: "primary", name: "Primary", priority: 1, url: "http://127.0.0.1:#{port}/primary"},
+          %{id: "backup", name: "Backup", priority: 2, url: "http://127.0.0.1:#{port}/backup"}
+        ]
+      })
 
     providers =
       Map.new(Catalog.get_profile_providers(profile, chain), &{&1.provider_id, &1.instance_id})
 
     for {_name, id} <- providers do
-      start_supervised!(Supervisor.child_spec({CircuitBreaker, {{id, :http}, %{}}}, id: id))
       CircuitBreaker.close({id, :http})
     end
 
     on_exit(fn ->
       Application.put_env(:lasso, :http_client, old)
-      ConfigStore.unregister_chain_runtime(profile, chain)
+      ChainHelper.remove_chain(profile, chain)
       Catalog.build_from_config()
       Enum.each(providers, fn {_, id} -> InstanceState.clear(id) end)
     end)

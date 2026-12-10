@@ -2,7 +2,7 @@ defmodule Lasso.Integration.MeasureProfileScriptTest do
   use ExUnit.Case, async: false
   use Lasso.Test.AnvilCase, prune_history: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Providers
 
   @sender "0xf39fd6e51aad88f6f4ce6ab8827279cfffb92266"
@@ -14,12 +14,12 @@ defmodule Lasso.Integration.MeasureProfileScriptTest do
 
     on_exit(fn ->
       Lasso.ProfileChainSupervisor.stop_profile_chain(slug, chain)
-      ConfigStore.unregister_chain_runtime(slug, chain)
+      ChainHelper.remove_chain(slug, chain)
       Providers.Catalog.build_from_config()
     end)
 
     :ok =
-      ConfigStore.register_chain_runtime(slug, chain, %{
+      ChainHelper.put_chain(slug, chain, %{
         display_name: "Anvil",
         block_time_ms: 1_000,
         providers: []

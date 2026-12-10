@@ -4,6 +4,7 @@ defmodule Lasso.Integration.GlobalPublicationIngressTest do
   use Lasso.Test.AnvilCase, prune_history: false
   import Phoenix.ConnTest
   import Plug.Conn
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockPublication.{Gate, Probe}
   alias Lasso.BlockPublication.Postgres, as: Journal
   alias Lasso.Config.ConfigStore
@@ -32,13 +33,13 @@ defmodule Lasso.Integration.GlobalPublicationIngressTest do
     on_exit(fn ->
       Lasso.Providers.remove_provider(slug, @anvil_chain_id, provider_id)
       Lasso.ProfileChainSupervisor.stop_profile_chain(slug, @anvil_chain_id)
-      ConfigStore.unregister_chain_runtime(slug, @anvil_chain_id)
+      ChainHelper.remove_chain(slug, @anvil_chain_id)
       :ets.delete(:lasso_block_publications, key)
       :ets.delete(:lasso_accepted_heads, key)
     end)
 
     :ok =
-      ConfigStore.register_chain_runtime(slug, @anvil_chain_id, %{
+      ChainHelper.put_chain(slug, @anvil_chain_id, %{
         display_name: "Anvil",
         head_policy: "global",
         block_time_ms: 1_000,

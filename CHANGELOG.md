@@ -7,6 +7,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Removed
+
+- Removed `ConfigStore.register_chain_runtime/3` and `unregister_chain_runtime/2`.
+  Load chains through profile documents with `ConfigStore.inject_profile/1`
+  or `ConfigStore.update_profile/1`.
+
 ### Changed
 
 - Declare provider history by resource with `limits.history_from`. Legacy YAML

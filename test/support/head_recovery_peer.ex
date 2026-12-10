@@ -1,5 +1,6 @@
 defmodule Lasso.Test.HeadRecoveryPeer do
   @moduledoc false
+  alias Lasso.Testing.ChainHelper
   alias Lasso.RPC.HeadRecovery
 
   def configure({profile, chain}) do
@@ -8,7 +9,7 @@ defmodule Lasso.Test.HeadRecoveryPeer do
         :ok
 
       {:error, :not_found} ->
-        Lasso.Config.ConfigStore.register_chain_runtime(profile, chain, %{
+        ChainHelper.put_chain(profile, chain, %{
           head_policy: "local",
           providers: [],
           block_time_ms: 250,

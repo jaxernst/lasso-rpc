@@ -3,6 +3,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
 
   @moduletag :integration
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers.{Catalog, ChainIdentity}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, RequestTerminal}
@@ -129,7 +130,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     unrelated_chain = chain + 100_000_000
 
     :ok =
-      Lasso.Config.ConfigStore.register_chain_runtime("public", unrelated_chain, %{
+      ChainHelper.put_chain("public", unrelated_chain, %{
         chain_id: unrelated_chain,
         name: "Unrelated",
         providers: []
@@ -138,7 +139,7 @@ defmodule Lasso.RPC.RequestPipelineChainIdentityTest do
     Catalog.build_from_config()
 
     on_exit(fn ->
-      Lasso.Config.ConfigStore.unregister_chain_runtime("public", unrelated_chain)
+      ChainHelper.remove_chain("public", unrelated_chain)
       Catalog.build_from_config()
     end)
 

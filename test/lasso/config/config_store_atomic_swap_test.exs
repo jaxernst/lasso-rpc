@@ -7,6 +7,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
 
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.{ChainConfig, ConfigStore, ProfileId}
   alias Lasso.Config.ChainConfig.{Monitoring, Provider, Websocket, WebsocketFailover}
 
@@ -55,7 +56,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     chain_id = 876_543_210
 
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
       TestHelper.restore_config_store_backend(original_state)
     end)
 
@@ -71,7 +72,7 @@ defmodule Lasso.Config.ConfigStoreAtomicSwapTest do
     end)
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain_id, %{
+             ChainHelper.put_chain("public", chain_id, %{
                display_name: "Retry-Safe Runtime Chain",
                url_aliases: ["retry-safe-runtime"],
                providers: []

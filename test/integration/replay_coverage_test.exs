@@ -1,6 +1,7 @@
 defmodule Lasso.ReplayCoverageTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Test.Harness.{Fleet, Rpc}
 
@@ -94,7 +95,7 @@ defmodule Lasso.ReplayCoverageTest do
     end
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", chain, %{
+             ChainHelper.put_chain("public", chain, %{
                block_time_ms: 1_000,
                websocket: %{subscribe_new_heads: true},
                providers: []

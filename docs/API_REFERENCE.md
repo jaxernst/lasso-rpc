@@ -483,10 +483,8 @@ Invalid input returns `{:error, reason}` without changing the active configurati
 Neither accepts `role`: a reservation is published with the routes that name the
 provider, so it is declared in the chain's routing. Both refuse a change the
 chain's routes contradict, such as declaring `eth_getLogs` unsupported on the only
-provider an `eth_getLogs` route names. `ConfigStore.register_chain_runtime/3`
-takes a chain's `routes` and each provider's `role: "reserved"` as a profile
-file writes them, under the same checks as a file; an invalid one returns
-`{:error, {:invalid_routing, path, reason}}`.
+provider an `eth_getLogs` route names. A chain's routes and provider
+reservations come from its profile document.
 YAML reload uses the same candidate catalog checks. WebSocket-only providers are
 supported in both paths, and existing WebSocket connections use the current
 published upstream budget on every send.

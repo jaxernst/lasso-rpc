@@ -1,8 +1,8 @@
 defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker.{Snapshot, Storage}
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{Channel, Selection}
@@ -95,7 +95,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
   # "ws-only" has no canonical HTTP reconciliation; "certifiable" is a connected WS provider
   # that can take over.
   defp register_uncertified_live_provider!(profile, chain_id) do
-    ConfigStore.register_chain_runtime(profile, chain_id, %{
+    ChainHelper.put_chain(profile, chain_id, %{
       chain_id: chain_id,
       name: "Live HTTP Fallback",
       websocket: %{subscribe_new_heads: true},
@@ -168,7 +168,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       :ets.delete(:lasso_instance_state, {:ws_status, instance_id})
       :ets.delete(:transport_channel_cache, {profile, chain_id, "certifiable", :ws})
       :ets.delete(Storage.snapshot_table(), {instance_id, :ws})
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)
   end
@@ -288,7 +288,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     chain_id = System.unique_integer([:positive])
     profile = "backfill-source-#{chain_id}"
 
-    ConfigStore.register_chain_runtime(profile, chain_id, %{
+    ChainHelper.put_chain(profile, chain_id, %{
       chain_id: chain_id,
       name: "Backfill Source",
       providers: [
@@ -316,7 +316,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
 
     on_exit(fn ->
       :ets.delete(:transport_channel_cache, {profile, chain_id, "ws-new", :http})
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)
 
@@ -363,8 +363,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     }
 
     register_uncertified_live_provider!(profile, chain_id)
-
-    start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "client-fallback", self(), key)
 
     {:ok, pid} =
@@ -419,7 +417,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     end
 
     register_uncertified_live_provider!(profile, chain_id)
-    start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "client-log-move", self(), key)
 
     {:ok, pid} =
@@ -2033,7 +2030,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       end
 
     :ok =
-      ConfigStore.register_chain_runtime(profile, chain_id, %{
+      ChainHelper.put_chain(profile, chain_id, %{
         chain_id: chain_id,
         name: "Backfill retry",
         providers: providers
@@ -2077,7 +2074,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       :ets.delete(:lasso_instance_state, {:health_probe, good_instance})
       :ets.delete(:transport_channel_cache, {profile, chain_id, "http-good", :http})
       :ets.delete(Storage.snapshot_table(), {good_instance, :http})
-      ConfigStore.unregister_chain_runtime(profile, chain_id)
+      ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)
 
@@ -2098,7 +2095,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
       send(coordinator_pid, {:subscription_confirmed, provider_id, "upstream-new"})
     end
 
-    start_supervised!({ClientSubscriptionRegistry, {profile, chain_id}})
     :ok = ClientSubscriptionRegistry.add_client(profile, chain_id, "retry-client", self(), key)
 
     coordinator_opts =

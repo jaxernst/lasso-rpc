@@ -1,6 +1,7 @@
 defmodule Lasso.PublicAPICompatibilityTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.{Backend.File, ChainConfig, ConfigStore}
   alias Lasso.RPC.TransportRegistry
 
@@ -19,11 +20,9 @@ defmodule Lasso.PublicAPICompatibilityTest do
       list_profiles: 0,
       list_profiles_for_chain: 1,
       load_all_profiles: 0,
-      register_chain_runtime: 3,
       register_provider_runtime: 3,
       reload: 0,
       status: 0,
-      unregister_chain_runtime: 2,
       unregister_provider_runtime: 3
     ],
     Lasso.Providers => [
@@ -65,13 +64,13 @@ defmodule Lasso.PublicAPICompatibilityTest do
     chain_id = 991_337
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain_id, %{
+      ChainHelper.put_chain("public", chain_id, %{
         name: "Compatibility Chain",
         url_aliases: ["compatibility-chain"],
         providers: []
       })
 
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain_id) end)
+    on_exit(fn -> ChainHelper.remove_chain("public", chain_id) end)
     {:ok, chain_id: chain_id}
   end
 
@@ -101,17 +100,17 @@ defmodule Lasso.PublicAPICompatibilityTest do
     assert loaded.name == loaded.display_name
   end
 
-  test "legacy runtime chain registration retains its chain alias" do
+  test "profile publication retains its chain alias" do
     chain_id = 991_339
 
     assert :ok =
-             ConfigStore.register_chain_runtime("public", "legacy-runtime", %{
+             ChainHelper.put_chain("public", "legacy-runtime", %{
                chain_id: chain_id,
                name: "Legacy Runtime Display",
                providers: []
              })
 
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain_id) end)
+    on_exit(fn -> ChainHelper.remove_chain("public", chain_id) end)
 
     assert {:ok, ^chain_id} =
              ConfigStore.lookup_chain_id_in_profile("public", "legacy-runtime")

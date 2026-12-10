@@ -1,7 +1,7 @@
 defmodule Lasso.AllowanceRefusalFailoverTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers
 
@@ -68,12 +68,12 @@ defmodule Lasso.AllowanceRefusalFailoverTest do
       on_exit(fn ->
         Application.put_env(:lasso, :http_client, previous)
         Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain)
-        ConfigStore.unregister_chain_runtime("public", chain)
+        ChainHelper.remove_chain("public", chain)
         Providers.Catalog.build_from_config()
       end)
 
       :ok =
-        ConfigStore.register_chain_runtime("public", chain, %{
+        ChainHelper.put_chain("public", chain, %{
           display_name: "Allowance refusal",
           providers: []
         })

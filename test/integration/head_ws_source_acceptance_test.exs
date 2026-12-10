@@ -1,8 +1,8 @@
 defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.{Registry, Supervisor, Worker}
-  alias Lasso.Config.ConfigStore
   alias Lasso.Events.HeadObserved
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.{Catalog, HeadEvidence}
@@ -17,7 +17,7 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
     profile = "public"
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain, %{
+             ChainHelper.put_chain(profile, chain, %{
                block_time_ms: 1_000,
                providers: []
              })
@@ -121,7 +121,7 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
     remote_node_id = "remote-member-#{chain}"
 
     assert :ok =
-             ConfigStore.register_chain_runtime(profile, chain, %{
+             ChainHelper.put_chain(profile, chain, %{
                block_time_ms: 1_000,
                providers: []
              })
