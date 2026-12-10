@@ -9,51 +9,82 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
   alias Lasso.Providers
   alias Lasso.Providers.{Catalog, InstanceSupervisor}
   alias Lasso.RPC.TransportRegistry
+  alias Lasso.Test.Harness.{Fleet, Rpc}
 
-  test "a stalled instance supervisor returns a bounded provider-start error" do
+  test "a provider edit waits for its stalled worker while the previous provider serves" do
     suffix = System.unique_integer([:positive])
     chain_id = 900_000_000 + rem(suffix, 90_000_000)
     provider_id = "start-stall-#{suffix}"
+    previous = Fleet.start!(self(), "previous-#{suffix}")
+    replacement = Fleet.start!(self(), "replacement-#{suffix}")
+    method = "eth_gasPrice"
+    Fleet.script(previous, method, [], {:answer, "0x1"})
+    Fleet.script(replacement, method, [], {:answer, "0x2"})
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    rpc = %{rpc_url: "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{chain_id}"}
 
-    provider = %{
-      id: provider_id,
-      name: provider_id,
-      url: "http://127.0.0.1:1/#{suffix}"
-    }
-
-    assert :ok =
-             ChainHelper.put_chain("public", chain_id, %{
-               display_name: "Provider startup test",
-               providers: []
-             })
+    original_client = Application.fetch_env!(:lasso, :http_client)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
 
     on_exit(fn ->
-      Providers.remove_provider(chain_id, provider_id)
+      Application.put_env(:lasso, :http_client, original_client)
       ChainHelper.remove_chain("public", chain_id)
     end)
 
-    for owner <- [Lasso.Providers.InstanceDynamicSupervisor, Catalog.Owner] do
-      pid = Process.whereis(owner)
-      assert :ok = :sys.suspend(pid)
+    assert :ok =
+             ChainHelper.put_chain("public", chain_id, %{
+               providers: [
+                 %{
+                   id: provider_id,
+                   name: provider_id,
+                   url: previous.url,
+                   background_observations: false
+                 }
+               ]
+             })
+
+    assert %{body: %{"result" => "0x1"}} = Rpc.call(rpc, method)
+
+    test = self()
+    gate = make_ref()
+    url = replacement.url
+    :ok = :meck.new(InstanceSupervisor, [:passthrough])
+
+    :ok =
+      :meck.expect(InstanceSupervisor, :init, fn
+        {_, %{url: ^url}} = args ->
+          send(test, {:starting_replacement, self()})
+
+          receive do
+            ^gate -> :meck.passthrough([args])
+          after
+            10_000 -> exit(:test_start_gate_timeout)
+          end
+
+        args ->
+          :meck.passthrough([args])
+      end)
+
+    try do
+      edit = Task.async(fn -> Providers.update_provider(chain_id, provider_id, %{url: url}) end)
+
+      assert_receive {:starting_replacement, worker}, 5_000
 
       try do
-        task = Task.async(fn -> Providers.add_provider(chain_id, provider, validate: false) end)
-
-        assert {:error, {:instance_supervisor_start_failed, {:supervisor_exit, :timeout}}} =
-                 Task.await(task, 4_000)
-
-        assert ConfigStore.get_provider("public", chain_id, provider_id) == {:error, :not_found}
+        assert Task.yield(edit, 3_200) == nil
+        assert %{body: %{"result" => "0x1"}} = Rpc.call(rpc, method)
       after
-        :sys.resume(pid)
+        send(worker, gate)
       end
+
+      assert :ok = Task.await(edit)
+      assert {:ok, %{url: ^url}} = ConfigStore.get_provider("public", chain_id, provider_id)
+      assert %{body: %{"result" => "0x2"}} = Rpc.call(rpc, method)
+      assert Enum.count(Fleet.drain(previous), &(&1.request["method"] == method)) == 2
+      assert Enum.count(Fleet.drain(replacement), &(&1.request["method"] == method)) == 1
+    after
+      :meck.unload(InstanceSupervisor)
     end
-
-    Lasso.Test.Eventually.assert_eventually(fn ->
-      match?({:ok, _}, ConfigStore.get_provider("public", chain_id, provider_id))
-    end)
-
-    instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
-    assert is_pid(GenServer.whereis(InstanceSupervisor.via_name(instance_id)))
   end
 
   test "replacement waits for the removed provider's channels to close" do
