@@ -137,14 +137,16 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
 
   @impl true
   def encoded_size_upper_bound(%__MODULE__{} = state),
-    do: :erlang.external_size({@version, state}, compressed: 6)
+    do: :erlang.external_size({@version, checkpoint(state)}, compressed: 6)
 
   @impl true
   def encode(%__MODULE__{} = state) do
-    payload = :erlang.term_to_binary({@version, state}, compressed: 6)
+    payload = :erlang.term_to_binary({@version, checkpoint(state)}, compressed: 6)
 
     if byte_size(payload) <= @max_state_bytes, do: {:ok, payload}, else: {:error, :too_large}
   end
+
+  defp checkpoint(state), do: %{state | bracket: Bracket.checkpoint(state.bracket)}
 
   @impl true
   def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do

@@ -4,9 +4,21 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   @version 3
   @max_observations 128
   @max_bytes 16_384
+  @slots [
+    :recent_failure,
+    :recent_failure,
+    :age_failure,
+    :age_failure,
+    :height_failure,
+    :height_failure,
+    :age_success,
+    :age_success,
+    :deep_success,
+    :covering_success
+  ]
 
   @enforce_keys [:ttl_ms, :observations]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [witnesses: nil]
 
   @type height :: {non_neg_integer(), non_neg_integer()} | nil
   @type observation ::
@@ -31,31 +43,36 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
       when kind in [:success, :failure] and (is_nil(value) or (is_integer(value) and value >= 0)) and
              is_integer(at_ms) and at_ms >= 0 and is_binary(observation_id) and
              byte_size(observation_id) in 1..64 do
-    rows = normalize(state).observations
+    state = normalize(state)
     row = {at_ms, kind, value, observation_id, height}
+    rows = state.observations
 
-    observations =
-      if MapSet.size(rows) < @max_observations do
-        MapSet.put(rows, row)
-      else
-        oldest = Enum.min(rows)
+    cond do
+      MapSet.member?(rows, row) ->
+        state
 
-        case min(row, oldest) do
-          ^row when row <= oldest ->
-            # An older failure can still establish a boundary after a merge.
-            if kind == :failure, do: retain(MapSet.put(rows, row)), else: rows
+      is_nil(state.witnesses) ->
+        replace_rows(state, MapSet.put(rows, row))
 
-          {_, :failure, _, _, _} ->
-            retain(MapSet.put(rows, row))
+      true ->
+        {witnesses, recent} = insert(@slots, state.witnesses, row)
+        protected = MapSet.new(witnesses)
 
-          _ ->
-            if MapSet.member?(rows, row),
-              do: rows,
-              else: rows |> MapSet.delete(oldest) |> MapSet.put(row)
-        end
-      end
+        oldest =
+          :maps.fold(
+            fn item, _, oldest ->
+              if item < oldest and not MapSet.member?(protected, item), do: item, else: oldest
+            end,
+            recent || %{},
+            rows.map
+          )
 
-    %{state | observations: observations}
+        %{
+          state
+          | observations: rows |> MapSet.put(row) |> MapSet.delete(oldest),
+            witnesses: witnesses
+        }
+    end
   end
 
   @spec has_failure?(t()) :: boolean()
@@ -63,12 +80,25 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
     do: Enum.any?(rows, &(elem(&1, 1) == :failure))
 
   @spec merge(t(), t()) :: t()
-  def merge(%__MODULE__{ttl_ms: ttl_ms} = left, %__MODULE__{ttl_ms: ttl_ms} = right),
-    do: %{
-      left
-      | observations:
-          retain(MapSet.union(normalize(left).observations, normalize(right).observations))
-    }
+  def merge(%__MODULE__{ttl_ms: ttl_ms} = left, %__MODULE__{ttl_ms: ttl_ms} = right) do
+    rows = MapSet.union(normalize(left).observations, normalize(right).observations)
+
+    if MapSet.size(rows) <= @max_observations do
+      replace_rows(left, rows)
+    else
+      witnesses = choose(@slots, rows)
+      protected = MapSet.new(Enum.reject(witnesses, &is_nil/1))
+
+      rows =
+        rows
+        |> MapSet.difference(protected)
+        |> Enum.sort(:desc)
+        |> Enum.take(@max_observations - MapSet.size(protected))
+        |> Enum.into(protected)
+
+      %{normalize(left) | observations: rows, witnesses: witnesses}
+    end
+  end
 
   @spec decay(t(), non_neg_integer()) :: t()
   def decay(%__MODULE__{} = state, now_ms) when is_integer(now_ms) and now_ms >= 0 do
@@ -77,7 +107,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
     if Enum.all?(state.observations, fresh?),
       do: state,
-      else: %{state | observations: MapSet.filter(state.observations, fresh?)}
+      else: replace_rows(state, MapSet.filter(state.observations, fresh?))
   end
 
   @spec bounds(t()) :: %{
@@ -115,20 +145,22 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
   @doc "Normalize older four-tuples before every observation union."
   @spec normalize(t()) :: t()
+  def normalize(%__MODULE__{witnesses: _} = state), do: state
+
   def normalize(%__MODULE__{} = state) do
-    if Enum.any?(state.observations, &(tuple_size(&1) == 4)) do
-      %{
-        state
-        | observations:
-            MapSet.new(state.observations, fn
-              {at, kind, value, id} -> {at, kind, value, id, nil}
-              {_, _, _, _, _} = observation -> observation
-            end)
-      }
-    else
-      state
-    end
+    replace_rows(state, normalize_rows(state.observations))
   end
+
+  defp normalize_rows(rows) do
+    MapSet.new(rows, fn
+      {at, kind, value, id} -> {at, kind, value, id, nil}
+      {_, _, _, _, _} = observation -> observation
+    end)
+  end
+
+  @doc "Drop the derived slot assignments from the on-wire state."
+  @spec checkpoint(t()) :: map()
+  def checkpoint(%__MODULE__{} = state), do: Map.delete(state, :witnesses)
 
   @spec encode(t()) :: {:ok, binary()} | {:error, :too_large}
   def encode(%__MODULE__{} = state) do
@@ -145,7 +177,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
       when version in [1, 2, @version] and is_integer(ttl_ms) and ttl_ms > 0 and
              is_list(observations) and
              length(observations) <= @max_observations ->
-        state = normalize(%__MODULE__{ttl_ms: ttl_ms, observations: MapSet.new(observations)})
+        state = replace_rows(new(ttl_ms), normalize_rows(observations))
 
         if Enum.all?(state.observations, &valid_observation?/1) do
           {:ok, state}
@@ -162,59 +194,50 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
   def decode(_), do: {:error, :invalid}
 
-  defp retain(observations) do
-    newest = Enum.sort(observations, :desc)
-    failures = Enum.filter(newest, &(elem(&1, 1) == :failure))
-
-    # New samples keep the bracket current. Reserve its boundary witnesses as
-    # well, so traffic far inside the boundary cannot erase what established it.
-    witnesses =
-      Enum.uniq(
-        distinct_witnesses(failures) ++
-          boundary_witnesses(failures, 2, :asc) ++
-          boundary_witnesses(failures, 4, :desc)
-      )
-
-    recoveries = Enum.flat_map(witnesses, &recovery_witnesses(newest, &1))
-
-    (witnesses ++ recoveries)
-    |> Enum.concat(newest)
-    |> Enum.uniq()
-    |> Enum.take(@max_observations)
-    |> MapSet.new()
+  defp replace_rows(state, rows) do
+    witnesses = if MapSet.size(rows) >= @max_observations, do: choose(@slots, rows)
+    state |> Map.put(:observations, rows) |> Map.put(:witnesses, witnesses)
   end
 
-  defp recovery_witnesses(newest, {failure_at, :failure, value, _id, height}) do
-    newer = Enum.take_while(newest, &(elem(&1, 0) >= failure_at))
+  # Visit fixed orders in slot order, giving each slot its best unassigned
+  # row. Adding rows may bump a winner to a later slot. It cannot pull an
+  # omitted row into a slot, so selecting before or after a union agrees.
+  defp choose([], _rows), do: []
 
-    age_witness =
-      Enum.find(newer, fn
-        {_, :success, age, _, _} when is_integer(value) and is_integer(age) -> age >= value
-        _ -> false
-      end)
-
-    height_witness =
-      Enum.find(newer, fn
-        {_, :success, _, _, {lo, hi}} when not is_nil(height) ->
-          lo <= elem(height, 0) and hi >= elem(height, 1)
-
-        _ ->
-          false
-      end)
-
-    Enum.reject([age_witness, height_witness], &is_nil/1)
+  defp choose([slot | rest], rows) do
+    winner = Enum.max_by(rows, &priority(slot, &1), fn -> nil end)
+    winner = if winner && priority(slot, winner) != :ineligible, do: winner
+    [winner | choose(rest, MapSet.delete(rows, winner))]
   end
 
-  defp boundary_witnesses(failures, coordinate, direction) do
-    failures
-    |> Enum.reject(&is_nil(elem(&1, coordinate)))
-    |> Enum.sort_by(&elem(&1, coordinate), direction)
-    |> distinct_witnesses()
+  # Insert by passing a displaced winner to the next slot. The final row
+  # competes only on recency with the unreserved rows.
+  defp insert([], [], row), do: {[], row}
+
+  defp insert([slot | slots], [winner | winners], row) do
+    if priority(slot, row) > priority(slot, winner) do
+      if winner do
+        {rest, recent} = insert(slots, winners, winner)
+        {[row | rest], recent}
+      else
+        {[row | winners], nil}
+      end
+    else
+      {rest, recent} = insert(slots, winners, row)
+      {[winner | rest], recent}
+    end
   end
 
-  defp distinct_witnesses(failures) do
-    failures |> Enum.uniq_by(&elem(&1, 3)) |> Enum.take(2)
-  end
+  defp priority(:recent_failure, {_, :failure, _, _, _} = row), do: {row}
+
+  defp priority(:age_failure, {_, :failure, age, _, _} = row) when is_integer(age),
+    do: {-age, row}
+
+  defp priority(:height_failure, {_, :failure, _, _, {lo, _}} = row), do: {lo, row}
+  defp priority(:age_success, {_, :success, age, _, _} = row) when is_integer(age), do: {age, row}
+  defp priority(:deep_success, {_, :success, _, _, {_, hi}} = row), do: {-hi, row}
+  defp priority(:covering_success, {_, :success, _, _, {lo, hi}} = row), do: {hi - lo, row}
+  defp priority(_, _), do: :ineligible
 
   defp valid_observation?({at_ms, kind, value, id, height}),
     do:
