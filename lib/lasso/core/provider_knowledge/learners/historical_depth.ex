@@ -212,7 +212,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
       {@version, %__MODULE__{} = state} ->
         state = struct(__MODULE__, Map.from_struct(state))
         state = update_in(state.bracket.observations, &MapSet.new(&1, fn row -> row end))
-        state = %{state | bracket: state.bracket |> Bracket.checkpoint() |> Bracket.normalize()}
+        state = %{state | bracket: Bracket.restore(state.bracket)}
 
         if valid_state?(state),
           do: {:ok, classify(state, System.system_time(:millisecond))},
@@ -233,7 +233,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   defp classify(state, now_ms) do
     bracket = Bracket.decay(state.bracket, now_ms)
 
-    if Bracket.has_failure?(bracket) do
+    if Bracket.has_failure?(bracket) and not Bracket.incomplete?(bracket, now_ms, @retention_ms) do
       classify_failures(state, bracket, now_ms)
     else
       %{state | bracket: bracket, classification: :unknown, hint: nil, memory: nil}
@@ -413,6 +413,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
       is_integer(state.epoch) and state.epoch >= 0 and
       (is_nil(state.observed_at_ms) or
          (is_integer(state.observed_at_ms) and state.observed_at_ms >= 0)) and
+      (is_nil(state.bracket.overflow_at_ms) or
+         (is_integer(state.observed_at_ms) and
+            state.bracket.overflow_at_ms <= state.observed_at_ms)) and
       with {:ok, payload} <- Bracket.encode(state.bracket),
            {:ok, _} <- Bracket.decode(payload),
            do: true,

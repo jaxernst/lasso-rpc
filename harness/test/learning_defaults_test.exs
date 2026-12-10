@@ -199,25 +199,24 @@ defmodule Lasso.Harness.LearningDefaultsTest do
     end
   end
 
-  test "recovered smaller spans do not displace an unresolved larger limit" do
+  test "shallow successes preserve live limits and their refutations" do
     method = "eth_getLogs"
     failure = {:error, -32_600, "You can make eth_getLogs requests with up to a 1 block range"}
     success = {:answer, []}
 
-    [primary, backup] =
-      fleets = for name <- ["span-primary", "span-backup"], do: Fleet.start!(self(), name)
-
-    stream =
-      [
-        {10, failure},
-        {10, failure},
-        {10, success},
-        {100, failure},
-        {100, failure},
-        {20, failure},
-        {20, failure},
-        {20, success}
-      ] ++ List.duplicate({1, success}, 128)
+    cases = [
+      {[
+         {10, failure},
+         {10, failure},
+         {10, success},
+         {100, failure},
+         {100, failure},
+         {20, failure},
+         {20, failure},
+         {20, success}
+       ], 100, failure},
+      {[{20, success}, {20, success}, {10, failure}, {10, failure}, {10, success}], 10, success}
+    ]
 
     params = fn span ->
       [
@@ -229,32 +228,46 @@ defmodule Lasso.Harness.LearningDefaultsTest do
       ]
     end
 
-    try do
-      tenant = Tenant.open!(fleets)
+    for {initial, probe_span, primary_reply} <- cases do
+      [primary, backup] =
+        fleets = for name <- ["span-primary", "span-backup"], do: Fleet.start!(self(), name)
+
+      stream = initial ++ List.duplicate({1, success}, 128)
 
       try do
-        Fleet.script(primary, method, Enum.map(stream, &elem(&1, 1)), failure)
-        Fleet.script(backup, method, [], success)
+        tenant = Tenant.open!(fleets)
 
-        for {span, _} <- stream do
-          call(tenant, fleets, method, params.(span), primary.name)
-          settle()
+        try do
+          Fleet.script(primary, method, Enum.map(stream, &elem(&1, 1)), primary_reply)
+          Fleet.script(backup, method, [], success)
+
+          for {span, _} <- stream do
+            call(tenant, fleets, method, params.(span), primary.name)
+            settle()
+          end
+
+          {response, sends} = call(tenant, fleets, method, params.(probe_span))
+          assert response.body["result"] == []
+
+          expected =
+            cond do
+              primary_reply == success ->
+                [primary.name]
+
+              System.get_env("LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE") == "off" ->
+                [primary.name, backup.name]
+
+              true ->
+                [backup.name]
+            end
+
+          assert Enum.map(sends, & &1.fleet) == expected
+        after
+          Tenant.close!(tenant)
         end
-
-        {response, sends} = call(tenant, fleets, method, params.(100))
-        assert response.body["result"] == []
-
-        expected =
-          if System.get_env("LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE") == "off",
-            do: [primary.name, backup.name],
-            else: [backup.name]
-
-        assert Enum.map(sends, & &1.fleet) == expected
       after
-        Tenant.close!(tenant)
+        Enum.each(fleets, &Fleet.stop/1)
       end
-    after
-      Enum.each(fleets, &Fleet.stop/1)
     end
   end
 

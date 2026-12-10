@@ -104,7 +104,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
     now_ms = System.system_time(:millisecond)
     fresh = Bracket.decay(state.bracket, now_ms)
 
-    if witness = supported_failure(fresh, now_ms) do
+    with false <- Bracket.incomplete?(fresh, now_ms, @freshness_ms),
+         witness when is_map(witness) <- supported_failure(fresh, now_ms) do
       [
         %{
           kind: :span_limit,
@@ -122,7 +123,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
         }
       ]
     else
-      []
+      _ -> []
     end
   end
 
@@ -183,6 +184,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
          true <- MapSet.size(rows) in 1..128,
          {:ok, payload} <- Bracket.encode(bracket),
          {:ok, normalized} <- Bracket.decode(payload),
+         true <- is_nil(normalized.overflow_at_ms) or normalized.overflow_at_ms <= observed,
          true <-
            Enum.all?(normalized.observations, fn {at, _, value, _, height} ->
              at <= observed and is_integer(value) and value >= 0 and
