@@ -387,16 +387,15 @@ defmodule Lasso.Fleet.Source.Core do
 
   defp do_ensure_profiles(specs) do
     result =
-      Publisher.mutate(fn documents ->
+      Publisher.census(fn documents ->
         changed = Enum.reject(specs, &profile_content_published?/1)
         {accepted, failures} = accepted_profile_changes(changed, documents)
-        {:ok, merge_documents(documents, accepted), {failures, accepted != []}}
+        profiles = Enum.map(specs, & &1.profile_id) -- Map.keys(failures)
+        {:ok, merge_documents(documents, accepted), {{failures, accepted != []}, profiles}}
       end)
 
-    with {publication, {failures, changed?}} when is_map(failures) <- result,
-         :ok <- census_publication_result(publication),
-         runtime_specs = Enum.reject(specs, &Map.has_key?(failures, &1.profile_id)),
-         {:ok, runtime_failures} <- Publisher.verify_profile_runtime(runtime_specs) do
+    with {publication, {failures, changed?}, verification} <- result,
+         {:ok, runtime_failures} <- verification do
       if publication == :ok and changed?, do: notify_inject()
       failures = Map.merge(failures, runtime_failures)
 
@@ -409,10 +408,6 @@ defmodule Lasso.Fleet.Source.Core do
   catch
     kind, reason -> {:error, {:runtime_unavailable, {kind, normalize_failure(reason)}}}
   end
-
-  defp census_publication_result(:ok), do: :ok
-  defp census_publication_result({:error, {:runtime_reconcile_pending, _}}), do: :ok
-  defp census_publication_result(error), do: error
 
   defp accepted_profile_changes([], _), do: {[], %{}}
 

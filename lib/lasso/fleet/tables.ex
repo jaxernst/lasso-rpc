@@ -2,18 +2,32 @@ defmodule Lasso.Fleet.Tables do
   @moduledoc false
   use GenServer
 
+  alias Lasso.Fleet.Runtime
+  alias Lasso.Providers.{Catalog, RestartCounter}
+
   @spec start_link(term()) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
 
-  @spec allocate(atom()) :: :ets.tid()
-  def allocate(name), do: GenServer.call(__MODULE__, {:allocate, name})
+  @spec allocate(atom()) :: {:ok, :ets.tid()} | {:error, :fleet_tables_unavailable}
+  def allocate(name), do: call({:allocate, name})
+
+  @spec commit(Catalog.snapshot()) ::
+          {:ok, [Runtime.cleanup()]}
+          | {:error, :fleet_tables_unavailable}
+  def commit(snapshot), do: call({:commit, snapshot})
+
+  defp call(message) do
+    GenServer.call(__MODULE__, message, :infinity)
+  catch
+    :exit, _ -> {:error, :fleet_tables_unavailable}
+  end
 
   @spec release(:ets.tid(), non_neg_integer()) :: :ok
   def release(table, delay \\ 0), do: GenServer.cast(__MODULE__, {:release, table, delay})
 
   @impl true
   def init(state) do
-    Lasso.Providers.RestartCounter.init_table()
+    RestartCounter.init_table()
     {:ok, state}
   end
 
@@ -23,7 +37,22 @@ defmodule Lasso.Fleet.Tables do
       Map.get_lazy(state, publisher, fn -> {Process.monitor(publisher), []} end)
 
     table = :ets.new(name, [:public, :set, read_concurrency: true])
-    {:reply, table, Map.put(state, publisher, {monitor, [table | pending]})}
+    {:reply, {:ok, table}, Map.put(state, publisher, {monitor, [table | pending]})}
+  end
+
+  def handle_call({:commit, snapshot}, _from, state) do
+    result =
+      if :ets.info(snapshot.table, :owner) == self() and
+           :ets.info(snapshot.config_table, :owner) == self() do
+        previous = Catalog.snapshot()
+        removed = Runtime.record_withdrawals(previous, snapshot.fleet)
+        :persistent_term.put(Catalog.persistent_term_key(), snapshot)
+        {:ok, removed}
+      else
+        {:error, :fleet_tables_unavailable}
+      end
+
+    {:reply, result, state}
   end
 
   @impl true
@@ -44,7 +73,7 @@ defmodule Lasso.Fleet.Tables do
 
   def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
     {{_, pending}, state} = Map.pop!(state, pid)
-    snapshot = Lasso.Providers.Catalog.snapshot() || %{}
+    snapshot = Catalog.snapshot() || %{}
 
     for table <- pending -- [snapshot[:table], snapshot[:config_table]],
         do: Process.send_after(self(), {:delete, table}, 30_000)

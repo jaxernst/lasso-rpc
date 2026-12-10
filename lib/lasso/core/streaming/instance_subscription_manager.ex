@@ -570,24 +570,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
           reason: inspect(reason)
         )
 
-        state =
-          if connection_dead_error?(reason) do
-            Logger.debug("Detected dead connection during subscription, marking disconnected",
-              instance_id: state.instance_id
-            )
-
-            %{
-              state
-              | connection_state: %{
-                  connection_id: nil,
-                  status: :disconnected,
-                  disconnected_at: System.monotonic_time(:millisecond)
-                }
-            }
-          else
-            state
-          end
-
         {:reply, {:error, reason}, state}
     end
   end
@@ -701,23 +683,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
           _ -> {:error, :invalid_unsubscribe_result}
         end
 
-      {:error, reason} = error ->
-        if connection_dead_error?(reason), do: :ok, else: error
+      {:error, _} = error ->
+        error
     end
   end
-
-  defp connection_dead_error?(%Lasso.JSONRPC.Error{message: message}) when is_binary(message) do
-    message_lower = String.downcase(message)
-
-    String.contains?(message_lower, "noproc") or
-      String.contains?(message_lower, "not connected") or
-      String.contains?(message_lower, "process not alive")
-  end
-
-  defp connection_dead_error?(:noproc), do: true
-  defp connection_dead_error?(:not_connected), do: true
-  defp connection_dead_error?({:noproc, _}), do: true
-  defp connection_dead_error?(_), do: false
 
   defp emit_telemetry(event, state, sub_key) do
     :telemetry.execute(

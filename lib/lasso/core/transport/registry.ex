@@ -237,13 +237,9 @@ defmodule Lasso.RPC.TransportRegistry do
   defp reusable_after_pending_cleanup?(profile, chain_id, provider_id, channel) do
     key = {profile, chain_id, provider_id, channel.instance_id}
 
-    case :ets.lookup(:lasso_runtime_provider_cleanup, key) do
-      [{^key, removal_generation}] ->
-        channel.route_generation > removal_generation
-
-      [] ->
-        true
-    end
+    Enum.all?(:ets.lookup(:lasso_runtime_provider_cleanup, key), fn {_, removal_generation} ->
+      channel.route_generation > removal_generation
+    end)
   end
 
   defp do_get_channel(profile, chain_id, provider_id, transport, opts) do

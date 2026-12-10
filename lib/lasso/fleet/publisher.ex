@@ -32,8 +32,8 @@ defmodule Lasso.Fleet.Publisher do
   def mutate(edit), do: GenServer.call(@owner, {:mutate, edit}, :infinity)
 
   @doc false
-  @spec verify_profile_runtime([map()]) :: {:ok, map()} | {:error, term()}
-  def verify_profile_runtime(specs), do: GenServer.call(@owner, {:verify, specs}, :infinity)
+  @spec census(([map()] -> {:ok, [map()], {term(), [String.t()]}} | {:error, term()})) :: term()
+  def census(edit), do: GenServer.call(@owner, {:census, edit}, :infinity)
 
   @doc false
   @spec recovery_pending?() :: boolean()
@@ -59,14 +59,12 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   @impl true
-  def handle_call(:rebuild, _from, state), do: {:reply, rebuild_current(), state}
-
-  def handle_call(:recovery_pending, _from, state), do: {:reply, state.retry != nil, state}
-
-  def handle_call({:verify, specs}, _from, state) do
-    result = Runtime.verify_profile_runtime(specs)
+  def handle_call(:rebuild, _from, state) do
+    result = rebuild_current()
     {:reply, result, schedule_recovery(state, result)}
   end
+
+  def handle_call(:recovery_pending, _from, state), do: {:reply, state.retry != nil, state}
 
   def handle_call({:push, {source, revision, documents}, ack, deadline}, from, state) do
     revisions = revisions()
@@ -90,17 +88,57 @@ defmodule Lasso.Fleet.Publisher do
 
       state = schedule_recovery(state, result)
 
-      if ack == :retired and result == :ok and Runtime.pending_cleanups() != [] do
-        {:noreply, %{state | waiters: [{from, deadline} | live_waiters(state.waiters)]}}
+      if ack == :retired and result == :ok and records != [] do
+        waiter = {from, deadline, MapSet.new(records)}
+        state = settle_waiters(%{state | waiters: [waiter | state.waiters]}, pending_records())
+        {:noreply, state}
       else
         {:reply, result, state}
       end
     else
-      {:error, _} = error -> {:reply, error, state}
+      {:error, :fleet_tables_unavailable} = error ->
+        {:reply, error, schedule_recovery(state, error)}
+
+      {:error, _} = error ->
+        {:reply, error, state}
     end
   end
 
   def handle_call({:mutate, edit}, _from, state) do
+    mutate(edit, state)
+  end
+
+  def handle_call({:census, edit}, _from, state) do
+    case mutate(edit, state) do
+      {:reply, {publication, {value, profiles}}, state} ->
+        case publication do
+          :ok ->
+            verify_census(publication, value, profiles, state)
+
+          {:error, {:runtime_reconcile_pending, _}} ->
+            verify_census(publication, value, profiles, state)
+
+          error ->
+            {:reply, error, state}
+        end
+
+      reply ->
+        reply
+    end
+  end
+
+  defp verify_census(publication, value, profiles, state) do
+    committed =
+      case Catalog.snapshot() do
+        %{fleet: fleet} -> fleet.profiles
+        nil -> %{}
+      end
+
+    result = Runtime.verify_profile_runtime(profiles, committed)
+    {:reply, {publication, value, result}, schedule_recovery(state, result)}
+  end
+
+  defp mutate(edit, state) do
     documents = Map.get((Catalog.snapshot() || %{})[:fleet] || %{}, :documents, [])
 
     case apply_mutation(edit, documents) do
@@ -145,15 +183,15 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp prepare_config_view(fleet) do
-    table = Tables.allocate(:lasso_config_store)
-
-    try do
-      :ok = ConfigView.populate(table, fleet)
-      {:ok, table}
-    catch
-      kind, reason ->
-        Tables.release(table)
-        {:error, {:config_view_preparation_failed, Exception.format_banner(kind, reason)}}
+    with {:ok, table} <- Tables.allocate(:lasso_config_store) do
+      try do
+        :ok = ConfigView.populate(table, fleet)
+        {:ok, table}
+      catch
+        kind, reason ->
+          Tables.release(table)
+          {:error, {:config_view_preparation_failed, Exception.format_banner(kind, reason)}}
+      end
     end
   end
 
@@ -203,86 +241,93 @@ defmodule Lasso.Fleet.Publisher do
 
   def handle_info({:catalog_publication_continue, _ref, _phase}, state), do: {:noreply, state}
 
+  def handle_info({:runtime_provider_removal_continue, _ref}, state), do: {:noreply, state}
+
   defp close_available(state, records, deadline) do
-    active =
-      for {_ref, {_deadline, keys}} <- state.retirements, key <- keys, into: MapSet.new(), do: key
+    active = MapSet.new(state.retirements, fn {_ref, {_deadline, {key, _}}} -> key end)
 
     records
     |> Enum.reject(fn {key, _} -> MapSet.member?(active, key) end)
+    |> Enum.sort_by(&elem(&1, 1))
+    |> Enum.uniq_by(&elem(&1, 0))
     |> Runtime.close_attachments(deadline)
   end
 
-  defp start_retirement(state, [], deadline) do
+  defp start_retirement(%{retirements: retirements} = state, [], deadline)
+       when map_size(retirements) == 0 do
     schedule_recovery(state, Runtime.stop_withdrawn_chains(deadline))
   end
 
   defp start_retirement(state, records, deadline) do
-    task = Task.async(fn -> Runtime.retire_attachments(records, deadline) end)
-    put_in(state.retirements[task.ref], {deadline, Enum.map(records, &elem(&1, 0))})
+    Enum.reduce(records, state, fn record, acc ->
+      task = Task.async(fn -> Runtime.retire_attachment(record, deadline) end)
+      put_in(acc.retirements[task.ref], {deadline, record})
+    end)
   end
 
   defp finish_retirement(state, ref, result) do
-    {{deadline, _keys}, retirements} = Map.pop!(state.retirements, ref)
-    chains = Runtime.stop_withdrawn_chains(deadline)
-    result = if result == :ok, do: chains, else: result
-    state = schedule_recovery(%{state | retirements: retirements}, result)
-    waiters = live_waiters(state.waiters)
-
-    case Runtime.pending_cleanups() do
-      [] ->
-        Enum.each(waiters, fn {from, _} -> GenServer.reply(from, result) end)
-        %{state | waiters: []}
-
-      _ when map_size(retirements) == 0 ->
-        schedule_recovery(%{state | waiters: waiters}, {:error, :pending_provider_cleanup})
-
-      _ ->
-        %{state | waiters: waiters}
-    end
-  end
-
-  defp live_waiters(waiters) do
-    now = System.monotonic_time(:millisecond)
-    Enum.filter(waiters, fn {_, deadline} -> deadline > now end)
-  end
-
-  defp recover_pending(state) do
-    fleet = (Catalog.snapshot() || %{})[:fleet]
+    {{deadline, {key, _}}, retirements} = Map.pop!(state.retirements, ref)
+    pending = pending_records()
+    state = settle_waiters(%{state | retirements: retirements}, pending)
 
     result =
-      if fleet do
-        rebuild_current()
-      else
-        :ok
-      end
+      if result == :ok and Enum.any?(pending, &match?({^key, _}, &1)),
+        do: {:error, :pending_provider_cleanup},
+        else: result
 
-    waiters = live_waiters(state.waiters)
+    state
+    |> schedule_recovery(result)
+    |> schedule_recovery(Runtime.stop_withdrawn_chains(deadline))
+  end
 
-    state =
-      schedule_recovery(
-        %{state | waiters: waiters, monitors: monitor_workers(state.monitors)},
-        result
-      )
+  defp settle_waiters(state, pending) do
+    now = System.monotonic_time(:millisecond)
 
-    if map_size(state.retirements) == 0 do
-      deadline =
-        Enum.reduce(waiters, deadline(@recovery_timeout_ms), fn {_, wait}, acc ->
-          max(wait, acc)
-        end)
+    waiters =
+      Enum.flat_map(state.waiters, fn {from, deadline, records} ->
+        outstanding = MapSet.intersection(records, pending)
 
-      {closed_result, closed} = close_available(state, Runtime.pending_cleanups(), deadline)
-      state = if result == :ok and closed_result == :ok, do: %{state | attempt: 0}, else: state
+        cond do
+          deadline <= now ->
+            []
 
-      state
-      |> schedule_recovery(closed_result)
-      |> start_retirement(closed, deadline)
-    else
-      state
-    end
+          MapSet.size(outstanding) > 0 ->
+            [{from, deadline, outstanding}]
+
+          true ->
+            GenServer.reply(from, :ok)
+            []
+        end
+      end)
+
+    %{state | waiters: waiters}
+  end
+
+  defp pending_records, do: MapSet.new(Runtime.pending_cleanups())
+
+  defp recover_pending(state) do
+    result = if Catalog.snapshot(), do: rebuild_current(), else: :ok
+    pending = pending_records()
+    state = settle_waiters(%{state | monitors: monitor_workers(state.monitors)}, pending)
+
+    deadline =
+      Enum.reduce(state.waiters, deadline(@recovery_timeout_ms), fn {_, wait, _}, acc ->
+        max(wait, acc)
+      end)
+
+    {closed_result, closed} = close_available(state, pending, deadline)
+    state = if result == :ok and closed_result == :ok, do: %{state | attempt: 0}, else: state
+
+    state
+    |> schedule_recovery(result)
+    |> schedule_recovery(closed_result)
+    |> start_retirement(closed, deadline)
   end
 
   defp monitor_workers(monitors) do
-    Enum.reduce(Runtime.supervisors() -- Map.values(monitors), monitors, fn worker, acc ->
+    workers = [Tables | Runtime.supervisors()]
+
+    Enum.reduce(workers -- Map.values(monitors), monitors, fn worker, acc ->
       case Process.whereis(worker) do
         pid when is_pid(pid) -> Map.put(acc, Process.monitor(pid), worker)
         nil -> acc
@@ -313,9 +358,25 @@ defmodule Lasso.Fleet.Publisher do
     fleet = if previous, do: Map.get(previous, :fleet, empty), else: empty
     generation = ConfigStore.route_generation()
 
-    with {:ok, retirement, _removed} <-
-           publish_fleet(fleet, ConfigStore.published_table(), generation, revisions(), nil) do
-      Runtime.runtime_reconcile_status([retirement, Runtime.reconcile(previous, fleet, false)])
+    current = ConfigStore.published_table()
+
+    config =
+      if current && :ets.info(current, :owner) == Process.whereis(Tables),
+        do: {:ok, current},
+        else: prepare_config_view(fleet)
+
+    with {:ok, table} <- config do
+      case publish_fleet(fleet, table, generation, revisions(), nil) do
+        {:ok, retirement, _removed} ->
+          Runtime.runtime_reconcile_status([
+            retirement,
+            Runtime.reconcile(previous, fleet, false)
+          ])
+
+        error ->
+          if table != current, do: Tables.release(table)
+          error
+      end
     end
   end
 
@@ -344,9 +405,8 @@ defmodule Lasso.Fleet.Publisher do
     previous = Catalog.snapshot()
 
     with {:ok, snapshot, routes} <-
-           prepare_snapshot(fleet, config, generation, previous, revisions) do
-      removed = Runtime.record_withdrawals(previous, fleet)
-      :persistent_term.put(Catalog.persistent_term_key(), snapshot)
+           prepare_snapshot(fleet, config, generation, previous, revisions),
+         {:ok, removed} <- commit_snapshot(snapshot) do
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
@@ -362,6 +422,17 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
+  defp commit_snapshot(snapshot) do
+    case Tables.commit(snapshot) do
+      {:ok, _} = result ->
+        result
+
+      error ->
+        Tables.release(snapshot.table)
+        error
+    end
+  end
+
   defp announce_websocket_routes(fleet) do
     for {{:instance, id}, %{ws_url: url}} <- fleet.rows,
         is_binary(url),
@@ -371,57 +442,59 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp prepare_snapshot(fleet, config, generation, previous, revisions) do
-    table = Tables.allocate(:lasso_provider_catalog)
-
-    try do
-      :ok = Catalog.populate(table, generation, fleet)
-      report_warnings(fleet)
-      publication_barrier(:after_catalog_populate, generation)
-
-      routes = Catalog.routing_control_routes(table)
-      plans = Catalog.routing_plans(table)
-
-      snapshot = %{
-        table: table,
-        fleet: fleet,
-        source_revisions: revisions,
-        config_table: config,
-        generation: generation,
-        routing_plans: plans,
-        request_budgets: Catalog.request_budgets(table),
-        request_aggregates: RequestAggregate.prepare(generation, plans, previous),
-        head_scopes_by_instance: fleet.head_scopes
-      }
-
-      publication_barrier(:after_control_populate, generation)
-      publication_barrier(:before_pointer_swap, generation)
-
-      :ok = AttemptProjection.prepare_routes(generation, routes)
-
-      unless AttemptProjection.routes_ready?(generation, routes),
-        do: raise("incomplete routing control publication")
-
-      {:ok, snapshot, routes}
-    catch
-      kind, reason ->
-        Tables.release(table)
-
-        if previous && :ets.info(previous.table, :size) != :undefined do
-          AttemptProjection.reconcile_routes(
-            previous.generation,
-            Catalog.routing_control_routes(previous.table)
-          )
-        end
-
-        message = Exception.format_banner(kind, reason)
-
-        :telemetry.execute([:lasso, :provider_catalog, :rebuild_failed], %{count: 1}, %{
-          trigger: :config_change,
-          message: message
-        })
-
-        {:error, {:catalog_publication_failed, message}}
+    with {:ok, table} <- Tables.allocate(:lasso_provider_catalog) do
+      populate_snapshot(table, fleet, config, generation, previous, revisions)
     end
+  end
+
+  defp populate_snapshot(table, fleet, config, generation, previous, revisions) do
+    :ok = Catalog.populate(table, generation, fleet)
+    report_warnings(fleet)
+    publication_barrier(:after_catalog_populate, generation)
+
+    routes = Catalog.routing_control_routes(table)
+    plans = Catalog.routing_plans(table)
+
+    snapshot = %{
+      table: table,
+      fleet: fleet,
+      source_revisions: revisions,
+      config_table: config,
+      generation: generation,
+      routing_plans: plans,
+      request_budgets: Catalog.request_budgets(table),
+      request_aggregates: RequestAggregate.prepare(generation, plans, previous),
+      head_scopes_by_instance: fleet.head_scopes
+    }
+
+    publication_barrier(:after_control_populate, generation)
+    publication_barrier(:before_pointer_swap, generation)
+
+    :ok = AttemptProjection.prepare_routes(generation, routes)
+
+    unless AttemptProjection.routes_ready?(generation, routes),
+      do: raise("incomplete routing control publication")
+
+    {:ok, snapshot, routes}
+  catch
+    kind, reason ->
+      Tables.release(table)
+
+      if previous && :ets.info(previous.table, :size) != :undefined do
+        AttemptProjection.reconcile_routes(
+          previous.generation,
+          Catalog.routing_control_routes(previous.table)
+        )
+      end
+
+      message = Exception.format_banner(kind, reason)
+
+      :telemetry.execute([:lasso, :provider_catalog, :rebuild_failed], %{count: 1}, %{
+        trigger: :config_change,
+        message: message
+      })
+
+      {:error, {:catalog_publication_failed, message}}
   end
 
   defp report_warnings(fleet) do

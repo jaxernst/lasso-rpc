@@ -96,11 +96,14 @@ defmodule Lasso.Fleet.Runtime do
     end
   end
 
-  @spec verify_profile_runtime([map()]) :: {:ok, map()} | {:error, term()}
-  def verify_profile_runtime(specs) do
+  @spec verify_profile_runtime([String.t()], map()) :: {:ok, map()} | {:error, term()}
+  def verify_profile_runtime(profiles, committed) do
     with true <- Enum.all?(@runtime_supervisors, &is_pid(Process.whereis(&1))),
          true <- catalog_coherent?() do
-      runtimes = Map.new(specs, &{&1.profile_id, profile_runtime([&1])})
+      runtimes =
+        for profile <- profiles, chains = committed[profile], into: %{} do
+          {profile, profile_runtime(profile, Map.keys(chains))}
+        end
 
       # Shared physical workers can appear in many tenant profiles. Attempt each
       # dependency once per census, including failures, then attribute that same
@@ -113,15 +116,9 @@ defmodule Lasso.Fleet.Runtime do
         |> Map.new(&{&1, repair_runtime_dependency(&1)})
 
       failures =
-        Map.new(
-          Enum.flat_map(runtimes, fn {id, runtime} ->
-            repaired = Enum.map(runtime_dependencies(runtime), &Map.fetch!(repairs, &1))
-
-            if runtime_reconcile_status(repaired) == :ok and profile_runtime_ready?(runtime),
-              do: [],
-              else: [{id, :profile_runtime_unavailable}]
-          end)
-        )
+        for profile <- profiles, not runtime_ready?(runtimes[profile], repairs), into: %{} do
+          {profile, :profile_runtime_unavailable}
+        end
 
       if catalog_coherent?(),
         do: {:ok, failures},
@@ -131,11 +128,15 @@ defmodule Lasso.Fleet.Runtime do
     end
   end
 
-  defp profile_runtime(specs) do
-    pairs =
-      for spec <- specs, {_alias, chain} <- spec.chains, do: {spec.profile_id, chain.chain_id}
+  defp runtime_ready?(nil, _), do: false
 
-    profile_chains = Enum.uniq(pairs)
+  defp runtime_ready?(runtime, repairs) do
+    repaired = Enum.map(runtime_dependencies(runtime), &Map.fetch!(repairs, &1))
+    runtime_reconcile_status(repaired) == :ok and profile_runtime_ready?(runtime)
+  end
+
+  defp profile_runtime(profile, chains) do
+    profile_chains = Enum.map(chains, &{profile, &1})
 
     instances =
       for {profile, chain} <- profile_chains,
@@ -145,7 +146,7 @@ defmodule Lasso.Fleet.Runtime do
 
     %{
       profile_chains: profile_chains,
-      chain_ids: pairs |> Enum.map(&elem(&1, 1)) |> Enum.uniq(),
+      chain_ids: chains,
       instances: Enum.uniq(instances)
     }
   end
@@ -424,17 +425,18 @@ defmodule Lasso.Fleet.Runtime do
     end)
   end
 
-  @spec retire_attachments([cleanup()], integer()) :: :ok | {:error, term()}
-  def retire_attachments(records, deadline) do
-    results = Enum.map(records, &{&1, retire_attachment(&1, deadline)})
+  @spec retire_attachment(cleanup(), integer()) :: :ok | {:error, term()}
+  def retire_attachment(record, deadline) do
+    result = detach_subscriptions(record, deadline)
 
-    with :ok <- SendDrain.await(records, deadline) do
-      for {record, :ok} <- results, do: :ets.delete_object(@pending_cleanup_table, record)
-      results |> Enum.map(&elem(&1, 1)) |> Enum.find(:ok, &match?({:error, _}, &1))
+    with :ok <- SendDrain.await([record], deadline),
+         :ok <- result do
+      :ets.delete_object(@pending_cleanup_table, record)
+      :ok
     end
   end
 
-  defp retire_attachment({{profile, chain, provider, instance} = key, _}, deadline) do
+  defp detach_subscriptions({{profile, chain, provider, instance} = key, _}, deadline) do
     detach_result =
       if Catalog.lookup_instance_id(profile, chain, provider) == instance,
         do: :ok,

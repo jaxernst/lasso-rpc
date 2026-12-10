@@ -46,6 +46,7 @@ defmodule Lasso.Providers.Catalog do
             String.t() => [Lasso.Observations.HeadScope.t()]
           },
           optional(:request_aggregates) => map(),
+          optional(:request_budgets) => map(),
           optional(:config_table) => :ets.tid() | nil,
           optional(:fleet) => Fleet.t(),
           optional(:source_revisions) => map()

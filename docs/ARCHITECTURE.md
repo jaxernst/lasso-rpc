@@ -211,10 +211,11 @@ A fleet source loads documents off the request path and pushes a complete snapsh
 source identity and an ordered revision. The Publisher rejects stale revisions and invalid
 documents before changing the committed snapshot. It starts missing workers before exposing
 the ConfigStore read view and catalog through one pointer, then retires removed attachments.
-A source can wait for an acknowledgement after teardown, with a timeout if retirement does
-not finish in time. Identical documents build the same fleet independently of source revisions.
+A source can wait for an acknowledgement of withdrawals pending at its commit, with a
+timeout if their retirement does not finish in time. Later commits add no work to that wait. Identical documents build the same fleet independently of source revisions.
 The source and Publisher have separate restart budgets outside the routing workers' restart
-budget. A stable table owner keeps the committed snapshot throughout control restarts. If a
+budget. A stable table owner keeps the committed snapshot throughout control restarts.
+If the owner exits, the Publisher rebuilds both indexes from the committed fleet. If a
 control subtree exhausts its budget, it restarts after a delay and health reports configuration
 availability while readiness and routing continue. Withdrawal covers the attachment's consumers
 and any upstream subscription they alone held. An already idle subscription on an instance

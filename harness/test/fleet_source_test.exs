@@ -156,6 +156,47 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "a later withdrawal does not extend an earlier acknowledgement" do
+    a = Fleet.start!(self(), "first-withdrawal")
+    b = Fleet.start!(self(), "second-withdrawal")
+    first = Tenant.open!([a])
+    second = Tenant.open!([b])
+    first_token = make_ref()
+    second_token = make_ref()
+
+    try do
+      Fleet.script(a, @method, [{:hold, first_token}], {:answer, "0x11"})
+      Fleet.script(b, @method, [{:hold, second_token}], {:answer, "0x22"})
+      first_send = Task.async(fn -> Rpc.call(first, @method, [], receive_timeout: 10_000) end)
+      second_send = Task.async(fn -> Rpc.call(second, @method, [], receive_timeout: 10_000) end)
+      assert_receive {:fleet, _, %{action: {:hold, ^first_token}}}, 3_000
+      assert_receive {:fleet, _, %{action: {:hold, ^second_token}}}, 3_000
+
+      source = make_ref()
+      first_docs = without_profile(first)
+      first_ack = Task.async(fn -> Source.push({source, 1, first_docs}) end)
+      await_withdrawal(first)
+
+      second_docs = Enum.reject(first_docs, &(&1.profile_id == second.profile))
+      second_ack = Task.async(fn -> Source.push({source, 2, second_docs}) end)
+      await_withdrawal(second)
+
+      :ok = Fleet.release(a, first_token, {:answer, "0x11"})
+      assert %{body: %{"result" => "0x11"}} = Task.await(first_send)
+      assert :ok = Task.await(first_ack, 2_000)
+      assert Task.yield(second_ack, 0) == nil
+
+      :ok = Fleet.release(b, second_token, {:answer, "0x22"})
+      assert %{body: %{"result" => "0x22"}} = Task.await(second_send)
+      assert :ok = Task.await(second_ack)
+    after
+      Tenant.close!(first)
+      Tenant.close!(second)
+      Fleet.stop(a)
+      Fleet.stop(b)
+    end
+  end
+
   test "a crashed source and Publisher leave withdrawal recoverable through a full stream transition" do
     old = Fleet.start!(self(), "shared")
     replacement = Fleet.start!(self(), "stream-replacement")
@@ -268,6 +309,101 @@ defmodule Lasso.Harness.FleetSourceTest do
 
       Tenant.close!(withdrawn)
       Tenant.close!(other)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "a withdrawal queued during a census leaves its chain retired" do
+    provider = Fleet.start!(self(), "census")
+    tenant = Tenant.open!([provider])
+    documents = ConfigStore.published_fleet().documents
+    profile = Enum.find(documents, &(&1.profile_id == tenant.profile))
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    ref = make_ref()
+    Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
+
+    try do
+      census =
+        Task.async(fn -> ConfigStore.ensure_profiles([%{profile | name: "Census edit"}]) end)
+
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, phase, _}, 3_000
+
+      withdrawal =
+        Task.async(fn -> Source.push({make_ref(), 1, List.delete(documents, profile)}) end)
+
+      Settle.await("withdrawal queued behind census", fn ->
+        {:messages, messages} = Process.info(publisher, :messages)
+
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:push, _, _, _}}, &1)),
+          do: {:ok, :queued}
+      end)
+
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+      send(publisher, {:catalog_publication_continue, ref, phase})
+      assert :ok = Task.await(census)
+      assert :ok = Task.await(withdrawal)
+      assert %{status: 404} = Rpc.call(tenant, @method)
+      assert [] == Lasso.Providers.Catalog.list_instances_for_chain(31_337)
+      refute GenServer.whereis(Lasso.Providers.ProbeCoordinator.via_name(31_337))
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "replacing the table owner restores both views from the committed fleet" do
+    provider = Fleet.start!(self(), "table-replacement")
+    tenant = Tenant.open!([provider])
+    source = make_ref()
+    storage = Process.whereis(Lasso.Fleet.Tables)
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    ref = make_ref()
+
+    try do
+      documents = ConfigStore.published_fleet().documents
+      assert :ok = Source.push({source, 1, documents})
+      assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(tenant, @method)
+      generation = ConfigStore.route_generation()
+
+      Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
+      interrupted = Task.async(fn -> Source.push({source, 2, without_profile(tenant)}) end)
+
+      for phase <- [:after_catalog_populate, :after_control_populate] do
+        assert_receive {:catalog_publication_phase, ^publisher, ^ref, ^phase, _}, 3_000
+        send(publisher, {:catalog_publication_continue, ref, phase})
+      end
+
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, :before_pointer_swap, _},
+                     3_000
+
+      GenServer.stop(storage)
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+      send(publisher, {:catalog_publication_continue, ref, :before_pointer_swap})
+      assert {:error, _} = Task.await(interrupted)
+
+      Settle.await("new table owner restored readiness and RPC", fn ->
+        with replacement when is_pid(replacement) and replacement != storage <-
+               Process.whereis(Lasso.Fleet.Tables),
+             {:ok, %{status: 200}} <- endpoint(tenant, "/api/ready"),
+             %{status: 200, body: %{"result" => "0x10"}} <- Rpc.call(tenant, @method) do
+          {:ok, :serving}
+        end
+      end)
+
+      assert ConfigStore.route_generation() == generation
+      assert {:error, {:stale_revision, 1}} = Source.push({source, 1, []})
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      Tenant.close!(tenant)
       Fleet.stop(provider)
     end
   end
@@ -385,6 +521,109 @@ defmodule Lasso.Harness.FleetSourceTest do
       Fleet.stop(old)
       Fleet.stop(new)
     end
+  end
+
+  test "unsubscribe error wording leaves the withdrawal pending on an open socket" do
+    provider = Fleet.start!(self(), "unsubscribe-rejected")
+    options = ws_options([provider])
+    tenant = Tenant.open!([provider], options)
+    survivor = Tenant.open!([provider], options)
+    wire = wire(tenant)
+    token = make_ref()
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      subscribe(wire, ["logs", %{}])
+
+      Fleet.script(
+        provider,
+        "eth_unsubscribe",
+        [{:error, -32_000, "backing node not connected"}, {:hold, token}],
+        {:answer, true}
+      )
+
+      withdrawal = Task.async(fn -> Source.push({make_ref(), 1, without_profile(tenant)}) end)
+      pid = provider.pid
+
+      assert_receive {:fleet, ^pid, %{action: {:hold, ^token}, connection: socket}}, 8_000
+      assert Process.alive?(socket)
+      assert Task.yield(withdrawal, 0) == nil
+      assert :ok = Fleet.release(provider, token, {:answer, true})
+      assert :ok = Task.await(withdrawal)
+      assert Process.alive?(socket)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "last client release marks a withdrawn transitioning attachment before detachment" do
+    old = Fleet.start!(self(), "transitioning-out")
+    replacement = Fleet.start!(self(), "transitioning-in")
+    tenant = Tenant.open!([old, replacement], ws_options([old, replacement]))
+    survivor = Tenant.open!([old], ws_options([old]))
+    wire = wire(tenant)
+    token = make_ref()
+    ref = make_ref()
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    Application.put_env(:lasso, :runtime_provider_removal_barrier, {self(), ref})
+
+    try do
+      Rpc.await_upstream_websocket(tenant, old)
+      Rpc.await_upstream_websocket(tenant, replacement)
+      id = subscribe(wire, ["logs", %{}])
+      old_pid = old.pid
+      assert_receive {:fleet, ^old_pid, %{request: %{"method" => "eth_subscribe"}}}, 3_000
+      Fleet.script(old, "eth_unsubscribe", [{:hold, token}], {:answer, true})
+
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.provider_event(tenant.profile, 31_337),
+        %Lasso.Events.Provider.Unhealthy{
+          ts: System.monotonic_time(:millisecond),
+          chain_id: 31_337,
+          provider_id: old.name
+        }
+      )
+
+      replacement_pid = replacement.pid
+
+      assert_receive {:fleet, ^replacement_pid,
+                      %{transport: :ws, request: %{"method" => "eth_blockNumber"}}},
+                     3_000
+
+      documents = update_providers(tenant, fn [_, next] -> [next] end)
+      withdrawal = Task.async(fn -> Source.push({make_ref(), 1, documents}) end)
+      assert_receive {:runtime_provider_removal_published, ^publisher, ^ref}, 3_000
+
+      wire_ref = wire.reference
+      Rpc.send!(wire, "eth_unsubscribe", [id], 2)
+      assert_receive {:rpc_frame, ^wire_ref, {:text, reply}}, 3_000
+      assert %{"result" => true} = Jason.decode!(reply)
+
+      Application.delete_env(:lasso, :runtime_provider_removal_barrier)
+      send(publisher, {:runtime_provider_removal_continue, ref})
+      assert_receive {:fleet, ^old_pid, %{action: {:hold, ^token}}}, 3_000
+      assert Task.yield(withdrawal, 0) == nil
+      assert :ok = Fleet.release(old, token, {:answer, true})
+      assert :ok = Task.await(withdrawal)
+    after
+      Application.delete_env(:lasso, :runtime_provider_removal_barrier)
+      send(publisher, {:runtime_provider_removal_continue, ref})
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(old)
+      Fleet.stop(replacement)
+    end
+  end
+
+  defp await_withdrawal(tenant) do
+    Settle.await("withdrawn profile stops accepting requests", fn ->
+      if Rpc.call(tenant, @method).status == 404, do: {:ok, :withdrawn}
+    end)
   end
 
   defp assert_control_restarts(owner, supervisor) do
