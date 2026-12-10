@@ -11,6 +11,186 @@ defmodule Lasso.Harness.ProfileReloadTest do
   @method "eth_gasPrice"
   @chain 31_337
 
+  test "cold boot serves HTTP with an offline WebSocket-only secondary" do
+    with_fleets(["primary"], fn [primary] ->
+      Fleet.script(primary, @method, [], {:answer, "0x1"})
+
+      directory =
+        Path.join(System.tmp_dir!(), "lasso-cold-boot-#{System.pid()}-#{Unique.integer()}")
+
+      profiles = Path.join(directory, "profiles")
+      File.mkdir_p!(profiles)
+      on_exit(fn -> File.rm_rf!(directory) end)
+
+      secondary = offline_secondary()
+
+      config = %{
+        chains: %{
+          anvil: %{
+            chain_id: @chain,
+            head_policy: "off",
+            providers: [
+              %{id: primary.name, name: primary.name, url: primary.url, priority: 1},
+              secondary
+            ]
+          }
+        }
+      }
+
+      File.write!(
+        Path.join(profiles, "public.yml"),
+        "---\nname: Public\nslug: public\n---\n" <> Jason.encode!(config)
+      )
+
+      port = free_port()
+
+      app =
+        Port.open({:spawn_executable, System.find_executable("mix")}, [
+          :binary,
+          :exit_status,
+          :stderr_to_stdout,
+          {:args, ["run", "--no-compile", "--no-deps-check", "-e", "IO.gets(\"\")"]},
+          {:env,
+           Enum.map(
+             [
+               {"MIX_ENV", "test"},
+               {"PORT", Integer.to_string(port)},
+               {"LASSO_PROFILES_DIR", profiles},
+               {"LASSO_SNAPSHOTS_DIR", Path.join(directory, "snapshots")}
+             ],
+             fn {key, value} -> {String.to_charlist(key), String.to_charlist(value)} end
+           )}
+        ])
+
+      try do
+        request =
+          Finch.build(
+            :post,
+            "http://127.0.0.1:#{port}/rpc/profile/public/priority/#{@chain}",
+            [{"content-type", "application/json"}],
+            Jason.encode!(%{jsonrpc: "2.0", id: 1, method: @method, params: []})
+          )
+
+        Settle.await(
+          "cold boot HTTP RPC with offline WS secondary",
+          fn ->
+            with {:ok, %{body: body}} <-
+                   Finch.request(request, Lasso.Finch, receive_timeout: 500),
+                 {:ok, %{"result" => "0x1"}} <- Jason.decode(body) do
+              {:ok, :served}
+            end
+          end,
+          12_000
+        )
+      after
+        with {:os_pid, pid} <- Port.info(app, :os_pid) do
+          System.cmd("kill", ["-KILL", Integer.to_string(pid)])
+          assert_receive {^app, {:exit_status, _}}, 5_000
+        end
+      end
+    end)
+  end
+
+  test "reload publishes an offline WebSocket-only secondary and keeps HTTP serving" do
+    with_fleets(["primary"], fn [primary] ->
+      Fleet.script(primary, @method, [], {:answer, "0x1"})
+      secondary = offline_secondary()
+      tenant = Tenant.open!([primary])
+
+      try do
+        assert_result(tenant, "0x1")
+
+        assert tenant ==
+                 Tenant.replace!(tenant, [primary, %{name: secondary.id, url: nil}],
+                   providers: %{secondary.id => %{"ws_url" => secondary.ws_url}}
+                 )
+
+        assert {:ok, %{url: nil, ws_url: url}} =
+                 ConfigStore.get_provider(tenant.profile, @chain, secondary.id)
+
+        assert url == secondary.ws_url
+        assert_result(tenant, "0x1")
+      after
+        Tenant.close!(tenant)
+      end
+    end)
+  end
+
+  @tag timeout: 65_000
+  test "an added WebSocket instance keeps its stream past the default heads timeout" do
+    with_fleets(["primary", "added"], fn [primary, added] ->
+      tenant = Tenant.open!([primary])
+
+      Tenant.replace!(tenant, [primary, added],
+        chain: %{"websocket" => %{"new_heads_timeout_ms" => 120_000}},
+        providers: %{added.name => %{"ws_url" => added.ws_url, "subscribe_new_heads" => true}}
+      )
+
+      uri = %{
+        URI.parse(tenant.rpc_url)
+        | scheme: "ws",
+          path: "/ws/rpc/profile/#{tenant.profile}/priority/#{@chain}"
+      }
+
+      wire = Rpc.wire!(URI.to_string(uri))
+      ref = wire.reference
+
+      try do
+        Rpc.await_upstream_websocket(tenant, added)
+        Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+        assert_receive {:rpc_frame, ^ref, {:text, reply}}, 5_000
+        assert %{"id" => 1, "result" => subscription} = Jason.decode!(reply)
+
+        report =
+          Settle.await("added upstream subscription", fn ->
+            if report = Enum.find(Fleet.drain(added), &(&1.request["method"] == "eth_subscribe")),
+              do: {:ok, report}
+          end)
+
+        Fleet.notify(report, head(1000))
+        assert_head(ref, subscription, 1000)
+
+        stale = Settle.listen([:lasso, :upstream_subscriptions, :staleness_detected]).id
+        instance = Catalog.lookup_instance_id(tenant.profile, @chain, added.name)
+
+        refute_receive {:surface, ^stale, _, _,
+                        %{instance_id: ^instance, sub_key: "{:newHeads}"}},
+                       43_000
+
+        Fleet.notify(report, head(1001))
+        assert_head(ref, subscription, 1001)
+      after
+        if Process.alive?(wire.pid), do: Rpc.close!(wire)
+        Tenant.close!(tenant)
+      end
+    end)
+  end
+
+  defp head(height) do
+    hex = fn n -> "0x" <> String.pad_leading(Integer.to_string(n, 16), 64, "0") end
+
+    %{
+      "number" => "0x" <> Integer.to_string(height, 16),
+      "hash" => hex.(height),
+      "parentHash" => hex.(height - 1),
+      "timestamp" => Fleet.block_timestamp()
+    }
+  end
+
+  defp assert_head(ref, subscription, height) do
+    assert_receive {:rpc_frame, ^ref, {:text, frame}}, 5_000
+
+    assert %{
+             "method" => "eth_subscription",
+             "params" => %{
+               "subscription" => ^subscription,
+               "result" => %{"number" => "0x" <> number}
+             }
+           } = Jason.decode!(frame)
+
+    assert String.to_integer(number, 16) == height
+  end
+
   test "a single-provider replacement serves without failed requests while its worker is held" do
     with_fleets(["previous", "replacement"], fn [previous, replacement] ->
       Fleet.script(previous, @method, [], {:answer, "0x1"})
@@ -187,6 +367,22 @@ defmodule Lasso.Harness.ProfileReloadTest do
       if Enum.any?(messages, &match?({:"$gen_call", _, :which_children}, &1)),
         do: {:ok, :held}
     end)
+  end
+
+  defp offline_secondary do
+    %{
+      id: "offline-secondary",
+      name: "Offline secondary",
+      ws_url: "ws://127.0.0.1:#{free_port()}",
+      priority: 2
+    }
+  end
+
+  defp free_port do
+    {:ok, listener} = :gen_tcp.listen(0, ip: {127, 0, 0, 1})
+    {:ok, port} = :inet.port(listener)
+    :ok = :gen_tcp.close(listener)
+    port
   end
 
   defp with_fleets(names, run) do

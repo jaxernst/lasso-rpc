@@ -51,10 +51,17 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   # Client API
 
-  @spec start_link({pos_integer(), String.t()}) :: GenServer.on_start()
+  @spec start_link({pos_integer(), String.t()} | {pos_integer(), String.t(), pos_integer()}) ::
+          GenServer.on_start()
   def start_link({chain_id, instance_id})
       when is_integer(chain_id) and chain_id > 0 and is_binary(instance_id) do
-    GenServer.start_link(__MODULE__, {chain_id, instance_id}, name: via(instance_id))
+    start_link({chain_id, instance_id, calculate_staleness_threshold(instance_id, chain_id)})
+  end
+
+  def start_link({chain_id, instance_id, timeout} = args)
+      when is_integer(chain_id) and chain_id > 0 and is_binary(instance_id) and
+             is_integer(timeout) and timeout > 0 do
+    GenServer.start_link(__MODULE__, args, name: via(instance_id))
   end
 
   @spec via(String.t()) :: {:via, Registry, {atom(), tuple()}}
@@ -104,7 +111,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   # GenServer Callbacks
 
   @impl true
-  def init({chain_id, instance_id}) do
+  def init({chain_id, instance_id, new_heads_staleness_threshold_ms}) do
     InstanceEventBus.subscribe(Lasso.Topics.ws_subs_instance(instance_id))
     InstanceEventBus.subscribe(Lasso.Topics.ws_conn_instance(instance_id))
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.instance_config_updated(instance_id))
@@ -115,8 +122,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       Lasso.Topics.instance_sub_manager_restarted(chain_id),
       {:instance_sub_manager_restarted, instance_id}
     )
-
-    new_heads_staleness_threshold_ms = calculate_staleness_threshold(instance_id, chain_id)
 
     {:ok,
      %__MODULE__{

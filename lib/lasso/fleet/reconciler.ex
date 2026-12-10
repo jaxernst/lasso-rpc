@@ -5,10 +5,8 @@ defmodule Lasso.Fleet.Reconciler do
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
   alias Lasso.RPC.{ChainSupervisor, TransportRegistry}
-  alias Lasso.RPC.Transport.WebSocket.Connection
 
   @supervisor Lasso.Providers.InstanceDynamicSupervisor
-  @startup_timeout_ms 5_000
 
   @type running :: %{optional(String.t()) => pid()}
   @type profile_chain :: {String.t(), pos_integer()}
@@ -37,18 +35,13 @@ defmodule Lasso.Fleet.Reconciler do
       %{starts: starts, stops: stops} = plan(instances, running)
 
       Enum.reduce_while(starts, {:ok, %{}, stops}, fn {id, instance}, {:ok, started, stops} ->
-        wait_for_ws =
-          Enum.any?(stops, fn {old, _pid} ->
-            case Catalog.get_instance(old) do
-              {:ok, %{chain_id: chain}} when chain == instance.chain_id ->
-                InstanceState.read_ws_status(old).status == :connected
+        [profile | _] = Map.fetch!(fleet.rows, {:instance_refs, id})
+        chain = fleet.profiles[profile][instance.chain_id]
 
-              _ ->
-                false
-            end
-          end)
+        instance =
+          Map.put(instance, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
 
-        case start(id, instance, wait_for_ws) do
+        case start(id, instance) do
           {:ok, pid} ->
             {:cont, {:ok, Map.put(started, id, pid), stops}}
 
@@ -76,11 +69,9 @@ defmodule Lasso.Fleet.Reconciler do
           do: {profile, chain, config}
 
     Enum.reduce_while(chains, {:ok, []}, fn {profile, chain, config}, {:ok, started} ->
-      supervisor = Lasso.ProfileChainSupervisor
       spec = {ChainSupervisor, {profile, chain, config}}
-      name = ChainSupervisor.via_name(profile, chain)
 
-      case start_child(supervisor, spec, name) do
+      case start_child(Lasso.ProfileChainSupervisor, spec) do
         {:ok, _} ->
           {:cont, {:ok, [{profile, chain} | started]}}
 
@@ -105,7 +96,7 @@ defmodule Lasso.Fleet.Reconciler do
   def ensure(id) do
     with {:ok, instance} <- Catalog.get_instance(id) do
       case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-        nil -> start(id, instance, false)
+        nil -> start(id, instance)
         pid -> {:ok, pid}
       end
     end
@@ -156,123 +147,24 @@ defmodule Lasso.Fleet.Reconciler do
       do: send(store, {:runtime_reconcile_needed, :instance_stop})
   end
 
-  defp start(id, instance, wait_for_ws) do
-    with :ok <- validate_endpoints(instance) do
-      result =
-        start_child(
-          @supervisor,
-          {InstanceSupervisor, {id, instance}},
-          InstanceSupervisor.via_name(id)
-        )
-
-      case result do
-        {:ok, pid} ->
-          await_transport(id, instance, pid, wait_for_ws)
-
-        {:existing, _pid} = existing ->
-          existing
-
-        {:error, _} = error ->
-          InstanceState.clear(id)
-          error
-      end
-    end
-  end
-
-  defp validate_endpoints(instance) do
-    Enum.reduce_while([instance.url, instance.ws_url], :ok, fn
-      nil, :ok ->
-        {:cont, :ok}
-
-      url, :ok ->
-        case Lasso.Config.ConfigValidator.validate_provider_url(url) do
-          :ok -> {:cont, :ok}
-          {:error, _} = error -> {:halt, error}
-        end
-    end)
-  end
-
-  defp start_child(supervisor, child, name) do
-    ticket = :atomics.new(1, [])
-    spec = Supervisor.child_spec(child, [])
-    spec = %{spec | start: {__MODULE__, :start_with_ticket, [spec.start, ticket]}}
-
-    case DynamicSupervisorCall.start_child(supervisor, spec) do
-      {:ok, _} = started ->
-        started
-
-      {:error, {:already_started, pid}} ->
-        {:existing, pid}
-
-      failure ->
-        :atomics.put(ticket, 1, -1)
-
-        if pid = GenServer.whereis(name),
-          do: DynamicSupervisorCall.terminate_child(supervisor, pid)
-
-        {:error, failure}
-    end
-  end
-
-  # A call may reach a suspended supervisor after its caller has timed out.
-  # Cancel the queued start while keeping the permanent child's restart valid.
-  @doc false
-  @spec start_with_ticket({module(), atom(), [term()]}, reference()) :: Supervisor.on_start()
-  def start_with_ticket({module, function, args}, ticket) do
-    case :atomics.get(ticket, 1) do
-      -1 ->
-        :ignore
-
-      1 ->
-        apply(module, function, args)
-
-      0 ->
-        case apply(module, function, args) do
-          {:ok, pid} = started ->
-            case :atomics.compare_exchange(ticket, 1, 0, 1) do
-              :ok ->
-                started
-
-              -1 ->
-                Supervisor.stop(pid)
-                :ignore
-            end
-
-          other ->
-            other
-        end
-    end
-  end
-
-  defp await_transport(id, %{url: url, ws_url: ws}, pid, wait_for_ws)
-       when is_binary(ws) and (is_nil(url) or wait_for_ws) do
-    case await_websocket(id, System.monotonic_time(:millisecond) + @startup_timeout_ms) do
-      :ok ->
-        {:ok, pid}
-
+  defp start(id, instance) do
+    case start_child(@supervisor, {InstanceSupervisor, {id, instance}}) do
       {:error, _} = error ->
-        stop(%{id => pid})
+        InstanceState.clear(id)
         error
+
+      started ->
+        started
     end
   end
 
-  defp await_transport(_id, _instance, pid, _wait_for_ws), do: {:ok, pid}
-
-  defp await_websocket(id, deadline) do
-    remaining = deadline - System.monotonic_time(:millisecond)
-
-    cond do
-      remaining <= 0 ->
-        {:error, :transport_not_ready}
-
-      match?({:ok, _}, Connection.transport_snapshot(id, remaining)) ->
-        :ok
-
-      true ->
-        Process.sleep(min(remaining, 25))
-        await_websocket(id, deadline)
+  defp start_child(supervisor, spec) do
+    case DynamicSupervisor.start_child(supervisor, spec) do
+      {:ok, _} = started -> started
+      {:error, {:already_started, pid}} -> {:existing, pid}
+      failure -> {:error, failure}
     end
   catch
-    :exit, _ -> {:error, :transport_not_ready}
+    :exit, reason -> {:error, {:supervisor_exit, reason}}
   end
 end

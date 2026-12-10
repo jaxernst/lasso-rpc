@@ -171,7 +171,9 @@ The validated fleet supplies ConfigStore indexes and provider catalog entries. T
 starts missing provider workers and profile transport registries, attaches live request-budget
 counters, then exposes both sets of indexes through one persistent-term snapshot. The Reconciler
 stops removed provider workers after publication. A failed preparation retains the previous
-snapshot and stops the workers it started.
+snapshot and stops the workers it started. Fleet validation checks endpoint syntax before
+preparation. WebSocket workers connect asynchronously, so publication depends on local worker
+startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 

@@ -15,7 +15,7 @@ defmodule Lasso.Providers.InstanceSupervisor do
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Transport.WebSocket.Connection
 
-  @spec start_link(String.t()) :: Supervisor.on_start()
+  @spec start_link(String.t() | {String.t(), map()}) :: Supervisor.on_start()
   def start_link(instance_id) when is_binary(instance_id) do
     case Catalog.get_instance(instance_id) do
       {:ok, instance} -> start_link({instance_id, instance})
@@ -51,7 +51,7 @@ defmodule Lasso.Providers.InstanceSupervisor do
       []
       |> maybe_add_circuit(:http, instance_id, instance.url, http_circuit_config)
       |> maybe_add_circuit(:ws, instance_id, instance.ws_url, ws_circuit_config)
-      |> maybe_add_subscription_manager(instance_id, instance.chain_id, instance.ws_url)
+      |> maybe_add_subscription_manager(instance_id, instance)
       |> maybe_add_ws_connection(instance_id, instance)
       |> Enum.reverse()
 
@@ -91,11 +91,14 @@ defmodule Lasso.Providers.InstanceSupervisor do
     children
   end
 
-  defp maybe_add_subscription_manager(children, instance_id, chain_id, ws_url)
+  defp maybe_add_subscription_manager(children, instance_id, %{ws_url: ws_url} = instance)
        when is_binary(ws_url) do
+    args = {instance.chain_id, instance_id}
+    timeout = Map.get(instance, :prepared_new_heads_timeout_ms)
+
     child = %{
       id: {:subscription_manager, instance_id},
-      start: {InstanceSubscriptionManager, :start_link, [{chain_id, instance_id}]},
+      start: {__MODULE__, :start_subscription_manager, [args, timeout]},
       type: :worker,
       restart: :permanent,
       shutdown: 5_000
@@ -104,7 +107,19 @@ defmodule Lasso.Providers.InstanceSupervisor do
     [child | children]
   end
 
-  defp maybe_add_subscription_manager(children, _instance_id, _chain_id, _ws_url), do: children
+  defp maybe_add_subscription_manager(children, _instance_id, _instance), do: children
+
+  # A restart of a published manager uses the active policy, including retained profile edits.
+  @doc false
+  @spec start_subscription_manager({pos_integer(), String.t()}, pos_integer() | nil) ::
+          GenServer.on_start()
+  def start_subscription_manager({chain_id, instance_id} = args, prepared_timeout) do
+    if prepared_timeout && Catalog.get_instance_refs(instance_id) == [] do
+      InstanceSubscriptionManager.start_link({chain_id, instance_id, prepared_timeout})
+    else
+      InstanceSubscriptionManager.start_link(args)
+    end
+  end
 
   @spec via_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_name(instance_id) do
