@@ -2,16 +2,18 @@
 // mock upstream process and port block, so upstream logs never mix.
 // Usage: node runner.mjs <scenario> [candidates comma list] [duration_s]
 // See README.md for candidates, scenarios and environment variables.
-import { spawn, execFileSync } from "node:child_process";
+import { spawn, execFile, execFileSync } from "node:child_process";
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
 import os from "node:os";
 import net from "node:net";
+import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
 import { trueHead } from "./mock.mjs";
 import { signedTransfer, txHash } from "./tx.mjs";
 
+const exec = promisify(execFile);
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const PORT_BASE = Number(process.env.PORT_BASE || 43000);
 const BLOCK = 60;
@@ -94,6 +96,8 @@ const SCENARIOS = {
     ],
     backfill: { span: 100_000, window: 10_000, every_ms: 6000 },
   },
+  // The embedded request API can fail over from a pin.
+  P1: { up: [{ latency_ms: 20, refuse_methods: ["eth_getBalance"] }, { latency_ms: 60 }, { latency_ms: 120 }], pinned: true },
   // Real endpoints from UPSTREAMS, read mix only, no injected faults.
   R: { up: [], real: true },
 };
@@ -113,8 +117,8 @@ if (!scenario) throw new Error("unknown scenario " + scenarioName);
 const requested = (candArg || "direct,race2,lasso,lasso-fastest,lasso-bf").split(",");
 for (const n of requested) if (!CANDIDATES[n]) throw new Error("unknown candidate " + n);
 // Idle scenarios measure a proxy process the kit starts, so they run the Lasso candidates only.
-const candNames = scenario.idle_s ? requested.filter((n) => CANDIDATES[n].proxy === "lasso") : requested;
-if (candNames.length < requested.length) console.log(`${scenarioName} is idle; skipping ${requested.filter((n) => !candNames.includes(n)).join(", ")}`);
+const candNames = (scenario.idle_s || scenario.pinned) ? requested.filter((n) => CANDIDATES[n].proxy === "lasso") : requested;
+if (candNames.length < requested.length) console.log(`${scenarioName} uses Lasso alone; skipping ${requested.filter((n) => !candNames.includes(n)).join(", ")}`);
 const DURATION_S = Number(scenario.duration_s || durArg || 180);
 const RUN_ID = process.env.RUN_ID || `${scenarioName}-${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}`;
 const OUT = path.resolve(process.env.RESULTS_DIR || path.join(KIT, "results", "runs"), RUN_ID);
@@ -356,7 +360,19 @@ function startProxy(name, c, dir) {
       // distribution port inside this candidate's port block.
       RELEASE_NODE: `lasso_trial_${name.replace(/-/g, "_")}_${process.pid}@127.0.0.1`, RELEASE_COOKIE: crypto.randomBytes(16).toString("hex"),
       ERL_AFLAGS: `-kernel inet_dist_listen_min ${c.dist} inet_dist_listen_max ${c.dist}` };
-    return start(path.join(rel, "bin/lasso"), ["start"], { env, cwd: dir }, path.join(dir, "proxy.log"));
+    const bin = path.join(rel, "bin/lasso");
+    const child = start(bin, ["start"], { env, cwd: dir }, path.join(dir, "proxy.log"));
+    if (scenario.pinned) {
+      // The RPC helper is a separate node, so it needs its own distribution port.
+      const rpcEnv = { ...env, ERL_AFLAGS: "" };
+      child.sendPinned = async (body) => {
+        const encoded = Buffer.from(JSON.stringify(body)).toString("base64");
+        const request = `Code.require_file(${JSON.stringify(path.join(KIT, "pinned.exs"))}); TrialPinned.request(${CHAINS[0]}, "${encoded}")`;
+        const { stdout } = await exec(bin, ["rpc", request], { env: rpcEnv, cwd: dir, timeout: CLIENT_TIMEOUT_MS });
+        return { status: 200, json: JSON.parse(stdout.trim()) };
+      };
+    }
+    return child;
   }
   if (c.proxy === "endpoint" && process.env.ENDPOINT_CMD) {
     const env = { ...process.env, TRIAL_UPSTREAMS: upstreamUrls(c).join(",") };
@@ -426,7 +442,8 @@ function makeSender(name, c) {
 function schedule() {
   if (scenario.broadcast) return Array.from({ length: scenario.broadcast }, (_, i) => ({ at: (i * 1000) / RATE, seq: i, method: "eth_sendRawTransaction", nonce: i }));
   const n = DURATION_S * RATE;
-  const reads = methodSequence(n).map((m, i) => ({ at: (i * 1000) / RATE, seq: i, method: scenario.method ?? m }));
+  const methods = scenario.pinned ? Array(n).fill("eth_getBalance") : methodSequence(n);
+  const reads = methods.map((m, i) => ({ at: (i * 1000) / RATE, seq: i, method: scenario.method ?? m }));
   if (!scenario.sends_every_ms) return reads;
   const sends = Array.from({ length: Math.floor((DURATION_S * 1000) / scenario.sends_every_ms) }, (_, k) =>
     ({ at: k * scenario.sends_every_ms + 100, seq: 100_000 + k, method: "eth_sendRawTransaction", nonce: k }));
@@ -472,8 +489,8 @@ async function pollRealHead() {
   return { stop: () => { clearInterval(heads); clearInterval(txs); } };
 }
 
-async function runWorkload(name, c, dir, meta, startAt) {
-  const send = makeSender(name, c);
+async function runWorkload(name, c, dir, meta, startAt, proxy) {
+  const send = proxy?.sendPinned ?? makeSender(name, c);
   const rec = fs.createWriteStream(path.join(dir, "client.jsonl"));
   await sleep(startAt - now());
   const runStart = now();
@@ -655,7 +672,7 @@ async function execute({ name, c, dir, meta, proxy }, startAt) {
     meta.load_avg_start = os.loadavg().map((x) => +x.toFixed(2));
     if (scenario.idle_s) return Object.assign(meta, await idleRun(name, c, dir, proxy));
     const s0 = proxy && processTree(proxy.pid);
-    Object.assign(meta, await runWorkload(name, c, dir, meta, startAt));
+    Object.assign(meta, await runWorkload(name, c, dir, meta, startAt, proxy));
     const s1 = proxy && processTree(proxy.pid);
     if (proxy) meta.resources_during_run = { rss_mb_end: +(s1.rss_kb / 1024).toFixed(1), cpu_s: +(s1.cpu_s - s0.cpu_s).toFixed(2) };
   } catch (e) {

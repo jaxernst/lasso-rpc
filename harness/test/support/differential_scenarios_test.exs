@@ -17,6 +17,22 @@ defmodule Lasso.Test.Harness.DifferentialScenariosTest do
     end
   end
 
+  test "an embedded failover pin tries its peers in priority order" do
+    Scenario.run(%{
+      seed: :pinned_failover,
+      kind: :read,
+      client: :pinned_failover,
+      timeout_ms: 1_500,
+      head_policy: "off",
+      slow_writer: nil,
+      upstreams: [
+        %{name: "up1", actions: [{:status, 503, [], "unavailable"}], lookup: {:answer, nil}},
+        %{name: "up2", actions: [{:status, 503, [], "unavailable"}], lookup: {:answer, nil}},
+        %{name: "up3", actions: [{:answer, "0x33"}], lookup: {:answer, nil}}
+      ]
+    })
+  end
+
   # Scenarios the seeds reach too rarely to count on.
   @fixed %{
     "a rate-limited first route whose capacity writer is slowed past the deadline" => %{

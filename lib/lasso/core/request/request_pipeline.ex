@@ -463,8 +463,20 @@ defmodule Lasso.RPC.RequestPipeline do
               []
             end
 
-          declared_serving(primary_channels, method) ++
-            Selection.select_channels_from_phase(capture, method, selection_opts, phase)
+          pinned =
+            primary_channels
+            |> declared_serving(method)
+            |> deduplicate_attempted_instances(ctx)
+
+          case Selection.select_channel_candidates_from_phase(
+                 capture,
+                 method,
+                 selection_opts,
+                 phase
+               ) do
+            %CandidateCursor{} = cursor -> CandidateCursor.pin(cursor, pinned)
+            channels -> pinned ++ channels
+          end
 
         {:error, :not_found} ->
           []

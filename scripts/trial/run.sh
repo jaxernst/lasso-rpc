@@ -14,7 +14,7 @@ case "$SET" in
   degraded) SCENARIOS="S12" ;;
   learning) SCENARIOS="L1 L2 S5 S12 B1 S3 L3 L1d" ;;
   idle) SCENARIOS="S8 S10" ;;
-  all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D3 S9a S8 S10" ;;
+  all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D3 S9a S8 S10 P1" ;;
   *) SCENARIOS="$(printf '%s' "$SET" | tr ',' ' ')" ;;
 esac
 

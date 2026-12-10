@@ -31,7 +31,7 @@ defmodule RequestCost.Workload do
     end
   end
 
-  def prepare(:failover, fixture) do
+  def prepare(scenario, fixture) when scenario in [:failover, :pinned_failover] do
     %{tenant: tenant, primary: primary} = fixture
     Fleet.script(primary, @method, [], {:answer, "0x1"})
 
@@ -59,6 +59,27 @@ defmodule RequestCost.Workload do
     after
       5_000 -> raise "WebSocket read timed out"
     end
+  end
+
+  def request(:pinned_failover, %{tenant: tenant, primary: primary}) do
+    options = %RequestOptions{
+      profile: tenant.profile,
+      strategy: :priority,
+      timeout_ms: 5_000,
+      transport: :http,
+      provider_override: primary.name,
+      failover_on_override: true
+    }
+
+    {:ok, response, _} =
+      RequestCost.Measure.root(fn ->
+        result = RequestPipeline.execute_via_channels(31_337, @method, @params, options)
+        {:ok, response, _} = result
+        Lasso.RPC.Response.Capacity.release(response, :consumed)
+        result
+      end)
+
+    assert %{"result" => "0x2"} = Jason.decode!(response.raw_bytes)
   end
 
   def request(scenario, %{tenant: tenant}) do
@@ -98,12 +119,14 @@ defmodule RequestCost.Workload do
     expected =
       case scenario do
         :batch -> count * 10
-        :failover -> count * 2
+        scenario when scenario in [:failover, :pinned_failover] -> count * 2
         _ -> count
       end
 
     assert calls(primary) - p0 == expected
-    assert calls(alternate) - a0 == if(scenario == :failover, do: count, else: 0)
+
+    assert calls(alternate) - a0 ==
+             if(scenario in [:failover, :pinned_failover], do: count, else: 0)
   end
 
   def calls(fleet), do: Enum.count(Fleet.drain(fleet), &(&1.request["method"] == @method))

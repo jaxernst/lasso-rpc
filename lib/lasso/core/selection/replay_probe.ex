@@ -1,5 +1,8 @@
 defmodule Lasso.RPC.Selection.ReplayProbe do
-  @moduledoc false
+  @moduledoc """
+  A trace build never serves staging or production traffic until its recorder has a
+  bounded, nonblocking sink that drops on saturation and stops at a byte cap.
+  """
 
   require Logger
 
@@ -309,7 +312,9 @@ defmodule Lasso.RPC.Selection.ReplayProbe do
   defp sanitize({:channel, _, _}, {:error, _}), do: {:error, :channel_lookup_failed}
   defp sanitize(_key, value), do: value
 
-  defp operation_args(:prepend_preview, [channels]), do: [Enum.map(channels, &channel/1)]
+  defp operation_args(name, [channels]) when name in [:pin, :prepend_preview],
+    do: [Enum.map(channels, &channel/1)]
+
   defp operation_args(_name, args), do: args
 
   def outcome({:ok, channel, _cursor}), do: {:ok, route(channel)}

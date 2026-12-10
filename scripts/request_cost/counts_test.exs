@@ -14,7 +14,7 @@ defmodule RequestCost.CountsTest do
     samples = String.to_integer(System.get_env("LASSO_COUNT_SAMPLES", "40"))
 
     counts =
-      for scenario <- [:read, :failover, :batch, :websocket], into: %{} do
+      for scenario <- [:read, :failover, :pinned_failover, :batch, :websocket], into: %{} do
         counts =
           Workload.with_fixture(fn fixture ->
             for _ <- 1..30 do
