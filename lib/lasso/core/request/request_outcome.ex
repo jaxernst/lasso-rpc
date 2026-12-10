@@ -3,7 +3,13 @@ defmodule Lasso.RPC.RequestOutcome do
   Builds terminal facts and hands them off through the configured Outcome hook.
 
   The hook may only do local, non-blocking work (an ETS or atomics write, a cast,
-  or a telemetry event), never I/O or a call.
+  or a telemetry event), never I/O or a call. It must not link, trap exits,
+  or send exit signals. Only catchable failures are isolated.
+
+  An Outcome is delivered for each admitted item whose owning process lives to
+  finish it, and the item is billable only when its answer is handed to the
+  transport. If the owner ends first, it publishes `:caller_gone` when it can
+  still publish. An untrappable kill yields no Outcome.
   """
 
   require Logger
@@ -14,47 +20,23 @@ defmodule Lasso.RPC.RequestOutcome do
 
   @spec finish(:ok | :error, term(), RequestContext.t(), map()) :: Outcome.t()
   def finish(status, value, ctx, observation \\ %{}) do
-    origin = if ctx.opts, do: ctx.opts.request_origin, else: :client
-    ingress = if ctx.opts, do: ctx.opts.ingress_transport, else: ctx.transport
-    ending = Map.get(observation, :ending, ending(status, ctx))
-    facts = facts(ctx, observation)
-    attempts = RequestContext.dispatch_count(ctx) || 0
-
     Outcome.request(
-      ctx,
-      ending,
-      %{
-        request_origin: origin,
-        ingress_transport: ingress,
-        batch_position: ctx.opts && ctx.opts.batch_position,
-        estimated_cu: ctx.opts && ctx.opts.estimated_cu,
-        attempts: attempts,
-        retries: facts.retries
-      },
-      error_fields(value, attempts, facts.attempted_channels),
-      facts
+      facts(
+        ctx,
+        value,
+        Map.get_lazy(observation, :ending, fn -> ending(status, ctx) end),
+        observation[:elapsed_us]
+      )
     )
   end
 
   @spec local(atom(), term(), map()) :: Outcome.t()
-  def local(status, value, attrs) do
-    context = %{
-      request_id: attrs.op_id,
-      method: attrs.method,
-      chain_id: attrs.chain_id,
-      public_response_attempt: nil,
-      executed_channel: nil
-    }
-
-    facts = Map.take(attrs, [:dispatch_certainty])
-
-    Outcome.request(
-      context,
-      status,
-      Map.put_new(attrs, :attempts, 0),
-      error_fields(value, 0, []),
-      Map.merge(Outcome.defaults(), facts)
-    )
+  def local(ending, error, attrs) do
+    attrs
+    |> Map.put_new(:attempts, 0)
+    |> Map.put(:ending, ending)
+    |> Map.put(:final_error, error_fields(error, 0, []))
+    |> Outcome.request()
   end
 
   defp ending(_status, %{public_response_attempt: %{kind: :success}}), do: :upstream_success
@@ -78,7 +60,7 @@ defmodule Lasso.RPC.RequestOutcome do
 
   defp capability_exhaustion?(_count, _ledger), do: false
 
-  defp facts(ctx, observation) do
+  defp facts(ctx, value, ending, elapsed_us) do
     {{safety, source}, attempts, refusals, retries} =
       case RequestContext.execution_safety(ctx) do
         nil ->
@@ -89,7 +71,21 @@ defmodule Lasso.RPC.RequestOutcome do
            RequestContext.budget_refusals(ctx), RequestContext.retries(ctx)}
       end
 
-    Map.merge(Outcome.defaults(), %{
+    count = RequestContext.dispatch_count(ctx) || 0
+
+    %{
+      op_id: ctx.request_id,
+      method: ctx.method,
+      chain_id: ctx.chain_id,
+      origin: if(ctx.opts, do: ctx.opts.request_origin, else: :client),
+      ingress_transport: if(ctx.opts, do: ctx.opts.ingress_transport, else: ctx.transport),
+      batch_position: ctx.opts && ctx.opts.batch_position,
+      estimated_cu: ctx.opts && ctx.opts.estimated_cu,
+      attempts: count,
+      ending: ending,
+      selected_response: ctx.public_response_attempt,
+      served_provider: ctx.executed_channel && ctx.executed_channel.provider_id,
+      final_error: error_fields(value, count, attempts),
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),
@@ -99,7 +95,7 @@ defmodule Lasso.RPC.RequestOutcome do
       fallback_depth: ctx.fallback_depth,
       fallback_reason: ctx.fallback_reason,
       dispatch_certainty: get_in(ctx.request, [:request_dispatch_certainty]),
-      elapsed_us: Map.get(observation, :elapsed_us),
+      elapsed_us: elapsed_us,
       head_policy: HeadPolicy.metadata(ctx),
       learning_decision:
         RequestProjection.learning_metadata(ctx.learning_decision, ctx.executed_channel),
@@ -116,60 +112,6 @@ defmodule Lasso.RPC.RequestOutcome do
       lasso_overhead_ms: ctx.lasso_overhead_ms,
       retries: retries,
       circuit_breaker_state: ctx.circuit_breaker_state
-    })
-  end
-
-  @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
-
-  @spec max_batch_requests() :: pos_integer()
-  def max_batch_requests, do: @max_batch_requests
-
-  @spec reject_http_body(Plug.Conn.t(), JError.t(), pos_integer() | nil) :: :ok
-  def reject_http_body(conn, error, chain_id \\ nil) do
-    if configured?() do
-      id = http_op_id(conn)
-
-      case Map.get(conn.params, "_json", conn.params) do
-        batch when is_list(batch) and length(batch) > @max_batch_requests ->
-          publish(Outcome.envelope(id, conn.status || 200, error.code, error.category))
-
-        [_ | _] = batch ->
-          for {item, index} <- Enum.with_index(batch),
-              do: publish(local(:local_error, error, http_item(item, id, index, chain_id)))
-
-        item ->
-          publish(local(:local_error, error, http_item(item, id, nil, chain_id)))
-      end
-    end
-
-    :ok
-  end
-
-  @doc false
-  @spec http_op_id(Plug.Conn.t()) :: binary() | nil
-  def http_op_id(%Plug.Conn{assigns: %{outcome_op_id: id}}), do: id
-
-  def http_op_id(conn) do
-    id =
-      List.first(Plug.Conn.get_resp_header(conn, "x-request-id")) ||
-        Logger.metadata()[:request_id]
-
-    Lasso.RPC.BoundedIdentifier.encode_optional(id)
-  end
-
-  defp http_item(body, id, index, chain_id) do
-    method =
-      case body do
-        %{"method" => method} when is_binary(method) -> method
-        _ -> nil
-      end
-
-    %{
-      op_id: id,
-      method: method,
-      chain_id: chain_id,
-      batch_position: index,
-      ingress_transport: :http
     }
   end
 

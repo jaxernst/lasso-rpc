@@ -98,6 +98,53 @@ defmodule Lasso.Harness.OutcomeTest do
     end)
   end
 
+  test "invalid query encoding produces one rejection envelope" do
+    with_fleet(fn _fleet, credentials ->
+      id = "bad-query-encoding-envelope"
+      credentials = %{credentials | rpc_url: credentials.rpc_url <> "?q=%FF"}
+      body = ~s({"jsonrpc":"2.0","method":"eth_chainId","params":[],"id":1})
+      assert %{status: 400, body: wire} = post(credentials, id, body)
+      assert %{"error" => %{"code" => -32_700}, "id" => nil} = Jason.decode!(wire)
+
+      assert_receive {:outcome,
+                      %{
+                        op_id: ^id,
+                        scope: :envelope,
+                        http_status: 400,
+                        error_code: -32_700,
+                        method: nil,
+                        billable?: false
+                      }},
+                     1_000
+
+      refute_receive {:outcome, %{op_id: ^id}}
+    end)
+  end
+
+  test "an empty batch produces one rejection envelope without an item" do
+    with_fleet(fn _fleet, credentials ->
+      id = "empty-batch-outcome-envelope"
+      assert %{status: 200, body: wire} = post(credentials, id, "[]")
+      assert %{"error" => %{"code" => -32_600}, "id" => nil} = Jason.decode!(wire)
+
+      assert_receive {:outcome,
+                      %{
+                        op_id: ^id,
+                        scope: :envelope,
+                        http_status: 200,
+                        error_code: -32_600,
+                        method: nil,
+                        item_count: nil,
+                        batch_position: nil,
+                        attempts: nil,
+                        billable?: false
+                      }},
+                     1_000
+
+      refute_receive {:outcome, %{op_id: ^id}}
+    end)
+  end
+
   test "batch items retain their position, including unsupported and local requests" do
     with_fleet(fn fleet, credentials ->
       Fleet.script(fleet, @method, [], {:answer, "0x1234"})

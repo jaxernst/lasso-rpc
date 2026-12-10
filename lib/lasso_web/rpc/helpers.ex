@@ -8,6 +8,70 @@ defmodule LassoWeb.RPC.Helpers do
   """
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.RPC.{BoundedIdentifier, RequestOutcome}
+  alias LassoCore.Outcome
+
+  @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
+
+  @spec max_batch_requests() :: pos_integer()
+  def max_batch_requests, do: @max_batch_requests
+
+  @spec reject_http_body(Plug.Conn.t(), JError.t(), pos_integer() | nil) :: :ok
+  def reject_http_body(conn, error, chain_id \\ nil) do
+    if RequestOutcome.configured?() do
+      id = http_op_id(conn)
+
+      case Map.get(conn.params, "_json", conn.params) do
+        batch when is_list(batch) and (batch == [] or length(batch) > @max_batch_requests) ->
+          RequestOutcome.publish(
+            Outcome.envelope(id, conn.status || 200, error.code, error.category)
+          )
+
+        [_ | _] = batch ->
+          for {item, index} <- Enum.with_index(batch),
+              do:
+                RequestOutcome.publish(
+                  RequestOutcome.local(:local_error, error, http_item(item, id, index, chain_id))
+                )
+
+        item ->
+          RequestOutcome.publish(
+            RequestOutcome.local(:local_error, error, http_item(item, id, nil, chain_id))
+          )
+      end
+    end
+
+    :ok
+  end
+
+  @doc false
+  @spec http_op_id(Plug.Conn.t()) :: binary() | nil
+  def http_op_id(%Plug.Conn{assigns: %{outcome_op_id: id}}), do: id
+
+  def http_op_id(conn) do
+    id =
+      List.first(Plug.Conn.get_resp_header(conn, "x-request-id")) ||
+        Logger.metadata()[:request_id]
+
+    BoundedIdentifier.encode_optional(id)
+  end
+
+  defp http_item(body, id, index, chain_id) do
+    method =
+      case body do
+        %{"method" => method} when is_binary(method) -> method
+        _ -> nil
+      end
+
+    %{
+      op_id: id,
+      method: method,
+      chain_id: chain_id,
+      batch_position: index,
+      ingress_transport: :http
+    }
+  end
 
   @doc """
   Normalizes strategy tokens from params/routes into strategy atoms.

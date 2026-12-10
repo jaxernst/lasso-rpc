@@ -55,7 +55,7 @@ defmodule LassoWeb.RPCController do
         Logger.error("Missing chain_id parameter", params: inspect(params))
 
         error = JError.new(-32_602, "Missing chain_id parameter")
-        RequestOutcome.reject_http_body(put_status(conn, :bad_request), error)
+        Helpers.reject_http_body(put_status(conn, :bad_request), error)
 
         conn
         |> put_status(:bad_request)
@@ -79,7 +79,7 @@ defmodule LassoWeb.RPCController do
         else
           {:error, reason} ->
             error = JError.new(-32_602, "Unsupported chain: #{reason}")
-            RequestOutcome.reject_http_body(put_status(conn, :bad_request), error)
+            Helpers.reject_http_body(put_status(conn, :bad_request), error)
 
             conn
             |> put_status(:bad_request)
@@ -130,7 +130,7 @@ defmodule LassoWeb.RPCController do
   end
 
   defp handle_chain_rpc(conn, chain_id) do
-    conn = assign(conn, :outcome_op_id, RequestOutcome.http_op_id(conn))
+    conn = assign(conn, :outcome_op_id, Helpers.http_op_id(conn))
     body = Map.get(conn.params, "_json", conn.params)
 
     case body do
@@ -142,7 +142,7 @@ defmodule LassoWeb.RPCController do
 
       _ ->
         error = JError.new(-32_600, "Invalid Request")
-        RequestOutcome.reject_http_body(conn, error, chain_id)
+        Helpers.reject_http_body(conn, error, chain_id)
         json(conn, JError.to_response(error, nil))
     end
   end
@@ -258,13 +258,13 @@ defmodule LassoWeb.RPCController do
     cond do
       requests == [] ->
         error = JError.new(-32_600, "Invalid Request")
-        RequestOutcome.reject_http_body(conn, error, chain)
+        Helpers.reject_http_body(conn, error, chain)
         json(conn, JError.to_response(error, nil))
 
-      length(requests) > RequestOutcome.max_batch_requests() ->
+      length(requests) > Helpers.max_batch_requests() ->
         error = JError.new(-32_600, "Invalid Request: batch too large")
 
-        RequestOutcome.reject_http_body(conn, %{error | category: :invalid_request}, chain)
+        Helpers.reject_http_body(conn, %{error | category: :invalid_request}, chain)
 
         json(conn, JError.to_response(error, nil))
 
@@ -516,7 +516,7 @@ defmodule LassoWeb.RPCController do
 
     RequestOutcome.publish(
       RequestOutcome.local(ending, error, %{
-        op_id: RequestOutcome.http_op_id(conn),
+        op_id: Helpers.http_op_id(conn),
         method: method,
         chain_id: chain,
         batch_position: index,

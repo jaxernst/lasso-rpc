@@ -6,6 +6,7 @@ defmodule LassoWeb.ErrorJSON do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.RequestOutcome
   alias LassoCore.Outcome
+  alias LassoWeb.RPC.Helpers
 
   # Handle parse errors with JSON-RPC format
   @spec render(String.t(), map()) :: map()
@@ -51,7 +52,7 @@ defmodule LassoWeb.ErrorJSON do
           :ok
 
         {code, category} ->
-          id = RequestOutcome.http_op_id(conn)
+          id = Helpers.http_op_id(conn)
           RequestOutcome.publish(Outcome.envelope(id, status, code, category))
       end
     end
@@ -59,6 +60,7 @@ defmodule LassoWeb.ErrorJSON do
 
   defp rejection_error(%Plug.Parsers.RequestTooLargeError{}), do: {-32_600, :invalid_request}
   defp rejection_error(%Plug.Parsers.ParseError{}), do: {-32_700, :parse_error}
+  defp rejection_error(%Plug.Conn.InvalidQueryError{}), do: {-32_700, :parse_error}
 
   defp rejection_error(%LassoWeb.Plugs.RequestByteBudget.HeaderError{}),
     do: {-32_700, :parse_error}

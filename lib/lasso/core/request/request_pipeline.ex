@@ -2127,9 +2127,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
+    {ctx, replaced_attempt?} = clear_synthesized_provenance(value, ctx)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
-    request_terminal = build_request_terminal(status, value, ctx)
+    request_terminal = build_request_terminal(status, value, ctx, replaced_attempt?)
 
     ctx = %{
       ctx
@@ -2174,6 +2175,16 @@ defmodule Lasso.RPC.RequestPipeline do
     {status, value, %{ctx | outcome: outcome}}
   end
 
+  defp clear_synthesized_provenance(%JError{category: :indeterminate_dispatch}, ctx) do
+    replaced? =
+      ctx.public_response_attempt != nil and
+        RequestContext.terminal_reason(ctx) != :transaction_indeterminate
+
+    {%{ctx | public_response_attempt: nil}, replaced?}
+  end
+
+  defp clear_synthesized_provenance(_value, ctx), do: {ctx, false}
+
   defp terminal_ending(%RequestTerminal.CallerAbandonment{}, _status, _reason), do: :caller_gone
   defp terminal_ending(%RequestTerminal.Deadline{}, _status, _reason), do: :deadline
   defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :ok, _reason), do: :upstream_success
@@ -2191,19 +2202,17 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @spec build_request_terminal(:ok | :error, term(), RequestContext.t()) :: RequestTerminal.t()
-  defp build_request_terminal(status, value, ctx) do
+  @spec build_request_terminal(:ok | :error, term(), RequestContext.t(), boolean()) ::
+          RequestTerminal.t()
+  defp build_request_terminal(status, value, ctx, replaced_attempt?) do
     ending =
       ErrorChoice.request_ending(
         status,
-        match?(
-          %RequestContext{
-            terminal_attempt_projection: %{
-              recommended_action: :finish_unsafe_indeterminate
-            }
-          },
-          ctx
-        ),
+        replaced_attempt? or
+          match?(
+            %{recommended_action: :finish_unsafe_indeterminate},
+            ctx.terminal_attempt_projection
+          ),
         cancelled_reason(ctx),
         RequestContext.terminal_reason(ctx) == :caller_abandoned,
         match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),
