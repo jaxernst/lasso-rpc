@@ -307,29 +307,4 @@ defmodule Lasso.Config.ChainConfig do
       issues -> [{provider.id, issues}]
     end
   end
-
-  @doc """
-  Validates that a chain configuration has valid providers.
-  """
-  @spec validate_chain_config(t()) :: :ok | {:error, :no_providers | :invalid_provider}
-  def validate_chain_config(%__MODULE__{} = chain_config) do
-    validate_providers(chain_config.providers)
-  end
-
-  defp validate_providers([]), do: {:error, :no_providers}
-
-  defp validate_providers(providers) do
-    if Enum.all?(providers, &valid_provider?/1) do
-      :ok
-    else
-      {:error, :invalid_provider}
-    end
-  end
-
-  defp valid_provider?(%Provider{id: id, name: name, url: url})
-       when not is_nil(id) and not is_nil(name) and not is_nil(url) do
-    true
-  end
-
-  defp valid_provider?(_), do: false
 end
