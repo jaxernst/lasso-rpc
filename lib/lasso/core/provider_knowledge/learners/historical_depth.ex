@@ -207,6 +207,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     case :erlang.binary_to_term(payload, [:safe]) do
       {@version, %__MODULE__{} = state} ->
         state = struct(__MODULE__, Map.from_struct(state))
+        state = update_in(state.bracket.observations, &MapSet.new(&1, fn row -> row end))
         state = %{state | bracket: Bracket.normalize(state.bracket)}
 
         if valid_state?(state),
