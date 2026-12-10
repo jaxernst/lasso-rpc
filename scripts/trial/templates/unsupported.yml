@@ -1,0 +1,2 @@
+        capabilities:
+          unsupported_methods: [eth_getTransactionReceipt]

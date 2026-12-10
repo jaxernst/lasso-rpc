@@ -26,6 +26,7 @@ const LEARNED_EFFECT_MODES = [
   "LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE",
   "LASSO_PROVIDER_KNOWLEDGE_FAILURE_RATE_DEFERRAL_MODE",
 ];
+const learningOff = Object.fromEntries(LEARNED_EFFECT_MODES.map((name) => [name, "off"]));
 const DEFS = {
   endpoint: { proxy: "endpoint" },
   direct: {},
@@ -35,9 +36,10 @@ const DEFS = {
   "lasso-bf": { proxy: "lasso", route: "/rpc/profile/trial/balanced-fast/{chain}" },
   "lasso-lb": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}" },
   // Learning arms: the same load-balanced route, with learned effects on (the default) or off.
-  "lasso-learned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}" },
+  "lasso-learned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
+    env: process.env.TRIAL_LEARNING_OFF === "1" ? learningOff : undefined },
   "lasso-unlearned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
-    env: Object.fromEntries(LEARNED_EFFECT_MODES.map((name) => [name, "off"])) },
+    env: learningOff },
 };
 // Port block per candidate: upstreams base+1..base+39, distribution base+48, mock control base+49,
 // proxy base+50. base+59 stays closed (Lasso's placeholder public provider).
@@ -294,7 +296,7 @@ function processTree(rootPid) {
 
 // ---------- candidate setup ----------
 // Upstream i (0-based) of chain index k uses port base + 1 + k*3 + i.
-const upstreamPorts = (c, k = 0) => [0, 1, 2].map((i) => c.base + 1 + k * 3 + i);
+const upstreamPorts = (c, k = 0) => scenario.up.map((_, i) => c.base + 1 + k * 3 + i);
 const upstreamUrls = (c, k = 0) => REAL ?? upstreamPorts(c, k).map((p) => `http://127.0.0.1:${p}`);
 const instName = (k, i) => (CHAINS.length > 1 ? `c${CHAINS[k]}-up${i + 1}` : `up${i + 1}`);
 const routeFor = (c, chain = CHAINS[0]) => c.route.replace("{chain}", String(chain));
@@ -325,8 +327,11 @@ async function startMocks(name, c, dir) {
 }
 
 function lassoProfile(c) {
+  const declaration = scenario.provider_template
+    ? fs.readFileSync(path.join(KIT, "templates", scenario.provider_template), "utf8").trimEnd()
+    : "";
   const chains = CHAINS.map((chainId, k) => {
-    const providers = upstreamUrls(c, k).map((u, i) => `      - id: "${CHAINS.length > 1 ? `c${chainId}_` : ""}up${i + 1}"\n        url: "${u}"`).join("\n");
+    const providers = upstreamUrls(c, k).map((u, i) => `      - id: "${CHAINS.length > 1 ? `c${chainId}_` : ""}up${i + 1}"\n        url: "${u}"${i < scenario.declared_upstreams ? `\n${declaration}` : ""}`).join("\n");
     const key = `chain_${chainId}`;
     // LASSO_PROBE_MS sets monitoring.probe_interval_ms; LASSO_MONITORING adds other monitoring keys as JSON, e.g. {"http_heads_interval_ms":5000}.
     const monitoringKeys = { ...(process.env.LASSO_PROBE_MS ? { probe_interval_ms: Number(process.env.LASSO_PROBE_MS) } : {}), ...JSON.parse(process.env.LASSO_MONITORING || "{}") };
@@ -364,6 +369,8 @@ function startProxy(name, c, dir) {
 // answers eth_chainId through to the mocks. Either gets ENDPOINT_WAIT_S seconds (default 120).
 async function waitHealthy(c, child) {
   const deadline = now() + Number(process.env.ENDPOINT_WAIT_S || 120) * 1000;
+  // Declared max_block_age needs a head reference to interpret an absolute block number.
+  const healthPath = scenarioName === "L1d" ? "/api/ready?profile=trial" : "/api/health";
   for (;;) {
     const failure = startupFailure(child);
     if (failure) throw new Error(failure);
@@ -373,7 +380,7 @@ async function waitHealthy(c, child) {
       await sleep(500);
       continue;
     }
-    try { const r = await fetch(`http://127.0.0.1:${c.port}/api/health`, { signal: AbortSignal.timeout(1000) }); if (r.ok) return now(); } catch {}
+    try { const r = await fetch(`http://127.0.0.1:${c.port}${healthPath}`, { signal: AbortSignal.timeout(1000) }); if (r.ok) return now(); } catch {}
     await sleep(50);
   }
 }
@@ -400,7 +407,9 @@ function makeSender(name, c) {
     // A client that races two endpoints on every call; the first JSON-RPC result wins.
     return async (body) => {
       const attempts = urls.slice(0, 2).map((u, i) => postJson(u, body).then((r) => {
-        if (r.status === 200 && r.json && r.json.result !== undefined) return { ...r, winner: `up${i + 1}` };
+        const entries = Array.isArray(body) ? r.json : [r.json];
+        if (r.status === 200 && Array.isArray(entries) && entries.length === (Array.isArray(body) ? body.length : 1) &&
+            entries.every((entry) => entry?.result !== undefined && !entry.error)) return { ...r, winner: `up${i + 1}` };
         throw Object.assign(new Error("rpc_error"), { resp: r });
       }));
       try { return await Promise.any(attempts); }
@@ -408,7 +417,8 @@ function makeSender(name, c) {
     };
   }
   if (name === "endpoint") return (body) => postJson(process.env.ENDPOINT_URL, body);
-  return (body) => postJson(`http://127.0.0.1:${c.port}${routeFor(c)}`, body);
+  const meta = scenario.batch_size ? "?include_meta=body" : "";
+  return (body) => postJson(`http://127.0.0.1:${c.port}${routeFor(c)}${meta}`, body);
 }
 
 // Builds the schedule: [{ at_ms, seq, method }]. Reads at RATE per second, sends either as a
@@ -416,7 +426,7 @@ function makeSender(name, c) {
 function schedule() {
   if (scenario.broadcast) return Array.from({ length: scenario.broadcast }, (_, i) => ({ at: (i * 1000) / RATE, seq: i, method: "eth_sendRawTransaction", nonce: i }));
   const n = DURATION_S * RATE;
-  const reads = methodSequence(n).map((m, i) => ({ at: (i * 1000) / RATE, seq: i, method: m }));
+  const reads = methodSequence(n).map((m, i) => ({ at: (i * 1000) / RATE, seq: i, method: scenario.method ?? m }));
   if (!scenario.sends_every_ms) return reads;
   const sends = Array.from({ length: Math.floor((DURATION_S * 1000) / scenario.sends_every_ms) }, (_, k) =>
     ({ at: k * scenario.sends_every_ms + 100, seq: 100_000 + k, method: "eth_sendRawTransaction", nonce: k }));
@@ -475,6 +485,7 @@ async function runWorkload(name, c, dir, meta, startAt) {
     const tag = tagOfReq(req);
     const body = { jsonrpc: "2.0", id: req.id, method, params: req.params };
     const tSend = now();
+    const atBlock = req.atBlock ?? null;
     const headAtSend = REAL ? realHead : trueHead(tSend);
     return send(body).then((r) => {
       const tRecv = now();
@@ -489,7 +500,6 @@ async function runWorkload(name, c, dir, meta, startAt) {
       if (rpcOk && method === "eth_chainId" && result !== hex(CHAINS[0])) dataProblem = "wrong_chain";
       if (rpcOk && method === "eth_sendRawTransaction" && result !== txHash(req.params[0])) dataProblem = "wrong_tx_hash";
       // A read at a fixed block must be answered at that block; it is not a freshness sample.
-      const atBlock = req.atBlock ?? null;
       if (!REAL && rpcOk && atBlock !== null && servedBlock(method, result) !== atBlock) dataProblem = "wrong_block";
       const ok = rpcOk && !dataProblem;
       const served = ok && atBlock === null ? servedBlock(method, result) : null;
@@ -508,7 +518,32 @@ async function runWorkload(name, c, dir, meta, startAt) {
   };
 
   let requests;
-  if (scenario.backfill) {
+  if (scenario.batch_size) {
+    const count = Math.floor(DURATION_S * RATE / scenario.batch_size);
+    const pending = [];
+    for (let batch = 0; batch < count; batch++) {
+      await sleep(runStart + batch * scenario.batch_size * 1000 / RATE - now());
+      const reqs = Array.from({ length: scenario.batch_size }, (_, i) => {
+        const { id, method, params } = buildRequest(batch * scenario.batch_size + i, scenario.method);
+        return { jsonrpc: "2.0", id, method, params };
+      });
+      const tSend = now();
+      pending.push(send(reqs).catch((e) => ({ status: 0, text: e?.cause?.code || e?.name || String(e) })).then(({ status, json, text }) => {
+        const tRecv = now();
+        const entries = new Map((Array.isArray(json) ? json : []).map((entry) => [entry?.id, entry]));
+        for (const req of reqs) {
+          const entry = entries.get(req.id);
+          const ok = status === 200 && entry?.result !== undefined && !entry.error;
+          rec.write(JSON.stringify({ seq: req.id - 1, method: req.method, tag: tagOfReq(req),
+            batch, route_evidence: Boolean(entry?.lasso_meta?.executed_channel),
+            t_send: tSend, t_recv: tRecv, since_ready_ms: tSend - runStart, latency_ms: tRecv - tSend,
+            status, rpc_ok: ok, ok, error: ok ? undefined : entry?.error ?? text ?? "missing batch result" }) + "\n");
+        }
+      }));
+    }
+    await Promise.all(pending);
+    requests = count * scenario.batch_size;
+  } else if (scenario.backfill) {
     // Each pass walks its span window by window and moves on after a failed window, as an
     // indexer without its own retries would. Passes start on a fixed clock and may overlap.
     const { span, window, every_ms } = scenario.backfill;
@@ -581,7 +616,11 @@ async function prepare(name) {
   fs.mkdirSync(dir);
   const meta = { scenario: scenarioName, candidate: name, run_id: RUN_ID, rate: RATE, duration_s: DURATION_S, jitter: JITTER, seed: SEED, real: Boolean(REAL), idle_s: scenario.idle_s ?? null,
     upstreams: scenario.up, chains: CHAINS, switch_at_s: scenario.switch_at_s ?? null, switch: scenario.switch ?? null, then: scenario.then ?? null,
-    block_pattern: process.env.BLOCK_PATTERN ?? null, sends_every_ms: scenario.sends_every_ms ?? null, backfill: scenario.backfill ?? null };
+    block_pattern: process.env.BLOCK_PATTERN ?? null, sends_every_ms: scenario.sends_every_ms ?? null, backfill: scenario.backfill ?? null, batch_size: scenario.batch_size ?? null };
+  if (c.proxy === "lasso") {
+    meta.learned_effect_modes = Object.fromEntries(LEARNED_EFFECT_MODES.map((key) =>
+      [key, c.env?.[key] ?? process.env[key] ?? "on"]));
+  }
   const ctx = { name, c, dir, meta, mock: null, proxy: null };
   try {
     await assertPortsFree(c);

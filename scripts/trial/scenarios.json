@@ -15,5 +15,36 @@
       { "latency_ms": 60 },
       { "latency_ms": 120 }
     ]
+  },
+  "L3": {
+    "description": "up1 returns a retryable -32000 on 25% of tagged reads.",
+    "up": [{ "latency_ms": 20, "read_error_share": 0.25 }, { "latency_ms": 60 }, { "latency_ms": 120 }]
+  },
+  "L1d": {
+    "description": "L1 with the 128-block state limit declared on up1 and up2.",
+    "up": [{ "latency_ms": 20, "state_depth": 128 }, { "latency_ms": 60, "state_depth": 128 }, { "latency_ms": 120 }],
+    "history": { "share": 0.3, "depth": 1000 },
+    "provider_template": "state-depth.yml",
+    "declared_upstreams": 2
+  },
+  "D1": {
+    "description": "Over-span logs with a single configured provider that declares a span cap.",
+    "up": [{ "latency_ms": 20, "max_range": 10 }],
+    "provider_template": "span-cap.yml",
+    "declared_upstreams": 1,
+    "method": "eth_getLogs"
+  },
+  "D2": {
+    "description": "Receipt reads with only the provider that declares them unsupported reachable.",
+    "up": [{ "latency_ms": 20, "refuse_methods": ["eth_getTransactionReceipt"] }, { "closed": true }, { "closed": true }],
+    "provider_template": "unsupported.yml",
+    "declared_upstreams": 1,
+    "method": "eth_getTransactionReceipt"
+  },
+  "D3": {
+    "description": "Batches of two forwarded balance reads requesting per-entry route evidence.",
+    "up": [{ "latency_ms": 20 }, { "latency_ms": 60 }, { "latency_ms": 120 }],
+    "method": "eth_getBalance",
+    "batch_size": 2
   }
 }

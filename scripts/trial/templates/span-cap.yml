@@ -1,0 +1,3 @@
+        capabilities:
+          limits:
+            max_block_range: 10

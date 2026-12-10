@@ -29,7 +29,11 @@
   "S5": {
     "lasso": { "state_reads_from_up1_after_30s": { "min": 0.9 } },
     "lasso-fastest": { "state_reads_from_up1_after_30s": { "min": 0.99 } },
-    "lasso-bf": { "state_reads_from_up1_after_30s": { "min": 0.9 } }
+    "lasso-bf": { "state_reads_from_up1_after_30s": { "min": 0.9 } },
+    "lasso-learned": {
+      "refused_sends_after_30s": { "max": 0.035 },
+      "refused_sends_difference": { "metric": "refused_sends_after_30s", "against": "lasso-unlearned", "max": -0.02 }
+    }
   },
   "S6": {
     "lasso": { "success_after_30s": { "min": 0.99 } },
@@ -59,6 +63,41 @@
   },
   "S12": {
     "lasso-fastest": { "sent_to_hang_after_30s": { "max": 0.02 } },
-    "lasso-lb": { "sent_to_hang_after_30s": { "max": 0.02 } }
+    "lasso-lb": { "sent_to_hang_after_30s": { "max": 0.02 } },
+    "lasso-learned": {
+      "sent_to_hang_after_30s": { "max": 0.022 },
+      "hang_share_difference": { "metric": "sent_to_hang_after_30s", "against": "lasso-unlearned", "max": -0.013 }
+    }
+  },
+  "B1": {
+    "lasso-learned": {
+      "refused_sends_after_30s": { "max": 0.13 },
+      "refused_sends_difference": { "metric": "refused_sends_after_30s", "against": "lasso-unlearned", "max": -0.33 }
+    }
+  },
+  "L1": {
+    "lasso-learned": {
+      "refused_sends_after_30s": { "max": 0.012 },
+      "refused_sends_difference": { "metric": "refused_sends_after_30s", "against": "lasso-unlearned", "max": -0.14 }
+    }
+  },
+  "L3": {
+    "lasso-learned": {
+      "refused_sends_after_30s": { "max": 0.036 },
+      "refused_sends_difference": { "metric": "refused_sends_after_30s", "against": "lasso-unlearned", "max": -0.03 },
+      "up1_send_share_after_30s": { "min": 0.06, "max": 0.12 }
+    }
+  },
+  "L1d": {
+    "lasso-unlearned": { "declared_refusal_sends": { "max": 0 } }
+  },
+  "D1": {
+    "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
+  },
+  "D2": {
+    "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
+  },
+  "D3": {
+    "lasso-learned": { "batch_route_evidence": { "min": 1 } }
   }
 }

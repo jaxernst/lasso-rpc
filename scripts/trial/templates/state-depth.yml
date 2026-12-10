@@ -1,0 +1,15 @@
+        # Legacy history declaration. Move to limits.history_from once supported.
+        capabilities:
+          limits:
+            max_block_age: 128
+            block_age_methods:
+              - eth_call
+              - eth_createAccessList
+              - eth_estimateGas
+              - eth_getBalance
+              - eth_getCode
+              - eth_getProof
+              - eth_getStorageAt
+              - eth_getStorageValues
+              - eth_getTransactionCount
+              - eth_simulateV1

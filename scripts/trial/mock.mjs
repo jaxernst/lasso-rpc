@@ -2,7 +2,7 @@
 // Usage: node mock.mjs <config.json>
 // config: { log: "path.jsonl", control_port: N, token: "run identity", instances: [{ name, port, chain_id, latency_ms, jitter,
 //           behind, stall, rate_429, refuse_methods, hang, hang_every, send_timeout, max_range, range_error,
-//           state_depth, false_error, seed }] }
+//           state_depth, false_error, read_error_share, seed }] }
 // hang_every N holds every Nth client read the instance receives (a request carrying a kit tag)
 // and never answers it, so the caller waits out its own timeout.
 // state_depth N keeps state for the last N blocks only, like a pruned full node: a state read
@@ -125,6 +125,10 @@ class Instance {
     const ok = (result) => ({ jsonrpc: "2.0", id, result });
     const err = (code, message) => ({ jsonrpc: "2.0", id, error: { code, message } });
     if (!req || typeof method !== "string") return err(-32600, "invalid request");
+    if (this.cfg.read_error_share > 0 && method !== "eth_sendRawTransaction" &&
+        tagOf(method, params) && this.rand() < this.cfg.read_error_share) {
+      return err(-32000, "temporary internal error");
+    }
     if (this.cfg.refuse_methods.includes(method)) return err(-32601, `the method ${method} does not exist/is not available`);
     const fe = this.cfg.false_error;
     if (fe && method === fe.method && JSON.stringify(params).includes(fe.match)) return err(fe.code, fe.message);
