@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   @moduletag :integration
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
 
   alias Lasso.RPC.{
     Channel,
@@ -12,7 +12,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     RequestAnalysis,
     RequestOptions,
     RequestPipeline,
-    Selection
+    Selection,
+    TransportRegistry
   }
 
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -719,6 +720,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
           url: "http://#{id}.fixture.invalid",
           ws_url: if(:ws in transports, do: "ws://#{id}.fixture.invalid", else: nil),
           archival: archival,
+          background_observations: false,
           capabilities: %{}
         }
       end)
@@ -736,6 +738,15 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
 
     for provider <- plan.providers do
       id = provider.instance_id
+
+      # The fixture supplies its own channels. Stop the socket and drain its
+      # registry events before a late connection can replace a controlled channel.
+      if :ws in provider.transports do
+        assert :ok =
+                 Supervisor.terminate_child(InstanceSupervisor.via_name(id), {:ws_connection, id})
+
+        assert :ok = TransportRegistry.close_channel_sync("public", chain, provider.id, :ws)
+      end
 
       :ets.insert(
         :lasso_instance_state,
