@@ -412,8 +412,24 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
+  defp channel_source({:pinned, :alone}, %RequestOptions{provider_override: id} = opts) do
+    fn ctx ->
+      with {:ok, _, provider, _} <- Selection.provider(ctx.routing_capture, id),
+           true <- strict_pin_serves_history?(provider.history_from, ctx) do
+        get_provider_channels(
+          id,
+          opts.transport,
+          RequestContext.deadline_us(ctx),
+          ctx.routing_capture
+        )
+      else
+        _ -> []
+      end
+    end
+  end
+
   defp channel_source(
-         {:pinned, failover},
+         {:pinned, :with_failover},
          %RequestOptions{provider_override: provider_id} = opts
        ) do
     fn ctx ->
@@ -447,19 +463,27 @@ defmodule Lasso.RPC.RequestPipeline do
               []
             end
 
-          case failover do
-            :with_failover ->
-              declared_serving(primary_channels, method) ++
-                Selection.select_channels_from_phase(capture, method, selection_opts, phase)
-
-            :alone ->
-              primary_channels
-          end
+          declared_serving(primary_channels, method) ++
+            Selection.select_channels_from_phase(capture, method, selection_opts, phase)
 
         {:error, :not_found} ->
           []
       end
     end
+  end
+
+  defp strict_pin_serves_history?(declaration, _ctx) when map_size(declaration) == 0, do: true
+
+  defp strict_pin_serves_history?(declaration, %{routing_capture: {:ok, _, plan}} = ctx) do
+    {method, params} = HeadPolicy.selection_request(ctx)
+
+    facts =
+      case ctx.head_policy do
+        nil -> ctx.block_facts
+        _ -> Analysis.block_facts(method, params)
+      end
+
+    HistoryFrom.serves?(declaration, Selection.history_requirement(plan, facts, method))
   end
 
   # A pin with failover goes on to its peers when its own declaration refuses the method.
