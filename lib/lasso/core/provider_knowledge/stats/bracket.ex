@@ -9,6 +9,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
     :recent_failure,
     :age_failure,
     :age_failure,
+    :large_age_failure,
+    :large_age_failure,
     :height_failure,
     :height_failure,
     :age_success,
@@ -232,6 +234,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
   defp priority(:age_failure, {_, :failure, age, _, _} = row) when is_integer(age),
     do: {-age, row}
+
+  defp priority(:large_age_failure, {_, :failure, age, _, _} = row) when is_integer(age),
+    do: {age, row}
 
   defp priority(:height_failure, {_, :failure, _, _, {lo, _}} = row), do: {lo, row}
   defp priority(:age_success, {_, :success, age, _, _} = row) when is_integer(age), do: {age, row}

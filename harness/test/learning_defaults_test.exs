@@ -92,7 +92,7 @@ defmodule Lasso.Harness.LearningDefaultsTest do
     end
   end
 
-  test "span contradictions count once while below-limit witness eviction does not count" do
+  test "a refuting success retracts the span hint, and shallow traffic preserves it" do
     method = "eth_getLogs"
     params = [%{"fromBlock" => "0x1", "toBlock" => "0x1f4", "address" => @address}]
     larger = [%{"fromBlock" => "0x1", "toBlock" => "0x3e8", "address" => @address}]
@@ -156,13 +156,23 @@ defmodule Lasso.Harness.LearningDefaultsTest do
           end
 
           assert span_retractions() == before + retractions
-          assert :unknown = ProviderKnowledge.span_limit(scope, :logs)
+          learning_off? = System.get_env("LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE") == "off"
+
+          if retractions == 0 do
+            assert {:ok, %{kind: :span_limit}} = ProviderKnowledge.span_limit(scope, :logs)
+          else
+            assert :unknown = ProviderKnowledge.span_limit(scope, :logs)
+          end
 
           {response, sends} = call(tenant, fleets, method, params)
           assert response.body["result"] == []
-          assert Enum.map(sends, & &1.fleet) == [primary.name]
+
+          expected_after =
+            if retractions == 0 and not learning_off?, do: backup.name, else: primary.name
+
+          assert Enum.map(sends, & &1.fleet) == [expected_after]
           settle()
-          assert span_retractions() == before + retractions
+          assert span_retractions() == before + if(learning_off?, do: 1, else: retractions)
           uri = URI.parse(tenant.rpc_url)
 
           assert {:ok, %{status: 200, body: metrics}} =
@@ -186,6 +196,65 @@ defmodule Lasso.Harness.LearningDefaultsTest do
       after
         Enum.each(fleets, &Fleet.stop/1)
       end
+    end
+  end
+
+  test "recovered smaller spans do not displace an unresolved larger limit" do
+    method = "eth_getLogs"
+    failure = {:error, -32_600, "You can make eth_getLogs requests with up to a 1 block range"}
+    success = {:answer, []}
+
+    [primary, backup] =
+      fleets = for name <- ["span-primary", "span-backup"], do: Fleet.start!(self(), name)
+
+    stream =
+      [
+        {10, failure},
+        {10, failure},
+        {10, success},
+        {100, failure},
+        {100, failure},
+        {20, failure},
+        {20, failure},
+        {20, success}
+      ] ++ List.duplicate({1, success}, 128)
+
+    params = fn span ->
+      [
+        %{
+          "fromBlock" => "0x1",
+          "toBlock" => "0x" <> Integer.to_string(span, 16),
+          "address" => @address
+        }
+      ]
+    end
+
+    try do
+      tenant = Tenant.open!(fleets)
+
+      try do
+        Fleet.script(primary, method, Enum.map(stream, &elem(&1, 1)), failure)
+        Fleet.script(backup, method, [], success)
+
+        for {span, _} <- stream do
+          call(tenant, fleets, method, params.(span), primary.name)
+          settle()
+        end
+
+        {response, sends} = call(tenant, fleets, method, params.(100))
+        assert response.body["result"] == []
+
+        expected =
+          if System.get_env("LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE") == "off",
+            do: [primary.name, backup.name],
+            else: [backup.name]
+
+        assert Enum.map(sends, & &1.fleet) == expected
+      after
+        Tenant.close!(tenant)
+      end
+    after
+      Enum.each(fleets, &Fleet.stop/1)
     end
   end
 
