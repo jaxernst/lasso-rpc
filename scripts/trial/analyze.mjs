@@ -13,7 +13,7 @@ const RES = path.resolve(process.argv[2] || process.env.RESULTS_DIR || path.join
 const SEND = "eth_sendRawTransaction";
 const STATE_READS = new Set(["eth_call", "eth_getBalance", "eth_getTransactionCount"]);
 const UNTAGGED_CLIENT = ["eth_chainId", "eth_blockNumber", "eth_gasPrice"];
-const ORDER = ["direct", "race2", "endpoint", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned"];
+const ORDER = ["direct", "race2", "endpoint", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned", "lasso-warm", "lasso-cold"];
 // Repeats agree when every metric's spread (max minus min) is within these bounds. README.md explains them.
 const TOLERANCE = { success_pp: 1, stale_pp: 1, latency_ms: 5, latency_frac: 0.2, calls_per_request: 0.1 };
 
@@ -122,6 +122,16 @@ function analyzeCandidate(dir) {
       at_ms: switchMs, before: windowStats(client.filter((r) => r.since_ready_ms < switchMs)), after: windowStats(client.filter((r) => r.since_ready_ms >= switchMs)),
       plus30_10s: windowStats(inWindow(client, switchMs + 30_000, switchMs + 40_000)), plus90_10s: windowStats(inWindow(client, switchMs + 90_000, switchMs + 100_000)),
       last_60s: windowStats(client.filter((r) => r.since_ready_ms >= switchMs + 60_000)),
+    };
+  }
+  if (meta.restart) {
+    const after = client.filter((r) => r.t_send >= meta.restart.ready_at && r.t_send < meta.restart.ready_at + 60_000);
+    const tagged = after.filter((r) => r.tag);
+    out.restart = {
+      ...windowStats(after),
+      downtime_ms: meta.restart.downtime_ms,
+      tagged_requests: tagged.length,
+      calls_per_request: mean(tagged.map((r) => (byTag.get(r.tag) || []).length)),
     };
   }
   out.errors = count(client.filter((x) => !x.ok), errorKey);
@@ -297,6 +307,14 @@ for (const [run, cands] of Object.entries(results.scenarios)) {
         md += sw ? `| ${c} | ${b.before_switch.ok}/${b.before_switch.txs} | ${b.after_switch.ok}/${b.after_switch.txs} | ${b.after_switch_30s.map((w) => `${w.ok}/${w.n}`).join(" | ")} |\n`
           : `| ${c} | ${b.per_30s.slice(0, 6).map((w) => `${w.ok}/${w.n}`).join(" | ")} |\n`;
       }
+    }
+  }
+  if (good.some((a) => a.restart)) {
+    md += "\nFirst 60 s after restart readiness:\n\n| candidate | success | p95 ms (successful) | upstream calls per tagged request | downtime ms |\n|---|---|---|---|---|\n";
+    for (const [c, a] of entries) {
+      if (!a.restart) continue;
+      const r = a.restart;
+      md += `| ${c} | ${pc(r.success_rate)} (${r.requests} requests) | ${f(r.latency_success.p95)} | ${f3(r.calls_per_request)} (${r.tagged_requests} tagged) | ${r.downtime_ms} |\n`;
     }
   }
   if (Object.values(cands).some((a) => a.switch)) {

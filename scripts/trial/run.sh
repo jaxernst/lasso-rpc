@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Runs a scenario set REPEATS times, then analyze.mjs. See README.md.
-# Usage: scripts/trial/run.sh [default|backfill|midrun|degraded|learning|idle|all|S2,S4,...]
+# Usage: scripts/trial/run.sh [default|backfill|midrun|degraded|learning|restart|idle|all|S2,S4,...]
 # Without LASSO_REL it downloads and checks this checkout's release archive from GitHub.
 # Exits nonzero when any run failed or any expected outcome failed; the remaining runs still go ahead.
 set -eu
@@ -13,15 +13,22 @@ case "$SET" in
   midrun) SCENARIOS="S2r S4m S4r S4n S11" ;;
   degraded) SCENARIOS="S12" ;;
   learning) SCENARIOS="L1 L2 S5 S12 B1 S3 L3 L1d" ;;
+  restart) SCENARIOS="L1r" ;;
   idle) SCENARIOS="S8 S10" ;;
   all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D3 S9a S8 S10" ;;
   *) SCENARIOS="$(printf '%s' "$SET" | tr ',' ' ')" ;;
 esac
 
 REPEATS="${REPEATS:-3}"
-DURATION="${DURATION:-180}"
+if [ "$SET" = restart ]; then
+  DURATION=150
+else
+  DURATION="${DURATION:-180}"
+fi
 if [ -z "${CANDIDATES:-}" ] && [ "$SET" = learning ]; then
   CANDIDATES="lasso-learned,lasso-unlearned"
+elif [ -z "${CANDIDATES:-}" ] && [ "$SET" = restart ]; then
+  CANDIDATES="lasso-warm,lasso-cold"
 elif [ -z "${CANDIDATES:-}" ]; then
   CANDIDATES="direct,race2,lasso,lasso-fastest,lasso-bf"
   if [ -n "${ENDPOINT_URL:-}" ]; then CANDIDATES="$CANDIDATES,endpoint"; fi

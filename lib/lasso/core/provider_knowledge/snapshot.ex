@@ -51,13 +51,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Snapshot do
     _ -> {:error, :invalid_snapshot}
   end
 
-  @spec decode(binary(), target(), :peer | :checkpoint) ::
+  @spec decode(binary(), target(), :peer | :checkpoint | :local_checkpoint) ::
           {:ok | :incomplete, map()} | {:error, atom()}
   def decode(payload, target, scope \\ :peer)
 
   def decode(payload, {_, chain, subject}, scope)
       when is_binary(payload) and byte_size(payload) <= @max_bytes and
-             scope in [:peer, :checkpoint] do
+             scope in [:peer, :checkpoint, :local_checkpoint] do
     :ok = :code.ensure_modules_loaded([Evidence, Bracket, DecayedCounter, LatencyHistogram])
 
     with true <- bounded_external?(payload, @max_expanded_bytes),
@@ -86,7 +86,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Snapshot do
 
   defp valid_image?(_), do: false
 
-  defp permitted?(_learner, :checkpoint), do: true
+  defp permitted?(_learner, scope) when scope in [:checkpoint, :local_checkpoint], do: true
 
   defp permitted?(learner, :peer), do: Learner.exchangeable?(learner)
 
@@ -114,12 +114,24 @@ defmodule Lasso.RPC.ProviderKnowledge.Snapshot do
         seen = MapSet.put(seen, {learner, key})
 
         case decode_entry(entry, subject, epoch, allowed, scope) do
-          {:row, row} -> {:cont, {[row | rows], omissions, seen}}
-          {:omit, omission} -> {:cont, {rows, [omission | omissions], seen}}
-          :invalid -> {:halt, :invalid}
+          {:row, row} ->
+            {:cont, {[row | rows], omissions, seen}}
+
+          {:omit, omission} ->
+            {:cont, {rows, [omission | omissions], seen}}
+
+          :invalid when scope == :local_checkpoint ->
+            {:cont, {rows, [{:invalid_row, learner, nil} | omissions], seen}}
+
+          :invalid ->
+            {:halt, :invalid}
         end
       else
-        _ -> {:halt, :invalid}
+        _ when scope == :local_checkpoint ->
+          {:cont, {rows, [{:invalid_row, nil, nil} | omissions], seen}}
+
+        _ ->
+          {:halt, :invalid}
       end
     end)
     |> case do

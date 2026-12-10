@@ -8,6 +8,17 @@
     ],
     "history": { "share": 0.3, "depth": 1000 }
   },
+  "L1r": {
+    "description": "L1 pruned history with an orderly Lasso restart after 90 seconds and 60 seconds of traffic once healthy.",
+    "up": [
+      { "latency_ms": 20, "state_depth": 128 },
+      { "latency_ms": 60, "state_depth": 128 },
+      { "latency_ms": 120 }
+    ],
+    "history": { "share": 0.3, "depth": 1000 },
+    "restart_at_s": 90,
+    "duration_s": 150
+  },
   "L2": {
     "description": "False error. up1 (20 ms) answers every eth_getBalance at latest with -32000 upstream could not serve this request, which up2 (60 ms) and up3 (120 ms) serve normally.",
     "up": [

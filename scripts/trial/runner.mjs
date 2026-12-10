@@ -17,7 +17,7 @@ const PORT_BASE = Number(process.env.PORT_BASE || 43000);
 const BLOCK = 60;
 
 // The endpoint candidate comes first so its mock upstreams sit at PORT_BASE+1, +2 and +3.
-const NAMES = ["endpoint", "direct", "race2", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned"];
+const NAMES = ["endpoint", "direct", "race2", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned", "lasso-warm", "lasso-cold"];
 // Every routing effect Lasso learns from traffic, by the setting that turns it off. The unlearned
 // arm sets each to off; a newly ported effect adds its setting here.
 const LEARNED_EFFECT_MODES = [
@@ -38,6 +38,10 @@ const DEFS = {
   // Learning arms: the same load-balanced route, with learned effects on (the default) or off.
   "lasso-learned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
     env: process.env.TRIAL_LEARNING_OFF === "1" ? learningOff : undefined },
+  "lasso-warm": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
+    checkpoint: true },
+  "lasso-cold": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
+    checkpoint: false },
   "lasso-unlearned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
     env: learningOff },
 };
@@ -115,6 +119,9 @@ for (const n of requested) if (!CANDIDATES[n]) throw new Error("unknown candidat
 // Idle scenarios measure a proxy process the kit starts, so they run the Lasso candidates only.
 const candNames = scenario.idle_s ? requested.filter((n) => CANDIDATES[n].proxy === "lasso") : requested;
 if (candNames.length < requested.length) console.log(`${scenarioName} is idle; skipping ${requested.filter((n) => !candNames.includes(n)).join(", ")}`);
+if (scenario.restart_at_s && candNames.some((name) => CANDIDATES[name].checkpoint === undefined)) {
+  throw new Error("restart scenarios require lasso-warm and/or lasso-cold");
+}
 const DURATION_S = Number(scenario.duration_s || durArg || 180);
 const RUN_ID = process.env.RUN_ID || `${scenarioName}-${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}`;
 const OUT = path.resolve(process.env.RESULTS_DIR || path.join(KIT, "results", "runs"), RUN_ID);
@@ -356,6 +363,10 @@ function startProxy(name, c, dir) {
       // distribution port inside this candidate's port block.
       RELEASE_NODE: `lasso_trial_${name.replace(/-/g, "_")}_${process.pid}@127.0.0.1`, RELEASE_COOKIE: crypto.randomBytes(16).toString("hex"),
       ERL_AFLAGS: `-kernel inet_dist_listen_min ${c.dist} inet_dist_listen_max ${c.dist}` };
+    if (c.checkpoint !== undefined) {
+      env.LASSO_PROVIDER_KNOWLEDGE_CHECKPOINT_DIR =
+        c.checkpoint ? path.join(data, "provider_knowledge") : "off";
+    }
     return start(path.join(rel, "bin/lasso"), ["start"], { env, cwd: dir }, path.join(dir, "proxy.log"));
   }
   if (c.proxy === "endpoint" && process.env.ENDPOINT_CMD) {
@@ -472,7 +483,8 @@ async function pollRealHead() {
   return { stop: () => { clearInterval(heads); clearInterval(txs); } };
 }
 
-async function runWorkload(name, c, dir, meta, startAt) {
+async function runWorkload(ctx, startAt) {
+  const { name, c, dir, meta } = ctx;
   const send = makeSender(name, c);
   const rec = fs.createWriteStream(path.join(dir, "client.jsonl"));
   await sleep(startAt - now());
@@ -563,8 +575,19 @@ async function runWorkload(name, c, dir, meta, startAt) {
   } else {
     const plan = schedule();
     const pending = [];
+    const restartAt = scenario.restart_at_s * 1000;
+    let downtime = 0;
     for (const { at, seq, method, nonce } of plan) {
-      const wait = runStart + at - now();
+      if (at >= restartAt && !meta.restart) {
+        await sleep(runStart + restartAt - now());
+        const stoppedAt = now();
+        await stop(ctx.proxy);
+        ctx.proxy = startProxy(name, c, dir);
+        const readyAt = await waitHealthy(c, ctx.proxy);
+        downtime = readyAt - stoppedAt;
+        meta.restart = { ready_at: readyAt, downtime_ms: downtime };
+      }
+      const wait = runStart + at + downtime - now();
       if (wait > 0) await sleep(wait);
       pending.push(sendOne(buildRequest(seq, method, nonce)));
     }
@@ -649,15 +672,18 @@ async function prepare(name) {
   return ctx;
 }
 
-async function execute({ name, c, dir, meta, proxy }, startAt) {
+async function execute(ctx, startAt) {
+  const { name, c, dir, meta, proxy } = ctx;
   if (meta.error) return;
   try {
     meta.load_avg_start = os.loadavg().map((x) => +x.toFixed(2));
     if (scenario.idle_s) return Object.assign(meta, await idleRun(name, c, dir, proxy));
     const s0 = proxy && processTree(proxy.pid);
-    Object.assign(meta, await runWorkload(name, c, dir, meta, startAt));
-    const s1 = proxy && processTree(proxy.pid);
-    if (proxy) meta.resources_during_run = { rss_mb_end: +(s1.rss_kb / 1024).toFixed(1), cpu_s: +(s1.cpu_s - s0.cpu_s).toFixed(2) };
+    Object.assign(meta, await runWorkload(ctx, startAt));
+    if (proxy && !meta.restart) {
+      const s1 = processTree(proxy.pid);
+      meta.resources_during_run = { rss_mb_end: +(s1.rss_kb / 1024).toFixed(1), cpu_s: +(s1.cpu_s - s0.cpu_s).toFixed(2) };
+    }
   } catch (e) {
     meta.error = String(e?.stack || e);
   }

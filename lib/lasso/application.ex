@@ -185,15 +185,17 @@ defmodule Lasso.Application do
         # Supervised bootstrap loads profiles and starts shared infrastructure.
         Lasso.Boot.InfrastructureStarter,
         Lasso.BlockPublication.Supervisor,
-        Lasso.RPC.HeadRecovery,
+        Lasso.RPC.HeadRecovery
+      ] ++
+        Lasso.RPC.ProviderKnowledge.Checkpoint.children() ++
+        [
+          # Start Phoenix endpoint
+          LassoWeb.Endpoint,
 
-        # Start Phoenix endpoint
-        LassoWeb.Endpoint,
-
-        # Drain in-flight HTTP requests on shutdown (SIGTERM during deploys).
-        # Must be AFTER the endpoint so it starts after and stops before it.
-        {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000}
-      ]
+          # Drain in-flight HTTP requests on shutdown (SIGTERM during deploys).
+          # Must be AFTER the endpoint so it starts after and stops before it.
+          {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000}
+        ]
 
     children = publication_storage_children() ++ children
 

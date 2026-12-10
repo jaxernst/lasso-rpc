@@ -537,6 +537,7 @@ Set in `config/runtime.exs` or via environment variables. Application configurat
 
 | Environment Variable | Description | Default |
 |---------------------|-------------|---------|
+| `LASSO_PROVIDER_KNOWLEDGE_CHECKPOINT_DIR` | Stores local learned provider knowledge for warm restarts. Set to `off` to disable. | `provider_knowledge` under `LASSO_DATA_DIR` or the release temporary directory, disabled without either |
 | `LASSO_NODE_ID` | Stable unique node identifier, required in production when Erlang distribution is on | `local` |
 | `CLUSTER_DNS_QUERY` | DNS name for cluster node discovery | (disabled) |
 | `PHX_HOST` | Hostname for the Phoenix endpoint | `localhost` |

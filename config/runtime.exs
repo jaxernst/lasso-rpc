@@ -133,6 +133,26 @@ snapshots_dir =
 
 config :lasso, :snapshots_dir, snapshots_dir
 
+checkpoint_dir =
+  case System.get_env("LASSO_PROVIDER_KNOWLEDGE_CHECKPOINT_DIR") do
+    "off" ->
+      nil
+
+    nil when data_dir != nil ->
+      Path.join(data_dir, "provider_knowledge")
+
+    nil when release_root != nil ->
+      Path.join(
+        System.get_env("RELEASE_TMP", Path.join(release_root, "tmp")),
+        "provider_knowledge"
+      )
+
+    value ->
+      value
+  end
+
+config :lasso, :provider_knowledge_checkpoint_dir, checkpoint_dir
+
 # VM Metrics configuration
 # Enable collection with LASSO_VM_METRICS_ENABLED=true
 vm_metrics_enabled =

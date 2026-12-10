@@ -261,3 +261,11 @@ Before a run starts, the kit checks that every port the candidate will use is fr
 A downloaded archive and its unpacked release are in `release/` in the results directory. `results/<run>/<candidate>/` holds `client.jsonl` (one line per client request), `upstream.jsonl` (a `call` line when each upstream request arrives and an `outcome` line, `ok`, `error`, `429` or `hang`, when it is settled; a call with no outcome line counts as `unanswered`), `meta.json`, `proxy.log`, `mock.log`, and `resources.json` for idle scenarios. `analyze.mjs` reads `.jsonl.gz` files too.
 
 In the tables, a read is stale when its block is 2 or more blocks older than the true head when the answer arrived. "Backwards" counts answers older than one received earlier (in brackets, older by more than one block). Upstream calls per tagged request count every upstream call that carried the request's tag, including retries and hedges.
+
+### Warm restart
+
+Run `scripts/trial/run.sh restart` with a locally built `LASSO_REL` to compare
+two identical learned routing candidates, with checkpointing enabled and disabled.
+L1r keeps the mock providers running while it stops both Lasso candidates
+after 90 seconds. Traffic resumes when each candidate is healthy, and the report
+shows downtime and success, p95, and tagged upstream sends for the next 60 seconds.

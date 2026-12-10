@@ -203,6 +203,14 @@ defmodule Lasso.Core.ProjectionLane do
   @spec metadata(GenServer.server()) :: Metadata.t()
   def metadata(lane), do: GenServer.call(lane, :metadata)
 
+  @doc "Runs an off-path maintenance action on a single-shard lane's writer."
+  @spec run_on_worker(GenServer.server(), (-> term())) :: term()
+  def run_on_worker(lane, action) do
+    %{0 => {pid, _generation}} = workers(lane)
+    {:ok, result} = :gen.call(pid, :projection_maintenance, action, 5_000)
+    result
+  end
+
   @doc false
   @spec workers(GenServer.server()) :: %{non_neg_integer() => {pid(), pos_integer()}}
   def workers(lane), do: GenServer.call(lane, :workers)
@@ -611,6 +619,10 @@ defmodule Lasso.Core.ProjectionLane do
       :audit_now ->
         repair_worker_rows(state)
         schedule_all_worker(state)
+        worker_loop(state)
+
+      {:projection_maintenance, from, action} ->
+        :gen.reply(from, action.())
         worker_loop(state)
 
       {:barrier, from, reference} ->

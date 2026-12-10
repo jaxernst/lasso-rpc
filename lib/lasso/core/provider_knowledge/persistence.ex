@@ -14,7 +14,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Persistence do
 end
 
 defmodule Lasso.RPC.ProviderKnowledge.Persistence.None do
-  @moduledoc "Cold-start provider knowledge for the OSS edition."
+  @moduledoc "Applies provider observations directly to the local read model."
   @behaviour Lasso.RPC.ProviderKnowledge.Persistence
 
   @impl true
