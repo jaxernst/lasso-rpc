@@ -15,13 +15,6 @@ defmodule LassoWeb.Router do
     plug(:accepts, ["json"])
   end
 
-  # Profile-aware RPC pipeline (resolves profile from URL or falls back to ProfileValidator.default_profile/0)
-  pipeline :api_with_profile do
-    plug(:accepts, ["json"])
-    plug(LassoWeb.Plugs.ProfileResolverPlug)
-    plug(LassoWeb.Plugs.ObservabilityPlug)
-  end
-
   scope "/", LassoWeb do
     pipe_through(:browser)
 
@@ -46,42 +39,6 @@ defmodule LassoWeb.Router do
     get("/chains", ChainController, :index)
   end
 
-  # HTTP JSON-RPC endpoints
-  scope "/rpc", LassoWeb do
-    pipe_through(:api_with_profile)
-
-    # Legacy endpoints (no profile slug - fall back to ProfileValidator.default_profile/0)
-    # Strategy-specific endpoints
-    post("/fastest/:chain_id", RPCController, :rpc_fastest)
-    post("/load-balanced/:chain_id", RPCController, :rpc_load_balanced)
-    post("/round-robin/:chain_id", RPCController, :rpc_load_balanced)
-    post("/balanced-fast/:chain_id", RPCController, :rpc_balanced_fast)
-    post("/latency-weighted/:chain_id", RPCController, :rpc_balanced_fast)
-    post("/priority/:chain_id", RPCController, :rpc_priority)
-
-    # Provider override endpoints
-    post("/provider/:provider_id/:chain_id", RPCController, :rpc_provider_override)
-    post("/:chain_id/:provider_id", RPCController, :rpc_provider_override)
-
-    # Base endpoint (catch-all for legacy routes)
-    post("/:chain_id", RPCController, :rpc_base)
-
-    # Profile-aware endpoints (explicit profile namespace in URL)
-    scope "/profile/:profile" do
-      # Strategy-specific endpoints
-      post("/fastest/:chain_id", RPCController, :rpc_fastest)
-      post("/load-balanced/:chain_id", RPCController, :rpc_load_balanced)
-      post("/round-robin/:chain_id", RPCController, :rpc_load_balanced)
-      post("/balanced-fast/:chain_id", RPCController, :rpc_balanced_fast)
-      post("/latency-weighted/:chain_id", RPCController, :rpc_balanced_fast)
-      post("/priority/:chain_id", RPCController, :rpc_priority)
-
-      # Provider override endpoints
-      post("/provider/:provider_id/:chain_id", RPCController, :rpc_provider_override)
-      post("/:chain_id/:provider_id", RPCController, :rpc_provider_override)
-
-      # Base endpoint (catch-all for profile-aware routes)
-      post("/:chain_id", RPCController, :rpc_base)
-    end
-  end
+  require LassoWeb.RPCIngress
+  LassoWeb.RPCIngress.http_routes()
 end

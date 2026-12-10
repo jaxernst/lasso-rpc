@@ -2,6 +2,7 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
   use ExUnit.Case, async: false
   alias Lasso.Config.MethodPolicy
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias LassoWeb.Dashboard.{EventStream, MetricsStore, TrafficCounters}
   @moduletag :harness
   @moduletag feature: ["core-websocket-7"]
 
@@ -95,6 +96,51 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
         assert ingress(requests, tenant) == :ws
       after
         Rpc.close!(wire)
+      end
+    end)
+  end
+
+  test "dashboard worker crashes preserve the live stream and RPC ingress" do
+    journey(fn tenant, fleet ->
+      token = make_ref()
+      Fleet.script(fleet, @long_method, [{:hold, token}])
+      Fleet.script(fleet, @short_method, [], {:answer, "0x10"})
+      wire = ws_wire(tenant)
+
+      try do
+        Rpc.send!(wire, @long_method, ["0x" <> String.duplicate("ab", 32)], 1)
+        assert held(fleet) == token
+
+        assert :ok = EventStream.subscribe(tenant.profile)
+        assert {:ok, stream} = EventStream.ensure_started(tenant.profile)
+
+        for worker <- [MetricsStore, TrafficCounters] do
+          crash_and_await_restart(worker)
+          assert {:ok, ^stream} = EventStream.ensure_started(tenant.profile)
+
+          assert %{status: 200, body: %{"result" => "0x10"}} =
+                   Rpc.call(tenant, @short_method, ["0x1", "latest"])
+        end
+
+        assert :ok = Fleet.release(fleet, token, {:answer, "0x7"})
+        assert %{"id" => 1, "result" => "0x7"} = frame(wire)
+      after
+        EventStream.unsubscribe(tenant.profile)
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
+  defp crash_and_await_restart(worker) do
+    pid = Process.whereis(worker)
+    monitor = Process.monitor(pid)
+    Process.exit(pid, :kill)
+    assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 5_000
+
+    Settle.await("#{inspect(worker)} restarted", fn ->
+      case Process.whereis(worker) do
+        replacement when is_pid(replacement) and replacement != pid -> {:ok, replacement}
+        _ -> :restarting
       end
     end)
   end

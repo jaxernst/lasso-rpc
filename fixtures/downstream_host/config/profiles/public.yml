@@ -1,0 +1,10 @@
+---
+name: Host fixture
+slug: public
+---
+chains:
+  fixture:
+    chain_id: 12345
+    providers:
+      - id: local
+        url: "${DOWNSTREAM_UPSTREAM_URL}"

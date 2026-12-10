@@ -72,9 +72,11 @@ defmodule Lasso.VMMetricsCollector do
   The caller process will receive `{:vm_metrics_update, metrics}` messages
   at the configured collection interval.
   """
-  @spec subscribe(pid()) :: {:ok, map() | nil} | {:error, :disabled}
+  @spec subscribe(pid()) :: {:ok, map() | nil} | {:error, :disabled | :not_running}
   def subscribe(pid \\ self()) do
     GenServer.call(__MODULE__, {:subscribe, pid})
+  catch
+    :exit, {:noproc, _call} -> {:error, :not_running}
   end
 
   @doc """

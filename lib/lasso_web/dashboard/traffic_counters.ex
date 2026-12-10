@@ -40,12 +40,17 @@ defmodule LassoWeb.Dashboard.TrafficCounters do
   defp record_request(_fact, :system, _failovers, _emitted_at_ms), do: :ignored
 
   defp record_request(fact, :client, failovers, emitted_at_ms) do
-    %{table: table, rows: rows, max_rows: max_rows} = :persistent_term.get(@runtime_key)
-    second = div(emitted_at_ms, 1_000)
-    profile = Map.fetch!(fact, :profile)
-    delta = counter_delta(fact, failovers)
+    case :persistent_term.get(@runtime_key, nil) do
+      nil ->
+        :ignored
 
-    record_scope(table, rows, max_rows, {profile, :profile, second}, delta)
+      %{table: table, rows: rows, max_rows: max_rows} ->
+        second = div(emitted_at_ms, 1_000)
+        profile = Map.fetch!(fact, :profile)
+        delta = counter_delta(fact, failovers)
+
+        record_scope(table, rows, max_rows, {profile, :profile, second}, delta)
+    end
   rescue
     ArgumentError ->
       mark_drop()
