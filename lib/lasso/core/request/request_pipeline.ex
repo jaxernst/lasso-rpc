@@ -39,6 +39,7 @@ defmodule Lasso.RPC.RequestPipeline do
     ExecutionEnding,
     ExecutionProjector,
     HeadPolicy,
+    HistoryFrom,
     MissingBlock,
     NullRecovery,
     PreparedRequest,
@@ -1083,26 +1084,6 @@ defmodule Lasso.RPC.RequestPipeline do
   # may reach, Lasso answers it before selection: a provider passed over for its breaker or
   # budget cannot turn a permanent refusal into a retryable one. The scan stops at the first
   # provider that serves the request. A limit refusal names the widest declared limit.
-  defp declared_refusal(
-         %{rpc_request: %{"method" => method, "params" => params}} = ctx,
-         %{provider_override: id, failover_on_override: false} = opts
-       )
-       when is_binary(id) do
-    if Selection.pin_serves_history?(ctx.routing_capture, id, method, params) do
-      declared_refusal_for_params(ctx, opts, method, params)
-    else
-      {:declared_limit,
-       JError.new(
-         -32_000,
-         "The requested block is older than the pinned provider's declared history",
-         category: :provider_error,
-         retriable?: false,
-         breaker_penalty?: false,
-         data: %{reason: :archive_required, upstream_attempts: 0}
-       )}
-    end
-  end
-
   defp declared_refusal(%{rpc_request: %{"method" => method, "params" => params}} = ctx, opts),
     do: declared_refusal_for_params(ctx, opts, method, params)
 
@@ -1116,20 +1097,27 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp declared_refusal(providers, method, params, ctx, opts) do
+    history = declared_history(providers, ctx, method)
+
     providers
     |> Enum.reduce_while([], fn provider, limits ->
-      with :ok <- Capabilities.supports_method?(method, provider.capabilities),
-           {:error, {_kind, _value} = limit} <-
-             Capabilities.validate_params(
-               method,
-               params,
-               provider.capabilities,
-               provider_ctx(ctx, opts, provider)
-             ) do
-        {:cont, [limit | limits]}
-      else
-        {:error, :method_unsupported} -> {:cont, limits}
-        _serves -> {:halt, :serves}
+      cond do
+        Capabilities.supports_method?(method, provider.capabilities) != :ok ->
+          {:cont, limits}
+
+        not HistoryFrom.serves?(provider.history_from, history) ->
+          {:cont, [{:history_from, 0} | limits]}
+
+        true ->
+          case Capabilities.validate_params(
+                 method,
+                 params,
+                 provider.capabilities,
+                 provider_ctx(ctx, opts, provider)
+               ) do
+            :ok -> {:halt, :serves}
+            {:error, limit} -> {:cont, [limit | limits]}
+          end
       end
     end)
     |> case do
@@ -1140,9 +1128,21 @@ defmodule Lasso.RPC.RequestPipeline do
         {:unsupported_method, %{product_policy_error() | data: %{reason: :unsupported_method}}}
 
       limits ->
-        {:declared_limit, limits |> Enum.max_by(&elem(&1, 1)) |> declared_limit_error(method)}
+        {:declared_limit,
+         limits
+         |> Enum.max_by(fn {kind, value} -> {kind != :history_from, value} end)
+         |> declared_limit_error(method)}
     end
   end
+
+  defp declared_history(providers, %{routing_capture: {:ok, _, plan}, block_facts: facts}, method)
+       when not is_nil(facts) do
+    if Enum.any?(providers, &(map_size(&1.history_from) > 0)) do
+      Selection.history_requirement(plan, facts, method)
+    end
+  end
+
+  defp declared_history(_providers, _ctx, _method), do: nil
 
   defp declared_refusal_providers(ctx, %{provider_override: id, failover_on_override: false})
        when is_binary(id),
@@ -1155,6 +1155,17 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp declared_limit_error({:max_block_range, cap}, _method),
     do: LogRangeLimit.declared_refusal(cap)
+
+  defp declared_limit_error({:history_from, _}, method) do
+    JError.new(
+      -32_000,
+      "No eligible upstream for #{method}: the requested block is older than the history served by the remaining providers.",
+      category: :provider_error,
+      retriable?: false,
+      breaker_penalty?: false,
+      data: %{reason: :archive_required, upstream_attempts: 0}
+    )
+  end
 
   defp check_chain_identity(%Channel{transport: :http}, %{
          method: "eth_chainId",

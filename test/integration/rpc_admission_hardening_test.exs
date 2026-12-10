@@ -83,6 +83,7 @@ defmodule Lasso.RPC.AdmissionHardeningTest do
     setup_non_archival()
     BlockSyncRegistry.clear_chain(chain)
     put_height(chain, "primary", 51_448_049)
+    put_height(chain, "backup", 51_448_049)
 
     for strategy <- @strategies do
       assert {:error, error, _ctx} = execute(chain, "eth_call", [%{}, "0x64"], strategy)

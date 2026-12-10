@@ -23,6 +23,13 @@ defmodule LassoCore.Rank do
     {first ++ second ++ third ++ fourth ++ fifth ++ sixth, deferred, zero ++ one ++ two}
   end
 
+  @doc "Groups routes by the same precedence used by the incremental cursor."
+  @spec precedence_groups([{term(), head_class(), boolean()}]) :: [[term()]]
+  def precedence_groups(entries) do
+    {{a, b, c, d, e, f}, _, _} = sort_in(entries)
+    :lists.filter(fn group -> group != [] end, [a, b, c, d, e, f])
+  end
+
   # Sorts the rest of the batch first, so each item lands ahead of those after it.
   defp sort_in([]), do: {{[], [], [], [], [], []}, {[], [], []}, []}
 
@@ -177,18 +184,6 @@ defmodule LassoCore.Rank do
   defp tier_of(:closed, true), do: 3
   defp tier_of(:half_open, true), do: 4
   defp tier_of(_circuit, _limited), do: 0
-
-  @doc "Groups routes by head class, 0 to 2, each group keeping its routes' order."
-  @spec class_groups([{term(), head_class()}]) :: [[term()]]
-  def class_groups(entries) do
-    :lists.flatmap(
-      fn class -> nonempty(:lists.flatmap(fn entry -> of_class(entry, class) end, entries)) end,
-      [0, 1, 2]
-    )
-  end
-
-  defp of_class({item, class}, class), do: [item]
-  defp of_class(_entry, _class), do: []
 
   defp nonempty([]), do: []
   defp nonempty(items), do: [items]

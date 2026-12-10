@@ -197,8 +197,8 @@ defmodule Lasso.RPC.ProviderKnowledge do
   @doc """
   Adapts captured operator and probe capability facts to the knowledge read interface.
 
-  The captured `:historical_resource` selects the depth dimension; parameter
-  validation defaults to the shared `:state` dimension.
+  Selection supplies the compiled `:history_from` map so a declaration
+  takes precedence over learned depth for the same resource.
   """
   @spec capability_scope(map(), map() | nil, binary()) :: map()
   def capability_scope(channel, capabilities, method) do
@@ -219,7 +219,13 @@ defmodule Lasso.RPC.ProviderKnowledge do
       chain_id: Map.get(channel, :chain_id),
       partition: :client,
       allow_learned?: false,
-      declared: capability_hints(capabilities, declared_limits, method, category),
+      declared:
+        capabilities
+        |> capability_hints(declared_limits, method, category)
+        |> Map.put(
+          :historical_depth,
+          Lasso.RPC.HistoryFrom.hints(Map.get(channel, :history_from, %{}), method)
+        ),
       probe: capability_hints(observed, probe_limits, method, category)
     }
   end
@@ -369,11 +375,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
     %{
       method_refusal:
         if(method in methods or category in categories, do: %{method => true}, else: %{}),
-      span_limit: limit_hint(limits, :max_block_range, :logs),
-      historical_depth:
-        limits
-        |> then(&Lasso.RPC.HistoryFrom.of_capabilities(%{limits: &1}))
-        |> Lasso.RPC.HistoryFrom.hints(method)
+      span_limit: limit_hint(limits, :max_block_range, :logs)
     }
   end
 

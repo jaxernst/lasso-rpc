@@ -418,8 +418,10 @@ an undeclared resource, refusals can move a provider behind its peers.
 
 Existing YAML can still use `selection.archival_threshold`, `archival`, and
 `max_block_age` with `block_age_methods`. The loader applies the strictest
-legacy limit for each resource. An explicit `history_from` replaces those
-legacy settings for that provider.
+legacy limit for each resource when the method list covers every legacy method
+for that resource. A partial list leaves the resource undeclared and logs how
+to declare the age explicitly. An explicit `history_from` replaces the legacy
+settings for that provider.
 
 ## Provider Credentials
 

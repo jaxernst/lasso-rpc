@@ -35,7 +35,7 @@ chains:
         ws_url: "wss://ethereum-sepolia-rpc.publicnode.com"
         capabilities:
           limits:
-            history_from: {blocks: {age: 128}, logs: {age: 128}, state: {age: 128}, trace: {age: 129}}
+            history_from: {blocks: {age: 128}, logs: {age: 128}, state: {age: 128}}
 
       # Removed: 0xRPC - domain (0xrpc.io) does not resolve DNS
       # - id: "0xrpc_ethereum_sepolia"

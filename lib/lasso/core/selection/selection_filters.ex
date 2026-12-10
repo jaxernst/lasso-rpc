@@ -110,7 +110,12 @@ defmodule Lasso.RPC.SelectionFilters do
     |> Keyword.merge(
       method: method,
       head_snapshot: head_snapshot,
-      history: HistoryFrom.request(block_facts, method, reference_height),
+      history:
+        HistoryFrom.request(
+          block_facts,
+          method,
+          HeadSnapshot.declared_history_height(head_snapshot, now_ms)
+        ),
       reference_height: reference_height,
       head_suitability:
         Lasso.RPC.Selection.HeadSuitability.capture(

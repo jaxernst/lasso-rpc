@@ -480,21 +480,14 @@ defmodule Lasso.RPC.Selection do
       seen = if load_balanced?, do: MapSet.union(seen, attempted), else: seen
 
       tier
-      |> history_groups(finite)
-      |> Enum.flat_map(fn channels ->
-        channels
-        |> Enum.map(&{&1, HeadSuitability.class(head, {&1.instance_id, &1.transport})})
-        |> Rank.class_groups()
+      |> Enum.map(fn channel ->
+        class = HeadSuitability.class(head, {channel.instance_id, channel.transport})
+        deferred? = not is_nil(finite) and MapSet.member?(finite, channel.provider_id)
+        {channel, class, deferred?}
       end)
+      |> Rank.precedence_groups()
       |> Enum.flat_map_reduce(seen, &order_class_group(&1, load_balanced?, method, &2))
     end)
-  end
-
-  defp history_groups(tier, nil), do: [tier]
-
-  defp history_groups(tier, finite) do
-    {first, deferred} = Enum.split_with(tier, &(!MapSet.member?(finite, &1.provider_id)))
-    [first, deferred]
   end
 
   defp order_class_group(group, true, method, seen) do
@@ -788,9 +781,8 @@ defmodule Lasso.RPC.Selection do
   def pin_serves_history?({:ok, _snapshot, %RoutingPlan{} = plan}, provider_id, method, params) do
     case Enum.find(plan.providers, &(&1.id == provider_id)) do
       %{history_from: declaration} when map_size(declaration) > 0 ->
-        head = HeadSnapshot.archive_reference_height(get_head_snapshot(plan))
         facts = LassoCore.Analysis.block_facts(method, params)
-        HistoryFrom.serves?(declaration, HistoryFrom.request(facts, method, head))
+        HistoryFrom.serves?(declaration, history_requirement(plan, facts, method))
 
       _ ->
         true
@@ -798,6 +790,21 @@ defmodule Lasso.RPC.Selection do
   end
 
   def pin_serves_history?(_capture, _provider_id, _method, _params), do: true
+
+  @doc false
+  @spec history_requirement(RoutingPlan.t(), LassoCore.Analysis.block_facts(), String.t()) ::
+          tuple() | nil
+  def history_requirement(%RoutingPlan{} = plan, facts, method) do
+    case HistoryFrom.request(facts, method, nil) do
+      {resource, height, nil} ->
+        snapshot = get_head_snapshot(plan)
+        head = HeadSnapshot.declared_history_height(snapshot, System.system_time(:millisecond))
+        {resource, height, head}
+
+      other ->
+        other
+    end
+  end
 
   defp get_head_snapshot(%RoutingPlan{} = plan) do
     case BlockSyncRegistry.get_head_snapshot(

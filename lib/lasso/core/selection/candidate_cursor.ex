@@ -22,7 +22,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   }
 
   alias Lasso.RPC.ProviderKnowledge.{Decision, Effects}
-  alias Lasso.RPC.Providers.AdapterFilter
+  alias Lasso.RPC.Providers.{AdapterFilter, Capabilities}
   alias Lasso.RPC.RoutingEvidence.Workload
   alias Lasso.RPC.Selection.{HeadSuitability, Ranking, SiblingLast}
   alias Lasso.RPC.Strategies.LoadBalanced
@@ -238,6 +238,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         Enum.any?(provider.transports, &(&1 in transports_to_check(cursor.filters.protocol)))
       end)
 
+    method_providers =
+      Enum.filter(transport_providers, fn provider ->
+        Capabilities.supports_method?(cursor.method, provider.capabilities) == :ok
+      end)
+
     cond do
       cursor.plan.providers == [] ->
         :no_providers_configured
@@ -248,9 +253,10 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       transport_providers == [] ->
         :transport_unavailable
 
-      Enum.all?(transport_providers, fn provider ->
-        not HistoryFrom.serves?(Map.get(provider, :history_from, %{}), cursor.filters.history)
-      end) ->
+      method_providers != [] and
+          Enum.all?(method_providers, fn provider ->
+            not HistoryFrom.serves?(Map.get(provider, :history_from, %{}), cursor.filters.history)
+          end) ->
         :archive_required
 
       true ->

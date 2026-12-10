@@ -67,6 +67,78 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     end)
   end
 
+  test "a partial legacy depth keeps other state methods available" do
+    limits = %{"max_block_age" => 64, "block_age_methods" => ["eth_call"]}
+    providers = Map.new(~w(primary peer), &{&1, %{"capabilities" => %{"limits" => limits}}})
+
+    world(~w(primary peer), providers, fn tenant, fleets ->
+      observe_qualified_head(tenant, fleets, 1_000)
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=primary"}
+
+      for target <- [tenant, pinned] do
+        assert {%{"result" => "0x10"}, ["primary"]} =
+                 call(target, fleets, "eth_getBalance", [@address, "0x1"])
+      end
+    end)
+  end
+
+  test "a single head observation does not enforce a declared age" do
+    declaration = %{
+      "capabilities" => %{"limits" => %{"history_from" => %{"state" => %{"age" => 64}}}}
+    }
+
+    world(["primary"], %{"primary" => declaration}, fn tenant, fleets ->
+      assert Rpc.call(tenant, "eth_blockNumber").body["result"] == "0x3e8"
+
+      Settle.await("single head stays uncorroborated", fn ->
+        case HeadEvidence.snapshot(tenant.profile, @chain_id) do
+          {:ok, %{qualification: :uncorroborated, reference_height: 1_000}} -> {:ok, true}
+          _ -> :pending
+        end
+      end)
+
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=primary"}
+
+      for target <- [tenant, pinned] do
+        assert {%{"result" => "0x10"}, ["primary"]} =
+                 call(target, fleets, "eth_getBalance", [@address, "0x1"])
+      end
+    end)
+  end
+
+  test "a bare debug block hash defers a finite-depth provider" do
+    declaration = %{
+      "capabilities" => %{"limits" => %{"history_from" => %{"debug" => %{"age" => 128}}}}
+    }
+
+    world(~w(primary peer), %{"primary" => declaration}, fn tenant, fleets ->
+      method = "debug_storageRangeAt"
+      hash = "0x" <> String.duplicate("ab", 32)
+      params = [hash, 0, @address, "0x" <> String.duplicate("00", 32), 1]
+
+      for name <- ~w(primary peer), do: Fleet.script(fleets[name], method, [], {:answer, %{}})
+
+      assert {%{"result" => %{}}, ["peer"]} = call(tenant, fleets, method, params)
+    end)
+  end
+
+  test "history excluding every method-capable provider returns an archive refusal" do
+    floor = %{
+      "capabilities" => %{"limits" => %{"history_from" => %{"state" => %{"block" => 128}}}}
+    }
+
+    unsupported = %{"capabilities" => %{"unsupported_methods" => ["eth_getBalance"]}}
+
+    world(~w(primary peer), %{"primary" => floor, "peer" => unsupported}, fn tenant, fleets ->
+      assert {%{
+                "error" => %{
+                  "code" => -32_000,
+                  "data" => %{"reason" => "archive_required", "upstream_attempts" => 0}
+                }
+              }, []} = call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
+    end)
+  end
+
   test "a method every provider declares unsupported is refused without a send" do
     unsupported = %{"capabilities" => %{"unsupported_categories" => ["trace", "debug"]}}
     names = ~w(full-a full-b full-c)

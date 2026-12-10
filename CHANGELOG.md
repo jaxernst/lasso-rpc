@@ -10,11 +10,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Declare provider history by resource with `limits.history_from`. Legacy YAML
-  still loads. Legacy method-specific limits now use the strictest age for the
-  resource, so other methods reading that resource can be excluded at that age.
-  The shipped profiles retain undeclared trace or debug history where probes
-  could not establish coverage, and Sepolia PublicNode declares the observed
-  129-block trace window.
+  still loads. Partial legacy method lists leave the affected resource
+  undeclared and emit a migration warning. The shipped profiles declare
+  resource-wide limits where established. Sepolia PublicNode leaves trace
+  and debug undeclared.
 - Both block-hash selector forms keep providers with finite history eligible
   behind providers with full or undeclared history. This restores fallback for
   hash-object reads and changes the order for bare hashes.

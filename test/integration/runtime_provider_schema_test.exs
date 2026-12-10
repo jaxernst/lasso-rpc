@@ -32,7 +32,7 @@ defmodule Lasso.Integration.RuntimeProviderSchemaTest do
       background_observations: false,
       block_poll_interval_ms: 1_000,
       request_budget: %{requests_per_second: 1, burst: 2},
-      capabilities: %{limits: %{max_block_age: 100, block_age_methods: ["eth_getBalance"]}}
+      capabilities: %{limits: %{history_from: %{state: %{age: 100}}}}
     }
 
     assert {:error, {:invalid_profile_config, "providers.metered.typo", _}} =

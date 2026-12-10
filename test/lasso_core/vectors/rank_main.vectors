@@ -10,4 +10,4 @@
          {r4,open,false},
          {r5,open,true}]],
        {ok,[[r0],[r2],[r1],[r3]]}}.
-{class_groups,[[{r0,2},{r1,0}]],{ok,[[r1],[r0]]}}.
+{precedence_groups,[[{r0,2,false},{r1,0,false},{r2,0,true}]],{ok,[[r1],[r2],[r0]]}}.

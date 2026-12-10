@@ -466,7 +466,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
             learning_subject: subject,
             profile: plan.profile,
             chain_id: plan.chain_id,
-            historical_resource: Map.get(context, :historical_resource)
+            history_from: Map.get(provider, :history_from, %{})
           },
           Map.get(provider.config, :capabilities),
           method
