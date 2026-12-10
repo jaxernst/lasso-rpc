@@ -533,12 +533,10 @@ defmodule LassoWeb.RPCSocket do
     item_ref = make_ref()
     subscription_add? = method == "eth_subscribe"
     op_id = RequestContext.new_request_id()
-    progress = if RequestOutcome.configured?(), do: :atomics.new(2, signed: false)
 
     work = %ItemOwner.Work{
       chain_id: state.chain_id,
       op_id: op_id,
-      progress: progress,
       method: method,
       params: params,
       profile: state.profile,
@@ -559,7 +557,6 @@ defmodule LassoWeb.RPCSocket do
           monitor: monitor,
           id: id,
           op_id: op_id,
-          progress: progress,
           method: method,
           respond?: respond?,
           subscription_add?: subscription_add?,
@@ -712,27 +709,13 @@ defmodule LassoWeb.RPCSocket do
 
   defp publish_pending(item, state, ending, error) do
     if RequestOutcome.configured?() do
-      {attempts, retries} =
-        case item[:progress] do
-          nil ->
-            {nil, nil}
-
-          progress ->
-            case :atomics.get(progress, 1) do
-              0 -> {nil, nil}
-              count -> {count, :atomics.get(progress, 2)}
-            end
-        end
-
       RequestOutcome.publish(
         RequestOutcome.local(ending, error, %{
           op_id: item[:op_id],
           method: item[:method],
           chain_id: state.chain_id,
           ingress_transport: :ws,
-          attempts: attempts,
-          retries: retries,
-          dispatch_certainty: if(attempts, do: :dispatched)
+          attempts: nil
         })
       )
     end

@@ -19,14 +19,13 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
     @moduledoc false
 
     @enforce_keys [:owner, :attempt_ref, :deadline_us, :gate]
-    defstruct @enforce_keys ++ [:outcome_progress]
+    defstruct @enforce_keys
 
     @type t :: %__MODULE__{
             owner: pid(),
             attempt_ref: reference(),
             deadline_us: integer(),
-            gate: :atomics.atomics_ref(),
-            outcome_progress: {:atomics.atomics_ref(), non_neg_integer(), non_neg_integer()} | nil
+            gate: :atomics.atomics_ref()
           }
   end
 
@@ -39,13 +38,8 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   @terminal_kinds [:predispatch_failure, :response, :invalid_response, :transport_failure]
 
   @doc "Creates the process-local dispatch gate for one attempt and strict cutoff."
-  @spec new_context(
-          pid(),
-          reference(),
-          integer(),
-          {:atomics.atomics_ref(), non_neg_integer(), non_neg_integer()} | nil
-        ) :: Context.t()
-  def new_context(owner, attempt_ref, deadline_us, progress \\ nil)
+  @spec new_context(pid(), reference(), integer()) :: Context.t()
+  def new_context(owner, attempt_ref, deadline_us)
       when is_pid(owner) and is_reference(attempt_ref) and is_integer(deadline_us) do
     gate = :atomics.new(3, signed: true)
     :atomics.put(gate, 1, @open_not_started)
@@ -56,8 +50,7 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
       owner: owner,
       attempt_ref: attempt_ref,
       deadline_us: deadline_us,
-      gate: gate,
-      outcome_progress: progress
+      gate: gate
     }
   end
 
@@ -215,16 +208,10 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
     Report.send_start(owner_status, event_us, deadline_us)
   end
 
-  defp record_dispatch_state(
-         %Context{gate: gate, deadline_us: deadline_us} = context,
-         certainty,
-         event_us
-       )
+  defp record_dispatch_state(%Context{gate: gate, deadline_us: deadline_us}, certainty, event_us)
        when event_us < deadline_us do
     if System.monotonic_time(:microsecond) < deadline_us do
-      result = transition_gate(gate, certainty, event_us)
-      record_confirmed_progress(context, certainty)
-      result
+      transition_gate(gate, certainty, event_us)
     else
       Report.late(certainty)
     end
@@ -233,18 +220,6 @@ defmodule Lasso.Core.Transport.AttemptProtocol do
   defp record_dispatch_state(%Context{}, _certainty, _event_us), do: :ok
 
   defp record_dispatch_state(nil, _certainty, _event_us), do: :ok
-
-  defp record_confirmed_progress(
-         %Context{outcome_progress: {progress, count, retries}} = context,
-         :dispatched
-       ) do
-    if dispatch_state(context) == :confirmed do
-      :atomics.put(progress, 2, retries)
-      :atomics.put(progress, 1, count)
-    end
-  end
-
-  defp record_confirmed_progress(_context, _certainty), do: :ok
 
   defp transition_gate(gate, :ambiguous, event_us) do
     case :atomics.get(gate, 1) do

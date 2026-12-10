@@ -1328,19 +1328,9 @@ defmodule Lasso.RPC.RequestPipeline do
           identity,
           ctx.opts.request_origin
         ),
-        attempt_owner_options(caller_guard, ctx)
+        caller_guard_options(caller_guard)
       )
     end)
-  end
-
-  defp attempt_owner_options(guard, %{opts: %{outcome_progress: nil}}),
-    do: caller_guard_options(guard)
-
-  defp attempt_owner_options(guard, ctx) do
-    progress =
-      {ctx.opts.outcome_progress, RequestContext.dispatch_count(ctx), RequestContext.retries(ctx)}
-
-    [{:outcome_progress, progress} | caller_guard_options(guard)]
   end
 
   defp observe_attempt(outcome, channel, ctx) do
@@ -2367,8 +2357,7 @@ defmodule Lasso.RPC.RequestPipeline do
         provider_override: bounded_optional(opts.provider_override),
         request_id: bounded_optional(opts.request_id),
         jsonrpc_id: nil,
-        request_context: nil,
-        outcome_progress: nil
+        request_context: nil
     }
   end
 

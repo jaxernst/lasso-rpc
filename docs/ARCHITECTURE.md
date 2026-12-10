@@ -845,8 +845,10 @@ a cast, or a telemetry event), never I/O or a call. It must not link, trap exits
 or send exit signals. Only catchable failures are isolated. Each admitted item
 whose owning process lives to finish it produces an Outcome and is billable
 only when its answer is handed to the transport. If the owner ends first, it
-publishes `:caller_gone` when it can still publish. An untrappable kill yields
-no Outcome. Core emits hook duration and result on
+publishes `:caller_gone` when it can still publish. A pending WebSocket item
+keeps its admission operation ID and reports unknown attempts, retries, and
+dispatch certainty. An untrappable kill yields no Outcome. Core emits hook
+duration and result on
 `[:lasso, :rpc, :outcome, :hook]` and counts hook failures on
 `[:lasso, :rpc, :outcome, :hook, :failure]`. System requests skip the host callback.
 

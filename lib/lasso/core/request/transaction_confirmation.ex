@@ -197,7 +197,6 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
         provider_override: nil,
         transport: channel.transport,
         request_origin: :system,
-        outcome_progress: nil,
         timeout_ms: remaining,
         request_context: nil,
         plug_start_time: nil

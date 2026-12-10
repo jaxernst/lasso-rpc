@@ -236,8 +236,9 @@ defmodule Lasso.Harness.OutcomeTest do
                           ingress_transport: :ws,
                           ending: :caller_gone,
                           op_id: op_id,
-                          attempts: 1,
-                          dispatch_certainty: :dispatched,
+                          attempts: nil,
+                          retries: nil,
+                          dispatch_certainty: nil,
                           billable?: false
                         }},
                        1_000
@@ -247,6 +248,7 @@ defmodule Lasso.Harness.OutcomeTest do
             metadata.method == @method and metadata.ingress_transport == :ws
           end)
 
+        assert is_binary(op_id)
         assert terminal.request_id == op_id
         refute_receive {:outcome, %{ingress_transport: :ws}}
       after
