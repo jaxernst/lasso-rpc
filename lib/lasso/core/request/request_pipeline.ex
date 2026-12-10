@@ -414,48 +414,50 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp channel_source(
          {:pinned, failover},
-         %RequestOptions{provider_override: provider_id, profile: profile} = opts
+         %RequestOptions{provider_override: provider_id} = opts
        ) do
-    fn %RequestContext{chain_id: chain_id} = ctx ->
+    fn ctx ->
       {method, params} = HeadPolicy.selection_request(ctx)
       deadline_us = RequestContext.deadline_us(ctx)
+      capture = ctx.routing_capture
 
-      primary_channels =
-        if Selection.pin_serves_history?(ctx.routing_capture, provider_id, method, params) do
-          get_provider_channels(provider_id, opts.transport, deadline_us, ctx.routing_capture)
-        else
+      selection_opts =
+        captured_block_options(ctx) ++
+          [
+            strategy: opts.strategy,
+            transport: :both,
+            exclude: [provider_id],
+            request_origin: opts.request_origin,
+            limit: @max_channel_candidates,
+            attempted_instances:
+              Enum.map(Map.keys(RequestContext.attempted_instance_transports(ctx)), &elem(&1, 0)),
+            deadline_us: deadline_us,
+            params: params
+          ]
+
+      case Selection.provider(capture, provider_id) do
+        {:ok, _, provider, _} ->
+          phase = Selection.capture_phase(capture, method, selection_opts)
+          {_transport, _workload, filters, _snapshot} = phase
+
+          primary_channels =
+            if HistoryFrom.serves?(provider.history_from, filters.history) do
+              get_provider_channels(provider_id, opts.transport, deadline_us, capture)
+            else
+              []
+            end
+
+          case failover do
+            :with_failover ->
+              declared_serving(primary_channels, method) ++
+                Selection.select_channels_from_phase(capture, method, selection_opts, phase)
+
+            :alone ->
+              primary_channels
+          end
+
+        {:error, :not_found} ->
           []
-        end
-
-      case failover do
-        :with_failover ->
-          failover_channels =
-            Selection.select_channels(
-              profile,
-              chain_id,
-              method,
-              routing_selection_options(ctx) ++
-                captured_block_options(ctx) ++
-                [
-                  strategy: opts.strategy,
-                  transport: :both,
-                  exclude: [provider_id],
-                  request_origin: opts.request_origin,
-                  limit: @max_channel_candidates,
-                  attempted_instances:
-                    Enum.map(
-                      Map.keys(RequestContext.attempted_instance_transports(ctx)),
-                      &elem(&1, 0)
-                    ),
-                  deadline_us: deadline_us,
-                  params: params
-                ]
-            )
-
-          declared_serving(primary_channels, method) ++ failover_channels
-
-        :alone ->
-          primary_channels
       end
     end
   end

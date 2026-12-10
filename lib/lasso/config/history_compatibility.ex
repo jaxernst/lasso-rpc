@@ -3,11 +3,26 @@ defmodule Lasso.Config.HistoryCompatibility do
 
   require Logger
 
-  alias Lasso.RPC.HistoryFrom
-  alias LassoCore.Analysis
-
   @default_cutoff 128
   @resources ~w(state logs blocks trace debug)a
+
+  # These are the positional methods accepted by the retired age setting.
+  @legacy_methods %{
+    state:
+      ~w(eth_call eth_createAccessList eth_estimateGas eth_getBalance eth_getCode eth_getProof eth_getStorageAt eth_getStorageValues eth_getTransactionCount eth_simulateV1),
+    blocks:
+      ~w(eth_feeHistory eth_getBlockByNumber eth_getBlockReceipts eth_getBlockTransactionCountByNumber eth_getTransactionByBlockNumberAndIndex eth_getUncleByBlockNumberAndIndex eth_getUncleCountByBlockNumber),
+    trace: ~w(trace_block trace_replayBlockTransactions),
+    debug: ~w(debug_traceBlockByNumber)
+  }
+  @legacy_method_resources Map.new(
+                             for {resource, methods} <- @legacy_methods,
+                                 method <- methods,
+                                 do: {method, resource}
+                           )
+
+  @spec legacy_method?(String.t()) :: boolean()
+  def legacy_method?(method), do: Map.has_key?(@legacy_method_resources, method)
 
   @spec provider(map(), map() | nil) :: map()
   def provider(provider, selection) do
@@ -66,12 +81,14 @@ defmodule Lasso.Config.HistoryCompatibility do
   end
 
   defp apply_method_limit(base, age, methods, provider_id) when is_integer(age) do
-    covered = Enum.group_by(methods, &resource/1)
-    defaults = Enum.group_by(Analysis.positional_methods(), &resource/1)
+    covered =
+      methods
+      |> Enum.filter(&legacy_method?/1)
+      |> Enum.group_by(&Map.fetch!(@legacy_method_resources, &1))
 
     {full, partial} =
       Enum.split_with(covered, fn {resource, methods} ->
-        Enum.all?(Map.get(defaults, resource, []), &(&1 in methods))
+        Enum.all?(Map.fetch!(@legacy_methods, resource), &(&1 in methods))
       end)
 
     if partial != [] do
@@ -91,8 +108,6 @@ defmodule Lasso.Config.HistoryCompatibility do
   end
 
   defp apply_method_limit(base, _age, _methods, _provider_id), do: base
-
-  defp resource(method), do: HistoryFrom.resource(Analysis.resource(method), method)
 
   defp put_present(map, key, value) when map_size(value) == 0, do: Map.delete(map, key)
   defp put_present(map, key, value), do: Map.put(map, key, value)

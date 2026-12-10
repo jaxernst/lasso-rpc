@@ -275,7 +275,7 @@ defmodule Lasso.Config.FileSchema do
   defp validate!(value, :block_age_method, path) do
     validate!(value, :string, path)
 
-    if is_nil(LassoCore.Analysis.position(value)),
+    unless Lasso.Config.HistoryCompatibility.legacy_method?(value),
       do:
         invalid!(
           path,

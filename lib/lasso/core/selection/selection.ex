@@ -210,11 +210,25 @@ defmodule Lasso.RPC.Selection do
     do: select_channels_from_plan(Catalog.snapshot(), plan, method, opts)
 
   defp select_channels_from_plan(snapshot, %RoutingPlan{} = plan, method, opts) do
+    capture = {:ok, snapshot, plan}
+    select_channels_from_phase(capture, method, opts, capture_phase(capture, method, opts))
+  end
+
+  @doc false
+  @spec capture_phase(tuple(), String.t(), keyword()) :: tuple()
+  def capture_phase({:ok, _, plan}, method, opts), do: routing_inputs(plan, method, opts)
+
+  @doc false
+  @spec select_channels_from_phase(tuple(), String.t(), keyword(), tuple()) :: [Channel.t()]
+  def select_channels_from_phase(
+        {:ok, snapshot, %RoutingPlan{} = plan},
+        method,
+        opts,
+        {transport, workload_key, filters, _head_snapshot}
+      ) do
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
-
-    {provider_candidates, transport, workload_key, filters, _head_snapshot} =
-      routing_candidates(plan, method, opts)
+    provider_candidates = candidates_from_inputs(plan, filters, :captured_gates)
 
     head = filters.head_suitability
 
@@ -277,15 +291,6 @@ defmodule Lasso.RPC.Selection do
       {:unavailable, _} = failure ->
         failure
     end
-  end
-
-  defp routing_candidates(plan, method, opts, gate_mode \\ :captured_gates) do
-    {transport, workload_key, pool_filters, head_snapshot} =
-      routing_inputs(plan, method, opts)
-
-    candidates = candidates_from_inputs(plan, pool_filters, gate_mode)
-
-    {candidates, transport, workload_key, pool_filters, head_snapshot}
   end
 
   defp routing_inputs(plan, method, opts) do
@@ -775,21 +780,6 @@ defmodule Lasso.RPC.Selection do
     Catalog.snapshot() == snapshot and
       Enum.all?(candidates, &(&1.route_generation == snapshot.generation))
   end
-
-  @doc false
-  @spec pin_serves_history?(term(), String.t(), String.t(), term()) :: boolean()
-  def pin_serves_history?({:ok, _snapshot, %RoutingPlan{} = plan}, provider_id, method, params) do
-    case Enum.find(plan.providers, &(&1.id == provider_id)) do
-      %{history_from: declaration} when map_size(declaration) > 0 ->
-        facts = LassoCore.Analysis.block_facts(method, params)
-        HistoryFrom.serves?(declaration, history_requirement(plan, facts, method))
-
-      _ ->
-        true
-    end
-  end
-
-  def pin_serves_history?(_capture, _provider_id, _method, _params), do: true
 
   @doc false
   @spec history_requirement(RoutingPlan.t(), LassoCore.Analysis.block_facts(), String.t()) ::

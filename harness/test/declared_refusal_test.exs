@@ -130,12 +130,16 @@ defmodule Lasso.Test.Harness.DeclaredRefusalTest do
     unsupported = %{"capabilities" => %{"unsupported_methods" => ["eth_getBalance"]}}
 
     world(~w(primary peer), %{"primary" => floor, "peer" => unsupported}, fn tenant, fleets ->
-      assert {%{
-                "error" => %{
-                  "code" => -32_000,
-                  "data" => %{"reason" => "archive_required", "upstream_attempts" => 0}
-                }
-              }, []} = call(tenant, fleets, "eth_getBalance", [@address, "0x1"])
+      pinned = %{tenant | rpc_url: tenant.rpc_url <> "?provider=primary"}
+
+      for target <- [tenant, pinned] do
+        assert {%{
+                  "error" => %{
+                    "code" => -32_000,
+                    "data" => %{"reason" => "archive_required", "upstream_attempts" => 0}
+                  }
+                }, []} = call(target, fleets, "eth_getBalance", [@address, "0x1"])
+      end
     end)
   end
 

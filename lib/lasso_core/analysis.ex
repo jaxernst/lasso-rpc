@@ -88,10 +88,6 @@ defmodule LassoCore.Analysis do
   defp hash_position(method) when method in @hash_first, do: 0
   defp hash_position(_method), do: nil
 
-  @doc "Methods whose positional selector the legacy age check could read."
-  @spec positional_methods() :: [String.t()]
-  def positional_methods, do: @first ++ @second ++ @third
-
   @doc "The method's block selector parameter, or nil when it has none or the request omits it."
   @spec extract(term(), term()) :: term()
   def extract(method, params) when is_list(params) do
