@@ -92,12 +92,12 @@
     "lasso-unlearned": { "declared_refusal_sends": { "max": 0 } }
   },
   "D1": {
-    "lasso-learned": { "declared_refusal_sends": { "max": 0, "pending": true } }
+    "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
   },
   "D2": {
-    "lasso-learned": { "declared_refusal_sends": { "max": 0, "pending": true } }
+    "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
   },
   "D3": {
-    "lasso-learned": { "batch_route_evidence": { "min": 1, "pending": true } }
+    "lasso-learned": { "batch_route_evidence": { "min": 1 } }
   }
 }

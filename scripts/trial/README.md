@@ -165,7 +165,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `sends_delivered` | share of client sends that returned the transaction hash |
 | `switched_share_last_120s` | share of upstream calls for tagged reads sent in the run's last 120 s that went to the upstreams the switch changed |
 
-`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. A bar with `against` subtracts the named candidate’s metric from the checked candidate’s metric within each repeat. Differences between shares are shown in percentage points. Use `metric` to give a second bar on the same metric its own key. A missing reference fails a paired bar. A bar marked `pending: true` reports whether it was met and leaves the exit status alone. `analyze.mjs` exits 2 when an enforced bar fails, and `run.sh` then exits nonzero.
+`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. A bar with `against` subtracts the named candidate’s metric from the checked candidate’s metric within each repeat. Differences between shares are shown in percentage points. Use `metric` to give a second bar on the same metric its own key. A missing reference fails a paired bar. `analyze.mjs` exits 2 when a bar fails, and `run.sh` then exits nonzero.
 
 The current bars:
 
@@ -189,9 +189,9 @@ The current bars:
 | L1 | `lasso-learned` | at most 0.012 refused sends per tagged read after 30 s and at least 0.14 fewer than `lasso-unlearned` |
 | L3 | `lasso-learned` | at most 0.036 refused sends per tagged read after 30 s, at least 0.03 fewer than `lasso-unlearned`, and 6% to 12% of tagged sends still going to up1 |
 | L1d | `lasso-unlearned` | zero sends to either provider on state reads older than its declared 128-block limit |
-| D1 | `lasso-learned` | zero sends to the declared span-capped provider on over-span reads (pending) |
-| D2 | `lasso-learned` | zero sends to the provider declaring the requested method unsupported (pending) |
-| D3 | `lasso-learned` | each batch entry has route evidence (pending) |
+| D1 | `lasso-learned` | zero sends to the declared span-capped provider on over-span reads |
+| D2 | `lasso-learned` | zero sends to the provider declaring the requested method unsupported |
+| D3 | `lasso-learned` | each batch entry has route evidence |
 
 The paired L2 and S3 runs measure the false-error and 429 cases without a learning threshold. Neither case showed a repeatable learning gain.
 

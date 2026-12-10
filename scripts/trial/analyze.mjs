@@ -418,12 +418,12 @@ if (results.expected.length) {
   for (const e of results.expected) {
     const problems = e.repeats.filter((x) => x.problem).map((x) => `${x.run.replace(`${e.scenario}-`, "")} ${x.problem}`);
     const measured = [show(range(e.repeats.map((x) => x.value)), metricFormat(METRICS[e.metric], e.against)), ...problems].join("; ");
-    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.pending ? `pending (${e.pass ? "met" : "missed"})` : e.pass ? "pass" : "fail"} |\n`;
+    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.pass ? "pass" : "fail"} |\n`;
   }
 }
 fs.writeFileSync(path.join(RES, "results.json"), JSON.stringify(results, null, 2));
 fs.writeFileSync(path.join(RES, "tables.md"), md);
 console.log(md);
-const missed = results.expected.filter((e) => !e.pending && !e.pass);
+const missed = results.expected.filter((e) => !e.pass);
 for (const e of missed) console.error(`expected outcome failed: ${e.scenario} ${e.candidate}: ${e.bar}`);
 if (missed.length) process.exitCode = 2;
