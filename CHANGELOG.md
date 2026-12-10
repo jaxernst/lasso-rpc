@@ -14,8 +14,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   undeclared and emit a migration warning. The shipped profiles declare
   resource-wide limits where established. Sepolia PublicNode leaves trace
   and debug undeclared.
-- Both block-hash selector forms keep providers with finite history eligible
-  behind providers with full or undeclared history. This restores fallback for
+- Both block-hash selector forms keep finite-history providers eligible and
+  defer them within their availability tier. An explicit provider pin still
+  goes first when eligible. This restores fallback for
   hash-object reads and changes the order for bare hashes.
 
 - An upstream's error claim is no longer checked against a second upstream. Lasso returns the upstream's error or continues failover as it would for any error.

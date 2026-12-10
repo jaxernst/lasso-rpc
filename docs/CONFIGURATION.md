@@ -377,7 +377,6 @@ Capabilities declare what a provider supports and its limits. Validated at boot 
 ```yaml
 capabilities:
   unsupported_categories: [debug, trace]
-  unsupported_methods: [eth_getLogs]
   limits:
     max_block_range: 10000
     history_from: {state: {age: 1000}, logs: genesis}
@@ -412,16 +411,22 @@ than relying on a fallback.
 or `{age: N}` for a window extending N blocks behind the qualified head.
 
 An explicit depth excludes reads known to be older than that depth. For a
-block-hash selector, the age is unknown. Lasso tries providers with full or
-undeclared history first and keeps finite-depth providers as fallbacks. For
+block-hash selector, the age is unknown. Within each availability tier,
+history ranking defers providers with finite history behind otherwise
+equivalent peers with full or undeclared history. An explicit provider pin
+still goes first when eligible, including when the pin allows failover. For
 an undeclared resource, refusals can move a provider behind its peers.
 
 Existing YAML can still use `selection.archival_threshold`, `archival`, and
-`max_block_age` with `block_age_methods`. The loader applies the strictest
-legacy limit for each resource when the method list covers every legacy method
-for that resource. A partial list leaves the resource undeclared and logs how
-to declare the age explicitly. An explicit `history_from` replaces the legacy
-settings for that provider.
+`max_block_age` with `block_age_methods`. At config load, an explicit
+`history_from` takes precedence for the whole provider. Otherwise,
+`archival: false` sets an age limit on every resource using the chain's
+`selection.archival_threshold` (default 128 blocks). A true or omitted flag
+leaves history undeclared unless a method limit supplies a depth. When
+`block_age_methods` covers every legacy method for a resource, the loader
+applies `max_block_age` or the chain cutoff, whichever is stricter. Partial
+coverage clears even the chain cutoff for that resource and logs a warning
+showing how to declare the depth explicitly.
 
 ## Provider Credentials
 
@@ -473,6 +478,7 @@ Other chains use the same token with their `<protocol>-<network>` host, for exam
 | Setting | Template value | When to change |
 |---------|----------------|----------------|
 | `limits.max_block_range` | `100` (Developer plan `eth_getLogs` cap) | Set `10000` on Growth and higher plans |
+| `limits.history_from` | Ethereum uses `{age: 128}` and Base uses `{age: 750}` for all resources. Arbitrum uses `{age: 6000}` for blocks, logs and state. | Set each resource to the depth verified for the attached node. Omit unverified resources. |
 | `error_rules` | `-32612` → `capability_violation` | Keep: Chainstack returns it for disabled tracers, so the request fails over to another provider when one supports it |
 
 For a Dedicated Node, use the node's own HTTPS and WSS URLs from its connection details; the multichain token works in the same URL position when the node is attached.

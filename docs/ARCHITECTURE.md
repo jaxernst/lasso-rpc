@@ -188,7 +188,7 @@ Lasso.Application
 **Lasso.Providers.CandidateListing** (Module, not GenServer)
 
 - Pure ETS reads for provider selection
-- 8-stage filter pipeline: transport availability, WS liveness, circuit state, rate limits, lag, min block height filtering, declared history, exclusions
+- Candidate listing checks declared history, transport availability, WebSocket liveness, circuit and rate-limit state, subscription requirements, explicit exclusions and method support
 
 **ProfileChainSupervisor** (`Lasso.ProfileChainSupervisor`)
 
@@ -615,6 +615,8 @@ An uncorroborated, ambiguous, missing, or stale head leaves the age unknown.
 Absolute block floors still apply to known block heights. For block-hash reads,
 providers with full or undeclared history for the resource go first within the
 availability tier, with finite-depth providers still eligible as fallbacks.
+An explicit provider pin still goes first when eligible, including when the pin
+allows failover.
 
 The older chain-wide `ChainState.consensus_height/1` remains available for
 compatibility callers. It derives a P75 height from fresh observations
