@@ -16,6 +16,7 @@ defmodule Lasso.RPC.Selection do
   """
 
   require Logger
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Observations.HeadSnapshot
@@ -167,6 +168,8 @@ defmodule Lasso.RPC.Selection do
   @spec select_channels(String.t(), pos_integer(), String.t(), keyword()) :: [Channel.t()]
   def select_channels(profile, chain_id, method, opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
+    ReplayProbe.note({:path, :eager})
+
     case capture_selection_snapshot(profile, chain_id, method, opts) do
       {:ok, snapshot, plan} -> select_channels_from_plan(snapshot, plan, method, opts)
       {:unavailable, _} -> []
@@ -502,7 +505,8 @@ defmodule Lasso.RPC.Selection do
 
     if Enum.any?(candidates, & &1.learned_feedback_degraded?) and
          strategy in [:fastest, :balanced_fast] do
-      {channels |> Enum.map(&{&1, &1.provider_id, &1.transport}) |> Rank.by_name(), nil}
+      entries = Enum.map(channels, &{&1, &1.provider_id, &1.transport})
+      {ReplayProbe.rank(:by_name, [entries]), nil}
     else
       ranked =
         strategy_mod.rank_channels(

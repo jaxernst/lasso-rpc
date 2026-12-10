@@ -32,6 +32,7 @@ defmodule Lasso.RPC.Strategies.LoadBalanced do
   alias Lasso.RPC.ProviderKnowledge.Effects
   alias Lasso.RPC.RoutingEvidence.Workload
   alias LassoCore.Rank
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @behaviour Lasso.RPC.Strategy
 
@@ -98,7 +99,7 @@ defmodule Lasso.RPC.Strategies.LoadBalanced do
       |> Map.values()
 
     draws = for _draw <- 1..(length(groups) + length(routes))//1, do: :rand.uniform()
-    Rank.by_instance(groups, draws)
+    ReplayProbe.rank(:by_instance, [groups, draws])
   end
 
   defp rate(rate) when is_number(rate), do: {:some, rate}

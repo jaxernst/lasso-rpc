@@ -23,6 +23,7 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
 
   alias Lasso.RPC.{RoutingEvidence, StrategyContext}
   alias LassoCore.Rank
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @default_beta 3.0
 
@@ -57,9 +58,8 @@ defmodule Lasso.RPC.Strategies.BalancedFast do
       )
     end
 
-    channels
-    |> Enum.map(&evidence(summaries, &1))
-    |> Rank.by_latency(beta, uniforms(length(channels)))
+    entries = Enum.map(channels, &evidence(summaries, &1))
+    ReplayProbe.rank(:by_latency, [entries, beta, uniforms(length(channels))])
   end
 
   @impl true

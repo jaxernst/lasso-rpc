@@ -8,7 +8,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   alias Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth
   alias Lasso.RPC.Selection.HeadSuitability
   alias Lasso.RPC.TransportRegistry
-  alias LassoCore.Rank
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @kinds [:method_refusal, :span_limit, :historical_depth]
   @max_head_evidence 2
@@ -117,12 +117,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
       end
 
-    {applied, deferred, head_only} =
+    entries =
       [descriptors, classes, learned]
       |> Enum.zip_with(fn [descriptor, class, learned?] ->
         {descriptor, class, is_map(learned?)}
       end)
-      |> Rank.precedence()
+
+    {applied, deferred, head_only} = ReplayProbe.rank(:precedence, [entries])
 
     deferred = for descriptor <- deferred, into: MapSet.new(), do: Decision.route(descriptor)
     order = %{baseline: descriptors, applied: applied}

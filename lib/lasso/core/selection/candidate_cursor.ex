@@ -1,6 +1,8 @@
 defmodule Lasso.RPC.Selection.CandidateCursor do
   @moduledoc false
 
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
+
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.MethodConstraints
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
@@ -28,6 +30,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   # by head suitability or a learned effect.
   @queue_keys for tier <- 1..4, bucket <- [:ordinary, :deferred], do: {tier, bucket}
   @empty_queues Map.new(@queue_keys, &{&1, :queue.new()})
+  @replay_fields ReplayProbe.cursor_fields()
 
   @enforce_keys [
     :plan,
@@ -58,7 +61,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 supported?: false,
                 supported_deferred: @empty_queues,
                 unsupported_deferred: @empty_queues
-              ]
+              ] ++ @replay_fields
 
   @type descriptor ::
           {RoutingPlan.provider(), :http | :ws}
@@ -136,7 +139,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     {ordered, deferred_routes, decisions} =
       Effects.order_with_decision(descriptors, plan, method, effect_context)
 
-    %__MODULE__{
+    cursor = %__MODULE__{
       snapshot: snapshot,
       plan: plan,
       method: method,
@@ -160,6 +163,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       candidate_labels: candidate_labels,
       diversity_seen: diversity_seen(Keyword.get(opts, :strategy), method, opts)
     }
+
+    ReplayProbe.initialize(cursor, Keyword.get(opts, :strategy, :load_balanced), descriptors)
   end
 
   defp build(plan, method, opts, learned_scope) do
@@ -191,7 +196,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     {ordered, deferred_routes, decisions} =
       Effects.order_with_decision(descriptors, plan, method, effect_context)
 
-    %__MODULE__{
+    cursor = %__MODULE__{
       plan: plan,
       method: method,
       filters: filters,
@@ -208,6 +213,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       candidate_labels: [],
       diversity_seen: diversity_seen(strategy, method, opts)
     }
+
+    ReplayProbe.initialize(cursor, Keyword.get(opts, :strategy, :load_balanced), descriptors)
   end
 
   @spec pending?(t()) :: boolean()
@@ -266,11 +273,16 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @doc "Retains bounded rejection and learning evidence on terminal cursors."
   @spec next_with_evidence(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
   def next_with_evidence(%__MODULE__{returned: returned, limit: limit} = cursor)
-      when returned >= limit,
-      do: {:done, cursor}
+      when returned >= limit do
+    ReplayProbe.operation :next_with_evidence, cursor, [] do
+      {:done, cursor}
+    end
+  end
 
   def next_with_evidence(%__MODULE__{} = cursor) do
-    if current?(cursor), do: scan(cursor), else: {:stale, cursor}
+    ReplayProbe.operation :next_with_evidence, cursor, [] do
+      if current?(cursor), do: scan(cursor), else: {:stale, cursor}
+    end
   end
 
   @doc "Assesses remaining cached channels without opening uncached routes."
@@ -282,11 +294,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec next_for_steer(t()) :: {:ok, Channel.t(), t()} | :unavailable
   def next_for_steer(%__MODULE__{returned: returned, limit: limit} = cursor)
       when returned < limit do
-    with true <- current?(cursor),
-         {:ok, channel, rest} <- scan(%{cursor | channel_lookup: :steer}) do
-      {:ok, channel, %{rest | channel_lookup: cursor.channel_lookup}}
-    else
-      _unavailable -> :unavailable
+    ReplayProbe.operation :next_for_steer, cursor, [] do
+      with true <- current?(cursor),
+           {:ok, channel, rest} <- scan(%{cursor | channel_lookup: :steer}) do
+        {:ok, channel, %{rest | channel_lookup: cursor.channel_lookup}}
+      else
+        _unavailable -> :unavailable
+      end
     end
   end
 
@@ -295,27 +309,35 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @doc "Puts the reordered lookahead back on the same catalog-checked cursor."
   @spec prepend_preview(t(), [Channel.t()]) :: t()
   def prepend_preview(%__MODULE__{} = cursor, channels) do
-    context = Map.update(cursor.effect_context, :steer_preview, channels, &(channels ++ &1))
-    %{cursor | effect_context: context, returned: cursor.returned - length(channels)}
+    ReplayProbe.operation :prepend_preview, cursor, [channels] do
+      context = Map.update(cursor.effect_context, :steer_preview, channels, &(channels ++ &1))
+      %{cursor | effect_context: context, returned: cursor.returned - length(channels)}
+    end
   end
 
-  defp current?(cursor), do: Catalog.snapshot() == cursor.snapshot
+  defp current?(cursor) do
+    ReplayProbe.read :catalog_current do
+      Catalog.snapshot() == cursor.snapshot
+    end
+  end
 
   @spec exclude_provider(t(), String.t()) :: t()
   def exclude_provider(%__MODULE__{} = cursor, provider_id) when is_binary(provider_id) do
-    %{
-      cursor
-      | excluded_fallback:
-          if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
-            do: cursor.excluded_fallback
-          ),
-        effect_context: exclude_preview(cursor.effect_context, provider_id),
-        descriptors:
-          Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
-        supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
-        unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
-        excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
-    }
+    ReplayProbe.operation :exclude_provider, cursor, [provider_id] do
+      %{
+        cursor
+        | excluded_fallback:
+            if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
+              do: cursor.excluded_fallback
+            ),
+          effect_context: exclude_preview(cursor.effect_context, provider_id),
+          descriptors:
+            Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
+          supported_deferred: reject_queued_provider(cursor.supported_deferred, provider_id),
+          unsupported_deferred: reject_queued_provider(cursor.unsupported_deferred, provider_id),
+          excluded_provider_ids: MapSet.put(cursor.excluded_provider_ids, provider_id)
+      }
+    end
   end
 
   defp exclude_preview(%{steer_preview: channels} = context, provider_id),
@@ -492,13 +514,15 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     provider = Enum.find(cursor.plan.providers, &(&1.instance_id == channel.instance_id))
 
     refused? =
-      provider &&
-        Effects.method_refused?(
-          {provider, channel.transport},
-          cursor.plan,
-          cursor.method,
-          cursor.effect_context
-        )
+      ReplayProbe.read {:learned_refusal, ReplayProbe.route(channel)} do
+        provider &&
+          Effects.method_refused?(
+            {provider, channel.transport},
+            cursor.plan,
+            cursor.method,
+            cursor.effect_context
+          )
+      end
 
     if refused? do
       scan(%{
@@ -513,30 +537,32 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @doc "Defers known-company siblings within each existing availability and knowledge band."
   @spec sibling_last(t(), [atom()]) :: t()
   def sibling_last(cursor, groups) do
-    cursor = %{cursor | effect_context: Map.put(cursor.effect_context, :sibling_last, groups)}
-    # An unresolved route is a barrier: only selection may open its channel.
-    {entries, _unresolved?} =
-      Enum.map_reduce(cursor.descriptors, false, fn descriptor, unresolved? ->
-        band = if not unresolved?, do: cached_band(cursor, descriptor)
-        {{descriptor, band}, unresolved? or is_nil(band)}
-      end)
+    ReplayProbe.operation :sibling_last, cursor, [groups] do
+      cursor = %{cursor | effect_context: Map.put(cursor.effect_context, :sibling_last, groups)}
+      # An unresolved route is a barrier: only selection may open its channel.
+      {entries, _unresolved?} =
+        Enum.map_reduce(cursor.descriptors, false, fn descriptor, unresolved? ->
+          band = if not unresolved?, do: cached_band(cursor, descriptor)
+          {{descriptor, band}, unresolved? or is_nil(band)}
+        end)
 
-    # Other bands finish materialising into queues before the same rule is applied.
-    band = {1, :ordinary, nil}
+      # Other bands finish materialising into queues before the same rule is applied.
+      band = {1, :ordinary, nil}
 
-    ordered =
-      entries
-      |> Enum.filter(&(elem(&1, 1) == band))
-      |> Enum.map(&elem(&1, 0))
-      |> order_descriptors(groups, cursor)
+      ordered =
+        entries
+        |> Enum.filter(&(elem(&1, 1) == band))
+        |> Enum.map(&elem(&1, 0))
+        |> order_descriptors(groups, cursor)
 
-    {descriptors, []} =
-      Enum.map_reduce(entries, ordered, fn
-        {_descriptor, ^band}, [next | rest] -> {next, rest}
-        {descriptor, _other}, remaining -> {descriptor, remaining}
-      end)
+      {descriptors, []} =
+        Enum.map_reduce(entries, ordered, fn
+          {_descriptor, ^band}, [next | rest] -> {next, rest}
+          {descriptor, _other}, remaining -> {descriptor, remaining}
+        end)
 
-    %{cursor | descriptors: descriptors}
+      %{cursor | descriptors: descriptors}
+    end
   end
 
   defp cached_band(cursor, descriptor) do
@@ -566,12 +592,14 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp order_siblings(channels, groups, cursor),
     do: SiblingLast.order(channels, groups, & &1, &head_class(cursor, &1))
 
-  defp head_class(cursor, route),
-    do:
+  defp head_class(cursor, route) do
+    ReplayProbe.read {:head_class, ReplayProbe.route(route)} do
       elem(
         HeadSuitability.classify(cursor.effect_context.head_suitability, Decision.route(route)),
         0
       )
+    end
+  end
 
   defp return_allowed(channel, cursor) do
     if current?(cursor) do
@@ -597,12 +625,17 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp materialize(cursor, {provider, transport}) do
     filters = %{SelectionFilters.to_map(cursor.filters) | protocol: transport}
 
-    case CandidateListing.routing_candidate_result_from_plan(
-           cursor.plan,
-           provider,
-           filters,
-           cursor.learned_scope
-         ) do
+    candidate =
+      ReplayProbe.read {:candidate, ReplayProbe.route({provider, transport})} do
+        CandidateListing.routing_candidate_result_from_plan(
+          cursor.plan,
+          provider,
+          filters,
+          cursor.learned_scope
+        )
+      end
+
+    case candidate do
       %{circuit_state: circuit_state, rate_limited: rate_limited} = candidate ->
         with {:ok, channel} <- channel(cursor, candidate, transport),
              tier when tier in 1..4 <-
@@ -612,7 +645,12 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                  Map.fetch!(circuit_state, transport),
                  Map.fetch!(rate_limited, transport)
                ) do
-          {:ok, channel, tier, AdapterFilter.method_refusal(channel, cursor.method)}
+          refusal =
+            ReplayProbe.read {:adapter_refusal, ReplayProbe.route(channel)} do
+              AdapterFilter.method_refusal(channel, cursor.method)
+            end
+
+          {:ok, channel, tier, refusal}
         else
           {:error, error} ->
             {:skip, channel_failure(error)}
@@ -646,21 +684,28 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   end
 
   defp materialize(cursor, {:ranked, candidate, transport}) do
-    routing_state = ranked_routing_state(cursor, candidate, transport)
-
     {circuit_state, rate_limited?} =
-      InstanceState.read_candidate_gate(
-        candidate.instance_id,
-        transport,
-        routing_state,
-        not candidate.learned_feedback_degraded?
-      )
+      ReplayProbe.read {:gate, ReplayProbe.route({candidate, transport})} do
+        routing_state = ranked_routing_state(cursor, candidate, transport)
+
+        InstanceState.read_candidate_gate(
+          candidate.instance_id,
+          transport,
+          routing_state,
+          not candidate.learned_feedback_degraded?
+        )
+      end
 
     with true <- gate_allowed?(cursor.filters, circuit_state, rate_limited?),
          tier when tier in 1..4 <-
            candidate_tier(candidate.instance_id, transport, circuit_state, rate_limited?),
          {:ok, channel} <- channel(cursor, candidate, transport) do
-      {:ok, channel, tier, AdapterFilter.method_refusal(channel, cursor.method)}
+      refusal =
+        ReplayProbe.read {:adapter_refusal, ReplayProbe.route(channel)} do
+          AdapterFilter.method_refusal(channel, cursor.method)
+        end
+
+      {:ok, channel, tier, refusal}
     else
       false -> {:skip, gate_failure(cursor.filters, circuit_state, rate_limited?)}
       {:error, error} -> {:skip, channel_failure(error)}
@@ -712,32 +757,38 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   defp channel(%{channel_lookup: lookup} = cursor, candidate, transport)
        when lookup in [:cached, :steer] do
-    TransportRegistry.get_cached_channel_from_plan(
-      cursor.plan,
-      candidate,
-      transport,
-      cursor.method
-    )
+    ReplayProbe.read {:channel, lookup, ReplayProbe.route({candidate, transport})} do
+      TransportRegistry.get_cached_channel_from_plan(
+        cursor.plan,
+        candidate,
+        transport,
+        cursor.method
+      )
+    end
   end
 
   defp channel(cursor, candidate, transport) do
-    TransportRegistry.get_channel_from_plan(
-      cursor.plan,
-      candidate,
-      transport,
-      cursor.method,
-      cursor.deadline_us
-    )
+    ReplayProbe.read {:channel, :open, ReplayProbe.route({candidate, transport})} do
+      TransportRegistry.get_channel_from_plan(
+        cursor.plan,
+        candidate,
+        transport,
+        cursor.method,
+        cursor.deadline_us
+      )
+    end
   end
 
   defp candidate_tier(instance_id, :http, :half_open, false) do
-    case Snapshot.lookup({instance_id, :http}) do
-      {:ok,
-       %{opened_by_category: :connect_failure, control_health: :healthy, half_open_inflight: 0}} ->
-        1
+    ReplayProbe.read {:half_open_tier, instance_id} do
+      case Snapshot.lookup({instance_id, :http}) do
+        {:ok,
+         %{opened_by_category: :connect_failure, control_health: :healthy, half_open_inflight: 0}} ->
+          1
 
-      _ ->
-        2
+        _ ->
+          2
+      end
     end
   end
 
@@ -790,10 +841,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
     case strategy do
       :priority ->
-        LassoCore.Rank.by_priority(
+        entries =
           for {provider, protocol} = descriptor <- descriptors,
               do: {descriptor, provider.priority, protocol}
-        )
+
+        ReplayProbe.rank(:by_priority, [entries])
 
       :load_balanced ->
         now_us = System.monotonic_time(:microsecond)

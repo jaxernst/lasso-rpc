@@ -2,6 +2,7 @@ defmodule Lasso.RPC.Selection.SiblingLast do
   @moduledoc false
   alias Lasso.RPC.AttemptTerminal
   alias LassoCore.Rank
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   @spec mark(map(), map(), map(), keyword()) :: map()
   def mark(
@@ -34,7 +35,12 @@ defmodule Lasso.RPC.Selection.SiblingLast do
   def order(items, groups, channel, band) do
     items
     |> Enum.map(fn item ->
-      case vendor_group(channel.(item)) do
+      group =
+        ReplayProbe.read {:vendor, ReplayProbe.route(item)} do
+          vendor_group(channel.(item))
+        end
+
+      case group do
         nil -> {item, :unknown}
         group -> {item, group, band.(item)}
       end

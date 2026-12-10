@@ -90,6 +90,8 @@ defmodule Lasso.RPC.RequestPipeline do
     :circuit_open
   ]
 
+  require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
+
   @doc """
   Execute an RPC request using transport-agnostic channels.
 
@@ -154,7 +156,9 @@ defmodule Lasso.RPC.RequestPipeline do
 
     try do
       Lasso.Observability.Tracing.request(chain_id, method, opts, fn ->
-        execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts)
+        ReplayProbe.request method, opts.strategy do
+          execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts)
+        end
       end)
     after
       ExecutionScope.close(caller_guard)
@@ -822,6 +826,7 @@ defmodule Lasso.RPC.RequestPipeline do
          attempt: %{outcome: %{fact: fact}, decision: {:ok, result}, channel: channel}
        }) do
     io_ms = fact_latency_ms(fact)
+    ReplayProbe.note({:success, ReplayProbe.route(channel), io_ms})
     log_slow_request_if_needed(io_ms, ctx.method, channel, ctx)
     render_success(result, io_ms, channel, ctx)
   end
