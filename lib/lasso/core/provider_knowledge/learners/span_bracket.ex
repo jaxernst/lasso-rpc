@@ -50,41 +50,70 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
             state
 
           kind ->
-            at = evidence.observed_at_ms
-            value = evidence.shape_value
-            id = observation_id(evidence)
-            {bracket, outside} = Bracket.observe_window(state.bracket, kind, value, at, id, nil)
-            row = {at, kind, value, id, nil}
-
-            latest =
-              if outside == row or MapSet.member?(state.bracket.observations, row),
-                do: state.latest_span,
-                else: latest_span(row, state.latest_span)
-
-            state
-            |> retain_on_observe(bracket, row, outside)
-            |> Map.put(:latest_span, latest)
-            |> Map.put(:observed_at_ms, max_optional(state.observed_at_ms, at))
+            observe_span(state, kind, evidence)
         end
+    end
+  end
+
+  defp observe_span(state, kind, evidence) do
+    at = evidence.observed_at_ms
+    now_ms = max_optional(state.observed_at_ms, at)
+    minimum = now_ms - @ttl_ms + 1
+
+    if at >= minimum do
+      value = evidence.shape_value
+      id = observation_id(evidence)
+
+      {bracket, outside} =
+        Bracket.observe_window(state.bracket, kind, value, at, id, nil, minimum)
+
+      row = {at, kind, value, id, nil}
+
+      latest =
+        if outside == row or MapSet.member?(state.bracket.observations, row),
+          do: state.latest_span,
+          else: latest_span(row, state.latest_span)
+
+      # If the whole prior window aged out, a new observation starts a new frontier.
+      extras =
+        case state.extras do
+          nil when is_integer(state.observed_at_ms) and state.observed_at_ms < minimum -> []
+          extras -> prune_extras(extras, now_ms)
+        end
+
+      %{state | extras: extras}
+      |> retain_on_observe(bracket, row, outside)
+      |> Map.put(:latest_span, latest)
+      |> Map.put(:observed_at_ms, now_ms)
+    else
+      state
     end
   end
 
   @impl true
   def decay(%__MODULE__{} = state, now_ms) do
-    bracket = Bracket.decay(state.bracket, now_ms)
-
-    if MapSet.size(bracket.observations) == 0 do
-      :expired
-    else
-      extras =
-        if state.extras,
-          do:
-            Enum.filter(state.extras, &(elem(&1, 0) > now_ms - @ttl_ms and elem(&1, 0) <= now_ms))
-
-      latest = if bracket == state.bracket, do: state.latest_span, else: latest_span(bracket)
-      %{state | bracket: bracket, extras: extras, latest_span: latest}
-    end
+    state = prune(state, now_ms)
+    if MapSet.size(state.bracket.observations) == 0, do: :expired, else: state
   end
+
+  defp prune(state, nil), do: state
+
+  defp prune(state, now_ms) do
+    bracket = Bracket.decay(state.bracket, now_ms)
+    latest = if bracket == state.bracket, do: state.latest_span, else: latest_span(bracket)
+
+    extras =
+      if MapSet.size(bracket.observations) == 0,
+        do: [],
+        else: prune_extras(state.extras, now_ms)
+
+    %{state | bracket: bracket, extras: extras, latest_span: latest}
+  end
+
+  defp prune_extras(nil, _now_ms), do: nil
+
+  defp prune_extras(extras, now_ms),
+    do: Enum.filter(extras, &(elem(&1, 0) > now_ms - @ttl_ms and elem(&1, 0) <= now_ms))
 
   @impl true
   def merge(%__MODULE__{epoch: left_epoch} = left, %__MODULE__{
@@ -101,6 +130,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
       do: right
 
   def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+    now_ms = max_optional(left.observed_at_ms, right.observed_at_ms)
+    left = prune(left, now_ms)
+    right = prune(right, now_ms)
     raw = Bracket.merge(left.bracket, right.bracket)
 
     extras =
@@ -112,7 +144,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
       | bracket: raw,
         extras: extras,
         latest_span: latest_span(raw),
-        observed_at_ms: max_optional(left.observed_at_ms, right.observed_at_ms)
+        observed_at_ms: now_ms
     }
   end
 

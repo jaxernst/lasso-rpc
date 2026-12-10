@@ -38,6 +38,21 @@ defmodule Lasso.RPC.ProviderKnowledge.BracketRetentionTest do
     assert SpanBracket.hints(SpanBracket.merge(covering, window), query) == []
   end
 
+  test "expired successes do not crowd out a new span limit" do
+    now = System.system_time(:millisecond) - 1_000
+    ttl = :timer.hours(24)
+    query = {:span_limit, :logs}
+
+    old = for at <- 1..127, do: {at - ttl - 500, :success, 300 - at}
+    shallow = for index <- 1..130, do: {-ttl - 200 + div(index * (ttl + 200), 130), :success, 1}
+    failures = [{1, :failure, 100}, {2, :failure, 100}]
+    flood = for at <- 3..130, do: {at, :success, 1}
+
+    state = span(now, old ++ shallow ++ failures ++ flood)
+
+    assert [%{value: 100}] = SpanBracket.hints(state, query)
+  end
+
   defp span(now, rows) do
     initial = SpanBracket.init({"provider", :client_logs, :logs})
 

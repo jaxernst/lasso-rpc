@@ -28,7 +28,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
   def observe(state, kind, value, at_ms, observation_id, height \\ nil)
 
   def observe(state, kind, value, at_ms, observation_id, height) do
-    {state, _} = observe_window(normalize(state), kind, value, at_ms, observation_id, height)
+    {state, _} = observe_window(normalize(state), kind, value, at_ms, observation_id, height, nil)
     state
   end
 
@@ -39,9 +39,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
           non_neg_integer() | nil,
           non_neg_integer(),
           binary(),
-          height()
+          height(),
+          integer() | nil
         ) :: {t(), observation() | nil}
-  def observe_window(%__MODULE__{} = state, kind, value, at_ms, observation_id, height)
+
+  def observe_window(%__MODULE__{} = state, kind, value, at_ms, observation_id, height, minimum)
       when kind in [:success, :failure] and (is_nil(value) or (is_integer(value) and value >= 0)) and
              is_integer(at_ms) and at_ms >= 0 and is_binary(observation_id) and
              byte_size(observation_id) in 1..64 do
@@ -50,19 +52,30 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.Bracket do
 
     {observations, outside} =
       if MapSet.size(rows) < @max_observations do
-        {MapSet.put(rows, row), nil}
+        {rows |> expire_before(minimum) |> MapSet.put(row), nil}
       else
         oldest = Enum.min(rows)
 
         cond do
-          MapSet.member?(rows, row) -> {rows, nil}
-          row <= oldest -> {rows, row}
-          true -> {rows |> MapSet.delete(oldest) |> MapSet.put(row), oldest}
+          is_integer(minimum) and elem(oldest, 0) < minimum ->
+            {rows |> expire_before(minimum) |> MapSet.put(row), nil}
+
+          MapSet.member?(rows, row) ->
+            {rows, nil}
+
+          row <= oldest ->
+            {rows, row}
+
+          true ->
+            {rows |> MapSet.delete(oldest) |> MapSet.put(row), oldest}
         end
       end
 
     {%{state | observations: observations}, outside}
   end
+
+  defp expire_before(rows, nil), do: rows
+  defp expire_before(rows, minimum), do: MapSet.filter(rows, &(elem(&1, 0) >= minimum))
 
   @spec has_failure?(t()) :: boolean()
   def has_failure?(%__MODULE__{observations: rows}),
