@@ -179,48 +179,125 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
     end)
   end
 
-  test "every captured route may be superseded and the request still sends once" do
+  test "a publication after each capture ends after one recapture without sending" do
     with_tenant(["changing"], fn tenant, [provider] ->
       Fleet.script(provider, @method, [], {:answer, "0x1"})
 
-      :ok =
-        Phoenix.PubSub.subscribe(
-          Lasso.PubSub,
-          Lasso.Topics.config_profile_updated(tenant.profile)
-        )
-
-      :ok = :meck.new(Selection, [:passthrough])
-
-      try do
-        :ok =
-          :meck.expect(Selection, :select_channel_candidates, fn profile, chain, method, opts ->
-            candidates = :meck.passthrough([profile, chain, method, opts])
-
-            if profile == tenant.profile and method == @method do
-              # Keep the fixture bounded even when routing repeatedly recaptures.
-              forced = Process.get({__MODULE__, :forced_publications}, 0)
-
-              if forced < 3 do
-                Process.put({__MODULE__, :forced_publications}, forced + 1)
-                Tenant.replace!(tenant, [provider])
-              end
-            end
-
-            candidates
-          end)
-
-        assert %{status: 200, body: %{"result" => "0x1"}} = Rpc.call(tenant, @method)
-        assert wire_calls(provider, @method) == 1
-        assert published_updates(tenant.profile, 0) in 1..2
-      after
-        :meck.unload(Selection)
-
-        Phoenix.PubSub.unsubscribe(
-          Lasso.PubSub,
-          Lasso.Topics.config_profile_updated(tenant.profile)
-        )
-      end
+      with_publications_after_capture(tenant, [provider], [[], [], []], fn ->
+        assert_exhaustion_without_sends(tenant, [provider])
+      end)
     end)
+  end
+
+  test "a recaptured route cannot send to a provider excluded by a second publication" do
+    with_tenant(["former", "peer"], fn tenant, [_former, peer] = providers ->
+      assert_second_publication_stops(tenant, providers,
+        chain: %{"routes" => %{@method => %{"only" => [peer.name]}}}
+      )
+    end)
+  end
+
+  test "a recaptured route cannot send to a provider reserved by a second publication" do
+    with_tenant(["former", "peer"], fn tenant, [former, _peer] = providers ->
+      assert_second_publication_stops(tenant, providers,
+        providers: %{former.name => %{"role" => "reserved"}},
+        chain: %{"routes" => %{"eth_getLogs" => %{"only" => [former.name]}}}
+      )
+    end)
+  end
+
+  test "a stale recapture during failover returns the response held from the first provider" do
+    with_tenant(["first", "peer"], fn tenant, [first, peer] = providers ->
+      token = make_ref()
+      Fleet.script(first, @method, [{:hold, token}], {:answer, "0x1"})
+      Fleet.script(peer, @method, [], {:answer, "0x2"})
+      route = [chain: %{"routes" => %{@method => %{"only" => [first.name]}}}]
+
+      with_publications_after_capture(tenant, providers, [nil, route], fn ->
+        request = Task.async(fn -> Rpc.call(tenant, @method) end)
+
+        try do
+          assert_receive {:fleet, pid,
+                          %{request: %{"method" => @method}, action: {:hold, ^token}}},
+                         5_000
+
+          assert pid == first.pid
+          Tenant.replace!(tenant, providers)
+          :ok = Fleet.release(first, token, {:status, 503, [], "upstream-held-503"})
+
+          assert %{
+                   body: %{
+                     "error" => %{
+                       "code" => -32_002,
+                       "data" => %{"status" => 503, "body" => "upstream-held-503"}
+                     }
+                   }
+                 } = Task.await(request)
+
+          assert wire_calls(first, @method) == 1
+          assert wire_calls(peer, @method) == 0
+        after
+          Task.shutdown(request, :brutal_kill)
+        end
+      end)
+    end)
+  end
+
+  defp assert_second_publication_stops(tenant, [former, peer] = providers, update) do
+    initial = [chain: %{"routes" => %{@method => %{"only" => [former.name]}}}]
+    Tenant.replace!(tenant, providers, initial)
+    Fleet.script(former, @method, [], {:answer, "0x1"})
+    Fleet.script(peer, @method, [], {:answer, "0x2"})
+
+    with_publications_after_capture(tenant, providers, [initial, update], fn ->
+      assert_exhaustion_without_sends(tenant, providers)
+    end)
+  end
+
+  defp assert_exhaustion_without_sends(tenant, providers) do
+    %{body: body} = Rpc.call(tenant, @method)
+    assert Enum.map(providers, &wire_calls(&1, @method)) == List.duplicate(0, length(providers))
+
+    assert %{
+             "error" => %{
+               "code" => -32_000,
+               "data" => %{"reason" => "no_eligible_providers", "upstream_attempts" => 0}
+             }
+           } = body
+  end
+
+  defp with_publications_after_capture(tenant, providers, updates, request) do
+    topic = Lasso.Topics.config_profile_updated(tenant.profile)
+    :ok = Phoenix.PubSub.subscribe(Lasso.PubSub, topic)
+    :ok = :meck.new(Selection, [:passthrough])
+
+    try do
+      :ok =
+        :meck.expect(Selection, :select_channel_candidates, fn profile, chain, method, opts ->
+          candidates = :meck.passthrough([profile, chain, method, opts])
+
+          if profile == tenant.profile and method == @method do
+            count = Process.get({__MODULE__, :forced_publications}, 0)
+
+            case Enum.fetch(updates, count) do
+              {:ok, update} ->
+                Process.put({__MODULE__, :forced_publications}, count + 1)
+                if update, do: Tenant.replace!(tenant, providers, update)
+
+              :error ->
+                :ok
+            end
+          end
+
+          candidates
+        end)
+
+      request.()
+      assert published_updates(tenant.profile, 0) == 2
+    after
+      :meck.unload(Selection)
+      Phoenix.PubSub.unsubscribe(Lasso.PubSub, topic)
+    end
   end
 
   defp published_updates(profile, count) do

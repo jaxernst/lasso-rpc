@@ -1048,20 +1048,20 @@ defmodule Lasso.RPC.RequestPipeline do
     do: {channel, rest, ctx, held}
 
   defp next_candidate(%CandidateCursor{} = cursor, ctx, guard, held) do
-    pop_cursor(cursor, ctx, guard, held, &CandidateCursor.next_with_evidence/1)
+    pop_cursor(cursor, ctx, guard, held, :recapture)
   end
 
   defp next_candidate(source, ctx, _guard, held), do: {nil, source, ctx, held}
 
-  defp pop_cursor(cursor, ctx, guard, held, pop) do
+  defp pop_cursor(cursor, ctx, guard, held, on_stale) do
     {cursor, ctx} = capture_cursor_decisions(cursor, ctx)
 
-    case pop.(cursor) do
+    case CandidateCursor.next_with_evidence(cursor) do
       {:ok, channel, remaining} ->
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
 
         if RequestContext.attempted_instance?(ctx, channel.instance_id, channel.transport) do
-          pop_cursor(remaining, ctx, guard, held, pop)
+          pop_cursor(remaining, ctx, guard, held, on_stale)
         else
           {channel, remaining, ctx, held}
         end
@@ -1070,8 +1070,11 @@ defmodule Lasso.RPC.RequestPipeline do
         {remaining, ctx} = capture_cursor_decisions(remaining, ctx)
         {nil, remaining, ctx, held}
 
-      {:stale, previous} ->
+      {:stale, previous} when on_stale == :recapture ->
         recapture_candidate(previous, ctx, guard, held)
+
+      {:stale, remaining} ->
+        {nil, remaining, ctx, []}
     end
   end
 
@@ -1104,7 +1107,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {cursor, held} = CandidateCursor.retain_passed_over(cursor, held)
     cursor = order_siblings(cursor, ctx)
-    pop_cursor(cursor, ctx, guard, held, &CandidateCursor.next_fresh/1)
+    pop_cursor(cursor, ctx, guard, held, :exhaust)
   end
 
   defp pop_refreshed(source, ctx, guard, _held, excluded) when is_list(source) do

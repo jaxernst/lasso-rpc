@@ -302,18 +302,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  @doc "Pops a just-captured cursor without another currency check."
-  @spec next_fresh(t()) :: {:ok, Channel.t(), t()} | {:done, t()}
-  def next_fresh(%__MODULE__{returned: returned, limit: limit} = cursor) when returned >= limit,
-    do: {:done, cursor}
-
-  def next_fresh(%__MODULE__{snapshot: snapshot} = cursor) do
-    case scan(%{cursor | snapshot: :fresh}) do
-      {:ok, channel, rest} -> {:ok, channel, %{rest | snapshot: snapshot}}
-      {:done, rest} -> {:done, %{rest | snapshot: snapshot}}
-    end
-  end
-
   @doc "Assesses remaining cached channels without opening uncached routes."
   @spec next_cached(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
   def next_cached(%__MODULE__{} = cursor),
@@ -351,8 +339,6 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       %{cursor | pinned: channels}
     end
   end
-
-  defp current?(%__MODULE__{snapshot: :fresh}), do: true
 
   defp current?(cursor) do
     ReplayProbe.read :catalog_current do
