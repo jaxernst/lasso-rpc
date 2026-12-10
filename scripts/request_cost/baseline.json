@@ -1,6 +1,7 @@
 {
   "commit": "5651b1a27405a5843561d54600903503e64e0b4a",
   "runtime": "linux x86_64, OTP 28.0.4, Elixir 1.18.4",
+  "warm_success_reductions_budget": 11130,
   "shapes": {
     "read": {
       "tolerance": 0.01,

@@ -24,7 +24,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Stats.LatencyHistogram do
   def observe(%__MODULE__{} = state, latency_us, at_ms)
       when is_integer(latency_us) and latency_us >= 0 and is_integer(at_ms) and at_ms >= 0 do
     bucket = bucket(latency_us)
-    counter = Map.get(state.buckets, bucket, DecayedCounter.new(state.half_life_ms, at_ms))
+
+    counter =
+      Map.get_lazy(state.buckets, bucket, fn -> DecayedCounter.new(state.half_life_ms, at_ms) end)
+
     %{state | buckets: Map.put(state.buckets, bucket, DecayedCounter.observe(counter, 1, at_ms))}
   end
 

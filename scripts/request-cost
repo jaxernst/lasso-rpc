@@ -2,11 +2,13 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 case "${1:-}" in ""|--check) ;; *) exit 2 ;; esac
-scratch="$(mktemp -d "${TMPDIR:-/tmp}/lasso-cost.XXXXXX")"
-trap 'rm -rf "$scratch"' EXIT
+mkdir -p _build
+scratch="$(mktemp -d "$PWD/_build/lasso-cost.XXXXXX")"
+trap 'python3 -c "import shutil, sys; shutil.rmtree(sys.argv[1])" "$scratch"' EXIT
 mkdir "$scratch/profiles"
 cp test/support/profiles/*.yml "$scratch/profiles/"
 export LASSO_PROFILES_DIR="$scratch/profiles" LASSO_COUNT_OUTPUT="$scratch/counts.json"
+export LASSO_OBSERVATION_COUNT_OUTPUT="$scratch/observations.json"
 export PORT="$(python3 -c 'import socket; s=socket.socket(); s.bind(("127.0.0.1",0)); print(s.getsockname()[1])')"
 export MIX_ENV=test LASSO_TEST_HARNESS=1
 export LASSO_DIFF_PORTS="${LASSO_DIFF_PORTS:-54700}"
@@ -15,4 +17,8 @@ if ! mix test scripts/request_cost/counts_test.exs >"$scratch/mix.log" 2>&1; the
   cat "$scratch/mix.log" >&2
   exit 1
 fi
-python3 scripts/request_cost/report.py "$LASSO_COUNT_OUTPUT" "${1:-}"
+if ! mix run --no-start scripts/request_cost/observation.exs >"$scratch/observation.log" 2>&1; then
+  cat "$scratch/observation.log" >&2
+  exit 1
+fi
+python3 scripts/request_cost/report.py "$LASSO_COUNT_OUTPUT" "$LASSO_OBSERVATION_COUNT_OUTPUT" "${1:-}"

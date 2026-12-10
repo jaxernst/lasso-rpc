@@ -95,8 +95,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
 
   @impl true
   def decay(%__MODULE__{} = state, now_ms) do
-    state = %{state | bracket: Bracket.decay(state.bracket, now_ms)}
-    if MapSet.size(state.bracket.observations) == 0, do: :expired, else: classify(state, now_ms)
+    state = classify(state, now_ms)
+    if MapSet.size(state.bracket.observations) == 0, do: :expired, else: state
   end
 
   @impl true
@@ -172,10 +172,12 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   defp reconciled_hint(state, resource) do
-    case decay(state, System.system_time(:millisecond)) do
-      :expired -> nil
-      current when resource == :retained -> retained(current)
-      current -> List.first(hints(current, {:historical_depth, resource}))
+    if Bracket.has_failure?(state.bracket) do
+      case decay(state, System.system_time(:millisecond)) do
+        :expired -> nil
+        current when resource == :retained -> retained(current)
+        current -> List.first(hints(current, {:historical_depth, resource}))
+      end
     end
   end
 
@@ -225,9 +227,16 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
 
   defp classify(state, now_ms) do
     bracket = Bracket.decay(state.bracket, now_ms)
-    rows = Enum.to_list(bracket.observations)
-    successes = Enum.filter(rows, &(elem(&1, 1) == :success))
-    failures = Enum.filter(rows, &(elem(&1, 1) == :failure))
+
+    if Bracket.has_failure?(bracket) do
+      classify_failures(state, bracket, now_ms)
+    else
+      %{state | bracket: bracket, classification: :unknown, hint: nil, memory: nil}
+    end
+  end
+
+  defp classify_failures(state, bracket, now_ms) do
+    {failures, successes} = Enum.split_with(bracket.observations, &(elem(&1, 1) == :failure))
     fresh = Enum.filter(failures, &(now_ms - elem(&1, 0) < @freshness_ms))
 
     age_failures =
