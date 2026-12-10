@@ -142,6 +142,27 @@ function analyzeCandidate(dir) {
   out.tagged.sent_to_hang_after_30s = meta.real ? null
     : { requests: settled.length, sent: sent.length, rate: settled.length ? sent.length / settled.length : null };
   if (!meta.real) {
+    const settledCalls = settled.flatMap((r) => byTag.get(r.tag) || []);
+    const refused = settledCalls.filter((u) => u.outcome === "error" || u.outcome === "429").length;
+    out.tagged.refused_sends_after_30s = {
+      requests: settled.length, sends: refused, per_request: settled.length ? refused / settled.length : null,
+    };
+    out.tagged.up1_send_share_after_30s = settledCalls.length
+      ? settledCalls.filter((u) => u.inst === "up1").length / settledCalls.length : null;
+    const declared = tagged.filter((r) => {
+      if (meta.scenario === "L1d") return STATE_READS.has(r.method) && r.at_block != null && r.head_at_send - r.at_block > 128;
+      if (meta.scenario === "D1") return r.method === "eth_getLogs";
+      return meta.scenario === "D2" && r.method === "eth_getTransactionReceipt";
+    });
+    if (declared.length) {
+      const targets = meta.scenario === "L1d" ? ["up1", "up2"] : ["up1"];
+      const wasted = declared.flatMap((r) => byTag.get(r.tag) || []).filter((u) => targets.includes(u.inst)).length;
+      out.tagged.declared_refusal_sends = { requests: declared.length, sends: wasted };
+    }
+    if (meta.batch_size) {
+      const evidenced = client.filter((r) => r.route_evidence).length;
+      out.batch_route_evidence = { entries: client.length, evidenced, rate: evidenced / client.length };
+    }
     const stateReads = settled.filter((r) => STATE_READS.has(r.method));
     const fromUp1 = stateReads.filter((r) => {
       if (!r.ok) return false;
@@ -351,10 +372,16 @@ const METRICS = {
   success_after_switch_60s: { label: "success starting 60 s after the switch", value: (a) => a.switch?.last_60s?.success_rate },
   state_reads_from_up1_after_30s: { label: "state reads served by up1 after 30 s", value: (a) => a.tagged?.state_reads_from_up1_after_30s?.rate },
   switched_share_last_120s: { label: "calls to switched upstreams in the last 120 s", value: (a) => a.tagged?.switched_share_last_120s?.rate },
+  refused_sends_after_30s: { label: "refused sends per tagged request after 30 s", value: (a) => a.tagged?.refused_sends_after_30s?.per_request, format: f3 },
+  up1_send_share_after_30s: { label: "share of tagged sends to up1 after 30 s", value: (a) => a.tagged?.up1_send_share_after_30s },
+  p95_after_30s: { label: "p95 successful latency after 30 s (ms)", value: (a) => a.after_30s?.latency_success.p95, format: f3 },
+  declared_refusal_sends: { label: "sends to a provider declared to refuse the request", value: (a) => a.tagged?.declared_refusal_sends?.sends, format: f3 },
+  batch_route_evidence: { label: "batch entries with per-entry route evidence", value: (a) => a.batch_route_evidence?.rate },
   sends_delivered: { label: "sends delivered", value: (a) => (a.broadcast ? a.broadcast.client_success / a.broadcast.txs : null) },
 };
+const pp = (x) => (x === null || x === undefined ? "n/a" : `${(x * 100).toFixed(1)} pp`);
+const metricFormat = (metric, against) => metric.format ?? (against ? pp : pc);
 const EXPECTED = readJson(path.join(KIT, "expected.json")) ?? {};
-const pcBound = (x) => `${Math.round(x * 1000) / 10}%`;
 results.expected = [];
 for (const [s, runSet] of Object.entries(groups)) {
   if (!EXPECTED[s]) continue;
@@ -362,16 +389,26 @@ for (const [s, runSet] of Object.entries(groups)) {
   const cands = candidatesFor(s, runs);
   for (const [c, bars] of Object.entries(EXPECTED[s])) {
     if (!cands.includes(c)) continue;
-    for (const [metric, bound] of Object.entries(bars)) {
+    for (const [key, bound] of Object.entries(bars)) {
+      const metric = bound.metric ?? key;
       const m = METRICS[metric];
       if (!m) throw new Error(`expected.json: unknown metric ${metric} for ${s} ${c}`);
+      const format = metricFormat(m, bound.against);
       const repeats = runs.map((r) => {
-        const a = results.scenarios[r]?.[c];
-        const value = a && !failed(a) ? m.value(a) ?? null : null;
-        return { run: r, value, problem: !a ? "missing" : failed(a) ? "failed" : value === null ? "not measured" : null };
+        const candidates = results.scenarios[r];
+        const a = candidates?.[c];
+        if (!a || failed(a)) return { run: r, value: null, problem: a ? "failed" : "missing" };
+        const measured = m.value(a) ?? null;
+        if (measured === null) return { run: r, value: null, problem: "not measured" };
+        if (!bound.against) return { run: r, value: measured, problem: null };
+        const reference = candidates?.[bound.against];
+        if (!reference || failed(reference)) return { run: r, value: null, problem: "reference missing or failed" };
+        const baseline = m.value(reference) ?? null;
+        return baseline === null ? { run: r, value: null, problem: "reference not measured" }
+          : { run: r, value: measured - baseline, problem: null };
       });
       const meets = (v) => (bound.min === undefined || v >= bound.min) && (bound.max === undefined || v <= bound.max);
-      const bar = [m.label, bound.min !== undefined && `at least ${pcBound(bound.min)}`, bound.max !== undefined && `at most ${pcBound(bound.max)}`].filter(Boolean).join(" ");
+      const bar = [m.label, bound.against && `minus ${bound.against}`, bound.min !== undefined && `at least ${format(bound.min)}`, bound.max !== undefined && `at most ${format(bound.max)}`].filter(Boolean).join(" ");
       results.expected.push({ scenario: s, candidate: c, metric, ...bound, bar, repeats, pass: repeats.every((x) => !x.problem && meets(x.value)) });
     }
   }
@@ -380,13 +417,13 @@ if (results.expected.length) {
   md += "\n## Expected outcomes\n\nBars from `expected.json`. A bar passes when every repeat meets it.\n\n| scenario | candidate | bar | measured across repeats | result |\n|---|---|---|---|---|\n";
   for (const e of results.expected) {
     const problems = e.repeats.filter((x) => x.problem).map((x) => `${x.run.replace(`${e.scenario}-`, "")} ${x.problem}`);
-    const measured = [show(range(e.repeats.map((x) => x.value)), pc), ...problems].join("; ");
-    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.pass ? "pass" : "fail"} |\n`;
+    const measured = [show(range(e.repeats.map((x) => x.value)), metricFormat(METRICS[e.metric], e.against)), ...problems].join("; ");
+    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.pending ? `pending (${e.pass ? "met" : "missed"})` : e.pass ? "pass" : "fail"} |\n`;
   }
 }
 fs.writeFileSync(path.join(RES, "results.json"), JSON.stringify(results, null, 2));
 fs.writeFileSync(path.join(RES, "tables.md"), md);
 console.log(md);
-const missed = results.expected.filter((e) => !e.pass);
+const missed = results.expected.filter((e) => !e.pending && !e.pass);
 for (const e of missed) console.error(`expected outcome failed: ${e.scenario} ${e.candidate}: ${e.bar}`);
 if (missed.length) process.exitCode = 2;

@@ -28,7 +28,7 @@ This runs the default set (S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m) three tim
 | `backfill` | B1 |
 | `midrun` | S2r, S4m, S4r, S4n, S11 |
 | `degraded` | S12 |
-| `learning` | L1, L2, S5, S12, B1, with `lasso-learned` and `lasso-unlearned` unless `CANDIDATES` is set |
+| `learning` | L1, L2, S5, S12, B1, S3, L3, L1d, with `lasso-learned` and `lasso-unlearned` unless `CANDIDATES` is set |
 | `idle` | S8, S10 (Lasso candidates only) |
 | `all` | every scenario |
 
@@ -61,7 +61,7 @@ To run one scenario by hand: `node scripts/trial/runner.mjs <scenario> [candidat
 - `LASSO_PROVIDER_KNOWLEDGE_SPAN_LIMIT_MODE`
 - `LASSO_PROVIDER_KNOWLEDGE_FAILURE_RATE_DEFERRAL_MODE`
 
-Declared limits, probes and head-lag ordering stay on in both arms. Head lag is judged from live observations rather than learned, so it is not a learning result. Both arms use the load-balanced route because every learned effect applies there.
+Set `TRIAL_LEARNING_OFF=1` to apply the same switches to `lasso-learned` while keeping its candidate name, so its expected outcomes are still checked. Declared limits, probes and head-lag ordering stay on in both arms. Head lag is judged from live observations rather than learned, so it is not a learning result. Both arms use the load-balanced route because every learned effect applies there.
 
 Lasso gets one profile, `trial`, with the chain, its three upstreams and its block time, and nothing else. It also gets a minimal `public` profile that points at a closed local port, because Lasso requires one. Each run's generated profiles are in `results/.../<candidate>/lasso-data/config/profiles/`. Lasso starts fresh for every run.
 
@@ -112,10 +112,15 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | S12 | up1 20 ms but holds every tenth read it receives and never answers it; up2 60 ms; up3 120 ms | reads |
 | L1 | up1 20 ms and up2 60 ms keep state for the last 128 blocks and answer older state reads with `missing trie node`; up3 120 ms keeps all state | reads, with 30% of balance and call reads at the block 1,000 below the head |
 | L2 | up1 20 ms answers every `eth_getBalance` at `latest` with `-32000 upstream could not serve this request`; up2 60 ms; up3 120 ms | reads |
+| L3 | up1 20 ms returns retryable JSON-RPC `-32000` on a seeded 25% share of tagged reads; up2 60 ms; up3 120 ms | reads |
+| L1d | as L1, with the first two providers declaring a 128-block state limit | same as L1 |
+| D1 | up1 is the sole configured provider and declares a 10-block log span limit | 100-block log reads |
+| D2 | only up1 reachable, declaring receipt reads unsupported | receipt reads |
+| D3 | 20, 60, 120 ms | batches of two balance reads with body metadata requested |
 | B1 | see below | wide `eth_getLogs` backfill |
 | R | real endpoints from `UPSTREAMS` | reads |
 
-L1 and L2 are defined in `scenarios.json`, each with a description. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
+L1 through L3, L1d and D1 through D3 are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
 
 In S5, each Lasso candidate starts with one state read pinned to up2 before the timed workload. This gives up2 a latency sample while up1 is still unmeasured for state reads. The timed reads use the candidate's usual strategy, so discovering up1 doesn't depend on the first read picking it by chance.
 
@@ -147,6 +152,11 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 
 | metric | what it measures |
 |---|---|
+| `refused_sends_after_30s` | upstream JSON-RPC errors and HTTP 429 responses per tagged read after the first 30 s, including refusals on requests that ultimately succeed |
+| `up1_send_share_after_30s` | fraction of tagged upstream sends after the first 30 s that went to up1 |
+| `p95_after_30s` | p95 latency in ms for successful reads after the first 30 s |
+| `declared_refusal_sends` | count of tagged sends to up1 or up2 for an older-than-128-block state read in L1d, or to up1 for an over-span log read in D1 or receipt read in D2. In D1 each such send represents one mock quota token |
+| `batch_route_evidence` | share of scheduled batch entries that returned their own executed channel in `lasso_meta` |
 | `success_after_30s` | share of reads that succeed after the first 30 s |
 | `success_after_switch_60s` | share of reads that succeed starting 60 s after the fault switch |
 | `state_reads_from_up1_after_30s` | share of tagged state reads (`eth_call`, `eth_getBalance`, `eth_getTransactionCount`) after the first 30 s that succeed with up1 as the first upstream to return a result |
@@ -155,7 +165,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `sends_delivered` | share of client sends that returned the transaction hash |
 | `switched_share_last_120s` | share of upstream calls for tagged reads sent in the run's last 120 s that went to the upstreams the switch changed |
 
-`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. `analyze.mjs` exits 2 when a bar fails, and `run.sh` then exits nonzero.
+`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. A bar with `against` subtracts the named candidate’s metric from the checked candidate’s metric within each repeat. Differences between shares are shown in percentage points. Use `metric` to give a second bar on the same metric its own key. A missing reference fails a paired bar. A bar marked `pending: true` reports whether it was met and leaves the exit status alone. `analyze.mjs` exits 2 when an enforced bar fails, and `run.sh` then exits nonzero.
 
 The current bars:
 
@@ -169,10 +179,21 @@ The current bars:
 | S4 | `lasso-fastest`, `lasso-bf` | stale reads at most 2% |
 | S5 | `lasso`, `lasso-bf` | at least 90% of state reads after 30 s served by up1 |
 | S5 | `lasso-fastest` | at least 99% of state reads after 30 s served by up1 |
+| S5 | `lasso-learned` | at most 0.035 refused sends per tagged read after 30 s and at least 0.02 fewer than `lasso-unlearned` |
 | S6 | `lasso`, `lasso-fastest`, `lasso-bf` | success after 30 s at least 99% |
 | S9b, S9m | every Lasso candidate | every send delivered |
 | S9s | `lasso`, `lasso-fastest`, `lasso-bf` | every send delivered |
 | S12 | `lasso-fastest`, `lasso-lb` | sent to a hung upstream after 30 s at most 2% |
+| S12 | `lasso-learned` | at most 2.2% of tagged reads after 30 s sent to a hung upstream and at least 1.3 percentage points below `lasso-unlearned` |
+| B1 | `lasso-learned` | at most 0.13 refused sends per tagged window after 30 s and at least 0.33 fewer than `lasso-unlearned` |
+| L1 | `lasso-learned` | at most 0.012 refused sends per tagged read after 30 s and at least 0.14 fewer than `lasso-unlearned` |
+| L3 | `lasso-learned` | at most 0.036 refused sends per tagged read after 30 s, at least 0.03 fewer than `lasso-unlearned`, and 6% to 12% of tagged sends still going to up1 |
+| L1d | `lasso-unlearned` | zero sends to either provider on state reads older than its declared 128-block limit |
+| D1 | `lasso-learned` | zero sends to the declared span-capped provider on over-span reads (pending) |
+| D2 | `lasso-learned` | zero sends to the provider declaring the requested method unsupported (pending) |
+| D3 | `lasso-learned` | each batch entry has route evidence (pending) |
+
+The paired L2 and S3 runs measure the false-error and 429 cases without a learning threshold. Neither case showed a repeatable learning gain.
 
 A bar stays in the file while it fails. The failure is the result.
 
@@ -200,6 +221,7 @@ The scenarios are built so the differences they show are larger than these bound
 | `ENDPOINT_CMD` | optional command that starts your endpoint for each run. |
 | `ENDPOINT_WAIT_S` | how long to wait for a started proxy, your endpoint or the first `UPSTREAMS` URL to answer (default 120). |
 | `CANDIDATES` | comma-separated candidates for `run.sh` (default `direct,race2,lasso,lasso-fastest,lasso-bf`). |
+| `TRIAL_LEARNING_OFF` | set to `1` to run `lasso-learned` with all four learned effects off and keep its bars active. |
 | `REPEATS`, `DURATION` | `run.sh` repeats (default 3) and seconds per scenario (default 180). |
 | `OUT` | `run.sh` results directory (default `scripts/trial/results/<UTC time>`). It must not exist yet; `run.sh` refuses an existing one. |
 | `PORT_BASE` | first port the kit uses (default 43000). It uses 60 ports per candidate, 360 in all. |
@@ -218,7 +240,7 @@ curl -X POST localhost:43229/config/up1 -d '{"hang": true}'
 curl -X POST localhost:43229/config/up1 -d '{"hang": false, "behind": 5, "rate_429": 0.3}'
 ```
 
-Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth read), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
+Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth tagged read), `read_error_share` (fraction of tagged reads answered with a retryable JSON-RPC error), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
 
 ## Real endpoints
 
