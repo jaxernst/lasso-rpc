@@ -40,6 +40,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A stale-route measurement hedge is skipped when the configuration changed after its read's route was chosen. It no longer sends to an attachment that revision withdrew from the profile that triggered it.
 - A signed send that ends at its send limit keeps the upstream's own retry flag and `next_action`. Lasso used to clear them when another route was left, even though the error's `next_action` says the same signed transaction is safe to resend.
 - A signed send that ends at its send limit on an invalid or empty upstream body answers `-32000 Invalid upstream response`, and one whose last attempt times out answers `-32007 Request timeout`. They used to answer `-32700 Invalid JSON-RPC response format`, the code for a malformed client request, and `-32000 Unknown error`.
 

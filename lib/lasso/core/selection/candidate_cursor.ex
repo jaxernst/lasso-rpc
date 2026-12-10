@@ -704,11 +704,11 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
-  @doc "Materializes the hedge route when its gates admit a first-tier attempt."
+  @doc "Materializes the hedge route when its gates admit a first-tier attempt and the catalog is unchanged since the cursor was built."
   @spec hedge_channel(t()) :: {:ok, Channel.t()} | :unavailable
   def hedge_channel(%__MODULE__{hedge: {:ranked, _candidate, _transport} = descriptor} = cursor) do
     case materialize(cursor, descriptor) do
-      {:ok, channel, 1, _refusal} -> {:ok, channel}
+      {:ok, channel, 1, _refusal} -> if current?(cursor), do: {:ok, channel}, else: :unavailable
       _other -> :unavailable
     end
   end
