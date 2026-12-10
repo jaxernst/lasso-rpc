@@ -249,27 +249,26 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert :ets.lookup(:lasso_instance_state, {:rate_limit, instance, :http}) == row
   end
 
-  test "failed catalog candidates retain the owner, routing table and serving path", %{
+  test "a rejected profile replacement retains the published generation and serving path", %{
     chain: chain
   } do
     setup_providers([%{id: "stable", background_observations: false}])
-    original = :persistent_term.get(:lasso_config_store_active)
-    {table, generation} = original
-    snapshot = Catalog.snapshot()
-    owner = Process.whereis(Lasso.Providers.Catalog.Owner)
-    config_owner = Process.whereis(ConfigStore)
-    candidate = :ets.new(:rejected_config, [:public, :set])
-    :ets.insert(candidate, :ets.tab2list(table))
-    :ets.insert(candidate, {{:profile, "public", :chains}, %{chain => %{providers: nil}}})
-    :persistent_term.put(:lasso_config_store_active, {candidate, generation + 1})
-    on_exit(fn -> :persistent_term.put(:lasso_config_store_active, original) end)
+    {:ok, profile} = ConfigStore.get_profile("public")
+    {:ok, config} = ConfigStore.get_chain("public", chain)
+    [provider] = config.providers
+    generation = ConfigStore.route_generation()
+    catalog_generation = Catalog.active_generation()
 
-    assert_raise Protocol.UndefinedError, fn -> Catalog.build_from_config() end
-    assert Catalog.snapshot() == snapshot
-    assert Process.whereis(Lasso.Providers.Catalog.Owner) == owner
-    assert Process.whereis(ConfigStore) == config_owner
+    replacement =
+      profile
+      |> Map.from_struct()
+      |> Map.put(:chains, %{
+        Integer.to_string(chain) => %{config | providers: [provider, provider]}
+      })
 
-    :persistent_term.put(:lasso_config_store_active, original)
+    assert {:error, :duplicate_provider_id} = ConfigStore.update_profile(replacement)
+    assert ConfigStore.route_generation() == generation
+    assert Catalog.active_generation() == catalog_generation
 
     conn =
       Plug.Test.conn(
@@ -283,7 +282,6 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert conn.status == 200
     assert Map.has_key?(Jason.decode!(conn.resp_body), "result")
     assert (Plug.Test.conn(:get, "/api/health") |> LassoWeb.Endpoint.call([])).status == 200
-    :persistent_term.put(:lasso_config_store_active, original)
   end
 
   test "selection exhaustion carries bounded gate observations without provider endpoints", %{

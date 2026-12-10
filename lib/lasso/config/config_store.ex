@@ -38,7 +38,9 @@ defmodule Lasso.Config.ConfigStore do
   alias Lasso.Config.ProfileMeta
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
-  alias Lasso.Providers.{Catalog, ProviderHeaders}
+  alias Lasso.Fleet
+  alias Lasso.Fleet.Document
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ChainSupervisor, TransportRegistry}
 
   @persistent_term_key :lasso_config_store_active
@@ -711,7 +713,7 @@ defmodule Lasso.Config.ConfigStore do
       retry_task_snapshot: nil,
       db_degraded: false,
       runtime_dirty_profiles: MapSet.new(),
-      last_good_specs: snapshot_profile_specs(),
+      last_good_fleet: published_fleet(),
       runtime_reconcile_timer: nil,
       runtime_reconcile_attempt: 0,
       runtime_supervisor_monitors: monitor_runtime_supervisors(%{})
@@ -820,18 +822,18 @@ defmodule Lasso.Config.ConfigStore do
         {:reply, {:error, :already_exists}, state}
 
       {:error, :not_found} ->
-        validation =
-          with {:ok, chain_config} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
-               :ok <- ChainConfig.validate_no_unresolved_placeholders(chain_config),
-               :ok <- validate_provider_headers(chain_config.providers),
-               do: {:ok, chain_config}
+        with :ok <- validate_runtime_chain_key(profile_id, chain_id),
+             {:ok, chain} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
+             documents = put_runtime_chain(profile_id, chain_id, chain),
+             {:ok, fleet} <- build_fleet(documents) do
+          populate_ets(fleet, false)
+          {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
+        else
+          {:error, {:invalid_provider_headers, _, _}} ->
+            {:reply, {:error, :invalid_provider_headers}, state}
 
-        case validation do
-          {:ok, chain_config} ->
-            ensure_profile_in_list(profile_id)
-            add_chain_to_profile(profile_id, chain_id, chain_config)
-            Logger.debug("Registered chain #{chain_id} in profile #{profile_id} (runtime)")
-            {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
+          {:error, {:unresolved_env_vars, [{_, providers}]}} ->
+            {:reply, {:error, {:unresolved_env_vars, providers}}, state}
 
           {:error, reason} ->
             {:reply, {:error, reason}, state}
@@ -841,15 +843,13 @@ defmodule Lasso.Config.ConfigStore do
 
   @impl true
   def handle_call({:unregister_chain_runtime, profile_id, chain_id}, _from, state) do
-    case get_chain(profile_id, chain_id) do
-      {:ok, _chain_config} ->
-        remove_chain_from_profile(profile_id, chain_id)
-        maybe_remove_profile_from_list(profile_id)
-        Logger.debug("Unregistered chain #{chain_id} from profile #{profile_id} (runtime)")
-        {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
-
-      {:error, :not_found} ->
-        {:reply, {:error, :chain_not_found}, state}
+    with {:ok, _chain} <- get_chain(profile_id, chain_id),
+         {:ok, fleet} <- build_fleet(put_runtime_chain(profile_id, chain_id, nil)) do
+      populate_ets(fleet, false)
+      {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
+    else
+      {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -868,7 +868,7 @@ defmodule Lasso.Config.ConfigStore do
              chain_id,
              index
            ),
-         provider_config <- normalize_provider_config(provider_attrs),
+         {:ok, provider_config} <- normalize_provider_config(provider_attrs),
          :ok <- validate_provider_not_exists(chain_config, provider_config.id),
          updated_chain <- add_provider_to_chain(chain_config, provider_config),
          :ok <- ChainConfig.validate_no_unresolved_placeholders(updated_chain),
@@ -879,8 +879,8 @@ defmodule Lasso.Config.ConfigStore do
              chain_id,
              index
            ),
-         :ok <- validate_provider_chain_candidate(profile_id, chain_id, updated_chain) do
-      update_chain_in_profile(profile_id, chain_id, updated_chain)
+         {:ok, fleet} <- build_fleet(put_runtime_chain(profile_id, chain_id, updated_chain)) do
+      populate_ets(fleet, false)
 
       Logger.debug(
         "Registered provider #{provider_config.id} for chain #{chain_id} in profile #{profile_id} (runtime)"
@@ -911,11 +911,11 @@ defmodule Lasso.Config.ConfigStore do
               end)
         }
 
-        specs = provider_chain_candidate(profile, chain_id, updated)
+        specs = put_runtime_chain(profile, chain_id, updated)
 
-        with :ok <- validate_profile_specs(specs),
+        with {:ok, fleet} <- build_fleet(specs),
              :ok <- close_provider_channels_before_update(profile, chain_id, id) do
-          publish_changed_profiles(Enum.filter(specs, &(&1.profile_id == profile)))
+          publish_changed_profiles(Enum.filter(specs, &(&1.profile_id == profile)), fleet)
         end
       else
         false -> {:error, :provider_changed}
@@ -932,14 +932,16 @@ defmodule Lasso.Config.ConfigStore do
         state
       ) do
     with {:ok, chain_config} <- get_chain(profile_id, chain_id),
-         {:ok, updated_chain} <- remove_provider_from_chain(chain_config, provider_id) do
+         {:ok, updated_chain} <- remove_provider_from_chain(chain_config, provider_id),
+         {:ok, fleet} <- build_fleet(put_runtime_chain(profile_id, chain_id, updated_chain)) do
       instance_id = Lasso.Providers.Catalog.lookup_instance_id(profile_id, chain_id, provider_id)
       cleanup_key = {profile_id, chain_id, provider_id}
       old_generation = route_generation()
+      old_runtime = catalog_runtime_snapshot()
+      populate_ets(fleet)
       :ets.insert(@pending_cleanup_table, {cleanup_key, {instance_id, old_generation}})
-      update_chain_in_profile(profile_id, chain_id, updated_chain)
 
-      publication = rebuild_shared_infrastructure(list_chain_ids())
+      publication = rebuild_shared_infrastructure(list_chain_ids(), {:published, old_runtime})
       runtime_provider_removal_barrier()
       cleanup = reconcile_provider_cleanup(cleanup_key, {instance_id, old_generation})
 
@@ -951,7 +953,7 @@ defmodule Lasso.Config.ConfigStore do
       {:reply, result, mark_runtime_dirty(state, profile_id, result)}
     else
       {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
-      {:error, :provider_not_found} -> {:reply, {:error, :provider_not_found}, state}
+      {:error, reason} -> {:reply, {:error, reason}, state}
     end
   end
 
@@ -991,9 +993,9 @@ defmodule Lasso.Config.ConfigStore do
   # the table owner, which only this process is.
   @impl true
   def handle_info({:config_store_owner_restarted, _owner}, state) do
-    case state.last_good_specs do
-      specs when is_list(specs) ->
-        populate_ets(specs)
+    case state.last_good_fleet do
+      %Fleet{} = fleet ->
+        populate_ets(fleet)
         Logger.info("ConfigStore republished its last good snapshot after Owner restart")
 
       nil ->
@@ -1251,7 +1253,7 @@ defmodule Lasso.Config.ConfigStore do
 
     valid = Enum.reverse(valid)
 
-    validation = if valid == [], do: :ok, else: Catalog.validate_profile_batch(valid)
+    validation = if valid == [], do: :ok, else: validate_profile_batch(valid)
 
     case validation do
       :ok ->
@@ -1259,7 +1261,7 @@ defmodule Lasso.Config.ConfigStore do
 
       {:error, _} ->
         Enum.reduce(valid, {[], structural_failures}, fn spec, {accepted, failures} ->
-          case Catalog.validate_profile_batch(accepted ++ [spec]) do
+          case validate_profile_batch(accepted ++ [spec]) do
             :ok ->
               {accepted ++ [spec], failures}
 
@@ -1274,6 +1276,11 @@ defmodule Lasso.Config.ConfigStore do
   defp publish_changed_profiles([]), do: :ok
 
   defp publish_changed_profiles(specs) do
+    with {:ok, fleet} <- build_fleet(merge_documents(specs)),
+         do: publish_changed_profiles(specs, fleet)
+  end
+
+  defp publish_changed_profiles(specs, fleet) do
     old_pairs = collect_profile_chain_pairs()
     old_chain_ids = list_chain_ids()
 
@@ -1284,7 +1291,8 @@ defmodule Lasso.Config.ConfigStore do
       end)
 
     old_runtime = catalog_runtime_snapshot()
-    publish_profiles_upsert(specs, &Catalog.build_from_config/0)
+
+    populate_ets(fleet)
 
     publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
     chains = sync_chain_supervisors(old_pairs)
@@ -1452,10 +1460,7 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp validate_and_publish_profile(profile_spec) do
-    with :ok <- validate_profile_spec(profile_spec),
-         :ok <- Catalog.validate_profile_batch([profile_spec]) do
-      publish_changed_profiles([profile_spec])
-    end
+    publish_changed_profiles([profile_spec])
   catch
     kind, reason -> {:error, {:profile_publication_failed, {kind, normalize_failure(reason)}}}
   end
@@ -1475,14 +1480,17 @@ defmodule Lasso.Config.ConfigStore do
         old_chain_ids = list_chain_ids()
 
         old_runtime = catalog_runtime_snapshot()
-        publish_profile_removal(profile_id, meta)
 
-        publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
-        chain_results = sync_chain_supervisors(old_pairs)
-        notify_inject()
-        broadcast_profile_updated(profile_id)
+        with {:ok, fleet} <-
+               build_fleet(Enum.reject(snapshot_profile_specs(), &(&1.profile_id == profile_id))) do
+          populate_ets(fleet)
+          publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
+          chain_results = sync_chain_supervisors(old_pairs)
+          notify_inject()
+          broadcast_profile_updated(profile_id)
 
-        runtime_reconcile_status([publication | chain_results])
+          runtime_reconcile_status([publication | chain_results])
+        end
     end
   rescue
     e ->
@@ -1549,7 +1557,8 @@ defmodule Lasso.Config.ConfigStore do
         |> Enum.reject(&(&1.profile_id in to_remove or Map.has_key?(replacements, &1.profile_id)))
         |> Kernel.++(accepted)
 
-      populate_ets(specs)
+      {:ok, fleet} = build_fleet(specs)
+      populate_ets(fleet)
       publication = rebuild_shared_infrastructure(old_chain_ids, {:published, old_runtime})
       chain_results = sync_chain_supervisors(old_pairs)
       notify_inject()
@@ -1632,9 +1641,9 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp finalize_validated_load(profile_specs, state, backend_state, result) do
-    case validate_profile_specs(profile_specs) do
-      :ok ->
-        {profile_ids, new_state} = finalize_load(profile_specs, state, backend_state)
+    case build_fleet(profile_specs) do
+      {:ok, fleet} ->
+        {profile_ids, new_state} = finalize_load(fleet, state, backend_state)
         {result, profile_ids, new_state}
 
       {:error, _} = error ->
@@ -1646,17 +1655,17 @@ defmodule Lasso.Config.ConfigStore do
     kind, reason -> {:error, {:profile_publication_failed, {kind, normalize_failure(reason)}}}
   end
 
-  defp finalize_load(profile_specs, state, backend_state) do
-    populate_ets(profile_specs)
+  defp finalize_load(fleet, state, backend_state) do
+    populate_ets(fleet)
 
     new_state = %{
       state
       | backend_state: backend_state,
         last_loaded: DateTime.utc_now(),
-        last_good_specs: profile_specs
+        last_good_fleet: fleet
     }
 
-    profile_ids = Enum.map(profile_specs, & &1.profile_id)
+    profile_ids = Enum.map(fleet.documents, & &1.profile_id)
     Logger.info("Loaded #{length(profile_ids)} profiles: #{Enum.join(profile_ids, ", ")}")
 
     {profile_ids, new_state}
@@ -1664,73 +1673,51 @@ defmodule Lasso.Config.ConfigStore do
 
   @doc "Validate loaded profile specs before an operator applies them to the active store."
   @spec validate_profile_specs([map()]) :: :ok | {:error, term()}
-  def validate_profile_specs(profile_specs) when is_list(profile_specs) do
-    with :ok <- validate_unique_profile_ids(profile_specs) do
-      validation =
-        Enum.reduce_while(profile_specs, :ok, fn spec, :ok ->
-          case validate_profile_spec(spec) do
-            :ok -> {:cont, :ok}
-            {:error, _} = error -> {:halt, error}
-          end
-        end)
+  def validate_profile_specs(profile_specs) do
+    with {:ok, _fleet} <- build_fleet(profile_specs), do: :ok
+  end
 
-      with :ok <- validation, do: validate_catalog_candidate(profile_specs)
+  @doc false
+  @spec published_fleet() :: Fleet.t() | nil
+  def published_fleet do
+    case safe_lookup({:fleet}) do
+      [{_, fleet}] -> fleet
+      [] -> nil
     end
   end
 
-  def validate_profile_specs(_), do: {:error, :invalid_profile_specs}
+  @doc false
+  @spec log_chain_warning(profile_id(), pos_integer()) :: :ok
+  def log_chain_warning(profile, chain) do
+    warnings = (published_fleet() || %Fleet{}).warnings
 
-  defp validate_unique_profile_ids(profile_specs) do
-    ids = Enum.map(profile_specs, &Map.get(&1, :profile_id))
-
-    if Enum.all?(ids, &is_binary/1) and length(ids) == length(Enum.uniq(ids)) do
-      :ok
-    else
-      {:error, :invalid_or_duplicate_profile_id}
+    for %{kind: :chain_config, profile: ^profile, chain: ^chain, reason: reason} <- warnings do
+      Logger.warning(
+        "Chain #{chain} validation failed for profile #{profile}: #{inspect(reason)}"
+      )
     end
+
+    :ok
   end
 
-  defp validate_profile_spec(%{
-         scope: :system,
-         profile_id: profile_id,
-         slug: slug,
-         chains: chains
-       })
-       when is_binary(profile_id) and is_binary(slug) and is_map(chains) do
-    ids = Enum.map(chains, fn {_name, chain} -> Map.get(chain, :chain_id) end)
-
-    cond do
-      not Enum.all?(ids, &(is_integer(&1) and &1 > 0)) ->
-        {:error, :invalid_chain_id}
-
-      length(ids) != length(Enum.uniq(ids)) ->
-        {:error, :duplicate_chain_id}
-
-      Enum.any?(chains, fn {_, chain} ->
-        provider_ids = Enum.map(chain.providers, & &1.id)
-        length(provider_ids) != length(Enum.uniq(provider_ids))
-      end) ->
-        {:error, :duplicate_provider_id}
-
-      Enum.any?(chains, fn {_, chain} ->
-        not Lasso.RPC.HeadPolicy.valid_mode?(Map.get(chain, :head_policy, "off"))
-      end) ->
-        {:error, :invalid_head_policy}
-
-      Enum.any?(chains, fn {_, chain} -> Map.get(chain, :head_policy) == "global" end) and
-          not Lasso.BlockPublication.Runtime.configured?() ->
-        {:error, :global_publication_unconfigured}
-
-      true ->
-        with :ok <- validate_chain_aliases(chains, MapSet.new(ids)),
-             :ok <- validate_profile_routing(chains),
-             :ok <- validate_profile_provider_placeholders(chains) do
-          validate_profile_provider_headers(chains)
-        end
-    end
+  defp build_fleet(documents) do
+    Fleet.build(%{
+      documents: documents,
+      global_publication?: Lasso.BlockPublication.Runtime.configured?()
+    })
   end
 
-  defp validate_profile_spec(_), do: {:error, :invalid_profile_spec}
+  defp validate_profile_batch(specs) do
+    with {:ok, _fleet} <- build_fleet(merge_documents(specs)), do: :ok
+  end
+
+  defp validate_profile_spec(spec),
+    do: Fleet.validate_profile_spec(spec, Lasso.BlockPublication.Runtime.configured?())
+
+  defp merge_documents(specs) do
+    overrides = MapSet.new(specs, & &1.profile_id)
+    Enum.reject(snapshot_profile_specs(), &MapSet.member?(overrides, &1.profile_id)) ++ specs
+  end
 
   # A runtime chain writes `routes` and each provider's `role` as a profile file does, and its
   # routing is checked and built as a file's is.
@@ -1760,8 +1747,6 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   defp build_runtime_chain(chain_id, attrs) do
-    chain_config = normalize_chain_config(chain_id, attrs)
-
     chain =
       reject_nil(%{
         "routes" => Map.get(attrs, :routes, Map.get(attrs, "routes")),
@@ -1775,99 +1760,16 @@ defmodule Lasso.Config.ConfigStore do
       })
 
     with :ok <- FileSchema.validate_routes(chain),
+         {:ok, chain_config} <- normalize_chain_config(chain_id, attrs),
          {:ok, routing} <- ChainConfig.Routing.from_chain(chain, chain_config.providers) do
       {:ok, %{chain_config | routing: routing}}
     else
       {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
+      {:error, reason} -> {:error, reason}
     end
   end
 
   defp reject_nil(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
-
-  defp validate_profile_routing(chains) do
-    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
-      case ChainConfig.Routing.validate(Map.get(chain, :routing), chain.providers) do
-        :ok ->
-          {:cont, :ok}
-
-        {:error, path, reason} ->
-          {:halt, {:error, {:invalid_routing, "#{chain_name}.#{path}", reason}}}
-      end
-    end)
-  end
-
-  defp validate_profile_provider_placeholders(chains) do
-    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
-      case ChainConfig.validate_no_unresolved_placeholders(chain) do
-        :ok ->
-          {:cont, :ok}
-
-        {:error, {:unresolved_env_vars, providers}} ->
-          {:halt, {:error, {:unresolved_env_vars, [{chain_name, providers}]}}}
-      end
-    end)
-  end
-
-  defp validate_profile_provider_headers(chains) do
-    Enum.reduce_while(chains, :ok, fn {chain_name, chain}, :ok ->
-      case Enum.find(chain.providers, &(ProviderHeaders.validate(&1) != :ok)) do
-        nil -> {:cont, :ok}
-        provider -> {:halt, {:error, {:invalid_provider_headers, chain_name, provider.id}}}
-      end
-    end)
-  end
-
-  defp validate_provider_headers(providers) do
-    case Enum.find(providers, &(ProviderHeaders.validate(&1) != :ok)) do
-      nil -> :ok
-      _ -> {:error, :invalid_provider_headers}
-    end
-  end
-
-  defp validate_chain_aliases(chains, chain_ids) do
-    aliases =
-      for {chain_name, chain} <- chains,
-          alias_name <- Map.get(chain, :url_aliases, [chain_name]),
-          do: {Map.get(chain, :chain_id), alias_name}
-
-    with :ok <- validate_alias_values(aliases),
-         :ok <- validate_unique_aliases(aliases) do
-      validate_decimal_alias_collisions(aliases, chain_ids)
-    end
-  end
-
-  defp validate_alias_values(aliases) do
-    case Enum.find(aliases, fn {_chain_id, alias_name} ->
-           not (is_binary(alias_name) and String.trim(alias_name) != "")
-         end) do
-      nil -> :ok
-      {chain_id, alias_name} -> {:error, {:invalid_chain_alias, chain_id, alias_name}}
-    end
-  end
-
-  defp validate_unique_aliases(aliases) do
-    case aliases
-         |> Enum.group_by(fn {_chain_id, alias_name} -> alias_name end)
-         |> Enum.find(fn {_alias_name, values} -> length(values) > 1 end) do
-      nil -> :ok
-      {alias_name, _values} -> {:error, {:duplicate_chain_alias, alias_name}}
-    end
-  end
-
-  defp validate_decimal_alias_collisions(aliases, chain_ids) do
-    case Enum.find(aliases, fn {chain_id, alias_name} ->
-           case Integer.parse(alias_name) do
-             {decimal_id, ""} -> decimal_id != chain_id and MapSet.member?(chain_ids, decimal_id)
-             _ -> false
-           end
-         end) do
-      nil ->
-        :ok
-
-      {chain_id, alias_name} ->
-        {:error, {:chain_alias_collides_with_chain_id, chain_id, alias_name}}
-    end
-  end
 
   defp safe_backend_load_all(backend_module, backend_state) do
     backend_module.load_all(backend_state)
@@ -1885,7 +1787,8 @@ defmodule Lasso.Config.ConfigStore do
     {:ok, backend_state}
   end
 
-  defp populate_ets(profile_specs) do
+  defp populate_ets(fleet, publish_catalog? \\ true) do
+    profile_specs = fleet.documents
     route_generation = next_route_generation()
 
     new_table =
@@ -1897,16 +1800,16 @@ defmodule Lasso.Config.ConfigStore do
       ])
 
     Enum.each(profile_specs, fn spec ->
-      store_profile(spec, new_table)
+      store_profile(spec, Map.fetch!(fleet.profiles, spec.profile_id), new_table)
     end)
 
-    :ets.insert(new_table, {{:route_generation}, route_generation})
+    :ets.insert(new_table, [{{:route_generation}, route_generation}, {{:fleet}, fleet}])
     build_indices(profile_specs, new_table)
 
     old_table = active_table(nil)
 
     commit =
-      if Process.whereis(Lasso.Providers.Catalog.Owner),
+      if publish_catalog? and Process.whereis(Lasso.Providers.Catalog.Owner),
         do: &Catalog.build_from_config/0,
         else: fn -> :ok end
 
@@ -1934,80 +1837,29 @@ defmodule Lasso.Config.ConfigStore do
   defp next_route_generation, do: route_generation() + 1
 
   defp snapshot_profile_specs do
-    for profile_id <- list_profiles(),
-        {:ok, meta} = get_profile(profile_id),
-        {:ok, chains} = get_profile_chains(profile_id),
-        into: [] do
-      %{
-        scope: :system,
-        profile_id: meta.profile_id,
-        slug: meta.slug,
-        name: meta.name,
-        logo: meta.logo,
-        rps_limit: meta.rps_limit,
-        burst_limit: meta.burst_limit,
-        unlisted: meta.unlisted,
-        chains:
-          Map.new(chains, fn {chain_id, chain} ->
-            {Integer.to_string(chain_id), chain}
-          end)
-      }
+    case published_fleet() do
+      %Fleet{documents: documents} -> documents
+      nil -> []
     end
-  rescue
-    ArgumentError -> nil
   end
 
   defp mark_runtime_dirty(state, profile_id, reply) do
     if reply == :ok or match?({:error, {:runtime_reconcile_pending, _}}, reply) do
-      state = refresh_last_good_specs(state, :ok)
+      state = refresh_last_good_fleet(state, :ok)
       %{state | runtime_dirty_profiles: MapSet.put(state.runtime_dirty_profiles, profile_id)}
     else
       state
     end
   end
 
-  defp refresh_last_good_specs(state, :ok),
-    do: %{state | last_good_specs: snapshot_profile_specs()}
+  defp refresh_last_good_fleet(state, :ok),
+    do: %{state | last_good_fleet: published_fleet()}
 
   defp resolve_with_meta(scope, slug) do
     with {:ok, profile_id} <- resolve(scope, slug),
          {:ok, meta} <- get_profile(profile_id) do
       {:ok, profile_id, meta}
     end
-  end
-
-  defp publish_profiles_upsert(specs, commit) do
-    profile_ids = MapSet.new(specs, & &1.profile_id)
-    old_table = table()
-    route_generation = next_route_generation()
-
-    new_table =
-      :ets.new(:lasso_config_store, [
-        :public,
-        :set,
-        {:heir, Process.whereis(Owner), :config_store},
-        read_concurrency: true
-      ])
-
-    old_table
-    |> :ets.tab2list()
-    |> Enum.reject(fn
-      {{:profile, profile_id, :meta}, _} -> MapSet.member?(profile_ids, profile_id)
-      {{:profile, profile_id, :chains}, _} -> MapSet.member?(profile_ids, profile_id)
-      {{:resolve, _scope, _slug}, profile_id} -> MapSet.member?(profile_ids, profile_id)
-      {{:profile_list}, _} -> true
-      {{:chain_profiles, _chain_id}, _} -> true
-      {{:all_chain_ids}, _} -> true
-      _ -> false
-    end)
-    |> then(&:ets.insert(new_table, &1))
-
-    Enum.each(specs, &store_profile(&1, new_table))
-    :ets.insert(new_table, {{:route_generation}, route_generation})
-    rebuild_indices_from_table(new_table)
-
-    commit_snapshot(new_table, route_generation, old_table, commit)
-    :ok
   end
 
   defp commit_snapshot(new_table, generation, old_table, commit) do
@@ -2042,7 +1894,7 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
-  defp store_profile(spec, t) do
+  defp store_profile(spec, integer_chains, t) do
     meta = %ProfileMeta{
       profile_id: spec.profile_id,
       scope: spec.scope,
@@ -2053,12 +1905,6 @@ defmodule Lasso.Config.ConfigStore do
       burst_limit: spec.burst_limit,
       unlisted: Map.get(spec, :unlisted, false)
     }
-
-    # Profile validation runs before every publication, so this conversion
-    # cannot silently drop an invalid chain or overwrite a duplicate ID.
-    :ok = validate_profile_spec(spec)
-
-    integer_chains = Map.new(spec.chains, fn {_chain_name, cc} -> {cc.chain_id, cc} end)
 
     # The three rows for one profile are inserted as a single :ets.insert/2
     # call with a list — :ets.insert/2 is atomic on a :set table, so a
@@ -2071,65 +1917,6 @@ defmodule Lasso.Config.ConfigStore do
       {{:profile, spec.profile_id, :chains}, integer_chains},
       {{:resolve, spec.scope, spec.slug}, spec.profile_id}
     ])
-  end
-
-  defp publish_profile_removal(profile_id, %ProfileMeta{} = meta) do
-    old_table = table()
-    route_generation = next_route_generation()
-
-    new_table =
-      :ets.new(:lasso_config_store, [
-        :public,
-        :set,
-        {:heir, Process.whereis(Owner), :config_store},
-        read_concurrency: true
-      ])
-
-    retained_rows =
-      old_table
-      |> :ets.tab2list()
-      |> Enum.reject(fn
-        {{:profile, ^profile_id, :meta}, _} -> true
-        {{:profile, ^profile_id, :chains}, _} -> true
-        {{:resolve, scope, slug}, ^profile_id} -> scope == meta.scope and slug == meta.slug
-        {{:profile_list}, _} -> true
-        {{:chain_profiles, _chain_id}, _} -> true
-        {{:all_chain_ids}, _} -> true
-        _ -> false
-      end)
-
-    :ets.insert(new_table, retained_rows)
-    :ets.insert(new_table, {{:route_generation}, route_generation})
-    rebuild_indices_from_table(new_table)
-
-    commit_snapshot(new_table, route_generation, old_table, &Catalog.build_from_config/0)
-
-    :ok
-  end
-
-  defp rebuild_indices_from_table(t) do
-    profile_ids =
-      t
-      |> :ets.match({{:profile, :"$1", :meta}, :"$2"})
-      |> Enum.map(fn [profile_id, _meta] -> profile_id end)
-
-    :ets.insert(t, {{:profile_list}, profile_ids})
-
-    chain_profiles_map =
-      t
-      |> :ets.match({{:profile, :"$1", :chains}, :"$2"})
-      |> Enum.reduce(%{}, fn [profile_id, chains], acc ->
-        Enum.reduce(Map.keys(chains), acc, fn chain_id, inner_acc ->
-          Map.update(inner_acc, chain_id, [profile_id], &[profile_id | &1])
-        end)
-      end)
-
-    all_chain_ids = Map.keys(chain_profiles_map)
-    :ets.insert(t, {{:all_chain_ids}, all_chain_ids})
-
-    Enum.each(chain_profiles_map, fn {chain_id, profile_ids} ->
-      :ets.insert(t, {{:chain_profiles, chain_id}, Enum.uniq(profile_ids)})
-    end)
   end
 
   defp build_indices(profile_specs, t) do
@@ -2159,90 +1946,6 @@ defmodule Lasso.Config.ConfigStore do
     end)
   end
 
-  defp ensure_profile_in_list(profile_id) do
-    current = list_profiles()
-
-    rows =
-      if match?({:error, :not_found}, get_profile(profile_id)) do
-        meta = %ProfileMeta{
-          profile_id: profile_id,
-          scope: :system,
-          slug: profile_id,
-          name: profile_id,
-          rps_limit: 100,
-          burst_limit: 500,
-          unlisted: false
-        }
-
-        [
-          {{:profile, profile_id, :meta}, meta},
-          {{:resolve, :system, profile_id}, profile_id}
-        ]
-      else
-        []
-      end
-
-    rows =
-      if profile_id in current do
-        rows
-      else
-        [{{:profile_list}, [profile_id | current]} | rows]
-      end
-
-    if rows != [], do: :ets.insert(table(), rows)
-  end
-
-  defp maybe_remove_profile_from_list(profile_id) do
-    remaining_chains = list_chains_for_profile(profile_id)
-
-    if remaining_chains == [] do
-      current = list_profiles()
-      :ets.insert(table(), {{:profile_list}, List.delete(current, profile_id)})
-    end
-  end
-
-  defp add_chain_to_profile(profile_id, chain_id, chain_config) do
-    table = table()
-
-    chains =
-      case :ets.lookup(table, {:profile, profile_id, :chains}) do
-        [{{:profile, ^profile_id, :chains}, existing}] -> existing
-        [] -> %{}
-      end
-
-    updated_chains = Map.put(chains, chain_id, chain_config)
-    generation = next_route_generation()
-
-    :ets.insert(table, [
-      {{:profile, profile_id, :chains}, updated_chains},
-      {{:route_generation}, generation}
-    ])
-
-    update_indices_for_chain_add(profile_id, chain_id)
-    publish_snapshot(table, generation)
-  end
-
-  defp remove_chain_from_profile(profile_id, chain_id) do
-    table = table()
-
-    case :ets.lookup(table, {:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] ->
-        updated_chains = Map.delete(chains, chain_id)
-        generation = next_route_generation()
-
-        :ets.insert(table, [
-          {{:profile, profile_id, :chains}, updated_chains},
-          {{:route_generation}, generation}
-        ])
-
-        update_indices_for_chain_remove(profile_id, chain_id)
-        publish_snapshot(table, generation)
-
-      [] ->
-        :ok
-    end
-  end
-
   defp close_provider_channels_before_update(profile, chain_id, provider_id) do
     results =
       for transport <- [:http, :ws] do
@@ -2252,115 +1955,58 @@ defmodule Lasso.Config.ConfigStore do
     Enum.find(results, :ok, &match?({:error, _}, &1))
   end
 
-  defp validate_catalog_candidate(specs) do
-    Catalog.validate_profiles(
-      Map.new(specs, fn spec ->
-        {spec.profile_id, Map.new(spec.chains, fn {_, chain} -> {chain.chain_id, chain} end)}
-      end)
-    )
-  end
+  defp validate_runtime_chain_key(profile_id, chain_id) do
+    key = Integer.to_string(chain_id)
 
-  defp provider_chain_candidate(profile_id, chain_id, chain) do
-    Enum.map(snapshot_profile_specs(), fn
-      %{profile_id: ^profile_id} = spec ->
-        chains =
-          Map.new(spec.chains, fn {key, existing} ->
-            {key, if(existing.chain_id == chain_id, do: chain, else: existing)}
-          end)
+    Enum.find_value(snapshot_profile_specs(), :ok, fn
+      %{profile_id: ^profile_id, chains: chains} ->
+        case Map.fetch(chains, key) do
+          {:ok, chain} -> {:error, {:chain_alias_collides_with_chain_id, chain.chain_id, key}}
+          :error -> nil
+        end
 
-        %{spec | chains: chains}
-
-      spec ->
-        spec
+      _ ->
+        nil
     end)
   end
 
-  defp validate_provider_chain_candidate(profile_id, chain_id, chain),
-    do: validate_catalog_candidate(provider_chain_candidate(profile_id, chain_id, chain))
+  defp put_runtime_chain(profile_id, chain_id, chain) do
+    documents = snapshot_profile_specs()
+    existing = Enum.find(documents, &(&1.profile_id == profile_id))
 
-  defp update_chain_in_profile(profile_id, chain_id, chain_config) do
-    table = table()
+    spec =
+      existing ||
+        %{
+          profile_id: profile_id,
+          scope: :system,
+          slug: profile_id,
+          name: profile_id,
+          rps_limit: 100,
+          burst_limit: 500,
+          runtime_created?: true,
+          chains: %{}
+        }
 
-    case :ets.lookup(table, {:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] ->
-        updated_chains = Map.put(chains, chain_id, chain_config)
-        generation = next_route_generation()
+    {name, _} =
+      Enum.find(spec.chains, {Integer.to_string(chain_id), nil}, fn {_, config} ->
+        config.chain_id == chain_id
+      end)
 
-        :ets.insert(table, [
-          {{:profile, profile_id, :chains}, updated_chains},
-          {{:route_generation}, generation}
-        ])
+    chains = if chain, do: Map.put(spec.chains, name, chain), else: Map.delete(spec.chains, name)
+    updated = %{spec | chains: chains}
 
-        publish_snapshot(table, generation)
+    cond do
+      chains == %{} and Map.get(spec, :runtime_created?, false) ->
+        Enum.reject(documents, &(&1.profile_id == profile_id))
 
-      [] ->
-        :ok
-    end
-  end
+      existing ->
+        Enum.map(documents, fn
+          %{profile_id: ^profile_id} -> updated
+          spec -> spec
+        end)
 
-  defp update_chain_profiles_index(chain_id, profile_id) do
-    current =
-      case :ets.lookup(table(), {:chain_profiles, chain_id}) do
-        [{{:chain_profiles, ^chain_id}, profiles}] -> profiles
-        [] -> []
-      end
-
-    if profile_id not in current do
-      :ets.insert(table(), {{:chain_profiles, chain_id}, [profile_id | current]})
-    end
-  end
-
-  defp update_all_chain_ids_index(chain_id) do
-    current =
-      case :ets.lookup(table(), {:all_chain_ids}) do
-        [{{:all_chain_ids}, ids}] -> ids
-        [] -> []
-      end
-
-    if chain_id not in current do
-      :ets.insert(table(), {{:all_chain_ids}, [chain_id | current]})
-    end
-  end
-
-  defp update_indices_for_chain_add(profile_id, chain_id) do
-    update_chain_profiles_index(chain_id, profile_id)
-    update_all_chain_ids_index(chain_id)
-  end
-
-  defp update_indices_for_chain_remove(profile_id, chain_id) do
-    remove_profile_from_chain_profiles(chain_id, profile_id)
-    maybe_remove_chain_from_all_chain_ids(chain_id)
-  end
-
-  defp remove_profile_from_chain_profiles(chain_id, profile_id) do
-    case :ets.lookup(table(), {:chain_profiles, chain_id}) do
-      [{{:chain_profiles, ^chain_id}, profiles}] ->
-        updated = List.delete(profiles, profile_id)
-
-        if updated == [] do
-          :ets.delete(table(), {:chain_profiles, chain_id})
-        else
-          :ets.insert(table(), {{:chain_profiles, chain_id}, updated})
-        end
-
-      [] ->
-        :ok
-    end
-  end
-
-  defp maybe_remove_chain_from_all_chain_ids(chain_id) do
-    has_chain =
-      :ets.match(table(), {{:profile, :"$1", :chains}, :"$2"})
-      |> Enum.any?(fn [_, chains] -> Map.has_key?(chains, chain_id) end)
-
-    if not has_chain do
-      case :ets.lookup(table(), {:all_chain_ids}) do
-        [{{:all_chain_ids}, ids}] ->
-          :ets.insert(table(), {{:all_chain_ids}, List.delete(ids, chain_id)})
-
-        [] ->
-          :ok
-      end
+      true ->
+        [updated | documents]
     end
   end
 
@@ -2384,8 +2030,7 @@ defmodule Lasso.Config.ConfigStore do
   # Normalization helpers
 
   defp normalize_chain_config(chain_id, attrs) when is_integer(chain_id) and is_map(attrs) do
-    websocket_attrs = Map.get(attrs, :websocket) || Map.get(attrs, "websocket") || %{}
-    monitoring_attrs = Map.get(attrs, :monitoring) || Map.get(attrs, "monitoring") || %{}
+    data = Document.stringify(attrs)
     providers_attrs = Map.get(attrs, :providers) || Map.get(attrs, "providers") || []
     selection = Map.get(attrs, :selection, Map.get(attrs, "selection"))
     block_time_ms = Map.get(attrs, :block_time_ms, Map.get(attrs, "block_time_ms"))
@@ -2394,20 +2039,36 @@ defmodule Lasso.Config.ConfigStore do
       Map.get(attrs, :display_name) || Map.get(attrs, "display_name") ||
         Map.get(attrs, :name) || Map.get(attrs, "name")
 
-    %ChainConfig{
-      chain_id: chain_id,
-      head_policy: Map.get(attrs, :head_policy, Map.get(attrs, "head_policy", "off")),
-      block_time_ms: block_time_ms,
-      name: display_name,
-      display_name: display_name,
-      url_aliases:
-        attrs
-        |> Map.get(:url_aliases, Map.get(attrs, "url_aliases"))
-        |> normalize_url_aliases(),
-      providers: Enum.map(providers_attrs, &normalize_provider_config(&1, selection)),
-      websocket: normalize_websocket_config(websocket_attrs),
-      monitoring: normalize_monitoring_config(monitoring_attrs, block_time_ms)
-    }
+    with {:ok, providers} <- normalize_runtime_providers(providers_attrs, selection) do
+      {:ok,
+       %ChainConfig{
+         chain_id: chain_id,
+         head_policy: Map.get(attrs, :head_policy, Map.get(attrs, "head_policy", "off")),
+         block_time_ms: block_time_ms,
+         name: display_name,
+         display_name: display_name,
+         url_aliases:
+           attrs
+           |> Map.get(:url_aliases, Map.get(attrs, "url_aliases"))
+           |> normalize_url_aliases(),
+         providers: providers,
+         websocket: Document.websocket(data["websocket"], data),
+         monitoring: Document.monitoring(data["monitoring"] || %{}, block_time_ms)
+       }}
+    end
+  end
+
+  defp normalize_runtime_providers(attrs, selection) do
+    Enum.reduce_while(attrs, {:ok, []}, fn attrs, {:ok, providers} ->
+      case normalize_provider_config(attrs, selection) do
+        {:ok, provider} -> {:cont, {:ok, [provider | providers]}}
+        error -> {:halt, error}
+      end
+    end)
+    |> case do
+      {:ok, providers} -> {:ok, Enum.reverse(providers)}
+      error -> error
+    end
   end
 
   defp normalize_url_aliases(aliases) when is_list(aliases) do
@@ -2416,83 +2077,19 @@ defmodule Lasso.Config.ConfigStore do
 
   defp normalize_url_aliases(_aliases), do: []
 
-  defp normalize_websocket_config(attrs) when is_map(attrs) do
-    failover_attrs = Map.get(attrs, :failover) || Map.get(attrs, "failover") || %{}
-
-    %ChainConfig.Websocket{
-      subscribe_new_heads:
-        Map.get(attrs, :subscribe_new_heads) || Map.get(attrs, "subscribe_new_heads") || true,
-      new_heads_timeout_ms:
-        Map.get(attrs, :new_heads_timeout_ms) || Map.get(attrs, "new_heads_timeout_ms") ||
-          42_000,
-      failover: normalize_websocket_failover_config(failover_attrs)
-    }
-  end
-
-  defp normalize_websocket_failover_config(attrs) when is_map(attrs) do
-    %ChainConfig.WebsocketFailover{
-      max_backfill_blocks:
-        Map.get(attrs, :max_backfill_blocks) || Map.get(attrs, "max_backfill_blocks") || 100,
-      backfill_timeout_ms:
-        Map.get(attrs, :backfill_timeout_ms) || Map.get(attrs, "backfill_timeout_ms") || 30_000
-    }
-  end
-
-  defp normalize_monitoring_config(attrs, block_time_ms) when is_map(attrs) do
-    Lasso.Config.ObservationConfig.monitoring(attrs, %ChainConfig.Monitoring{
-      probe_interval_ms:
-        Map.get(attrs, :probe_interval_ms) || Map.get(attrs, "probe_interval_ms") ||
-          Lasso.Config.MonitoringDefaults.default_probe_interval_ms(block_time_ms),
-      chain_identity_interval_ms:
-        Lasso.Config.ObservationConfig.new_defaults(block_time_ms).chain_identity_interval_ms,
-      lag_alert_threshold_blocks:
-        Map.get(attrs, :lag_alert_threshold_blocks) ||
-          Map.get(attrs, "lag_alert_threshold_blocks") ||
-          Map.get(attrs, :lag_threshold_blocks) || Map.get(attrs, "lag_threshold_blocks") || 3
-    })
-  end
-
   defp normalize_provider_config(attrs, selection \\ nil)
-  defp normalize_provider_config(%Provider{} = provider, _selection), do: provider
+  defp normalize_provider_config(%Provider{} = provider, _selection), do: {:ok, provider}
 
-  defp normalize_provider_config(attrs, selection) when is_map(attrs) do
-    attrs = Lasso.Config.HistoryCompatibility.provider(attrs, selection)
+  defp normalize_provider_config(attrs, selection) do
+    data = Lasso.Config.HistoryCompatibility.provider(attrs, selection)
+    capabilities = Map.get(data, :capabilities, Map.get(data, "capabilities"))
 
-    sharing_mode =
-      case Map.get(attrs, :sharing_mode) || Map.get(attrs, "sharing_mode") do
-        :isolated -> :isolated
-        "isolated" -> :isolated
-        _ -> :auto
-      end
-
-    %Provider{
-      id: Map.get(attrs, :id) || Map.get(attrs, "id"),
-      name: Map.get(attrs, :name) || Map.get(attrs, "name"),
-      url: Map.get(attrs, :url) || Map.get(attrs, "url"),
-      ws_url: Map.get(attrs, :ws_url) || Map.get(attrs, "ws_url"),
-      priority: Map.get(attrs, :priority) || Map.get(attrs, "priority") || 100,
-      capabilities: Map.get(attrs, :capabilities) || Map.get(attrs, "capabilities"),
-      subscribe_new_heads:
-        Map.get(attrs, :subscribe_new_heads, Map.get(attrs, "subscribe_new_heads")),
-      request_budget:
-        Lasso.Core.Transport.UpstreamAdmission.normalize_budget(
-          Map.get(attrs, :request_budget, Map.get(attrs, "request_budget"))
-        ),
-      background_observations:
-        Map.get(attrs, :background_observations, Map.get(attrs, "background_observations")),
-      observation_overrides:
-        Map.get(attrs, :observation_overrides, Map.get(attrs, "observation_overrides")),
-      chain_identity_interval_ms:
-        Map.get(attrs, :chain_identity_interval_ms, Map.get(attrs, "chain_identity_interval_ms")),
-      block_poll_interval_ms:
-        Map.get(attrs, :block_poll_interval_ms, Map.get(attrs, "block_poll_interval_ms")),
-      sharing_mode: sharing_mode,
-      api_key: Map.get(attrs, :api_key) || Map.get(attrs, "api_key"),
-      credentials: Map.get(attrs, :credentials) || Map.get(attrs, "credentials"),
-      headers: Map.get(attrs, :headers) || Map.get(attrs, "headers"),
-      auth_headers: Map.get(attrs, :auth_headers) || Map.get(attrs, "auth_headers"),
-      __mock__: Map.get(attrs, :__mock__)
-    }
+    {:ok,
+     data |> Document.stringify() |> Map.put("capabilities", capabilities) |> Document.provider()}
+  rescue
+    error in RuntimeError -> {:error, {:invalid_provider_config, Exception.message(error)}}
+  catch
+    {:invalid_profile_config, _, _} = reason -> {:error, reason}
   end
 
   defp start_profile_chain_supervisors(profile_id) do

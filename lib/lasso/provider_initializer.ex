@@ -11,7 +11,7 @@ defmodule Lasso.ProviderInitializer do
   use GenServer
   require Logger
 
-  alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Config.ConfigStore
   alias Lasso.Config.ProfileValidator
   alias Lasso.Providers.{Catalog, InstanceSupervisor, ProbeCoordinator}
 
@@ -54,9 +54,8 @@ defmodule Lasso.ProviderInitializer do
   end
 
   defp do_initialize do
-    with {:ok, profile_slugs} <- load_profiles(),
+    with {:ok, _profile_slugs} <- load_profiles(),
          :ok <- validate_public_profile(),
-         :ok <- validate_provider_urls(profile_slugs),
          :ok <- build_catalog(),
          :ok <- start_shared_infrastructure() do
       start_all_chains()
@@ -87,20 +86,6 @@ defmodule Lasso.ProviderInitializer do
         Logger.error("The 'public' profile must be configured at startup")
         Logger.error("Ensure config/profiles/public.yml exists and is valid")
         {:error, {:public_profile_missing, message}}
-    end
-  end
-
-  defp validate_provider_urls(profile_slugs) do
-    profile_slugs
-    |> Enum.flat_map(&collect_profile_validation_errors/1)
-    |> case do
-      [] ->
-        Logger.info("Startup validation passed: all provider URLs resolved")
-        :ok
-
-      errors ->
-        log_validation_errors(errors)
-        {:error, {:unresolved_env_vars, length(errors)}}
     end
   end
 
@@ -238,15 +223,7 @@ defmodule Lasso.ProviderInitializer do
   end
 
   defp start_profile_chain(profile, chain_name, chain_config) do
-    case ChainConfig.validate_chain_config(chain_config) do
-      :ok ->
-        :ok
-
-      {:error, reason} ->
-        Logger.warning(
-          "Chain #{chain_name} validation failed for profile #{profile}: #{inspect(reason)}"
-        )
-    end
+    ConfigStore.log_chain_warning(profile, chain_name)
 
     result = Lasso.ProfileChainSupervisor.start_profile_chain(profile, chain_name, chain_config)
 
@@ -261,43 +238,5 @@ defmodule Lasso.ProviderInitializer do
     end
 
     result
-  end
-
-  defp collect_profile_validation_errors(profile) do
-    case ConfigStore.get_profile_chains(profile) do
-      {:ok, chains} ->
-        Enum.flat_map(chains, fn {chain_name, chain_config} ->
-          case ChainConfig.validate_no_unresolved_placeholders(chain_config) do
-            :ok -> []
-            {:error, {:unresolved_env_vars, providers}} -> [{profile, chain_name, providers}]
-          end
-        end)
-
-      _ ->
-        []
-    end
-  end
-
-  defp log_validation_errors(errors) do
-    Logger.error("""
-    STARTUP FAILURE: Unresolved environment variables in provider configuration
-
-    #{format_validation_errors(errors)}
-
-    Please ensure all required environment variables are set in your .env file or system environment.
-    """)
-  end
-
-  defp format_validation_errors(errors) do
-    Enum.map_join(errors, "\n\n", fn {profile, chain, providers} ->
-      "Profile '#{profile}', Chain '#{chain}':\n#{format_provider_issues(providers)}"
-    end)
-  end
-
-  defp format_provider_issues(providers) do
-    Enum.map_join(providers, "\n", fn {provider_id, issues} ->
-      issue_list = Enum.map_join(issues, "\n", fn {type, url} -> "    - #{type}: #{url}" end)
-      "  Provider '#{provider_id}':\n#{issue_list}"
-    end)
   end
 end

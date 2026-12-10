@@ -128,9 +128,33 @@ defmodule Lasso.Providers.Catalog.Owner do
 
     try do
       generation = ConfigStore.route_generation()
-      :ok = Catalog.populate(new_table, generation)
+
+      fleet =
+        ConfigStore.published_fleet() || %Lasso.Fleet{rows: %{}, budgets: %{}, head_scopes: %{}}
+
+      :ok = Catalog.populate(new_table, generation, fleet)
+
+      for %{reason: :instance_identity_collision} = warning <- fleet.warnings do
+        Logger.error("Provider instance identity collision; keeping existing catalog entry",
+          instance_id: warning.instance_id,
+          profile: warning.profile,
+          chain_id: warning.chain,
+          provider_id: warning.provider
+        )
+
+        :telemetry.execute(
+          [:lasso, :provider_catalog, :identity_collision],
+          %{count: 1},
+          %{
+            instance_id: warning.instance_id,
+            chain_id: warning.chain,
+            provider_id: warning.provider
+          }
+        )
+      end
+
       publication_barrier(:after_catalog_populate, generation)
-      continue_rebuild(new_table, generation)
+      continue_rebuild(new_table, generation, fleet.head_scopes)
     catch
       kind, reason ->
         stacktrace = __STACKTRACE__
@@ -140,13 +164,12 @@ defmodule Lasso.Providers.Catalog.Owner do
     end
   end
 
-  defp continue_rebuild(new_table, generation) do
+  defp continue_rebuild(new_table, generation, heads) do
     if ConfigStore.route_generation() == generation do
       routes = Catalog.routing_control_routes(new_table)
       # Finish all candidate derivation before changing shared control rows.
       plans = Catalog.routing_plans(new_table)
       aggregates = RequestAggregate.prepare(generation, plans, Catalog.snapshot())
-      heads = Catalog.head_scopes_by_instance(plans)
 
       snapshot = %{
         table: new_table,
