@@ -2,7 +2,7 @@ defmodule Lasso.RPC.ProviderKnowledge.BracketRetentionTest do
   use ExUnit.Case, async: true
 
   alias Lasso.RPC.ProviderKnowledge.Evidence
-  alias Lasso.RPC.ProviderKnowledge.Learners.{HistoricalDepth, SpanBracket}
+  alias Lasso.RPC.ProviderKnowledge.Learners.SpanBracket
 
   test "merge grouping retains the span recovery across a shallow flood" do
     now = System.system_time(:millisecond) - 1_000
@@ -22,25 +22,20 @@ defmodule Lasso.RPC.ProviderKnowledge.BracketRetentionTest do
     assert [%{value: 101}] = SpanBracket.hints(still_failing, query)
   end
 
-  test "a merge after overflow follows the historical newest window" do
+  test "a merge after overflow follows the span newest window" do
     now = System.system_time(:millisecond) - 1_000
-    query = {:historical_depth, :state}
+    query = {:span_limit, :logs}
 
-    initial = [
-      {1, :success, 200, {200, 200}},
-      {2, :failure, 150, {150, 150}},
-      {3, :failure, 150, {150, 150}}
-    ]
-
-    shallow = for age <- 1..126, do: {age + 3, :success, age, {age, age}}
-    window = historical(now, initial ++ shallow)
-    covering = historical(now, [{130, :success, 126, {1, 126}}])
+    initial = [{1, :success, 200}, {2, :failure, 150}, {3, :failure, 150}]
+    shallow = for at <- 4..129, do: {at, :success, 130 - at}
+    window = span(now, initial ++ shallow)
+    covering = span(now, [{130, :success, 126}])
 
     # Main's newest window drops the early success, then one of the two
-    # failures when the covering success is merged.
-    assert [%{value: 150}] = HistoricalDepth.hints(window, query)
-    assert HistoricalDepth.hints(HistoricalDepth.merge(window, covering), query) == []
-    assert HistoricalDepth.hints(HistoricalDepth.merge(covering, window), query) == []
+    # failures when the later success is merged.
+    assert [%{value: 150}] = SpanBracket.hints(window, query)
+    assert SpanBracket.hints(SpanBracket.merge(window, covering), query) == []
+    assert SpanBracket.hints(SpanBracket.merge(covering, window), query) == []
   end
 
   defp span(now, rows) do
@@ -56,23 +51,6 @@ defmodule Lasso.RPC.ProviderKnowledge.BracketRetentionTest do
         })
 
       SpanBracket.observe(state, evidence)
-    end)
-  end
-
-  defp historical(now, rows) do
-    initial = HistoricalDepth.init({"provider", :client_state, :state})
-
-    Enum.reduce(rows, initial, fn {at, result, age, height}, state ->
-      evidence =
-        observation(now, at, result, %{
-          method: "eth_getBalance",
-          historical_resource: :state,
-          historical_age: age,
-          historical_height: height,
-          constraint_kind: :archival
-        })
-
-      HistoricalDepth.observe(state, evidence)
     end)
   end
 

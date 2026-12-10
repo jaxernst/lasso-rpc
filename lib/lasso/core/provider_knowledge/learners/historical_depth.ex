@@ -96,7 +96,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   @impl true
   def decay(%__MODULE__{} = state, now_ms) do
     state = classify(state, now_ms)
-    if MapSet.size(Bracket.visible(state.bracket)) == 0, do: :expired, else: state
+    if MapSet.size(state.bracket.observations) == 0, do: :expired, else: state
   end
 
   @impl true
@@ -130,7 +130,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     hints = hints(state, {:historical_depth, resource})
 
     recovery =
-      for {at, :success, age, _request, height} <- Bracket.visible(state.bracket),
+      for {at, :success, age, _request, height} <- state.bracket.observations,
           do: {at, age, height}
 
     fingerprint =
@@ -195,16 +195,12 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   def unavailable?(_, _, _), do: false
 
   @impl true
-  def encoded_size_upper_bound(state),
-    do: :erlang.external_size({@version, checkpoint(state)}, compressed: 6)
-
+  def encoded_size_upper_bound(state), do: :erlang.external_size({@version, state}, compressed: 6)
   @impl true
   def encode(%__MODULE__{} = state) do
-    payload = :erlang.term_to_binary({@version, checkpoint(state)}, compressed: 6)
+    payload = :erlang.term_to_binary({@version, state}, compressed: 6)
     if byte_size(payload) <= @max_state_bytes, do: {:ok, payload}, else: {:error, :too_large}
   end
-
-  defp checkpoint(state), do: %{state | bracket: Bracket.checkpoint(state.bracket)}
 
   @impl true
   def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
@@ -212,7 +208,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
       {@version, %__MODULE__{} = state} ->
         state = struct(__MODULE__, Map.from_struct(state))
         state = update_in(state.bracket.observations, &MapSet.new(&1, fn row -> row end))
-        state = %{state | bracket: state.bracket |> Bracket.checkpoint() |> Bracket.normalize()}
+        state = %{state | bracket: Bracket.normalize(state.bracket)}
 
         if valid_state?(state),
           do: {:ok, classify(state, System.system_time(:millisecond))},
@@ -241,7 +237,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   end
 
   defp classify_failures(state, bracket, now_ms) do
-    {failures, successes} = Enum.split_with(Bracket.visible(bracket), &(elem(&1, 1) == :failure))
+    {failures, successes} = Enum.split_with(bracket.observations, &(elem(&1, 1) == :failure))
     fresh = Enum.filter(failures, &(now_ms - elem(&1, 0) < @freshness_ms))
 
     age_failures =

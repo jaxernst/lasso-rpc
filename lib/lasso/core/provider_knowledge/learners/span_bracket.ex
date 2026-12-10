@@ -9,9 +9,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   @ttl_ms 86_400_000
   @freshness_ms :timer.minutes(30)
   @max_state_bytes 16_384
+  @frontier_cap 128
 
   @enforce_keys [:key, :epoch, :bracket]
-  defstruct @enforce_keys ++ [:observed_at_ms]
+  defstruct @enforce_keys ++ [:observed_at_ms, :latest_span, extras: []]
 
   @type t :: %__MODULE__{}
 
@@ -49,18 +50,21 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
             state
 
           kind ->
-            %{
-              state
-              | bracket:
-                  Bracket.observe(
-                    state.bracket,
-                    kind,
-                    evidence.shape_value,
-                    evidence.observed_at_ms,
-                    observation_id(evidence)
-                  ),
-                observed_at_ms: max_optional(state.observed_at_ms, evidence.observed_at_ms)
-            }
+            at = evidence.observed_at_ms
+            value = evidence.shape_value
+            id = observation_id(evidence)
+            {bracket, outside} = Bracket.observe_window(state.bracket, kind, value, at, id, nil)
+            row = {at, kind, value, id, nil}
+
+            latest =
+              if outside == row or MapSet.member?(state.bracket.observations, row),
+                do: state.latest_span,
+                else: latest_span(row, state.latest_span)
+
+            state
+            |> retain_on_observe(bracket, row, outside)
+            |> Map.put(:latest_span, latest)
+            |> Map.put(:observed_at_ms, max_optional(state.observed_at_ms, at))
         end
     end
   end
@@ -68,7 +72,18 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   @impl true
   def decay(%__MODULE__{} = state, now_ms) do
     bracket = Bracket.decay(state.bracket, now_ms)
-    if MapSet.size(bracket.observations) == 0, do: :expired, else: %{state | bracket: bracket}
+
+    if MapSet.size(bracket.observations) == 0 do
+      :expired
+    else
+      extras =
+        if state.extras,
+          do:
+            Enum.filter(state.extras, &(elem(&1, 0) > now_ms - @ttl_ms and elem(&1, 0) <= now_ms))
+
+      latest = if bracket == state.bracket, do: state.latest_span, else: latest_span(bracket)
+      %{state | bracket: bracket, extras: extras, latest_span: latest}
+    end
   end
 
   @impl true
@@ -86,25 +101,34 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
       do: right
 
   def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+    raw = Bracket.merge(left.bracket, right.bracket)
+
+    extras =
+      if left.extras && right.extras,
+        do: frontier_extras(raw, Enum.concat(visible(left), visible(right)))
+
     %{
       left
-      | bracket: Bracket.merge(left.bracket, right.bracket),
+      | bracket: raw,
+        extras: extras,
+        latest_span: latest_span(raw),
         observed_at_ms: max_optional(left.observed_at_ms, right.observed_at_ms)
     }
   end
 
   @impl true
   def hints(%__MODULE__{key: {_subject, _partition, :logs}} = state, {:span_limit, :logs}) do
-    if Bracket.has_failure?(state.bracket), do: span_hints(state), else: []
+    if Enum.any?(visible(state), &(elem(&1, 1) == :failure)), do: span_hints(state), else: []
   end
 
   def hints(_, _), do: []
 
   defp span_hints(state) do
     now_ms = System.system_time(:millisecond)
-    fresh = Bracket.decay(state.bracket, now_ms)
 
-    if witness = supported_failure(fresh, now_ms) do
+    fresh = %{state.bracket | observations: visible(state)} |> Bracket.decay(now_ms)
+
+    if witness = supported_failure(fresh.observations, now_ms) do
       [
         %{
           kind: :span_limit,
@@ -113,7 +137,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
           support: %{
             largest_success: Bracket.bounds(fresh).largest_success,
             smallest_failure: witness.value,
-            observations: MapSet.size(Bracket.visible(fresh))
+            observations: MapSet.size(fresh.observations)
           },
           learner: __MODULE__,
           version: @version,
@@ -130,7 +154,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   def publication(%__MODULE__{} = state) do
     hints = hints(state, {:span_limit, :logs})
 
-    {{Enum.sort(Bracket.visible(state.bracket)),
+    {{Enum.sort(visible(state)),
       Enum.map(hints, &Map.take(&1, [:value, :observed_at_ms, :expires_at_ms]))},
      if(hints != [], do: :timer.minutes(15))}
   end
@@ -146,7 +170,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
     if byte_size(payload) <= @max_state_bytes, do: {:ok, payload}, else: {:error, :too_large}
   end
 
-  defp checkpoint(state), do: %{state | bracket: Bracket.checkpoint(state.bracket)}
+  defp checkpoint(state), do: Map.drop(state, [:extras, :latest_span])
 
   @impl true
   def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
@@ -188,7 +212,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
              at <= observed and is_integer(value) and value >= 0 and
                value <= 9_223_372_036_854_775_807 and is_nil(height)
            end) do
-      {:ok, %{state | bracket: normalized}}
+      state = struct(__MODULE__, Map.from_struct(state))
+      {:ok, %{state | bracket: normalized, extras: [], latest_span: latest_span(normalized)}}
     else
       _ -> {:error, :invalid}
     end
@@ -203,11 +228,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
 
   defp observation_kind(_), do: :skip
 
-  defp supported_failure(bracket, now_ms) do
-    successes = Enum.filter(Bracket.visible(bracket), &(elem(&1, 1) == :success))
+  defp supported_failure(rows, now_ms) do
+    successes = Enum.filter(rows, &(elem(&1, 1) == :success))
 
     failures =
-      Enum.filter(Bracket.visible(bracket), fn
+      Enum.filter(rows, fn
         {at, :failure, span, <<"request:", _hash::binary-size(43)>>, _} ->
           now_ms - at < @freshness_ms and
             not Enum.any?(successes, fn {s_at, _, s_span, _, _} ->
@@ -238,6 +263,79 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
       %{value: value, earliest_at_ms: List.last(times), latest_at_ms: hd(times)}
     end
   end
+
+  defp visible(%{bracket: %{observations: rows}, extras: extras}) when extras in [nil, []],
+    do: rows
+
+  defp visible(%{bracket: %{observations: rows}, extras: extras}), do: Enum.into(extras, rows)
+
+  defp retain_on_observe(%{extras: nil} = state, raw, _row, _outside), do: %{state | bracket: raw}
+  defp retain_on_observe(%{extras: []} = state, raw, _row, nil), do: %{state | bracket: raw}
+
+  defp retain_on_observe(
+         state,
+         raw,
+         {at, :success, value, _, _} = row,
+         {_, :success, old_value, _, _} = outside
+       )
+       when row > outside and value >= old_value do
+    case {state.extras, state.latest_span} do
+      {[], _} ->
+        %{state | bracket: raw}
+
+      {extras, {previous_at, :success, previous_value}}
+      when at > previous_at and value >= previous_value ->
+        # The unique latest success belonged to the frontier; replacing it cannot grow that frontier.
+        extras =
+          Enum.reject(extras, fn
+            {_, :success, old, _, _} -> old <= value
+            _ -> false
+          end)
+
+        %{state | bracket: raw, extras: extras}
+
+      _ ->
+        rebuild_extras(state, raw, outside)
+    end
+  end
+
+  defp retain_on_observe(state, raw, _row, outside), do: rebuild_extras(state, raw, outside)
+
+  defp rebuild_extras(state, raw, outside) do
+    previous = if outside, do: [outside | state.extras], else: state.extras
+    %{state | bracket: raw, extras: frontier_extras(raw, Enum.into(previous, raw.observations))}
+  end
+
+  defp frontier_extras(raw, candidates) do
+    ordered = Enum.sort(candidates, :desc)
+
+    {frontier, _, _} =
+      Enum.reduce(ordered, {[], nil, %{}}, fn
+        {_, :success, value, _, _} = row, {keep, best, failures} ->
+          if is_nil(best) or value > best,
+            do: {[row | keep], value, failures},
+            else: {keep, best, failures}
+
+        {_, :failure, value, nonce, _} = row, {keep, best, failures} ->
+          ids = Map.get(failures, value, [])
+
+          if length(ids) < 2 and nonce not in ids,
+            do: {[row | keep], best, Map.put(failures, value, [nonce | ids])},
+            else: {keep, best, failures}
+      end)
+
+    if length(frontier) <= @frontier_cap,
+      do: Enum.reject(frontier, &MapSet.member?(raw.observations, &1))
+  end
+
+  defp latest_span(%{observations: rows}), do: Enum.reduce(rows, nil, &latest_span/2)
+  defp latest_span({at, kind, value, _, _}, nil), do: {at, kind, value}
+
+  defp latest_span({at, kind, value, _, _}, {previous, _, _}) when at > previous,
+    do: {at, kind, value}
+
+  defp latest_span({at, _, _, _, _}, {at, _, _}), do: {at, :tie, nil}
+  defp latest_span(_, current), do: current
 
   defp observation_id(evidence) do
     hash = :crypto.hash(:sha256, evidence.request_nonce) |> Base.url_encode64(padding: false)
