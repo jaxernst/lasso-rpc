@@ -99,6 +99,40 @@ defmodule Lasso.Harness.WebSocketMethodTimeoutTest do
     end)
   end
 
+  test "a dashboard crash leaves HTTP and an in-flight WebSocket read available" do
+    journey(fn tenant, fleet ->
+      token = make_ref()
+      Fleet.script(fleet, @long_method, [{:hold, token}])
+      Fleet.script(fleet, @short_method, [], {:answer, "0x10"})
+      wire = ws_wire(tenant)
+
+      try do
+        Rpc.send!(wire, @long_method, ["0x" <> String.duplicate("ab", 32)], 1)
+        assert held(fleet) == token
+
+        store = Process.whereis(LassoWeb.Dashboard.MetricsStore)
+        monitor = Process.monitor(store)
+        Process.exit(store, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^store, :killed}, 5_000
+
+        Settle.await("dashboard metrics store restarted", fn ->
+          case Process.whereis(LassoWeb.Dashboard.MetricsStore) do
+            pid when is_pid(pid) and pid != store -> {:ok, pid}
+            _ -> :restarting
+          end
+        end)
+
+        assert %{status: 200, body: %{"result" => "0x10"}} =
+                 Rpc.call(tenant, @short_method, ["0x1", "latest"])
+
+        assert :ok = Fleet.release(fleet, token, {:answer, "0x7"})
+        assert %{"id" => 1, "result" => "0x7"} = frame(wire)
+      after
+        Rpc.close!(wire)
+      end
+    end)
+  end
+
   defp ingress(requests, tenant) do
     {_, _, request} =
       Settle.event(requests, fn meta ->

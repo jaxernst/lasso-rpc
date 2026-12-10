@@ -8,14 +8,14 @@ defmodule Lasso.Application do
   def start(_type, _args) do
     children = [
       Lasso.Supervisor,
+      LassoWeb.Endpoint,
+      # Stop the drainer before the endpoint, and keep dashboard restarts away from ingress.
+      {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000},
       LassoWeb.Dashboard.TrafficCounters,
       Lasso.VMMetricsCollector,
       {Registry, keys: :unique, name: Lasso.Dashboard.StreamRegistry},
       {DynamicSupervisor, name: Lasso.Dashboard.StreamSupervisor, strategy: :one_for_one},
-      LassoWeb.Dashboard.MetricsStore,
-      LassoWeb.Endpoint,
-      # Start after the endpoint so the drainer stops before it.
-      {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000}
+      LassoWeb.Dashboard.MetricsStore
     ]
 
     Supervisor.start_link(children, strategy: :rest_for_one)

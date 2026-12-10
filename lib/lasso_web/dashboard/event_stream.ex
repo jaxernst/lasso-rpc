@@ -147,11 +147,17 @@ defmodule LassoWeb.Dashboard.EventStream do
     {:via, Registry, {Lasso.Dashboard.StreamRegistry, {:stream, profile}}}
   end
 
+  defp lookup(profile) do
+    Registry.lookup(Lasso.Dashboard.StreamRegistry, {:stream, profile})
+  rescue
+    ArgumentError -> []
+  end
+
   @doc """
   Ensures an EventStream is running for the given profile.
   """
   def ensure_started(profile) do
-    case Registry.lookup(Lasso.Dashboard.StreamRegistry, {:stream, profile}) do
+    case lookup(profile) do
       [{pid, _}] ->
         {:ok, pid}
 
@@ -165,6 +171,8 @@ defmodule LassoWeb.Dashboard.EventStream do
           error -> error
         end
     end
+  catch
+    :exit, {:noproc, _call} -> {:error, :not_running}
   end
 
   @doc """
@@ -195,7 +203,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   Unsubscribe the calling process.
   """
   def unsubscribe(profile) do
-    case Registry.lookup(Lasso.Dashboard.StreamRegistry, {:stream, profile}) do
+    case lookup(profile) do
       [{pid, _}] -> GenServer.cast(pid, {:unsubscribe, self()})
       [] -> :ok
     end
@@ -205,7 +213,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   Get current metrics for a specific provider.
   """
   def get_provider_metrics(profile, provider_id) do
-    case Registry.lookup(Lasso.Dashboard.StreamRegistry, {:stream, profile}) do
+    case lookup(profile) do
       [{pid, _}] -> GenServer.call(pid, {:get_provider_metrics, provider_id})
       [] -> {:error, :not_running}
     end
@@ -215,7 +223,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   Get all provider metrics.
   """
   def get_all_provider_metrics(profile) do
-    case Registry.lookup(Lasso.Dashboard.StreamRegistry, {:stream, profile}) do
+    case lookup(profile) do
       [{pid, _}] -> GenServer.call(pid, :get_all_provider_metrics)
       [] -> {:error, :not_running}
     end
