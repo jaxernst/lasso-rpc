@@ -1,7 +1,7 @@
 defmodule Lasso.Test.Differential.Scenario do
   @moduledoc """
-  Seeded scenarios for the trace differential, sent through the public HTTP and WebSocket
-  endpoints.
+  Seeded scenarios for the trace differential, sent through the public HTTP, WebSocket
+  and embedded request APIs.
 
   One seed fixes everything: two to five fake upstreams, what each answers and when, the
   request's method kind and deadline, how the client sends it, the chain's head policy, and
@@ -23,6 +23,9 @@ defmodule Lasso.Test.Differential.Scenario do
   The method timeout a scenario sets is restored once the server has settled.
   """
 
+  import ExUnit.Assertions
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.Response.Capacity
   alias Lasso.Test.Differential.Recorder
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
@@ -164,14 +167,19 @@ defmodule Lasso.Test.Differential.Scenario do
         Fleet.script(fleet, "eth_getTransactionByHash", [], upstream.lookup)
       end
 
+      ws_providers =
+        if scenario.client == :pinned_failover,
+          do: %{},
+          else: Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}})
+
       tenant =
         Tenant.open!(fleets,
-          providers: Map.new(fleets, &{&1.name, %{"ws_url" => &1.ws_url}}),
+          providers: ws_providers,
           chain: %{"head_policy" => scenario.head_policy}
         )
 
       try do
-        Enum.each(fleets, &Tenant.connected!(tenant, &1))
+        if map_size(ws_providers) > 0, do: Enum.each(fleets, &Tenant.connected!(tenant, &1))
         told_head(scenario, tenant, fleets)
 
         with_environment(scenario, method, tenant, fn ->
@@ -196,6 +204,32 @@ defmodule Lasso.Test.Differential.Scenario do
   end
 
   defp told_head(_scenario, _tenant, _fleets), do: :ok
+
+  defp send_request(
+         %{client: :pinned_failover, timeout_ms: timeout},
+         tenant,
+         first,
+         {method, params}
+       ) do
+    opts = %RequestOptions{
+      profile: tenant.profile,
+      strategy: :priority,
+      transport: :http,
+      provider_override: first.name,
+      failover_on_override: true,
+      timeout_ms: timeout
+    }
+
+    Recorder.client(1, :embedded, method, params, :embedded)
+
+    assert {:ok, response, _ctx} =
+             RequestPipeline.execute_via_channels(31_337, method, params, opts)
+
+    Capacity.release(response, :consumed)
+    result = Jason.decode!(response.raw_bytes)
+    Recorder.received(1, result)
+    assert %{"result" => "0x33"} = result
+  end
 
   defp send_request(%{client: :http}, tenant, _first, {method, params}),
     do: Rpc.call(Tenant.credentials(tenant), method, params)

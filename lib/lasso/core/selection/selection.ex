@@ -174,7 +174,6 @@ defmodule Lasso.RPC.Selection do
         select_channels_from_plan(snapshot, plan, method, opts)
 
       {:unavailable, _} ->
-        ReplayProbe.note({:path, :eager})
         []
     end
   end
@@ -184,25 +183,62 @@ defmodule Lasso.RPC.Selection do
           [Channel.t()] | CandidateCursor.t() | {:unavailable, map()}
   def select_channel_candidates(profile, chain_id, method, opts)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_binary(method) do
+    case capture_selection_snapshot(profile, chain_id, method, opts) do
+      {:ok, _, _} = capture ->
+        case Keyword.get(opts, :strategy, :load_balanced) do
+          strategy when strategy in [:priority, :load_balanced] ->
+            {:ok, snapshot, plan} = capture
+            CandidateCursor.new(snapshot, plan, method, opts)
+
+          _strategy ->
+            select_channel_candidates_from_phase(
+              capture,
+              method,
+              opts,
+              capture_phase(capture, method, opts)
+            )
+        end
+
+      {:unavailable, _} = failure ->
+        failure
+    end
+  end
+
+  @doc false
+  @spec select_channel_candidates_from_phase(tuple(), String.t(), keyword(), tuple()) ::
+          [Channel.t()] | CandidateCursor.t()
+  def select_channel_candidates_from_phase(
+        {:ok, snapshot, plan} = capture,
+        method,
+        opts,
+        {transport, workload_key, filters, head_snapshot} = phase
+      ) do
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     strategy_mod = StrategyRegistry.resolve(strategy)
 
     case {strategy, strategy_mod} do
       {strategy, _module} when strategy in [:priority, :load_balanced] ->
-        case capture_selection_snapshot(profile, chain_id, method, opts) do
-          {:ok, snapshot, plan} -> CandidateCursor.new(snapshot, plan, method, opts)
-          {:unavailable, _} = failure -> failure
-        end
+        CandidateCursor.new(snapshot, plan, method, opts, transport, filters, head_snapshot)
 
       {strategy, module}
       when {strategy, module} in [
              {:fastest, Lasso.RPC.Strategies.Fastest},
              {:balanced_fast, Lasso.RPC.Strategies.BalancedFast}
            ] ->
-        select_ranked_channel_candidates(profile, chain_id, method, opts, strategy_mod)
+        ranked_cursor(
+          snapshot,
+          plan,
+          method,
+          Keyword.put(opts, :head_suitability, filters.head_suitability),
+          strategy_mod,
+          workload_key,
+          filters,
+          head_snapshot
+        )
 
       _custom_or_unknown ->
-        select_channels(profile, chain_id, method, opts)
+        ReplayProbe.note({:path, :eager})
+        select_channels_from_phase(capture, method, opts, phase)
     end
   end
 
@@ -228,7 +264,6 @@ defmodule Lasso.RPC.Selection do
         opts,
         {transport, workload_key, filters, _head_snapshot}
       ) do
-    ReplayProbe.note({:path, :eager})
     strategy = Keyword.get(opts, :strategy, :load_balanced)
     limit = Keyword.get(opts, :limit, 1000)
     provider_candidates = candidates_from_inputs(plan, filters, :captured_gates)
@@ -272,28 +307,6 @@ defmodule Lasso.RPC.Selection do
     if selection_snapshot_current?(snapshot, provider_candidates),
       do: Enum.take(final_channels, limit),
       else: []
-  end
-
-  defp select_ranked_channel_candidates(profile, chain_id, method, opts, strategy_mod) do
-    case capture_selection_snapshot(profile, chain_id, method, opts) do
-      {:ok, snapshot, plan} ->
-        {_transport, workload_key, filters, head_snapshot} = routing_inputs(plan, method, opts)
-        opts = Keyword.put(opts, :head_suitability, filters.head_suitability)
-
-        ranked_cursor(
-          snapshot,
-          plan,
-          method,
-          opts,
-          strategy_mod,
-          workload_key,
-          filters,
-          head_snapshot
-        )
-
-      {:unavailable, _} = failure ->
-        failure
-    end
   end
 
   defp routing_inputs(plan, method, opts) do

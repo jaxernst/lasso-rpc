@@ -858,25 +858,30 @@ defmodule Lasso.RPC.TransportRegistry do
 
   defp bind_request_budget(channel, _provider), do: channel.raw_channel
 
-  defp template_provider_config(config) do
-    keys = [
-      :name,
-      :id,
-      :url,
-      :http_url,
-      :ws_url,
-      :api_key,
-      :headers,
-      :auth_headers,
-      :identity_config
-    ]
+  @template_provider_keys [
+    :name,
+    :id,
+    :url,
+    :http_url,
+    :ws_url,
+    :api_key,
+    :headers,
+    :auth_headers,
+    :identity_config
+  ]
+  @template_provider_keys @template_provider_keys ++
+                            Enum.map(@template_provider_keys, &Atom.to_string/1)
 
-    Map.take(config, keys ++ Enum.map(keys, &Atom.to_string/1))
-  end
+  defp template_provider_config(config), do: Map.take(config, @template_provider_keys)
 
   @doc "Returns the configured learning identity for a route without opening its channel."
   @spec learning_subject_for(binary(), pos_integer(), :http | :ws, map()) ::
           Lasso.RPC.Learning.Subject.t() | nil
+  def learning_subject_for(profile, chain_id, transport, %{
+        learning_subjects: {profile, chain_id, subjects}
+      }),
+      do: Map.get(subjects, transport)
+
   def learning_subject_for(profile, chain_id, transport, config) do
     scope = if sharing_mode(config) == :isolated, do: {:profile, profile}, else: :curated
 

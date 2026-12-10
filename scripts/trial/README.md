@@ -65,6 +65,8 @@ Set `TRIAL_LEARNING_OFF=1` to apply the same switches to `lasso-learned` while k
 
 Lasso gets one profile, `trial`, with the chain, its three upstreams and its block time, and nothing else. It also gets a minimal `public` profile that points at a closed local port, because Lasso requires one. Each run's generated profiles are in `results/.../<candidate>/lasso-data/config/profiles/`. Lasso starts fresh for every run.
 
+P1 runs only Lasso candidates. It uses the release RPC command to call the embedded API and includes that command’s overhead in client latency.
+
 ## Measure this against what you use today
 
 The `endpoint` candidate puts any JSON-RPC endpoint you run through the same scenarios. Its mock upstreams always listen on the same ports:
@@ -110,6 +112,7 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | S10 | 13 chains, 3 upstreams each at 20, 60, 120 ms | none for 10 minutes |
 | S11 | 20, 60, 120 ms; at 60 s up1 starts taking 2 s per answer | reads |
 | S12 | up1 20 ms but holds every tenth read it receives and never answers it; up2 60 ms; up3 120 ms | reads |
+| P1 | up1 refuses balance reads; up2 60 ms, up3 120 ms | balance reads pinned to up1 with failover, through the embedded request API |
 | L1 | up1 20 ms and up2 60 ms keep state for the last 128 blocks and answer older state reads with `missing trie node`; up3 120 ms keeps all state | reads, with 30% of balance and call reads at the block 1,000 below the head |
 | L2 | up1 20 ms answers every `eth_getBalance` at `latest` with `-32000 upstream could not serve this request`; up2 60 ms; up3 120 ms | reads |
 | L3 | up1 20 ms returns retryable JSON-RPC `-32000` on a seeded 25% share of tagged reads; up2 60 ms; up3 120 ms | reads |

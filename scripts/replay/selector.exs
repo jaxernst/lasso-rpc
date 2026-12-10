@@ -107,7 +107,7 @@ defmodule SelectorReplay do
     if Enum.any?(failures, &(&1 > 0)), do: System.halt(1)
   end
 
-  defp analyze(%{version: 1, strategy: strategy, method: method, events: events}, selector, stats) do
+  defp analyze(%{version: 1, method: method, events: events}, selector, stats) do
     stats = bump(stats, :requests)
 
     cond do
@@ -120,7 +120,7 @@ defmodule SelectorReplay do
         result = %{
           states: %{},
           ranks: [],
-          phases: [],
+          phases: %{},
           popped: false,
           unknown: false,
           baseline_mismatch: false
@@ -135,15 +135,15 @@ defmodule SelectorReplay do
 
         stats =
           stats
-          |> maybe_bump(:first, Enum.any?(result.phases, & &1.first))
-          |> maybe_bump(:order, Enum.any?(result.phases, & &1.order))
+          |> maybe_bump(:first, changed?(Map.values(result.phases), :first))
+          |> maybe_bump(:order, changed?(Map.values(result.phases), :order))
           |> maybe_bump(:popped, result.popped)
           |> maybe_bump(:unknown, result.unknown)
           |> maybe_bump(:baseline_mismatch, result.baseline_mismatch)
-          |> breakdown(:strategy, strategy, result.phases)
-          |> breakdown(:family, context.family, result.phases)
+          |> breakdown(:family, context.family, Map.values(result.phases))
 
         result.phases
+        |> Map.values()
         |> Enum.group_by(& &1.block_age)
         |> Enum.reduce(stats, fn {age, phases}, acc ->
           breakdown(acc, :block_age, age, phases)
@@ -172,7 +172,9 @@ defmodule SelectorReplay do
     changed = %{
       first: List.first(old) != List.first(new),
       order: old != new,
-      block_age: phase.block_age
+      block_age: phase.block_age,
+      popped: false,
+      unknown: false
     }
 
     mismatch = result.baseline_mismatch or baseline != old or deferred != phase.deferred
@@ -185,21 +187,17 @@ defmodule SelectorReplay do
          cursor(phase, new, new_deferred, context.method)}
       )
 
-    stats =
-      stats
-      |> maybe_bump({:pair, label(List.first(old)), label(List.first(new))}, changed.first)
-
     {%{
        result
        | states: states,
          ranks: [],
-         phases: [changed | result.phases],
+         phases: Map.put(result.phases, phase.phase, changed),
          baseline_mismatch: mismatch
      }, stats}
   end
 
   defp step(
-         {:operation, name, _phase, from, to, args, inputs, expected},
+         {:operation, name, phase, from, to, args, inputs, expected},
          {result, stats},
          _selector,
          _context
@@ -214,15 +212,23 @@ defmodule SelectorReplay do
         operation(alternative, name, args, inputs, expected, :alternative)
       end
 
-    popped = match?({:ok, _}, expected) or expected in [:done, :stale, :unavailable]
+    reached? = match?({:ok, _}, expected) or expected in [:done, :stale, :unavailable]
+    popped = reached? and status == :changed
+    unknown = status == :unknown
     states = if to, do: Map.put(result.states, to, {baseline, alternative}), else: result.states
+
+    phases =
+      Map.update!(result.phases, phase, fn stats ->
+        %{stats | popped: stats.popped or popped, unknown: stats.unknown or unknown}
+      end)
 
     {%{
        result
        | states: states,
+         phases: phases,
          baseline_mismatch: result.baseline_mismatch or baseline_status != :same,
-         popped: result.popped or (popped and status == :changed),
-         unknown: result.unknown or status == :unknown
+         popped: result.popped or popped,
+         unknown: result.unknown or unknown
      }, stats}
   end
 
@@ -302,14 +308,17 @@ defmodule SelectorReplay do
   defp remaining_cursor(_result, prior), do: prior
 
   defp breakdown(stats, dimension, value, phases) do
-    stats
-    |> bump({dimension, value, :replayed})
-    |> maybe_bump({dimension, value, :first}, Enum.any?(phases, & &1.first))
-    |> maybe_bump({dimension, value, :order}, Enum.any?(phases, & &1.order))
+    Enum.reduce(
+      [:first, :order, :popped, :unknown],
+      bump(stats, {dimension, value, :replayed}),
+      fn key, acc ->
+        maybe_bump(acc, {dimension, value, key}, changed?(phases, key))
+      end
+    )
   end
 
-  defp label(nil), do: nil
-  defp label({id, transport, _instance}), do: {id, transport}
+  defp changed?(phases, key), do: Enum.any?(phases, &Map.fetch!(&1, key))
+
   defp bump(stats, key), do: Map.update(stats, key, 1, &(&1 + 1))
   defp maybe_bump(stats, key, true), do: bump(stats, key)
   defp maybe_bump(stats, _key, false), do: stats
@@ -334,8 +343,10 @@ defmodule SelectorReplay do
     Current-selector determinism mismatches: #{get(stats, :baseline_mismatch)}
     """)
 
-    for dimension <- [:strategy, :family, :block_age] do
-      IO.puts("#{dimension} | first choice changed | full order changed")
+    for dimension <- [:family, :block_age] do
+      IO.puts(
+        "#{dimension} | first choice changed | full order changed | reached prefix changed | unknown"
+      )
 
       stats
       |> Enum.flat_map(fn
@@ -345,23 +356,10 @@ defmodule SelectorReplay do
       |> Enum.sort()
       |> Enum.each(fn {value, total} ->
         IO.puts(
-          "#{value} | #{share(get(stats, {dimension, value, :first}), total)} | #{share(get(stats, {dimension, value, :order}), total)}"
+          "#{value} | #{share(get(stats, {dimension, value, :first}), total)} | #{share(get(stats, {dimension, value, :order}), total)} | #{share(get(stats, {dimension, value, :popped}), total)} | #{share(get(stats, {dimension, value, :unknown}), total)}"
         )
       end)
     end
-
-    IO.puts("Top changed first choices (per phase):")
-
-    stats
-    |> Enum.flat_map(fn
-      {{:pair, old, new}, count} -> [{-count, old, new}]
-      _ -> []
-    end)
-    |> Enum.sort()
-    |> Enum.take(20)
-    |> Enum.each(fn {count, old, new} ->
-      IO.puts("#{inspect(old)} -> #{inspect(new)}: #{-count}")
-    end)
   end
 end
 

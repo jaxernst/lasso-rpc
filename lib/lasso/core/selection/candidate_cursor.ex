@@ -45,6 +45,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defstruct @enforce_keys ++
               [
                 snapshot: nil,
+                pinned: [],
                 candidate_labels: [],
                 channel_lookup: :open,
                 deadline_us: nil,
@@ -91,13 +92,19 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   @spec new(Catalog.snapshot(), RoutingPlan.t(), String.t(), keyword()) :: t()
   def new(snapshot, %RoutingPlan{} = plan, method, opts) do
-    build(
-      plan,
-      method,
-      opts,
-      AttemptProjection.scope_state(plan.profile, plan.chain_id, plan.generation)
-    )
-    |> Map.put(:snapshot, snapshot)
+    transport = Keyword.get(opts, :transport, :both)
+    head_snapshot = head_snapshot(plan)
+
+    filters =
+      SelectionFilters.for_phase(plan, method, head_snapshot, opts,
+        protocol: transport,
+        exclude: Keyword.get(opts, :exclude, []),
+        include_half_open: Keyword.get(opts, :include_half_open, true),
+        requires_subscribe_new_heads: Keyword.get(opts, :requires_subscribe_new_heads, false),
+        workload_key: Workload.for_request(Keyword.get(opts, :request_origin, :client), method)
+      )
+
+    new(snapshot, plan, method, opts, transport, filters, head_snapshot)
   end
 
   @doc "Builds a cursor over ranked candidates."
@@ -167,19 +174,19 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     ReplayProbe.initialize(cursor, Keyword.get(opts, :strategy, :load_balanced), descriptors)
   end
 
-  defp build(plan, method, opts, learned_scope) do
-    transport = Keyword.get(opts, :transport, :both)
+  @doc false
+  @spec new(
+          Catalog.snapshot(),
+          RoutingPlan.t(),
+          String.t(),
+          keyword(),
+          atom(),
+          SelectionFilters.t(),
+          HeadSnapshot.t() | :unavailable
+        ) :: t()
+  def new(snapshot, %RoutingPlan{} = plan, method, opts, transport, filters, head_snapshot) do
     strategy = Keyword.get(opts, :strategy, :load_balanced)
-    head_snapshot = head_snapshot(plan)
-
-    filters =
-      SelectionFilters.for_phase(plan, method, head_snapshot, opts,
-        protocol: transport,
-        exclude: Keyword.get(opts, :exclude, []),
-        include_half_open: Keyword.get(opts, :include_half_open, true),
-        requires_subscribe_new_heads: Keyword.get(opts, :requires_subscribe_new_heads, false),
-        workload_key: Workload.for_request(Keyword.get(opts, :request_origin, :client), method)
-      )
+    learned_scope = AttemptProjection.scope_state(plan.profile, plan.chain_id, plan.generation)
 
     ranked =
       if MethodConstraints.disallowed?(method),
@@ -196,6 +203,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     limit = Keyword.get(opts, :limit, 1000)
 
     cursor = %__MODULE__{
+      snapshot: snapshot,
       plan: plan,
       method: method,
       filters: filters,
@@ -218,6 +226,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   @spec pending?(t()) :: boolean()
   def pending?(%__MODULE__{returned: returned, limit: limit}) when returned >= limit, do: false
+
+  def pending?(%__MODULE__{pinned: [_ | _]}), do: true
 
   def pending?(%__MODULE__{effect_context: %{steer_preview: [_ | _]}}), do: true
 
@@ -321,6 +331,14 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     end
   end
 
+  @doc "Tries these explicitly selected channels before the cursor's ranked peers."
+  @spec pin(t(), [Channel.t()]) :: t()
+  def pin(%__MODULE__{} = cursor, channels) do
+    ReplayProbe.operation :pin, cursor, [channels] do
+      %{cursor | pinned: channels}
+    end
+  end
+
   defp current?(cursor) do
     ReplayProbe.read :catalog_current do
       Catalog.snapshot() == cursor.snapshot
@@ -336,6 +354,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
             if(cursor.excluded_fallback && cursor.excluded_fallback.provider_id != provider_id,
               do: cursor.excluded_fallback
             ),
+          pinned: Enum.reject(cursor.pinned, &(&1.provider_id == provider_id)),
           effect_context: exclude_preview(cursor.effect_context, provider_id),
           descriptors:
             Enum.reject(cursor.descriptors, &(descriptor_provider_id(&1) == provider_id)),
@@ -350,6 +369,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     do: %{context | steer_preview: Enum.reject(channels, &(&1.provider_id == provider_id))}
 
   defp exclude_preview(context, _provider_id), do: context
+
+  defp scan(%__MODULE__{pinned: [channel | rest]} = cursor),
+    do: {:ok, channel, %{cursor | pinned: rest}}
 
   defp scan(%__MODULE__{effect_context: %{steer_preview: [channel | rest]} = context} = cursor),
     do: return(channel, %{cursor | effect_context: %{context | steer_preview: rest}})
@@ -523,7 +545,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       ReplayProbe.read {:learned_refusal, ReplayProbe.route(channel)} do
         provider &&
           Effects.method_refused?(
-            {provider, channel.transport},
+            provider,
+            channel,
             cursor.plan,
             cursor.method,
             cursor.effect_context

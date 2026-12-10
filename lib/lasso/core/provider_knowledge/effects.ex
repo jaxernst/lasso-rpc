@@ -86,45 +86,48 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
     historical_mode = mode(:historical_depth, plan.profile)
     head = Map.get(context, :head_suitability)
 
-    scopes =
-      if Enum.any?(@kinds, &(mode(&1, plan.profile) == :on)),
-        do: Enum.map(descriptors, &effect_scope(&1, plan, method, context)),
-        else: Enum.map(descriptors, fn _descriptor -> nil end)
+    method_refusal? = mode(:method_refusal, plan.profile) == :on
+    span_limit? = method == "eth_getLogs" and mode(:span_limit, plan.profile) == :on
 
-    predictions =
-      if historical_mode == :off,
-        do: Enum.map(descriptors, fn _descriptor -> nil end),
-        else: Enum.zip_with(descriptors, scopes, &historical_prediction(&1, &2, context))
+    historical? =
+      historical_mode == :on and not is_nil(Map.get(context, :historical_resource)) and
+        (is_integer(Map.get(context, :historical_age)) or
+           match?({_, _}, Map.get(context, :historical_height)))
 
-    learned =
-      learned_deferrals(
-        Enum.zip([descriptors, scopes, predictions]),
-        historical_mode,
-        plan,
-        method,
-        context
-      )
+    {predictions, learned} =
+      Enum.map(descriptors, fn descriptor ->
+        scope =
+          if method_refusal? or span_limit? or historical?,
+            do: effect_scope(descriptor, plan, method, context)
 
-    {classes, verdicts} =
-      if head do
-        descriptors
-        |> Enum.map(fn descriptor ->
-          {class, verdict, reason} = HeadSuitability.classify(head, Decision.route(descriptor))
-          {class, {verdict, reason}}
-        end)
-        |> Enum.unzip()
-      else
-        {Enum.map(descriptors, fn _descriptor -> 0 end), Enum.map(descriptors, fn _ -> nil end)}
-      end
+        hint = if historical?, do: historical_prediction(descriptor, scope, context)
+
+        {hint,
+         descriptor_deferral(
+           descriptor,
+           scope,
+           hint,
+           method,
+           context,
+           method_refusal?,
+           span_limit?
+         )}
+      end)
+      |> Enum.unzip()
+
+    rows =
+      Enum.zip_with(descriptors, learned, fn descriptor, deferral ->
+        {class, verdict, reason} = HeadSuitability.classify(head, Decision.route(descriptor))
+        {descriptor, class, deferral, {verdict, reason}}
+      end)
 
     history = Map.get(context, :history)
     hash? = match?({_resource, :hash}, history)
 
     entries =
-      [descriptors, classes, learned]
-      |> Enum.zip_with(fn [descriptor, class, learned?] ->
+      Enum.map(rows, fn {descriptor, class, deferral, _verdict} ->
         {descriptor, class,
-         is_map(learned?) or (hash? and defer_history_hash?(descriptor, history))}
+         is_map(deferral) or (hash? and defer_history_hash?(descriptor, history))}
       end)
 
     ReplayProbe.note({:rank, :precedence, ReplayProbe.rank_inputs(:precedence, [entries])})
@@ -142,7 +145,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
          [
            historical_decision(predictions, historical_mode, plan, method, context, order),
            quota_decision(plan, method, context, order),
-           head_decision(head, Enum.zip([descriptors, classes, learned, verdicts]), plan, order)
+           head_decision(head, rows, plan, order)
          ])
       |> Enum.reject(&is_nil/1)
       |> Enum.map(&Decision.capture/1)
@@ -155,20 +158,22 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
     Lasso.RPC.HistoryFrom.defer_hash?(Map.get(provider, :history_from, %{}), history)
   end
 
-  defp learned_deferrals(entries, historical_mode, plan, method, context) do
-    if Enum.any?(@kinds, &(mode(&1, plan.profile) == :on)) do
-      Enum.map(entries, fn {descriptor, scope, hint} ->
-        if historical_mode == :on and is_map(hint) do
-          deferral(descriptor, :historical_depth, context.historical_resource)
-        else
-          learned_deferral(descriptor, scope, plan, method, context, [
-            :method_refusal,
-            :span_limit
-          ])
-        end
-      end)
-    else
-      Enum.map(entries, fn _ -> nil end)
+  defp descriptor_deferral(descriptor, _scope, hint, _method, context, _refusal?, _span?)
+       when is_map(hint),
+       do: deferral(descriptor, :historical_depth, context.historical_resource)
+
+  defp descriptor_deferral(_descriptor, nil, _hint, _method, _context, _refusal?, _span?), do: nil
+
+  defp descriptor_deferral(descriptor, scope, _hint, method, context, refusal?, span?) do
+    cond do
+      refusal? and learned_method_refusal?(scope, method) ->
+        deferral(descriptor, :method_refusal, BoundedIdentifier.encode(method))
+
+      span? and span_limited?(scope, method, context) ->
+        deferral(descriptor, :span_limit, :logs)
+
+      true ->
+        nil
     end
   end
 
@@ -430,53 +435,35 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
 
   def shadow_proposals(_descriptors, _plan, _method, _context), do: []
 
-  defp learned_deferral(_descriptor, nil, _plan, _method, _context, _kinds), do: nil
-
-  defp learned_deferral(descriptor, scope, plan, method, context, kinds) do
-    cond do
-      :method_refusal in kinds and mode(:method_refusal, plan.profile) == :on and
-          learned_method_refusal?(scope, method) ->
-        deferral(descriptor, :method_refusal, BoundedIdentifier.encode(method))
-
-      :span_limit in kinds and mode(:span_limit, plan.profile) == :on and
-          span_limited?(scope, method, context) ->
-        deferral(descriptor, :span_limit, :logs)
-
-      :historical_depth in kinds and mode(:historical_depth, plan.profile) == :on and
-          historical_depth_limited?(scope, context) ->
-        deferral(descriptor, :historical_depth, context.historical_resource)
-
-      true ->
-        nil
-    end
-  end
-
   defp effect_scope(descriptor, plan, method, context) do
     {provider, transport} = route(descriptor)
 
-    case TransportRegistry.learning_subject_for(
-           plan.profile,
-           plan.chain_id,
-           transport,
-           provider.config
-         ) do
-      %{id: _id} = subject ->
-        ProviderKnowledge.capability_scope(
-          %{
-            learning_subject: subject,
-            profile: plan.profile,
-            chain_id: plan.chain_id,
-            history_from: Map.get(provider, :history_from, %{})
-          },
-          Map.get(provider.config, :capabilities),
-          method
-        )
-        |> Map.merge(%{method: method, partition: context.partition, allow_learned?: true})
+    subject =
+      TransportRegistry.learning_subject_for(
+        plan.profile,
+        plan.chain_id,
+        transport,
+        provider.config
+      )
 
-      _ ->
-        nil
-    end
+    effect_scope(provider, subject, plan, method, context)
   end
+
+  defp effect_scope(provider, %{id: _id} = subject, plan, method, context) do
+    ProviderKnowledge.capability_scope(
+      %{
+        learning_subject: subject,
+        profile: plan.profile,
+        chain_id: plan.chain_id,
+        history_from: Map.get(provider, :history_from, %{})
+      },
+      Map.get(provider.config, :capabilities),
+      method
+    )
+    |> Map.merge(%{method: method, partition: context.partition, allow_learned?: true})
+  end
+
+  defp effect_scope(_provider, nil, _plan, _method, _context), do: nil
 
   @doc "Method refusal evidence shared by cursor and materialized-list admission."
   @spec method_refusal(map(), String.t(), term()) :: map() | nil
@@ -494,13 +481,20 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   end
 
   @doc "Whether live method evidence excludes this route."
-  @spec method_refused?(term(), map(), String.t(), map()) :: boolean()
-  def method_refused?(descriptor, plan, method, context) do
-    scope = effect_scope(descriptor, plan, method, context)
-
-    scope != nil and mode(:method_refusal, plan.profile) == :on and
-      learned_method_refusal?(scope, method)
+  @spec method_refused?(map(), map(), map(), String.t(), map()) :: boolean()
+  def method_refused?(provider, channel, plan, method, context) do
+    mode(:method_refusal, plan.profile) == :on and
+      case dispatch_scope(provider, channel, plan, method, context) do
+        nil -> false
+        scope -> learned_method_refusal?(scope, method)
+      end
   end
+
+  defp dispatch_scope(%{id: id} = provider, %{provider_id: id} = channel, plan, method, context),
+    do: effect_scope(provider, channel.learning_subject, plan, method, context)
+
+  defp dispatch_scope(provider, channel, plan, method, context),
+    do: effect_scope({provider, channel.transport}, plan, method, context)
 
   defp learned_method_refusal?(scope, method) do
     case ProviderKnowledge.method_refusal(scope, method) do
@@ -521,26 +515,6 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   end
 
   defp span_limited?(_scope, _method, _context), do: false
-
-  defp historical_depth_limited?(
-         scope,
-         %{historical_resource: resource, historical_age: age} = context
-       )
-       when not is_nil(resource) do
-    case ProviderKnowledge.historical_depth(scope, resource) do
-      {:ok, %{source: source} = hint} when source in [:local, :imported] ->
-        HistoricalDepth.unavailable?(
-          hint,
-          age,
-          Map.get(context, :historical_height)
-        )
-
-      _ ->
-        false
-    end
-  end
-
-  defp historical_depth_limited?(_scope, _context), do: false
 
   defp route({:ranked, provider, transport}), do: {provider, transport}
   defp route({provider, transport}), do: {provider, transport}
