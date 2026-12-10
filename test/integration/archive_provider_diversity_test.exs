@@ -2,9 +2,9 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   use ExUnit.Case, async: false
 
   @moduletag :integration
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
 
   alias Lasso.RPC.{
     Channel,
@@ -12,7 +12,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     RequestAnalysis,
     RequestOptions,
     RequestPipeline,
-    Selection
+    Selection,
+    TransportRegistry
   }
 
   alias Lasso.RPC.RoutingEvidence.Workload
@@ -719,12 +720,13 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
           url: "http://#{id}.fixture.invalid",
           ws_url: if(:ws in transports, do: "ws://#{id}.fixture.invalid", else: nil),
           archival: archival,
+          background_observations: false,
           capabilities: %{}
         }
       end)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain, %{
+      ChainHelper.put_chain("public", chain, %{
         chain_id: chain,
         name: "Archive study",
         providers: providers
@@ -737,6 +739,15 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     for provider <- plan.providers do
       id = provider.instance_id
 
+      # The fixture supplies its own channels. Stop the socket and drain its
+      # registry events before a late connection can replace a controlled channel.
+      if :ws in provider.transports do
+        assert :ok =
+                 Supervisor.terminate_child(InstanceSupervisor.via_name(id), {:ws_connection, id})
+
+        assert :ok = TransportRegistry.close_channel_sync("public", chain, provider.id, :ws)
+      end
+
       :ets.insert(
         :lasso_instance_state,
         {{:health_probe, id}, %{status: :healthy, http_status: :healthy, consecutive_failures: 0}}
@@ -745,10 +756,6 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :connected}})
 
       for transport <- provider.transports do
-        start_supervised!(
-          Supervisor.child_spec({CircuitBreaker, {{id, transport}, %{}}}, id: {id, transport})
-        )
-
         CircuitBreaker.close({id, transport})
         assert CircuitBreaker.get_state({id, transport}).state == :closed
         Lasso.BlockSync.Registry.put_height(chain, id, 100_000_000, transport)
@@ -776,7 +783,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
 
     on_exit(fn ->
       Lasso.BlockSync.Registry.clear_chain(chain)
-      ConfigStore.unregister_chain_runtime("public", chain)
+      ChainHelper.remove_chain("public", chain)
       Catalog.build_from_config()
     end)
 

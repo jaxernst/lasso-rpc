@@ -125,7 +125,12 @@ defmodule Lasso.RPC.ProviderKnowledge do
     |> Enum.flat_map(fn {_key, rows} ->
       states = Map.new(rows, fn {source, _learner, _key, state} -> {source, state} end)
 
-      case HistoricalDepth.reconcile(states[:local], states[:imported], :retained) do
+      case HistoricalDepth.reconcile(
+             states[:local],
+             states[:imported],
+             :retained,
+             System.system_time(:millisecond)
+           ) do
         nil -> []
         retained -> if current_epoch?(scope, retained), do: [retained], else: []
       end
@@ -146,15 +151,24 @@ defmodule Lasso.RPC.ProviderKnowledge do
 
       state =
         case {states[:local], states[:imported]} do
-          {nil, imported} -> imported
-          {local, nil} -> local
-          {local, imported} -> MethodRefusal.merge(local, imported)
+          {nil, imported} ->
+            imported
+
+          {local, nil} ->
+            local
+
+          {local, imported} ->
+            MethodRefusal.merge(local, imported, System.system_time(:millisecond))
         end
 
       source = if states[:local], do: :local, else: :imported
-      attribution = Map.new(states, fn {source, state} -> {source, MethodRefusal.fact(state)} end)
 
-      case MethodRefusal.fact(state) do
+      attribution =
+        Map.new(states, fn {source, state} ->
+          {source, MethodRefusal.fact(state, System.system_time(:millisecond))}
+        end)
+
+      case MethodRefusal.fact(state, System.system_time(:millisecond)) do
         nil ->
           []
 
@@ -319,7 +333,7 @@ defmodule Lasso.RPC.ProviderKnowledge do
   defp inspection_profile(hint, _, _), do: hint
 
   defp safe_hints(learner, state, query) do
-    learner.hints(state, query)
+    learner.hints(state, query, System.system_time(:millisecond))
   rescue
     _ -> []
   end

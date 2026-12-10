@@ -1,6 +1,7 @@
 defmodule LassoWeb.RPCSocketItemOwnerTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Response
@@ -111,7 +112,7 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
     await_byte_budget_idle!()
 
     :ok =
-      Lasso.Config.ConfigStore.register_chain_runtime("public", @chain_id, %{
+      ChainHelper.put_chain("public", @chain_id, %{
         display_name: "Socket Owner Chain",
         url_aliases: ["socket-owner-chain"],
         providers: []
@@ -121,7 +122,7 @@ defmodule LassoWeb.RPCSocketItemOwnerTest do
 
     on_exit(fn ->
       :persistent_term.erase(@test_control_key)
-      Lasso.Config.ConfigStore.unregister_chain_runtime("public", @chain_id)
+      ChainHelper.remove_chain("public", @chain_id)
     end)
 
     :ok

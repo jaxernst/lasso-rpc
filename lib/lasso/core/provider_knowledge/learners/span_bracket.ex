@@ -35,13 +35,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   def init(key), do: %__MODULE__{key: key, epoch: 0, bracket: Bracket.new(@ttl_ms)}
 
   @impl true
-  def observe(%__MODULE__{} = state, %Evidence{} = evidence) do
+  def observe(%__MODULE__{} = state, %Evidence{} = evidence, now_ms) do
     cond do
       evidence.epoch < state.epoch ->
         state
 
       evidence.epoch > state.epoch ->
-        observe(%{init(state.key) | epoch: evidence.epoch}, evidence)
+        observe(%{init(state.key) | epoch: evidence.epoch}, evidence, now_ms)
 
       true ->
         case observation_kind(evidence) do
@@ -72,20 +72,25 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   end
 
   @impl true
-  def merge(%__MODULE__{epoch: left_epoch} = left, %__MODULE__{
-        epoch: right_epoch
-      })
+  def merge(
+        %__MODULE__{epoch: left_epoch} = left,
+        %__MODULE__{
+          epoch: right_epoch
+        },
+        _now_ms
+      )
       when left_epoch > right_epoch,
       do: left
 
   def merge(
         %__MODULE__{epoch: left_epoch},
-        %__MODULE__{epoch: right_epoch} = right
+        %__MODULE__{epoch: right_epoch} = right,
+        _now_ms
       )
       when left_epoch < right_epoch,
       do: right
 
-  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right) do
+  def merge(%__MODULE__{key: key} = left, %__MODULE__{key: key} = right, _now_ms) do
     %{
       left
       | bracket: Bracket.merge(left.bracket, right.bracket),
@@ -94,14 +99,13 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   end
 
   @impl true
-  def hints(%__MODULE__{key: {_subject, _partition, :logs}} = state, {:span_limit, :logs}) do
-    if Bracket.has_failure?(state.bracket), do: span_hints(state), else: []
+  def hints(%__MODULE__{key: {_subject, _partition, :logs}} = state, {:span_limit, :logs}, now_ms) do
+    if Bracket.has_failure?(state.bracket), do: span_hints(state, now_ms), else: []
   end
 
-  def hints(_, _), do: []
+  def hints(_, _, _), do: []
 
-  defp span_hints(state) do
-    now_ms = System.system_time(:millisecond)
+  defp span_hints(state, now_ms) do
     fresh = Bracket.decay(state.bracket, now_ms)
 
     if witness = supported_failure(fresh, now_ms) do
@@ -127,8 +131,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   end
 
   @impl true
-  def publication(%__MODULE__{} = state) do
-    hints = hints(state, {:span_limit, :logs})
+  def publication(%__MODULE__{} = state, now_ms) do
+    hints = hints(state, {:span_limit, :logs}, now_ms)
 
     {{Enum.sort(state.bracket.observations),
       Enum.map(hints, &Map.take(&1, [:value, :observed_at_ms, :expires_at_ms]))},
@@ -147,10 +151,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
   end
 
   @impl true
-  def decode(payload) when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
+  def decode(payload, now_ms)
+      when is_binary(payload) and byte_size(payload) <= @max_state_bytes do
     case :erlang.binary_to_term(payload, [:safe]) do
       {@version, %__MODULE__{} = state} ->
-        normalize_state(state)
+        normalize_state(state, now_ms)
 
       {1, %__MODULE__{}} ->
         {:error, {:unsupported_version, 1}}
@@ -162,7 +167,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
     _ -> {:error, :invalid}
   end
 
-  def decode(_), do: {:error, :invalid}
+  def decode(_, _), do: {:error, :invalid}
 
   defp normalize_state(
          %__MODULE__{
@@ -170,14 +175,15 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
            epoch: epoch,
            observed_at_ms: observed,
            bracket: %Bracket{ttl_ms: @ttl_ms, observations: %MapSet{} = rows} = bracket
-         } = state
+         } = state,
+         now_ms
        ) do
     with true <- is_binary(subject) and byte_size(subject) in 1..128,
          true <- partition in Lasso.RPC.RoutingEvidence.Workload.partitions(),
          true <- is_integer(epoch) and epoch >= 0,
          true <-
            is_integer(observed) and observed >= 0 and
-             observed <= System.system_time(:millisecond),
+             observed <= now_ms,
          true <- MapSet.size(rows) in 1..128,
          {:ok, payload} <- Bracket.encode(bracket),
          {:ok, normalized} <- Bracket.decode(payload),
@@ -192,7 +198,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.SpanBracket do
     end
   end
 
-  defp normalize_state(_), do: {:error, :invalid}
+  defp normalize_state(_, _), do: {:error, :invalid}
 
   defp observation_kind(%Evidence{outcome: :success, qualification: :accepted}), do: :success
 

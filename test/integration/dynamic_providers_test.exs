@@ -36,7 +36,7 @@ defmodule Lasso.Integration.DynamicProvidersTest do
       provider_id = "runtime-chain-provider-#{chain_id}"
 
       :ok =
-        Lasso.Config.ConfigStore.register_chain_runtime("public", chain_id, %{
+        ChainHelper.put_chain("public", chain_id, %{
           display_name: "Runtime Chain",
           url_aliases: ["runtime-#{chain_id}"],
           providers: []
@@ -44,7 +44,7 @@ defmodule Lasso.Integration.DynamicProvidersTest do
 
       on_exit(fn ->
         Providers.remove_provider(chain_id, provider_id)
-        Lasso.Config.ConfigStore.unregister_chain_runtime("public", chain_id)
+        ChainHelper.remove_chain("public", chain_id)
       end)
 
       assert {:ok, ^provider_id} =
@@ -176,8 +176,8 @@ defmodule Lasso.Integration.DynamicProvidersTest do
     test "rejects unsafe headers in an entire runtime chain before publication" do
       chain_id = 900_000_000 + :rand.uniform(99_999_999)
 
-      assert {:error, :invalid_provider_headers} =
-               Lasso.Config.ConfigStore.register_chain_runtime("public", chain_id, %{
+      assert {:error, {:invalid_provider_headers, _, "bad-header"}} =
+               ChainHelper.put_chain("public", chain_id, %{
                  providers: [
                    %{
                      id: "bad-header",

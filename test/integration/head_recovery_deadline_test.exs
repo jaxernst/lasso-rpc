@@ -1,7 +1,7 @@
 defmodule Lasso.Integration.HeadRecoveryDeadlineTest do
   use Lasso.Test.LassoIntegrationCase
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
 
   defmodule DelayedClient do
@@ -33,7 +33,7 @@ defmodule Lasso.Integration.HeadRecoveryDeadlineTest do
   test "stalled preferred providers retain fallback time under concurrent local load", %{
     chain: chain
   } do
-    :ok = ConfigStore.register_chain_runtime("public", chain, %{head_policy: "local"})
+    :ok = ChainHelper.put_chain("public", chain, %{head_policy: "local"})
 
     setup_providers([
       %{id: "healthy-behind", priority: 1, behavior: :healthy, background_observations: false},

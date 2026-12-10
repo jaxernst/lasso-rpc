@@ -1,6 +1,7 @@
 defmodule Lasso.Providers.SharedWSRuntimeTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Providers.Catalog
   alias Lasso.Providers.InstanceSupervisor
@@ -12,18 +13,7 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
 
     default_profile = "public"
 
-    existing_secondary_profile =
-      ConfigStore.list_profiles()
-      |> Enum.reject(&(&1 == default_profile))
-      |> List.first()
-
-    {secondary_profile, created_secondary_profile?} =
-      if existing_secondary_profile do
-        {existing_secondary_profile, false}
-      else
-        synthetic = "shared_ws_profile_#{System.unique_integer([:positive])}"
-        {synthetic, true}
-      end
+    secondary_profile = "shared-ws-#{chain}"
 
     chain_config = %{
       chain_id: chain,
@@ -47,28 +37,8 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
     original_ws_client = Application.fetch_env!(:lasso, :ws_client_module)
     Application.put_env(:lasso, :ws_client_module, TestSupport.MockWSClient)
 
-    if created_secondary_profile? do
-      :ets.insert(:lasso_config_store, {
-        {:profile, secondary_profile, :meta},
-        %{slug: secondary_profile, name: "Shared WS Test", rps_limit: 1_000, burst_limit: 2_000}
-      })
-
-      :ets.insert(:lasso_config_store, {{:profile, secondary_profile, :chains}, %{}})
-
-      profile_list =
-        case :ets.lookup(:lasso_config_store, {:profile_list}) do
-          [{{:profile_list}, profiles}] -> profiles
-          [] -> []
-        end
-
-      :ets.insert(
-        :lasso_config_store,
-        {{:profile_list}, Enum.uniq([secondary_profile | profile_list])}
-      )
-    end
-
-    :ok = ConfigStore.register_chain_runtime(default_profile, chain, chain_config)
-    :ok = ConfigStore.register_chain_runtime(secondary_profile, chain, chain_config)
+    :ok = ChainHelper.put_chain(default_profile, chain, chain_config)
+    :ok = ChainHelper.put_chain(secondary_profile, chain, chain_config)
 
     :ok =
       ConfigStore.register_provider_runtime(
@@ -89,21 +59,8 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
     on_exit(fn ->
       _ = ConfigStore.unregister_provider_runtime(default_profile, chain, default_provider_id)
       _ = ConfigStore.unregister_provider_runtime(secondary_profile, chain, secondary_provider_id)
-      _ = ConfigStore.unregister_chain_runtime(default_profile, chain)
-      _ = ConfigStore.unregister_chain_runtime(secondary_profile, chain)
-
-      if created_secondary_profile? do
-        :ets.delete(:lasso_config_store, {:profile, secondary_profile, :meta})
-        :ets.delete(:lasso_config_store, {:profile, secondary_profile, :chains})
-
-        profile_list =
-          case :ets.lookup(:lasso_config_store, {:profile_list}) do
-            [{{:profile_list}, profiles}] -> List.delete(profiles, secondary_profile)
-            [] -> []
-          end
-
-        :ets.insert(:lasso_config_store, {{:profile_list}, profile_list})
-      end
+      _ = ChainHelper.remove_chain(default_profile, chain)
+      _ = ChainHelper.remove_chain(secondary_profile, chain)
 
       Application.put_env(:lasso, :ws_client_module, original_ws_client)
       Catalog.build_from_config()

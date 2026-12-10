@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Strategies.HttpStrategy
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.RequestOwner
@@ -53,7 +54,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
 
     setup_providers(quotas ++ [%{id: "healthy", priority: 100, background_observations: false}])
     snapshot = Catalog.snapshot()
-    ahead = advance_config(snapshot.generation)
+    ahead = snapshot.generation + 1
     {task, owner, ref} = hold_replacement(ahead)
     learning = learning_rows(chain)
 
@@ -92,7 +93,8 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     setup_providers([%{id: "identity", priority: 1, background_observations: false}])
     snapshot = Catalog.snapshot()
     instance = Catalog.lookup_instance_id("public", chain, "identity")
-    _ahead = advance_config(snapshot.generation)
+    ahead = snapshot.generation + 1
+    {task, owner, ref} = hold_replacement(ahead)
 
     ChainIdentity.record(ChainIdentity.capture(instance, snapshot), :rejected)
     assert {:error, _, denied} = request(chain, "identity")
@@ -122,6 +124,10 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     assert {:ok, _, allowed} = request(chain, "identity")
     assert allowed.executed_channel.route_generation == snapshot.generation
     assert allowed.request.budget.dispatch_count == 1
+    send(owner, {:catalog_publication_continue, ref, :after_control_populate})
+    assert_receive {:catalog_publication_phase, ^owner, ^ref, :before_pointer_swap, ^ahead}, 5000
+    send(owner, {:catalog_publication_continue, ref, :before_pointer_swap})
+    assert :ok = Task.await(task)
   end
 
   test "a paused quota attempt cannot cool down a retired and re-added instance", %{chain: chain} do
@@ -367,15 +373,10 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     })
   end
 
-  defp advance_config(generation) do
-    chain = 1_800_000_000 + System.unique_integer([:positive])
-    assert :ok = ConfigStore.register_chain_runtime("public", chain, %{providers: []})
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain) end)
-    assert ConfigStore.route_generation() == generation + 1
-    generation + 1
-  end
-
   defp hold_replacement(generation) do
+    chain = 1_800_000_000 + System.unique_integer([:positive])
+    on_exit(fn -> ChainHelper.remove_chain("public", chain) end)
+
     owner = Process.whereis(Lasso.Providers.Catalog.Owner)
     ref = make_ref()
     prior = Application.get_env(:lasso, :catalog_publication_barrier)
@@ -390,7 +391,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
         else: Application.delete_env(:lasso, :catalog_publication_barrier)
     end)
 
-    task = Task.async(fn -> Catalog.build_from_config() end)
+    task = Task.async(fn -> ChainHelper.put_chain("public", chain, %{providers: []}) end)
 
     assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate,
                     ^generation},

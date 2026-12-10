@@ -511,42 +511,6 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
-  ## Public API - Runtime Registration (for tests)
-
-  @doc """
-  Registers a chain configuration in-memory for a `profile_id` (runtime only, not persisted).
-  """
-  @spec register_chain_runtime(profile_id(), pos_integer(), map()) :: :ok | {:error, term()}
-  def register_chain_runtime(profile_id, chain_id, chain_attrs)
-      when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
-    GenServer.call(__MODULE__, {:register_chain_runtime, profile_id, chain_id, chain_attrs})
-  end
-
-  def register_chain_runtime(profile_id, legacy_alias, %{chain_id: chain_id} = chain_attrs)
-      when is_binary(profile_id) and is_binary(legacy_alias) and is_integer(chain_id) and
-             chain_id > 0 do
-    aliases = Map.get(chain_attrs, :url_aliases, [])
-    chain_attrs = Map.put(chain_attrs, :url_aliases, Enum.uniq([legacy_alias | aliases]))
-    register_chain_runtime(profile_id, chain_id, chain_attrs)
-  end
-
-  @doc """
-  Unregisters a chain from in-memory configuration for a `profile_id` (runtime only).
-  """
-  @spec unregister_chain_runtime(profile_id(), pos_integer()) :: :ok | {:error, term()}
-  def unregister_chain_runtime(profile_id, chain_id)
-      when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
-    GenServer.call(__MODULE__, {:unregister_chain_runtime, profile_id, chain_id})
-  end
-
-  def unregister_chain_runtime(profile_id, legacy_alias)
-      when is_binary(profile_id) and is_binary(legacy_alias) do
-    case lookup_chain_id_in_profile(profile_id, legacy_alias) do
-      {:ok, chain_id} -> unregister_chain_runtime(profile_id, chain_id)
-      :not_found -> {:error, :chain_not_found}
-    end
-  end
-
   @doc """
   Registers a provider configuration in-memory for a `profile_id` (runtime only).
   """
@@ -813,44 +777,6 @@ defmodule Lasso.Config.ConfigStore do
   def handle_call({:remove_profile, profile_id}, _from, state) do
     reply = do_remove_profile(profile_id)
     {:reply, reply, mark_runtime_dirty(state, profile_id, reply)}
-  end
-
-  @impl true
-  def handle_call({:register_chain_runtime, profile_id, chain_id, chain_attrs}, _from, state) do
-    case get_chain(profile_id, chain_id) do
-      {:ok, _existing} ->
-        {:reply, {:error, :already_exists}, state}
-
-      {:error, :not_found} ->
-        with :ok <- validate_runtime_chain_key(profile_id, chain_id),
-             {:ok, chain} <- normalize_runtime_chain(profile_id, chain_id, chain_attrs),
-             documents = put_runtime_chain(profile_id, chain_id, chain),
-             {:ok, fleet} <- build_fleet(documents) do
-          populate_ets(fleet, false)
-          {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
-        else
-          {:error, {:invalid_provider_headers, _, _}} ->
-            {:reply, {:error, :invalid_provider_headers}, state}
-
-          {:error, {:unresolved_env_vars, [{_, providers}]}} ->
-            {:reply, {:error, {:unresolved_env_vars, providers}}, state}
-
-          {:error, reason} ->
-            {:reply, {:error, reason}, state}
-        end
-    end
-  end
-
-  @impl true
-  def handle_call({:unregister_chain_runtime, profile_id, chain_id}, _from, state) do
-    with {:ok, _chain} <- get_chain(profile_id, chain_id),
-         {:ok, fleet} <- build_fleet(put_runtime_chain(profile_id, chain_id, nil)) do
-      populate_ets(fleet, false)
-      {:reply, :ok, mark_runtime_dirty(state, profile_id, :ok)}
-    else
-      {:error, :not_found} -> {:reply, {:error, :chain_not_found}, state}
-      {:error, reason} -> {:reply, {:error, reason}, state}
-    end
   end
 
   @impl true
@@ -1719,58 +1645,6 @@ defmodule Lasso.Config.ConfigStore do
     Enum.reject(snapshot_profile_specs(), &MapSet.member?(overrides, &1.profile_id)) ++ specs
   end
 
-  # A runtime chain writes `routes` and each provider's `role` as a profile file does, and its
-  # routing is checked and built as a file's is.
-  defp normalize_runtime_chain(profile_id, chain_id, attrs) do
-    with :ok <- validate_runtime_providers(profile_id, chain_id, attrs) do
-      build_runtime_chain(chain_id, attrs)
-    end
-  end
-
-  defp validate_runtime_providers(profile_id, chain_id, attrs) do
-    case Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
-      providers when is_list(providers) ->
-        providers
-        |> Enum.with_index(1)
-        |> Enum.find_value(:ok, fn {provider, index} ->
-          case FileSchema.validate_provider_shape(provider, profile_id, chain_id, index) do
-            :ok -> nil
-            error -> error
-          end
-        end)
-
-      _providers ->
-        {:error,
-         {:invalid_profile_config, "profile.#{profile_id}.chains.#{chain_id}.providers",
-          "expected list"}}
-    end
-  end
-
-  defp build_runtime_chain(chain_id, attrs) do
-    chain =
-      reject_nil(%{
-        "routes" => Map.get(attrs, :routes, Map.get(attrs, "routes")),
-        "providers" =>
-          for provider <- Map.get(attrs, :providers) || Map.get(attrs, "providers") || [] do
-            reject_nil(%{
-              "id" => Map.get(provider, :id) || Map.get(provider, "id"),
-              "role" => Map.get(provider, :role, Map.get(provider, "role"))
-            })
-          end
-      })
-
-    with :ok <- FileSchema.validate_routes(chain),
-         {:ok, chain_config} <- normalize_chain_config(chain_id, attrs),
-         {:ok, routing} <- ChainConfig.Routing.from_chain(chain, chain_config.providers) do
-      {:ok, %{chain_config | routing: routing}}
-    else
-      {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
-      {:error, reason} -> {:error, reason}
-    end
-  end
-
-  defp reject_nil(map), do: Map.reject(map, fn {_key, value} -> is_nil(value) end)
-
   defp safe_backend_load_all(backend_module, backend_state) do
     backend_module.load_all(backend_state)
   rescue
@@ -1955,59 +1829,15 @@ defmodule Lasso.Config.ConfigStore do
     Enum.find(results, :ok, &match?({:error, _}, &1))
   end
 
-  defp validate_runtime_chain_key(profile_id, chain_id) do
-    key = Integer.to_string(chain_id)
-
-    Enum.find_value(snapshot_profile_specs(), :ok, fn
-      %{profile_id: ^profile_id, chains: chains} ->
-        case Map.fetch(chains, key) do
-          {:ok, chain} -> {:error, {:chain_alias_collides_with_chain_id, chain.chain_id, key}}
-          :error -> nil
-        end
-
-      _ ->
-        nil
-    end)
-  end
-
   defp put_runtime_chain(profile_id, chain_id, chain) do
-    documents = snapshot_profile_specs()
-    existing = Enum.find(documents, &(&1.profile_id == profile_id))
+    Enum.map(snapshot_profile_specs(), fn
+      %{profile_id: ^profile_id} = spec ->
+        {name, _} = Enum.find(spec.chains, fn {_, config} -> config.chain_id == chain_id end)
+        %{spec | chains: Map.put(spec.chains, name, chain)}
 
-    spec =
-      existing ||
-        %{
-          profile_id: profile_id,
-          scope: :system,
-          slug: profile_id,
-          name: profile_id,
-          rps_limit: 100,
-          burst_limit: 500,
-          runtime_created?: true,
-          chains: %{}
-        }
-
-    {name, _} =
-      Enum.find(spec.chains, {Integer.to_string(chain_id), nil}, fn {_, config} ->
-        config.chain_id == chain_id
-      end)
-
-    chains = if chain, do: Map.put(spec.chains, name, chain), else: Map.delete(spec.chains, name)
-    updated = %{spec | chains: chains}
-
-    cond do
-      chains == %{} and Map.get(spec, :runtime_created?, false) ->
-        Enum.reject(documents, &(&1.profile_id == profile_id))
-
-      existing ->
-        Enum.map(documents, fn
-          %{profile_id: ^profile_id} -> updated
-          spec -> spec
-        end)
-
-      true ->
-        [updated | documents]
-    end
+      spec ->
+        spec
+    end)
   end
 
   defp notify_inject do
@@ -2029,59 +1859,10 @@ defmodule Lasso.Config.ConfigStore do
 
   # Normalization helpers
 
-  defp normalize_chain_config(chain_id, attrs) when is_integer(chain_id) and is_map(attrs) do
-    data = Document.stringify(attrs)
-    providers_attrs = Map.get(attrs, :providers) || Map.get(attrs, "providers") || []
-    selection = Map.get(attrs, :selection, Map.get(attrs, "selection"))
-    block_time_ms = Map.get(attrs, :block_time_ms, Map.get(attrs, "block_time_ms"))
+  defp normalize_provider_config(%Provider{} = provider), do: {:ok, provider}
 
-    display_name =
-      Map.get(attrs, :display_name) || Map.get(attrs, "display_name") ||
-        Map.get(attrs, :name) || Map.get(attrs, "name")
-
-    with {:ok, providers} <- normalize_runtime_providers(providers_attrs, selection) do
-      {:ok,
-       %ChainConfig{
-         chain_id: chain_id,
-         head_policy: Map.get(attrs, :head_policy, Map.get(attrs, "head_policy", "off")),
-         block_time_ms: block_time_ms,
-         name: display_name,
-         display_name: display_name,
-         url_aliases:
-           attrs
-           |> Map.get(:url_aliases, Map.get(attrs, "url_aliases"))
-           |> normalize_url_aliases(),
-         providers: providers,
-         websocket: Document.websocket(data["websocket"], data),
-         monitoring: Document.monitoring(data["monitoring"] || %{}, block_time_ms)
-       }}
-    end
-  end
-
-  defp normalize_runtime_providers(attrs, selection) do
-    Enum.reduce_while(attrs, {:ok, []}, fn attrs, {:ok, providers} ->
-      case normalize_provider_config(attrs, selection) do
-        {:ok, provider} -> {:cont, {:ok, [provider | providers]}}
-        error -> {:halt, error}
-      end
-    end)
-    |> case do
-      {:ok, providers} -> {:ok, Enum.reverse(providers)}
-      error -> error
-    end
-  end
-
-  defp normalize_url_aliases(aliases) when is_list(aliases) do
-    Enum.filter(aliases, &(is_binary(&1) and String.trim(&1) != ""))
-  end
-
-  defp normalize_url_aliases(_aliases), do: []
-
-  defp normalize_provider_config(attrs, selection \\ nil)
-  defp normalize_provider_config(%Provider{} = provider, _selection), do: {:ok, provider}
-
-  defp normalize_provider_config(attrs, selection) do
-    data = Lasso.Config.HistoryCompatibility.provider(attrs, selection)
+  defp normalize_provider_config(attrs) do
+    data = Lasso.Config.HistoryCompatibility.provider(attrs, nil)
     capabilities = Map.get(data, :capabilities, Map.get(data, "capabilities"))
 
     {:ok,

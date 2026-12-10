@@ -1,7 +1,7 @@
 defmodule Lasso.CredentialHealthHTTPIntegrationTest do
   use ExUnit.Case, async: false
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CredentialHealth
   alias Lasso.Providers
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
@@ -52,12 +52,12 @@ defmodule Lasso.CredentialHealthHTTPIntegrationTest do
       send(CredentialHealth, :heartbeat)
       :sys.get_state(CredentialHealth)
       Lasso.ProfileChainSupervisor.stop_profile_chain("public", chain_id)
-      ConfigStore.unregister_chain_runtime("public", chain_id)
+      ChainHelper.remove_chain("public", chain_id)
       Plug.Cowboy.shutdown(ref)
     end)
 
     :ok =
-      ConfigStore.register_chain_runtime("public", chain_id, %{
+      ChainHelper.put_chain("public", chain_id, %{
         display_name: "Credential 401 integration",
         url_aliases: ["credential-401-#{chain_id}"],
         providers: []

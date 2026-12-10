@@ -1,5 +1,6 @@
 defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
   use Lasso.Test.LassoIntegrationCase
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockPublication.{Block, Gate, Handoff, Publication}
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Config.ConfigStore
@@ -29,7 +30,7 @@ defmodule Lasso.RPC.RequestPipelineGlobalPublicationTest do
 
   setup %{chain: chain} = context do
     if mode = context[:policy_mode] || (context[:global_mode] && "global") do
-      :ok = ConfigStore.register_chain_runtime("public", chain, %{head_policy: mode})
+      :ok = ChainHelper.put_chain("public", chain, %{head_policy: mode})
     end
 
     setup_providers([%{id: "publication-upstream", priority: 1, behavior: :healthy}])

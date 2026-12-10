@@ -42,12 +42,15 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
   end
 
   @spec apply(Evidence.t()) :: :ok
-  def apply(%Evidence{} = evidence) do
+  def apply(%Evidence{} = evidence), do: apply_at(evidence, System.system_time(:millisecond))
+
+  @spec apply_at(Evidence.t(), non_neg_integer()) :: :ok
+  def apply_at(%Evidence{} = evidence, now_ms) do
     for {learner, table, bounds} <- tables() do
-      apply_one(learner, table, bounds, evidence, learner.key(evidence))
+      apply_one(learner, table, bounds, evidence, learner.key(evidence), now_ms)
 
       if learner == MethodRefusal,
-        do: apply_one(learner, table, bounds, evidence, MethodRefusal.quota_key(evidence))
+        do: apply_one(learner, table, bounds, evidence, MethodRefusal.quota_key(evidence), now_ms)
     end
 
     :ok
@@ -95,7 +98,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
         if table == @historical_predictions, do: {HistoricalDepth, stored_key}, else: stored_key
 
       with {:ok, learner_table, _bounds} <- table(learner),
-           do: refresh_prediction(learner, learner_table, key)
+           do: refresh_prediction(learner, learner_table, key, now_ms)
     end
 
     :ok
@@ -197,14 +200,14 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
           [{^row_key, current, current_at}] when mode == :merge ->
             # Boot-time observations and a prior boot's checkpoint are disjoint.
             # State invokes this merge only once, even if its worker restarts.
-            merged = learner.merge(fresh, current)
-            restore_row(learner, table, bounds, row_key, merged, max(at_ms, current_at))
+            merged = learner.merge(fresh, current, now_ms)
+            restore_row(learner, table, bounds, row_key, merged, max(at_ms, current_at), now_ms)
 
           [{^row_key, _current, current_at}] when current_at >= at_ms ->
-            refresh_prediction(learner, table, key)
+            refresh_prediction(learner, table, key, now_ms)
 
           _ ->
-            restore_row(learner, table, bounds, row_key, fresh, at_ms)
+            restore_row(learner, table, bounds, row_key, fresh, at_ms, now_ms)
         end
       else
         :expired -> increment(learner, :restore_expired)
@@ -215,10 +218,10 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
     :ok
   end
 
-  defp restore_row(learner, table, bounds, row_key, state, at_ms) do
+  defp restore_row(learner, table, bounds, row_key, state, at_ms, now_ms) do
     with {:ok, payload} <- learner.encode(state),
          true <- byte_size(payload) <= bounds.max_state_bytes do
-      insert_admitted(table, bounds, row_key, learner, state, at_ms)
+      insert_admitted(table, bounds, row_key, learner, state, at_ms, nil, now_ms)
     else
       _ -> increment(learner, :invalid_state)
     end
@@ -292,7 +295,8 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
         :ets.delete(table, aggregate_key)
 
       [first | rest] ->
-        merged = Enum.reduce(rest, first, &learner.merge/2)
+        now_ms = System.system_time(:millisecond)
+        merged = Enum.reduce(rest, first, &learner.merge(&1, &2, now_ms))
 
         if evict_if_full(table, bounds.max_keys, aggregate_key, learner) do
           :ets.insert(table, {aggregate_key, merged, at_ms(merged)})
@@ -324,7 +328,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
   defp at_ms(%{observed_at_ms: at_ms}) when is_integer(at_ms), do: at_ms
   defp at_ms(_), do: 0
 
-  defp apply_one(learner, table, bounds, evidence, key) do
+  defp apply_one(learner, table, bounds, evidence, key, now_ms) do
     expected_partition =
       if learner == MethodRefusal and match?({_, _, :quota}, key),
         do: MethodRefusal.quota_partition(evidence),
@@ -344,7 +348,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
             [] -> learner.init(key)
           end
 
-        updated = learner.observe(state, evidence)
+        updated = learner.observe(state, evidence, now_ms)
 
         if encoded_state_fits?(learner, updated, bounds.max_state_bytes) do
           insert_admitted(
@@ -354,7 +358,8 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
             learner,
             updated,
             evidence.observed_at_ms,
-            evidence
+            evidence,
+            now_ms
           )
         else
           increment(learner, :invalid_state)
@@ -412,10 +417,10 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
 
   defp contradicts_hint?(_, _), do: false
 
-  defp count_retraction(_learner, _key, nil), do: :ok
+  defp count_retraction(_learner, _key, nil, _now_ms), do: :ok
 
-  defp count_retraction(learner, key, previous) do
-    if previous.expires_at_ms > System.system_time(:millisecond) and
+  defp count_retraction(learner, key, previous, now_ms) do
+    if previous.expires_at_ms > now_ms and
          prediction(learner, key) == :unknown do
       increment(learner, :retractions)
     end
@@ -436,13 +441,13 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
     end
   end
 
-  defp insert_admitted(table, bounds, row_key, learner, state, at_ms, evidence \\ nil) do
+  defp insert_admitted(table, bounds, row_key, learner, state, at_ms, evidence, now_ms) do
     if evict_if_full(table, bounds.max_keys, row_key, learner) do
       key = elem(row_key, tuple_size(row_key) - 1)
       previous = contradiction_candidate(learner, key, evidence)
       :ets.insert(table, {row_key, state, at_ms})
-      refresh_prediction(learner, table, key)
-      count_retraction(learner, key, previous)
+      refresh_prediction(learner, table, key, now_ms)
+      count_retraction(learner, key, previous, now_ms)
     end
   end
 
@@ -575,14 +580,21 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
       else: :ets.insert(table, {stored_key, hint})
   end
 
-  defp refresh_prediction(HistoricalDepth, table, {_, _, resource} = key) do
+  defp refresh_prediction(learner, table, key),
+    do: refresh_prediction(learner, table, key, System.system_time(:millisecond))
+
+  defp refresh_prediction(HistoricalDepth, table, {_, _, resource} = key, now_ms) do
     local = prediction_state(table, :local, key)
     imported = prediction_state(table, :imported, key)
 
-    publish_prediction(HistoricalDepth, key, HistoricalDepth.reconcile(local, imported, resource))
+    publish_prediction(
+      HistoricalDepth,
+      key,
+      HistoricalDepth.reconcile(local, imported, resource, now_ms)
+    )
   end
 
-  defp refresh_prediction(learner, table, {_, _, dimension} = key)
+  defp refresh_prediction(learner, table, {_, _, dimension} = key, now_ms)
        when learner in [MethodRefusal, SpanBracket] do
     local = prediction_state(table, :local, key)
     imported = prediction_state(table, :imported, key)
@@ -592,7 +604,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
         {nil, nil} -> nil
         {nil, state} -> state
         {state, nil} -> state
-        {local, imported} -> learner.merge(local, imported)
+        {local, imported} -> learner.merge(local, imported, now_ms)
       end
 
     kind =
@@ -604,7 +616,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
 
     projection =
       if state do
-        for hint <- learner.hints(state, {kind, dimension}) do
+        for hint <- learner.hints(state, {kind, dimension}, now_ms) do
           # Expire at the first supporting witness boundary. The existing background
           # reconciliation can retain later support; routing never recomputes it.
           expires = projection_expiry(learner, state, hint)
@@ -634,14 +646,19 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
     publish_prediction(learner, key, projection)
   end
 
-  defp refresh_prediction(OutcomeStatistics = learner, table, {_, _, {_, method, shape}} = key) do
+  defp refresh_prediction(
+         OutcomeStatistics = learner,
+         table,
+         {_, _, {_, method, shape}} = key,
+         now_ms
+       ) do
     projection =
       case prediction_state(table, :local, key) do
         nil ->
           nil
 
         state ->
-          for hint <- learner.hints(state, {:outcome_stats, {method, shape}}) do
+          for hint <- learner.hints(state, {:outcome_stats, {method, shape}}, now_ms) do
             Map.merge(hint, %{epoch: state.epoch, source: :local})
           end
           |> List.first()
@@ -650,7 +667,7 @@ defmodule Lasso.RPC.ProviderKnowledge.ReadModel do
     publish_prediction(learner, key, projection)
   end
 
-  defp refresh_prediction(_, _, _), do: :ok
+  defp refresh_prediction(_, _, _, _), do: :ok
 
   defp local_projection_support?(:quota_exhaustion, local, reconciled) do
     Enum.all?(reconciled.samples, fn

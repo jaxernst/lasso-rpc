@@ -5,20 +5,20 @@ defmodule Lasso.RPC.ProviderKnowledge.Learner do
 
   @callback key(Evidence.t()) :: term() | :skip
   @callback init(term()) :: term()
-  @callback observe(term(), Evidence.t()) :: term()
+  @callback observe(term(), Evidence.t(), non_neg_integer()) :: term()
   @callback decay(term(), non_neg_integer()) :: term() | :expired
-  @callback merge(term(), term()) :: term()
-  @callback hints(term(), term()) :: [map()]
+  @callback merge(term(), term(), non_neg_integer()) :: term()
+  @callback hints(term(), term(), non_neg_integer()) :: [map()]
   @callback encode(term()) :: {:ok, binary()} | {:error, term()}
   @doc """
-  Decodes a state written by `encode/1` as a `{version, state}` term.
+  Decodes a state written by `encode/1` as a `{version, state}` term. The caller supplies the current time in milliseconds.
 
   A recognized retired version returns `{:error, {:unsupported_version, version}}`
   so snapshot readers can discard it explicitly. A newer version is any other
   error here; readers classify it from its frame with `envelope_version/1`.
   Malformed or semantically invalid content is any other error.
   """
-  @callback decode(binary()) ::
+  @callback decode(binary(), non_neg_integer()) ::
               {:ok, term()} | {:error, {:unsupported_version, pos_integer()}} | {:error, term()}
   @callback bounds() :: %{
               max_keys: pos_integer(),
@@ -36,7 +36,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learner do
   The interval is nil when no serving hint needs a periodic freshness refresh.
   Local learners are never asked for a publication decision.
   """
-  @callback publication(term()) :: {term(), pos_integer() | nil}
+  @callback publication(term(), non_neg_integer()) :: {term(), pos_integer() | nil}
   @doc "A learner may explicitly attribute a validated system check to a retained knowledge partition."
   @callback evidence_partition(Evidence.t()) :: atom()
   @doc """
@@ -49,7 +49,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Learner do
   """
   @callback encoded_size_upper_bound(term()) :: non_neg_integer()
   @optional_callbacks exchange_scope: 0,
-                      publication: 1,
+                      publication: 2,
                       evidence_partition: 1,
                       encoded_size_upper_bound: 1
 

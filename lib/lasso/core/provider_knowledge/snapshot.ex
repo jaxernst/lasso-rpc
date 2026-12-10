@@ -171,7 +171,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Snapshot do
     # Strict decoding accepts only current and recognized retired versions.
     # Only a payload it rejects pays for header classification, which reads a
     # newer version without decoding state this VM may not represent.
-    case learner.decode(payload) do
+    case learner.decode(payload, System.system_time(:millisecond)) do
       {:ok, %{key: ^key, epoch: ^epoch} = state} ->
         {:row, {learner, key, state, at_ms}}
 

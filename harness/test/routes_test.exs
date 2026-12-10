@@ -213,11 +213,8 @@ defmodule Lasso.Test.Harness.RoutesTest do
             {[node, relay], %{{:eth, :getBalance} => %{"only" => ["node"]}}},
             {[node, relay], %{"sends" => %{{:only} => ["relay"]}}}
           ] do
-        assert {:error, {:invalid_routing, _path, _reason}} =
-                 Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
-                   providers: providers,
-                   routes: routes
-                 })
+        assert {:error, _reason} =
+                 validate_chain_document(chain_id, providers, routes)
       end
 
       # Malformed provider input returns an error before anything is built from it.
@@ -230,9 +227,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
             :node
           ] do
         assert {:error, {:invalid_profile_config, _path, _reason}} =
-                 Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
-                   providers: providers
-                 })
+                 validate_chain_document(chain_id, providers, %{})
       end
 
       for attrs <- [%{{:bad} => true}, %{headers: %{{:bad} => "x"}}] do
@@ -251,7 +246,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
       assert Process.whereis(Lasso.Config.ConfigStore) == store
 
       assert :ok =
-               Lasso.Config.ConfigStore.register_chain_runtime(profile, chain_id, %{
+               Lasso.Testing.ChainHelper.put_chain(profile, chain_id, %{
                  providers: [node, relay],
                  routes: %{"sends" => %{"only" => ["relay"]}}
                })
@@ -260,7 +255,7 @@ defmodule Lasso.Test.Harness.RoutesTest do
         assert {:ok, %{routing: %{reserved: ["relay"], routes: %{"sends" => {:only, ["relay"]}}}}} =
                  Lasso.Config.ConfigStore.get_chain(profile, chain_id)
       after
-        Lasso.Config.ConfigStore.unregister_chain_runtime(profile, chain_id)
+        Lasso.Testing.ChainHelper.remove_chain(profile, chain_id)
       end
     end)
   end
@@ -514,6 +509,23 @@ defmodule Lasso.Test.Harness.RoutesTest do
       assert inspect(reason) =~ "role: reserved"
       assert {%{"result" => "0x10"}, ["own"]} = call(tenant, fleets, "eth_getBalance", balance())
     end)
+  end
+
+  defp validate_chain_document(chain_id, providers, routes) do
+    alias Lasso.Config.{Backend.File, ChainConfig.Routing, FileSchema}
+
+    chain =
+      Lasso.Fleet.Document.stringify(%{chain_id: chain_id, providers: providers, routes: routes})
+
+    :ok = FileSchema.validate_chains!(%{"test-chain" => chain})
+    configs = Enum.map(chain["providers"], &File.parse_provider/1)
+
+    case Routing.from_chain(chain, configs) do
+      {:error, path, reason} -> {:error, {:invalid_routing, path, reason}}
+      {:ok, routing} -> {:ok, routing}
+    end
+  catch
+    {:invalid_profile_config, _, _} = reason -> {:error, reason}
   end
 
   defp world(names, scenario) do

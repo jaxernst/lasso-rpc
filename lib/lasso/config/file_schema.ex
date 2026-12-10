@@ -379,28 +379,6 @@ defmodule Lasso.Config.FileSchema do
     {:error, {:invalid_profile_config, path, "expected mapping"}}
   end
 
-  @doc """
-  Checks a runtime chain's `routes` and its providers' `role` as a profile file's are
-  checked. Errors name the path relative to the chain.
-  """
-  @spec validate_routes(map()) :: :ok | {:error, String.t(), String.t()}
-  def validate_routes(chain) do
-    if Map.has_key?(chain, "routes"), do: validate!(chain["routes"], @routes, "routes")
-
-    for {provider, index} <- Enum.with_index(chain["providers"], 1),
-        Map.has_key?(provider, "role"),
-        do:
-          validate!(
-            provider["role"],
-            @provider["role"],
-            provider_path("providers", provider, index) <> ".role"
-          )
-
-    :ok
-  catch
-    {:invalid_profile_config, path, reason} -> {:error, path, reason}
-  end
-
   defp validate_headers!(provider, path) do
     case Lasso.Providers.ProviderHeaders.validation_detail(provider) do
       :ok ->

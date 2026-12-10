@@ -1,6 +1,7 @@
 defmodule LassoWeb.RPCSocketTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias LassoWeb.RPCSocket
 
   @chain_id 99_999_991
@@ -17,14 +18,14 @@ defmodule LassoWeb.RPCSocketTest do
 
   setup do
     :ok =
-      Lasso.Config.ConfigStore.register_chain_runtime("public", @chain_id, %{
+      ChainHelper.put_chain("public", @chain_id, %{
         display_name: "Test Chain",
         url_aliases: ["test-chain"],
         providers: []
       })
 
     on_exit(fn ->
-      Lasso.Config.ConfigStore.unregister_chain_runtime("public", @chain_id)
+      ChainHelper.remove_chain("public", @chain_id)
     end)
 
     :ok

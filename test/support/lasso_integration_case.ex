@@ -41,6 +41,8 @@ defmodule Lasso.Test.LassoIntegrationCase do
 
   use ExUnit.CaseTemplate
 
+  alias Lasso.Testing.ChainHelper
+
   using do
     quote do
       import Lasso.Test.TelemetrySync
@@ -111,11 +113,9 @@ defmodule Lasso.Test.LassoIntegrationCase do
         profiles = Lasso.Config.ConfigStore.list_profiles_for_chain(chain)
 
         Enum.each(profiles, fn profile ->
-          Lasso.ProfileChainSupervisor.stop_profile_chain(profile, chain)
-          Lasso.Config.ConfigStore.unregister_chain_runtime(profile, chain)
+          ChainHelper.remove_chain(profile, chain)
         end)
 
-        Lasso.Providers.Catalog.build_from_config()
         :ok
       end
 

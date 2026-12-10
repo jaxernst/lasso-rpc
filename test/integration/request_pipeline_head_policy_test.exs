@@ -1,6 +1,7 @@
 defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
   alias Lasso.JSONRPC.{Error, Quantity}
@@ -8,7 +9,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
   alias Lasso.RPC.{AttemptProjection, Observability, RequestOptions, RequestPipeline, Response}
 
   setup %{chain: chain} do
-    :ok = ConfigStore.register_chain_runtime("public", chain, %{head_policy: "local"})
+    :ok = ChainHelper.put_chain("public", chain, %{head_policy: "local"})
 
     on_exit(fn ->
       :ets.delete(:lasso_accepted_heads, {"public", chain})
@@ -22,10 +23,9 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
     setup_providers([%{id: "relay", priority: 1, behavior: :healthy}])
 
     {:ok, config} = ConfigStore.get_chain("public", chain)
-    :ok = ConfigStore.unregister_chain_runtime("public", chain)
 
     assert :ok =
-             ConfigStore.register_chain_runtime(
+             ChainHelper.put_chain(
                "public",
                chain,
                Map.merge(Map.from_struct(config), %{
@@ -206,8 +206,7 @@ defmodule Lasso.RPC.RequestPipelineHeadPolicyTest do
 
   test "disabled policy preserves the original head RPC", %{chain: chain} do
     {:ok, config} = ConfigStore.get_chain("public", chain)
-    :ok = ConfigStore.unregister_chain_runtime("public", chain)
-    :ok = ConfigStore.register_chain_runtime("public", chain, %{config | head_policy: "off"})
+    :ok = ChainHelper.put_chain("public", chain, %{config | head_policy: "off"})
     setup_providers([%{id: "head", priority: 1, behavior: :healthy}])
     observer = self()
 

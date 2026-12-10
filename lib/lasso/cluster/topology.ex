@@ -169,7 +169,7 @@ defmodule Lasso.Cluster.Topology do
   @impl true
   def init(_opts) do
     # Subscribe to node events - ONLY module that does this
-    :net_kernel.monitor_nodes(true, node_type: :visible)
+    :net_kernel.monitor_nodes(true, %{node_type: :visible, connection_id: true})
 
     self_node_id = Application.fetch_env!(:lasso, :node_id)
 
@@ -239,8 +239,15 @@ defmodule Lasso.Cluster.Topology do
     {:noreply, state}
   end
 
-  # Node connected
+  # Starting or stopping local distribution emits a node event without a connection.
+  # Coverage already includes the local VM, even if its name changes before delivery.
   @impl true
+  def handle_info({event, _node, %{connection_id: :undefined}}, state)
+      when event in [:nodeup, :nodedown] do
+    {:noreply, state}
+  end
+
+  # Node connected
   def handle_info({:nodeup, node, _info}, state) do
     Logger.info("[Topology] Node connected: #{node}")
 

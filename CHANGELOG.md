@@ -7,6 +7,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Security
+
+- Updated Phoenix to 1.8.18 for EEF-CVE-2026-121807, and Cowboy, Cowlib and Ranch to releases that fix EEF-CVE-2026-115701, EEF-CVE-2026-113431, EEF-CVE-2026-43966 and EEF-CVE-2026-43969. `mix hex.audit` no longer ignores any advisory, and a public node no longer needs an HTTP/1.1 proxy to avoid them.
+
+### Removed
+
+- Removed `ConfigStore.register_chain_runtime/3` and `unregister_chain_runtime/2`.
+  Load chains through profile documents with `ConfigStore.inject_profile/1`
+  or `ConfigStore.update_profile/1`.
+
 ### Changed
 
 - Declare provider history by resource with `limits.history_from`. Legacy YAML

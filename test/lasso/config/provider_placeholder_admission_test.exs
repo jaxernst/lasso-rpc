@@ -1,15 +1,16 @@
 defmodule Lasso.Config.ProviderPlaceholderAdmissionTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Config.ChainConfig
   alias Lasso.Config.ChainConfig.Provider
   alias Lasso.Config.ChainConfig.Websocket
   alias Lasso.Config.ChainConfig.Monitoring
 
-  test "runtime chain registration rejects unresolved endpoints and credentials without exposing values" do
+  test "profile publication rejects unresolved endpoints and credentials without exposing values" do
     chain_id = System.unique_integer([:positive])
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain_id) end)
+    on_exit(fn -> ChainHelper.remove_chain("public", chain_id) end)
     generation = ConfigStore.route_generation()
 
     provider = %{
@@ -22,8 +23,8 @@ defmodule Lasso.Config.ProviderPlaceholderAdmissionTest do
       credentials: %{nested: ["private-${MISSING_NESTED}"]}
     }
 
-    assert {:error, {:unresolved_env_vars, [{"sensitive", issues}]}} =
-             ConfigStore.register_chain_runtime("public", chain_id, %{providers: [provider]})
+    assert {:error, {:unresolved_env_vars, [{_, [{"sensitive", issues}]}]}} =
+             ChainHelper.put_chain("public", chain_id, %{providers: [provider]})
 
     assert issues == [
              url: ["MISSING_URL"],
@@ -40,8 +41,8 @@ defmodule Lasso.Config.ProviderPlaceholderAdmissionTest do
 
   test "runtime provider rejection preserves the active chain" do
     chain_id = System.unique_integer([:positive])
-    on_exit(fn -> ConfigStore.unregister_chain_runtime("public", chain_id) end)
-    assert :ok = ConfigStore.register_chain_runtime("public", chain_id, %{providers: []})
+    on_exit(fn -> ChainHelper.remove_chain("public", chain_id) end)
+    assert :ok = ChainHelper.put_chain("public", chain_id, %{providers: []})
     generation = ConfigStore.route_generation()
 
     assert {:error, {:unresolved_env_vars, [{"pending", [auth_headers: ["MISSING_AUTH"]]}]}} =

@@ -1,6 +1,7 @@
 defmodule Lasso.Providers.CandidateListingTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker.{Snapshot, Storage}
@@ -37,7 +38,7 @@ defmodule Lasso.Providers.CandidateListingTest do
     on_exit(fn ->
       clean_instance_state()
       BlockSyncRegistry.clear_chain(@chain)
-      ConfigStore.unregister_chain_runtime(@profile, @chain)
+      ChainHelper.remove_chain(@profile, @chain)
       Catalog.build_from_config()
     end)
 
@@ -713,7 +714,7 @@ defmodule Lasso.Providers.CandidateListingTest do
   # Helpers
 
   defp register_chain(profile, chain, providers) do
-    ConfigStore.register_chain_runtime(profile, chain, %{
+    ChainHelper.put_chain(profile, chain, %{
       chain_id: chain,
       name: "cl_test_chain",
       providers: providers

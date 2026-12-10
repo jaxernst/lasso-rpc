@@ -14,6 +14,7 @@ defmodule Lasso.Config.ProfileIsolationTest do
 
   use ExUnit.Case, async: false
 
+  alias Lasso.Testing.ChainHelper
   alias Lasso.Config.ConfigStore
   alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Core.Support.CircuitBreaker
@@ -25,8 +26,8 @@ defmodule Lasso.Config.ProfileIsolationTest do
   setup do
     # Clean up both profiles before each test
     on_exit(fn ->
-      ConfigStore.unregister_chain_runtime(@profile_a, @test_chain)
-      ConfigStore.unregister_chain_runtime(@profile_b, @test_chain)
+      ChainHelper.remove_chain(@profile_a, @test_chain)
+      ChainHelper.remove_chain(@profile_b, @test_chain)
       BenchmarkStore.clear_chain_metrics(@profile_a, @test_chain)
       BenchmarkStore.clear_chain_metrics(@profile_b, @test_chain)
       Process.sleep(50)
@@ -44,7 +45,7 @@ defmodule Lasso.Config.ProfileIsolationTest do
       }
 
       # Register chain in profile_a
-      :ok = ConfigStore.register_chain_runtime(@profile_a, @test_chain, chain_config)
+      :ok = ChainHelper.put_chain(@profile_a, @test_chain, chain_config)
 
       # Verify it exists in profile_a
       assert {:ok, _} = ConfigStore.get_chain(@profile_a, @test_chain)
@@ -58,7 +59,7 @@ defmodule Lasso.Config.ProfileIsolationTest do
       provider_config = %{id: "test_provider", name: "Test", url: "http://test.com", type: "test"}
 
       # Register chain and provider in profile_a
-      :ok = ConfigStore.register_chain_runtime(@profile_a, @test_chain, chain_config)
+      :ok = ChainHelper.put_chain(@profile_a, @test_chain, chain_config)
       :ok = ConfigStore.register_provider_runtime(@profile_a, @test_chain, provider_config)
 
       # Verify provider exists in profile_a
@@ -67,7 +68,7 @@ defmodule Lasso.Config.ProfileIsolationTest do
       assert hd(providers_a).id == "test_provider"
 
       # Register same chain in profile_b (without the provider)
-      :ok = ConfigStore.register_chain_runtime(@profile_b, @test_chain, chain_config)
+      :ok = ChainHelper.put_chain(@profile_b, @test_chain, chain_config)
 
       # Verify provider does NOT exist in profile_b
       {:ok, providers_b} = ConfigStore.get_providers(@profile_b, @test_chain)
@@ -79,10 +80,10 @@ defmodule Lasso.Config.ProfileIsolationTest do
       chain_b_config = %{chain_id: 2, name: @test_chain <> "_b", providers: []}
 
       # Register chain_a in profile_a
-      :ok = ConfigStore.register_chain_runtime(@profile_a, @test_chain <> "_a", chain_a_config)
+      :ok = ChainHelper.put_chain(@profile_a, @test_chain <> "_a", chain_a_config)
 
       # Register chain_b in profile_b
-      :ok = ConfigStore.register_chain_runtime(@profile_b, @test_chain <> "_b", chain_b_config)
+      :ok = ChainHelper.put_chain(@profile_b, @test_chain <> "_b", chain_b_config)
 
       # List chains for each profile
       chains_a = ConfigStore.list_chains_for_profile(@profile_a)
@@ -96,8 +97,8 @@ defmodule Lasso.Config.ProfileIsolationTest do
       refute 1 in chains_b
 
       # Cleanup
-      ConfigStore.unregister_chain_runtime(@profile_a, @test_chain <> "_a")
-      ConfigStore.unregister_chain_runtime(@profile_b, @test_chain <> "_b")
+      ChainHelper.remove_chain(@profile_a, @test_chain <> "_a")
+      ChainHelper.remove_chain(@profile_b, @test_chain <> "_b")
     end
   end
 
@@ -255,15 +256,15 @@ defmodule Lasso.Config.ProfileIsolationTest do
       chain_config = %{chain_id: 1, name: @test_chain, providers: []}
 
       # Register chain in both profiles
-      :ok = ConfigStore.register_chain_runtime(@profile_a, @test_chain, chain_config)
-      :ok = ConfigStore.register_chain_runtime(@profile_b, @test_chain, chain_config)
+      :ok = ChainHelper.put_chain(@profile_a, @test_chain, chain_config)
+      :ok = ChainHelper.put_chain(@profile_b, @test_chain, chain_config)
 
       # Verify both exist
       assert {:ok, _} = ConfigStore.get_chain(@profile_a, @test_chain)
       assert {:ok, _} = ConfigStore.get_chain(@profile_b, @test_chain)
 
       # Unregister from profile_a
-      :ok = ConfigStore.unregister_chain_runtime(@profile_a, @test_chain)
+      :ok = ChainHelper.remove_chain(@profile_a, @test_chain)
 
       # Verify profile_a no longer has it
       assert {:error, :not_found} = ConfigStore.get_chain(@profile_a, @test_chain)
