@@ -6,6 +6,10 @@ defmodule Lasso.RPC.Selection.ReplayProbe do
   # Ordinary builds expand the probes to their original expressions.
   @compiled System.get_env("LASSO_SELECTOR_TRACE", "") != ""
 
+  # Mix does not track environment variables, so a build that flips the flag must
+  # recompile this module and, through the macro dependency, every probe site.
+  def __mix_recompile__?, do: @compiled != (System.get_env("LASSO_SELECTOR_TRACE", "") != "")
+
   defmacro cursor_fields do
     if @compiled, do: [replay_phase: nil, replay_version: nil], else: []
   end
