@@ -12,7 +12,6 @@ defmodule Lasso.Discovery.Probes.Limits do
 
   alias Lasso.Discovery.{ErrorClassifier, MethodEvidence, Response, TestParams}
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
 
   @min_archive_depth 128_000
   @block_range_tiers [10, 1_000, 10_000]
@@ -287,17 +286,7 @@ defmodule Lasso.Discovery.Probes.Limits do
         %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: i}
       end
 
-    body = Jason.encode!(batch_requests)
-
-    request =
-      Finch.build(
-        :post,
-        url,
-        [{"content-type", "application/json"}],
-        body
-      )
-
-    BoundedHTTP.bounded_request(request, [receive_timeout: timeout], fn
+    Response.batch(url, batch_requests, timeout, fn
       {:ok, %{status: 200, body: response_body}} ->
         case Jason.decode(response_body) do
           {:ok, responses} when is_list(responses) ->

@@ -921,6 +921,21 @@ The example assumes the `example` profile is configured. The callback types
 document the HTTP upgrade refusal, JSON-RPC message refusal, and delivery
 close shapes.
 
+### Shared provider capacity
+
+Configure `:lasso, :provider_capacity` with a `Lasso.RPC.ProviderCapacity`
+adapter for dispatch, upstream WebSocket connections and subscriptions, and discovery. A
+dispatch denial skips the binding before a send is reserved. It records no
+upstream failure. A connection denial delays the socket open by the host's
+retry interval, so its HTTP routes stay available.
+The subscription manager acquires a lease only when opening a physical
+upstream subscription. The same lease covers shared members and retirement.
+An unconfirmed unsubscribe keeps the lease until a successful retry or
+definitive connection loss.
+An acquire callback failure is counted and routing proceeds without a lease.
+Owners release acquired leases when the work ends. Hosts monitor the owner
+PID supplied to the adapter for cleanup after a hard kill.
+
 ### Client-Visible Metadata (Opt-in)
 
 **Query parameter**: `?include_meta=headers|body`

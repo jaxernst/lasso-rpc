@@ -85,7 +85,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
-  alias Lasso.RPC.Response
+  alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
 
   @reconnect_log_threshold 5
@@ -174,6 +174,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     state = %{
       endpoint: endpoint,
+      provider_capacity: :pending,
       profile: endpoint.profile,
       instance_id: instance_id,
       connection: nil,
@@ -429,6 +430,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp do_connect(%{connection: connection} = state, _breaker_id) when is_pid(connection),
     do: {:noreply, state}
 
+  defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
+    facts = fn ->
+      %{instance_id: state.instance_id, transport: :ws, profile: state.profile}
+    end
+
+    case ProviderCapacity.acquire(:connection, facts) do
+      {:ok, lease} -> connect_with_lease(state, breaker_id, lease)
+      {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+    end
+  end
+
   defp do_connect(state, breaker_id) do
     ws_connection_pid = self()
     connection_generation = generate_connection_id()
@@ -448,6 +460,14 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:error, error} ->
         connect_failed(state, breaker_id, error)
     end
+  end
+
+  defp connect_with_lease(state, breaker_id, lease) do
+    do_connect(%{state | provider_capacity: {:ok, lease}}, breaker_id)
+  catch
+    kind, reason ->
+      ProviderCapacity.release(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp connect_failed(state, breaker_id, error) do
@@ -1779,6 +1799,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     write_ws_status(state, :disconnected)
 
     :ok
+  after
+    with {:ok, lease} <- Map.get(state, :provider_capacity),
+         do: ProviderCapacity.release(lease)
   end
 
   # WebSocket event handlers - these are now handled by WSHandler

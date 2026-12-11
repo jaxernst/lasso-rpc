@@ -10,6 +10,7 @@ defmodule Lasso.RPC.RequestRunner do
     ExecutionEnding,
     MissingBlock,
     NullRecovery,
+    ProviderCapacity,
     RequestContext,
     SignedSend,
     StaleHedge
@@ -212,13 +213,24 @@ defmodule Lasso.RPC.RequestRunner do
   defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
-           Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback) do
+           Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
+         {:ok, lease} <- Shell.dispatch_capacity(walk) do
       state = request(state, %{ctx.request | budget: budget})
-      activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout))
+      activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
     else
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
         refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
+
+      {:deny, _retry, _reason} ->
+        walk = Shell.effect(:abandon_receipt, walk)
+
+        refuse(
+          skipped(%{state | walk: walk}, :provider_capacity),
+          id,
+          binding,
+          {:route, :walk_on}
+        )
 
       {:error, reason} ->
         state = %{state | walk: Shell.effect(:abandon_receipt, walk)}
@@ -227,22 +239,42 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp activate(state, id, binding, deadline) do
-    case Shell.activate(deadline, state.walk) do
-      # Retiring here keeps the unretired attempts out of send_attempt's frame during the send.
-      {:ok, walk} ->
-        {walk, attempts} = retire_runner_error(walk, state.attempts)
-        send_attempt(%{state | walk: walk, attempts: attempts}, id, binding)
+  defp activate(state, id, binding, deadline, lease) do
+    case prepare_send(state, deadline, lease) do
+      {:ok, prepared} ->
+        send_attempt(prepared, id, binding, lease)
 
       {:error, walk} ->
-        state = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
-        refuse(skipped(state, :breaker_receipt_stale), id, binding, {:route, :walk_on})
+        refused = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
+        refuse(skipped(refused, :breaker_receipt_stale), id, binding, {:route, :walk_on})
     end
   end
 
-  defp send_attempt(%{walk: walk} = state, id, binding) do
-    {observed, report, walk} = Shell.send_candidate(walk)
+  defp prepare_send(state, deadline, lease) do
+    case Shell.activate(deadline, state.walk) do
+      {:ok, walk} ->
+        {walk, attempts} = retire_runner_error(walk, state.attempts)
+        {:ok, %{state | walk: walk, attempts: attempts}}
 
+      {:error, _walk} = refused ->
+        ProviderCapacity.release(lease)
+        refused
+    end
+  catch
+    kind, reason ->
+      ProviderCapacity.release(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
+  end
+
+  # Hold only the retired walk across the send so earlier response bytes can be collected.
+  defp dispatch(walk, lease) do
+    Shell.send_candidate(walk)
+  after
+    ProviderCapacity.release(lease)
+  end
+
+  defp send_attempt(%{walk: walk} = state, id, binding, lease) do
+    {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
     ctx =

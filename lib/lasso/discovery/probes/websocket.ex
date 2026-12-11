@@ -18,6 +18,7 @@ defmodule Lasso.Discovery.Probes.WebSocket do
   alias __MODULE__.Client
   alias Lasso.Discovery.MethodEvidence
   alias Lasso.JSONRPC.Quantity
+  alias Lasso.RPC.ProviderCapacity
 
   @subscription_types ["newHeads", "logs", "newPendingTransactions"]
 
@@ -45,7 +46,24 @@ defmodule Lasso.Discovery.Probes.WebSocket do
   @spec probe(String.t(), keyword()) :: ws_result()
   def probe(ws_url, opts \\ []) do
     ws_url = ensure_ws_url(ws_url)
-    probe_dedicated(ws_url, opts)
+
+    facts = fn ->
+      %{endpoint: ws_url, transport: :ws, chain_id: opts[:chain_id], origin: :discovery}
+    end
+
+    case ProviderCapacity.with_lease(:connection, facts, fn -> probe_dedicated(ws_url, opts) end) do
+      {:deny, retry, reason} ->
+        %{
+          connected: false,
+          error: {:provider_capacity, retry, reason},
+          connection: nil,
+          unary_requests: nil,
+          subscriptions: nil
+        }
+
+      result ->
+        result
+    end
   end
 
   defp probe_dedicated(ws_url, opts) do
