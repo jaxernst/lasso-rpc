@@ -74,7 +74,7 @@ defmodule LassoWeb.RPCSocket do
 
     admission = Admission.configured()
 
-    with {:ok, scope, %{profile: profile_slug, strategy: strategy} = route} <-
+    with {:ok, %{profile: profile_slug, strategy: strategy} = route, scope} <-
            connect_route(admission, transport_info, params["profile"], connection_id, strategy),
          {:ok, profile_meta} <- ConfigStore.get_profile(profile_slug),
          {:ok, chain_id} <- resolve_chain_id(profile_meta.profile_id, chain_identifier),
@@ -145,7 +145,7 @@ defmodule LassoWeb.RPCSocket do
     case admission do
       nil ->
         with {:ok, slug} <- validate_profile(profile, connection),
-             do: {:ok, nil, %{profile: slug, strategy: strategy}}
+             do: {:ok, %{profile: slug, strategy: strategy}, nil}
 
       adapter ->
         Admission.invoke(adapter, {:connect, transport})

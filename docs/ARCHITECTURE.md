@@ -895,9 +895,9 @@ it to the terminal Outcome without exposing it in client metadata or telemetry.
 
 Set `:lasso, :admission` to a module implementing `LassoWeb.RPC.Admission` to
 authorize WebSocket upgrades, validated inbound messages, and subscription
-delivery. An upgrade grants `{:ok, actor_scope, route}`. A message grants
-`{:ok, route, actor_scope}` for the whole batch and leaves the connection scope
-and route intact. Subscribe and unsubscribe require the connection route.
+delivery. Upgrades and messages both grant `{:ok, route, actor_scope}`. A
+message grant applies to the whole batch and leaves the connection scope and
+route intact. Subscribe and unsubscribe require the connection route.
 Core selects the admission module at upgrade. Configuration changes apply
 to new connections. A catchable callback failure refuses admission.
 A connect route can include a `:notify` PID. Core
@@ -911,7 +911,7 @@ defmodule LocalAdmission do
   @behaviour LassoWeb.RPC.Admission
   @route %{profile: "example", strategy: :priority}
 
-  def admit({:connect, _transport_info}), do: {:ok, :example_actor, @route}
+  def admit({:connect, _transport_info}), do: {:ok, @route, :example_actor}
   def admit({:message, _methods, _count, scope}), do: {:ok, @route, scope}
   def admit({:delivery, _subscription_id, _scope}), do: :ok
 end

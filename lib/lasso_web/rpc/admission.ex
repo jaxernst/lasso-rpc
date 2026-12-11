@@ -20,7 +20,7 @@ defmodule LassoWeb.RPC.Admission do
   route apply to that message. Delivery receives the connection scope.
   """
   @callback admit({:connect, map()}) ::
-              {:ok, term(), route()}
+              {:ok, route(), term()}
               | {:error, Error.t() | {400..599, Plug.Conn.headers(), Error.t()}}
   @callback admit({:message, [String.t()], pos_integer(), term()}) ::
               {:ok, route(), term()} | {:error, Error.t()}
@@ -52,8 +52,7 @@ defmodule LassoWeb.RPC.Admission do
     )
   end
 
-  defp valid?(:connect, {:ok, _, route}), do: valid_route?(route)
-  defp valid?(:message, {:ok, route, _}), do: valid_route?(route)
+  defp valid?(phase, {:ok, route, _}) when phase in [:connect, :message], do: valid_route?(route)
 
   defp valid?(:connect, {:error, {status, headers, %Error{}}}),
     do: status in 400..599 and is_list(headers)

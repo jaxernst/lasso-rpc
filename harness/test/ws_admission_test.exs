@@ -26,7 +26,7 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
 
     Application.put_env(:lasso, :admission_fixture, fn
       {:connect, _transport} ->
-        {:ok, actor, route}
+        {:ok, route, actor}
 
       {:message, ["eth_chainId"], 1, ^actor} ->
         {:ok, route, actor}
@@ -145,7 +145,7 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
 
       Application.put_env(:lasso, :admission_fixture, fn
         {:connect, _} ->
-          {:ok, actor, route}
+          {:ok, route, actor}
 
         {:message, ["eth_subscribe"], 1, ^actor} ->
           {:ok, route, actor}
