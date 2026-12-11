@@ -18,50 +18,92 @@ defmodule Lasso.RPC.RequestOutcome do
   alias Lasso.RPC.{HeadPolicy, RequestContext, RequestProjection}
   alias LassoCore.Outcome
 
-  @spec finish(:ok | :error, term(), RequestContext.t(), map()) :: Outcome.t()
-  def finish(status, value, ctx, observation \\ %{}) do
-    facts =
-      facts(
-        ctx,
-        Map.get_lazy(observation, :ending, fn -> ending(status, ctx) end),
-        Map.get(observation, :elapsed_us)
+  def finish(ctx, terminal, elapsed_us \\ nil) do
+    facts = facts(ctx, elapsed_us)
+    Map.merge(facts, Outcome.request(terminal, facts))
+  end
+
+  def local(ending, error, attrs) do
+    facts = attrs |> Map.put_new(:attempts, 0) |> Outcome.defaults()
+    Map.merge(facts, Outcome.request(local_terminal(ending, error), facts))
+  end
+
+  def envelope(id, status, code, category) do
+    facts = Outcome.defaults(%{op_id: id, ingress_transport: :http})
+    terminal = {ending(:local_error, code, category), nil, nil, code, category, nil}
+    Map.merge(facts, Outcome.request(terminal, facts, :envelope, status))
+  end
+
+  def local_terminal(ending, %JError{code: code, category: category}),
+    do: {ending(ending, code, category), nil, nil, code, category, false}
+
+  def local_terminal(ending, _value), do: {ending, nil, nil, nil, nil, false}
+
+  def terminal(ending, _, %{public_response_attempt: %{kind: :success}} = ctx),
+    do: {ending, :success, provider(ctx), nil, nil, false}
+
+  def terminal(
+        ending,
+        value,
+        %{
+          public_response_attempt: %{
+            kind: :application_error,
+            error_code: code,
+            error_category: category
+          }
+        } = ctx
+      ) do
+    category =
+      case value do
+        %JError{code: ^code, category: :block_not_available} when category == :capability ->
+          :block_not_available
+
+        _ ->
+          category
+      end
+
+    {ending(ending, code, category), :application_error, provider(ctx), code, category,
+     capability_exhaustion?(value, ctx)}
+  end
+
+  def terminal(ending, %JError{code: code, category: category} = error, ctx),
+    do:
+      {ending(ending, code, category), nil, nil, code, category,
+       capability_exhaustion?(error, ctx)}
+
+  def terminal(ending, _value, _ctx), do: local_terminal(ending, nil)
+
+  defp provider(ctx), do: ctx.executed_channel && ctx.executed_channel.provider_id
+
+  defp ending(:local_error, _, :local_capacity_rejection), do: :capacity_rejection
+  defp ending(:local_error, -32_601, _), do: :unsupported
+  defp ending(:local_error, _, :timeout), do: :deadline
+
+  defp ending(ending, _, category)
+       when ending in [:local_error, :upstream_error] and category in [:quota, :rate_limit],
+       do: :rate_limited
+
+  defp ending(ending, _, _), do: ending
+
+  defp capability_exhaustion?(%JError{}, ctx),
+    do:
+      exhausted_ledger?(
+        RequestContext.dispatch_count(ctx),
+        RequestContext.attempted_channels(ctx)
       )
 
-    Outcome.request(%{
-      facts: facts,
-      selected_response: ctx.public_response_attempt,
-      final_error: error_fields(value, facts.attempts, facts.attempted_channels)
-    })
-  end
+  defp capability_exhaustion?(_, _ctx), do: false
 
-  @spec local(atom(), term(), map()) :: Outcome.t()
-  def local(ending, error, attrs) do
-    facts = attrs |> Map.put_new(:attempts, 0) |> Map.put(:ending, ending)
-    Outcome.request(%{facts: facts, final_error: error_fields(error, 0, [])})
-  end
-
-  defp ending(_status, %{public_response_attempt: %{kind: :success}}), do: :upstream_success
-
-  defp ending(_status, %{public_response_attempt: %{kind: :application_error}}),
-    do: :upstream_error
-
-  defp ending(:ok, _ctx), do: :local_success
-  defp ending(:error, _ctx), do: :local_error
-
-  defp error_fields(%JError{code: code, category: category}, attempts, ledger),
-    do: {code, category, capability_exhaustion?(attempts, ledger)}
-
-  defp error_fields(_value, _attempts, _ledger), do: nil
-
-  defp capability_exhaustion?(count, ledger) when count > 0 and length(ledger) == count do
+  defp exhausted_ledger?(count, ledger)
+       when is_integer(count) and count > 0 and length(ledger) == count do
     Enum.all?(ledger, fn attempt ->
       attempt[:exhaustion_category] in [:capability_violation, :method_not_found]
     end)
   end
 
-  defp capability_exhaustion?(_count, _ledger), do: false
+  defp exhausted_ledger?(_count, _ledger), do: false
 
-  defp facts(ctx, ending, elapsed_us) do
+  defp facts(ctx, elapsed_us) do
     {{safety, source}, attempts, refusals, retries} =
       case RequestContext.execution_safety(ctx) do
         nil ->
@@ -83,8 +125,6 @@ defmodule Lasso.RPC.RequestOutcome do
       batch_position: ctx.opts && ctx.opts.batch_position,
       estimated_cu: ctx.opts && ctx.opts.estimated_cu,
       attempts: count,
-      ending: ending,
-      served_provider: ctx.executed_channel && ctx.executed_channel.provider_id,
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),

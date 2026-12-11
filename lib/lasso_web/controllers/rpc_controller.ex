@@ -427,7 +427,11 @@ defmodule LassoWeb.RPCController do
     request_opts = %{request_opts | batch_position: opts[:index]}
     ctx = Lasso.RPC.RequestContext.new(chain_id, "eth_chainId", [], request_opts)
     ctx = %{ctx | opts: request_opts, status: :success}
-    ctx = %{ctx | outcome: RequestOutcome.finish(:ok, nil, ctx)}
+
+    ctx = %{
+      ctx
+      | outcome: RequestOutcome.finish(ctx, RequestOutcome.local_terminal(:local_success, nil))
+    }
 
     {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes}, ctx}
   end
