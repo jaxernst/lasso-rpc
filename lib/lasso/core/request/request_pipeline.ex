@@ -45,6 +45,7 @@ defmodule Lasso.RPC.RequestPipeline do
     PreparedRequest,
     ProviderKnowledge,
     RequestContext,
+    RequestOutcome,
     RequestProjection,
     RequestTerminal,
     RoutingPlan,
@@ -2116,9 +2117,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp finalize_request_terminal({status, value, %RequestContext{} = ctx})
        when status in [:ok, :error] do
+    {ctx, replaced_attempt?} = clear_synthesized_provenance(value, ctx)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
-    request_terminal = build_request_terminal(status, value, ctx)
+    request_terminal = build_request_terminal(status, value, ctx, replaced_attempt?)
 
     ctx = %{
       ctx
@@ -2129,36 +2131,57 @@ defmodule Lasso.RPC.RequestPipeline do
           )
     }
 
-    _enqueue_result =
-      RequestProjection.record_and_enqueue(
-        request_terminal,
-        ctx.method,
-        request_projection_route(ctx),
-        RequestContext.retries(ctx),
-        ctx.opts.request_origin,
-        ctx.account_id,
-        %{
-          ingress_transport: ctx.opts.ingress_transport,
-          requested_profile: ctx.requested_profile,
-          service_profile: ctx.service_profile,
-          effective_profile: ctx.effective_profile,
-          fallback_depth: ctx.fallback_depth,
-          fallback_reason: ctx.fallback_reason,
-          learning_decision: ctx.learning_decision,
-          exhaustion_cause: exhaustion_cause(request_terminal, ctx),
-          selector: selector_cell(ctx)
-        }
-      )
+    diagnostic = %{
+      ingress_transport: ctx.opts.ingress_transport,
+      requested_profile: ctx.requested_profile,
+      service_profile: ctx.service_profile,
+      effective_profile: ctx.effective_profile,
+      fallback_depth: ctx.fallback_depth,
+      fallback_reason: ctx.fallback_reason,
+      learning_decision: ctx.learning_decision,
+      exhaustion_cause: exhaustion_cause(request_terminal, ctx)
+    }
 
-    {status, value, release_execution_payloads(ctx)}
+    route = request_projection_route(ctx)
+    account_id = ctx.account_id
+    ctx = release_execution_payloads(ctx)
+
+    outcome =
+      RequestOutcome.finish(status, value, ctx, %{
+        elapsed_us: request_terminal.elapsed_us,
+        ending: terminal_ending(request_terminal, status, RequestContext.terminal_reason(ctx))
+      })
+
+    RequestProjection.record_and_enqueue(
+      request_terminal,
+      outcome.method,
+      route,
+      outcome.retries,
+      outcome.origin,
+      account_id,
+      diagnostic
+    )
+
+    {status, value, %{ctx | outcome: outcome}}
   end
 
-  defp selector_cell(%RequestContext{opts: %{request_origin: :client} = opts} = ctx) do
-    strategy = if is_binary(opts.provider_override), do: :override, else: opts.strategy
-    {Analysis.selector_class(ctx.method, ctx.block_facts), strategy}
+  defp clear_synthesized_provenance(%JError{category: :indeterminate_dispatch}, ctx) do
+    replaced? =
+      ctx.public_response_attempt != nil and
+        RequestContext.terminal_reason(ctx) != :transaction_indeterminate
+
+    {%{ctx | public_response_attempt: nil}, replaced?}
   end
 
-  defp selector_cell(_ctx), do: nil
+  defp clear_synthesized_provenance(_value, ctx), do: {ctx, false}
+
+  defp terminal_ending(%RequestTerminal.CallerAbandonment{}, _status, _reason), do: :caller_gone
+  defp terminal_ending(%RequestTerminal.Deadline{}, _status, _reason), do: :deadline
+  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :ok, _reason), do: :upstream_success
+  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :error, _reason), do: :upstream_error
+  defp terminal_ending(_fact, :ok, :transaction_found), do: :synthesized
+  defp terminal_ending(_fact, :ok, _reason), do: :local_success
+  defp terminal_ending(_fact, :error, _reason), do: :local_error
 
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 
@@ -2169,19 +2192,17 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @spec build_request_terminal(:ok | :error, term(), RequestContext.t()) :: RequestTerminal.t()
-  defp build_request_terminal(status, value, ctx) do
+  @spec build_request_terminal(:ok | :error, term(), RequestContext.t(), boolean()) ::
+          RequestTerminal.t()
+  defp build_request_terminal(status, value, ctx, replaced_attempt?) do
     ending =
       ErrorChoice.request_ending(
         status,
-        match?(
-          %RequestContext{
-            terminal_attempt_projection: %{
-              recommended_action: :finish_unsafe_indeterminate
-            }
-          },
-          ctx
-        ),
+        replaced_attempt? or
+          match?(
+            %{recommended_action: :finish_unsafe_indeterminate},
+            ctx.terminal_attempt_projection
+          ),
         cancelled_reason(ctx),
         RequestContext.terminal_reason(ctx) == :caller_abandoned,
         match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),

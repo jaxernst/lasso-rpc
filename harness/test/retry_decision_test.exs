@@ -17,6 +17,15 @@ defmodule Lasso.Test.Harness.RetryDecisionTest do
 
   @tag feature: ["core-failover-2"]
   test "an unknown method that fails ambiguously ends indeterminate after one send" do
+    owner = self()
+    previous = Application.get_env(:lasso, :outcome_callback)
+
+    Application.put_env(:lasso, :outcome_callback, fn outcome ->
+      send(owner, {:outcome, outcome})
+    end)
+
+    on_exit(fn -> Application.put_env(:lasso, :outcome_callback, previous) end)
+
     for {method, failure} <- [
           {"vendor_server", {:error, -32_002, "internal server error"}},
           {"vendor_malformed", {:status, 200, [], "invalid json"}}
@@ -26,6 +35,19 @@ defmodule Lasso.Test.Harness.RetryDecisionTest do
         Fleet.script(alternate, method, [], {:answer, "unexpected"})
         {response, sends} = call(tenant, fleets, method, [])
         assert %{"code" => -32_000, "message" => @indeterminate} = response.body["error"]
+
+        assert_receive {:outcome,
+                        %{
+                          method: ^method,
+                          error_code: -32_000,
+                          error_category: :indeterminate_dispatch,
+                          upstream_kind: nil,
+                          served_provider: nil,
+                          attempts: 1,
+                          billable?: false
+                        }},
+                       1_000
+
         assert names(sends) == [primary.name]
       end)
     end

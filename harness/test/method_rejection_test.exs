@@ -11,6 +11,15 @@ defmodule Lasso.Harness.MethodRejectionTest do
   # `request_returned` diagnostic is an upstream response.
   @tag feature: ["core-failover-10"]
   test "a read every upstream rejects as unsupported returns the last rejection" do
+    owner = self()
+    previous = Application.get_env(:lasso, :outcome_callback)
+
+    Application.put_env(:lasso, :outcome_callback, fn outcome ->
+      send(owner, {:outcome, outcome})
+    end)
+
+    on_exit(fn -> Application.put_env(:lasso, :outcome_callback, previous) end)
+
     for {routes, sends} <- [{~w(first second third fourth), 3}, {~w(first second), 2}] do
       assert rejected_walk(routes) ==
                {%{
@@ -35,6 +44,20 @@ defmodule Lasso.Harness.MethodRejectionTest do
     try do
       assert %{body: %{"error" => %{"code" => -32_601}}} =
                Rpc.call(Tenant.credentials(tenant), "eth_getBalance", @balance)
+
+      assert_receive {:outcome,
+                      %{
+                        method: "eth_getBalance",
+                        upstream_kind: :application_error,
+                        error_code: -32_601,
+                        capability_exhaustion: true,
+                        served_provider: provider,
+                        attempts: attempts,
+                        billable?: false
+                      }},
+                     1_000
+
+      assert provider == Enum.at(routes, attempts - 1)
 
       {_, _, request} = Settle.event(requests, &(&1.profile == tenant.profile))
 

@@ -29,6 +29,8 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
   import Plug.Conn
 
   alias Lasso.Config.{ConfigStore, ProfileValidator}
+  alias Lasso.JSONRPC.Error, as: JError
+  alias LassoWeb.RPC.Helpers
 
   @default_profile ProfileValidator.default_profile()
 
@@ -58,6 +60,11 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
 
   defp return_error(conn, error_type, message) do
     {http_status, jsonrpc_code} = error_codes(error_type)
+
+    Helpers.reject_http_body(
+      put_status(conn, http_status),
+      JError.new(jsonrpc_code, message, category: error_type)
+    )
 
     conn
     |> put_status(http_status)

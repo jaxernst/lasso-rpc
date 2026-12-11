@@ -4,6 +4,7 @@ defmodule LassoWeb.ErrorJSON do
   """
 
   alias Lasso.JSONRPC.Error, as: JError
+  alias LassoWeb.RPC.Helpers
 
   # Handle parse errors with JSON-RPC format
   @spec render(String.t(), map()) :: map()
@@ -28,6 +29,11 @@ defmodule LassoWeb.ErrorJSON do
       )
 
     JError.to_response(error_response, nil)
+  end
+
+  def render("406.json", %{conn: conn, reason: %Phoenix.NotAcceptableError{}}) do
+    Helpers.reject_http_envelope(conn, 406, nil, :not_acceptable)
+    render("406.json", %{})
   end
 
   # By default, Phoenix returns the status message from

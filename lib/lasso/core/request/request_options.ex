@@ -33,6 +33,8 @@ defmodule Lasso.RPC.RequestOptions do
             jsonrpc_id_present?: false,
             request_origin: :client,
             batch_item?: false,
+            batch_position: nil,
+            estimated_cu: nil,
             observation_activity: nil,
             capability_revalidation: nil,
             request_context: nil,
@@ -55,6 +57,8 @@ defmodule Lasso.RPC.RequestOptions do
           jsonrpc_id_present?: boolean(),
           request_origin: request_origin(),
           batch_item?: boolean(),
+          batch_position: non_neg_integer() | nil,
+          estimated_cu: non_neg_integer() | nil,
           observation_activity:
             :head | :diagnostic_head | :diagnostic_identity | :revalidation | nil,
           capability_revalidation: Lasso.RPC.ProviderKnowledge.Revalidation.t() | nil,

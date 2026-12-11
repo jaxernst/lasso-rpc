@@ -24,7 +24,7 @@ defmodule LassoWeb.RPCSocket do
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
-  alias Lasso.RPC.{Observability, RequestContext, Response}
+  alias Lasso.RPC.{Observability, RequestContext, RequestOutcome, Response}
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
   alias LassoWeb.RPC.Helpers
   alias LassoWeb.RPCSocket.ItemOwner
@@ -182,7 +182,7 @@ defmodule LassoWeb.RPCSocket do
 
       {:error, _reason} ->
         state = count_item_owner(state, :byte_capacity_rejected)
-        capacity_response(nil, true, state)
+        capacity_response(nil, true, state, nil)
     end
   end
 
@@ -280,7 +280,7 @@ defmodule LassoWeb.RPCSocket do
   end
 
   @impl true
-  def handle_info({:DOWN, monitor, :process, owner_pid, _reason}, state)
+  def handle_info({:DOWN, monitor, :process, owner_pid, reason}, state)
       when is_reference(monitor) and is_pid(owner_pid) do
     case Map.get(state.forwarded_monitors, monitor) do
       nil ->
@@ -295,7 +295,7 @@ defmodule LassoWeb.RPCSocket do
               |> remove_forwarded_item(item_ref, item)
               |> count_item_owner(:owner_down)
 
-            owner_down_response(item, state)
+            owner_down_response(item, state, reason)
 
           _missing_or_stale ->
             state = count_item_owner(state, :stale_down)
@@ -356,6 +356,7 @@ defmodule LassoWeb.RPCSocket do
 
     Enum.each(state.forwarded_items, fn {_item_ref, item} ->
       release_item_reservation(item)
+      publish_pending(item, state, :caller_gone, nil)
     end)
 
     :ok
@@ -372,6 +373,7 @@ defmodule LassoWeb.RPCSocket do
 
           {:invalid, error, response_id} ->
             ByteBudget.release(reservation)
+            note_local_outcome(state, method_of(decoded), :local_error, error)
 
             if RequestValidator.notification?(decoded) do
               {:ok, state}
@@ -384,6 +386,7 @@ defmodule LassoWeb.RPCSocket do
       {:error, _reason} ->
         ByteBudget.release(reservation)
         error = JError.new(-32_700, "Parse error")
+        note_local_outcome(state, nil, :local_error, error)
         response = JError.to_response(error, nil)
         {:reply, :ok, {:text, Jason.encode!(response)}, state}
     end
@@ -429,6 +432,7 @@ defmodule LassoWeb.RPCSocket do
   defp handle_json_rpc(invalid, state, _started_at_us, reservation) do
     ByteBudget.release(reservation)
     error = JError.new(-32_600, "Invalid Request: missing required fields")
+    note_local_outcome(state, method_of(invalid), :local_error, error)
     response = JError.to_response(error, request_id(invalid))
     {:reply, :ok, {:text, Jason.encode!(response)}, state}
   end
@@ -488,19 +492,19 @@ defmodule LassoWeb.RPCSocket do
       map_size(state.forwarded_items) >= @max_forwarded_items ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :capacity_rejected)
-        capacity_response(id, respond?, state)
+        capacity_response(id, respond?, state, method)
 
       state.forwarded_bytes + reservation.bytes > state.forwarded_byte_limit ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :byte_capacity_rejected)
-        capacity_response(id, respond?, state)
+        capacity_response(id, respond?, state, method)
 
       method == "eth_subscribe" and
           map_size(state.subscriptions) + state.pending_subscription_adds +
             state.orphaned_subscription_count >= @max_subscriptions ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :subscription_capacity_rejected)
-        subscription_capacity_response(id, respond?, state)
+        subscription_capacity_response(id, respond?, state, method)
 
       true ->
         start_forwarded_owner(
@@ -528,9 +532,11 @@ defmodule LassoWeb.RPCSocket do
        ) do
     item_ref = make_ref()
     subscription_add? = method == "eth_subscribe"
+    op_id = RequestContext.new_request_id()
 
     work = %ItemOwner.Work{
       chain_id: state.chain_id,
+      op_id: op_id,
       method: method,
       params: params,
       profile: state.profile,
@@ -550,6 +556,8 @@ defmodule LassoWeb.RPCSocket do
           pid: owner_pid,
           monitor: monitor,
           id: id,
+          op_id: op_id,
+          method: method,
           respond?: respond?,
           subscription_add?: subscription_add?,
           lasso_meta_mode: lasso_meta_mode,
@@ -569,7 +577,7 @@ defmodule LassoWeb.RPCSocket do
       {:error, _reason} ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :spawn_failed)
-        capacity_response(id, respond?, state)
+        capacity_response(id, respond?, state, method, op_id)
     end
   end
 
@@ -579,9 +587,11 @@ defmodule LassoWeb.RPCSocket do
          respond?,
          lasso_meta_mode
        ) do
+    outcome = note_context_outcome(:ok, result, updated_ctx)
+
     if respond? do
       frame = success_frame(result, id)
-      maybe_enqueue_metadata(lasso_meta_mode, updated_ctx)
+      maybe_enqueue_metadata(lasso_meta_mode, outcome)
       {:reply, :ok, frame, new_state}
     else
       {:ok, new_state}
@@ -589,11 +599,13 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp handle_local_result(
-         {:error, reason, new_state, _updated_ctx},
+         {:error, reason, new_state, updated_ctx},
          id,
          respond?,
          _lasso_meta_mode
        ) do
+    note_context_outcome(:error, reason, updated_ctx)
+
     if respond? do
       {:reply, :ok, error_frame(reason, id), new_state}
     else
@@ -603,10 +615,11 @@ defmodule LassoWeb.RPCSocket do
 
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
     {result, state} = apply_subscription_result(result, state)
+    outcome = note_context_outcome(:ok, result, updated_ctx)
 
     if item.respond? do
       frame = success_frame(result, item.id)
-      maybe_enqueue_metadata(item.lasso_meta_mode, updated_ctx)
+      maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
       {:ok, state}
@@ -616,9 +629,11 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp handle_forwarded_result({:error, reason, updated_ctx}, item, state) do
+    outcome = note_context_outcome(:error, reason, updated_ctx)
+
     if item.respond? do
       frame = error_frame(reason, item.id)
-      maybe_enqueue_metadata(item.lasso_meta_mode, updated_ctx)
+      maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
       {:ok, state}
@@ -629,7 +644,7 @@ defmodule LassoWeb.RPCSocket do
 
   defp handle_forwarded_result(_invalid_result, item, state) do
     state = maybe_record_orphaned_subscription(state, item)
-    owner_down_response(item, state)
+    owner_down_response(item, state, :result_unavailable)
   end
 
   defp success_frame(%Response.Success{raw_bytes: bytes}, _id), do: {:text, bytes}
@@ -643,9 +658,7 @@ defmodule LassoWeb.RPCSocket do
     {:text, Jason.encode!(response)}
   end
 
-  defp capacity_response(_id, false, state), do: {:ok, state}
-
-  defp capacity_response(id, true, state) do
+  defp capacity_response(id, respond?, state, method, op_id \\ nil) do
     error =
       JError.new(-32_008, "Local request capacity unavailable",
         category: :local_capacity_rejection,
@@ -653,12 +666,11 @@ defmodule LassoWeb.RPCSocket do
         breaker_penalty?: false
       )
 
-    {:reply, :ok, {:text, Jason.encode!(JError.to_response(error, id))}, state}
+    note_local_outcome(state, method, :local_error, error, op_id)
+    if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
   end
 
-  defp subscription_capacity_response(_id, false, state), do: {:ok, state}
-
-  defp subscription_capacity_response(id, true, state) do
+  defp subscription_capacity_response(id, respond?, state, method) do
     error =
       JError.new(-32_008, "Subscription capacity unavailable",
         category: :local_capacity_rejection,
@@ -666,12 +678,11 @@ defmodule LassoWeb.RPCSocket do
         breaker_penalty?: false
       )
 
-    {:reply, :ok, {:text, Jason.encode!(JError.to_response(error, id))}, state}
+    note_local_outcome(state, method, :local_error, error)
+    if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
   end
 
-  defp owner_down_response(%{respond?: false}, state), do: {:ok, state}
-
-  defp owner_down_response(item, state) do
+  defp owner_down_response(item, state, reason) do
     error =
       JError.new(-32_000, "Request outcome unavailable after owner exit",
         category: :server_error,
@@ -679,8 +690,48 @@ defmodule LassoWeb.RPCSocket do
         breaker_penalty?: false
       )
 
-    {:push, {:text, Jason.encode!(JError.to_response(error, item.id))}, state}
+    ending = if reason == :deadline_expired, do: :deadline, else: :local_error
+    publish_pending(item, state, ending, error)
+    if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
   end
+
+  defp note_context_outcome(status, value, %{outcome: existing} = ctx) do
+    outcome = existing || RequestOutcome.finish(status, value, ctx)
+    RequestOutcome.publish(outcome)
+    outcome
+  end
+
+  defp note_local_outcome(state, method, ending, error, op_id \\ nil) do
+    if RequestOutcome.configured?() do
+      RequestOutcome.publish(local_outcome(state, method, ending, error, op_id))
+    end
+  end
+
+  defp publish_pending(item, state, ending, error) do
+    if RequestOutcome.configured?() do
+      RequestOutcome.publish(
+        RequestOutcome.local(ending, error, %{
+          op_id: item[:op_id],
+          method: item[:method],
+          chain_id: state.chain_id,
+          ingress_transport: :ws,
+          attempts: nil
+        })
+      )
+    end
+  end
+
+  defp local_outcome(state, method, ending, error, op_id) do
+    RequestOutcome.local(ending, error, %{
+      op_id: op_id || RequestContext.new_request_id(),
+      method: method,
+      chain_id: state.chain_id,
+      ingress_transport: :ws
+    })
+  end
+
+  defp method_of(%{"method" => method}) when is_binary(method), do: method
+  defp method_of(_), do: nil
 
   defp remove_forwarded_item(state, item_ref, item) do
     release_item_reservation(item)

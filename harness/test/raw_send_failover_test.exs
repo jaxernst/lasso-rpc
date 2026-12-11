@@ -110,6 +110,15 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
   end
 
   test "an unanswered lookup of a possible broadcast ends indeterminate instead of rejected" do
+    owner = self()
+    previous = Application.get_env(:lasso, :outcome_callback)
+
+    Application.put_env(:lasso, :outcome_callback, fn outcome ->
+      send(owner, {:outcome, outcome})
+    end)
+
+    on_exit(fn -> Application.put_env(:lasso, :outcome_callback, previous) end)
+
     for transport <- [:http, :ws],
         lookup <- [
           {:error, -32_000, "transaction indexing is in progress"},
@@ -121,6 +130,18 @@ defmodule Lasso.Test.Harness.RawSendFailoverTest do
         Fleet.script(primary, @lookup, [], lookup)
         Fleet.script(backup, @send, [], {:error, -32_000, "nonce too low"})
         {body, sends, lookups} = submit(tenant, fleets, transport)
+
+        assert_receive {:outcome,
+                        %{
+                          method: @send,
+                          ingress_transport: ^transport,
+                          billable?: false,
+                          upstream_kind: nil,
+                          served_provider: nil,
+                          attempts: 2
+                        }},
+                       1_000
+
         assert_indeterminate(body)
         assert_sends(sends, [primary.name, backup.name])
         assert_lookups(lookups, [primary.name, backup.name])

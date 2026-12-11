@@ -57,7 +57,8 @@ defmodule Lasso.RPC.RequestOptions.Builder do
         ingress_transport: :http,
         failover_on_override: overrides[:failover_on_override] || false,
         timeout_ms: overrides[:timeout_ms] || MethodPolicy.timeout_for(method),
-        request_id: overrides[:request_id] || Logger.metadata()[:request_id],
+        request_id:
+          overrides[:request_id] || conn.assigns[:outcome_op_id] || Logger.metadata()[:request_id],
         jsonrpc_id: overrides[:jsonrpc_id],
         jsonrpc_id_present?: jsonrpc_id_present?(overrides),
         request_origin: overrides[:request_origin] || :client,
