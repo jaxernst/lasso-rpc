@@ -12,9 +12,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Hosts can run Lasso as a Mix dependency. `Lasso.Supervisor` supervises the routing engine, and `LassoWeb.RPCIngress` mounts Lasso's HTTP, batch and WebSocket ingress in the host's own Phoenix endpoint. See [Running Lasso inside a host application](docs/ARCHITECTURE.md#running-lasso-inside-a-host-application).
-- `LassoWeb.RPC.Admission` lets a host select an HTTP route and authorize WebSocket upgrades, messages and subscription deliveries. Grants return `{:ok, route, actor_scope}`, and the opaque actor scope is carried on Outcomes.
+- `LassoWeb.RPC.Admission` lets a host authorize WebSocket upgrades, messages and subscription deliveries; grants return `{:ok, route, actor_scope}`. An HTTP host plug selects the route and actor scope through the connection's private fields. The opaque actor scope is carried on Outcomes and never reaches clients.
 - `Lasso.RPC.ProviderCapacity` lets a host apply shared provider capacity limits to dispatch, physical WebSocket connections and reconnects, subscriptions, and whole discovery runs.
-- An optional `:outcome_callback` receives a body-free terminal Outcome for each request and rejected HTTP envelope.
+- An optional `:outcome_callback` receives one body-free terminal Outcome per request or batch item, and one per rejected HTTP or WebSocket envelope.
 - `Lasso.Fleet.Source.push/2` publishes revisioned profiles and acknowledges completed withdrawals.
 - WebSocket endpoints accept JSON-RPC batch messages and return one response array.
 
