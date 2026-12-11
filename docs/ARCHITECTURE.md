@@ -938,9 +938,11 @@ connection is lost, since the upstream subscription ID is unknown.
 An acquire callback failure is counted and routing proceeds without a lease.
 Each acquire receives a `target` in its facts. Routed work uses
 `{:instance, instance_id, transport}`. Unresolved discovery uses
-`{:endpoint, url, transport}`, including when probing a WebSocket connection.
-Discovery limit measurements that encounter local capacity denial are
-inconclusive and contribute no configuration recommendation.
+`{:endpoint, url, transport}`, using the run's input URL without Basic
+credentials and the transport indicated by its scheme. Discovery acquires
+one lease before a run and holds it across all of its HTTP and WebSocket
+probes. A denial returns `{:deny, retry_after_ms, reason}` before any probe
+is sent and produces no provider evidence or configuration recommendation.
 Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
 lease if that owner is killed.

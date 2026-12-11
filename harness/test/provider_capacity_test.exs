@@ -3,7 +3,6 @@ defmodule Lasso.Harness.ProviderCapacityTest do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Discovery
-  alias Lasso.Discovery.{Probes.Limits, Probes.WebSocket, Response}
   alias Lasso.Fleet.Source
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
@@ -101,91 +100,130 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     end
   end
 
-  test "HTTP discovery holds its lease through the response and denied WS discovery never opens" do
-    fleet = Fleet.start!(self(), "capacity-discovery")
+  test "a denied discovery run sends nothing and returns its retry interval" do
+    fleet = Fleet.start!(self(), "capacity-discovery-denied")
     owner = self()
-    ref = make_ref()
-    url = fleet.url
-    Fleet.script(fleet, "eth_chainId", [], {:answer, "0x7a69"})
-    Application.put_env(:lasso, :provider_capacity, Adapter)
 
-    Application.put_env(:lasso, :probe_capacity_fixture, fn
-      :discovery, %{target: {:endpoint, ^url, :http}, count: 1, owner_pid: pid} ->
-        send(owner, {:admitted_probe, pid})
-        {:ok, {owner, ref}}
-
-      :connection, %{target: {:endpoint, "ws://127.0.0.1:1", :ws}, origin: :discovery} ->
-        {:deny, 80, :connections}
-    end)
-
-    on_exit(fn ->
-      Application.delete_env(:lasso, :provider_capacity)
-      Application.delete_env(:lasso, :probe_capacity_fixture)
+    discovery_capacity(fn :discovery, facts ->
+      send(owner, {:denied_run, facts})
+      {:deny, 100, :busy}
     end)
 
     try do
-      assert {:ok, %{"result" => "0x7a69"}} =
-               Response.request_decoded(%{url: url}, "eth_chainId", [])
+      for {probe, url, transport} <- [
+            {&Discovery.probe/1, fleet.url, :http},
+            {&Discovery.probe_methods/1, fleet.url, :http},
+            {&Discovery.probe_limits/1, fleet.url, :http},
+            {&Discovery.probe_websocket/1, fleet.ws_url, :ws}
+          ] do
+        assert {:deny, 100, :busy} = denial = probe.(url)
+        assert Discovery.generate_capabilities_config(denial) == %{}
+        assert_receive {:denied_run, %{target: {:endpoint, ^url, ^transport}, owner_pid: ^owner}}
+      end
 
-      assert_receive {:admitted_probe, ^owner}
-      assert_receive {:released, ^ref}
-
-      Fleet.pace(fleet, 100)
-      assert {:error, _} = Response.request_decoded(%{url: url}, "eth_chainId", [], timeout: 20)
-      assert_receive {:admitted_probe, ^owner}
-      assert_receive {:released, ^ref}
-
-      assert %{connected: false, error: {:provider_capacity, 80, :connections}} =
-               WebSocket.probe("ws://127.0.0.1:1", timeout: 100)
+      assert Fleet.drain(fleet) == []
+      refute_received {:denied_run, _}
+      refute_received {:released, _}
     after
       Fleet.stop(fleet)
     end
   end
 
-  test "locally denied discovery measurements contribute no limit recommendation" do
-    fleet = Fleet.start!(self(), "capacity-discovery-limits")
-    single_calls = :atomics.new(1, [])
+  test "one discovery lease spans both HTTP and WebSocket probes" do
+    fleet = Fleet.start!(self(), "capacity-discovery-mixed")
+    owner = self()
+    lease = make_ref()
+    first = make_ref()
+    second = make_ref()
     url = fleet.url
-    Fleet.script(fleet, "eth_blockNumber", [], {:answer, "0x1234"})
-    Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
-    Application.put_env(:lasso, :provider_capacity, Adapter)
 
-    Application.put_env(:lasso, :probe_capacity_fixture, fn
-      :discovery, %{target: {:endpoint, ^url, :http}, count: 1} ->
-        if :atomics.add_get(single_calls, 1, 1) <= 2, do: {:ok, nil}, else: {:deny, 100, :busy}
-
-      :discovery, %{target: {:endpoint, ^url, :http}} ->
-        {:deny, 100, :busy}
+    discovery_capacity(fn :discovery, facts ->
+      send(owner, {:acquired_run, facts})
+      {:ok, {owner, lease}}
     end)
+
+    Fleet.script(fleet, "eth_chainId", [{:hold, first}, {:hold, second}], {:answer, "0x7a69"})
+
+    try do
+      task =
+        Task.async(fn ->
+          Discovery.probe(url,
+            probes: [:limits, :websocket],
+            tests: [:block_params],
+            timeout: 3_000,
+            subscription_wait: 20
+          )
+        end)
+
+      pid = task.pid
+      assert_receive {:acquired_run, %{target: {:endpoint, ^url, :http}, owner_pid: ^pid}}, 1_000
+
+      assert_receive {:fleet, _, %{transport: :http, action: {:hold, http}}}, 1_000
+      assert_receive {:fleet, _, %{transport: :ws, action: {:hold, ws}}}, 1_000
+      assert MapSet.new([http, ws]) == MapSet.new([first, second])
+      assert :ok = Fleet.release(fleet, ws, {:answer, "0x7a69"})
+
+      assert_receive {:fleet, _, %{transport: :ws, request: %{"method" => "eth_blockNumber"}}},
+                     1_000
+
+      refute_received {:released, ^lease}
+      assert :ok = Fleet.release(fleet, http, {:answer, "0x7a69"})
+
+      assert %{limits: %{block_params: %{status: :tested}}, websocket: %{connected: true}} =
+               Task.await(task)
+
+      assert_receive {:released, ^lease}
+      refute_received {:released, ^lease}
+      refute_received {:acquired_run, _}
+    after
+      Fleet.stop(fleet)
+    end
+  end
+
+  test "discovery releases its lease once when identity fails or times out" do
+    fleet = Fleet.start!(self(), "capacity-discovery-failure")
+    owner = self()
+    url = fleet.url
+    held = make_ref()
+
+    discovery_capacity(fn :discovery, facts ->
+      lease = make_ref()
+      send(owner, {:acquired_run, facts, lease})
+      {:ok, {owner, lease}}
+    end)
+
+    try do
+      for {action, timeout} <- [
+            {{:error, -32_000, "identity failed"}, 1_000},
+            {{:hold, held}, 100}
+          ] do
+        Fleet.script(fleet, "eth_chainId", [action])
+        task = Task.async(fn -> Discovery.probe_limits(url, timeout: timeout) end)
+        pid = task.pid
+
+        assert_receive {:acquired_run, %{target: {:endpoint, ^url, :http}, owner_pid: ^pid},
+                        lease}
+
+        assert_receive {:fleet, _, %{transport: :http, action: ^action}}, 1_000
+        assert %{identity: %{status: :error}} = Task.await(task)
+        assert_receive {:released, ^lease}
+        refute_received {:released, ^lease}
+        refute_received {:acquired_run, _, _}
+      end
+    after
+      Fleet.release(fleet, held, {:answer, "0x7a69"})
+      Fleet.stop(fleet)
+    end
+  end
+
+  defp discovery_capacity(hook) do
+    Application.put_env(:lasso, :provider_capacity, Adapter)
+    Application.put_env(:lasso, :probe_capacity_fixture, hook)
 
     on_exit(fn ->
       Application.delete_env(:lasso, :provider_capacity)
       Application.delete_env(:lasso, :probe_capacity_fixture)
     end)
-
-    try do
-      probes = [:address_count, :batch_requests, :block_params]
-      results = Limits.probe(url, tests: probes)
-
-      for probe <- probes do
-        assert %{
-                 status: :inconclusive,
-                 value: nil,
-                 reason: {:provider_capacity, 100, :busy},
-                 recommendation: "Measurement skipped due to local provider capacity"
-               } = results[probe]
-      end
-
-      assert Discovery.generate_capabilities_config(%{limits: results}) == %{}
-
-      assert [
-               %{request: %{"method" => "eth_blockNumber"}},
-               %{request: %{"method" => "eth_getLogs", "params" => [%{"address" => [_]}]}}
-             ] =
-               Fleet.drain(fleet)
-    after
-      Fleet.stop(fleet)
-    end
   end
 
   test "every physical connection needs its own grant and denial leaves HTTP live" do

@@ -2,41 +2,13 @@ defmodule Lasso.Discovery.Response do
   @moduledoc "Validates JSON-RPC envelopes before treating discovery responses as evidence."
 
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.ProviderCapacity
   alias Lasso.RPC.Transport.HTTP.Client
 
   @spec request_decoded(map(), String.t(), list(), keyword()) :: {:ok, map()} | {:error, term()}
   def request_decoded(config, method, params, opts \\ []) do
-    exchange(config.url, 1, opts, fn ->
-      with {:ok, response} <-
-             Client.request_decoded(config, method, params, Keyword.put(opts, :request_id, 1)),
-           do: validate(response, 1)
-    end)
-  end
-
-  @doc false
-  def batch(url, requests, timeout, consume) do
-    exchange(url, length(requests), [timeout: timeout], fn ->
-      request =
-        Finch.build(:post, url, [{"content-type", "application/json"}], Jason.encode!(requests))
-
-      Client.Finch.bounded_request(request, [receive_timeout: timeout], consume)
-    end)
-  end
-
-  defp exchange(url, count, opts, run) do
-    facts = fn ->
-      %{
-        target: {:endpoint, url, :http},
-        count: count,
-        deadline_us:
-          System.monotonic_time(:microsecond) + Keyword.get(opts, :timeout, 30_000) * 1_000
-      }
-    end
-
-    case ProviderCapacity.with_lease(:discovery, facts, run) do
-      {:deny, retry, reason} -> {:error, {:provider_capacity, retry, reason}}
-      result -> result
+    with {:ok, response} <-
+           Client.request_decoded(config, method, params, Keyword.put(opts, :request_id, 1)) do
+      validate(response, 1)
     end
   end
 

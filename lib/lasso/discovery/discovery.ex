@@ -32,8 +32,12 @@ defmodule Lasso.Discovery do
   alias Lasso.Discovery.Probes.{Limits, MethodSupport, WebSocket}
   alias Lasso.Discovery.Response
   alias Lasso.JSONRPC.Quantity
+  alias Lasso.Providers.ProviderHeaders
+  alias Lasso.RPC.ProviderCapacity
 
   @available_probes [:methods, :limits, :websocket]
+
+  @type denial :: {:deny, pos_integer(), atom()}
 
   @type probe_results :: %{
           url: String.t(),
@@ -58,10 +62,13 @@ defmodule Lasso.Discovery do
 
   ## Returns
 
-  Map with results from each probe module.
+  Map with results from each probe module, or `{:deny, retry_after_ms, reason}`
+  when the host refuses the run before probing.
   """
-  @spec probe(String.t(), keyword()) :: probe_results()
-  def probe(url, opts \\ []) do
+  @spec probe(String.t(), keyword()) :: probe_results() | denial()
+  def probe(url, opts \\ []), do: with_run(url, fn -> run_probes(url, opts) end)
+
+  defp run_probes(url, opts) do
     probes = Keyword.get(opts, :probes, @available_probes)
     timestamp = DateTime.utc_now()
 
@@ -78,7 +85,7 @@ defmodule Lasso.Discovery do
       end)
 
     Map.merge(results, %{
-      url: elem(Lasso.Providers.ProviderHeaders.split_url(url), 0),
+      url: elem(ProviderHeaders.split_url(url), 0),
       probes_run: probes,
       timestamp: timestamp
     })
@@ -89,17 +96,15 @@ defmodule Lasso.Discovery do
 
   Shorthand for `probe(url, probes: [:methods], ...)`.
   """
-  @spec probe_methods(String.t(), keyword()) :: [map()] | {:aborted, atom()}
+  @spec probe_methods(String.t(), keyword()) :: [map()] | {:aborted, atom()} | denial()
   def probe_methods(url, opts \\ []) do
     level = Keyword.get(opts, :level, :standard)
     timeout = Keyword.get(opts, :timeout, 8_000)
     concurrent = Keyword.get(opts, :concurrent, 3)
 
-    MethodSupport.probe(url,
-      level: level,
-      timeout: timeout,
-      concurrent: concurrent
-    )
+    with_run(url, fn ->
+      MethodSupport.probe(url, level: level, timeout: timeout, concurrent: concurrent)
+    end)
   end
 
   @doc """
@@ -107,8 +112,10 @@ defmodule Lasso.Discovery do
 
   Shorthand for `probe(url, probes: [:limits], ...)`.
   """
-  @spec probe_limits(String.t(), keyword()) :: map()
-  def probe_limits(url, opts \\ []) do
+  @spec probe_limits(String.t(), keyword()) :: map() | denial()
+  def probe_limits(url, opts \\ []), do: with_run(url, fn -> probe_http_limits(url, opts) end)
+
+  defp probe_http_limits(url, opts) do
     timeout = Keyword.get(opts, :timeout, 10_000)
 
     case Response.request_decoded(%{url: ensure_http_url(url)}, "eth_chainId", [],
@@ -139,16 +146,19 @@ defmodule Lasso.Discovery do
 
   Shorthand for `probe(url, probes: [:websocket], ...)`.
   """
-  @spec probe_websocket(String.t(), keyword()) :: map()
-  def probe_websocket(url, opts \\ []) do
-    timeout = Keyword.get(opts, :timeout, 10_000)
-    subscription_wait = Keyword.get(opts, :subscription_wait, 15_000)
+  @spec probe_websocket(String.t(), keyword()) :: map() | denial()
+  def probe_websocket(url, opts \\ []),
+    do: with_run(url, fn -> run_probe(:websocket, url, opts) end)
 
-    WebSocket.probe(url,
-      timeout: timeout,
-      subscription_wait: subscription_wait,
-      chain_id: Keyword.get(opts, :chain_id),
-      provider_capabilities: Keyword.get(opts, :provider_capabilities, %{})
+  defp with_run(url, work) do
+    ProviderCapacity.with_lease(
+      :discovery,
+      fn ->
+        {endpoint, _headers} = ProviderHeaders.split_url(url)
+        transport = if String.starts_with?(endpoint, ["ws://", "wss://"]), do: :ws, else: :http
+        %{target: {:endpoint, endpoint, transport}}
+      end,
+      work
     )
   end
 
@@ -163,7 +173,9 @@ defmodule Lasso.Discovery do
 
   Returns a map suitable for use in provider capabilities configuration.
   """
-  @spec generate_capabilities_config(probe_results()) :: map()
+  @spec generate_capabilities_config(probe_results() | denial()) :: map()
+  def generate_capabilities_config({:deny, _, _}), do: %{}
+
   def generate_capabilities_config(results) do
     config = %{}
 
@@ -219,7 +231,7 @@ defmodule Lasso.Discovery do
   end
 
   defp run_probe(:limits, url, opts) do
-    probe_limits(url, opts)
+    probe_http_limits(url, opts)
   end
 
   defp run_probe(:websocket, url, opts) do
