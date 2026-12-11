@@ -47,6 +47,7 @@ defmodule Lasso.RPC.RequestRunner do
       walk: %{walk | ctx: ctx},
       engine: engine,
       attempts: %{},
+      capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
       bypass?: false
@@ -214,7 +215,7 @@ defmodule Lasso.RPC.RequestRunner do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
-         {:ok, lease} <- Shell.dispatch_capacity(walk) do
+         {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
       state = request(state, %{ctx.request | budget: budget})
       activate(state, id, binding, Budget.attempt_deadline_us(budget, now, timeout), lease)
     else

@@ -27,8 +27,7 @@ defmodule Lasso.Discovery.Response do
   defp exchange(url, count, opts, run) do
     facts = fn ->
       %{
-        endpoint: url,
-        transport: :http,
+        target: {:endpoint, url, :http},
         count: count,
         deadline_us:
           System.monotonic_time(:microsecond) + Keyword.get(opts, :timeout, 30_000) * 1_000

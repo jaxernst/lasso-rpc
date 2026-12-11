@@ -246,27 +246,29 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
       # Let the pool start replacement before the manager delivers its disconnect invalidation.
       :ok = :sys.suspend(manager_pid)
-      on_exit(fn -> if Process.alive?(manager_pid), do: :sys.resume(manager_pid) end)
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :recovery_test}})
-      set_ws_status(profile, chain_id, provider, :disconnected)
-      :ets.delete(:transport_channel_cache, {profile, chain_id, provider, :ws})
 
-      Phoenix.PubSub.broadcast(
-        Lasso.PubSub,
-        Lasso.Topics.provider_event(profile, chain_id),
-        %Lasso.Events.Provider.WSDisconnected{
-          ts: System.system_time(:millisecond),
-          chain_id: chain_id,
-          provider_id: provider,
-          reason: :recovery_test
-        }
-      )
+      try do
+        send(manager_pid, {:ws_disconnected, instance_id, %{reason: :recovery_test}})
+        set_ws_status(profile, chain_id, provider, :disconnected)
+        :ets.delete(:transport_channel_cache, {profile, chain_id, provider, :ws})
 
-      assert TestHelper.eventually(fn ->
-               is_pid(get_pool_state(chain_id).keys[{:newHeads}].resubscribe_pid)
-             end)
+        Phoenix.PubSub.broadcast(
+          Lasso.PubSub,
+          Lasso.Topics.provider_event(profile, chain_id),
+          %Lasso.Events.Provider.WSDisconnected{
+            ts: System.system_time(:millisecond),
+            chain_id: chain_id,
+            provider_id: provider,
+            reason: :recovery_test
+          }
+        )
 
-      :ok = :sys.resume(manager_pid)
+        assert TestHelper.eventually(fn ->
+                 is_pid(get_pool_state(chain_id).keys[{:newHeads}].resubscribe_pid)
+               end)
+      after
+        :ok = :sys.resume(manager_pid)
+      end
 
       refute_receive {:subscription_terminated, ^subscription_id, :continuity_exhausted}, 250
 

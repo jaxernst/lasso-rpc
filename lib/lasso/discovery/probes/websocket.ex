@@ -48,7 +48,7 @@ defmodule Lasso.Discovery.Probes.WebSocket do
     ws_url = ensure_ws_url(ws_url)
 
     facts = fn ->
-      %{endpoint: ws_url, transport: :ws, chain_id: opts[:chain_id], origin: :discovery}
+      %{target: {:endpoint, ws_url, :ws}, chain_id: opts[:chain_id], origin: :discovery}
     end
 
     case ProviderCapacity.with_lease(:connection, facts, fn -> probe_dedicated(ws_url, opts) end) do

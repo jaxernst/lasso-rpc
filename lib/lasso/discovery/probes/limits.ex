@@ -36,6 +36,7 @@ defmodule Lasso.Discovery.Probes.Limits do
   @type test_status ::
           :limited | :unlimited | :supported | :not_supported | :inconclusive | :skipped
   @type test_result :: %{
+          optional(:reason) => term(),
           status: test_status(),
           value: term() | nil,
           recommendation: String.t()
@@ -250,17 +251,26 @@ defmodule Lasso.Discovery.Probes.Limits do
   defp test_batch_requests(url, timeout) do
     test_sizes = [10, 50, 100]
 
-    {max_size, _} =
+    {max_size, result} =
       Enum.reduce_while(test_sizes, {0, nil}, fn size, {_acc, _} ->
         case test_batch_size(url, size, timeout) do
           {:ok, actual} -> {:cont, {size, actual}}
           {:partial, actual} -> {:halt, {actual, :partial}}
+          {:error, {:provider_capacity, _, _} = reason} -> {:halt, {0, reason}}
           {:error, _} -> {:halt, {0, :error}}
           {:server_error, _} -> {:cont, {0, nil}}
         end
       end)
 
     cond do
+      match?({:provider_capacity, _, _}, result) ->
+        %{
+          status: :inconclusive,
+          value: nil,
+          reason: result,
+          recommendation: "Batch measurement skipped due to local provider capacity"
+        }
+
       max_size >= 100 ->
         %{
           status: :supported,

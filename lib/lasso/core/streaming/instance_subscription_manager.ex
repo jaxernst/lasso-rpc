@@ -27,6 +27,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Events.Subscription
   alias Lasso.Fleet.Runtime
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{ProviderCapacity, Response}
@@ -47,6 +48,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :chain_id,
     active_subscriptions: %{},
     retiring: %{},
+    unconfirmed_leases: [],
     members: %{},
     retirement_waiters: %{},
     upstream_index: %{},
@@ -469,7 +471,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       | active_subscriptions: %{},
         upstream_index: %{},
         members: %{},
-        retiring: %{}
+        retiring: %{},
+        unconfirmed_leases: []
     })
   end
 
@@ -478,6 +481,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         do: ProviderCapacity.release(info[:capacity_lease])
 
     for {_, {_, _, lease}} <- state.retiring, do: ProviderCapacity.release(lease)
+    for lease <- state.unconfirmed_leases, do: ProviderCapacity.release(lease)
     :ok
   end
 
@@ -573,6 +577,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       {:deny, retry, reason} ->
         {:reply, {:error, {:provider_capacity, retry, reason}}, state}
 
+      {:unconfirmed, error, lease} ->
+        {:reply, {:error, error},
+         %{state | unconfirmed_leases: [lease | state.unconfirmed_leases]}}
+
       {:error, reason} ->
         Logger.debug("Failed to create upstream subscription",
           instance_id: state.instance_id,
@@ -592,11 +600,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       end
 
     %{
-      instance_id: state.instance_id,
+      target: {:instance, state.instance_id, :ws},
       chain_id: state.chain_id,
       profile: profile,
       provider_id: provider,
-      transport: :ws,
       subscription_kind: elem(key, 0)
     }
   end
@@ -605,6 +612,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     case create_upstream_subscription(instance, key, timeout) do
       {:ok, id} ->
         {:ok, id, lease}
+
+      {:error, %JError{category: :timeout} = error} when not is_nil(lease) ->
+        {:unconfirmed, error, lease}
 
       {:error, _} = error ->
         ProviderCapacity.release(lease)

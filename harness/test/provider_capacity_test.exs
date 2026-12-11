@@ -2,9 +2,9 @@ defmodule Lasso.Harness.ProviderCapacityTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Discovery.{Probes.WebSocket, Response}
+  alias Lasso.Discovery.{Probes.Limits, Probes.WebSocket, Response}
   alias Lasso.Fleet.Source
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-outcome-1"]
@@ -20,6 +20,11 @@ defmodule Lasso.Harness.ProviderCapacityTest do
         nil -> {:ok, nil}
         hook -> hook.(kind, facts)
       end
+    end
+
+    def release({owner, ref, used}) do
+      :atomics.put(used, 1, 0)
+      release({owner, ref})
     end
 
     def release({owner, ref}) do
@@ -44,8 +49,11 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     end)
 
     Application.put_env(:lasso, :capacity_fixture, fn
-      %{provider_id: "capacity-first"} -> {:deny, 100, :inflight}
-      %{owner_pid: pid} when is_pid(pid) -> {:ok, {owner, ref}}
+      %{provider_id: "capacity-first", target: {:instance, id, :http}} when is_binary(id) ->
+        {:deny, 100, :inflight}
+
+      %{target: {:instance, id, :http}, owner_pid: pid} when is_binary(id) and is_pid(pid) ->
+        {:ok, {owner, ref}}
     end)
 
     on_exit(fn ->
@@ -101,11 +109,14 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     Application.put_env(:lasso, :provider_capacity, Adapter)
 
     Application.put_env(:lasso, :probe_capacity_fixture, fn
-      :discovery, %{endpoint: ^url, count: 1, owner_pid: pid} ->
+      :discovery, %{target: {:endpoint, ^url, :http}, count: 1, owner_pid: pid} ->
         send(owner, {:admitted_probe, pid})
         {:ok, {owner, ref}}
 
-      :connection, %{transport: :ws, origin: :discovery} ->
+      :discovery, %{target: {:endpoint, ^url, :http}, count: count} when count > 1 ->
+        {:deny, 100, :busy}
+
+      :connection, %{target: {:endpoint, "ws://127.0.0.1:1", :ws}, origin: :discovery} ->
         {:deny, 80, :connections}
     end)
 
@@ -128,24 +139,30 @@ defmodule Lasso.Harness.ProviderCapacityTest do
 
       assert %{connected: false, error: {:provider_capacity, 80, :connections}} =
                WebSocket.probe("ws://127.0.0.1:1", timeout: 100)
+
+      Fleet.pace(fleet, 0)
+
+      assert %{batch_requests: %{status: :inconclusive, reason: {:provider_capacity, 100, :busy}}} =
+               Limits.probe(url, tests: [:batch_requests])
     after
       Fleet.stop(fleet)
     end
   end
 
-  test "connection denial leaves HTTP live and the owner retains its lease after a grant" do
+  test "every physical connection needs its own grant and denial leaves HTTP live" do
     fleet = Fleet.start!(self(), "capacity-connection")
     owner = self()
-    ref = make_ref()
     allowed = :atomics.new(1, [])
+    Fleet.script(fleet, "fixture_connected", [], {:answer, true})
 
     Application.put_env(:lasso, :provider_capacity, Adapter)
     Application.put_env(:lasso, :capacity_fixture, fn _ -> {:ok, nil} end)
 
     Application.put_env(:lasso, :probe_capacity_fixture, fn
-      :connection, %{instance_id: _, owner_pid: pid} ->
+      :connection, %{target: {:instance, id, :ws}, owner_pid: pid} when is_binary(id) ->
         if :atomics.get(allowed, 1) == 1 do
-          send(owner, {:connection_granted, pid})
+          ref = make_ref()
+          send(owner, {:connection_granted, pid, ref})
           {:ok, {owner, ref}}
         else
           send(owner, {:connection_denied, pid})
@@ -164,21 +181,43 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     try do
       tenant = Tenant.open!([fleet], providers: %{fleet.name => %{"ws_url" => fleet.ws_url}})
 
-      try do
-        assert_receive {:connection_denied, pid}, 5_000
+      replacement =
+        try do
+          assert_receive {:connection_denied, pid}, 5_000
 
-        assert %{status: 200, body: %{"result" => "0x7a69"}} =
-                 Rpc.call(Tenant.credentials(tenant), "eth_chainId")
+          assert %{status: 200, body: %{"result" => "0x7a69"}} =
+                   Rpc.call(Tenant.credentials(tenant), "eth_chainId")
 
-        :atomics.put(allowed, 1, 1)
-        assert_receive {:connection_granted, ^pid}, 5_000
-        assert Process.alive?(pid)
-        refute_received {:released, ^ref}
-      after
-        Tenant.close!(tenant)
-      end
+          :atomics.put(allowed, 1, 1)
+          assert_receive {:connection_granted, ^pid, first}, 5_000
 
-      assert_receive {:released, ^ref}, 5_000
+          assert_receive {:fleet, _,
+                          %{request: %{"method" => "fixture_connected"}, connection: socket}},
+                         5_000
+
+          refute_received {:released, ^first}
+
+          :atomics.put(allowed, 1, 0)
+          send(socket, :fixture_disconnect)
+          assert_receive {:released, ^first}, 5_000
+          assert_receive {:connection_denied, ^pid}, 8_000
+          refute_received {:fleet, _, %{request: %{"method" => "fixture_connected"}}}
+
+          :atomics.put(allowed, 1, 1)
+          assert_receive {:connection_granted, ^pid, replacement}, 5_000
+
+          assert_receive {:fleet, _,
+                          %{request: %{"method" => "fixture_connected"}, connection: other}},
+                         5_000
+
+          assert other != socket
+          refute_received {:released, ^first}
+          replacement
+        after
+          Tenant.close!(tenant)
+        end
+
+      assert_receive {:released, ^replacement}, 5_000
     after
       Fleet.stop(fleet)
     end
@@ -190,6 +229,78 @@ defmodule Lasso.Harness.ProviderCapacityTest do
 
   test "a failed unsubscribe keeps its lease until disconnection" do
     verify_subscription_release({:disconnect, 1011})
+  end
+
+  test "a subscribe timeout retains capacity for the unknown upstream subscription" do
+    provider = Fleet.start!(self(), "capacity-subscribe-timeout")
+    owner = self()
+    lease = make_ref()
+    held = make_ref()
+    used = :atomics.new(1, [])
+
+    Application.put_env(:lasso, :provider_capacity, Adapter)
+    Application.put_env(:lasso, :capacity_fixture, fn _ -> {:ok, nil} end)
+
+    Application.put_env(:lasso, :probe_capacity_fixture, fn
+      :subscription, _ ->
+        case :atomics.compare_exchange(used, 1, 0, 1) do
+          :ok ->
+            {:ok, {owner, lease, used}}
+
+          1 ->
+            send(owner, :subscription_denied)
+            {:deny, 100, :subscriptions}
+        end
+
+      _, _ ->
+        {:ok, nil}
+    end)
+
+    on_exit(fn ->
+      for key <- [:provider_capacity, :capacity_fixture, :probe_capacity_fixture],
+          do: Application.delete_env(:lasso, key)
+    end)
+
+    Fleet.script(provider, "eth_subscribe", [{:hold, held}], {:answer, "unexpected"})
+
+    tenant =
+      Tenant.open!([provider], providers: %{provider.name => %{"ws_url" => provider.ws_url}})
+
+    wire =
+      tenant.rpc_url
+      |> String.replace_prefix("http:", "ws:")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    marker = Settle.listen([:lasso, :websocket, :request, :timeout])
+    ref = wire.reference
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      Rpc.send!(wire, "eth_subscribe", ["logs", %{}], 1)
+      assert_receive {:fleet, _, %{action: {:hold, ^held}, connection: socket}}, 5_000
+      Settle.event(marker, &(&1.method == "eth_subscribe"), 6_000)
+      assert_receive {:rpc_frame, ^ref, {:text, reply}}, 5_000
+      assert %{"id" => 1, "error" => _} = Jason.decode!(reply)
+      assert :ok = Fleet.release(provider, held, {:answer, "created-upstream"})
+
+      for id <- 2..4 do
+        Rpc.send!(wire, "eth_subscribe", ["logs", %{}], id)
+        assert_receive :subscription_denied, 5_000
+        assert_receive {:rpc_frame, ^ref, {:text, reply}}, 5_000
+        assert %{"id" => ^id, "error" => _} = Jason.decode!(reply)
+      end
+
+      refute_received {:fleet, _, %{request: %{"method" => "eth_subscribe"}}}
+      send(socket, :fixture_disconnect)
+      assert_receive {:released, ^lease}, 3_000
+      refute_receive {:released, ^lease}
+    after
+      Settle.unlisten(marker)
+      close_wire(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
   end
 
   defp verify_subscription_release(upstream_reply) do
@@ -204,7 +315,8 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     Application.put_env(:lasso, :capacity_fixture, fn _ -> {:ok, nil} end)
 
     Application.put_env(:lasso, :probe_capacity_fixture, fn
-      :subscription, %{subscription_kind: :logs} = facts ->
+      :subscription, %{target: {:instance, id, :ws}, subscription_kind: :logs} = facts
+      when is_binary(id) ->
         ref = make_ref()
         send(owner, {:acquired_subscription, ref, facts})
         {:ok, {owner, ref}}

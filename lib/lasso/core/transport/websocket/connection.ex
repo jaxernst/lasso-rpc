@@ -432,7 +432,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
     facts = fn ->
-      %{instance_id: state.instance_id, transport: :ws, profile: state.profile}
+      %{target: {:instance, state.instance_id, :ws}, profile: state.profile}
     end
 
     case ProviderCapacity.acquire(:connection, facts) do
@@ -500,7 +500,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     state = schedule_connect_error_recovery(state, jerr)
 
-    {:noreply, state}
+    {:noreply, release_connection_lease(state)}
   end
 
   @impl true
@@ -1400,7 +1400,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     write_ws_status(state, :disconnected)
-    {:noreply, state}
+    {:noreply, release_connection_lease(state)}
   end
 
   # Handle unexpected disconnects (network errors, crashes, abrupt TCP close)
@@ -1490,7 +1490,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
       state = schedule_reconnect_with_circuit_check(state)
       write_ws_status(state, :disconnected)
-      {:noreply, state}
+      {:noreply, release_connection_lease(state)}
     rescue
       e ->
         Logger.error("Error in ws_disconnect error handler: #{inspect(e)}")
@@ -1739,7 +1739,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     state = schedule_reconnect_with_circuit_check(state)
     write_ws_status(state, :disconnected)
-    {:noreply, state}
+    {:noreply, release_connection_lease(state)}
   end
 
   # Typed failures clear the client first; this exit belongs to a pending handshake.
@@ -1800,9 +1800,15 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     :ok
   after
-    with {:ok, lease} <- Map.get(state, :provider_capacity),
-         do: ProviderCapacity.release(lease)
+    release_connection_lease(state)
   end
+
+  defp release_connection_lease(%{provider_capacity: {:ok, lease}} = state) do
+    ProviderCapacity.release(lease)
+    %{state | provider_capacity: :pending}
+  end
+
+  defp release_connection_lease(state), do: state
 
   # WebSocket event handlers - these are now handled by WSHandler
   # and communicated back via messages

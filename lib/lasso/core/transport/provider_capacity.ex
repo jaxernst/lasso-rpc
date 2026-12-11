@@ -3,19 +3,27 @@ defmodule Lasso.RPC.ProviderCapacity do
   Optional capacity policy for provider work. Callbacks do only local, non-blocking
   work and must never link, trap exits, or send exit signals. Hosts that retain
   leases monitor the supplied owner PID for cleanup after an untrappable kill.
+  Each acquire supplies `facts.target` as `{:instance, instance_id, transport}`
+  for a known provider instance or `{:endpoint, url, transport}` for an
+  unresolved discovery endpoint.
   """
   alias Lasso.RPC.HostHook
 
-  @callback acquire(atom(), map()) :: {:ok, term()} | {:deny, pos_integer(), atom()}
+  @type target :: {:instance | :endpoint, String.t(), :http | :ws}
+  @type facts :: %{
+          required(:target) => target(),
+          required(:owner_pid) => pid(),
+          optional(atom()) => term()
+        }
+
+  @callback acquire(atom(), facts()) :: {:ok, term()} | {:deny, pos_integer(), atom()}
   @callback release(term()) :: :ok
 
   @doc false
-  def acquire(kind, facts) do
-    case Application.get_env(:lasso, :provider_capacity) do
-      nil -> {:ok, nil}
-      adapter -> acquire(adapter, kind, facts)
-    end
-  end
+  def configured, do: Application.get_env(:lasso, :provider_capacity)
+
+  @doc false
+  def acquire(kind, facts), do: acquire(configured(), kind, facts)
 
   @doc false
   def with_lease(kind, facts, work) do
@@ -28,7 +36,10 @@ defmodule Lasso.RPC.ProviderCapacity do
     release(lease)
   end
 
-  defp acquire(adapter, kind, facts) do
+  @doc false
+  def acquire(nil, _kind, _facts), do: {:ok, nil}
+
+  def acquire(adapter, kind, facts) do
     run(kind, {:ok, nil}, fn ->
       case adapter.acquire(kind, Map.put(facts.(), :owner_pid, self())) do
         {:ok, nil} ->

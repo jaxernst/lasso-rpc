@@ -842,11 +842,12 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc false
-  def dispatch_capacity(%{channel: channel, ctx: ctx}) do
-    ProviderCapacity.acquire(:dispatch, fn ->
+  def dispatch_capacity(nil, _walk), do: {:ok, nil}
+
+  def dispatch_capacity(adapter, %{channel: channel, ctx: ctx}) do
+    ProviderCapacity.acquire(adapter, :dispatch, fn ->
       %{
-        instance_id: channel.instance_id,
-        transport: channel.transport,
+        target: {:instance, channel.instance_id, channel.transport},
         provider_id: channel.provider_id,
         profile: channel.profile,
         actor_scope: ctx.actor_scope,
