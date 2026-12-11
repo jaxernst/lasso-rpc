@@ -84,6 +84,7 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
       end
 
     observation = read_observation(chain_id, instance_id)
+    {blocks_behind, head_lag} = StatusHelpers.head_lag(chain_id, instance_id, snapshot, threshold)
 
     %{
       id: provider_id,
@@ -121,7 +122,8 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
       consensus_height: qualified_height(snapshot),
       lag_threshold_blocks: threshold,
       request_budget_handle: instance_config[:request_budget_handle],
-      blocks_behind: StatusHelpers.blocks_behind(chain_id, instance_id, snapshot, threshold)
+      blocks_behind: blocks_behind,
+      head_lag: head_lag
     }
   end
 

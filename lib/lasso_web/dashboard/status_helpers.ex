@@ -5,7 +5,6 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
   """
 
   alias Lasso.BlockSync.{Observation, Registry}
-  alias Lasso.Fleet.SystemView
 
   # Configuration: maximum blocks a provider can lag behind before showing as "syncing"
   # Read from application config at runtime
@@ -57,11 +56,7 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
         :recovering
 
       fields.health_status == :healthy ->
-        block_lag_to_status(
-          fields.chain_id,
-          fields.instance_id || fields.provider_id,
-          fields.profile_id
-        )
+        block_lag_to_status(fields.head_lag)
 
       fields.health_status in [:unhealthy, :degraded, :misconfigured] ->
         :degraded
@@ -73,11 +68,7 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
         :recovering
 
       fields.connection_status == :connected ->
-        block_lag_to_status(
-          fields.chain_id,
-          fields.instance_id || fields.provider_id,
-          fields.profile_id
-        )
+        block_lag_to_status(fields.head_lag)
 
       fields.connection_status in [:disconnected, :rate_limited] ->
         :degraded
@@ -105,10 +96,7 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
       connection_status: Map.get(provider, :status, :unknown),
       consecutive_failures: Map.get(provider, :consecutive_failures, 0),
       probe_consecutive_failures: Map.get(provider, :probe_consecutive_failures, 0),
-      chain_id: Map.get(provider, :chain_id),
-      profile_id: Map.get(provider, :profile_id),
-      provider_id: Map.get(provider, :id),
-      instance_id: Map.get(provider, :instance_id),
+      head_lag: Map.get(provider, :head_lag, :unavailable),
       http_rate_limited: Map.get(provider, :http_rate_limited, false),
       ws_rate_limited: Map.get(provider, :ws_rate_limited, false),
       is_in_cooldown: Map.get(provider, :is_in_cooldown, false),
@@ -168,131 +156,54 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
       fields.ws_status in [:disconnected, :reconnecting]
   end
 
-  defp block_lag_to_status(chain, provider_id, profile_id) do
-    case check_block_lag(chain, provider_id, profile_id) do
-      :synced -> :healthy
-      :lagging -> :lagging
-      :degraded_no_data -> :degraded
-      :unavailable -> :unknown
-    end
-  end
+  defp block_lag_to_status(:synced), do: :healthy
+  defp block_lag_to_status(:lagging), do: :lagging
+  defp block_lag_to_status(:degraded_no_data), do: :degraded
+  defp block_lag_to_status(:unavailable), do: :unknown
 
-  @doc """
-  Check whether all assessable transports lag a qualified profile reference.
+  @doc "Derives the best transport's block distance and the lag verdict from one head snapshot."
+  def head_lag(chain_id, instance_id, snapshot, threshold) do
+    observations = Registry.get_observations(chain_id, instance_id)
+    now_ms = System.system_time(:millisecond)
 
-  HTTP uses its poll-start reference, and WebSocket uses the fresh observed head.
-  Missing, stale, or ambiguous evidence never establishes a lagging verdict.
-
-  Returns:
-  - :synced - Within acceptable lag threshold
-  - :lagging - Beyond lag threshold
-  - :degraded_no_data - Block height polling is failing (distinct from startup transient)
-  - :unavailable - No lag data available (fail-open for startup/transient)
-  """
-  def check_block_lag(chain_id, provider_id), do: check_block_lag(chain_id, provider_id, nil)
-
-  def check_block_lag(chain_id, provider_id, profile_id)
-      when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) do
-    entry = SystemView.entry(SystemView.current(), profile_id)
-    threshold = lag_threshold_blocks(entry.chains[chain_id])
-
-    case Enum.find(Map.get(entry.providers, chain_id, []), &(&1.instance_id == provider_id)) do
-      nil ->
-        :unavailable
-
-      _ when threshold == 0 ->
-        :synced
-
-      _ ->
-        classify_head_lag(
+    assessments =
+      for %{transport: transport} <- observations, snapshot != nil do
+        Observation.assess_transport(
           chain_id,
-          provider_id,
-          SystemView.head_snapshot(entry, chain_id),
-          threshold
+          instance_id,
+          transport,
+          snapshot,
+          threshold,
+          now_ms
         )
-    end
+      end
+
+    lags = for %{lag: lag} when is_integer(lag) <- assessments, do: lag
+    blocks_behind = if lags != [], do: max(0, -Enum.max(lags))
+
+    {blocks_behind, classify_head_lag(assessments, threshold, observations, now_ms)}
   end
 
-  def check_block_lag(_chain, _provider_id, _profile_id), do: :unavailable
+  defp classify_head_lag(_assessments, 0, _observations, _now_ms), do: :synced
 
-  defp classify_head_lag(chain_id, instance_id, snapshot, threshold) do
-    assessments = transport_assessments(chain_id, instance_id, snapshot, threshold)
+  defp classify_head_lag(assessments, _threshold, observations, now_ms) do
     assessed = Enum.reject(assessments, &(&1.status == :unknown))
 
     cond do
-      Enum.any?(assessed, &(&1.status == :eligible)) ->
-        :synced
-
-      assessed != [] and Enum.all?(assessed, &(&1.status == :lagging)) ->
-        :lagging
-
-      check_block_height_source_status(chain_id, instance_id) == :polling_failing ->
-        :degraded_no_data
-
-      true ->
-        :unavailable
+      Enum.any?(assessed, &(&1.status == :eligible)) -> :synced
+      assessed != [] and Enum.all?(assessed, &(&1.status == :lagging)) -> :lagging
+      polling_failing?(observations, now_ms) -> :degraded_no_data
+      true -> :unavailable
     end
   end
 
-  defp transport_assessments(_chain_id, _instance_id, nil, _threshold), do: []
-
-  defp transport_assessments(chain_id, instance_id, snapshot, threshold) do
-    for observation <- Registry.get_observations(chain_id, instance_id) do
-      Observation.assess_transport(
-        chain_id,
-        instance_id,
-        observation.transport,
-        snapshot,
-        threshold
-      )
-    end
+  defp polling_failing?(observations, now_ms) do
+    observations != [] and
+      Enum.all?(observations, fn observation ->
+        now_ms - observation.observed_at_ms >
+          Observation.effective_stale_after_ms(observation, nil)
+      end)
   end
-
-  @doc """
-  Blocks behind the profile's qualified head, from the provider's best assessable
-  transport. Uses the same assessments as `check_block_lag/3`, so the displayed
-  lag and the lagging status always agree. Returns nil when no transport can be
-  compared with a qualified profile reference.
-  """
-  def blocks_behind(chain_id, instance_id, snapshot, threshold) do
-    lags =
-      for %{lag: lag} when is_integer(lag) <-
-            transport_assessments(chain_id, instance_id, snapshot, threshold),
-          do: lag
-
-    if lags != [], do: max(0, -Enum.max(lags))
-  end
-
-  @doc """
-  Check the status of block height tracking for a provider.
-
-  Returns:
-  - :ok - Block height tracking is working (has recent height data)
-  - :polling_failing - No recent height data
-  """
-  def check_block_height_source_status(chain_id, provider_id)
-      when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) do
-    now_ms = System.system_time(:millisecond)
-    observations = Registry.get_observations(chain_id, provider_id)
-
-    cond do
-      observations == [] ->
-        :ok
-
-      Enum.any?(observations, fn observation ->
-        now_ms - observation.observed_at_ms <=
-            Observation.effective_stale_after_ms(observation, nil)
-      end) ->
-        :ok
-
-      true ->
-        :polling_failing
-    end
-  catch
-    :exit, _ -> :ok
-  end
-
-  def check_block_height_source_status(_chain, _provider_id), do: :ok
 
   @doc "Get provider status label with enhanced classifications"
   def provider_status_label(provider) do

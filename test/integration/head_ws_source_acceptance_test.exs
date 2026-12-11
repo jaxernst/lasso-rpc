@@ -8,7 +8,6 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
   alias Lasso.Providers.{Catalog, HeadEvidence}
   alias Lasso.RPC.Selection
   alias Lasso.RPC.Selection.CandidateCursor
-  alias LassoWeb.Dashboard.StatusHelpers
   alias LassoWeb.Dashboard.EventStream
 
   test "newHeads source events drive branch and lag evidence for operators and routing", %{
@@ -98,7 +97,7 @@ defmodule Lasso.RPC.HeadWsSourceAcceptanceTest do
     send_head(chain, minority, 90, "0xbbb")
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      StatusHelpers.check_block_lag(chain, ids[minority], profile) == :lagging
+      ChainHelper.dashboard_head_lag(chain, ids[minority], profile) == :lagging
     end)
 
     assert {:ok, %{provider_id: ^majority_a}, _} =

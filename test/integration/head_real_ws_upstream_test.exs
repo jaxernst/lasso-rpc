@@ -8,7 +8,6 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
   alias Lasso.Providers.{Catalog, HeadEvidence}
   alias Lasso.RPC.Selection
   alias Lasso.RPC.Selection.CandidateCursor
-  alias LassoWeb.Dashboard.StatusHelpers
 
   defmodule HTTPUpstream do
     import Plug.Conn
@@ -216,7 +215,7 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
     send_head(connected[hd(providers)], 90, "0xbbb")
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      StatusHelpers.check_block_lag(chain, ids[hd(providers)], profile) == :lagging
+      ChainHelper.dashboard_head_lag(chain, ids[hd(providers)], profile) == :lagging
     end)
 
     Lasso.Test.Eventually.assert_eventually(
@@ -229,7 +228,7 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
       timeout: 9_000
     )
 
-    assert StatusHelpers.check_block_lag(chain, ids[hd(providers)], profile) != :lagging
+    assert ChainHelper.dashboard_head_lag(chain, ids[hd(providers)], profile) != :lagging
 
     assert_receive {:upstream_subscribe, ^minority, _socket}, 8_000
 
@@ -247,7 +246,7 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
         {:ok, %{ws_status: %{status: :active}}},
         Worker.get_status(chain, ids[hd(providers)])
       ) and
-        StatusHelpers.check_block_lag(chain, ids[hd(providers)], profile) == :synced
+        ChainHelper.dashboard_head_lag(chain, ids[hd(providers)], profile) == :synced
     end)
 
     assert {:ok, {_connection_pid, _generation}} =
