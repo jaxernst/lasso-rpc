@@ -103,14 +103,14 @@ defmodule Lasso.Fleet.Publisher do
     with :ok <- check_revision(revisions, source, revision),
          {:ok, fleet} <- Source.build(documents),
          {:ok, physical, previous, removed} <-
-           publish_documents(fleet, Map.put(revisions, source, revision), deadline) do
-      deadline = deadline || deadline(@compat_timeout_ms)
+           publish_documents(fleet, Map.put(revisions, source, revision)) do
       if removed != [], do: Runtime.runtime_provider_removal_barrier()
 
       records = if ack == :retired, do: Runtime.pending_cleanups(), else: removed
-      {close, closed} = close_available(state, records, deadline)
+      timeout = if ack == :retired, do: @recovery_timeout_ms, else: @compat_timeout_ms
+      {close, closed} = close_available(state, records, deadline(timeout))
       runtime = Runtime.reconcile(previous, fleet, ack == :reload)
-      state = state |> schedule_recovery(physical) |> start_retirement(closed, deadline)
+      state = state |> schedule_recovery(physical) |> start_retirement(closed)
 
       result =
         if ack == :retired,
@@ -197,18 +197,18 @@ defmodule Lasso.Fleet.Publisher do
     kind, reason -> {:error, {:profile_publication_failed, {kind, reason}}}
   end
 
-  defp publish_documents(fleet, revisions, deadline) do
+  defp publish_documents(fleet, revisions) do
     previous = Catalog.snapshot()
     generation = ConfigStore.route_generation() + 1
 
-    with {:ok, retirement, removed} <- publish_views(fleet, generation, revisions, deadline) do
+    with {:ok, retirement, removed} <- publish_views(fleet, generation, revisions) do
       {:ok, retirement, previous, removed}
     end
   end
 
-  defp publish_views(fleet, generation, revisions, deadline) do
+  defp publish_views(fleet, generation, revisions) do
     with {:ok, config} <- prepare_config_view(fleet) do
-      case publish_fleet(fleet, config, generation, revisions, deadline) do
+      case publish_fleet(fleet, config, generation, revisions) do
         {:ok, _, _} = result ->
           result
 
@@ -281,40 +281,31 @@ defmodule Lasso.Fleet.Publisher do
   def handle_info({:runtime_provider_removal_continue, _ref}, state), do: {:noreply, state}
 
   defp close_available(state, records, deadline) do
-    active = MapSet.new(state.retirements, fn {_ref, {_deadline, {key, _}}} -> key end)
-
-    records
-    |> Enum.reject(fn {key, _} -> MapSet.member?(active, key) end)
-    |> Enum.sort_by(&elem(&1, 1))
-    |> Enum.uniq_by(&elem(&1, 0))
-    |> Runtime.close_attachments(deadline)
+    active = MapSet.new(state.retirements, &elem(&1, 1))
+    records |> Enum.reject(&MapSet.member?(active, &1)) |> Runtime.close_attachments(deadline)
   end
 
-  defp start_retirement(%{retirements: retirements} = state, [], deadline)
+  defp start_retirement(%{retirements: retirements} = state, [])
        when map_size(retirements) == 0 do
-    schedule_recovery(state, Runtime.stop_withdrawn_chains(deadline))
+    schedule_recovery(state, Runtime.stop_withdrawn_chains(deadline(@compat_timeout_ms)))
   end
 
-  defp start_retirement(state, records, deadline) do
+  defp start_retirement(state, records) do
     Enum.reduce(records, state, fn record, acc ->
-      task = Task.async(fn -> Runtime.retire_attachment(record, deadline) end)
-      put_in(acc.retirements[task.ref], {deadline, record})
+      task =
+        Task.async(fn -> Runtime.retire_attachment(record, deadline(@recovery_timeout_ms)) end)
+
+      put_in(acc.retirements[task.ref], record)
     end)
   end
 
-  defp finish_retirement(state, ref, result) do
-    {{deadline, {key, _}}, retirements} = Map.pop!(state.retirements, ref)
-    pending = pending_records()
-    state = settle_waiters(%{state | retirements: retirements}, pending)
-
-    result =
-      if result == :ok and Enum.any?(pending, &match?({^key, _}, &1)),
-        do: {:error, :pending_provider_cleanup},
-        else: result
+  defp finish_retirement(state, ref, attachment_result) do
+    state = update_in(state.retirements, &Map.delete(&1, ref))
 
     state
-    |> schedule_recovery(result)
-    |> schedule_recovery(Runtime.stop_withdrawn_chains(deadline))
+    |> settle_waiters(pending_records())
+    |> schedule_recovery(attachment_result)
+    |> schedule_recovery(Runtime.stop_withdrawn_chains(deadline(@compat_timeout_ms)))
   end
 
   defp settle_waiters(state, pending) do
@@ -347,18 +338,13 @@ defmodule Lasso.Fleet.Publisher do
     pending = pending_records()
     state = settle_waiters(%{state | monitors: monitor_workers(state.monitors)}, pending)
 
-    deadline =
-      Enum.reduce(state.waiters, deadline(@recovery_timeout_ms), fn {_, wait, _}, acc ->
-        max(wait, acc)
-      end)
-
-    {closed_result, closed} = close_available(state, pending, deadline)
+    {closed_result, closed} = close_available(state, pending, deadline(@recovery_timeout_ms))
     state = if result == :ok and closed_result == :ok, do: %{state | attempt: 0}, else: state
 
     state
     |> schedule_recovery(result)
     |> schedule_recovery(closed_result)
-    |> start_retirement(closed, deadline)
+    |> start_retirement(closed)
   end
 
   defp monitor_workers(monitors) do
@@ -399,7 +385,7 @@ defmodule Lasso.Fleet.Publisher do
       with {:ok, _, stopped} <- Reconciler.prepare(fleet),
            {:ok, _} <- Reconciler.prepare_chains(fleet) do
         Runtime.runtime_reconcile_status([
-          Reconciler.retire(stopped, snapshot, nil),
+          Reconciler.retire(stopped, snapshot),
           Runtime.reconcile(snapshot, fleet, false)
         ])
       end
@@ -411,16 +397,16 @@ defmodule Lasso.Fleet.Publisher do
   defp republish(fleet, generation) do
     previous = Catalog.snapshot()
 
-    with {:ok, retirement, _} <- publish_views(fleet, generation, revisions(), nil) do
+    with {:ok, retirement, _} <- publish_views(fleet, generation, revisions()) do
       Runtime.runtime_reconcile_status([retirement, Runtime.reconcile(previous, fleet, false)])
     end
   end
 
-  defp publish_fleet(fleet, config, generation, revisions, deadline) do
+  defp publish_fleet(fleet, config, generation, revisions) do
     with {:ok, started, stopped} <- Reconciler.prepare(fleet) do
       case Reconciler.prepare_chains(fleet) do
         {:ok, chains} ->
-          case commit(fleet, config, generation, stopped, revisions, deadline) do
+          case commit(fleet, config, generation, stopped, revisions) do
             {:ok, _, _} = committed ->
               committed
 
@@ -437,7 +423,7 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp commit(fleet, config, generation, stopped, revisions, deadline) do
+  defp commit(fleet, config, generation, stopped, revisions) do
     previous = Catalog.snapshot()
 
     with {:ok, snapshot, routes} <-
@@ -454,7 +440,7 @@ defmodule Lasso.Fleet.Publisher do
         Tables.release(previous[:config_table], 30_000)
       end
 
-      {:ok, Reconciler.retire(stopped, previous, deadline), removed}
+      {:ok, Reconciler.retire(stopped, previous), removed}
     end
   end
 

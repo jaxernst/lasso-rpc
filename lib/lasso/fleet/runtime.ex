@@ -14,6 +14,7 @@ defmodule Lasso.Fleet.Runtime do
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Fleet.{Reconciler, SendDrain}
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.RPC.TransportRegistry
 
   @runtime_supervisors [
@@ -427,25 +428,39 @@ defmodule Lasso.Fleet.Runtime do
   end
 
   @spec retire_attachment(cleanup(), integer()) :: :ok | {:error, term()}
-  def retire_attachment(record, deadline) do
-    result = detach_subscriptions(record, deadline)
+  def retire_attachment({{profile, chain, provider, instance}, _} = record, deadline) do
+    detach? = Catalog.lookup_instance_id(profile, chain, provider) != instance
 
-    with :ok <- SendDrain.await([record], deadline),
-         :ok <- result do
+    with :ok <- request_detachment(detach?, profile, chain, provider, instance, deadline),
+         :ok <- SendDrain.await([record], deadline),
+         :ok <- await_subscriptions(instance, record, detach?) do
       :ets.delete_object(@pending_cleanup_table, record)
       :ok
     end
   end
 
-  defp detach_subscriptions({{profile, chain, provider, instance}, _} = record, deadline) do
-    detach? = Catalog.lookup_instance_id(profile, chain, provider) != instance
+  defp await_subscriptions(instance, record, detach?) do
+    socket = GenServer.whereis(Connection.via_instance_name(instance))
 
-    with :ok <- request_detachment(detach?, profile, chain, provider, instance, deadline) do
-      retirement_call(
+    try do
+      GenServer.call(
         InstanceSubscriptionManager.via(instance),
-        {:await_retirement, record, detach?, deadline},
-        deadline
+        {:await_retirement, record, detach?},
+        :infinity
       )
+    catch
+      :exit, _ ->
+        # InstanceSupervisor shuts down the socket after losing its manager. Wait through
+        # that shutdown before treating the lost manager's unsubscribe obligations as complete.
+        if socket do
+          monitor = Process.monitor(socket)
+
+          receive do
+            {:DOWN, ^monitor, :process, ^socket, _} -> :ok
+          end
+        else
+          :ok
+        end
     end
   end
 

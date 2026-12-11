@@ -223,7 +223,10 @@ defmodule Lasso.Harness.FleetSourceTest do
       old_pid = old.pid
       replacement_pid = replacement.pid
 
-      assert_receive {:fleet, ^old_pid, %{request: %{"method" => "eth_subscribe"}}}, 3_000
+      assert_receive {:fleet, ^old_pid,
+                      %{request: %{"method" => "eth_subscribe"}, connection: old_socket}},
+                     3_000
+
       assert_receive {:rpc_frame, ^reference, {:text, reply}}, 3_000
       assert %{"result" => _} = Jason.decode!(reply)
 
@@ -258,7 +261,14 @@ defmodule Lasso.Harness.FleetSourceTest do
       assert Task.yield(withdrawal, 0) == nil
       assert :ok = Fleet.release(old, token, {:answer, true})
       assert :ok = Task.await(withdrawal, 8_000)
-      Rpc.await_upstream_websocket(survivor, old)
+
+      # The five-second transition straddles Cowboy's keep-alive request timeout.
+      start_supervised!({Finch, name: __MODULE__.SurvivorFinch})
+      Fleet.script(old, @method, [], {:answer, "0x17"})
+      Rpc.await_upstream_websocket(survivor, old, finch: __MODULE__.SurvivorFinch)
+
+      assert_receive {:fleet, ^old_pid, %{connection: ^old_socket, action: {:answer, "0x17"}}},
+                     3_000
     after
       Application.delete_env(:lasso, :runtime_provider_removal_barrier)
 
@@ -812,6 +822,132 @@ defmodule Lasso.Harness.FleetSourceTest do
       Tenant.close!(survivor)
       Fleet.stop(provider)
     end
+  end
+
+  test "BlockSync reacquires newHeads when only its manager crashes" do
+    provider = Fleet.start!(self(), "restart-heads")
+
+    options =
+      put_in(ws_options([provider]), [:providers, provider.name, "background_observations"], true)
+
+    tenant = Tenant.open!([provider], options)
+
+    try do
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, provider.name)
+
+      worker =
+        Settle.await("BlockSync worker starts", fn ->
+          if pid = GenServer.whereis(Lasso.BlockSync.Worker.via(31_337, instance)), do: {:ok, pid}
+        end)
+
+      provider_pid = provider.pid
+
+      assert_receive {:fleet, ^provider_pid,
+                      %{request: %{"method" => "eth_subscribe", "params" => ["newHeads"]}} =
+                        upstream},
+                     15_000
+
+      deliver_head(upstream, worker, instance, 710)
+
+      socket = Process.monitor(upstream.connection)
+      manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
+      circuit = GenServer.whereis(Lasso.Core.Support.CircuitBreaker.via_name({instance, :ws}))
+      Process.exit(manager, :kill)
+
+      assert_receive {:DOWN, ^socket, :process, _, _}, 3_000
+
+      assert_receive {:fleet, ^provider_pid,
+                      %{request: %{"method" => "eth_subscribe", "params" => ["newHeads"]}} =
+                        replacement},
+                     15_000
+
+      refute replacement.connection == upstream.connection
+
+      assert GenServer.whereis(Lasso.Core.Support.CircuitBreaker.via_name({instance, :ws})) ==
+               circuit
+
+      deliver_head(replacement, worker, instance, 711)
+    after
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "a manager crash ends the socket before a re-add can acknowledge a rejected unsubscribe" do
+    old = Fleet.start!(self(), "restart-obligation")
+    replacement = Fleet.start!(self(), "restart-next")
+    tenant = Tenant.open!([old, replacement], ws_options([old, replacement]))
+    survivor = Tenant.open!([old], ws_options([old]))
+    wire = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, old)
+      Rpc.await_upstream_websocket(tenant, replacement)
+      subscribe(wire, ["logs", %{}])
+      old_pid = old.pid
+      Fleet.script(old, "eth_unsubscribe", [], {:answer, false})
+
+      original = ConfigStore.published_fleet().documents
+      docs = update_providers(tenant, fn [_, next] -> [next] end)
+      source = make_ref()
+      withdrawal = Task.async(fn -> Source.push({source, 1, docs}, 7_000) end)
+
+      assert_receive {:fleet, ^old_pid,
+                      %{request: %{"method" => "eth_unsubscribe"}, connection: socket}},
+                     6_800
+
+      assert {:error, :timeout} = Task.await(withdrawal, 8_000)
+
+      readd = Task.async(fn -> Source.push({source, 2, original}) end)
+      assert Task.yield(readd, 200) == nil
+
+      instance = Lasso.Providers.Catalog.lookup_instance_id(survivor.profile, 31_337, old.name)
+      supervisor = Lasso.Providers.InstanceSupervisor.via_name(instance)
+      manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
+      manager_ref = Process.monitor(manager)
+      socket_ref = Process.monitor(socket)
+      :ok = :sys.suspend(supervisor)
+
+      try do
+        Process.exit(manager, :kill)
+        assert_receive {:DOWN, ^manager_ref, :process, ^manager, :killed}
+        assert Process.alive?(socket)
+        assert Task.yield(readd, 1_200) == nil
+      after
+        :sys.resume(supervisor)
+      end
+
+      assert_receive {:DOWN, ^socket_ref, :process, ^socket, _}, 3_000
+      assert :ok = Task.await(readd, 5_000)
+      Rpc.await_upstream_websocket(survivor, old)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(old)
+      Fleet.stop(replacement)
+    end
+  end
+
+  defp deliver_head(upstream, worker, instance, height) do
+    Settle.await("BlockSync owns the upstream", fn ->
+      manager = Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance)
+
+      if pid = GenServer.whereis(manager) do
+        if Map.has_key?(:sys.get_state(pid).members, {worker, {:newHeads}, nil}),
+          do: {:ok, :acquired}
+      end
+    end)
+
+    Fleet.notify(upstream, %{
+      "number" => "0x" <> Integer.to_string(height, 16),
+      "timestamp" => Fleet.block_timestamp()
+    })
+
+    Settle.await("BlockSync observes the new head", fn ->
+      ws = :sys.get_state(worker).ws_strategy
+      if ws && ws.last_height == height, do: {:ok, height}
+    end)
   end
 
   defp alias_slot(tenant, provider, sibling) do

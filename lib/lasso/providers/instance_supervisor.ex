@@ -55,7 +55,7 @@ defmodule Lasso.Providers.InstanceSupervisor do
       |> maybe_add_ws_connection(instance_id, instance)
       |> Enum.reverse()
 
-    Supervisor.init(children, strategy: :one_for_one)
+    Supervisor.init(children, strategy: :rest_for_one)
   end
 
   defp maybe_add_circuit(children, transport, instance_id, url, config) when is_binary(url) do

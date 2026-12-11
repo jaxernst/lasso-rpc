@@ -21,7 +21,9 @@ defmodule Lasso.Test.Harness.Rpc do
         [{"content-type", "application/json"}, {"x-request-id", to_string(id)}],
         Jason.encode!(request)
       )
-      |> Finch.request(Lasso.Finch, receive_timeout: Keyword.get(opts, :receive_timeout, 5_000))
+      |> Finch.request(Keyword.get(opts, :finch, Lasso.Finch),
+        receive_timeout: Keyword.get(opts, :receive_timeout, 5_000)
+      )
 
     body =
       case Jason.decode(response.body) do
@@ -34,12 +36,12 @@ defmodule Lasso.Test.Harness.Rpc do
   end
 
   @doc "Waits for a pinned WebSocket read before a subscription expects a specific upstream."
-  def await_upstream_websocket(credentials, fleet) do
+  def await_upstream_websocket(credentials, fleet, opts \\ []) do
     query = URI.encode_query(transport: "ws", provider_override: fleet.name)
     url = credentials.rpc_url |> URI.parse() |> URI.append_query(query) |> URI.to_string()
 
     Settle.await("#{fleet.name} upstream WebSocket route", fn ->
-      case call(%{rpc_url: url}, "eth_gasPrice") do
+      case call(%{rpc_url: url}, "eth_gasPrice", [], opts) do
         %{status: 200, body: %{"result" => _}} -> {:ok, :ready}
         response -> response
       end

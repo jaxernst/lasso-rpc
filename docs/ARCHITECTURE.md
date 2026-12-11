@@ -223,7 +223,8 @@ exhausts its budget, it restarts after a delay and health reports configuration 
 while readiness and routing continue.
 
 The instance subscription manager owns live membership for pool attachments and BlockSync
-consumers. Withdrawal covers the attachment's consumers and any upstream subscriptions they
+consumers. A manager restart ends its upstream socket generation. The manager retries
+unfinished unsubscribes independently of the source's acknowledgement deadline. Withdrawal covers the attachment's consumers and any upstream subscriptions they
 alone held. An already idle subscription on an instance another profile still uses remains
 subject to the instance's 60-second grace period. WebSocket workers connect asynchronously,
 so publication depends on local worker startup.
@@ -306,7 +307,8 @@ so publication depends on local worker startup.
 
 - Per-(profile, chain) GenServer multiplexing client subscriptions to minimal upstream connections
 - Resolves `provider_id` → `instance_id` via Catalog
-- Calls `InstanceSubscriptionManager.ensure_subscription` to share upstream subscriptions across profiles
+- Acquires and releases subscriptions through `InstanceSubscriptionManager`, which owns shared
+  upstream subscriptions and retries unfinished unsubscribes
 - Registers in `InstanceSubscriptionRegistry` to receive events
 
 **StreamCoordinator** (`Lasso.Core.Streaming.StreamCoordinator`)
