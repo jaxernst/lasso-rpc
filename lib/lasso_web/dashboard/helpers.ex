@@ -5,6 +5,11 @@ defmodule LassoWeb.Dashboard.Helpers do
 
   alias Lasso.Config.{ChainAlias, ConfigStore}
 
+  @doc "Uses the profile ID as the dashboard label when the display name is empty."
+  @spec profile_display_name(String.t() | nil, String.t() | nil) :: String.t() | nil
+  def profile_display_name("", profile_id), do: profile_id
+  def profile_display_name(name, _profile_id), do: name
+
   @doc "Convert various number types to float"
   def to_float(value) when is_integer(value), do: value * 1.0
   def to_float(value) when is_float(value), do: value
@@ -87,17 +92,6 @@ defmodule LassoWeb.Dashboard.Helpers do
     end)
   end
 
-  @doc "Get chain ID from chain name using config"
-  def get_chain_id(profile, chain_name) do
-    case Lasso.Config.ConfigStore.get_chain(profile, chain_name) do
-      {:ok, %{chain_id: chain_id}} when is_integer(chain_id) ->
-        to_string(chain_id)
-
-      _ ->
-        chain_name
-    end
-  end
-
   @doc "Get available chains from configuration"
   def get_available_chains do
     ConfigStore.get_all_chains()
@@ -111,21 +105,8 @@ defmodule LassoWeb.Dashboard.Helpers do
   end
 
   @doc "Get human-readable display name for a chain from config"
-  def get_chain_display_name(profile, chain_identifier) do
-    case ConfigStore.get_chain(profile, chain_identifier) do
-      {:ok, %{display_name: display_name}} when is_binary(display_name) ->
-        display_name
-
-      {:ok, %{chain_id: chain_id}} when is_integer(chain_id) ->
-        ChainAlias.display_name(chain_id)
-
-      _ when is_binary(chain_identifier) ->
-        String.capitalize(chain_identifier)
-
-      _ ->
-        to_string(chain_identifier)
-    end
-  end
+  def get_chain_display_name(config, chain_id),
+    do: ChainAlias.display_name(chain_id, Map.get(config || %{}, :display_name))
 
   @doc "Create a unified event structure"
   def as_event(kind, opts) when is_list(opts) do

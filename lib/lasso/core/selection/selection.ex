@@ -19,6 +19,7 @@ defmodule Lasso.RPC.Selection do
   require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
+  alias Lasso.Config.ConfigStore
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.{CandidateListing, Catalog}
 
@@ -61,6 +62,10 @@ defmodule Lasso.RPC.Selection do
     params = Keyword.get(opts, :params, [])
 
     selection_opts = %{
+      profile_admission:
+        Keyword.get_lazy(opts, :profile_admission, fn ->
+          ConfigStore.profile_admission(profile)
+        end),
       strategy: Keyword.get(opts, :strategy, :load_balanced),
       protocol: Keyword.get(opts, :protocol, :both),
       exclude: Keyword.get(opts, :exclude, []),
@@ -706,27 +711,47 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  @spec capture(String.t(), pos_integer()) :: tuple()
-  def capture(profile, chain_id) do
-    snapshot = Catalog.snapshot()
+  @spec capture(String.t(), pos_integer(), ConfigStore.profile_admission() | :unknown) :: tuple()
+  def capture(profile, chain_id, admission) do
+    capture_plan(Catalog.snapshot(), profile, chain_id, admission)
+  end
 
-    case snapshot do
-      %{generation: generation, publication: publication} ->
-        case Catalog.get_routing_plan(snapshot, profile, chain_id) do
-          {:ok, %RoutingPlan{generation: ^generation} = plan} ->
-            {:ok, %{generation: generation, publication: publication}, plan}
+  defp capture_plan(
+         %{generation: generation, publication: publication} = snapshot,
+         profile,
+         chain_id,
+         admission
+       ) do
+    case Catalog.get_routing_plan(snapshot, profile, chain_id) do
+      {:ok, %RoutingPlan{generation: ^generation, scope: scope} = plan}
+      when admission == {profile, scope} ->
+        {:ok, %{generation: generation, publication: publication}, plan}
 
-          {:ok, _} ->
-            selection_unavailable(snapshot, :plan_generation_mismatch)
+      {:ok, %RoutingPlan{generation: ^generation}} ->
+        selection_unavailable(snapshot, :profile_not_found)
 
-          _ ->
+      {:ok, _} ->
+        selection_unavailable(snapshot, :plan_generation_mismatch)
+
+      {:error, :not_found} ->
+        case admission do
+          {^profile, scope} ->
+            case ConfigStore.get_profile(snapshot, profile, scope) do
+              {:ok, _} -> selection_unavailable(snapshot, :plan_unavailable)
+              {:error, :not_found} -> selection_unavailable(snapshot, :profile_not_found)
+            end
+
+          :unknown ->
             selection_unavailable(snapshot, :plan_unavailable)
         end
-
-      _ ->
-        selection_unavailable(snapshot, :unavailable)
     end
   end
+
+  defp capture_plan(nil, _profile, _chain_id, {_, _}),
+    do: selection_unavailable(nil, :profile_not_found)
+
+  defp capture_plan(nil, _profile, _chain_id, :unknown),
+    do: selection_unavailable(nil, :unavailable)
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()
@@ -797,8 +822,17 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp capture_selection_snapshot(profile, chain_id, method, opts),
-    do: Keyword.get(opts, :captured_selection) || route(capture(profile, chain_id), method)
+  defp capture_selection_snapshot(profile, chain_id, method, opts) do
+    Keyword.get(opts, :captured_selection) ||
+      capture_selection(profile, chain_id, method, opts)
+  end
+
+  defp capture_selection(profile, chain_id, method, opts) do
+    admission =
+      Keyword.get_lazy(opts, :profile_admission, fn -> ConfigStore.profile_admission(profile) end)
+
+    route(capture(profile, chain_id, admission), method)
+  end
 
   defp selection_unavailable(snapshot, reason) do
     {:unavailable,

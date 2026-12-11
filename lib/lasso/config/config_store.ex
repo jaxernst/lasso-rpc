@@ -8,17 +8,17 @@ defmodule Lasso.Config.ConfigStore do
   alias Lasso.Config.{ChainAlias, ChainConfig, ProfileMeta}
   alias Lasso.Config.ChainConfig.Provider
   alias Lasso.Fleet
-  alias Lasso.Fleet.{Source, Tables}
+  alias Lasso.Fleet.{Source, SystemView, Tables}
   alias Lasso.Fleet.Source.Core
 
   @persistent_term_key :lasso_catalog_active
-  @default_profile Lasso.Config.ProfileValidator.default_profile()
   @resolve_or_load_timeout_ms 5_000
 
   ## Types
 
   @type profile_id :: String.t()
-  @type scope :: :system
+  @type scope :: ProfileMeta.scope()
+  @type profile_admission :: {profile_id(), scope()}
   @type profile_meta :: ProfileMeta.t()
 
   ## Public API - Profile Operations
@@ -92,12 +92,20 @@ defmodule Lasso.Config.ConfigStore do
   the returned `profile_id` through the rest of the system.
   """
   @spec resolve(scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
-  def resolve(:system, slug) when is_binary(slug) do
-    case fetch_config({:resolve, :system, slug}) do
-      {:ok, profile_id} -> {:ok, profile_id}
-      _ -> {:error, :not_found}
+  def resolve(scope, slug) when (scope == :system or is_binary(scope)) and is_binary(slug) do
+    resolve(:persistent_term.get(@persistent_term_key, nil), scope, slug)
+  end
+
+  @doc false
+  @spec resolve(map() | nil, scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
+  def resolve(%{publication: publication}, scope, slug) do
+    case Tables.lookup(publication, :config, {:resolve, scope, slug}, nil) do
+      nil -> {:error, :not_found}
+      id -> {:ok, id}
     end
   end
+
+  def resolve(nil, _scope, _slug), do: {:error, :not_found}
 
   @doc """
   Resolves a slug for an OSS request. The optional first argument is retained
@@ -115,7 +123,7 @@ defmodule Lasso.Config.ConfigStore do
   intentionally scope-based so callers do not need to know how the file
   backend is configured.
   """
-  @spec resolve_or_load(scope(), String.t()) ::
+  @spec resolve_or_load(:system, String.t()) ::
           {:ok, profile_id(), profile_meta()}
           | {:error, :not_found | {:load_failed, term()} | {:inject_failed, term()}}
   def resolve_or_load(:system, slug) when is_binary(slug) do
@@ -150,6 +158,27 @@ defmodule Lasso.Config.ConfigStore do
       _ -> {:error, :not_found}
     end
   end
+
+  @doc "Admits an exact profile ID at trusted entry points."
+  @spec profile_admission(profile_id()) :: profile_admission() | :unknown
+  def profile_admission(profile_id) do
+    case get_profile(profile_id) do
+      {:ok, %{scope: scope}} -> {profile_id, scope}
+      {:error, :not_found} -> :unknown
+    end
+  end
+
+  @doc "Reads profile metadata from the captured publication and checks its admitted scope."
+  @spec get_profile(map() | nil, profile_id(), scope() | nil) ::
+          {:ok, profile_meta()} | {:error, :not_found}
+  def get_profile(%{publication: publication}, profile_id, scope) do
+    case Tables.lookup(publication, :config, {:profile, profile_id, :meta}, nil) do
+      %ProfileMeta{scope: actual} = meta when is_nil(scope) or actual == scope -> {:ok, meta}
+      _ -> {:error, :not_found}
+    end
+  end
+
+  def get_profile(nil, _profile_id, _scope), do: {:error, :not_found}
 
   @doc """
   Gets chain configuration for a specific `profile_id` and chain.
@@ -231,7 +260,13 @@ defmodule Lasso.Config.ConfigStore do
     match?({:ok, _}, fetch_config({:profile, profile_id, chain_id}))
   end
 
-  defp resolve_chain_identifier(chains, identifier) do
+  @doc false
+  @spec resolve_chain_identifier(map(), String.t() | pos_integer()) ::
+          {:ok, pos_integer()} | :not_found
+  def resolve_chain_identifier(chains, id) when is_integer(id),
+    do: if(is_map_key(chains, id), do: {:ok, id}, else: :not_found)
+
+  def resolve_chain_identifier(chains, identifier) when is_binary(identifier) do
     case Integer.parse(identifier) do
       {id, ""} when is_map_key(chains, id) ->
         {:ok, id}
@@ -246,11 +281,13 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
+  def resolve_chain_identifier(_chains, _identifier), do: :not_found
+
   @doc """
-  Lists all profile IDs in the file-backed `:system` scope.
+  Lists all profile IDs in the `:system` scope.
   """
-  @spec list_profile_ids_for_scope(scope()) :: [profile_id()]
-  def list_profile_ids_for_scope(:system), do: list_profiles()
+  @spec list_profile_ids_for_scope(:system) :: [profile_id()]
+  def list_profile_ids_for_scope(:system), do: Enum.map(system_profiles(), & &1.profile_id)
 
   @doc """
   Returns display-ready profile summaries for the given scope.
@@ -260,7 +297,7 @@ defmodule Lasso.Config.ConfigStore do
   for dashboards and selectors without forcing them to translate
   `profile_id` back to a slug.
   """
-  @spec list_profile_summaries(scope()) :: [
+  @spec list_profile_summaries(:system) :: [
           %{
             profile_id: profile_id(),
             slug: String.t(),
@@ -270,27 +307,13 @@ defmodule Lasso.Config.ConfigStore do
           }
         ]
   def list_profile_summaries(:system) do
-    scope = :system
+    Enum.map(system_profiles(), &Map.take(&1, [:profile_id, :slug, :name, :logo, :unlisted]))
+  end
 
-    scope
-    |> list_profile_ids_for_scope()
-    |> Enum.flat_map(fn profile_id ->
-      case get_profile(profile_id) do
-        {:ok, meta} ->
-          [
-            %{
-              profile_id: profile_id,
-              slug: meta.slug,
-              name: meta.name,
-              logo: meta.logo,
-              unlisted: meta.unlisted
-            }
-          ]
-
-        {:error, :not_found} ->
-          []
-      end
-    end)
+  defp system_profiles do
+    SystemView.current()
+    |> Enum.sort_by(&elem(&1, 0))
+    |> Enum.map(fn {_id, entry} -> entry.meta end)
   end
 
   @doc """
@@ -342,6 +365,10 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
+  @doc "Resolves the default system slug or takes the first available system profile."
+  @spec default_system_profile_id() :: profile_id() | nil
+  def default_system_profile_id, do: SystemView.default_profile_id(SystemView.current())
+
   @doc """
   Gets all chains for the default profile as a map keyed by `chain_id`.
 
@@ -349,10 +376,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec get_all_chains() :: %{pos_integer() => ChainConfig.t()}
   def get_all_chains do
-    case get_profile_chains(@default_profile) do
-      {:ok, chains} -> chains
-      {:error, :not_found} -> %{}
-    end
+    view = SystemView.current()
+    get_in(view, [SystemView.default_profile_id(view), :chains]) || %{}
   end
 
   @doc """

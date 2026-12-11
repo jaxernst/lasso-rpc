@@ -64,7 +64,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           {:ok, String.t()} | {:error, term()}
   def subscribe_client(profile, chain_id, client_pid, key, opts \\ [])
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
-    GenServer.call(via(profile, chain_id), subscribe_message(client_pid, key, opts))
+    GenServer.call(via(profile, chain_id), subscribe_message(profile, client_pid, key, opts))
   end
 
   @spec subscribe_client_request(profile, chain_id, pid(), key, keyword()) :: term()
@@ -73,7 +73,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     :gen.send_request(
       via(profile, chain_id),
       :"$gen_call",
-      subscribe_message(client_pid, key, opts)
+      subscribe_message(profile, client_pid, key, opts)
     )
   end
 
@@ -126,6 +126,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
     state = %{
       profile: profile,
+      profile_admission: :unknown,
       chain_id: chain_id,
       keys: %{},
       coordinator_monitors: %{},
@@ -157,11 +158,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   @impl true
   def handle_call(
         {:subscribe, client_pid, pool_key, subscription_key, provider_constraint,
-         request_owner_pid, deadline_us, bounded_delivery?},
+         request_owner_pid, deadline_us, bounded_delivery?, admission},
         from,
         state
       ) do
     with :ok <- authorize_operation(request_owner_pid, client_pid, deadline_us),
+         {:ok, state} <- authorize_profile(state, admission),
          :ok <- validate_provider_constraint(state, subscription_key, provider_constraint) do
       subscription_id = generate_id()
 
@@ -385,12 +387,23 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
-  defp subscribe_message(client_pid, key, opts) do
+  defp subscribe_message(profile, client_pid, key, opts) do
     provider_constraint = Keyword.get(opts, :provider_id)
 
     {:subscribe, client_pid, pool_key(key, provider_constraint), key, provider_constraint,
      Keyword.get(opts, :request_owner_pid), Keyword.get(opts, :deadline_us),
-     Keyword.get(opts, :bounded_delivery?, false)}
+     Keyword.get(opts, :bounded_delivery?, false),
+     Keyword.get_lazy(opts, :profile_admission, fn -> ConfigStore.profile_admission(profile) end)}
+  end
+
+  defp authorize_profile(state, admission) do
+    with {profile, scope} <- admission,
+         true <- profile == state.profile and state.profile_admission in [:unknown, admission],
+         {:ok, _} <- ConfigStore.get_profile(Lasso.Providers.Catalog.snapshot(), profile, scope) do
+      {:ok, %{state | profile_admission: admission}}
+    else
+      _ -> {:error, Lasso.Config.ProfileValidator.unknown_profile(state.profile)}
+    end
   end
 
   defp unsubscribe_checked_message(subscription_id, opts) do
@@ -401,7 +414,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp validate_provider_constraint(_state, _subscription_key, nil), do: :ok
 
   defp validate_provider_constraint(state, subscription_key, provider_id) do
-    case Selection.provider(subscription_capture(state.profile, state.chain_id), provider_id) do
+    case Selection.provider(
+           subscription_capture(state),
+           provider_id
+         ) do
       {:ok, _, _, provider} ->
         validate_constrained_provider(state, subscription_key, provider)
 
@@ -435,7 +451,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp new_heads_capable?(state, provider_id) do
-    Selection.providers(subscription_capture(state.profile, state.chain_id))
+    Selection.providers(subscription_capture(state))
     |> Enum.any?(&(&1.id == provider_id and &1.subscribe_new_heads == true))
   end
 
@@ -448,7 +464,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   @impl true
-  def handle_cast({:resubscribe, pool_key, new_provider_id, coordinator_pid}, state) do
+  def handle_cast({:resubscribe, pool_key, new_provider_id, coordinator_pid, admission}, state)
+      when admission == state.profile_admission do
     Logger.info("Resubscribing key #{inspect(pool_key)} to provider #{new_provider_id}")
 
     case Map.get(state.keys, pool_key) do
@@ -462,8 +479,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         {:noreply, state}
 
       entry ->
-        new_instance_id =
-          read_instance_id(state.profile, state.chain_id, new_provider_id)
+        new_instance_id = read_instance_id(state, new_provider_id)
 
         if is_nil(new_instance_id) do
           Logger.error("Cannot resolve instance_id for provider #{new_provider_id}")
@@ -489,7 +505,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
                   subscription_key,
                   member,
                   generation,
-                  15_000
+                  15_000,
+                  state.profile_admission
                 )
 
               send(
@@ -514,6 +531,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
+  def handle_cast({:resubscribe, _pool_key, _provider_id, coordinator_pid, _admission}, state) do
+    send(coordinator_pid, {:subscription_failed, :profile_not_found})
+    {:noreply, state}
+  end
+
   @impl true
   def handle_cast({:clients_removed, removed_by_key}, state) when is_map(removed_by_key) do
     new_state =
@@ -529,8 +551,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     with {:ok, entry} <- validate_entry_for_establishment(state.keys[pool_key], generation),
          {:ok, provider_id} <-
            select_available_provider(
-             state.profile,
-             state.chain_id,
+             state,
              entry.subscription_key,
              excluded_providers,
              entry.provider_constraint
@@ -580,7 +601,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     {owner_pid, owner_ref} =
       spawn_monitor(fn ->
         result =
-          attempt_upstream_subscribe(member, instance_id, subscription_key, revision, timeout_ms)
+          attempt_upstream_subscribe(
+            member,
+            instance_id,
+            subscription_key,
+            revision,
+            timeout_ms,
+            state.profile_admission
+          )
 
         send(
           pool_pid,
@@ -694,7 +722,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp valid_establishment_target?(state, provider_id, instance_id) do
-    read_instance_id(state.profile, state.chain_id, provider_id) == instance_id and
+    read_instance_id(state, provider_id) ==
+      instance_id and
       is_pid(GenServer.whereis(InstanceSubscriptionManager.via(instance_id)))
   end
 
@@ -713,15 +742,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   defp validate_entry_for_establishment(entry, _generation), do: {:ok, entry}
 
-  defp select_available_provider(
-         profile,
-         chain_id,
-         subscription_key,
-         excluded_providers,
-         provider_constraint
-       ) do
+  defp select_available_provider(state, subscription_key, excluded_providers, provider_constraint) do
     channels =
-      Selection.select_channels(profile, chain_id, "eth_subscribe",
+      Selection.select_channels(state.profile, state.chain_id, "eth_subscribe",
+        profile_admission: state.profile_admission,
         strategy: :priority,
         transport: :ws,
         exclude: excluded_providers,
@@ -743,7 +767,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp resolve_instance_id(state, provider_id) do
-    case read_instance_id(state.profile, state.chain_id, provider_id) do
+    case read_instance_id(state, provider_id) do
       nil ->
         Logger.error("Cannot resolve instance_id for provider #{provider_id}")
         {:error, :no_instance}
@@ -756,8 +780,17 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp member(state, slot, provider, instance),
     do: {self(), slot, {state.profile, state.chain_id, provider, instance}}
 
-  defp acquire(instance, key, {_, _, {profile, chain, provider, _}} = member, generation, timeout) do
-    if read_instance_id(profile, chain, provider) == instance,
+  defp acquire(
+         instance,
+         key,
+         {_, _, {profile, chain, provider, _}} = member,
+         generation,
+         timeout,
+         admission
+       ) do
+    route = %{profile: profile, chain_id: chain, profile_admission: admission}
+
+    if read_instance_id(route, provider) == instance,
       do: InstanceSubscriptionManager.acquire(instance, key, member, generation, timeout),
       else: {:error, :provider_removed}
   end
@@ -767,13 +800,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          instance_id,
          key,
          generation,
-         timeout_ms
+         timeout_ms,
+         admission
        ) do
     Logger.debug(
       "Attempting upstream subscribe via instance #{instance_id} for key #{inspect(key)}"
     )
 
-    case acquire(instance_id, key, member, generation, timeout_ms) do
+    case acquire(instance_id, key, member, generation, timeout_ms, admission) do
       {:ok, status} ->
         {:ok, status}
 
@@ -1013,7 +1047,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
                 state.profile,
                 state.chain_id,
                 pool_key,
-                :continuity_exhausted
+                :continuity_exhausted,
+                state.profile_admission
               )
 
               Map.put(keys, pool_key, %{entry | status: :failed})
@@ -1200,7 +1235,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
                   state.profile,
                   state.chain_id,
                   pool_key,
-                  :continuity_exhausted
+                  :continuity_exhausted,
+                  state.profile_admission
                 )
 
                 {:noreply,
@@ -1551,6 +1587,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp start_coordinator_for_key(state, pool_key) do
     opts = [
       primary_provider_id: Map.get(state.keys[pool_key] || %{}, :primary_provider_id),
+      profile_admission: state.profile_admission,
       dedupe_max_items: state.dedupe_max_items,
       dedupe_max_age_ms: state.dedupe_max_age_ms,
       max_backfill_blocks: state.max_backfill_blocks,
@@ -1595,11 +1632,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   # Upstream subscriptions route as eth_subscribe requests.
-  defp subscription_capture(profile, chain_id),
-    do: profile |> Selection.capture(chain_id) |> Selection.route("eth_subscribe")
+  defp subscription_capture(state),
+    do:
+      state.profile
+      |> Selection.capture(state.chain_id, state.profile_admission)
+      |> Selection.route("eth_subscribe")
 
-  defp read_instance_id(profile, chain_id, provider_id) do
-    case Selection.provider(subscription_capture(profile, chain_id), provider_id) do
+  defp read_instance_id(state, provider_id) do
+    case Selection.provider(subscription_capture(state), provider_id) do
       {:ok, _, provider, _} -> provider.instance_id
       _ -> nil
     end
@@ -1610,7 +1650,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   # entry. It keeps serving only while it is still configured and a replacement is not yet
   # available.
   defp reconcile_read_membership(state) do
-    case Selection.capture(state.profile, state.chain_id) do
+    case Selection.capture(state.profile, state.chain_id, state.profile_admission) do
       {:ok, _, _} = capture -> reconcile_read_membership(state, capture)
       _unavailable -> state
     end
@@ -1670,6 +1710,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     else
       state.profile
       |> Selection.select_channels(state.chain_id, "eth_subscribe",
+        profile_admission: state.profile_admission,
         strategy: :priority,
         transport: :ws,
         exclude: [failed_provider_id],
@@ -1677,7 +1718,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       )
       |> Enum.find(fn %Channel{provider_id: provider_id} ->
         candidate_instance_id =
-          read_instance_id(state.profile, state.chain_id, provider_id)
+          read_instance_id(state, provider_id)
 
         not is_nil(candidate_instance_id) and candidate_instance_id != failed_instance_id
       end)

@@ -3,6 +3,7 @@ defmodule Lasso.PublicAPICompatibilityTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Config.{Backend.File, ChainConfig, ConfigStore}
+  alias Lasso.Fleet.Source
   alias Lasso.RPC.TransportRegistry
 
   @legacy_exports %{
@@ -140,5 +141,23 @@ defmodule Lasso.PublicAPICompatibilityTest do
 
     assert TransportRegistry.via_name("default", "compatibility-chain") ==
              TransportRegistry.via_name("public", chain_id)
+  end
+
+  test "legacy transport alias reaches the published system ID behind the slug", %{
+    chain_id: chain
+  } do
+    fleet = ConfigStore.published_fleet().documents
+    system = Enum.find(fleet, &(&1.slug == "public" and &1.scope == :system))
+    renamed = %{system | profile_id: "opaque-system-id"}
+
+    try do
+      assert :ok = Source.push({make_ref(), 1, [renamed | List.delete(fleet, system)]})
+      assert is_pid(GenServer.whereis(TransportRegistry.via_name("default", chain)))
+
+      assert TransportRegistry.via_name("default", "compatibility-chain") ==
+               TransportRegistry.via_name(renamed.profile_id, chain)
+    after
+      assert :ok = Source.push({make_ref(), 1, fleet})
+    end
   end
 end

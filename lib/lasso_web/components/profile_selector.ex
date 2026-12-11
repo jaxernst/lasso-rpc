@@ -5,15 +5,16 @@ defmodule LassoWeb.Components.ProfileSelector do
   """
   use Phoenix.Component
 
-  alias Lasso.Config.ConfigStore
+  alias LassoWeb.Dashboard.Helpers
   alias Phoenix.LiveView.JS
 
+  attr(:projection, :map, required: true)
   attr(:profiles, :list, required: true)
   attr(:selected_profile, :string, required: true)
   attr(:class, :string, default: "")
 
   def profile_selector(assigns) do
-    profile_data = get_profile_data(assigns.profiles)
+    profile_data = get_profile_data(assigns.profiles, assigns.projection)
 
     selected_data =
       case Enum.find(profile_data, fn {slug, _} -> slug == assigns.selected_profile end) do
@@ -191,22 +192,14 @@ defmodule LassoWeb.Components.ProfileSelector do
     |> JS.dispatch("blur", to: "#profile-selector-trigger")
   end
 
-  defp get_profile_data(profiles) do
-    Enum.map(profiles, fn profile_slug ->
-      chains = ConfigStore.list_chains_for_profile(profile_slug)
-
-      {display_name, logo} =
-        case ConfigStore.get_profile(profile_slug) do
-          {:ok, meta} -> {meta.name, meta.logo}
-          _ -> {profile_slug, nil}
-        end
-
-      {profile_slug,
+  defp get_profile_data(profiles, projection) do
+    for profile <- profiles, %{meta: meta, chains: chains} = projection[profile] do
+      {profile,
        %{
-         name: display_name,
-         logo: logo,
-         chain_count: length(chains)
+         name: Helpers.profile_display_name(meta.name, profile),
+         logo: meta.logo,
+         chain_count: map_size(chains)
        }}
-    end)
+    end
   end
 end

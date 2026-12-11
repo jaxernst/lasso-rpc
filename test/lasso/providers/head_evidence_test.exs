@@ -8,7 +8,6 @@ defmodule Lasso.Providers.HeadEvidenceTest do
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Observations.{HeadComparison, HeadObservation}
   alias Lasso.Providers.{Catalog, HeadEvidence}
-  alias LassoWeb.Dashboard.StatusHelpers
 
   test "conflicting WebSocket block hashes need a concrete majority" do
     chain_id = System.unique_integer([:positive])
@@ -36,7 +35,7 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     assert {:ok, split} = HeadEvidence.snapshot(profile, chain_id)
     assert split.qualification == :ambiguous
     assert split.voter_count == 2
-    assert StatusHelpers.check_block_lag(chain_id, ids["a"], profile) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["a"], profile) == :unavailable
 
     assert :ok = Registry.put_height(chain_id, ids["c"], 100, :ws, %{hash: "0xaaa"})
     assert {:ok, majority} = HeadEvidence.snapshot(profile, chain_id)
@@ -48,7 +47,7 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     assert Observation.assess_transport(chain_id, ids["b"], :ws, majority, 2).reason ==
              :branch_conflict
 
-    assert StatusHelpers.check_block_lag(chain_id, ids["b"], profile) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["b"], profile) == :unavailable
 
     assert :ok = Registry.put_height(chain_id, ids["d"], 100, :ws, %{hash: ""})
 
@@ -130,8 +129,8 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     assert public.reference_height == 100
     assert public.voter_count == 2
     assert public.supporting_instances == Enum.sort(Map.values(ids_a))
-    assert StatusHelpers.check_block_lag(chain_id, ids_a["a"], profile_a) == :synced
-    assert StatusHelpers.check_block_lag(chain_id, ids_a["a"], profile_b) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, ids_a["a"], profile_a) == :synced
+    assert ChainHelper.dashboard_head_lag(chain_id, ids_a["a"], profile_b) == :unavailable
 
     assert {:ok, stale} =
              HeadEvidence.snapshot(profile_a, chain_id, System.system_time(:millisecond) + 61_000)
@@ -143,7 +142,7 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     assert private.qualification == :uncorroborated
     assert private.reference_height == 200
     assert private.voter_count == 1
-    assert StatusHelpers.check_block_lag(chain_id, other.instance_id, profile_b) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, other.instance_id, profile_b) == :unavailable
     refute public.scope_id == private.scope_id
 
     assert :ok = ConfigStore.unregister_provider_runtime(profile_a, chain_id, "b")
@@ -202,10 +201,10 @@ defmodule Lasso.Providers.HeadEvidenceTest do
     assert {:ok, snapshot} = HeadEvidence.snapshot(profile, chain_id)
     assert snapshot.qualification == :qualified
     assert snapshot.reference_height == 100
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], profile) == :lagging
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], profile) == :lagging
 
     assert :ok = Registry.put_height(chain_id, ids["behind"], 100, :ws)
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], profile) == :synced
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], profile) == :synced
 
     assert :ok = ConfigStore.unregister_provider_runtime(profile, chain_id, "ahead-a")
 
@@ -227,7 +226,7 @@ defmodule Lasso.Providers.HeadEvidenceTest do
                ids["ahead-b"]
              )
 
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], profile) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], profile) == :unavailable
   end
 
   test "an HTTP poll retains both profile references captured before peer heads change" do

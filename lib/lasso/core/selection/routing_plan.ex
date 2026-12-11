@@ -9,7 +9,7 @@ defmodule Lasso.RPC.RoutingPlan do
     :provider_priorities,
     :head_scope
   ]
-  defstruct @enforce_keys ++ [routing: nil, route: nil]
+  defstruct @enforce_keys ++ [scope: :system, routing: nil, route: nil]
 
   alias Lasso.Config.ChainConfig.Routing
   alias Lasso.RPC.Providers.Capabilities
@@ -31,6 +31,7 @@ defmodule Lasso.RPC.RoutingPlan do
 
   @type t :: %__MODULE__{
           profile: String.t(),
+          scope: Lasso.Config.ProfileMeta.scope(),
           chain_id: pos_integer(),
           generation: non_neg_integer(),
           providers: [provider()],

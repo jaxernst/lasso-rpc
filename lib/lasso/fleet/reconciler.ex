@@ -61,7 +61,6 @@ defmodule Lasso.Fleet.Reconciler do
   def prepare_chains(fleet) do
     chains =
       for {profile, chains} <- fleet.profiles,
-          Lasso.Config.ProfileValidator.resolve_alias(profile) == profile,
           {chain, config} <- chains,
           not chain_running?(profile, chain),
           do: {profile, chain, config}

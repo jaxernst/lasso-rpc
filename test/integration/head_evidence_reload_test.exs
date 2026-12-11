@@ -9,7 +9,7 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
   alias Lasso.Providers.{Catalog, HeadEvidence}
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.RPC.Providers.AdapterHelpers
-  alias LassoWeb.Dashboard.StatusHelpers
+  alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
 
@@ -180,13 +180,13 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
              request(other_slug, chain_id, "0x64")
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      StatusHelpers.check_block_lag(chain_id, other_ids["other-a"], other_slug) == :synced
+      ChainHelper.dashboard_head_lag(chain_id, other_ids["other-a"], other_slug) == :synced
     end)
 
-    assert StatusHelpers.check_block_lag(chain_id, other_ids["other-a"], slug) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, other_ids["other-a"], slug) == :unavailable
     assert_routed_to(other_slug, chain_id, "other-a")
 
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], slug) == :lagging
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], slug) == :lagging
     assert_routed_to(slug, chain_id, "peer-a")
 
     generation = ConfigStore.route_generation()
@@ -207,7 +207,7 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
     assert AdapterHelpers.estimate_current_block(%{profile: other_slug, chain_id: chain_id}) ==
              200
 
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], slug) == :unavailable
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], slug) == :unavailable
     assert_routed_to(slug, chain_id, "behind")
 
     assert {:ok, %{qualification: :qualified, reference_height: 200}} =
@@ -235,7 +235,7 @@ defmodule Lasso.RPC.HeadEvidenceReloadTest do
       match?({:ok, %{height: 100}}, Registry.get_observation(chain_id, ids["behind"], :http))
     end)
 
-    assert StatusHelpers.check_block_lag(chain_id, ids["behind"], slug) == :synced
+    assert ChainHelper.dashboard_head_lag(chain_id, ids["behind"], slug) == :synced
 
     # Recovery shows once a head round measures the caught-up route.
     Lasso.Test.Eventually.assert_eventually(fn ->

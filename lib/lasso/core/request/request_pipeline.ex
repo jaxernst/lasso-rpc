@@ -170,6 +170,14 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts) do
+    opts =
+      if opts.profile_admission,
+        do: opts,
+        else: %{
+          opts
+          | profile_admission: Lasso.Config.ConfigStore.profile_admission(opts.profile)
+        }
+
     ctx = initialize_context(chain_id, method, params, opts)
     ctx = %{ctx | block_facts: Analysis.block_facts(method, params)}
 
@@ -257,13 +265,20 @@ defmodule Lasso.RPC.RequestPipeline do
   defp capture_routing(%{routing_capture: nil} = ctx) do
     capture =
       ctx.routing_profile
-      |> Selection.capture(ctx.chain_id)
+      |> Selection.capture(ctx.chain_id, ctx.opts.profile_admission)
       |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
 
     %{ctx | routing_capture: capture}
   end
 
   defp capture_routing(ctx), do: ctx
+
+  defp validate_capture(
+         %{routing_capture: {:unavailable, %{catalog_status: :profile_not_found}}} = ctx
+       ) do
+    error = Lasso.Config.ProfileValidator.unknown_profile(ctx.opts.profile)
+    {:capture_refused, {:scope, error}, ctx}
+  end
 
   defp validate_capture(ctx) do
     case provider_override(ctx.opts, ctx) do
@@ -690,6 +705,9 @@ defmodule Lasso.RPC.RequestPipeline do
         :ok = NullRecovery.decision(ctx, :proposed)
         {:ok, %{walk | ctx: ctx, source: {alternate, []}, passed_over: []}}
 
+      {nil, {:capture_refused, {:scope, _} = refusal}, ctx} ->
+        {:refused, refusal, %{walk | ctx: ctx}}
+
       {nil, _rest, ctx} ->
         {:unavailable, %{walk | ctx: ctx}}
     end
@@ -909,6 +927,9 @@ defmodule Lasso.RPC.RequestPipeline do
     prepared_error(error, RequestContext.put_terminal_reason(ctx, :no_candidates))
   end
 
+  defp prepare_answer({:capture_refused, {:scope, error}}, walk),
+    do: prepare_answer(:return_local_error, %{walk | local: error})
+
   defp prepare_answer({:capture_refused, {:declared, error}}, %{ctx: ctx} = walk) do
     ctx = RequestContext.put_terminal_reason(ctx, :no_candidates)
     prepare_answer(:return_local_error, %{walk | ctx: ctx, local: error})
@@ -1109,6 +1130,9 @@ defmodule Lasso.RPC.RequestPipeline do
           :ok ->
             {source, ctx} = selection_source(ctx)
             pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
+
+          {:capture_refused, {:scope, _} = refusal, ctx} ->
+            {nil, {:capture_refused, refusal}, ctx, []}
 
           {:capture_refused, refusal, ctx} ->
             if RequestContext.dispatch_count(ctx) == 0,

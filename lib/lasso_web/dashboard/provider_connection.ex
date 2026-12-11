@@ -3,9 +3,9 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
   Fetches and builds provider connection data for the Dashboard from ETS.
   """
 
-  alias Lasso.Config.ConfigStore
+  alias Lasso.Fleet.SystemView
   alias Lasso.Observations.HeadSnapshot
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
+  alias Lasso.Providers.InstanceState
   alias LassoWeb.Dashboard.StatusHelpers
   require Logger
 
@@ -30,36 +30,20 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
 
   def safe_endpoint(_), do: nil
 
-  def fetch_connections(profile) do
-    chains = ConfigStore.list_chains_for_profile(profile)
-
-    Enum.flat_map(chains, &fetch_chain_connections(profile, &1))
-  end
-
-  defp fetch_chain_connections(profile, chain_id) do
-    reference_height = profile_reference_height(profile, chain_id)
-
-    profile
-    |> Catalog.get_profile_providers(chain_id)
-    |> Enum.map(&build_provider_connection(&1, profile, chain_id, reference_height))
-  end
-
-  defp profile_reference_height(profile, chain_id) do
-    case HeadEvidence.snapshot(profile, chain_id) do
-      {:ok, %HeadSnapshot{qualification: :qualified, reference_height: height}} -> height
-      _unqualified_or_missing -> nil
+  def fetch_connections(entry) do
+    for {chain, entries} <- entry.providers,
+        snapshot = SystemView.head_snapshot(entry, chain),
+        threshold = StatusHelpers.lag_threshold_blocks(entry.chains[chain]),
+        provider <- entries do
+      build_provider_connection(provider, entry.meta.profile_id, chain, snapshot, threshold)
     end
   end
 
-  defp build_provider_connection(profile_provider, profile, chain_id, reference_height) do
+  defp build_provider_connection(profile_provider, profile, chain_id, snapshot, threshold) do
     instance_id = profile_provider.instance_id
     provider_id = profile_provider.provider_id
 
-    instance_config =
-      case Catalog.get_instance(instance_id) do
-        {:ok, config} -> config
-        _ -> %{}
-      end
+    instance_config = profile_provider.instance
 
     url = Map.get(instance_config, :url)
     ws_url = Map.get(instance_config, :ws_url)
@@ -100,6 +84,7 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
       end
 
     observation = read_observation(chain_id, instance_id)
+    {blocks_behind, head_lag} = StatusHelpers.head_lag(chain_id, instance_id, snapshot, threshold)
 
     %{
       id: provider_id,
@@ -134,10 +119,18 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
       block_height: Map.get(observation, :height),
       block_observed_at_ms: Map.get(observation, :observed_at_ms),
       block_stale_after_ms: Map.get(observation, :stale_after_ms),
-      consensus_height: reference_height,
-      blocks_behind: StatusHelpers.blocks_behind(chain_id, instance_id, profile)
+      consensus_height: qualified_height(snapshot),
+      lag_threshold_blocks: threshold,
+      request_budget_handle: instance_config[:request_budget_handle],
+      blocks_behind: blocks_behind,
+      head_lag: head_lag
     }
   end
+
+  defp qualified_height(%HeadSnapshot{qualification: :qualified, reference_height: height}),
+    do: height
+
+  defp qualified_height(_), do: nil
 
   defp read_observation(chain_id, instance_id) do
     case Lasso.BlockSync.Observation.read(chain_id, instance_id) do

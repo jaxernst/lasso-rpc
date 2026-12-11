@@ -99,6 +99,7 @@ defmodule Lasso.Fleet.Publisher do
 
     with :ok <- check_revision(revisions, source, revision),
          {:ok, fleet} <- Source.build(documents),
+         :ok <- validate_profile_scopes(documents),
          {:ok, physical, previous, removed} <-
            publish_documents(fleet, Map.put(revisions, source, revision)) do
       if removed != [], do: Runtime.runtime_provider_removal_barrier()
@@ -208,6 +209,14 @@ defmodule Lasso.Fleet.Publisher do
       %{source_revisions: revisions} -> revisions
       _ -> %{}
     end
+  end
+
+  defp validate_profile_scopes(documents) do
+    if Enum.any?(documents, fn %{profile_id: id, scope: scope} ->
+         match?({:ok, %{scope: previous}} when previous != scope, ConfigStore.get_profile(id))
+       end),
+       do: {:error, :profile_scope_changed},
+       else: :ok
   end
 
   defp check_revision(revisions, source, revision) do
@@ -434,6 +443,7 @@ defmodule Lasso.Fleet.Publisher do
       fleet: fleet,
       source_revisions: revisions,
       config_rows: config,
+      system_view: Lasso.Fleet.SystemView.build(config, rows, plans, generation),
       generation: generation,
       routing_plans: plans,
       request_budgets: budgets,

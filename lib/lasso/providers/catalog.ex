@@ -17,7 +17,8 @@ defmodule Lasso.Providers.Catalog do
           optional(:request_aggregates) => map(),
           optional(:request_budgets) => map(),
           optional(:fleet) => Fleet.t(),
-          optional(:source_revisions) => map()
+          optional(:source_revisions) => map(),
+          optional(:system_view) => map()
         }
 
   @doc """
@@ -48,13 +49,19 @@ defmodule Lasso.Providers.Catalog do
         {identity, bucket}
       end)
 
+    scopes = Map.new(fleet.documents, &{&1.profile_id, &1.scope})
+
     {plans, rows} =
       Enum.reduce(fleet.rows, {%{}, %{}}, fn
         {{:routing_plan, profile, chain}, plan}, {plans, rows} ->
           providers = Enum.map(plan.providers, &publish_provider(&1, plan, buckets))
 
-          {Map.put(plans, {profile, chain}, %{plan | providers: providers, generation: generation}),
-           rows}
+          {Map.put(plans, {profile, chain}, %{
+             plan
+             | providers: providers,
+               generation: generation,
+               scope: Map.fetch!(scopes, profile)
+           }), rows}
 
         {{:instance, _} = key, config}, {plans, rows} ->
           {plans, Map.put(rows, key, attach_budget(config, buckets))}

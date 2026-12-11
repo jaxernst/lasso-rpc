@@ -2,7 +2,7 @@ defmodule Lasso.Config.ProfileMeta do
   @moduledoc """
   Profile metadata stored in `Lasso.Config.ConfigStore`.
 
-  Carries the opaque routing identity and YAML slug for a system profile,
+  Carries the opaque routing identity, scope and slug for a published profile,
   plus display fields (`name`, `logo`, `unlisted`), the dashboard tester
   rate setting (`rps_limit`), and retained configuration metadata (`burst_limit`).
   These fields do not enforce incoming RPC quotas.
@@ -32,9 +32,11 @@ defmodule Lasso.Config.ProfileMeta do
     :unlisted
   ]
 
+  @type scope :: :system | binary()
+
   @type t :: %__MODULE__{
           profile_id: String.t(),
-          scope: :system,
+          scope: scope(),
           slug: String.t(),
           name: String.t(),
           logo: String.t() | nil,

@@ -49,6 +49,12 @@ defmodule Lasso.Fleet.Runtime do
 
   @spec reconcile(Catalog.snapshot() | nil, Lasso.Fleet.t(), boolean()) :: :ok | {:error, term()}
   def reconcile(previous, fleet, notify_all?) do
+    Phoenix.PubSub.local_broadcast(
+      Lasso.PubSub,
+      Lasso.Topics.config_profile_changes(),
+      {:fleet_updated, Lasso.Fleet.SystemView.current()}
+    )
+
     previous_fleet = (previous || %{})[:fleet]
     old_profiles = if previous_fleet, do: previous_fleet.profiles, else: %{}
 

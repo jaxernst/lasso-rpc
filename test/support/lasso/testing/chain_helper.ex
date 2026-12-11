@@ -10,7 +10,8 @@ defmodule Lasso.Testing.ChainHelper do
 
   alias Lasso.Config.{ChainConfig, ConfigStore, HistoryCompatibility}
   alias Lasso.Config.ChainConfig.{Provider, Routing}
-  alias Lasso.Fleet.Document
+  alias Lasso.Fleet.{Document, SystemView}
+  alias LassoWeb.Dashboard.ProviderConnection
 
   @test_profile "public"
 
@@ -183,5 +184,16 @@ defmodule Lasso.Testing.ChainHelper do
       {:error, {:already_started, _pid}} -> :ok
       {:error, reason} -> {:error, reason}
     end
+  end
+
+  @doc "Reads lag from the same projected connection data as the standalone dashboard."
+  def dashboard_head_lag(chain_id, instance_id, profile_id) do
+    SystemView.current()
+    |> SystemView.entry(profile_id)
+    |> ProviderConnection.fetch_connections()
+    |> Enum.find_value(:unavailable, fn connection ->
+      if connection.chain_id == chain_id and connection.instance_id == instance_id,
+        do: connection.head_lag
+    end)
   end
 end

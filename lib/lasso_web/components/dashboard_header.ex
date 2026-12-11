@@ -5,6 +5,7 @@ defmodule LassoWeb.Components.DashboardHeader do
   attr(:active_tab, :string, required: true, doc: "currently active tab")
   attr(:vm_metrics_enabled, :boolean, default: true, doc: "whether VM metrics tab is enabled")
   attr(:profiles, :list, default: [], doc: "list of available profiles")
+  attr(:projection, :map, required: true)
   attr(:selected_profile, :string, default: nil, doc: "currently selected profile")
 
   def header(assigns) do
@@ -65,6 +66,7 @@ defmodule LassoWeb.Components.DashboardHeader do
 
             <LassoWeb.Components.ProfileSelector.profile_selector
               profiles={@profiles}
+              projection={@projection}
               selected_profile={@selected_profile}
             />
           <% end %>

@@ -10,6 +10,8 @@ defmodule Lasso.Fleet do
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
 
+  @max_scope_bytes BoundedIdentifier.max_bytes()
+
   defstruct [:documents, :profiles, :rows, :budgets, :head_scopes, warnings: []]
 
   @type t :: %__MODULE__{}
@@ -19,7 +21,8 @@ defmodule Lasso.Fleet do
 
   def build(%{documents: documents} = input) when is_list(documents) do
     with :ok <- validate_unique_profile_ids(documents),
-         :ok <- validate_documents(documents, Map.get(input, :global_publication?, false)) do
+         :ok <- validate_documents(documents, Map.get(input, :global_publication?, false)),
+         :ok <- validate_unique_profile_slugs(documents) do
       profiles =
         Map.new(documents, fn spec ->
           {spec.profile_id, Map.new(spec.chains, fn {_, chain} -> {chain.chain_id, chain} end)}
@@ -311,18 +314,28 @@ defmodule Lasso.Fleet do
     end
   end
 
+  defp validate_unique_profile_slugs(documents) do
+    keys = Enum.map(documents, &{&1.scope, &1.slug})
+
+    if length(keys) == MapSet.size(MapSet.new(keys)),
+      do: :ok,
+      else: {:error, :duplicate_profile_slug}
+  end
+
   @doc false
   @spec validate_profile_spec(term(), boolean()) :: :ok | {:error, term()}
   def validate_profile_spec(
         %{
-          scope: :system,
+          scope: scope,
           profile_id: profile_id,
           slug: slug,
           chains: chains
         } = spec,
         global_publication?
       )
-      when is_binary(profile_id) and is_binary(slug) and is_map(chains) do
+      when (scope == :system or
+              (is_binary(scope) and byte_size(scope) in 1..@max_scope_bytes)) and
+             is_binary(profile_id) and is_binary(slug) and is_map(chains) do
     ids = Enum.map(chains, fn {_name, chain} -> Map.get(chain, :chain_id) end)
 
     cond do
@@ -354,7 +367,7 @@ defmodule Lasso.Fleet do
              :ok <- validate_profile_provider_urls(chains),
              :ok <- validate_profile_provider_headers(chains) do
           case spec do
-            %{name: name} when is_binary(name) and byte_size(name) > 0 -> :ok
+            %{name: name} when is_binary(name) -> :ok
             _ -> {:error, :invalid_profile_spec}
           end
         end

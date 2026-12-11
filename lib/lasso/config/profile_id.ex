@@ -17,8 +17,7 @@ defmodule Lasso.Config.ProfileId do
   def user?(_profile_id), do: false
 
   @spec system?(String.t()) :: boolean()
-  def system?(slug) when is_binary(slug) do
-    canonical = Lasso.Config.ProfileValidator.resolve_alias(slug)
-    match?({:ok, _profile_id}, Lasso.Config.ConfigStore.resolve(:system, canonical))
+  def system?(profile_id) when is_binary(profile_id) do
+    match?({:ok, %{scope: :system}}, Lasso.Config.ConfigStore.get_profile(profile_id))
   end
 end

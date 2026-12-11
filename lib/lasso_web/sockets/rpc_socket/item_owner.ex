@@ -7,9 +7,18 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.SubscriptionParams
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestOutcome, RequestPipeline, Response}
+
+  alias Lasso.RPC.{
+    RequestContext,
+    RequestOptions,
+    RequestOutcome,
+    RequestPipeline,
+    Response,
+    Selection
+  }
+
   alias Lasso.RPC.Response.Capacity
-  alias LassoWeb.RPC.{BatchResult, Helpers}
+  alias LassoWeb.RPC.BatchResult
   alias LassoWeb.RPCController.BatchExecutor
 
   defmodule Work do
@@ -25,7 +34,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       :started_at_us
     ]
     defstruct @enforce_keys ++
-                [:provider_id, :jsonrpc_id, :op_id, :batch_position] ++
+                [:provider_id, :jsonrpc_id, :op_id, :batch_position, :profile_admission] ++
                 [actor_scope: nil, subscription_known?: false]
 
     @type t :: %__MODULE__{
@@ -36,6 +45,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
             method: String.t(),
             params: list() | map(),
             profile: String.t(),
+            profile_admission: Lasso.Config.ConfigStore.profile_admission() | nil,
             strategy: atom(),
             provider_id: String.t() | nil,
             jsonrpc_id: integer() | String.t() | nil,
@@ -96,9 +106,29 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
        do: {:error, JError.new(-32_601, "Subscriptions require a unary WebSocket request")}
 
   defp run_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
-    do: Helpers.get_chain_id(work.profile, work.chain_id)
+    do: local_chain_id(work.profile, work.chain_id, work.profile_admission)
 
   defp run_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+
+  @doc false
+  @spec local_chain_id(
+          String.t(),
+          pos_integer(),
+          Lasso.Config.ConfigStore.profile_admission() | nil
+        ) ::
+          {:ok, String.t()} | {:error, term()}
+  def local_chain_id(profile, chain_id, admission) do
+    case Selection.capture(profile, chain_id, admission) do
+      {:unavailable, %{catalog_status: :profile_not_found}} ->
+        {:error, Lasso.Config.ProfileValidator.unknown_profile(profile)}
+
+      {:ok, _, _} ->
+        {:ok, "0x" <> Integer.to_string(chain_id, 16)}
+
+      _ ->
+        {:error, "Chain not configured: #{chain_id}"}
+    end
+  end
 
   # The notification owner and socket teardown share this claim.
   def claim_outcome(%{notification_settlement: claim}),
@@ -165,6 +195,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
     opts = %RequestOptions{
       profile: work.profile,
+      profile_admission: work.profile_admission,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
       ingress_transport: :ws,
@@ -187,6 +218,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
            request_id <-
              SubscriptionRouter.subscribe_request(work.profile, work.chain_id, key,
                provider_id: work.provider_id,
+               profile_admission: work.profile_admission,
                client_pid: socket_pid,
                bounded_delivery?: true,
                request_owner_pid: self(),

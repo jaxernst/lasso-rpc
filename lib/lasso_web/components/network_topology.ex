@@ -7,7 +7,7 @@ defmodule LassoWeb.NetworkTopology do
   seat their pin count and are packed with a golden-angle spiral, so chains sorted
   by importance (provider count and configured size) land nearest the center.
 
-  Topology data is pre-computed via `compute_topology_data/3` and passed to
+  Topology data is pre-computed via `compute_topology_data/2` and passed to
   `nodes_display/1` as a stable assign, keeping the render path zero-cost.
 
   Chain identity is `chain_id` (positive integer) throughout — the
@@ -17,14 +17,12 @@ defmodule LassoWeb.NetworkTopology do
   """
   use Phoenix.Component
 
-  alias Lasso.Config.{ChainAlias, ConfigStore}
+  alias Lasso.Config.ChainAlias
   alias LassoWeb.Dashboard.ProviderStatusProjection
   alias LassoWeb.TopologyConfig
 
-  def compute_topology_data(connections, profile, opts \\ []) do
-    layout = calculate_module_layout(connections, profile)
-
-    profile_chains = Keyword.get(opts, :chain_configs) || get_profile_chain_configs(profile)
+  def compute_topology_data(connections, profile_chains) do
+    layout = calculate_module_layout(connections, profile_chains)
 
     chains =
       Map.new(layout.chains, fn {chain_id, chain_data} ->
@@ -195,10 +193,9 @@ defmodule LassoWeb.NetworkTopology do
 
   # ── Layout: Golden-Angle Spiral of Rectangular Modules ──
 
-  defp calculate_module_layout(connections, profile) do
+  defp calculate_module_layout(connections, all_chain_configs) do
     chains = group_connections_by_chain(connections)
     {center_x, center_y} = TopologyConfig.canvas_center()
-    all_chain_configs = get_profile_chain_configs(profile)
 
     sorted_chains = order_chains_by_importance(chains, all_chain_configs)
     padding = TopologyConfig.spiral_spacing(map_size(chains))
@@ -416,13 +413,6 @@ defmodule LassoWeb.NetworkTopology do
 
   defp group_connections_by_chain(connections) do
     Enum.group_by(connections, & &1.chain_id)
-  end
-
-  defp get_profile_chain_configs(profile) do
-    case ConfigStore.get_profile_chains(profile) do
-      {:ok, chains} -> chains
-      {:error, :not_found} -> %{}
-    end
   end
 
   defp get_chain_topology(chain_id, all_chain_configs) do

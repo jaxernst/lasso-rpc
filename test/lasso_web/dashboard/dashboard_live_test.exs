@@ -4,6 +4,11 @@ defmodule LassoWeb.DashboardLiveTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
+  alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Fleet.Source
+  alias Lasso.Test.Eventually
+  alias LassoWeb.Dashboard.EventStream
+
   @endpoint LassoWeb.Endpoint
 
   test "file-based profiles expose configuration help without hosted create or upgrade actions" do
@@ -13,6 +18,98 @@ defmodule LassoWeb.DashboardLiveTest do
     refute html =~ "Create"
     refute html =~ "Sign in"
     assert html =~ "Self-hosted"
+  end
+
+  test "standalone defaults resolve a system slug to its published ID" do
+    source = make_ref()
+
+    system = %{
+      profile_id: "dashboard-system",
+      slug: "public",
+      scope: :system,
+      name: "System dashboard",
+      chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
+    }
+
+    try do
+      assert :ok = Source.push({source, 1, [system]})
+
+      assert {:error, {:live_redirect, %{to: "/dashboard/dashboard-system?tab=overview"}}} =
+               live(build_conn(), "/dashboard")
+
+      {:ok, view, html} = live(build_conn(), "/dashboard/public")
+      assert html =~ "System dashboard"
+      refute has_element?(view, "#dashboard-empty")
+
+      chains = get(build_conn(), "/api/chains")
+      assert %{"chains" => [%{"chain_id" => "31337"}]} = json_response(chains, 200)
+      assert get(build_conn(), "/api/metrics/31337").status == 200
+
+      renamed = %{system | name: "Renamed dashboard"}
+      assert :ok = Source.push({source, 2, [renamed]})
+      Eventually.assert_eventually(fn -> has_element?(view, "h3", renamed.name) end)
+      refute render(view) =~ system.name
+
+      private = %{system | scope: "host", name: "Private dashboard"}
+      assert {:error, :profile_scope_changed} = Source.push({source, 3, [private]})
+      assert render(view) =~ renamed.name
+      refute render(view) =~ "Private dashboard"
+
+      assert :ok = Source.push({source, 3, []})
+      Eventually.assert_eventually(fn -> has_element?(view, "#dashboard-empty") end)
+      refute render(view) =~ "System dashboard"
+
+      assert :ok = Source.push({source, 4, [private]})
+      assert render_click(view, "refresh_connections") =~ "No system profiles"
+      refute render(view) =~ "Private dashboard"
+      assert {:error, :not_found} = EventStream.ensure_started(system.profile_id)
+
+      assert :ok = Source.push({source, 5, []})
+      assert :ok = Source.push({source, 6, [system]})
+      Eventually.assert_eventually(fn -> render(view) =~ "System dashboard" end)
+      refute has_element?(view, "#dashboard-empty")
+    after
+      assert :ok = ConfigStore.reload()
+    end
+  end
+
+  test "empty system inventory leaves dashboard, chains and chain metrics empty" do
+    source = make_ref()
+
+    scoped = %{
+      profile_id: "private-dashboard",
+      slug: "public",
+      scope: "host",
+      name: "Private dashboard",
+      chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
+    }
+
+    try do
+      assert :ok = Source.push({source, 1, [scoped]})
+      metrics = get(build_conn(), "/api/metrics/31337")
+      chains = get(build_conn(), "/api/chains")
+      {:ok, view, html} = live(build_conn(), "/dashboard/public")
+
+      assert {metrics.status, has_element?(view, "#dashboard-empty")} == {404, true}
+      assert %{"available_chains" => []} = Jason.decode!(metrics.resp_body)
+      assert %{"chains" => []} = json_response(chains, 200)
+      assert {:error, :not_found} = EventStream.ensure_started(scoped.profile_id)
+      refute html =~ "Private dashboard"
+
+      system = %{
+        scoped
+        | profile_id: "returning-system",
+          scope: :system,
+          name: ""
+      }
+
+      assert :ok = Source.push({source, 2, [scoped, system]})
+      Eventually.assert_eventually(fn -> has_element?(view, "#network-topology") end)
+      assert has_element?(view, "#profile-selector-trigger", system.profile_id)
+      refute render(view) =~ "Private dashboard"
+    after
+      assert :ok = ConfigStore.reload()
+    end
   end
 
   test "unknown tabs and chain parameters preserve a working dashboard" do
@@ -54,7 +151,11 @@ defmodule LassoWeb.DashboardLiveTest do
       block_cache_updates: []
     }
 
-    send(view.pid, {:dashboard_batch, batch})
+    send(
+      view.pid,
+      {:dashboard_batch,
+       Map.merge(batch, %{profile: "public", generation: ConfigStore.route_generation()})}
+    )
 
     render(view)
 
@@ -119,6 +220,8 @@ defmodule LassoWeb.DashboardLiveTest do
 
   defp dashboard_batch(block_states) do
     %{
+      profile: "public",
+      generation: ConfigStore.route_generation(),
       health: %{},
       circuit_states: %{},
       block_states: block_states,

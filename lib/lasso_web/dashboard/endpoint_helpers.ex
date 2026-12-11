@@ -6,7 +6,6 @@ defmodule LassoWeb.Dashboard.EndpointHelpers do
   All URLs use chain names (e.g., "ethereum", "base") not chain IDs (e.g., "1", "8453").
   """
 
-  alias LassoWeb.Dashboard.Helpers
   require Logger
 
   # Available routing strategies (must match router.ex and endpoint.ex)
@@ -24,7 +23,7 @@ defmodule LassoWeb.Dashboard.EndpointHelpers do
   def get_chain_endpoints(profile, chain_name) do
     base_url = LassoWeb.Endpoint.url()
     ws_base_url = String.replace(base_url, ~r/^http/, "ws")
-    chain_id = Helpers.get_chain_id(profile, chain_name)
+    chain_id = to_string(chain_name)
 
     %{
       chain: chain_name,

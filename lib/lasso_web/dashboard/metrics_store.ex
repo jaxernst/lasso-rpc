@@ -14,7 +14,9 @@ defmodule LassoWeb.Dashboard.MetricsStore do
   use GenServer
   require Logger
 
+  alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Cluster.Topology
+  alias Lasso.Fleet.SystemView
 
   @cache_table :metrics_store_cache
   @cache_ttl_ms 15_000
@@ -292,7 +294,7 @@ defmodule LassoWeb.Dashboard.MetricsStore do
 
     start_time = System.monotonic_time(:millisecond)
 
-    {results, bad_nodes} = :rpc.multicall(nodes, module, function, args, @refresh_timeout_ms)
+    {results, bad_nodes} = read_cluster_nodes(nodes, module, function, args)
 
     duration_ms = System.monotonic_time(:millisecond) - start_time
 
@@ -312,6 +314,40 @@ defmodule LassoWeb.Dashboard.MetricsStore do
 
     aggregated = aggregate_results(function, valid_results)
     {aggregated, coverage}
+  end
+
+  defp read_cluster_nodes(nodes, BenchmarkStore, function, args) do
+    :rpc.multicall(
+      nodes,
+      __MODULE__,
+      :read_system_benchmark,
+      [function, args],
+      @refresh_timeout_ms
+    )
+  end
+
+  defp read_cluster_nodes(nodes, module, function, args),
+    do: :rpc.multicall(nodes, module, function, args, @refresh_timeout_ms)
+
+  @doc false
+  @spec read_system_benchmark(atom(), [term()]) :: term()
+  def read_system_benchmark(function, [profile | _] = args)
+      when function in [
+             :get_provider_leaderboard,
+             :get_realtime_stats,
+             :get_rpc_method_performance_with_percentiles,
+             :get_all_method_performance
+           ] do
+    snapshot = Lasso.Providers.Catalog.snapshot() || %{}
+    publication = snapshot[:publication]
+
+    with %{meta: %{}} <- SystemView.entry(snapshot[:system_view] || %{}, profile),
+         data = apply(BenchmarkStore, function, args),
+         ^publication <- Lasso.Providers.Catalog.publication() do
+      data
+    else
+      _ -> {:badrpc, :not_found}
+    end
   end
 
   defp get_responding_nodes do

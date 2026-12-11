@@ -74,9 +74,10 @@ defmodule LassoWeb.RPCSocket do
 
     admission = Admission.configured()
 
-    with {:ok, %{profile: profile_slug, strategy: strategy} = route, scope} <-
+    with {:ok, %{profile: profile_id, strategy: strategy} = route, scope} <-
            connect_route(admission, transport_info, params["profile"], connection_id, strategy),
-         {:ok, profile_meta} <- ConfigStore.get_profile(profile_slug),
+         {:ok, profile_meta} <- ConfigStore.get_profile(profile_id),
+         {:ok, profile_slug} <- profile_display(admission, profile_meta),
          {:ok, chain_id} <- resolve_chain_id(profile_meta.profile_id, chain_identifier),
          :ok <-
            validate_provider_override(
@@ -87,6 +88,7 @@ defmodule LassoWeb.RPCSocket do
            ) do
       socket_state = %{
         profile: profile_meta.profile_id,
+        profile_scope: profile_meta.scope,
         actor_scope: RequestOutcome.actor_scope(scope),
         admission: admission,
         admission_notify: route[:notify],
@@ -144,13 +146,17 @@ defmodule LassoWeb.RPCSocket do
   defp connect_route(admission, transport, profile, connection, strategy) do
     case admission do
       nil ->
-        with {:ok, slug} <- validate_profile(profile, connection),
-             do: {:ok, %{profile: slug, strategy: strategy}, nil}
+        with {:ok, profile_id} <- validate_profile(profile, connection),
+             do: {:ok, %{profile: profile_id, strategy: strategy}, nil}
 
       adapter ->
         Admission.invoke(adapter, {:connect, transport})
     end
   end
+
+  defp profile_display(nil, %{scope: :system, slug: slug}), do: {:ok, slug}
+  defp profile_display(nil, _meta), do: {:error, :not_found}
+  defp profile_display(_admission, %{profile_id: profile_id}), do: {:ok, profile_id}
 
   @doc false
   def connect_error(conn, %JError{} = error), do: connect_error(conn, {403, [], error})
@@ -451,7 +457,7 @@ defmodule LassoWeb.RPCSocket do
   defp with_admission(state, message, started, reservation, run) do
     case state.admission do
       nil ->
-        run.(connection_route(state))
+        admit_current_route(state, message, started, reservation, connection_route(state), run)
 
       adapter ->
         requests = List.wrap(message)
@@ -463,7 +469,7 @@ defmodule LassoWeb.RPCSocket do
 
         case Admission.invoke(adapter, {:message, methods, length(requests), state.actor_scope}) do
           {:ok, %{profile: profile, strategy: strategy}, scope} ->
-            route = {profile, strategy, RequestOutcome.actor_scope(scope)}
+            route = {profile, strategy, RequestOutcome.actor_scope(scope), nil}
 
             if subscription_message?(message) and
                  {profile, strategy} != {state.profile, state.strategy} do
@@ -471,7 +477,7 @@ defmodule LassoWeb.RPCSocket do
               error = JError.new(-32_002, "Subscription route requires reconnecting")
               refusal(message, state, started, error, route)
             else
-              run.(route)
+              admit_current_route(state, message, started, reservation, route, run)
             end
 
           {:error, error} ->
@@ -481,7 +487,28 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp connection_route(state), do: {state.profile, state.strategy, state.actor_scope}
+  defp admit_current_route(
+         state,
+         message,
+         started,
+         reservation,
+         {profile, strategy, actor, nil} = route,
+         run
+       ) do
+    snapshot = Lasso.Providers.Catalog.snapshot()
+    scope = if profile == state.profile, do: Map.get(state, :profile_scope, :system)
+
+    case ConfigStore.get_profile(snapshot, profile, scope) do
+      {:ok, meta} ->
+        run.({profile, strategy, actor, {profile, meta.scope}})
+
+      {:error, :not_found} ->
+        ByteBudget.release(reservation)
+        refusal(message, state, started, ProfileValidator.unknown_profile(profile), route)
+    end
+  end
+
+  defp connection_route(state), do: {state.profile, state.strategy, state.actor_scope, nil}
 
   defp subscription_message?(%{"method" => method}),
     do: method in ["eth_subscribe", "eth_unsubscribe"]
@@ -603,7 +630,7 @@ defmodule LassoWeb.RPCSocket do
     if local_request?(method, params) do
       ByteBudget.release(reservation)
 
-      {profile, strategy, actor_scope} = route
+      {profile, strategy, actor_scope, profile_admission} = route
 
       ctx =
         RequestContext.new(state.chain_id, method, params,
@@ -616,7 +643,7 @@ defmodule LassoWeb.RPCSocket do
       ctx = RequestOutcome.put_admitted_profile(ctx, profile)
 
       method
-      |> handle_rpc_method(params, state, profile, ctx)
+      |> handle_rpc_method(params, state, profile, profile_admission, ctx)
       |> handle_local_result(id, respond?, lasso_meta_mode)
     else
       work =
@@ -648,8 +675,8 @@ defmodule LassoWeb.RPCSocket do
 
   ## RPC method handlers
 
-  defp handle_rpc_method("eth_chainId", [], state, profile, ctx) do
-    case get_chain_id(profile, state.chain_id) do
+  defp handle_rpc_method("eth_chainId", [], state, profile, profile_admission, ctx) do
+    case ItemOwner.local_chain_id(profile, state.chain_id, profile_admission) do
       {:ok, chain_id} ->
         updated_ctx = RequestContext.record_success(ctx, chain_id)
         {:ok, chain_id, state, updated_ctx}
@@ -695,7 +722,7 @@ defmodule LassoWeb.RPCSocket do
 
   defp unary_work(
          state,
-         {profile, strategy, actor_scope},
+         {profile, strategy, actor_scope, profile_admission},
          method,
          params,
          id,
@@ -710,6 +737,7 @@ defmodule LassoWeb.RPCSocket do
       method: method,
       params: params,
       profile: profile,
+      profile_admission: profile_admission,
       strategy: strategy,
       provider_id: state.provider_id,
       jsonrpc_id: id,
@@ -906,7 +934,7 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp outcome_context(state, {profile, _strategy, scope}),
+  defp outcome_context(state, {profile, _strategy, scope, _profile_admission}),
     do: outcome_context(state.chain_id, profile, scope)
 
   defp outcome_context(chain_id, profile, scope) do
@@ -1024,10 +1052,6 @@ defmodule LassoWeb.RPCSocket do
 
   defp apply_subscription_result({:subscription_missing, false}, state), do: {false, state}
   defp apply_subscription_result(result, state), do: {result, state}
-
-  defp get_chain_id(profile, chain_name) do
-    Helpers.get_chain_id(profile, chain_name)
-  end
 
   defp resolve_chain_id(profile, identifier) when is_binary(identifier) do
     case ConfigStore.lookup_chain_id_in_profile(profile, identifier) do

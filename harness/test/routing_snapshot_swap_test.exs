@@ -2,6 +2,7 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Fleet.Source
   alias Lasso.RPC.Providers.CapabilityObservation
   alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
   alias Lasso.Test.Harness.{Fleet, Rpc, Tenant, Unique}
@@ -18,7 +19,10 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
       ctx = RequestContext.new(@chain, @method, [], opts)
 
       assert {:ok, old, _} =
-               capture = tenant.profile |> Selection.capture(@chain) |> Selection.route(@method)
+               capture =
+               tenant.profile
+               |> Selection.capture(@chain, ConfigStore.profile_admission(tenant.profile))
+               |> Selection.route(@method)
 
       ctx = %{ctx | routing_capture: capture}
 
@@ -116,6 +120,58 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
         end
       after
         Fleet.stop(replacement)
+      end
+    end)
+  end
+
+  test "an admitted WebSocket request fails closed when recapture follows withdrawal" do
+    with_tenant(["withdrawn"], fn tenant, [upstream] ->
+      original = ConfigStore.published_fleet().documents
+      withdrawn = Enum.reject(original, &(&1.profile_id == tenant.profile))
+      source = make_ref()
+      owner = self()
+      gate = make_ref()
+      profile = tenant.profile
+      uri = URI.parse(tenant.rpc_url)
+      wire = Rpc.wire!(URI.to_string(%{uri | scheme: "ws", path: "/ws" <> uri.path}))
+      :ok = :meck.new(Selection, [:passthrough])
+
+      try do
+        :ok =
+          :meck.expect(Selection, :select_channel_candidates, fn id, chain, method, opts ->
+            candidates = :meck.passthrough([id, chain, method, opts])
+
+            if id == profile and method == @method do
+              send(owner, {gate, self()})
+
+              receive do
+                ^gate -> :ok
+              after
+                5_000 -> raise "timed out waiting for fleet withdrawal"
+              end
+            end
+
+            candidates
+          end)
+
+        Rpc.send!(wire, @method, [], 1)
+        assert_receive {^gate, worker}, 3_000
+        monitor = Process.monitor(worker)
+        assert :ok = Source.push({source, 1, withdrawn})
+        send(worker, gate)
+        wire_ref = wire.reference
+        assert_receive {:rpc_frame, ^wire_ref, {:text, text}}, 3_000
+
+        assert %{"id" => 1, "error" => %{"code" => -32_000, "message" => message}} =
+                 Jason.decode!(text)
+
+        assert message == "Profile '#{profile}' not found"
+        assert_receive {:DOWN, ^monitor, :process, ^worker, :normal}, 3_000
+        assert wire_calls(upstream, @method) == 0
+      after
+        :meck.unload(Selection)
+        Rpc.close!(wire)
+        assert :ok = Source.push({source, 2, original})
       end
     end)
   end
@@ -477,7 +533,12 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
 
   defp captured(tenant, opts) do
     ctx = RequestContext.new(@chain, @method, [], opts)
-    capture = tenant.profile |> Selection.capture(@chain) |> Selection.route(@method)
+
+    capture =
+      tenant.profile
+      |> Selection.capture(@chain, ConfigStore.profile_admission(tenant.profile))
+      |> Selection.route(@method)
+
     %{opts | request_context: %{ctx | routing_capture: capture}}
   end
 

@@ -366,15 +366,11 @@ defmodule LassoWeb.Dashboard.ProviderStatusProjection do
     end)
   end
 
-  defp lagging_regions(connection, provider_id, node_ids, blocks, opts, now_ms) do
-    chain_id = Map.get(connection, :chain_id)
-    profile_id = Keyword.get(opts, :profile_id) || Map.get(connection, :profile_id)
-
+  defp lagging_regions(connection, provider_id, node_ids, blocks, _opts, now_ms) do
     threshold =
-      StatusHelpers.lag_threshold_blocks(
-        profile_id,
-        chain_id
-      )
+      Map.get_lazy(connection, :lag_threshold_blocks, fn ->
+        StatusHelpers.lag_threshold_blocks(nil)
+      end)
 
     lagging? =
       Enum.any?(blocks, fn

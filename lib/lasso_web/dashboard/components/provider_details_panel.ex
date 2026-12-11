@@ -11,7 +11,13 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   alias Lasso.BlockSync.Observation
   alias LassoWeb.Components.DetailPanelComponents
   alias LassoWeb.Components.RegionSelector
-  alias LassoWeb.Dashboard.{Formatting, Helpers, ProviderStatusProjection, StatusHelpers}
+
+  alias LassoWeb.Dashboard.{
+    Formatting,
+    Helpers,
+    ProviderStatusProjection,
+    StatusHelpers
+  }
 
   require Logger
 
@@ -20,14 +26,9 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
     provider_connection = Enum.find(assigns.connections, &(&1.id == assigns.provider_id))
 
     budget =
-      with %{instance_id: id} <- provider_connection,
-           {:ok, config} <- Lasso.Providers.Catalog.get_instance(id) do
-        Lasso.Core.Transport.UpstreamAdmission.budget_stats(
-          Map.get(config, :request_budget_handle)
-        )
-      else
-        _ -> nil
-      end
+      Lasso.Core.Transport.UpstreamAdmission.budget_stats(
+        provider_connection[:request_budget_handle]
+      )
 
     socket = assign(socket, :request_budget, budget)
 
@@ -445,7 +446,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
       assigns
       |> assign(:name, Map.get(conn, :name, assigns.provider_id))
       |> assign(:transport_label, transport_label(conn))
-      |> assign(:chain_id, get_chain_id_display(assigns.selected_profile, conn))
+      |> assign(:chain_id, get_chain_id_display(conn))
 
     ~H"""
     <div class="flex gap-2 items-center border-gray-800 p-6 pb-3 relative overflow-hidden">
@@ -482,10 +483,8 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   defp transport_label(%{ws_url: ws_url}) when not is_nil(ws_url), do: "WS only"
   defp transport_label(_), do: "HTTP only"
 
-  defp get_chain_id_display(profile, %{chain: chain}) when not is_nil(chain),
-    do: "Chain ID: #{Helpers.get_chain_id(profile, chain)}"
-
-  defp get_chain_id_display(_, _), do: "Provider"
+  defp get_chain_id_display(%{chain_id: chain}), do: "Chain ID: #{chain}"
+  defp get_chain_id_display(_), do: "Provider"
 
   # --- Sync Status ---
 

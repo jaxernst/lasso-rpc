@@ -45,6 +45,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
       socket =
         socket
         |> assign(:chain, chain)
+        |> assign(:chain_config, assigns.chain_config)
         |> assign(:connections, assigns.connections)
         |> assign(:selected_profile, assigns.selected_profile)
         |> assign(:selected_chain_metrics, assigns[:selected_chain_metrics])
@@ -121,7 +122,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
     <div class="flex h-full flex-col text-gray-200 overflow-hidden" id={"chain-details-#{@chain}"}>
       <.chain_header
         chain={@chain}
-        selected_profile={@selected_profile}
+        chain_config={@chain_config}
         consensus_height={@consensus_height}
         chain_metrics={@filtered_chain_metrics}
       />
@@ -156,7 +157,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
   end
 
   attr(:chain, :string, required: true)
-  attr(:selected_profile, :string, required: true)
+  attr(:chain_config, :map, default: nil)
   attr(:consensus_height, :integer, default: nil)
   attr(:chain_metrics, :map, required: true)
 
@@ -176,7 +177,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
     <div class="px-6 pt-6 border-gray-800 relative overflow-hidden">
       <div class="flex items-center justify-between mb-1.5 relative z-10">
         <h3 class="text-3xl font-bold text-white tracking-tight capitalize">
-          {Helpers.get_chain_display_name(@selected_profile, @chain)}
+          {Helpers.get_chain_display_name(@chain_config, @chain)}
         </h3>
         <DetailPanelComponents.status_badge status={@status} />
       </div>
@@ -185,7 +186,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
         <span class="text-gray-500">
           Chain ID
           <span class="font-mono text-gray-300">
-            {Helpers.get_chain_id(@selected_profile, @chain)}
+            {@chain}
           </span>
         </span>
         <span class="text-gray-400">·</span>
@@ -271,7 +272,7 @@ defmodule LassoWeb.Dashboard.Components.ChainDetailsPanel do
         phx-hook="TabSwitcher"
         phx-update="ignore"
         data-chain={@chain}
-        data-chain-id={Helpers.get_chain_id(@selected_profile, @chain)}
+        data-chain-id={@chain}
         data-profile={@selected_profile}
         class="relative z-10"
       >

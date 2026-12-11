@@ -44,10 +44,9 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   alias Lasso.BlockSync.Observation
   alias Lasso.Cluster.Topology
-  alias Lasso.Config.ConfigStore
   alias Lasso.Events.{HeadObserved, RoutingDecision, Subscription}
+  alias Lasso.Fleet.SystemView
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.Catalog
   alias LassoWeb.Dashboard.TrafficCounters
 
   @batch_interval_ms 175
@@ -67,6 +66,7 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   defstruct [
     :profile,
+    :entry,
     # Subscribed chains (for detecting config changes)
     subscribed_chains: MapSet.new(),
     # Event processing
@@ -157,6 +157,12 @@ defmodule LassoWeb.Dashboard.EventStream do
   Ensures an EventStream is running for the given profile.
   """
   def ensure_started(profile) do
+    if Map.has_key?(SystemView.current(), profile),
+      do: start_stream(profile),
+      else: {:error, :not_found}
+  end
+
+  defp start_stream(profile) do
     case lookup(profile) do
       [{pid, _}] ->
         {:ok, pid}
@@ -212,21 +218,19 @@ defmodule LassoWeb.Dashboard.EventStream do
   @doc """
   Get current metrics for a specific provider.
   """
-  def get_provider_metrics(profile, provider_id) do
-    case lookup(profile) do
-      [{pid, _}] -> GenServer.call(pid, {:get_provider_metrics, provider_id})
-      [] -> {:error, :not_running}
-    end
-  end
+  def get_provider_metrics(profile, provider_id),
+    do: read_metrics(profile, {:get_provider_metrics, provider_id})
 
   @doc """
   Get all provider metrics.
   """
-  def get_all_provider_metrics(profile) do
-    case lookup(profile) do
-      [{pid, _}] -> GenServer.call(pid, :get_all_provider_metrics)
-      [] -> {:error, :not_running}
-    end
+  def get_all_provider_metrics(profile), do: read_metrics(profile, :get_all_provider_metrics)
+
+  defp read_metrics(profile, request) do
+    with true <- Map.has_key?(SystemView.current(), profile),
+         [{pid, _}] <- lookup(profile),
+         do: GenServer.call(pid, request),
+         else: (_ -> {:error, :not_running})
   end
 
   # Server Implementation
@@ -241,11 +245,11 @@ defmodule LassoWeb.Dashboard.EventStream do
     # Subscribe to routing decisions for this profile
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.routing_decision(profile))
 
-    # Subscribe to per-profile config update notifications
-    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
+    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_changes())
 
     # Subscribe to circuit and block events for each chain
-    chains = ConfigStore.list_chains_for_profile(profile)
+    entry = SystemView.entry(SystemView.current(), profile)
+    chains = Map.keys(entry.chains)
     subscribed_chains = subscribe_to_chains(profile, chains)
 
     # Profile-scoped global topics
@@ -258,6 +262,7 @@ defmodule LassoWeb.Dashboard.EventStream do
     {:ok,
      %__MODULE__{
        profile: profile,
+       entry: entry,
        subscribed_chains: subscribed_chains,
        cluster_state: default_cluster_state(),
        last_tick: now,
@@ -327,20 +332,19 @@ defmodule LassoWeb.Dashboard.EventStream do
     end
   end
 
-  def handle_info({ref, metrics}, %{traffic_task: %Task{ref: ref}} = state)
+  def handle_info({ref, {generation, metrics}}, %{traffic_task: %Task{ref: ref}} = state)
       when is_map(metrics) do
     Process.demonitor(ref, [:flush])
-    traffic_metrics = traffic_metrics_by_scope(metrics)
+    state = %{state | traffic_task: nil, last_traffic_refresh: now()}
 
-    state = %{
-      state
-      | traffic_task: nil,
-        traffic_metrics: traffic_metrics,
-        pending_traffic_metrics: traffic_metrics,
-        last_traffic_refresh: now()
-    }
+    if match?(%{generation: ^generation}, SystemView.current()[state.profile]) do
+      metrics = traffic_metrics_by_scope(metrics)
 
-    {:noreply, schedule_tick(state)}
+      {:noreply,
+       schedule_tick(%{state | traffic_metrics: metrics, pending_traffic_metrics: metrics})}
+    else
+      {:noreply, state}
+    end
   end
 
   def handle_info(
@@ -370,7 +374,7 @@ defmodule LassoWeb.Dashboard.EventStream do
         %{profile: profile} = state
       )
       when is_binary(node_id) and node_id != "" do
-    if Catalog.lookup_instance_id(profile, chain_id, provider_id) == instance_id do
+    if profile_instance_id(state.entry, chain_id, provider_id) == instance_id do
       case update_block_height(
              state,
              provider_id,
@@ -394,13 +398,13 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   def handle_info(
         {:block_height_update, {profile, provider_id}, height, source, timestamp},
-        state
+        %{profile: profile} = state
       ) do
     node_id = get_node_id_for_source(source, state)
 
     chain =
       find_chain_for_provider(state, provider_id) ||
-        find_chain_from_config(profile, provider_id)
+        find_chain_from_config(state.entry, provider_id)
 
     if chain do
       case update_block_height(state, provider_id, chain, node_id, height, source, timestamp) do
@@ -550,22 +554,21 @@ defmodule LassoWeb.Dashboard.EventStream do
     end
   end
 
-  # Profile config updated — re-subscribe to any new chain topics
-  def handle_info({:profile_config_updated, profile}, %{profile: profile} = state) do
-    current_chains = ConfigStore.list_chains_for_profile(profile)
-    new_chains = MapSet.difference(MapSet.new(current_chains), state.subscribed_chains)
+  def handle_info({:fleet_updated, projection}, %{profile: profile} = state) do
+    case projection[profile] do
+      nil ->
+        {:stop, :normal, state}
 
-    if MapSet.size(new_chains) > 0 do
-      new_chain_list = MapSet.to_list(new_chains)
+      entry ->
+        new_chains = Map.keys(entry.chains) -- MapSet.to_list(state.subscribed_chains)
+        subscribed = subscribe_to_chains(profile, new_chains)
 
-      Logger.info(
-        "[EventStream] Subscribing to #{length(new_chain_list)} new chain(s) for #{profile}"
-      )
-
-      subscribe_to_chains(profile, new_chain_list)
-      {:noreply, %{state | subscribed_chains: MapSet.union(state.subscribed_chains, new_chains)}}
-    else
-      {:noreply, state}
+        {:noreply,
+         %{
+           state
+           | entry: entry,
+             subscribed_chains: MapSet.union(state.subscribed_chains, subscribed)
+         }}
     end
   end
 
@@ -576,6 +579,10 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   # Subscribe a process with an explicit activity feed scope
   @impl true
+  def handle_cast({:subscribe, pid, :profile}, state)
+      when is_map_key(state.subscriber_scopes, pid),
+      do: {:noreply, state}
+
   def handle_cast({:subscribe, pid, scope}, state) do
     Process.monitor(pid)
 
@@ -592,6 +599,8 @@ defmodule LassoWeb.Dashboard.EventStream do
       |> Enum.map(&sanitize_routing_event/1)
 
     snapshot = %{
+      profile: state.profile,
+      generation: state.entry[:generation],
       metrics: state.provider_metrics,
       traffic_metrics: Map.get(state.traffic_metrics, scope),
       circuits: state.circuit_states,
@@ -653,7 +662,7 @@ defmodule LassoWeb.Dashboard.EventStream do
          now - state.last_traffic_refresh >= @traffic_refresh_interval_ms do
       task =
         Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-          TrafficCounters.cluster_windows(state.profile, scopes)
+          {state.entry[:generation], TrafficCounters.cluster_windows(state.profile, scopes)}
         end)
 
       %{state | traffic_task: task, last_traffic_refresh: now}
@@ -1020,20 +1029,10 @@ defmodule LassoWeb.Dashboard.EventStream do
     end)
   end
 
-  defp find_chain_from_config(profile, provider_id) do
-    case ConfigStore.get_profile_chains(profile) do
-      {:ok, chains} ->
-        Enum.find_value(chains, fn {chain_id, chain_config} ->
-          providers = chain_config.providers || []
-
-          if Enum.any?(providers, fn p -> p.id == provider_id end) do
-            chain_id
-          end
-        end)
-
-      _ ->
-        nil
-    end
+  defp find_chain_from_config(entry, provider_id) do
+    Enum.find_value(entry.chains, fn {chain_id, chain_config} ->
+      if Enum.any?(chain_config.providers || [], &(&1.id == provider_id)), do: chain_id
+    end)
   end
 
   defp update_block_height(state, provider_id, chain, region, height, source, timestamp) do
@@ -1183,7 +1182,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       height: height,
       lag: get_block_lag(state, provider_id, chain_id, node_id),
       observed_at_ms: get_in(state.block_heights, [{provider_id, chain_id, node_id}, :timestamp]),
-      stale_after_ms: block_stale_after_ms(state.profile, chain_id, provider_id)
+      stale_after_ms: block_stale_after_ms(state.entry, chain_id, provider_id)
     }
 
     %{
@@ -1193,11 +1192,18 @@ defmodule LassoWeb.Dashboard.EventStream do
     }
   end
 
-  defp block_stale_after_ms(profile, chain_id, provider_id) do
-    case Catalog.lookup_instance_id(profile, chain_id, provider_id) do
+  defp block_stale_after_ms(entry, chain_id, provider_id) do
+    case profile_instance_id(entry, chain_id, provider_id) do
       instance_id when is_binary(instance_id) -> Observation.stale_after_ms(instance_id, chain_id)
       _unknown -> nil
     end
+  end
+
+  defp profile_instance_id(entry, chain_id, provider_id) do
+    Enum.find_value(Map.get(entry.providers, chain_id, []), fn
+      %{provider_id: ^provider_id, instance_id: id} -> id
+      _ -> nil
+    end)
   end
 
   # Batch flush — send one {:dashboard_batch, batch} per subscriber per tick
@@ -1210,7 +1216,15 @@ defmodule LassoWeb.Dashboard.EventStream do
     else
       for pid <- state.subscribers do
         scope = Map.get(state.subscriber_scopes, pid)
-        send(pid, {:dashboard_batch, filter_batch(batch, scope)})
+
+        send(
+          pid,
+          {:dashboard_batch,
+           Map.merge(filter_batch(batch, scope), %{
+             profile: state.profile,
+             generation: state.entry[:generation]
+           })}
+        )
       end
 
       reset_pending(state)

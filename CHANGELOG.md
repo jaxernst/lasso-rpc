@@ -7,9 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
+
 ### Changed
 
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.
+- Fleet profile IDs are exact, including IDs that match a standalone slug alias. Fleet sources reject scope changes on live IDs with `:profile_scope_changed` without consuming the revision.
+- Standalone HTTP and WebSocket routes use the resolved system profile ID when it differs from the URL slug.
+- Hosts must use a new profile ID when changing scopes, including after withdrawal. The fleet rejects live scope changes. HTTP and WebSocket routing fail closed if a host reuses an ID under another scope.
+- Fleet sources accept empty binary profile names. The dashboard uses the profile ID as the label when the name is empty.
+- An open dashboard follows the system fleet when its selected profile is withdrawn and when system profiles return.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 
 ## [0.14.0] - 2026-12-11
