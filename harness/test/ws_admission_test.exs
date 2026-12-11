@@ -116,10 +116,13 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
     url = String.replace(tenant.rpc_url, "/rpc/", "/ws/rpc/")
     rejection = Error.new(-32_005, "upgrade refused")
     Application.put_env(:lasso, :admission, Adapter)
+    owner = self()
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
 
     on_exit(fn ->
       Application.delete_env(:lasso, :admission)
       Application.delete_env(:lasso, :admission_fixture)
+      Application.delete_env(:lasso, :outcome_callback)
     end)
 
     try do
@@ -139,8 +142,6 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
 
       assert {"retry-after", "1"} in headers
       assert body == Jason.encode!(Error.to_response(rejection, nil))
-
-      owner = self()
 
       Application.put_env(:lasso, :admission_fixture, fn
         {:connect, _} ->
@@ -177,6 +178,17 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
 
         assert %{"id" => 3, "error" => %{"message" => "Subscription route requires reconnecting"}} =
                  Jason.decode!(reply)
+
+        assert_receive {:outcome,
+                        %{
+                          method: "eth_unsubscribe",
+                          actor_scope: :message_scope,
+                          billable?: false
+                        }}
+
+        Rpc.send!(wire, "eth_chainId", [], 4)
+        assert_receive {:rpc_frame, ^ref, {:text, reply}}
+        assert %{"id" => 4, "result" => "0x7A69"} = Jason.decode!(reply)
 
         upstream =
           Settle.await("upstream subscribed", fn ->

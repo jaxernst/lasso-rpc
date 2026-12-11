@@ -898,8 +898,8 @@ authorize WebSocket upgrades, validated inbound messages, and subscription
 delivery. An upgrade grants `{:ok, actor_scope, route}`. A message grants
 `{:ok, route, actor_scope}` for the whole batch and leaves the connection scope
 and route intact. Subscribe and unsubscribe require the connection route.
-The host can change the connection's authorization by closing it and having
-the client reconnect. A catchable callback failure refuses admission.
+Core selects the admission module at upgrade. Configuration changes apply
+to new connections. A catchable callback failure refuses admission.
 A connect route can include a `:notify` PID. Core
 sends it `{:lasso_socket_connected, socket_pid, actor_scope}` after upgrade so
 the host can revoke access via `LassoWeb.RPCSocket.close/2`. The callback runs

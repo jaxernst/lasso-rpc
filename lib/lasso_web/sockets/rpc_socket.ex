@@ -72,8 +72,10 @@ defmodule LassoWeb.RPCSocket do
 
     {strategy, provider_id} = extract_routing_params(uri, params)
 
+    admission = Admission.configured()
+
     with {:ok, scope, %{profile: profile_slug, strategy: strategy} = route} <-
-           connect_route(transport_info, params["profile"], connection_id, strategy),
+           connect_route(admission, transport_info, params["profile"], connection_id, strategy),
          {:ok, profile_meta} <- ConfigStore.get_profile(profile_slug),
          {:ok, chain_id} <- resolve_chain_id(profile_meta.profile_id, chain_identifier),
          :ok <-
@@ -86,6 +88,7 @@ defmodule LassoWeb.RPCSocket do
       socket_state = %{
         profile: profile_meta.profile_id,
         actor_scope: RequestOutcome.actor_scope(scope),
+        admission: admission,
         admission_notify: route[:notify],
         profile_slug: profile_slug,
         chain_id: chain_id,
@@ -138,8 +141,8 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp connect_route(transport, profile, connection, strategy) do
-    case Admission.configured() do
+  defp connect_route(admission, transport, profile, connection, strategy) do
+    case admission do
       nil ->
         with {:ok, slug} <- validate_profile(profile, connection),
              do: {:ok, nil, %{profile: slug, strategy: strategy}}
@@ -446,7 +449,7 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp with_admission(state, message, started, reservation, run) do
-    case Admission.configured() do
+    case state.admission do
       nil ->
         run.(connection_route(state))
 
@@ -460,18 +463,20 @@ defmodule LassoWeb.RPCSocket do
 
         case Admission.invoke(adapter, {:message, methods, length(requests), state.actor_scope}) do
           {:ok, %{profile: profile, strategy: strategy}, scope} ->
+            route = {profile, strategy, RequestOutcome.actor_scope(scope)}
+
             if subscription_message?(message) and
                  {profile, strategy} != {state.profile, state.strategy} do
               ByteBudget.release(reservation)
               error = JError.new(-32_002, "Subscription route requires reconnecting")
-              refusal(message, state, started, error)
+              refusal(message, state, started, error, route)
             else
-              run.({profile, strategy, RequestOutcome.actor_scope(scope)})
+              run.(route)
             end
 
           {:error, error} ->
             ByteBudget.release(reservation)
-            refusal(message, state, started, error)
+            refusal(message, state, started, error, connection_route(state))
         end
     end
   end
@@ -520,15 +525,14 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp refusal(requests, state, started, error) when is_list(requests) do
-    items =
-      Enum.with_index(requests, &batch_item(&1, &2, state, connection_route(state), started))
+  defp refusal(requests, state, started, error, route) when is_list(requests) do
+    items = Enum.with_index(requests, &batch_item(&1, &2, state, route, started))
 
     as_reply(item_error(%{pending: items}, state, :local_error, error, 0))
   end
 
-  defp refusal(request, state, _started, error) do
-    note_local_outcome(state, method_of(request), :local_error, error)
+  defp refusal(request, state, _started, error, {_, _, scope}) do
+    note_local_outcome(%{state | actor_scope: scope}, method_of(request), :local_error, error)
 
     if Map.has_key?(request, "id"),
       do: {:reply, :ok, error_frame(error, request["id"]), state},
@@ -647,7 +651,7 @@ defmodule LassoWeb.RPCSocket do
          state
        ) do
     if Map.has_key?(state.subscriptions, subscription_id) do
-      adapter = Admission.configured()
+      adapter = state.admission
 
       case adapter && Admission.invoke(adapter, {:delivery, subscription_id, state.actor_scope}) do
         allowed when allowed in [nil, :ok] -> push_subscription_event(payload, state)
