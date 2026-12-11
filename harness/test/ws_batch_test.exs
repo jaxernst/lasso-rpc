@@ -2,6 +2,7 @@ defmodule Lasso.Harness.WebSocketBatchTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.RPC.Response.Capacity
   alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   alias LassoWeb.RPCController.BatchExecutor
@@ -81,9 +82,9 @@ defmodule Lasso.Harness.WebSocketBatchTest do
                         batch_position: 0,
                         ending: :upstream_success,
                         attempts: 1,
-                        billable?: false,
+                        billable?: true,
                         ingress_transport: :ws
-                      }}
+                      } = ws_outcome}
 
       refute_receive {:rpc_frame, ^ref, {:text, _}}
 
@@ -95,16 +96,23 @@ defmodule Lasso.Harness.WebSocketBatchTest do
           Jason.encode!(notifications)
         )
 
-      assert {:ok, %{status: 204, body: ""}} = Finch.request(http, Lasso.Finch)
+      trace = :trace.session_create(:http_batch_outcome, self(), [])
 
-      assert_receive {:outcome,
-                      %{
-                        batch_position: 0,
-                        ending: :upstream_success,
-                        attempts: 1,
-                        billable?: false,
-                        ingress_transport: :http
-                      }}
+      try do
+        :trace.function(trace, {BatchExecutor, :run, 2}, [{:_, [], [{:return_trace}]}], [])
+        :trace.process(trace, :all, true, [:call])
+        assert {:ok, %{status: 204, body: ""}} = Finch.request(http, Lasso.Finch)
+
+        assert_receive {:trace, _, :return_from, {BatchExecutor, :run, 2},
+                        %{items: [{_, {:ok, _, %{outcome: completed}}}]}}
+
+        assert_receive {:outcome, %{ingress_transport: :http, billable?: true} = http_outcome}
+        assert http_outcome === completed
+
+        assert without_timing_and_ingress(ws_outcome) == without_timing_and_ingress(http_outcome)
+      after
+        :trace.session_destroy(trace)
+      end
 
       refute_receive {:outcome, _}
 
@@ -205,7 +213,7 @@ defmodule Lasso.Harness.WebSocketBatchTest do
       assert %{"id" => 1, "result" => subscription} = Jason.decode!(subscribed)
 
       upstream =
-        Lasso.Test.Harness.Settle.await("upstream subscribed", fn ->
+        Settle.await("upstream subscribed", fn ->
           case Enum.find(Fleet.drain(fleet), &(&1.request["method"] == "eth_subscribe")) do
             nil -> :pending
             report -> {:ok, report}
@@ -262,6 +270,14 @@ defmodule Lasso.Harness.WebSocketBatchTest do
 
     ref = wire.reference
 
+    Code.ensure_loaded!(BatchExecutor)
+    Code.ensure_loaded!(Capacity)
+    trace = :trace.session_create(:batch_capacity_handoff, self(), [])
+    :trace.function(trace, {BatchExecutor, :run, 3}, true, [])
+    :trace.function(trace, {Capacity, :deliver, 4}, true, [])
+    :trace.send(trace, false, [])
+    :trace.process(trace, :new, true, [:call, :send])
+
     try do
       Client.cast(
         wire.pid,
@@ -270,38 +286,15 @@ defmodule Lasso.Harness.WebSocketBatchTest do
 
       assert_receive {:fleet, _, %{action: {:hold, ^token}}}
 
-      batch =
-        Settle.await("batch waiting on an item", fn ->
-          Enum.find_value(Task.Supervisor.children(Lasso.TaskSupervisor), :pending, fn pid ->
-            case Process.info(pid, :current_stacktrace) do
-              {:current_stacktrace, stack} ->
-                if Enum.any?(stack, &match?({BatchExecutor, :await_items, _, _}, &1)),
-                  do: {:ok, pid}
-
-              nil ->
-                nil
-            end
-          end)
-        end)
-
+      assert_receive {:trace, batch, :call, {BatchExecutor, :run, _}}
       assert :erlang.suspend_process(batch)
 
       try do
+        :trace.send(trace, [{[batch, :_], [], []}], [])
         assert :ok = Fleet.release(fleet, token, {:answer, "0x1234"})
-
-        {item, lease} =
-          Settle.await("completed response queued at the batch owner", fn ->
-            {:messages, messages} = Process.info(batch, :messages)
-
-            Enum.find_value(messages, :pending, fn
-              {:batch_item_result, _, pid, {:ok, %{capacity_lease: lease}, _}} ->
-                assert lease
-                {:ok, {pid, lease}}
-
-              _ ->
-                nil
-            end)
-          end)
+        assert_receive {:trace, item, :call, {Capacity, :deliver, [result, ^batch, _, _]}}
+        assert_receive {:trace, ^item, :send, _, ^batch}
+        assert lease = Capacity.lease(result)
 
         monitor = Process.monitor(item)
         Process.exit(item, :kill)
@@ -317,6 +310,7 @@ defmodule Lasso.Harness.WebSocketBatchTest do
       assert_receive {:outcome,
                       %{batch_position: 0, ending: :local_error, attempts: nil, billable?: false}}
     after
+      :trace.session_destroy(trace)
       Application.delete_env(:lasso, :outcome_callback)
       if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Tenant.close!(tenant)
@@ -401,5 +395,23 @@ defmodule Lasso.Harness.WebSocketBatchTest do
       Process.sleep(5)
       wait_for_release(gate, deadline)
     end
+  end
+
+  defp without_timing_and_ingress(outcome) do
+    outcome
+    |> Map.drop([
+      :ingress_transport,
+      :transport,
+      :op_id,
+      :elapsed_us,
+      :lasso_overhead_ms,
+      :end_to_end_latency_ms,
+      :selection_latency_ms,
+      :upstream_latency_ms
+    ])
+    |> update_in(
+      [:learning_decision, :attempts],
+      &Enum.map(&1, fn attempt -> Map.delete(attempt, :io_duration_us) end)
+    )
   end
 end

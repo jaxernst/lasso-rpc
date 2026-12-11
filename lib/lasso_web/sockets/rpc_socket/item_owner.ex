@@ -7,9 +7,9 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.SubscriptionParams
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestOutcome, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.Response.Capacity
-  alias LassoWeb.RPC.Helpers
+  alias LassoWeb.RPC.{BatchResult, Helpers}
   alias LassoWeb.RPCController.BatchExecutor
 
   defmodule Work do
@@ -95,26 +95,26 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp execute_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
 
   defp batch_reply(results) do
-    frames = for {%{respond?: true} = item, result} <- results, do: batch_entry(item, result)
+    items =
+      Enum.map(results, fn {item, result} -> BatchResult.finish(item, result, {:ws, nil, nil}) end)
 
-    outcomes =
-      Enum.map(results, fn {item, result} ->
-        outcome = item |> batch_outcome(result) |> BatchExecutor.outcome_for_reply(item.respond?)
-        {outcome, if(item.respond?, do: item[:meta])}
-      end)
+    frames =
+      for %{respond?: true, response: response} <- items do
+        {:ok, bytes} = Response.to_bytes(response)
+        bytes
+      end
+
+    outcomes = Enum.map(items, &{&1.outcome, if(&1.respond?, do: &1.meta)})
 
     lease =
-      Enum.find_value(results, fn {item, result} ->
-        if item.respond?, do: Capacity.lease(result)
-      end)
+      Enum.find_value(items, fn item -> if item.respond?, do: Capacity.lease(item.response) end)
 
     payload = if frames != [], do: IO.iodata_to_binary(["[", Enum.intersperse(frames, ","), "]"])
 
     case if(lease, do: UpstreamAdmission.reserve_retention(lease, byte_size(payload)), else: :ok) do
       :ok ->
-        Enum.each(results, fn {_, result} ->
-          if lease == nil or Capacity.lease(result) != lease,
-            do: Capacity.release(result, :batch_serialized)
+        Enum.each(items, fn %{response: response} ->
+          if Capacity.lease(response) != lease, do: Capacity.release(response, :batch_serialized)
         end)
 
         {:ok, %{raw_bytes: payload, capacity_lease: lease}, %{batch_outcomes: outcomes}}
@@ -123,37 +123,6 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         {:error, :response_handoff_failed}
     end
   end
-
-  defp batch_entry(_item, {:ok, %Response.Success{raw_bytes: bytes}, _ctx}), do: bytes
-
-  defp batch_entry(item, {:ok, value}),
-    do: Jason.encode!(%{jsonrpc: "2.0", result: value, id: item.request_id})
-
-  defp batch_entry(item, result),
-    do: Jason.encode!(JError.to_response(batch_error(result), item.request_id))
-
-  defp batch_outcome(_item, {_, _, %{outcome: outcome}}), do: outcome
-
-  defp batch_outcome(item, result) do
-    error = if match?({:error, _}, result), do: batch_error(result)
-
-    {ending, attempts} =
-      if error, do: BatchExecutor.local_terminal(error), else: {:local_success, 0}
-
-    RequestOutcome.local(ending, error, %{
-      op_id: item.op_id,
-      method: item.method,
-      chain_id: item.chain_id,
-      batch_position: item.index,
-      attempts: attempts,
-      ingress_transport: :ws
-    })
-  end
-
-  defp batch_error({:error, %JError{} = error, _ctx}), do: error
-  defp batch_error({:error, %JError{} = error}), do: error
-
-  defp batch_error({:error, reason}), do: BatchExecutor.owner_error(reason)
 
   defp execute_item(work, socket_pid, scope) do
     context =

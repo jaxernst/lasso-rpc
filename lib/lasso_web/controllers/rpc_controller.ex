@@ -38,7 +38,7 @@ defmodule LassoWeb.RPCController do
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
   alias LassoWeb.Plugs.ObservabilityPlug
   alias LassoWeb.Plugs.RequestTimingPlug
-  alias LassoWeb.RPC.Helpers
+  alias LassoWeb.RPC.{BatchResult, Helpers}
   alias LassoWeb.RPCController.BatchExecutor
 
   @jsonrpc_version "2.0"
@@ -281,8 +281,11 @@ defmodule LassoWeb.RPCController do
       |> Enum.with_index()
       |> Enum.reduce({[], []}, fn {request, index}, {ready, pending} ->
         case prepare_batch_item(request, index, chain, conn, started_at_us) do
-          {:immediate, item, result} -> {[finish_batch_item(item, result) | ready], pending}
-          {:forward, item} -> {ready, [item | pending]}
+          {:immediate, item, result} ->
+            {[{item, result} | ready], pending}
+
+          {:forward, item} ->
+            {ready, [item | pending]}
         end
       end)
 
@@ -297,19 +300,21 @@ defmodule LassoWeb.RPCController do
           items
           |> BatchExecutor.run(&execute_batch_item/2)
           |> Map.fetch!(:items)
-          |> Enum.map(fn {item, result} -> finish_batch_item(item, result) end)
       end
+
+    fallback = {:http, Helpers.http_op_id(conn), chain}
 
     {responses, discarded} =
       immediate
       |> Enum.concat(executed)
-      |> Enum.sort_by(& &1.index)
+      |> Enum.sort_by(fn {item, _} -> item.index end)
+      |> Enum.map(fn {item, result} -> BatchResult.finish(item, result, fallback) end)
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
 
     if RequestOutcome.configured?() do
-      Enum.each(responses ++ discarded, &note_batch(conn, chain, &1))
+      Enum.each(responses ++ discarded, &RequestOutcome.publish(&1.outcome))
     end
 
     conn = ObservabilityPlug.inject_batch_metadata(conn, Enum.map(responses, & &1.context))
@@ -436,50 +441,6 @@ defmodule LassoWeb.RPCController do
     {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes}, ctx}
   end
 
-  defp finish_batch_item(item, {:ok, result, context}) do
-    %{
-      index: item.index,
-      method: item.method,
-      request_id: item.request_id,
-      respond?: item.respond?,
-      response: result,
-      context: context
-    }
-  end
-
-  defp finish_batch_item(item, {:error, error, context}) do
-    %{
-      index: item.index,
-      method: item.method,
-      request_id: item.request_id,
-      respond?: item.respond?,
-      response: response_error(item.request_id, error),
-      context: context
-    }
-  end
-
-  defp finish_batch_item(item, {:error, %JError{} = error}) do
-    %{
-      index: item.index,
-      method: item.method,
-      request_id: item.request_id,
-      respond?: item.respond?,
-      response: response_error(item.request_id, error),
-      context: nil
-    }
-  end
-
-  defp finish_batch_item(item, {:error, error}) do
-    %{
-      index: item.index,
-      method: item.method,
-      request_id: item.request_id,
-      respond?: item.respond?,
-      response: response_error(item.request_id, BatchExecutor.owner_error(error)),
-      context: nil
-    }
-  end
-
   defp note_single({_, _, %{outcome: outcome}} = result, _conn, _request, _chain) do
     RequestOutcome.publish(outcome)
     result
@@ -490,23 +451,13 @@ defmodule LassoWeb.RPCController do
     result
   end
 
-  defp note_batch(_conn, _chain, %{context: %{outcome: outcome}, respond?: respond?}),
-    do: RequestOutcome.publish(BatchExecutor.outcome_for_reply(outcome, respond?))
-
-  defp note_batch(conn, chain, %{
-         method: method,
-         index: index,
-         response: %Response.Error{error: error}
-       }),
-       do: note_local(conn, method, chain, index, error)
-
   defp note_local(conn, method, chain, index, error) do
     if RequestOutcome.configured?(), do: publish_local(conn, method, chain, index, error)
     :ok
   end
 
   defp publish_local(conn, method, chain, index, error) do
-    {ending, attempts} = BatchExecutor.local_terminal(error)
+    {ending, attempts} = BatchResult.local_terminal(error)
 
     RequestOutcome.publish(
       RequestOutcome.local(ending, error, %{
@@ -522,15 +473,6 @@ defmodule LassoWeb.RPCController do
 
   defp request_method(%{"method" => method}) when is_binary(method), do: method
   defp request_method(_), do: nil
-
-  defp response_error(request_id, error) do
-    %Response.Error{
-      id: request_id,
-      jsonrpc: "2.0",
-      error: JError.from(error),
-      raw_bytes: nil
-    }
-  end
 
   defp send_batch_response(conn, responses) do
     write_batch(conn, responses, conn.assigns[:include_meta])

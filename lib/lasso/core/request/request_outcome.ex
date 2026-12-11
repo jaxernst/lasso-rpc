@@ -7,9 +7,9 @@ defmodule Lasso.RPC.RequestOutcome do
   or send exit signals. Only catchable failures are isolated.
 
   An Outcome is delivered for each admitted item whose owning process lives to
-  finish it, and the item is billable only when its answer is handed to the
-  transport. If the owner ends first, it publishes `:caller_gone` when it can
-  still publish. An untrappable kill yields no Outcome.
+  finish it, and the item is billable when its answer is handed to the transport
+  or, for a notification, when it completes. If the owner ends first, it publishes
+  `:caller_gone` when it can still publish. An untrappable kill yields no Outcome.
   """
 
   require Logger

@@ -2,7 +2,6 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   @moduledoc false
 
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
@@ -53,43 +52,6 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     |> await_items()
     |> build_result()
   end
-
-  def owner_error(:response_handoff_failed),
-    do: owner_error({:owner_down, :response_handoff_failed})
-
-  def owner_error(reason) do
-    {code, message, category, retriable?} = batch_owner_error_fields(reason)
-
-    JError.new(code, message,
-      category: category,
-      retriable?: retriable?,
-      breaker_penalty?: false,
-      data: %{reason: bounded_batch_reason(reason)}
-    )
-  end
-
-  def outcome_for_reply(outcome, true), do: outcome
-  def outcome_for_reply(outcome, false), do: %{outcome | billable?: false}
-
-  defp batch_owner_error_fields({:owner_down, _reason}) do
-    {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
-  end
-
-  defp batch_owner_error_fields(_reason) do
-    {-32_005, "Local request capacity unavailable", :local_capacity_rejection, true}
-  end
-
-  defp bounded_batch_reason(:owner_spawn_failed), do: :owner_spawn_failed
-  defp bounded_batch_reason(:deadline_expired), do: :deadline_expired
-  defp bounded_batch_reason({:owner_down, _reason}), do: :owner_down
-  defp bounded_batch_reason(_reason), do: :owner_failed
-
-  def local_terminal(%{data: %{reason: :deadline_expired}}), do: {:deadline_expired, 0}
-
-  def local_terminal(%{data: %{reason: reason}}) when reason in [:owner_down, :owner_failed],
-    do: {:local_error, nil}
-
-  def local_terminal(_error), do: {:local_error, 0}
 
   defp start_available(%{pending: []} = state), do: state
 
