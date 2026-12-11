@@ -475,7 +475,7 @@ defmodule LassoWeb.RPCController do
       method: item.method,
       request_id: item.request_id,
       respond?: item.respond?,
-      response: response_error(item.request_id, batch_owner_error(error)),
+      response: response_error(item.request_id, BatchExecutor.owner_error(error)),
       context: nil
     }
   end
@@ -506,17 +506,7 @@ defmodule LassoWeb.RPCController do
   end
 
   defp publish_local(conn, method, chain, index, error) do
-    {ending, attempts} =
-      case error do
-        %{data: %{reason: :deadline_expired}} ->
-          {:deadline_expired, 0}
-
-        %{data: %{reason: reason}} when reason in [:owner_down, :owner_failed] ->
-          {:local_error, nil}
-
-        _ ->
-          {:local_error, 0}
-      end
+    {ending, attempts} = BatchExecutor.local_terminal(error)
 
     RequestOutcome.publish(
       RequestOutcome.local(ending, error, %{
@@ -541,30 +531,6 @@ defmodule LassoWeb.RPCController do
       raw_bytes: nil
     }
   end
-
-  defp batch_owner_error(reason) do
-    {code, message, category, retriable?} = batch_owner_error_fields(reason)
-
-    JError.new(code, message,
-      category: category,
-      retriable?: retriable?,
-      breaker_penalty?: false,
-      data: %{reason: bounded_batch_reason(reason)}
-    )
-  end
-
-  defp batch_owner_error_fields({:owner_down, _reason}) do
-    {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
-  end
-
-  defp batch_owner_error_fields(_reason) do
-    {-32_005, "Local request capacity unavailable", :local_capacity_rejection, true}
-  end
-
-  defp bounded_batch_reason(:owner_spawn_failed), do: :owner_spawn_failed
-  defp bounded_batch_reason(:deadline_expired), do: :deadline_expired
-  defp bounded_batch_reason({:owner_down, _reason}), do: :owner_down
-  defp bounded_batch_reason(_reason), do: :owner_failed
 
   defp send_batch_response(conn, responses) do
     write_batch(conn, responses, conn.assigns[:include_meta])

@@ -48,7 +48,6 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     Task.Supervisor.start_child(
       Lasso.TaskSupervisor,
       Lasso.Observability.Tracing.wrap(fn ->
-        :ok = ExecutionScope.watch_caller(socket_pid)
         result = execute_item(work, socket_pid)
 
         Lasso.RPC.Response.Capacity.deliver(
@@ -79,6 +78,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   end
 
   defp execute_item(work, socket) do
+    :ok = ExecutionScope.watch_caller(socket)
     scope = ExecutionScope.monitored(self(), socket, deadline(work))
     execute_item(work, socket, scope)
   end
@@ -134,18 +134,17 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp batch_outcome(_item, {_, _, %{outcome: outcome}}), do: outcome
 
   defp batch_outcome(item, result) do
-    {ending, error} =
-      case result do
-        {:ok, _} -> {:local_success, nil}
-        {:error, :deadline_expired} -> {:deadline_expired, batch_error(result)}
-        _ -> {:local_error, batch_error(result)}
-      end
+    error = if match?({:error, _}, result), do: batch_error(result)
+
+    {ending, attempts} =
+      if error, do: BatchExecutor.local_terminal(error), else: {:local_success, 0}
 
     RequestOutcome.local(ending, error, %{
       op_id: item.op_id,
       method: item.method,
       chain_id: item.chain_id,
       batch_position: item.index,
+      attempts: attempts,
       ingress_transport: :ws
     })
   end
@@ -153,11 +152,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp batch_error({:error, %JError{} = error, _ctx}), do: error
   defp batch_error({:error, %JError{} = error}), do: error
 
-  defp batch_error(_),
-    do:
-      JError.new(-32_008, "Local request capacity unavailable",
-        category: :local_capacity_rejection
-      )
+  defp batch_error({:error, reason}), do: BatchExecutor.owner_error(reason)
 
   defp execute_item(work, socket_pid, scope) do
     context =

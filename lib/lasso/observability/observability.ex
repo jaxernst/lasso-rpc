@@ -30,12 +30,12 @@ defmodule Lasso.RPC.Observability do
       version: "1.0",
       request_id: id,
       chain_id: chain_id,
-      profile_id: facts.service_profile,
-      service_profile_id: facts.service_profile,
-      strategy: to_string(facts.strategy),
-      transport: to_string(facts.transport),
-      candidate_providers: format_candidate_providers(facts.candidate_providers),
-      circuit_breaker_state: to_string(facts.circuit_breaker_state || :unknown)
+      profile_id: facts[:service_profile],
+      service_profile_id: facts[:service_profile],
+      strategy: to_string(facts[:strategy]),
+      transport: to_string(facts[:transport] || facts[:ingress_transport]),
+      candidate_providers: format_candidate_providers(facts[:candidate_providers]),
+      circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown)
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()

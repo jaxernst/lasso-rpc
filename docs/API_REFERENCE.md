@@ -280,6 +280,20 @@ Response preserves request order as a JSON array.
 
 Each item is validated and routed independently with its own execution deadline. At most four items run inside their deadlines at once. An item past its deadline frees its slot and still returns an answer that arrived in time. A batch holds at most `max_batch_requests` items (50 by default). A batch does not imply one provider or an atomic state snapshot. Valid notifications produce no response item; an all-notification batch returns HTTP 204.
 
+### WebSocket batches
+
+Send a JSON-RPC array in one text frame. The same configurable limit applies
+(50 items by default). Lasso returns one array in request order and omits
+notification entries. A batch of only notifications produces no reply frame.
+`eth_subscribe` and `eth_unsubscribe` require unary messages and return a
+per-item error inside a batch. WebSocket runs one item at a time per batch
+and stays available for other messages while the batch runs. HTTP runs up
+to four items at a time per batch.
+
+```json
+[{"jsonrpc":"2.0","method":"eth_chainId","id":1},{"jsonrpc":"2.0","method":"eth_blockNumber","id":2}]
+```
+
 ---
 
 ## Supported Methods

@@ -1016,6 +1016,8 @@ Drop-in replacement for existing RPC URLs.
 - `eth_subscribe("logs", filter)`
 - `eth_unsubscribe(subscription_id)`
 
+WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor as HTTP.
+
 **Batch Requests** (HTTP):
 
 - JSON-RPC batch arrays supported (up to 50 requests per batch, configurable)

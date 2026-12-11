@@ -2,6 +2,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   @moduledoc false
 
   alias Lasso.Core.Request.ExecutionScope
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
@@ -53,12 +54,46 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     |> build_result()
   end
 
+  def owner_error(reason) do
+    {code, message, category, retriable?} = batch_owner_error_fields(reason)
+
+    JError.new(code, message,
+      category: category,
+      retriable?: retriable?,
+      breaker_penalty?: false,
+      data: %{reason: bounded_batch_reason(reason)}
+    )
+  end
+
+  defp batch_owner_error_fields({:owner_down, _reason}) do
+    {-32_000, "Request outcome unavailable after owner exit", :server_error, false}
+  end
+
+  defp batch_owner_error_fields(_reason) do
+    {-32_005, "Local request capacity unavailable", :local_capacity_rejection, true}
+  end
+
+  defp bounded_batch_reason(:owner_spawn_failed), do: :owner_spawn_failed
+  defp bounded_batch_reason(:deadline_expired), do: :deadline_expired
+  defp bounded_batch_reason({:owner_down, _reason}), do: :owner_down
+  defp bounded_batch_reason(_reason), do: :owner_failed
+
+  def local_terminal(%{data: %{reason: :deadline_expired}}), do: {:deadline_expired, 0}
+
+  def local_terminal(%{data: %{reason: reason}}) when reason in [:owner_down, :owner_failed],
+    do: {:local_error, nil}
+
+  def local_terminal(_error), do: {:local_error, 0}
+
   defp start_available(%{pending: []} = state), do: state
 
   defp start_available(%{pending: [item | rest]} = state) do
     now_us = System.monotonic_time(:microsecond)
 
     cond do
+      not Process.alive?(state.caller) ->
+        %{state | pending: []}
+
       expired?(item, now_us) ->
         state
         |> Map.put(:pending, rest)
@@ -81,7 +116,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     caller = state.caller
 
     child = fn ->
-      :ok = ExecutionScope.watch_caller(parent)
+      :ok = ExecutionScope.watch_caller(caller)
       scope = ExecutionScope.monitored(self(), caller, item.deadline_us)
       result = executor.(item, scope)
 
