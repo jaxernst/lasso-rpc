@@ -7,9 +7,9 @@ defmodule Lasso.RPC.RequestOutcome do
   or send exit signals. Only catchable failures are isolated.
 
   An Outcome is delivered for each admitted item whose owning process lives to
-  finish it, and the item is billable only when its answer is handed to the
-  transport. If the owner ends first, it publishes `:caller_gone` when it can
-  still publish. An untrappable kill yields no Outcome.
+  finish it, and the item is billable when its answer is handed to the transport
+  or, for a notification, when it completes. If the owner ends first, it publishes
+  `:caller_gone` when it can still publish. An untrappable kill yields no Outcome.
   """
 
   require Logger
@@ -28,8 +28,8 @@ defmodule Lasso.RPC.RequestOutcome do
     Map.merge(facts, Outcome.request(local_terminal(ending, error), facts))
   end
 
-  def envelope(id, status, code, category) do
-    facts = Outcome.defaults(%{op_id: id, ingress_transport: :http})
+  def envelope(id, status, code, category, transport \\ :http) do
+    facts = Outcome.defaults(%{op_id: id, ingress_transport: transport})
     terminal = {ending(:local_error, code, category), nil, nil, code, category, nil}
     Map.merge(facts, Outcome.request(terminal, facts, :envelope, status))
   end

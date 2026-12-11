@@ -857,7 +857,8 @@ transitions. See [Observability](OBSERVABILITY.md) for the supported signals.
 `LassoCore.Outcome` records one terminal result per admitted JSON-RPC request and
 per item in a parsed batch. Rejections before or during HTTP parsing,
 response-format negotiation failures, and empty or over-limit batches use one
-envelope Outcome with the HTTP status and JSON-RPC error code. Parsed items
+envelope Outcome with the JSON-RPC error code. An HTTP envelope carries the
+HTTP status, and a WebSocket envelope has no HTTP status. Parsed items
 rejected for a missing profile or unsupported chain still get one request
 Outcome apiece. Envelope Outcomes have no method or batch item count and are
 never billable. Version 1 carries the operation ID, batch position, method,
@@ -871,7 +872,9 @@ replying. The hook may only do local, non-blocking work (an ETS or atomics write
 a cast, or a telemetry event), never I/O or a call. It must not link, trap exits,
 or send exit signals. Only catchable failures are isolated. Each admitted item
 whose owning process lives to finish it produces an Outcome and is billable
-only when its answer is handed to the transport. If the owner ends first, it
+when its answer is handed to the transport or, for a notification, when the
+item completes. A notification keeps its dispatch facts and sends no reply.
+If the owner ends first, it
 publishes `:caller_gone` when it can still publish. A pending WebSocket item
 keeps its admission operation ID and reports unknown attempts, retries, and
 dispatch certainty. An untrappable kill yields no Outcome. Core emits hook
@@ -1043,6 +1046,8 @@ Drop-in replacement for existing RPC URLs.
 - `eth_subscribe("newHeads")`
 - `eth_subscribe("logs", filter)`
 - `eth_unsubscribe(subscription_id)`
+
+WebSocket batches run one item at a time in a socket-owned batch worker using the same bounded executor as HTTP.
 
 **Batch Requests** (HTTP):
 
