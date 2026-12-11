@@ -1,6 +1,6 @@
 defmodule LassoCore.Outcome do
   @moduledoc """
-  Versioned, body-free terminal facts for a JSON-RPC request or an HTTP envelope.
+  Versioned, body-free terminal facts for a JSON-RPC request or a transport envelope.
 
   The provider on an upstream answer identifies the server that supplied it.
   The route used for diagnostics can also identify an unsuccessful attempt.

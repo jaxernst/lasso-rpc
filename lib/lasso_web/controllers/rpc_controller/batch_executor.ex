@@ -54,6 +54,9 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     |> build_result()
   end
 
+  def owner_error(:response_handoff_failed),
+    do: owner_error({:owner_down, :response_handoff_failed})
+
   def owner_error(reason) do
     {code, message, category, retriable?} = batch_owner_error_fields(reason)
 
@@ -64,6 +67,9 @@ defmodule LassoWeb.RPCController.BatchExecutor do
       data: %{reason: bounded_batch_reason(reason)}
     )
   end
+
+  def outcome_for_reply(outcome, true), do: outcome
+  def outcome_for_reply(outcome, false), do: %{outcome | billable?: false}
 
   defp batch_owner_error_fields({:owner_down, _reason}) do
     {-32_000, "Request outcome unavailable after owner exit", :server_error, false}

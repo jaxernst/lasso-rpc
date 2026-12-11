@@ -28,8 +28,8 @@ defmodule Lasso.RPC.RequestOutcome do
     Map.merge(facts, Outcome.request(local_terminal(ending, error), facts))
   end
 
-  def envelope(id, status, code, category) do
-    facts = Outcome.defaults(%{op_id: id, ingress_transport: :http})
+  def envelope(id, status, code, category, transport \\ :http) do
+    facts = Outcome.defaults(%{op_id: id, ingress_transport: transport})
     terminal = {ending(:local_error, code, category), nil, nil, code, category, nil}
     Map.merge(facts, Outcome.request(terminal, facts, :envelope, status))
   end

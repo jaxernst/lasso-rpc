@@ -490,8 +490,8 @@ defmodule LassoWeb.RPCController do
     result
   end
 
-  defp note_batch(_conn, _chain, %{context: %{outcome: outcome}}),
-    do: RequestOutcome.publish(outcome)
+  defp note_batch(_conn, _chain, %{context: %{outcome: outcome}, respond?: respond?}),
+    do: RequestOutcome.publish(BatchExecutor.outcome_for_reply(outcome, respond?))
 
   defp note_batch(conn, chain, %{
          method: method,

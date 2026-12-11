@@ -3,7 +3,8 @@ defmodule Lasso.Harness.WebSocketBatchTest do
 
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.Transport.WebSocket.Client
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias LassoWeb.RPCController.BatchExecutor
 
   @moduletag :harness
   @moduletag feature: ["core-outcome-1"]
@@ -72,9 +73,109 @@ defmodule Lasso.Harness.WebSocketBatchTest do
       end
 
       refute_receive {:outcome, _}
-      Client.cast(wire.pid, {:send, [%{jsonrpc: "2.0", method: "eth_chainId"}]})
-      assert_receive {:outcome, %{batch_position: 0}}
+      notifications = [%{jsonrpc: "2.0", method: "eth_getBalance", params: ["0x1", "latest"]}]
+      Client.cast(wire.pid, {:send, notifications})
+
+      assert_receive {:outcome,
+                      %{
+                        batch_position: 0,
+                        ending: :upstream_success,
+                        attempts: 1,
+                        billable?: false,
+                        ingress_transport: :ws
+                      }}
+
       refute_receive {:rpc_frame, ^ref, {:text, _}}
+
+      http =
+        Finch.build(
+          :post,
+          tenant.rpc_url,
+          [{"content-type", "application/json"}],
+          Jason.encode!(notifications)
+        )
+
+      assert {:ok, %{status: 204, body: ""}} = Finch.request(http, Lasso.Finch)
+
+      assert_receive {:outcome,
+                      %{
+                        batch_position: 0,
+                        ending: :upstream_success,
+                        attempts: 1,
+                        billable?: false,
+                        ingress_transport: :http
+                      }}
+
+      refute_receive {:outcome, _}
+
+      oversize = List.duplicate(%{jsonrpc: "2.0", method: "eth_chainId", id: 1}, 51)
+
+      for batch <- [[], oversize] do
+        Client.cast(wire.pid, {:send, batch})
+        assert_receive {:rpc_frame, ^ref, {:text, bytes}}
+        assert %{"id" => nil, "error" => %{"code" => -32_600}} = Jason.decode!(bytes)
+
+        assert_receive {:outcome,
+                        %{
+                          scope: :envelope,
+                          item_count: nil,
+                          method: nil,
+                          http_status: nil,
+                          ingress_transport: :ws,
+                          billable?: false
+                        }}
+
+        refute_receive {:outcome, _}
+      end
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
+  test "a batch refused before owner startup reports capacity with zero attempts" do
+    fleet = Fleet.start!(self(), "ws-batch-refused")
+    tenant = Tenant.open!([fleet])
+    owner = self()
+    previous_limit = Application.get_env(:lasso, :ws_connection_inflight_byte_limit)
+    Application.put_env(:lasso, :ws_connection_inflight_byte_limit, 1)
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
+
+    on_exit(fn ->
+      Application.delete_env(:lasso, :outcome_callback)
+
+      if previous_limit,
+        do: Application.put_env(:lasso, :ws_connection_inflight_byte_limit, previous_limit),
+        else: Application.delete_env(:lasso, :ws_connection_inflight_byte_limit)
+    end)
+
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    ref = wire.reference
+
+    try do
+      Client.cast(
+        wire.pid,
+        {:send, [%{jsonrpc: "2.0", method: "eth_getBalance", params: ["0x1", "latest"], id: 1}]}
+      )
+
+      assert_receive {:rpc_frame, ^ref, {:text, bytes}}
+      assert [%{"id" => 1, "error" => %{"code" => -32_008}}] = Jason.decode!(bytes)
+
+      assert_receive {:outcome,
+                      %{
+                        batch_position: 0,
+                        ending: :capacity_rejection,
+                        attempts: 0,
+                        billable?: false
+                      }}
+
+      refute_receive {:fleet, _, %{request: %{"method" => "eth_getBalance"}}}
     after
       if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Tenant.close!(tenant)
@@ -113,7 +214,7 @@ defmodule Lasso.Harness.WebSocketBatchTest do
 
       Client.cast(
         wire.pid,
-        {:send, [%{jsonrpc: "2.0", method: "eth_chainId", id: 2, lasso_meta: "notify"}]}
+        {:send, [%{jsonrpc: "2.0", method: "eth_chainId", id: 2, lasso_meta: "NoTiFy"}]}
       )
 
       assert_receive {:rpc_frame, ^ref, {:text, reply}}, 1_000
@@ -139,6 +240,84 @@ defmodule Lasso.Harness.WebSocketBatchTest do
                "params" => %{"subscription" => ^subscription, "result" => %{"number" => "0x10"}}
              } = Jason.decode!(notification)
     after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
+  test "a queued item whose lease was reclaimed returns outcome unavailable" do
+    fleet = Fleet.start!(self(), "ws-batch-lost-lease")
+    tenant = Tenant.open!([fleet])
+    owner = self()
+    token = make_ref()
+    Fleet.script(fleet, "eth_getBalance", [], {:hold, token})
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
+
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    ref = wire.reference
+
+    try do
+      Client.cast(
+        wire.pid,
+        {:send, [%{jsonrpc: "2.0", method: "eth_getBalance", params: ["0x1", "latest"], id: 1}]}
+      )
+
+      assert_receive {:fleet, _, %{action: {:hold, ^token}}}
+
+      batch =
+        Settle.await("batch waiting on an item", fn ->
+          Enum.find_value(Task.Supervisor.children(Lasso.TaskSupervisor), :pending, fn pid ->
+            case Process.info(pid, :current_stacktrace) do
+              {:current_stacktrace, stack} ->
+                if Enum.any?(stack, &match?({BatchExecutor, :await_items, _, _}, &1)),
+                  do: {:ok, pid}
+
+              nil ->
+                nil
+            end
+          end)
+        end)
+
+      assert :erlang.suspend_process(batch)
+
+      try do
+        assert :ok = Fleet.release(fleet, token, {:answer, "0x1234"})
+
+        {item, lease} =
+          Settle.await("completed response queued at the batch owner", fn ->
+            {:messages, messages} = Process.info(batch, :messages)
+
+            Enum.find_value(messages, :pending, fn
+              {:batch_item_result, _, pid, {:ok, %{capacity_lease: lease}, _}} ->
+                assert lease
+                {:ok, {pid, lease}}
+
+              _ ->
+                nil
+            end)
+          end)
+
+        monitor = Process.monitor(item)
+        Process.exit(item, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^item, :killed}, 1_000
+        assert :ok = UpstreamAdmission.release(lease, :test_handoff_lost)
+      after
+        :erlang.resume_process(batch)
+      end
+
+      assert_receive {:rpc_frame, ^ref, {:text, bytes}}
+      assert [%{"id" => 1, "error" => %{"code" => -32_000}}] = Jason.decode!(bytes)
+
+      assert_receive {:outcome,
+                      %{batch_position: 0, ending: :local_error, attempts: nil, billable?: false}}
+    after
+      Application.delete_env(:lasso, :outcome_callback)
       if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Tenant.close!(tenant)
       Fleet.stop(fleet)

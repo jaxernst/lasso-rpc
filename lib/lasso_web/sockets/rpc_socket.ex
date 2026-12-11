@@ -399,7 +399,15 @@ defmodule LassoWeb.RPCSocket do
     if requests == [] or length(requests) > Helpers.max_batch_requests() do
       ByteBudget.release(reservation)
       error = JError.new(-32_600, "Invalid Request")
-      note_local_outcome(state, nil, :local_error, error)
+
+      if RequestOutcome.configured?() do
+        op_id = RequestContext.new_request_id()
+
+        RequestOutcome.publish(
+          RequestOutcome.envelope(op_id, nil, error.code, error.category, :ws)
+        )
+      end
+
       {:reply, :ok, error_frame(error, nil), state}
     else
       items = Enum.with_index(requests, &batch_item(&1, &2, state, started))
@@ -422,7 +430,7 @@ defmodule LassoWeb.RPCSocket do
            %{
              work: %{work | batch_position: index},
              deadline_us: ItemOwner.deadline(work),
-             meta: rpc["lasso_meta"]
+             meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
 
         {:invalid, error, id} ->
@@ -442,7 +450,7 @@ defmodule LassoWeb.RPCSocket do
   defp handle_json_rpc(%{"method" => method} = request, state, started_at_us, reservation)
        when is_binary(method) do
     # Extract lasso_meta preference (notify or nil - inline mode removed)
-    {lasso_meta_mode, _clean_request} = extract_lasso_meta(request)
+    lasso_meta_mode = lasso_meta_mode(request["lasso_meta"])
 
     # Normalize params to list (JSON-RPC params can be null)
     params = Map.get(request, "params", []) || []
@@ -619,8 +627,13 @@ defmodule LassoWeb.RPCSocket do
         state = count_item_owner(state, event)
 
         case item do
-          %{pending: [_ | _]} -> as_reply(owner_down_response(item, state, :owner_spawn_failed))
-          _ -> capacity_response(item.id, item.respond?, state, item.method, item.op_id)
+          %{pending: items} ->
+            error = capacity_error()
+            publish_pending(item, state, :local_error, error, 0)
+            as_reply(batch_error_reply(items, state, error))
+
+          _ ->
+            capacity_response(item.id, item.respond?, state, item.method, item.op_id)
         end
     end
   end
@@ -690,15 +703,17 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp capacity_response(id, respond?, state, method, op_id \\ nil) do
-    error =
-      JError.new(-32_008, "Local request capacity unavailable",
-        category: :local_capacity_rejection,
-        retriable?: true,
-        breaker_penalty?: false
-      )
-
+    error = capacity_error()
     note_local_outcome(state, method, :local_error, error, op_id)
     if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
+  end
+
+  defp capacity_error do
+    JError.new(-32_008, "Local request capacity unavailable",
+      category: :local_capacity_rejection,
+      retriable?: true,
+      breaker_penalty?: false
+    )
   end
 
   defp subscription_capacity_response(id, respond?, state, method) do
@@ -726,12 +741,16 @@ defmodule LassoWeb.RPCSocket do
 
     case item do
       %{pending: [_ | _] = items} ->
-        frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
-        if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
+        batch_error_reply(items, state, error)
 
       _ ->
         if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
     end
+  end
+
+  defp batch_error_reply(items, state, error) do
+    frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
+    if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx) do
@@ -746,10 +765,12 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp publish_pending(%{pending: items}, state, ending, error) when is_list(items),
-    do: Enum.each(items, &publish_pending(&1, state, ending, error))
+  defp publish_pending(item, state, ending, error, attempts \\ nil)
 
-  defp publish_pending(item, state, ending, error) do
+  defp publish_pending(%{pending: items}, state, ending, error, attempts),
+    do: Enum.each(items, &publish_pending(&1, state, ending, error, attempts))
+
+  defp publish_pending(item, state, ending, error, attempts) do
     if RequestOutcome.configured?() do
       RequestOutcome.publish(
         RequestOutcome.local(ending, error, %{
@@ -758,7 +779,7 @@ defmodule LassoWeb.RPCSocket do
           batch_position: item[:index],
           chain_id: state.chain_id,
           ingress_transport: :ws,
-          attempts: nil
+          attempts: attempts
         })
       )
     end
@@ -870,24 +891,10 @@ defmodule LassoWeb.RPCSocket do
 
   ## Observability helpers
 
-  defp extract_lasso_meta(%{"lasso_meta" => meta_value} = request) when is_binary(meta_value) do
-    # Parse the lasso_meta field and strip it from request
-    # Note: :inline mode removed - only :notify supported for metadata delivery
-    mode =
-      case String.downcase(meta_value) do
-        "notify" -> :notify
-        # "inline" was removed - passthrough optimization is incompatible with inline metadata
-        _ -> nil
-      end
+  defp lasso_meta_mode(value) when is_binary(value),
+    do: if(String.downcase(value) == "notify", do: :notify)
 
-    clean_request = Map.delete(request, "lasso_meta")
-    {mode, clean_request}
-  end
-
-  defp extract_lasso_meta(request) do
-    # No lasso_meta field present
-    {nil, request}
-  end
+  defp lasso_meta_mode(_), do: nil
 
   defp build_metadata_notification(ctx) do
     metadata = Observability.build_client_metadata(ctx)

@@ -99,7 +99,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
     outcomes =
       Enum.map(results, fn {item, result} ->
-        {batch_outcome(item, result), if(item.respond? and item[:meta] == "notify", do: :notify)}
+        outcome = item |> batch_outcome(result) |> BatchExecutor.outcome_for_reply(item.respond?)
+        {outcome, if(item.respond?, do: item[:meta])}
       end)
 
     lease =
