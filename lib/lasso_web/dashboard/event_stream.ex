@@ -157,6 +157,14 @@ defmodule LassoWeb.Dashboard.EventStream do
   Ensures an EventStream is running for the given profile.
   """
   def ensure_started(profile) do
+    if profile in ConfigStore.list_profile_ids_for_scope(:system) do
+      start_system_stream(profile)
+    else
+      {:error, :not_found}
+    end
+  end
+
+  defp start_system_stream(profile) do
     case lookup(profile) do
       [{pid, _}] ->
         {:ok, pid}
@@ -552,20 +560,10 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   # Profile config updated — re-subscribe to any new chain topics
   def handle_info({:profile_config_updated, profile}, %{profile: profile} = state) do
-    current_chains = ConfigStore.list_chains_for_profile(profile)
-    new_chains = MapSet.difference(MapSet.new(current_chains), state.subscribed_chains)
-
-    if MapSet.size(new_chains) > 0 do
-      new_chain_list = MapSet.to_list(new_chains)
-
-      Logger.info(
-        "[EventStream] Subscribing to #{length(new_chain_list)} new chain(s) for #{profile}"
-      )
-
-      subscribe_to_chains(profile, new_chain_list)
-      {:noreply, %{state | subscribed_chains: MapSet.union(state.subscribed_chains, new_chains)}}
+    if profile in ConfigStore.list_profile_ids_for_scope(:system) do
+      {:noreply, refresh_chain_subscriptions(profile, state)}
     else
-      {:noreply, state}
+      {:stop, :normal, state}
     end
   end
 
@@ -592,6 +590,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       |> Enum.map(&sanitize_routing_event/1)
 
     snapshot = %{
+      profile: state.profile,
       metrics: state.provider_metrics,
       traffic_metrics: Map.get(state.traffic_metrics, scope),
       circuits: state.circuit_states,
@@ -1210,7 +1209,11 @@ defmodule LassoWeb.Dashboard.EventStream do
     else
       for pid <- state.subscribers do
         scope = Map.get(state.subscriber_scopes, pid)
-        send(pid, {:dashboard_batch, filter_batch(batch, scope)})
+
+        send(
+          pid,
+          {:dashboard_batch, batch |> filter_batch(scope) |> Map.put(:profile, state.profile)}
+        )
       end
 
       reset_pending(state)
@@ -1385,6 +1388,24 @@ defmodule LassoWeb.Dashboard.EventStream do
       :event,
       :subscription_type
     ])
+  end
+
+  defp refresh_chain_subscriptions(profile, state) do
+    current_chains = ConfigStore.list_chains_for_profile(profile)
+    new_chains = MapSet.difference(MapSet.new(current_chains), state.subscribed_chains)
+
+    if MapSet.size(new_chains) > 0 do
+      new_chain_list = MapSet.to_list(new_chains)
+
+      Logger.info(
+        "[EventStream] Subscribing to #{length(new_chain_list)} new chain(s) for #{profile}"
+      )
+
+      subscribe_to_chains(profile, new_chain_list)
+      %{state | subscribed_chains: MapSet.union(state.subscribed_chains, new_chains)}
+    else
+      state
+    end
   end
 
   defp subscribe_to_chains(profile, chains) do

@@ -14,13 +14,15 @@ defmodule LassoWeb.MetricsController do
   @spec metrics(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def metrics(conn, %{"chain" => chain_name}) do
     Logger.info("Metrics requested for chain: #{chain_name}")
-    profile = ProfileValidator.default_profile()
+    profile = default_system_profile()
 
-    case ConfigStore.lookup_chain_id_in_profile(profile, chain_name) do
-      {:ok, chain_id} ->
-        json(conn, collect_chain_metrics(chain_id))
-
-      :not_found ->
+    with profile when is_binary(profile) <- profile,
+         {:ok, chain_id} <- ConfigStore.lookup_chain_id_in_profile(profile, chain_name),
+         metrics <- collect_chain_metrics(chain_id, profile),
+         {:ok, %{scope: :system}} <- ConfigStore.get_profile(profile) do
+      json(conn, metrics)
+    else
+      _ ->
         conn
         |> put_status(:not_found)
         |> json(%{
@@ -38,11 +40,22 @@ defmodule LassoWeb.MetricsController do
     |> json(%{
       error: "Chain parameter required",
       usage: "/api/metrics/{chain_name}",
-      available_chains: available_chain_aliases(ProfileValidator.default_profile())
+      available_chains: available_chain_aliases(default_system_profile())
     })
   end
 
-  defp collect_chain_metrics(chain_id, profile \\ ProfileValidator.default_profile()) do
+  defp default_system_profile do
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+
+    with {:ok, profile} <- ProfileValidator.validate(ProfileValidator.default_profile()),
+         true <- profile in profiles do
+      profile
+    else
+      _ -> List.first(profiles)
+    end
+  end
+
+  defp collect_chain_metrics(chain_id, profile) do
     {:ok, chain_config} = ConfigStore.get_chain(profile, chain_id)
     {:ok, provider_configs} = ConfigStore.get_providers(profile, chain_id)
 
@@ -233,14 +246,12 @@ defmodule LassoWeb.MetricsController do
   end
 
   defp available_chain_aliases(profile) do
-    profile
-    |> ConfigStore.list_chains_for_profile()
-    |> Enum.map(fn chain_id ->
-      case ConfigStore.get_chain(profile, chain_id) do
-        {:ok, chain_config} -> ChainAlias.canonical_slug(chain_id, chain_config.url_aliases)
-        {:error, :not_found} -> ChainAlias.canonical_slug(chain_id)
-      end
-    end)
+    with {:ok, %{scope: :system}} <- ConfigStore.get_profile(profile),
+         {:ok, chains} <- ConfigStore.get_profile_chains(profile) do
+      Enum.map(chains, fn {id, chain} -> ChainAlias.canonical_slug(id, chain.url_aliases) end)
+    else
+      _ -> []
+    end
   end
 
   defp round_float(nil, _precision), do: nil

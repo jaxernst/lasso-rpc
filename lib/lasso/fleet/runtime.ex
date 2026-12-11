@@ -66,8 +66,12 @@ defmodule Lasso.Fleet.Runtime do
 
     shared = reconcile_shared(Enum.uniq(Enum.map(old_pairs, &elem(&1, 1))), old_instances)
 
+    old_scopes = profile_scopes(previous_fleet)
+    scopes = profile_scopes(fleet)
+
     for profile <- Map.keys(Map.merge(old_profiles, fleet.profiles)),
-        notify_all? or old_profiles[profile] != fleet.profiles[profile] do
+        notify_all? or old_profiles[profile] != fleet.profiles[profile] or
+          old_scopes[profile] != scopes[profile] do
       Phoenix.PubSub.broadcast(
         Lasso.PubSub,
         Lasso.Topics.config_profile_updated(profile),
@@ -81,6 +85,9 @@ defmodule Lasso.Fleet.Runtime do
   catch
     :exit, reason -> runtime_reconcile_status([{:error, reason}])
   end
+
+  defp profile_scopes(nil), do: %{}
+  defp profile_scopes(fleet), do: Map.new(fleet.documents, &{&1.profile_id, &1.scope})
 
   defp catalog_coherent? do
     case Catalog.snapshot() do

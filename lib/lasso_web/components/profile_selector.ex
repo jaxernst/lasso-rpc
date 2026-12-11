@@ -192,21 +192,14 @@ defmodule LassoWeb.Components.ProfileSelector do
   end
 
   defp get_profile_data(profiles) do
-    Enum.map(profiles, fn profile_slug ->
-      chains = ConfigStore.list_chains_for_profile(profile_slug)
-
-      {display_name, logo} =
-        case ConfigStore.get_profile(profile_slug) do
-          {:ok, meta} -> {meta.name, meta.logo}
-          _ -> {profile_slug, nil}
-        end
-
-      {profile_slug,
+    for profile <- profiles,
+        {:ok, %{scope: :system} = meta} <- [ConfigStore.get_profile(profile)] do
+      {profile,
        %{
-         name: display_name,
-         logo: logo,
-         chain_count: length(chains)
+         name: meta.name,
+         logo: meta.logo,
+         chain_count: length(ConfigStore.list_chains_for_profile(profile))
        }}
-    end)
+    end
   end
 end

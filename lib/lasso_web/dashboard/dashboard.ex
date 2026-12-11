@@ -3,6 +3,7 @@ defmodule LassoWeb.Dashboard do
   use LassoWeb, :live_view
   require Logger
 
+  alias Lasso.Config.{ConfigStore, ProfileValidator}
   alias LassoWeb.Components.ClusterStatus
   alias LassoWeb.Components.DashboardComponents
   alias LassoWeb.Components.DashboardHeader
@@ -26,15 +27,13 @@ defmodule LassoWeb.Dashboard do
 
   @impl true
   def mount(params, session, socket) do
-    alias Lasso.Config.ConfigStore
-
     socket = assign(socket, :active_tab, valid_tab(Map.get(params, "tab", "overview")))
 
-    profiles = available_profiles(ConfigStore.list_profile_ids_for_scope(:system))
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
     selected_profile = determine_initial_profile(params, session, profiles)
 
     if connected?(socket) do
-      EventStream.subscribe(selected_profile)
+      subscribe_profile(selected_profile)
 
       if Lasso.VMMetricsCollector.enabled?() do
         Lasso.VMMetricsCollector.subscribe()
@@ -113,7 +112,7 @@ defmodule LassoWeb.Dashboard do
   @impl true
   def terminate(_reason, socket) do
     if profile = socket.assigns[:selected_profile] do
-      EventStream.unsubscribe(profile)
+      unsubscribe_profile(profile)
     end
 
     if Lasso.VMMetricsCollector.enabled?() do
@@ -149,30 +148,39 @@ defmodule LassoWeb.Dashboard do
     end
   end
 
-  defp available_profiles([]), do: [Lasso.Config.ProfileValidator.default_profile()]
-  defp available_profiles(profiles), do: profiles
-
-  # Resolve a requested profile slug to one of the configured profiles, applying
-  # the alias system so legacy slugs like "default" still land on their canonical
-  # target ("public") even after the legacy profile file has been removed.
-  defp resolve_profile(slug, profiles) do
-    canonical = Lasso.Config.ProfileValidator.resolve_alias(slug)
-
-    cond do
-      slug in profiles -> slug
-      canonical in profiles -> canonical
-      true -> List.first(profiles)
+  defp resolve_profile(requested, profiles) do
+    if requested in profiles do
+      requested
+    else
+      with {:ok, profile} <- ProfileValidator.validate(requested),
+           true <- profile in profiles do
+        profile
+      else
+        _ -> List.first(profiles)
+      end
     end
   end
 
-  defp load_profile_meta(socket) do
-    alias Lasso.Config.ConfigStore
+  defp subscribe_profile(nil), do: :ok
 
+  defp subscribe_profile(profile) do
+    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
+    EventStream.subscribe(profile)
+  end
+
+  defp unsubscribe_profile(nil), do: :ok
+
+  defp unsubscribe_profile(profile) do
+    Phoenix.PubSub.unsubscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
+    EventStream.unsubscribe(profile)
+  end
+
+  defp load_profile_meta(socket) do
     profile = socket.assigns.selected_profile
 
     profile_meta =
       case ConfigStore.get_profile(profile) do
-        {:ok, meta} -> meta
+        {:ok, %{scope: :system} = meta} -> meta
         _ -> %{name: profile}
       end
 
@@ -182,13 +190,10 @@ defmodule LassoWeb.Dashboard do
   end
 
   defp switch_profile(socket, new_profile) do
-    alias Lasso.Config.ConfigStore
-
-    # Mount guarantees selected_profile is set
     old_profile = socket.assigns.selected_profile
 
-    EventStream.unsubscribe(old_profile)
-    EventStream.subscribe(new_profile)
+    unsubscribe_profile(old_profile)
+    subscribe_profile(new_profile)
 
     available_chains =
       ConfigStore.list_chains_for_profile(new_profile)
@@ -210,6 +215,9 @@ defmodule LassoWeb.Dashboard do
     |> assign(:details_collapsed, true)
     |> assign(:events, [])
     |> assign(:routing_events, [])
+    |> assign(:latest_blocks, [])
+    |> assign(:provider_metrics, [])
+    |> assign(:method_metrics, [])
     |> assign(:traffic_metrics, nil)
     |> assign(:provider_events, [])
     |> assign(:metrics_selected_chain, default_metrics_chain)
@@ -223,6 +231,34 @@ defmodule LassoWeb.Dashboard do
     |> fetch_connections(new_profile)
     |> recompute_provider_statuses()
     |> push_event("persist_profile", %{profile: new_profile})
+  end
+
+  @impl true
+  def handle_info(
+        {:profile_config_updated, profile},
+        %{assigns: %{selected_profile: profile}} = socket
+      ) do
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+    socket = assign(socket, :profiles, profiles)
+
+    if profile in profiles do
+      {:noreply, socket}
+    else
+      {:noreply, switch_profile(socket, List.first(profiles))}
+    end
+  end
+
+  def handle_info({:profile_config_updated, _previous_profile}, socket), do: {:noreply, socket}
+
+  def handle_info({kind, %{profile: profile} = payload}, socket)
+      when kind in [:dashboard_batch, :dashboard_snapshot] do
+    case {socket.assigns.selected_profile, ConfigStore.get_profile(profile)} do
+      {^profile, {:ok, %{scope: :system}}} ->
+        handle_info({kind, Map.delete(payload, :profile)}, socket)
+
+      _ ->
+        {:noreply, socket}
+    end
   end
 
   # Coalesced batch from EventStream — single message per tick replaces individual handlers
@@ -426,6 +462,12 @@ defmodule LassoWeb.Dashboard do
   end
 
   @impl true
+  def render(%{selected_profile: nil} = assigns) do
+    ~H"""
+    <p id="dashboard-empty">No system profiles are configured.</p>
+    """
+  end
+
   def render(assigns) do
     ~H"""
     <div
@@ -879,26 +921,22 @@ defmodule LassoWeb.Dashboard do
   def handle_params(params, _url, socket) do
     tab_param = Map.get(params, "tab")
 
-    # Handle profile param changes
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+    requested = Map.get(params, "profile")
+    selected = resolve_profile(requested || socket.assigns.selected_profile, profiles)
+    socket = assign(socket, :profiles, profiles)
+
     socket =
-      case Map.get(params, "profile") do
-        nil ->
-          # No profile in URL, redirect to selected profile
-          # Mount guarantees selected_profile is set
-          profile = socket.assigns.selected_profile
-          tab = tab_param || Map.get(socket.assigns, :active_tab, "overview")
-          push_patch(socket, to: ~p"/dashboard/#{profile}?tab=#{tab}")
+      if selected == socket.assigns.selected_profile,
+        do: socket,
+        else: switch_profile(socket, selected)
 
-        profile_slug ->
-          current_profile = Map.get(socket.assigns, :selected_profile)
-          profiles = Map.get(socket.assigns, :profiles, [])
-
-          # Profile changed, switch if valid and different
-          if profile_slug != current_profile and profile_slug in profiles do
-            switch_profile(socket, profile_slug)
-          else
-            socket
-          end
+    socket =
+      if is_nil(requested) and is_binary(selected) do
+        tab = tab_param || Map.get(socket.assigns, :active_tab, "overview")
+        push_patch(socket, to: ~p"/dashboard/#{selected}?tab=#{tab}")
+      else
+        socket
       end
 
     socket = assign(socket, :active_tab, valid_tab(Map.get(params, "tab", "overview")))
@@ -922,27 +960,24 @@ defmodule LassoWeb.Dashboard do
 
   @impl true
   def handle_event("switch_tab", %{"tab" => tab}, socket) do
-    # Mount guarantees selected_profile is set
-    profile = socket.assigns.selected_profile
-    {:noreply, push_patch(socket, to: ~p"/dashboard/#{profile}?tab=#{tab}")}
+    case socket.assigns.selected_profile do
+      nil -> {:noreply, socket}
+      profile -> {:noreply, push_patch(socket, to: ~p"/dashboard/#{profile}?tab=#{tab}")}
+    end
   end
 
   @impl true
   def handle_event("select_profile", %{"profile" => profile_slug}, socket) do
-    alias Lasso.Config.ConfigStore
-
-    case ConfigStore.get_profile(profile_slug) do
-      {:ok, _profile} ->
-        {:noreply, push_patch(socket, to: ~p"/dashboard/#{profile_slug}")}
-
-      {:error, :not_found} ->
-        {:noreply, put_flash(socket, :error, "Profile not found")}
+    if profile_slug in ConfigStore.list_profile_ids_for_scope(:system) do
+      {:noreply, push_patch(socket, to: ~p"/dashboard/#{profile_slug}")}
+    else
+      {:noreply, put_flash(socket, :error, "Profile not found")}
     end
   end
 
   @impl true
   def handle_event("restore_profile", %{"profile" => profile_slug}, socket) do
-    profiles = Map.get(socket.assigns, :profiles, [])
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
     current_profile = Map.get(socket.assigns, :selected_profile)
 
     # Only switch if profile is valid and different from current

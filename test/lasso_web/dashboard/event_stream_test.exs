@@ -1,6 +1,7 @@
 defmodule LassoWeb.Dashboard.EventStreamTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Events.RoutingDecision
   alias LassoWeb.Dashboard.EventStream
 
@@ -15,6 +16,7 @@ defmodule LassoWeb.Dashboard.EventStreamTest do
 
   test "method latency aggregates ignore unmeasured routing decisions" do
     profile = "method-duration-#{System.unique_integer([:positive])}"
+    :ok = publish_system_profile(profile)
     {:ok, pid} = EventStream.ensure_started(profile)
 
     on_exit(fn ->
@@ -63,6 +65,19 @@ defmodule LassoWeb.Dashboard.EventStreamTest do
       assert get_in(metrics, [provider, :aggregate, :p50_latency]) == p50
       assert get_in(metrics, [provider, :aggregate, :p95_latency]) == p95
     end
+  end
+
+  defp publish_system_profile(profile) do
+    :ok =
+      ConfigStore.inject_profile(%{
+        profile_id: profile,
+        slug: profile,
+        scope: :system,
+        name: profile,
+        chains: %{}
+      })
+
+    on_exit(fn -> ConfigStore.remove_profile(profile) end)
   end
 
   describe "request ID deduplication" do
@@ -185,6 +200,7 @@ defmodule LassoWeb.Dashboard.EventStreamTest do
   describe "stale data cleanup" do
     test "retracts stale block heights and recomputes consensus" do
       profile = "event-stream-stale-#{System.unique_integer([:positive])}"
+      :ok = publish_system_profile(profile)
       {:ok, pid} = EventStream.ensure_started(profile)
 
       on_exit(fn ->

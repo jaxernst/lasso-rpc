@@ -4,6 +4,11 @@ defmodule LassoWeb.DashboardLiveTest do
   import Phoenix.ConnTest
   import Phoenix.LiveViewTest
 
+  alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Fleet.Source
+  alias Lasso.Test.Eventually
+  alias LassoWeb.Dashboard.EventStream
+
   @endpoint LassoWeb.Endpoint
 
   test "file-based profiles expose configuration help without hosted create or upgrade actions" do
@@ -13,6 +18,61 @@ defmodule LassoWeb.DashboardLiveTest do
     refute html =~ "Create"
     refute html =~ "Sign in"
     assert html =~ "Self-hosted"
+  end
+
+  test "a live dashboard drops a profile that moves out of system scope" do
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+
+    public = %{
+      profile_id: "public",
+      slug: "public",
+      scope: :system,
+      name: "System dashboard",
+      chains: %{}
+    }
+
+    try do
+      assert :ok = Source.push({source, 1, [public]})
+      {:ok, view, html} = live(build_conn(), "/dashboard/public")
+      assert html =~ "System dashboard"
+      assert {:ok, stream} = EventStream.ensure_started("public")
+      ref = Process.monitor(stream)
+
+      scoped = %{public | scope: "host", name: "Private dashboard"}
+      assert :ok = Source.push({source, 2, [scoped]})
+      assert_receive {:DOWN, ^ref, :process, ^stream, :normal}, 3_000
+      assert {:error, :not_found} = EventStream.ensure_started("public")
+      Eventually.assert_eventually(fn -> has_element?(view, "#dashboard-empty") end)
+      refute render(view) =~ "Private dashboard"
+    after
+      assert :ok = Source.push({source, 3, original})
+    end
+  end
+
+  test "empty system inventory leaves dashboard and chain metrics empty" do
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+
+    scoped = %{
+      profile_id: "public",
+      slug: "private",
+      scope: "host",
+      name: "Private dashboard",
+      chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
+    }
+
+    try do
+      assert :ok = Source.push({source, 1, [scoped]})
+      metrics = get(build_conn(), "/api/metrics/31337")
+      {:ok, view, html} = live(build_conn(), "/dashboard/public")
+
+      assert {metrics.status, has_element?(view, "#dashboard-empty")} == {404, true}
+      assert %{"available_chains" => []} = Jason.decode!(metrics.resp_body)
+      refute html =~ "Private dashboard"
+    after
+      assert :ok = Source.push({source, 2, original})
+    end
   end
 
   test "unknown tabs and chain parameters preserve a working dashboard" do

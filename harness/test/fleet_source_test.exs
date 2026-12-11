@@ -131,6 +131,39 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "a scoped profile whose ID is a system slug alias serves by its opaque ID" do
+    upstream = Fleet.start!(self(), "alias-shaped-id")
+    tenant = Tenant.open!([upstream])
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+    template = Enum.find(original, &(&1.profile_id == tenant.profile))
+    scoped = %{template | profile_id: "default", scope: "host-scope", slug: "private"}
+    documents = Enum.reject(original, &(&1.profile_id == scoped.profile_id)) ++ [scoped]
+
+    try do
+      assert :ok = Source.push({source, 1, documents})
+      assert {:ok, "public"} = Lasso.Config.ProfileValidator.validate("default")
+      assert {:ok, "default"} = ConfigStore.resolve("host-scope", "private")
+      Fleet.script(upstream, @method, [], {:answer, "0x17"})
+
+      opts = %RequestOptions{
+        profile: "default",
+        strategy: :priority,
+        transport: :http,
+        timeout_ms: 2_000
+      }
+
+      assert {:ok, response, _context} =
+               RequestPipeline.execute_via_channels(31_337, @method, [], opts)
+
+      assert {:ok, "0x17"} = Success.decode_result(response)
+    after
+      assert :ok = Source.push({source, 2, original})
+      Tenant.close!(tenant)
+      Fleet.stop(upstream)
+    end
+  end
+
   test "a collision in the scoped slug index leaves the revision available for a corrected push" do
     original = ConfigStore.published_fleet().documents
     source = make_ref()
