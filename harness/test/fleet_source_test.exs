@@ -489,6 +489,80 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "withdrawal completes when cleanup reaps a dead pool sharing an upstream subscription" do
+    old = Fleet.start!(self(), "dead-pool-shared")
+    replacement = Fleet.start!(self(), "dead-pool-next")
+    tenant = Tenant.open!([old, replacement], ws_options([old, replacement]))
+    survivor = Tenant.open!([old], ws_options([old]))
+    wire = wire(tenant)
+    surviving_wire = wire(survivor)
+    token = make_ref()
+
+    try do
+      Rpc.await_upstream_websocket(tenant, old)
+      Rpc.await_upstream_websocket(tenant, replacement)
+      subscribe(wire, ["logs", %{}])
+      surviving_id = subscribe(surviving_wire, ["logs", %{}])
+      Fleet.script(replacement, "eth_subscribe", [{:hold, token}])
+
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, old.name)
+      manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
+
+      pool =
+        GenServer.whereis(
+          Lasso.Core.Streaming.UpstreamSubscriptionPool.via(tenant.profile, 31_337)
+        )
+
+      docs = update_providers(tenant, fn [_, next] -> [next] end)
+      source = make_ref()
+      withdrawal = Task.async(fn -> Source.push({source, 1, docs}, 3_000) end)
+
+      attachment = {tenant.profile, 31_337, old.name, instance}
+
+      Settle.await("retirement waiter registered before the pool dies", fn ->
+        if Enum.any?(Map.keys(:sys.get_state(manager).retirement_waiters), fn {key, _} ->
+             key == attachment
+           end),
+           do: {:ok, :registered}
+      end)
+
+      pool_ref = Process.monitor(pool)
+      Process.exit(pool, :kill)
+      assert_receive {:DOWN, ^pool_ref, :process, ^pool, :killed}
+      send(manager, :cleanup_check)
+      assert :ok = Task.await(withdrawal, 4_000)
+
+      upstream = assert_same_upstream(old)
+
+      log = %{
+        "address" => "0x" <> String.duplicate("aa", 20),
+        "topics" => [],
+        "data" => "0x1234",
+        "blockNumber" => "0x100",
+        "blockHash" => "0x" <> String.duplicate("bb", 32),
+        "transactionHash" => "0x" <> String.duplicate("cc", 32),
+        "transactionIndex" => "0x0",
+        "logIndex" => "0x0",
+        "removed" => false
+      }
+
+      Fleet.notify(upstream, log)
+      surviving_ref = surviving_wire.reference
+      assert_receive {:rpc_frame, ^surviving_ref, {:text, event}}, 3_000
+
+      assert %{"params" => %{"subscription" => ^surviving_id, "result" => ^log}} =
+               Jason.decode!(event)
+    after
+      Fleet.release(replacement, token, {:answer, "harness-sub"})
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      if Process.alive?(surviving_wire.pid), do: Rpc.close!(surviving_wire)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(old)
+      Fleet.stop(replacement)
+    end
+  end
+
   test "re-add joins an unsubscribe from a logs transition while its HTTP send is held" do
     old = Fleet.start!(self(), "logs-old")
     new = Fleet.start!(self(), "logs-new")
@@ -835,10 +909,8 @@ defmodule Lasso.Harness.FleetSourceTest do
     try do
       instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, provider.name)
 
-      worker =
-        Settle.await("BlockSync worker starts", fn ->
-          if pid = GenServer.whereis(Lasso.BlockSync.Worker.via(31_337, instance)), do: {:ok, pid}
-        end)
+      :ok =
+        Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.block_sync(tenant.profile, 31_337))
 
       provider_pid = provider.pid
 
@@ -847,7 +919,7 @@ defmodule Lasso.Harness.FleetSourceTest do
                         upstream},
                      15_000
 
-      deliver_head(upstream, worker, instance, 710)
+      deliver_head(upstream, tenant.profile, instance, 710)
 
       socket = Process.monitor(upstream.connection)
       manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
@@ -866,7 +938,7 @@ defmodule Lasso.Harness.FleetSourceTest do
       assert GenServer.whereis(Lasso.Core.Support.CircuitBreaker.via_name({instance, :ws})) ==
                circuit
 
-      deliver_head(replacement, worker, instance, 711)
+      deliver_head(replacement, tenant.profile, instance, 711)
     after
       Tenant.close!(tenant)
       Fleet.stop(provider)
@@ -929,24 +1001,24 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
-  defp deliver_head(upstream, worker, instance, height) do
-    Settle.await("BlockSync owns the upstream", fn ->
-      manager = Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance)
-
-      if pid = GenServer.whereis(manager) do
-        if Map.has_key?(:sys.get_state(pid).members, {worker, {:newHeads}, nil}),
-          do: {:ok, :acquired}
-      end
-    end)
-
-    Fleet.notify(upstream, %{
+  defp deliver_head(upstream, profile, instance, height) do
+    head = %{
       "number" => "0x" <> Integer.to_string(height, 16),
       "timestamp" => Fleet.block_timestamp()
-    })
+    }
 
-    Settle.await("BlockSync observes the new head", fn ->
-      ws = :sys.get_state(worker).ws_strategy
-      if ws && ws.last_height == height, do: {:ok, height}
+    Settle.await("BlockSync emits the observed WebSocket head", fn ->
+      Fleet.notify(upstream, head)
+
+      receive do
+        %Lasso.Events.HeadObserved{
+          profile: ^profile,
+          observation: %{instance_id: ^instance, height: ^height, transport: :ws}
+        } ->
+          {:ok, height}
+      after
+        50 -> nil
+      end
     end)
   end
 
@@ -968,13 +1040,14 @@ defmodule Lasso.Harness.FleetSourceTest do
   defp assert_same_upstream(provider) do
     calls = Fleet.drain(provider)
 
-    assert [_] =
+    assert [upstream] =
              Enum.filter(
                calls,
                &match?(%{"method" => "eth_subscribe", "params" => ["logs", _]}, &1.request)
              )
 
     refute Enum.any?(calls, &(&1.request["method"] == "eth_unsubscribe"))
+    upstream
   end
 
   defp await_message(process, predicate) do

@@ -209,7 +209,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {dead, members} =
       Enum.split_with(state.members, fn {{pid, _, _}, _} -> not Process.alive?(pid) end)
 
-    release_members(state, dead, members, ConfigStore.route_generation())
+    state
+    |> release_members(dead, members, ConfigStore.route_generation())
+    |> advance_retirements()
   end
 
   defp release_members(state, released, live, generation) do
