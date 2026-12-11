@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Hosts can apply shared provider capacity limits to dispatch, physical WebSocket connections and reconnects, subscriptions, and whole discovery runs.
+
 - Embedded hosts can select an HTTP route and authorize WebSocket requests with an opaque actor scope on Outcomes. Upgrade and message grants both return `{:ok, route, actor_scope}`.
 
 - WebSocket endpoints accept JSON-RPC batch messages and return one response array.

@@ -238,7 +238,8 @@ defmodule Lasso.Test.Harness.Fleet do
 
   defmodule Wire do
     def init(req, fleet) do
-      if String.ends_with?(:cowboy_req.path(req), "/ws") do
+      if String.ends_with?(:cowboy_req.path(req), "/ws") or
+           :cowboy_req.header("upgrade", req) == "websocket" do
         Lasso.Test.Harness.Fleet.connection_event(fleet, "fixture_upgrade")
         |> released()
 

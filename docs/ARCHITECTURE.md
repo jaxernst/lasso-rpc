@@ -921,6 +921,32 @@ The example assumes the `example` profile is configured. The callback types
 document the HTTP upgrade refusal, JSON-RPC message refusal, and delivery
 close shapes.
 
+### Shared provider capacity
+
+Configure `:lasso, :provider_capacity` with a `Lasso.RPC.ProviderCapacity`
+adapter for dispatch, upstream WebSocket connections and subscriptions, and discovery. A
+dispatch denial skips the binding before a send is reserved. It records no
+upstream failure. A connection denial delays the socket open by the host's
+retry interval, so its HTTP routes stay available. Each physical open, including
+a reconnect, requires a new grant. The connection owner releases the grant
+when that socket generation ends or its open fails.
+The subscription manager acquires a lease only when opening a physical
+upstream subscription. The same lease covers shared members and retirement.
+An unconfirmed unsubscribe keeps the lease until a successful retry or
+definitive connection loss. A timed-out subscribe keeps its lease until the
+connection is lost, since the upstream subscription ID is unknown.
+An acquire callback failure is counted and routing proceeds without a lease.
+Each acquire receives a `target` in its facts. Routed work uses
+`{:instance, instance_id, transport}`. Unresolved discovery uses
+`{:endpoint, url, transport}`, using the run's input URL without Basic
+credentials and the transport indicated by its scheme. Discovery acquires
+one lease before a run and holds it across all of its HTTP and WebSocket
+probes. A denial returns `{:deny, retry_after_ms, reason}` before any probe
+is sent and produces no provider evidence or configuration recommendation.
+Owners release acquired leases when the work ends if they are alive to do
+so. The host monitors the owner PID received at acquire and reclaims the
+lease if that owner is killed.
+
 ### Client-Visible Metadata (Opt-in)
 
 **Query parameter**: `?include_meta=headers|body`

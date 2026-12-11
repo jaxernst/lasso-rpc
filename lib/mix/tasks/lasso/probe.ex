@@ -128,14 +128,13 @@ defmodule Mix.Tasks.Lasso.Probe do
         subscription_wait: subscription_wait
       )
 
-    # Format and output results
-    output_str =
-      Lasso.Discovery.Formatter.format(results,
-        format: output,
-        chain: chain
-      )
+    case results do
+      {:deny, retry_after_ms, reason} ->
+        Mix.raise("Discovery denied (#{reason}). Retry after #{retry_after_ms} ms.")
 
-    Mix.shell().info(output_str)
+      results ->
+        Mix.shell().info(Lasso.Discovery.Formatter.format(results, format: output, chain: chain))
+    end
   end
 
   defp parse_probes(probes_str) do

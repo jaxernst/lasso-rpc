@@ -27,9 +27,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Events.Subscription
   alias Lasso.Fleet.Runtime
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.Response
+  alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
   @cleanup_interval_ms 30_000
@@ -47,6 +48,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :chain_id,
     active_subscriptions: %{},
     retiring: %{},
+    unconfirmed_leases: [],
     members: %{},
     retirement_waiters: %{},
     upstream_index: %{},
@@ -104,6 +106,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   @impl true
   def init({chain_id, instance_id, new_heads_staleness_threshold_ms}) do
+    Process.flag(:trap_exit, true)
     InstanceEventBus.subscribe(Lasso.Topics.ws_subs_instance(instance_id))
     InstanceEventBus.subscribe(Lasso.Topics.ws_conn_instance(instance_id))
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.instance_config_updated(instance_id))
@@ -124,9 +127,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   @impl true
-  def handle_call({:acquire, key, {pool, _, _} = member, generation, timeout}, {caller, _}, state) do
+  def handle_call(
+        {:acquire, key, {pool, _, attachment} = member, generation, timeout},
+        {caller, _},
+        state
+      ) do
     if Process.alive?(caller) and Process.alive?(pool) do
-      case handle_subscription_call(state, key, timeout) do
+      case handle_subscription_call(state, key, attachment, timeout) do
         {:reply, {:ok, _} = result, state} ->
           identity = {key, state.active_subscriptions[key].upstream_id}
           members = Map.put(state.members, member, {identity, generation})
@@ -171,7 +178,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:reply, status, state}
   end
 
-  defp handle_subscription_call(state, sub_key, timeout_ms) do
+  defp handle_subscription_call(state, sub_key, attachment, timeout_ms) do
     case state.connection_state do
       nil ->
         {:reply, {:error, :connection_unknown}, state}
@@ -180,7 +187,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         {:reply, {:error, :not_connected}, state}
 
       %{connection_id: current_conn_id} ->
-        handle_subscription_request(state, sub_key, current_conn_id, timeout_ms)
+        handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms)
     end
   end
 
@@ -313,10 +320,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   def handle_info({:subscription_teardown, identity, ref, result}, state) do
     case state.retiring[identity] do
-      {^ref, _} when result == :ok ->
+      {^ref, _, lease} when result == :ok ->
+        ProviderCapacity.release(lease)
         {:noreply, state |> complete_teardown(identity) |> advance_retirements()}
 
-      {^ref, _} ->
+      {^ref, _, _} ->
         Process.send_after(self(), {:retry_unsubscribe, identity, ref}, @unsubscribe_retry_ms)
         {:noreply, state}
 
@@ -327,7 +335,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   def handle_info({:retry_unsubscribe, identity, ref}, state) do
     case state.retiring[identity] do
-      {^ref, records} -> {:noreply, send_unsubscribe(state, identity, records)}
+      {^ref, records, lease} -> {:noreply, send_unsubscribe(state, identity, records, lease)}
       _ -> {:noreply, state}
     end
   end
@@ -413,6 +421,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   def handle_info(_msg, state), do: {:noreply, state}
 
+  @impl true
+  def terminate(_reason, state), do: release_subscriptions(state)
+
   # Private helpers
 
   defp shed_subscription(state, upstream_id) do
@@ -443,6 +454,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   defp disconnect_subscriptions(state, reason) do
+    release_subscriptions(state)
+
     for {sub_key, info} <- state.active_subscriptions do
       if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
 
@@ -458,14 +471,24 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       | active_subscriptions: %{},
         upstream_index: %{},
         members: %{},
-        retiring: %{}
+        retiring: %{},
+        unconfirmed_leases: []
     })
   end
 
-  defp handle_subscription_request(state, sub_key, current_conn_id, timeout_ms) do
+  defp release_subscriptions(state) do
+    for {_, info} <- state.active_subscriptions,
+        do: ProviderCapacity.release(info[:capacity_lease])
+
+    for {_, {_, _, lease}} <- state.retiring, do: ProviderCapacity.release(lease)
+    for lease <- state.unconfirmed_leases, do: ProviderCapacity.release(lease)
+    :ok
+  end
+
+  defp handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms) do
     case Map.get(state.active_subscriptions, sub_key) do
       nil ->
-        create_new_subscription(state, sub_key, current_conn_id, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
 
       %{marked_for_teardown_at: nil, connection_id: ^current_conn_id} ->
         {:reply, {:ok, :existing}, state}
@@ -477,8 +500,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         )
 
         emit_telemetry(:stale_subscription_detected, state, sub_key)
+        ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, sub_info.upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
 
       %{connection_id: ^current_conn_id} = sub_info ->
         Logger.debug("Cancelling teardown for subscription",
@@ -490,9 +514,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         new_subs = Map.put(state.active_subscriptions, sub_key, new_sub_info)
         {:reply, {:ok, :existing}, %{state | active_subscriptions: new_subs}}
 
-      %{upstream_id: upstream_id} ->
+      %{upstream_id: upstream_id} = sub_info ->
+        ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
     end
   end
 
@@ -507,9 +532,17 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     %{state | active_subscriptions: new_subs, upstream_index: new_index}
   end
 
-  defp create_new_subscription(state, sub_key, connection_id, timeout_ms) do
-    case create_upstream_subscription(state.instance_id, sub_key, timeout_ms) do
-      {:ok, upstream_id} ->
+  defp create_new_subscription(state, sub_key, connection_id, attachment, timeout_ms) do
+    decision =
+      with {:ok, lease} <-
+             ProviderCapacity.acquire(:subscription, fn ->
+               subscription_facts(state, sub_key, attachment)
+             end) do
+        subscribe_with_lease(state.instance_id, sub_key, timeout_ms, lease)
+      end
+
+    case decision do
+      {:ok, upstream_id, lease} ->
         now = System.monotonic_time(:millisecond)
 
         staleness_timer_ref =
@@ -517,6 +550,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
         sub_info = %{
           upstream_id: upstream_id,
+          capacity_lease: lease,
           connection_id: connection_id,
           created_at: now,
           marked_for_teardown_at: nil,
@@ -540,6 +574,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         {:reply, {:ok, :new},
          %{state | active_subscriptions: new_subs, upstream_index: new_index}}
 
+      {:deny, retry, reason} ->
+        {:reply, {:error, {:provider_capacity, retry, reason}}, state}
+
+      {:unconfirmed, error, lease} ->
+        {:reply, {:error, error},
+         %{state | unconfirmed_leases: [lease | state.unconfirmed_leases]}}
+
       {:error, reason} ->
         Logger.debug("Failed to create upstream subscription",
           instance_id: state.instance_id,
@@ -549,6 +590,40 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
         {:reply, {:error, reason}, state}
     end
+  end
+
+  defp subscription_facts(state, key, attachment) do
+    {profile, provider} =
+      case attachment do
+        {profile, _, provider, _} -> {profile, provider}
+        nil -> {nil, nil}
+      end
+
+    %{
+      target: {:instance, state.instance_id, :ws},
+      chain_id: state.chain_id,
+      profile: profile,
+      provider_id: provider,
+      subscription_kind: elem(key, 0)
+    }
+  end
+
+  defp subscribe_with_lease(instance, key, timeout, lease) do
+    case create_upstream_subscription(instance, key, timeout) do
+      {:ok, id} ->
+        {:ok, id, lease}
+
+      {:error, %JError{category: :timeout} = error} when not is_nil(lease) ->
+        {:unconfirmed, error, lease}
+
+      {:error, _} = error ->
+        ProviderCapacity.release(lease)
+        error
+    end
+  catch
+    kind, reason ->
+      ProviderCapacity.release(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   defp create_upstream_subscription(instance_id, sub_key, timeout_ms) do
@@ -585,7 +660,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
           _ -> false
         end)
 
-    pending? = Enum.any?(state.retiring, fn {_, {_, records}} -> record in records end)
+    pending? = Enum.any?(state.retiring, fn {_, {_, records, _}} -> record in records end)
 
     if live? or pending? do
       state
@@ -599,15 +674,19 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   # unsubscribe, even if a re-add acquires another subscription before it finishes.
   defp start_teardown(state, {key, upstream_id} = identity, records \\ []) do
     case state.retiring[identity] do
-      {ref, existing} ->
-        put_in(state.retiring[identity], {ref, Enum.uniq(existing ++ records)})
+      {ref, existing, lease} ->
+        put_in(state.retiring[identity], {ref, Enum.uniq(existing ++ records), lease})
 
       nil ->
-        state |> remove_subscription(key, upstream_id) |> send_unsubscribe(identity, records)
+        lease = get_in(state.active_subscriptions, [key, :capacity_lease])
+
+        state
+        |> remove_subscription(key, upstream_id)
+        |> send_unsubscribe(identity, records, lease)
     end
   end
 
-  defp send_unsubscribe(state, {_, upstream_id} = identity, records) do
+  defp send_unsubscribe(state, {_, upstream_id} = identity, records, lease) do
     ref = make_ref()
     manager = self()
     instance = state.instance_id
@@ -617,7 +696,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       send(manager, {:subscription_teardown, identity, ref, result})
     end)
 
-    put_in(state.retiring[identity], {ref, records})
+    put_in(state.retiring[identity], {ref, records, lease})
   end
 
   defp complete_teardown(state, {key, _} = identity) do

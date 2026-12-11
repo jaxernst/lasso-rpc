@@ -43,6 +43,7 @@ defmodule Lasso.RPC.RequestPipeline do
     MissingBlock,
     NullRecovery,
     PreparedRequest,
+    ProviderCapacity,
     ProviderKnowledge,
     RequestContext,
     RequestOutcome,
@@ -89,6 +90,7 @@ defmodule Lasso.RPC.RequestPipeline do
     :breaker_receipt_stale,
     :breaker_admission_timeout,
     :breaker_unavailable,
+    :provider_capacity,
     :circuit_open
   ]
 
@@ -837,6 +839,25 @@ defmodule Lasso.RPC.RequestPipeline do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
        fallback_availability(rest, ctx)}
     end
+  end
+
+  @doc false
+  def dispatch_capacity(nil, _walk), do: {:ok, nil}
+
+  def dispatch_capacity(adapter, %{channel: channel, ctx: ctx}) do
+    ProviderCapacity.acquire(adapter, :dispatch, fn ->
+      %{
+        target: {:instance, channel.instance_id, channel.transport},
+        provider_id: channel.provider_id,
+        profile: channel.profile,
+        actor_scope: ctx.actor_scope,
+        account_id: ctx.account_id,
+        chain_id: ctx.chain_id,
+        origin: ctx.opts.request_origin,
+        deadline_us: RequestContext.deadline_us(ctx),
+        count: 1
+      }
+    end)
   end
 
   @doc """
