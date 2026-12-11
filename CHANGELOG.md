@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- Hosts on Telemetry.Metrics 1.x can depend on Lasso.
+
 ## [0.14.0] - 2026-12-11
 
 ### Added
