@@ -8,7 +8,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   Uses InstanceSubscriptionManager for upstream subscription lifecycle:
   - Resolves provider_id → instance_id via Catalog
-  - Calls InstanceSubscriptionManager.ensure_subscription for shared upstream subs
+  - Calls InstanceSubscriptionManager.acquire for shared upstream subs
   - Registers in InstanceSubscriptionRegistry to receive events
   - Translates instance_id events back to profile-specific provider_id
   """
@@ -472,8 +472,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         else
           InstanceSubscriptionRegistry.register_consumer(
             new_instance_id,
-            entry.subscription_key,
-            true
+            entry.subscription_key
           )
 
           token = make_ref()
@@ -570,7 +569,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          provider_id,
          instance_id
        ) do
-    InstanceSubscriptionRegistry.register_consumer(instance_id, entry.subscription_key, true)
+    InstanceSubscriptionRegistry.register_consumer(instance_id, entry.subscription_key)
     token = make_ref()
     pool_pid = self()
     timeout_ms = establishment_attempt_timeout(entry)
@@ -614,7 +613,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          {:ok, _status}
        ) do
     if valid_establishment_target?(state, provider_id, instance_id) do
-      InstanceSubscriptionRegistry.register_consumer(instance_id, entry.subscription_key, true)
+      InstanceSubscriptionRegistry.register_consumer(instance_id, entry.subscription_key)
       new_state = activate_subscription(state, pool_key, entry, provider_id, instance_id)
 
       Logger.info(
@@ -1424,8 +1423,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         %{instance_id: ^instance_id, status: :active} = entry ->
           InstanceSubscriptionRegistry.register_consumer(
             instance_id,
-            entry.subscription_key,
-            true
+            entry.subscription_key
           )
 
           dispatch_failover(state, key, entry.primary_provider_id, entry.primary_provider_id)
@@ -1796,8 +1794,17 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   defp release_unused(state, slot, provider, instance) do
-    unless consumes_instance?(state.keys[slot], instance) do
-      release_upstream(state, slot, provider, instance)
+    entry = state.keys[slot]
+    attachment = {provider, instance}
+
+    unless entry &&
+             attachment in [
+               {entry.primary_provider_id, entry.instance_id},
+               {entry[:transitioning_from], entry[:transitioning_from_instance_id]},
+               {entry.establishment_attempt_provider_id, entry.establishment_attempt_instance_id},
+               {entry.resubscribe_provider_id, entry.resubscribe_instance_id}
+             ] do
+      release_upstream(state, slot, provider, instance, consumes_instance?(entry, instance))
     end
   end
 
@@ -1913,7 +1920,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     old_provider_id = entry.primary_provider_id
     old_instance_id = entry.instance_id
     subscription_key = entry.subscription_key
-    InstanceSubscriptionRegistry.register_consumer(new_instance_id, subscription_key, true)
+    InstanceSubscriptionRegistry.register_consumer(new_instance_id, subscription_key)
 
     release_overwritten_transition(
       state,
@@ -1922,6 +1929,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       new_provider_id,
       new_instance_id
     )
+
+    if old_instance_id == new_instance_id and old_provider_id != new_provider_id do
+      release_upstream(state, pool_key, old_provider_id, old_instance_id, true)
+    end
 
     transition_fields =
       if old_instance_id && old_instance_id != new_instance_id do

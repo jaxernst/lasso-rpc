@@ -7,7 +7,6 @@ defmodule Lasso.Fleet.Runtime do
     only: [get_chain: 2, list_chain_ids: 0, route_generation: 0]
 
   alias Lasso.Core.Streaming.{
-    InstanceEventBus,
     InstanceSubscriptionManager,
     UpstreamSubscriptionPool
   }
@@ -378,6 +377,13 @@ defmodule Lasso.Fleet.Runtime do
   @spec pending_cleanups() :: [cleanup()]
   def pending_cleanups, do: :ets.tab2list(@pending_cleanup_table)
 
+  @spec withdrawals(cleanup_key(), non_neg_integer(), non_neg_integer()) :: [cleanup()]
+  def withdrawals(attachment, joined, released) do
+    for {_, generation} = record <- :ets.lookup(@pending_cleanup_table, attachment),
+        joined <= generation and generation < released,
+        do: record
+  end
+
   @spec close_attachments([cleanup()], integer()) :: {:ok | {:error, term()}, [cleanup()]}
   def close_attachments(records, deadline) do
     {results, closed} =
@@ -388,11 +394,6 @@ defmodule Lasso.Fleet.Runtime do
           if Catalog.lookup_instance_id(profile, chain, provider) == instance do
             :ok
           else
-            InstanceEventBus.broadcast(
-              Lasso.Topics.instance_sub_manager_restarted(chain),
-              {:runtime_provider_removed, profile, provider, instance}
-            )
-
             close_channels(profile, chain, provider, generation, deadline)
           end
 
@@ -436,16 +437,13 @@ defmodule Lasso.Fleet.Runtime do
     end
   end
 
-  defp detach_subscriptions(
-         {{profile, chain, provider, instance} = attachment, generation},
-         deadline
-       ) do
+  defp detach_subscriptions({{profile, chain, provider, instance}, _} = record, deadline) do
     detach? = Catalog.lookup_instance_id(profile, chain, provider) != instance
 
     with :ok <- request_detachment(detach?, profile, chain, provider, instance, deadline) do
       retirement_call(
         InstanceSubscriptionManager.via(instance),
-        {:await_retirement, attachment, generation, detach?, deadline},
+        {:await_retirement, record, detach?, deadline},
         deadline
       )
     end

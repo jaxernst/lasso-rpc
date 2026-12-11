@@ -626,6 +626,232 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "Publisher takeover reconciles a commit already queued at Tables" do
+    original = Fleet.start!(self(), "queued-commit")
+    replacement = Fleet.start!(self(), "queued-new")
+    withdrawn = Tenant.open!([original])
+    survivor = Tenant.open!([original])
+    Fleet.script(replacement, @method, [], {:answer, "0x33"})
+
+    documents =
+      survivor
+      |> update_providers(fn [old] ->
+        [%{old | id: replacement.name, name: replacement.name, url: replacement.url}]
+      end)
+      |> Enum.reject(&(&1.profile_id == withdrawn.profile))
+
+    storage = Process.whereis(Lasso.Fleet.Tables)
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    ref = make_ref()
+    Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
+
+    try do
+      push = Task.async(fn -> Source.push({make_ref(), 1, documents}) end)
+
+      for phase <- [:after_catalog_populate, :after_control_populate] do
+        assert_receive {:catalog_publication_phase, ^publisher, ^ref, ^phase, _}, 3_000
+        send(publisher, {:catalog_publication_continue, ref, phase})
+      end
+
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, :before_pointer_swap, _},
+                     3_000
+
+      :ok = :sys.suspend(storage)
+
+      try do
+        Application.delete_env(:lasso, :catalog_publication_barrier)
+        send(publisher, {:catalog_publication_continue, ref, :before_pointer_swap})
+        await_message(storage, &match?({:"$gen_call", _, {:commit, _}}, &1))
+        Process.exit(publisher, :kill)
+
+        successor =
+          Settle.await("Publisher restarted", fn ->
+            pid = Process.whereis(Lasso.Providers.Catalog.Owner)
+            if is_pid(pid) and pid != publisher, do: {:ok, pid}
+          end)
+
+        takeover = Task.async(fn -> :sys.get_state(successor) end)
+
+        Settle.await("successor reaches its recovery boundary", fn ->
+          case Task.yield(takeover, 0) do
+            {:ok, _state} ->
+              {:ok, :recovered}
+
+            nil ->
+              if queued_message?(storage, &match?({:"$gen_call", _, :snapshot}, &1)),
+                do: {:ok, :queued}
+          end
+        end)
+
+        assert {:error, _} = Task.await(push)
+      after
+        :sys.resume(storage)
+      end
+
+      Settle.await("the queued fleet serves and drains its withdrawals", fn ->
+        with %{status: 200, body: %{"result" => "0x33"}} <- Rpc.call(survivor, @method),
+             %{status: 404} <- Rpc.call(withdrawn, @method),
+             [] <- Lasso.Fleet.Runtime.pending_cleanups() do
+          {:ok, :serving}
+        end
+      end)
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      Tenant.close!(withdrawn)
+      Tenant.close!(survivor)
+      Fleet.stop(replacement)
+      Fleet.stop(original)
+    end
+  end
+
+  test "withdrawal of an alias after same-instance handoff keeps the live upstream" do
+    provider = Fleet.start!(self(), "handed-off")
+    sibling = %{provider | name: provider.name <> "-alias"}
+    tenant = Tenant.open!([provider, sibling], ws_options([provider, sibling]))
+    wire = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      subscribe(wire, ["logs", %{}])
+      {pool, slot, _manager} = alias_slot(tenant, provider, sibling)
+      GenServer.cast(pool, {:resubscribe, slot, sibling.name, self()})
+      assert_receive {:subscription_confirmed, name, _}, 3_000
+      assert name == sibling.name
+
+      documents = update_providers(tenant, fn [_, next] -> [next] end)
+      assert :ok = Source.push({make_ref(), 1, documents}, 1_500)
+      assert_same_upstream(provider)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "withdrawal cancels a completed alias acquisition queued behind detachment" do
+    provider = Fleet.start!(self(), "cancelled-alias")
+    sibling = %{provider | name: provider.name <> "-alias"}
+    tenant = Tenant.open!([provider, sibling], ws_options([provider, sibling]))
+    wire = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      subscribe(wire, ["logs", %{}])
+      {pool, slot, manager} = alias_slot(tenant, provider, sibling)
+      documents = update_providers(tenant, fn [first, _] -> [first] end)
+
+      :ok = :sys.suspend(manager)
+
+      try do
+        GenServer.cast(pool, {:resubscribe, slot, sibling.name, self()})
+        await_message(manager, &match?({:"$gen_call", _, {:acquire, _, _, _, _}}, &1))
+
+        :ok = :sys.suspend(pool)
+
+        try do
+          push = Task.async(fn -> Source.push({make_ref(), 1, documents}, 2_500) end)
+          await_message(pool, &match?({:"$gen_call", _, {:retire_attachment, _, _}}, &1))
+          :ok = :sys.resume(manager)
+          await_message(pool, &match?({:resubscribe_result, _, _, _, _, _, _, {:ok, _}}, &1))
+          :ok = :sys.resume(pool)
+          assert :ok = Task.await(push)
+        after
+          :sys.resume(pool)
+        end
+      after
+        :sys.resume(manager)
+      end
+
+      assert_same_upstream(provider)
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(provider)
+    end
+  end
+
+  test "ordinary releases across revisions retain only live membership on a shared upstream" do
+    provider = Fleet.start!(self(), "shared-retention")
+    options = ws_options([provider])
+    tenant = Tenant.open!([provider], options)
+    survivor = Tenant.open!([provider], options)
+    wire = wire(tenant)
+    surviving_wire = wire(survivor)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, provider)
+      subscribe(surviving_wire, ["logs", %{}])
+      instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, provider.name)
+      manager = Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance)
+      baseline = map_size(:sys.get_state(manager).members)
+      documents = ConfigStore.published_fleet().documents
+      source = make_ref()
+      wire_ref = wire.reference
+
+      for revision <- 1..30 do
+        assert :ok = Source.push({source, revision, documents})
+        id = subscribe(wire, ["logs", %{}])
+        Rpc.send!(wire, "eth_unsubscribe", [id], 2)
+        assert_receive {:rpc_frame, ^wire_ref, {:text, reply}}, 3_000
+        assert %{"result" => true} = Jason.decode!(reply)
+      end
+
+      Settle.await("membership returns to the live baseline", fn ->
+        count = map_size(:sys.get_state(manager).members)
+        if count <= baseline, do: {:ok, count}, else: count
+      end)
+
+      assert_same_upstream(provider)
+    after
+      for socket <- [wire, surviving_wire], Process.alive?(socket.pid), do: Rpc.close!(socket)
+      Tenant.close!(tenant)
+      Tenant.close!(survivor)
+      Fleet.stop(provider)
+    end
+  end
+
+  defp alias_slot(tenant, provider, sibling) do
+    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, provider.name)
+
+    assert instance ==
+             Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, sibling.name)
+
+    pool =
+      GenServer.whereis(Lasso.Core.Streaming.UpstreamSubscriptionPool.via(tenant.profile, 31_337))
+
+    [{slot, entry}] = Map.to_list(:sys.get_state(pool).keys)
+    assert entry.primary_provider_id == provider.name
+    manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
+    {pool, slot, manager}
+  end
+
+  defp assert_same_upstream(provider) do
+    calls = Fleet.drain(provider)
+
+    assert [_] =
+             Enum.filter(
+               calls,
+               &match?(%{"method" => "eth_subscribe", "params" => ["logs", _]}, &1.request)
+             )
+
+    refute Enum.any?(calls, &(&1.request["method"] == "eth_unsubscribe"))
+  end
+
+  defp await_message(process, predicate) do
+    Settle.await("controlled message queued", fn ->
+      if queued_message?(process, predicate), do: {:ok, :queued}
+    end)
+  end
+
+  defp queued_message?(process, predicate) do
+    {:messages, messages} = Process.info(process, :messages)
+    Enum.any?(messages, predicate)
+  end
+
   defp await_withdrawal(tenant) do
     Settle.await("withdrawn profile stops accepting requests", fn ->
       if Rpc.call(tenant, @method).status == 404, do: {:ok, :withdrawn}

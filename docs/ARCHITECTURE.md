@@ -209,21 +209,24 @@ Lasso.Application (:rest_for_one)
 
 A fleet source loads documents off the request path and pushes a complete snapshot with its
 source identity and an ordered revision. The Publisher rejects stale revisions and invalid
-documents before changing the committed snapshot. It starts missing workers before exposing
-the ConfigStore read view and catalog through one pointer, then retires removed attachments.
-A source can wait for an acknowledgement of withdrawals pending at its commit, with a
-timeout if their retirement does not finish in time. Later commits add no work to that wait. Identical documents build the same fleet independently of source revisions.
-The source and Publisher have separate restart budgets outside the routing workers' restart
-budget. A stable table owner keeps the committed snapshot throughout control restarts.
-The Publisher reconciles workers and unfinished withdrawals against the committed fleet.
-It rebuilds both indexes if the table owner exits. If a
-control subtree exhausts its budget, it restarts after a delay and health reports configuration
-availability while readiness and routing continue. Withdrawal covers the attachment's consumers
-and any upstream subscription they alone held. The instance subscription manager records
-attachment membership when it acquires an upstream subscription. An already idle subscription on an instance
-that another profile still uses belongs to that instance for its 60-second grace period before
-periodic cleanup. WebSocket workers connect asynchronously, so publication depends on
-local worker startup.
+documents before changing the committed snapshot. Identical documents build the same fleet
+independently of source revisions. The Publisher starts missing workers before exposing the
+ConfigStore read view and catalog through one pointer, then retires removed attachments.
+A source can wait for acknowledgement of the withdrawals pending at its commit. The wait
+has a deadline, and later commits add no work to it.
+
+The source and Publisher have separate restart budgets outside the routing workers' budget.
+A stable table owner keeps the committed snapshot throughout control restarts. A successor
+Publisher reads the snapshot through that owner, then reconciles workers and unfinished
+withdrawals. It rebuilds both indexes if the table owner exits. If a control subtree
+exhausts its budget, it restarts after a delay and health reports configuration availability
+while readiness and routing continue.
+
+The instance subscription manager owns live membership for pool attachments and BlockSync
+consumers. Withdrawal covers the attachment's consumers and any upstream subscriptions they
+alone held. An already idle subscription on an instance another profile still uses remains
+subject to the instance's 60-second grace period. WebSocket workers connect asynchronously,
+so publication depends on local worker startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 

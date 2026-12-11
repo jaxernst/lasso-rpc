@@ -89,7 +89,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
       }) do
     if ref, do: Process.cancel_timer(ref)
 
-    InstanceSubscriptionManager.release_subscription(instance_id, {:newHeads})
+    InstanceSubscriptionManager.release(instance_id, {:newHeads})
     InstanceSubscriptionRegistry.unregister_consumer(instance_id, {:newHeads})
 
     :ok
@@ -140,6 +140,8 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
 
   @spec handle_invalidation(t(), term()) :: t()
   def handle_invalidation(%__MODULE__{} = state, reason) do
+    InstanceSubscriptionManager.release(state.instance_id, {:newHeads})
+
     Logger.debug("WS subscription invalidated",
       chain_id: state.chain_id,
       instance_id: state.instance_id,
@@ -169,7 +171,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
     # Register in InstanceSubscriptionRegistry so Worker receives events
     InstanceSubscriptionRegistry.register_consumer(state.instance_id, {:newHeads})
 
-    case InstanceSubscriptionManager.ensure_subscription(state.instance_id, {:newHeads}) do
+    case InstanceSubscriptionManager.acquire(state.instance_id, {:newHeads}) do
       {:ok, status} ->
         Logger.debug("WS newHeads subscription registered",
           chain_id: state.chain_id,
@@ -187,6 +189,7 @@ defmodule Lasso.BlockSync.Strategies.WsStrategy do
           reason: inspect(reason)
         )
 
+        InstanceSubscriptionManager.release(state.instance_id, {:newHeads})
         InstanceSubscriptionRegistry.unregister_consumer(state.instance_id, {:newHeads})
         send(state.parent, {:status, state.instance_id, :ws, :failed})
         {:error, reason}

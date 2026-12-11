@@ -6,8 +6,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   subscription lifecycle (eth_subscribe/eth_unsubscribe), connection tracking,
   staleness detection, and teardown grace period.
 
-  Consumers (UpstreamSubscriptionPool, BlockSync.Worker) interact via the
-  InstanceSubscriptionRegistry. Events are dispatched to all registered consumers.
+  The pool and BlockSync acquire and release membership here.
+  InstanceSubscriptionRegistry delivers events to their registered processes.
 
   ## Message Flow
 
@@ -26,6 +26,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Events.Subscription
+  alias Lasso.Fleet.Runtime
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Response
@@ -44,7 +45,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :chain_id,
     active_subscriptions: %{},
     retiring: %{},
-    # The generation of a release distinguishes a withdrawn membership from a sub already idle at commit.
     members: %{},
     retirement_waiters: %{},
     upstream_index: %{},
@@ -73,29 +73,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:via, Registry, {Lasso.Registry, {:instance_sub_manager, instance_id}}}
   end
 
-  @doc """
-  Ensure a subscription exists for this instance. Caller must separately
-  register in InstanceSubscriptionRegistry.
-  """
-  @spec ensure_subscription(String.t(), sub_key()) ::
-          {:ok, :new | :existing} | {:error, term()}
-  def ensure_subscription(instance_id, sub_key) when is_binary(instance_id) do
-    ensure_subscription(instance_id, sub_key, 15_000)
-  end
-
-  @spec ensure_subscription(String.t(), sub_key(), pos_integer()) ::
-          {:ok, :new | :existing} | {:error, term()}
-  def ensure_subscription(instance_id, sub_key, timeout_ms)
-      when is_binary(instance_id) and is_integer(timeout_ms) and timeout_ms > 0 do
-    GenServer.call(
-      via(instance_id),
-      {:ensure_subscription, sub_key, timeout_ms},
-      timeout_ms + 100
-    )
-  catch
-    :exit, {:noproc, _} -> {:error, :noproc}
-    :exit, {:timeout, _} -> {:error, :timeout}
-  end
+  @spec acquire(String.t(), sub_key()) :: {:ok, :new | :existing} | {:error, term()}
+  def acquire(instance, key), do: acquire(instance, key, {self(), key, nil}, 0, 15_000)
 
   @doc false
   @spec acquire(String.t(), sub_key(), tuple(), non_neg_integer(), pos_integer()) ::
@@ -107,18 +86,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :exit, {:timeout, _} -> {:error, :timeout}
   end
 
-  @doc false
   @spec release(String.t(), term(), term(), non_neg_integer()) :: :ok
-  def release(instance, slot, provider, generation) do
+  def release(instance, slot, provider \\ :all, generation \\ 0) do
     GenServer.cast(via(instance), {:release, self(), slot, provider, generation})
-  end
-
-  @doc """
-  Release a subscription. Subscription tears down after grace period if no consumers remain.
-  """
-  @spec release_subscription(String.t(), sub_key()) :: :ok
-  def release_subscription(instance_id, sub_key) when is_binary(instance_id) do
-    GenServer.cast(via(instance_id), {:check_teardown, sub_key})
   end
 
   @spec get_status(String.t()) :: map()
@@ -152,20 +122,12 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   @impl true
-  def handle_call({:ensure_subscription, sub_key}, _from, state) do
-    handle_subscription_call(state, sub_key, 15_000)
-  end
-
-  def handle_call({:ensure_subscription, sub_key, timeout_ms}, _from, state) do
-    handle_subscription_call(state, sub_key, timeout_ms)
-  end
-
   def handle_call({:acquire, key, {pool, _, _} = member, generation, timeout}, {caller, _}, state) do
     if Process.alive?(caller) and Process.alive?(pool) do
       case handle_subscription_call(state, key, timeout) do
         {:reply, {:ok, _} = result, state} ->
           identity = {key, state.active_subscriptions[key].upstream_id}
-          members = Map.put(state.members, {member, identity, generation}, nil)
+          members = Map.put(state.members, member, {identity, generation})
           {:reply, result, %{state | members: members}}
 
         reply ->
@@ -176,11 +138,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  def handle_call({:await_retirement, attachment, generation, detach?, deadline}, from, state) do
-    waiter = {from, generation, detach?, deadline}
-
-    {:noreply,
-     advance_retirement(put_in(state.retirement_waiters[attachment], waiter), attachment)}
+  def handle_call({:await_retirement, record, detach?, deadline}, from, state) do
+    state = reap_members(state)
+    waiter = {from, detach?, deadline}
+    state = put_in(state.retirement_waiters[record], waiter)
+    {:noreply, advance_retirement(state, record)}
   end
 
   @impl true
@@ -191,8 +153,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       connection_state: state.connection_state,
       active_subscriptions:
         Map.new(state.active_subscriptions, fn {sub_key, info} ->
-          consumer_count =
-            InstanceSubscriptionRegistry.count_consumers(state.instance_id, sub_key)
+          consumer_count = Enum.count(state.members, &holds?(&1, {sub_key, info.upstream_id}))
 
           {sub_key,
            %{
@@ -231,23 +192,45 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  def handle_cast({:release, pool, slot, provider, generation}, state) do
-    {members, released} =
-      Enum.map_reduce(state.members, [], fn
-        {{{^pool, ^slot, {_, _, id, _}}, {key, _}, _} = member, nil}, released
-        when provider == :all or provider == id ->
-          {{member, generation}, [key | released]}
-
-        membership, released ->
-          {membership, released}
+  def handle_cast({:release, owner, slot, provider, generation}, state) do
+    {released, members} =
+      Enum.split_with(state.members, fn
+        {{^owner, ^slot, _}, _} when provider == :all -> true
+        {{^owner, ^slot, {_, _, ^provider, _}}, _} -> true
+        _ -> false
       end)
 
-    state = %{state | members: Map.new(members)}
-    state = Enum.reduce(Enum.uniq(released), state, &mark_idle(&2, &1))
-    {:noreply, advance_retirements(state)}
+    {:noreply, state |> release_members(released, members, generation) |> advance_retirements()}
   end
 
-  def handle_cast({:check_teardown, key}, state), do: {:noreply, mark_idle(state, key)}
+  defp reap_members(state) do
+    {dead, members} =
+      Enum.split_with(state.members, fn {{pid, _, _}, _} -> not Process.alive?(pid) end)
+
+    release_members(state, dead, members, ConfigStore.route_generation())
+  end
+
+  defp release_members(state, released, live, generation) do
+    Enum.reduce(released, %{state | members: Map.new(live)}, fn
+      {{_, _, attachment}, {{key, upstream_id} = identity, joined}}, acc ->
+        records = if attachment, do: Runtime.withdrawals(attachment, joined, generation), else: []
+
+        cond do
+          records == [] ->
+            mark_idle(acc, key)
+
+          Map.has_key?(acc.retiring, identity) ->
+            queue_teardown(acc, identity, records)
+
+          match?(%{upstream_id: ^upstream_id}, acc.active_subscriptions[key]) and
+              not shared?(acc, identity) ->
+            queue_teardown(acc, identity, records)
+
+          true ->
+            acc
+        end
+    end)
+  end
 
   defp mark_idle(state, key) do
     case state.active_subscriptions[key] do
@@ -303,7 +286,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
                 )
               end
 
-              GenServer.cast(self(), {:check_teardown, sub_key})
               {:noreply, update_subscription_liveness(state, sub_key, received_at)}
           end
         else
@@ -327,8 +309,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   def handle_info({:subscription_teardown, subscription, ref, result}, state) do
     case state.retiring[subscription] do
-      ^ref ->
-        {:noreply, state |> complete_teardown(subscription, result) |> advance_retirements()}
+      {^ref, records} ->
+        {:noreply,
+         state |> complete_teardown(subscription, records, result) |> advance_retirements()}
 
       _ ->
         {:noreply, state}
@@ -338,7 +321,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   def handle_info(:cleanup_check, state) do
     now = System.monotonic_time(:millisecond)
 
-    state = Enum.reduce(Map.keys(state.active_subscriptions), state, &mark_idle(&2, &1))
+    state = reap_members(state)
 
     expired =
       for {key, info} <- state.active_subscriptions,
@@ -370,42 +353,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   # Connection established - track state and invalidate stale subscriptions
   def handle_info({:ws_connected, instance_id, connection_id}, state)
       when instance_id == state.instance_id do
-    stale_subs =
-      Enum.filter(state.active_subscriptions, fn {_sub_key, info} ->
-        info.connection_id != connection_id
-      end)
+    state =
+      case state.connection_state do
+        %{connection_id: previous, status: :connected} when previous != connection_id ->
+          disconnect_subscriptions(state, :connection_replaced)
 
-    {new_subs, new_index} =
-      if stale_subs == [] do
-        {state.active_subscriptions, state.upstream_index}
-      else
-        Logger.debug("Invalidating stale subscriptions on new connection",
-          instance_id: state.instance_id,
-          new_connection_id: connection_id,
-          stale_count: length(stale_subs)
-        )
-
-        Enum.each(stale_subs, fn {sub_key, info} ->
-          if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
-
-          InstanceSubscriptionRegistry.dispatch(
-            state.instance_id,
-            sub_key,
-            {:instance_subscription_invalidated, state.instance_id, sub_key, :connection_replaced}
-          )
-        end)
-
-        subs =
-          Enum.reduce(stale_subs, state.active_subscriptions, fn {key, _}, acc ->
-            Map.delete(acc, key)
-          end)
-
-        index =
-          Enum.reduce(stale_subs, state.upstream_index, fn {_key, info}, acc ->
-            Map.delete(acc, info.upstream_id)
-          end)
-
-        {subs, index}
+        _ ->
+          state
       end
 
     conn_state = %{
@@ -414,13 +368,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       connected_at: System.monotonic_time(:millisecond)
     }
 
-    {:noreply,
-     %{
-       state
-       | connection_state: conn_state,
-         active_subscriptions: new_subs,
-         upstream_index: new_index
-     }}
+    {:noreply, %{state | connection_state: conn_state}}
   end
 
   def handle_info({:ws_disconnected, instance_id, _error}, state)
@@ -481,31 +429,28 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       disconnected_at: System.monotonic_time(:millisecond)
     }
 
-    state =
-      advance_retirements(%{state | connection_state: conn_state, retiring: %{}, members: %{}})
+    {:noreply,
+     disconnect_subscriptions(%{state | connection_state: conn_state}, :provider_disconnected)}
+  end
 
-    affected = Map.to_list(state.active_subscriptions)
+  defp disconnect_subscriptions(state, reason) do
+    for {sub_key, info} <- state.active_subscriptions do
+      if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
 
-    if affected == [] do
-      {:noreply, state}
-    else
-      Logger.info("Instance disconnected, invalidating subscriptions",
-        instance_id: state.instance_id,
-        affected_count: length(affected)
+      InstanceSubscriptionRegistry.dispatch(
+        state.instance_id,
+        sub_key,
+        {:instance_subscription_invalidated, state.instance_id, sub_key, reason}
       )
-
-      Enum.each(affected, fn {sub_key, info} ->
-        if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
-
-        InstanceSubscriptionRegistry.dispatch(
-          state.instance_id,
-          sub_key,
-          {:instance_subscription_invalidated, state.instance_id, sub_key, :provider_disconnected}
-        )
-      end)
-
-      {:noreply, %{state | active_subscriptions: %{}, upstream_index: %{}}}
     end
+
+    advance_retirements(%{
+      state
+      | active_subscriptions: %{},
+        upstream_index: %{},
+        members: %{},
+        retiring: %{}
+    })
   end
 
   defp handle_subscription_request(state, sub_key, current_conn_id, timeout_ms) do
@@ -612,85 +557,71 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   defp subscription_params({:newHeads}), do: ["newHeads"]
   defp subscription_params({:logs, filter}), do: ["logs", filter]
 
-  defp shared?(state, {key, _} = identity) do
-    Enum.any?(state.members, fn
-      {{{pool, _, _}, ^identity, _}, nil} -> Process.alive?(pool)
-      _ -> false
-    end) or InstanceSubscriptionRegistry.unmanaged_consumer?(state.instance_id, key)
-  end
+  defp holds?({{pid, _, _}, {identity, _}}, identity), do: Process.alive?(pid)
+  defp holds?(_, _), do: false
 
-  defp retirement_members(state, attachment, generation, detach?) do
-    for {{{pool, _, ^attachment}, identity, joined}, released} <- state.members,
-        joined <= generation,
-        is_nil(released) or released > generation,
-        detach? or not is_nil(released) or Map.has_key?(state.retiring, identity),
-        do: {identity, is_nil(released) and Process.alive?(pool) and detach?}
-  end
+  defp shared?(state, identity), do: Enum.any?(state.members, &holds?(&1, identity))
 
   defp advance_retirements(state) do
     Enum.reduce(Map.keys(state.retirement_waiters), state, &advance_retirement(&2, &1))
   end
 
-  defp advance_retirement(state, attachment) do
-    {from, generation, detach?, deadline} = state.retirement_waiters[attachment]
+  defp advance_retirement(state, {attachment, generation} = record) do
+    {from, detach?, deadline} = state.retirement_waiters[record]
 
-    {state, pending?} =
-      Enum.reduce(retirement_members(state, attachment, generation, detach?), {state, false}, fn
-        {_identity, true}, {acc, _} ->
-          {acc, true}
+    live? =
+      detach? and
+        Enum.any?(state.members, fn
+          {{_, _, ^attachment}, {_, joined}} -> joined <= generation
+          _ -> false
+        end)
 
-        {{key, id} = identity, false}, {acc, pending?} ->
-          active = match?(%{upstream_id: ^id}, acc.active_subscriptions[key])
-
-          if Map.has_key?(acc.retiring, identity) or (active and not shared?(acc, identity)),
-            do: {start_teardown(acc, identity, deadline), true},
-            else: {acc, pending?}
-      end)
+    pending = for {identity, {_, records}} <- state.retiring, record in records, do: identity
 
     cond do
       deadline <= now() ->
-        update_in(state.retirement_waiters, &Map.delete(&1, attachment))
+        update_in(state.retirement_waiters, &Map.delete(&1, record))
 
-      pending? ->
-        state
+      live? or pending != [] ->
+        Enum.reduce(pending, state, &start_teardown(&2, &1, deadline))
 
       true ->
         GenServer.reply(from, :ok)
-
-        members =
-          Map.reject(state.members, fn
-            {{{pool, _, ^attachment}, _, joined}, released} ->
-              joined <= generation and (not is_nil(released) or not Process.alive?(pool))
-
-            _ ->
-              false
-          end)
-
-        %{
-          state
-          | members: members,
-            retirement_waiters: Map.delete(state.retirement_waiters, attachment)
-        }
+        update_in(state.retirement_waiters, &Map.delete(&1, record))
     end
   end
 
-  defp start_teardown(
-         state,
-         {key, upstream_id} = subscription,
-         deadline \\ System.monotonic_time(:millisecond) + 5_000
-       ) do
-    case Map.fetch(state.retiring, subscription) do
-      {:ok, ref} when is_reference(ref) ->
+  # Keep only unfinished wire operations. The records identify which commits wait for this
+  # unsubscribe, even if a re-add acquires another subscription before it finishes.
+  defp queue_teardown(state, {key, upstream_id} = identity, records) do
+    case state.retiring[identity] do
+      {ref, existing} ->
+        put_in(state.retiring[identity], {ref, Enum.uniq(existing ++ records)})
+
+      nil ->
+        state = remove_subscription(state, key, upstream_id)
+        put_in(state.retiring[identity], {nil, records})
+    end
+  end
+
+  defp start_teardown(state, {_, upstream_id} = identity, deadline \\ now() + 5_000) do
+    state =
+      if Map.has_key?(state.retiring, identity),
+        do: state,
+        else: queue_teardown(state, identity, [])
+
+    case state.retiring[identity] do
+      {ref, _} when is_reference(ref) ->
         state
 
-      pending ->
+      {nil, records} ->
         ref = make_ref()
         manager = self()
         instance = state.instance_id
 
         Task.start(fn ->
           result =
-            case deadline - System.monotonic_time(:millisecond) do
+            case deadline - now() do
               remaining when remaining > 0 ->
                 unsubscribe_upstream(instance, upstream_id, remaining)
 
@@ -698,35 +629,28 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
                 {:error, :timeout}
             end
 
-          send(manager, {:subscription_teardown, subscription, ref, result})
+          send(manager, {:subscription_teardown, identity, ref, result})
         end)
 
-        state =
-          if pending == :error, do: remove_subscription(state, key, upstream_id), else: state
-
-        put_in(state.retiring[subscription], ref)
+        put_in(state.retiring[identity], {ref, records})
     end
   end
 
-  defp complete_teardown(state, {key, _} = subscription, :ok) do
+  defp complete_teardown(state, {key, _} = identity, _records, :ok) do
     emit_telemetry(:subscription_destroyed, state, key)
-
-    members = Map.reject(state.members, fn {{_, identity, _}, _} -> identity == subscription end)
-    %{state | retiring: Map.delete(state.retiring, subscription), members: members}
+    members = Map.reject(state.members, fn {_, {held, _}} -> held == identity end)
+    %{state | retiring: Map.delete(state.retiring, identity), members: members}
   end
 
-  defp complete_teardown(state, subscription, error) do
+  defp complete_teardown(state, identity, records, error) do
     waiters =
-      Map.reject(state.retirement_waiters, fn {attachment, {from, generation, detach?, _}} ->
-        if {subscription, false} in retirement_members(state, attachment, generation, detach?) do
-          GenServer.reply(from, error)
-          true
-        else
-          false
-        end
+      Enum.reduce(records, state.retirement_waiters, fn record, acc ->
+        {waiter, acc} = Map.pop(acc, record)
+        if waiter, do: GenServer.reply(elem(waiter, 0), error)
+        acc
       end)
 
-    %{put_in(state.retiring[subscription], nil) | retirement_waiters: waiters}
+    %{put_in(state.retiring[identity], {nil, records}) | retirement_waiters: waiters}
   end
 
   defp unsubscribe_upstream(instance, upstream_id, timeout) do

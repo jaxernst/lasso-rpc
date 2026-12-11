@@ -16,6 +16,9 @@ defmodule Lasso.Fleet.Tables do
           | {:error, :fleet_tables_unavailable}
   def commit(snapshot), do: call({:commit, snapshot})
 
+  @spec snapshot() :: {:ok, Catalog.snapshot() | nil} | {:error, :fleet_tables_unavailable}
+  def snapshot, do: call(:snapshot)
+
   defp call(message) do
     GenServer.call(__MODULE__, message, :infinity)
   catch
@@ -39,6 +42,8 @@ defmodule Lasso.Fleet.Tables do
     table = :ets.new(name, [:public, :set, read_concurrency: true])
     {:reply, {:ok, table}, Map.put(state, publisher, {monitor, [table | pending]})}
   end
+
+  def handle_call(:snapshot, _from, state), do: {:reply, {:ok, Catalog.snapshot()}, state}
 
   def handle_call({:commit, snapshot}, _from, state) do
     result =

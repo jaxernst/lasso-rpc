@@ -55,13 +55,16 @@ defmodule Lasso.Fleet.Publisher do
 
   @impl true
   def handle_continue(:recover, state) do
-    state = recover_pending(state)
+    # Wait behind commits already submitted by the previous Publisher.
+    case Tables.snapshot() do
+      {:ok, snapshot} ->
+        state = recover_pending(state, snapshot)
+        if snapshot, do: restore_projections(snapshot)
+        {:noreply, state}
 
-    # The previous Publisher may have exited between preparing or committing the pointer and
-    # updating its projections. Restore those from the committed views without republishing them.
-    if snapshot = Catalog.snapshot(), do: restore_projections(snapshot)
-
-    {:noreply, state}
+      {:error, _} = error ->
+        {:noreply, schedule_recovery(state, error)}
+    end
   end
 
   defp restore_projections(snapshot) do
@@ -339,8 +342,8 @@ defmodule Lasso.Fleet.Publisher do
 
   defp pending_records, do: MapSet.new(Runtime.pending_cleanups())
 
-  defp recover_pending(state) do
-    result = recover_workers(Catalog.snapshot())
+  defp recover_pending(state, snapshot \\ Catalog.snapshot()) do
+    result = recover_workers(snapshot)
     pending = pending_records()
     state = settle_waiters(%{state | monitors: monitor_workers(state.monitors)}, pending)
 
