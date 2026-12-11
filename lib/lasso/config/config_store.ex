@@ -18,7 +18,7 @@ defmodule Lasso.Config.ConfigStore do
   ## Types
 
   @type profile_id :: String.t()
-  @type scope :: :system
+  @type scope :: ProfileMeta.scope()
   @type profile_meta :: ProfileMeta.t()
 
   ## Public API - Profile Operations
@@ -92,8 +92,8 @@ defmodule Lasso.Config.ConfigStore do
   the returned `profile_id` through the rest of the system.
   """
   @spec resolve(scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
-  def resolve(:system, slug) when is_binary(slug) do
-    case fetch_config({:resolve, :system, slug}) do
+  def resolve(scope, slug) when (scope == :system or is_binary(scope)) and is_binary(slug) do
+    case fetch_config({:resolve, scope, slug}) do
       {:ok, profile_id} -> {:ok, profile_id}
       _ -> {:error, :not_found}
     end
@@ -115,7 +115,7 @@ defmodule Lasso.Config.ConfigStore do
   intentionally scope-based so callers do not need to know how the file
   backend is configured.
   """
-  @spec resolve_or_load(scope(), String.t()) ::
+  @spec resolve_or_load(:system, String.t()) ::
           {:ok, profile_id(), profile_meta()}
           | {:error, :not_found | {:load_failed, term()} | {:inject_failed, term()}}
   def resolve_or_load(:system, slug) when is_binary(slug) do
@@ -249,7 +249,7 @@ defmodule Lasso.Config.ConfigStore do
   @doc """
   Lists all profile IDs in the file-backed `:system` scope.
   """
-  @spec list_profile_ids_for_scope(scope()) :: [profile_id()]
+  @spec list_profile_ids_for_scope(:system) :: [profile_id()]
   def list_profile_ids_for_scope(:system), do: list_profiles()
 
   @doc """
@@ -260,7 +260,7 @@ defmodule Lasso.Config.ConfigStore do
   for dashboards and selectors without forcing them to translate
   `profile_id` back to a slug.
   """
-  @spec list_profile_summaries(scope()) :: [
+  @spec list_profile_summaries(:system) :: [
           %{
             profile_id: profile_id(),
             slug: String.t(),

@@ -7,6 +7,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Added
+
+- Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
+
 ### Changed
 
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.

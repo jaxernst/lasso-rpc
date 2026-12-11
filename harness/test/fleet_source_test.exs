@@ -3,11 +3,91 @@ defmodule Lasso.Harness.FleetSourceTest do
 
   alias Lasso.Config.ConfigStore
   alias Lasso.Fleet.Source
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.Response.Success
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-routing-13"]
   @method "eth_gasPrice"
+
+  test "opaque scopes resolve the same slug independently and isolated profiles open separate sockets" do
+    upstream = Fleet.start!(self(), "scoped")
+    system = Tenant.open!([upstream])
+    original = ConfigStore.published_fleet().documents
+    template = Enum.find(original, &(&1.profile_id == system.profile))
+    slug = system.profile
+    first = slug <> "-first"
+    second = slug <> "-second"
+    first_scope = "first-host-scope"
+    second_scope = :binary.copy(<<255>>, 128)
+    source = make_ref()
+
+    [first_document, second_document] =
+      for {id, scope} <- [{first, first_scope}, {second, second_scope}] do
+        chains =
+          Map.new(template.chains, fn {name, %{providers: [provider]} = chain} ->
+            isolated = %{provider | ws_url: upstream.ws_url, sharing_mode: :isolated}
+            {name, %{chain | providers: [isolated]}}
+          end)
+
+        %{template | profile_id: id, scope: scope, chains: chains}
+      end
+
+    try do
+      documents = original ++ [first_document, second_document]
+      assert :ok = Source.push({source, 1, documents})
+      assert {:ok, ^first} = ConfigStore.resolve(first_scope, slug)
+      assert {:ok, ^second} = ConfigStore.resolve(second_scope, slug)
+      assert {:ok, ^slug} = ConfigStore.resolve(:system, slug)
+      assert {:error, :not_found} = ConfigStore.resolve("unpublished-scope", slug)
+
+      Fleet.script(upstream, @method, [], {:answer, "0x11"})
+
+      sockets =
+        for profile <- [first, second] do
+          cursor = length(Fleet.drain(upstream))
+
+          opts = %RequestOptions{
+            profile: profile,
+            strategy: :priority,
+            transport: :ws,
+            timeout_ms: 2_000
+          }
+
+          Settle.await("scoped profile serves over WebSocket", fn ->
+            with {:ok, response, _context} <-
+                   RequestPipeline.execute_via_channels(31_337, @method, [], opts),
+                 {:ok, "0x11"} <- Success.decode_result(response) do
+              {:ok, :served}
+            end
+          end)
+
+          sockets =
+            for %{transport: :ws, request: %{"method" => @method}, connection: socket} <-
+                  Enum.drop(Fleet.drain(upstream), cursor),
+                uniq: true,
+                do: socket
+
+          assert [socket] = sockets
+          socket
+        end
+
+      assert [first_socket, second_socket] = sockets
+      refute first_socket == second_socket
+
+      for scope <- ["", :unknown, :binary.copy("a", 129)] do
+        invalid = original ++ [%{first_document | scope: scope}, second_document]
+        assert {:error, :invalid_profile_spec} = Source.push({source, 2, invalid})
+      end
+
+      assert {:ok, ^first} = ConfigStore.resolve(first_scope, slug)
+    after
+      assert :ok = Source.push({source, 3, original})
+      Tenant.close!(system)
+      Fleet.stop(upstream)
+    end
+  end
 
   test "rejected pushes preserve traffic and a crashing source leaves the fleet serving" do
     provider = Fleet.start!(self(), "source")

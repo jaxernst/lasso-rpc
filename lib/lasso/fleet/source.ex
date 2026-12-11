@@ -2,6 +2,10 @@ defmodule Lasso.Fleet.Source do
   @moduledoc """
   A source loads documents off the routing path and pushes a complete snapshot.
 
+  A document can use the `:system` scope or an opaque host-supplied binary
+  from 1 to 128 bytes. Hosts resolve a slug in the scope they authorize with
+  `Lasso.Config.ConfigStore.resolve/2` before routing by profile ID.
+
   Revisions are strictly increasing per source under Erlang term ordering.
   A successful reply acknowledges publication and retirement. A timeout leaves
   the caller without an acknowledgement and the Publisher may still finish.

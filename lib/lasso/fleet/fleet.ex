@@ -10,6 +10,8 @@ defmodule Lasso.Fleet do
   alias Lasso.Providers.{HeadEvidence, InstanceId, ProviderHeaders}
   alias Lasso.RPC.{BoundedIdentifier, RoutingPlan}
 
+  @max_scope_bytes BoundedIdentifier.max_bytes()
+
   defstruct [:documents, :profiles, :rows, :budgets, :head_scopes, warnings: []]
 
   @type t :: %__MODULE__{}
@@ -315,14 +317,16 @@ defmodule Lasso.Fleet do
   @spec validate_profile_spec(term(), boolean()) :: :ok | {:error, term()}
   def validate_profile_spec(
         %{
-          scope: :system,
+          scope: scope,
           profile_id: profile_id,
           slug: slug,
           chains: chains
         } = spec,
         global_publication?
       )
-      when is_binary(profile_id) and is_binary(slug) and is_map(chains) do
+      when (scope == :system or
+              (is_binary(scope) and byte_size(scope) in 1..@max_scope_bytes)) and
+             is_binary(profile_id) and is_binary(slug) and is_map(chains) do
     ids = Enum.map(chains, fn {_name, chain} -> Map.get(chain, :chain_id) end)
 
     cond do
