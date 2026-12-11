@@ -33,6 +33,8 @@ defmodule Lasso.Supervisor do
     # Create ETS tables owned by the engine supervisor.
     # These tables survive GenServer restarts and provide stable storage.
 
+    Lasso.Fleet.Tables.create_views()
+
     # TransportRegistry channel cache - enables lockless reads in Selection hot path
     :ets.new(:transport_channel_cache, [:named_table, :public, :set, read_concurrency: true])
 
@@ -175,7 +177,7 @@ defmodule Lasso.Supervisor do
       # Profile-scoped chain supervisor for (profile, chain) pairs
       Lasso.ProfileChainSupervisor,
 
-      # Retain the committed routing tables when control workers stop.
+      # Serialize commits and successor reads outside the Publisher subtree.
       Lasso.Fleet.Tables,
       {Lasso.Fleet.ControlSupervisor,
        {Lasso.Fleet.Publisher.Supervisor, [Lasso.Providers.Catalog.Owner]}},

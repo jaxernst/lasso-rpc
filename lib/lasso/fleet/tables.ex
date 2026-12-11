@@ -1,17 +1,38 @@
 defmodule Lasso.Fleet.Tables do
-  @moduledoc false
+  @moduledoc "Serializes fleet commits and Publisher takeover reads."
   use GenServer
 
   alias Lasso.Fleet.Runtime
   alias Lasso.Providers.{Catalog, RestartCounter}
 
+  @views :lasso_fleet_views
+  @read_grace_ms 2_000
+
+  @doc false
+  @spec create_views() :: atom()
+  def create_views do
+    :ets.new(@views, [:named_table, :public, :set, read_concurrency: true])
+  end
+
+  @doc false
+  @spec lookup(pos_integer() | nil, :config | :catalog, term(), term()) :: term()
+  def lookup(publication, view, key, default),
+    do: :ets.lookup_element(@views, {publication, view, key}, 2, default)
+
+  @doc false
+  @spec instance_ids(pos_integer() | nil) :: [String.t()]
+  def instance_ids(publication) do
+    :ets.select(@views, [{{{publication, :catalog, {:instance, :"$1"}}, :_}, [], [:"$1"]}])
+  end
+
+  @doc false
+  @spec published?(pos_integer() | nil) :: boolean()
+  def published?(publication), do: :ets.member(@views, {:retire, publication})
+
   @spec start_link(term()) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)
 
-  @spec allocate(atom()) :: {:ok, :ets.tid()} | {:error, :fleet_tables_unavailable}
-  def allocate(name), do: call({:allocate, name})
-
-  @spec commit(Catalog.snapshot()) ::
+  @spec commit(map()) ::
           {:ok, [Runtime.cleanup()]}
           | {:error, :fleet_tables_unavailable}
   def commit(snapshot), do: call({:commit, snapshot})
@@ -25,64 +46,61 @@ defmodule Lasso.Fleet.Tables do
     :exit, _ -> {:error, :fleet_tables_unavailable}
   end
 
-  @spec release(:ets.tid(), non_neg_integer()) :: :ok
-  def release(table, delay \\ 0), do: GenServer.cast(__MODULE__, {:release, table, delay})
-
   @impl true
   def init(state) do
     RestartCounter.init_table()
-    {:ok, state}
+    {:ok, schedule_sweep(state)}
   end
 
   @impl true
-  def handle_call({:allocate, name}, {publisher, _}, state) do
-    {monitor, pending} =
-      Map.get_lazy(state, publisher, fn -> {Process.monitor(publisher), []} end)
-
-    table = :ets.new(name, [:public, :set, read_concurrency: true])
-    {:reply, {:ok, table}, Map.put(state, publisher, {monitor, [table | pending]})}
-  end
-
   def handle_call(:snapshot, _from, state), do: {:reply, {:ok, Catalog.snapshot()}, state}
 
   def handle_call({:commit, snapshot}, _from, state) do
-    result =
-      if :ets.info(snapshot.table, :owner) == self() and
-           :ets.info(snapshot.config_table, :owner) == self() do
-        previous = Catalog.snapshot()
-        removed = Runtime.record_withdrawals(previous, snapshot.fleet)
-        :persistent_term.put(Catalog.persistent_term_key(), snapshot)
-        {:ok, removed}
-      else
-        {:error, :fleet_tables_unavailable}
-      end
+    previous = Catalog.snapshot()
+    {config, snapshot} = Map.pop!(snapshot, :config_rows)
+    {catalog, snapshot} = Map.pop!(snapshot, :catalog_rows)
+    publication = snapshot.publication
 
-    {:reply, result, state}
+    # Mark the candidate before inserting any rows. A restart can reclaim an
+    # interrupted commit, while sweep always protects the visible publication.
+    mark_retired(publication)
+    :ets.insert(@views, for({key, value} <- config, do: {{publication, :config, key}, value}))
+    :ets.insert(@views, for({key, value} <- catalog, do: {{publication, :catalog, key}, value}))
+    if previous, do: mark_retired(previous.publication)
+
+    removed = Runtime.record_withdrawals(previous, snapshot.fleet)
+    :persistent_term.put(Catalog.persistent_term_key(), snapshot)
+    {:reply, {:ok, removed}, schedule_sweep(state)}
   end
 
   @impl true
-  def handle_cast({:release, table, delay}, state) do
-    Process.send_after(self(), {:delete, table}, delay)
-    {:noreply, state}
+  def handle_info(:sweep, _state) do
+    current = Catalog.publication()
+    now = System.monotonic_time(:millisecond)
+
+    for publication <-
+          :ets.select(@views, [
+            {{{:retire, :"$1"}, :"$2"}, [{:"/=", :"$1", current}, {:"=<", :"$2", now}], [:"$1"]}
+          ]) do
+      :ets.match_delete(@views, {{publication, :_, :_}, :_})
+      :ets.delete(@views, {:retire, publication})
+    end
+
+    pending =
+      :ets.select_count(@views, [{{{:retire, :"$1"}, :_}, [{:"/=", :"$1", current}], [true]}])
+
+    {:noreply, if(pending == 0, do: %{}, else: schedule_sweep(%{}))}
   end
 
-  @impl true
-  def handle_info({:delete, table}, state) do
-    if :ets.info(table, :owner) == self(), do: :ets.delete(table)
-
-    {:noreply,
-     Map.new(state, fn {pid, {monitor, pending}} ->
-       {pid, {monitor, List.delete(pending, table)}}
-     end)}
+  defp mark_retired(publication) do
+    :ets.insert(
+      @views,
+      {{:retire, publication}, System.monotonic_time(:millisecond) + @read_grace_ms}
+    )
   end
 
-  def handle_info({:DOWN, _ref, :process, pid, _reason}, state) do
-    {{_, pending}, state} = Map.pop!(state, pid)
-    snapshot = Catalog.snapshot() || %{}
+  defp schedule_sweep(%{sweep: _} = state), do: state
 
-    for table <- pending -- [snapshot[:table], snapshot[:config_table]],
-        do: Process.send_after(self(), {:delete, table}, 30_000)
-
-    {:noreply, state}
-  end
+  defp schedule_sweep(state),
+    do: Map.put(state, :sweep, Process.send_after(self(), :sweep, @read_grace_ms))
 end

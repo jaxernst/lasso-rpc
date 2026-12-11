@@ -8,7 +8,7 @@ defmodule Lasso.Config.ConfigStore do
   alias Lasso.Config.{ChainAlias, ChainConfig, ProfileMeta}
   alias Lasso.Config.ChainConfig.Provider
   alias Lasso.Fleet
-  alias Lasso.Fleet.Source
+  alias Lasso.Fleet.{Source, Tables}
   alias Lasso.Fleet.Source.Core
 
   @persistent_term_key :lasso_catalog_active
@@ -20,17 +20,6 @@ defmodule Lasso.Config.ConfigStore do
   @type profile_id :: String.t()
   @type scope :: :system
   @type profile_meta :: ProfileMeta.t()
-
-  @doc false
-  @spec published_table() :: :ets.tid() | nil
-  def published_table do
-    case :persistent_term.get(@persistent_term_key, nil) do
-      %{config_table: table} -> table
-      _ -> nil
-    end
-  end
-
-  defp table, do: published_table()
 
   ## Public API - Profile Operations
 
@@ -64,8 +53,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec list_profiles() :: [profile_id()]
   def list_profiles do
-    case safe_lookup({:profile_list}) do
-      [{{:profile_list}, profiles}] -> profiles
+    case fetch_config({:profile_list}) do
+      {:ok, profiles} -> profiles
       _ -> []
     end
   end
@@ -83,19 +72,16 @@ defmodule Lasso.Config.ConfigStore do
   @spec get_provider_with_route_generation(profile_id(), pos_integer(), String.t()) ::
           {:ok, Provider.t(), non_neg_integer()} | {:error, :not_found}
   def get_provider_with_route_generation(profile_id, chain_id, provider_id) do
-    key = {:profile, profile_id, :chains}
+    key = {:profile, profile_id, chain_id}
 
-    with %{config_table: table, generation: generation} <-
+    with %{publication: publication, generation: generation} <-
            :persistent_term.get(@persistent_term_key, nil),
-         [{^key, chains}] <- :ets.lookup(table, key),
-         %{providers: providers} <- Map.get(chains, chain_id),
+         %{providers: providers} <- Tables.lookup(publication, :config, key, nil),
          %Provider{} = provider <- Enum.find(providers, &(&1.id == provider_id)) do
       {:ok, provider, generation}
     else
       _ -> {:error, :not_found}
     end
-  rescue
-    ArgumentError -> {:error, :not_found}
   end
 
   @doc """
@@ -107,8 +93,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec resolve(scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
   def resolve(:system, slug) when is_binary(slug) do
-    case safe_lookup({:resolve, :system, slug}) do
-      [{{:resolve, :system, ^slug}, profile_id}] -> {:ok, profile_id}
+    case fetch_config({:resolve, :system, slug}) do
+      {:ok, profile_id} -> {:ok, profile_id}
       _ -> {:error, :not_found}
     end
   end
@@ -159,8 +145,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec get_profile(profile_id()) :: {:ok, profile_meta()} | {:error, :not_found}
   def get_profile(profile_id) do
-    case safe_lookup({:profile, profile_id, :meta}) do
-      [{{:profile, ^profile_id, :meta}, meta}] -> {:ok, meta}
+    case fetch_config({:profile, profile_id, :meta}) do
+      {:ok, meta} -> {:ok, meta}
       _ -> {:error, :not_found}
     end
   end
@@ -176,15 +162,9 @@ defmodule Lasso.Config.ConfigStore do
           {:ok, ChainConfig.t()} | {:error, :not_found}
   def get_chain(profile_id, chain_id)
       when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
-    case safe_lookup({:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] ->
-        case Map.get(chains, chain_id) do
-          nil -> {:error, :not_found}
-          chain_config -> {:ok, chain_config}
-        end
-
-      _ ->
-        {:error, :not_found}
+    case fetch_config({:profile, profile_id, chain_id}) do
+      {:ok, _} = found -> found
+      :error -> {:error, :not_found}
     end
   end
 
@@ -206,8 +186,8 @@ defmodule Lasso.Config.ConfigStore do
           {:ok, pos_integer()} | :not_found
   def lookup_chain_id_in_profile(profile_id, chain_identifier)
       when is_binary(profile_id) and is_binary(chain_identifier) do
-    case safe_lookup({:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] ->
+    case fetch_config({:profile, profile_id, :chains}) do
+      {:ok, chains} ->
         resolve_chain_identifier(chains, chain_identifier)
 
       _ ->
@@ -248,10 +228,7 @@ defmodule Lasso.Config.ConfigStore do
   @spec profile_has_chain?(profile_id(), pos_integer()) :: boolean()
   def profile_has_chain?(profile_id, chain_id)
       when is_binary(profile_id) and is_integer(chain_id) and chain_id > 0 do
-    case safe_lookup({:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] -> Map.has_key?(chains, chain_id)
-      _ -> false
-    end
+    match?({:ok, _}, fetch_config({:profile, profile_id, chain_id}))
   end
 
   defp resolve_chain_identifier(chains, identifier) do
@@ -273,22 +250,7 @@ defmodule Lasso.Config.ConfigStore do
   Lists all profile IDs in the file-backed `:system` scope.
   """
   @spec list_profile_ids_for_scope(scope()) :: [profile_id()]
-  def list_profile_ids_for_scope(:system) do
-    scope = :system
-
-    case table() do
-      nil ->
-        []
-
-      t ->
-        try do
-          :ets.match(t, {{:resolve, scope, :"$1"}, :"$2"})
-          |> Enum.map(fn [_slug, profile_id] -> profile_id end)
-        rescue
-          ArgumentError -> []
-        end
-    end
-  end
+  def list_profile_ids_for_scope(:system), do: list_profiles()
 
   @doc """
   Returns display-ready profile summaries for the given scope.
@@ -336,8 +298,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec list_chains_for_profile(profile_id()) :: [pos_integer()]
   def list_chains_for_profile(profile_id) do
-    case safe_lookup({:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] -> Map.keys(chains)
+    case fetch_config({:profile, profile_id, :chains}) do
+      {:ok, chains} -> Map.keys(chains)
       _ -> []
     end
   end
@@ -347,8 +309,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec list_chain_ids() :: [pos_integer()]
   def list_chain_ids do
-    case safe_lookup({:all_chain_ids}) do
-      [{{:all_chain_ids}, chain_ids}] -> chain_ids
+    case fetch_config({:all_chain_ids}) do
+      {:ok, chain_ids} -> chain_ids
       _ -> []
     end
   end
@@ -362,8 +324,8 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec list_profiles_for_chain(pos_integer()) :: [profile_id()]
   def list_profiles_for_chain(chain_id) when is_integer(chain_id) and chain_id > 0 do
-    case safe_lookup({:chain_profiles, chain_id}) do
-      [{{:chain_profiles, ^chain_id}, profiles}] -> profiles
+    case fetch_config({:chain_profiles, chain_id}) do
+      {:ok, profiles} -> profiles
       _ -> []
     end
   end
@@ -374,8 +336,8 @@ defmodule Lasso.Config.ConfigStore do
   @spec get_profile_chains(profile_id()) ::
           {:ok, %{pos_integer() => ChainConfig.t()}} | {:error, :not_found}
   def get_profile_chains(profile_id) do
-    case safe_lookup({:profile, profile_id, :chains}) do
-      [{{:profile, ^profile_id, :chains}, chains}] -> {:ok, chains}
+    case fetch_config({:profile, profile_id, :chains}) do
+      {:ok, chains} -> {:ok, chains}
       _ -> {:error, :not_found}
     end
   end
@@ -513,15 +475,9 @@ defmodule Lasso.Config.ConfigStore do
 
     integer_chains = Map.new(spec.chains, fn {_alias, chain} -> {chain.chain_id, chain} end)
 
-    safe_lookup({:profile, spec.profile_id, :meta}) == [
-      {{:profile, spec.profile_id, :meta}, meta}
-    ] and
-      safe_lookup({:profile, spec.profile_id, :chains}) == [
-        {{:profile, spec.profile_id, :chains}, integer_chains}
-      ] and
-      safe_lookup({:resolve, spec.scope, spec.slug}) == [
-        {{:resolve, spec.scope, spec.slug}, spec.profile_id}
-      ]
+    fetch_config({:profile, spec.profile_id, :meta}) == {:ok, meta} and
+      fetch_config({:profile, spec.profile_id, :chains}) == {:ok, integer_chains} and
+      fetch_config({:resolve, spec.scope, spec.slug}) == {:ok, spec.profile_id}
   rescue
     _ -> false
   end
@@ -574,10 +530,13 @@ defmodule Lasso.Config.ConfigStore do
   @spec published_fleet() :: Fleet.t() | nil
   def published_fleet, do: (:persistent_term.get(@persistent_term_key, nil) || %{})[:fleet]
 
-  defp safe_lookup(key) do
-    :ets.lookup(table(), key)
-  rescue
-    ArgumentError -> []
+  defp fetch_config(key) do
+    with %{publication: publication} <- :persistent_term.get(@persistent_term_key, nil),
+         value when value != :missing <- Tables.lookup(publication, :config, key, :missing) do
+      {:ok, value}
+    else
+      _ -> :error
+    end
   end
 
   defp resolve_with_meta(scope, slug) do

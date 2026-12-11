@@ -11,7 +11,6 @@ defmodule Lasso.Fleet.Publisher do
   alias Lasso.RPC.Transport.WebSocket.Connection
 
   @owner Catalog.Owner
-  @catalog_grace_ms 2_000
   @compat_timeout_ms 2_000
   @recovery_timeout_ms 10_000
 
@@ -70,7 +69,7 @@ defmodule Lasso.Fleet.Publisher do
   defp restore_projections(snapshot) do
     AttemptProjection.reconcile_routes(
       snapshot.generation,
-      Catalog.routing_control_routes(snapshot.table)
+      Catalog.routing_control_routes(snapshot)
     )
 
     Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
@@ -201,34 +200,8 @@ defmodule Lasso.Fleet.Publisher do
     previous = Catalog.snapshot()
     generation = ConfigStore.route_generation() + 1
 
-    with {:ok, retirement, removed} <- publish_views(fleet, generation, revisions) do
+    with {:ok, retirement, removed} <- publish_fleet(fleet, generation, revisions) do
       {:ok, retirement, previous, removed}
-    end
-  end
-
-  defp publish_views(fleet, generation, revisions) do
-    with {:ok, config} <- prepare_config_view(fleet) do
-      case publish_fleet(fleet, config, generation, revisions) do
-        {:ok, _, _} = result ->
-          result
-
-        error ->
-          Tables.release(config)
-          error
-      end
-    end
-  end
-
-  defp prepare_config_view(fleet) do
-    with {:ok, table} <- Tables.allocate(:lasso_config_store) do
-      try do
-        :ok = ConfigView.populate(table, fleet)
-        {:ok, table}
-      catch
-        kind, reason ->
-          Tables.release(table)
-          {:error, {:config_view_preparation_failed, Exception.format_banner(kind, reason)}}
-      end
     end
   end
 
@@ -348,7 +321,7 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp monitor_workers(monitors) do
-    workers = [Tables | Runtime.supervisors()]
+    workers = Runtime.supervisors()
 
     Enum.reduce(workers -- Map.values(monitors), monitors, fn worker, acc ->
       case Process.whereis(worker) do
@@ -378,35 +351,34 @@ defmodule Lasso.Fleet.Publisher do
   defp recover_workers(nil), do: :ok
 
   defp recover_workers(%{fleet: fleet, generation: generation} = snapshot) do
-    owner = Process.whereis(Tables)
+    if Tables.published?(snapshot.publication),
+      do: reconcile_workers(snapshot, fleet),
+      else: republish(fleet, generation)
+  end
 
-    if :ets.info(snapshot.table, :owner) == owner and
-         :ets.info(snapshot.config_table, :owner) == owner do
-      with {:ok, _, stopped} <- Reconciler.prepare(fleet),
-           {:ok, _} <- Reconciler.prepare_chains(fleet) do
-        Runtime.runtime_reconcile_status([
-          Reconciler.retire(stopped, snapshot),
-          Runtime.reconcile(snapshot, fleet, false)
-        ])
-      end
-    else
-      republish(fleet, generation)
+  defp reconcile_workers(snapshot, fleet) do
+    with {:ok, _, stopped} <- Reconciler.prepare(fleet),
+         {:ok, _} <- Reconciler.prepare_chains(fleet) do
+      Runtime.runtime_reconcile_status([
+        Reconciler.retire(stopped, snapshot),
+        Runtime.reconcile(snapshot, fleet, false)
+      ])
     end
   end
 
   defp republish(fleet, generation) do
     previous = Catalog.snapshot()
 
-    with {:ok, retirement, _} <- publish_views(fleet, generation, revisions()) do
+    with {:ok, retirement, _} <- publish_fleet(fleet, generation, revisions()) do
       Runtime.runtime_reconcile_status([retirement, Runtime.reconcile(previous, fleet, false)])
     end
   end
 
-  defp publish_fleet(fleet, config, generation, revisions) do
+  defp publish_fleet(fleet, generation, revisions) do
     with {:ok, started, stopped} <- Reconciler.prepare(fleet) do
       case Reconciler.prepare_chains(fleet) do
         {:ok, chains} ->
-          case commit(fleet, config, generation, stopped, revisions) do
+          case commit(fleet, generation, stopped, revisions) do
             {:ok, _, _} = committed ->
               committed
 
@@ -423,35 +395,18 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp commit(fleet, config, generation, stopped, revisions) do
+  defp commit(fleet, generation, stopped, revisions) do
     previous = Catalog.snapshot()
 
     with {:ok, snapshot, routes} <-
-           prepare_snapshot(fleet, config, generation, previous, revisions),
-         {:ok, removed} <- commit_snapshot(snapshot) do
+           prepare_snapshot(fleet, generation, previous, revisions),
+         {:ok, removed} <- Tables.commit(snapshot) do
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       announce_websocket_routes(fleet)
 
-      if previous, do: Tables.release(previous.table, @catalog_grace_ms)
-
-      if previous && previous[:config_table] && previous[:config_table] != config do
-        Tables.release(previous[:config_table], 30_000)
-      end
-
       {:ok, Reconciler.retire(stopped, previous), removed}
-    end
-  end
-
-  defp commit_snapshot(snapshot) do
-    case Tables.commit(snapshot) do
-      {:ok, _} = result ->
-        result
-
-      error ->
-        Tables.release(snapshot.table)
-        error
     end
   end
 
@@ -463,28 +418,23 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp prepare_snapshot(fleet, config, generation, previous, revisions) do
-    with {:ok, table} <- Tables.allocate(:lasso_provider_catalog) do
-      populate_snapshot(table, fleet, config, generation, previous, revisions)
-    end
-  end
-
-  defp populate_snapshot(table, fleet, config, generation, previous, revisions) do
-    :ok = Catalog.populate(table, generation, fleet)
+  defp prepare_snapshot(fleet, generation, previous, revisions) do
+    {rows, plans, budgets} = Catalog.build_view(generation, fleet)
+    config = ConfigView.build(fleet)
     report_warnings(fleet)
     publication_barrier(:after_catalog_populate, generation)
 
-    routes = Catalog.routing_control_routes(table)
-    plans = Catalog.routing_plans(table)
+    routes = Catalog.routing_control_routes(rows)
 
     snapshot = %{
-      table: table,
+      catalog_rows: Map.put(rows, :control_routes, routes),
+      publication: System.unique_integer([:positive, :monotonic]),
       fleet: fleet,
       source_revisions: revisions,
-      config_table: config,
+      config_rows: config,
       generation: generation,
       routing_plans: plans,
-      request_budgets: Catalog.request_budgets(table),
+      request_budgets: budgets,
       request_aggregates: RequestAggregate.prepare(generation, plans, previous),
       head_scopes_by_instance: fleet.head_scopes
     }
@@ -500,12 +450,10 @@ defmodule Lasso.Fleet.Publisher do
     {:ok, snapshot, routes}
   catch
     kind, reason ->
-      Tables.release(table)
-
-      if previous && :ets.info(previous.table, :size) != :undefined do
+      if previous do
         AttemptProjection.reconcile_routes(
           previous.generation,
-          Catalog.routing_control_routes(previous.table)
+          Catalog.routing_control_routes(previous)
         )
       end
 

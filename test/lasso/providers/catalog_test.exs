@@ -43,7 +43,7 @@ defmodule Lasso.Providers.CatalogTest do
     before = Catalog.snapshot()
     instance_id = Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider")
     assert is_binary(instance_id)
-    routes = Catalog.routing_control_routes(before.table)
+    routes = Catalog.routing_control_routes(before)
     :ok = AttemptProjection.prepare_routes(before.generation + 1, routes)
     refute AttemptProjection.routes_ready?(before.generation, routes)
     owner = Process.whereis(Catalog.Owner)
@@ -52,69 +52,9 @@ defmodule Lasso.Providers.CatalogTest do
     :sys.get_state(restarted)
 
     assert restarted != owner
-    assert Catalog.snapshot().table == before.table
-    assert Catalog.snapshot().config_table == before.config_table
+    assert Catalog.snapshot() == before
     assert AttemptProjection.routes_ready?(before.generation, routes)
     assert Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider") == instance_id
-  end
-
-  test "failed storage recovery discards the unpublished table and retries" do
-    register_chain(@profile_a, @chain_id, [
-      %{id: "retry-provider", name: "Retry", url: "https://retry.example.invalid", priority: 1}
-    ])
-
-    :ok = Catalog.build_from_config()
-    snapshot = Catalog.snapshot()
-    original_barrier = Application.get_env(:lasso, :catalog_publication_barrier)
-    ref = make_ref()
-    owner = Process.whereis(Catalog.Owner)
-    storage = Process.whereis(Lasso.Fleet.Tables)
-    Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
-
-    try do
-      existing = :ets.all()
-      :ok = GenServer.stop(storage)
-      assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate, _}, 3_000
-
-      [unpublished] =
-        Enum.filter(:ets.all(), fn table ->
-          table not in existing and
-            :ets.info(table, :owner) == Process.whereis(Lasso.Fleet.Tables) and
-            :ets.info(table, :name) == :lasso_provider_catalog
-        end)
-
-      :ets.insert(unpublished, {{:routing_plan, "invalid-test-plan", @chain_id}, :invalid})
-      Application.put_env(:lasso, :catalog_publication_barrier, original_barrier)
-      send(owner, {:catalog_publication_continue, ref, :after_catalog_populate})
-      :sys.get_state(owner)
-
-      Lasso.Test.Eventually.assert_eventually(fn ->
-        :ets.info(unpublished, :size) == :undefined
-      end)
-
-      assert Catalog.snapshot().table == snapshot.table
-      assert Catalog.snapshot().config_table == snapshot.config_table
-
-      recovered =
-        Enum.reduce_while(1..200, false, fn _, _ ->
-          if Catalog.snapshot().table != snapshot.table and
-               is_binary(Catalog.lookup_instance_id(@profile_a, @chain_id, "retry-provider")) do
-            {:halt, true}
-          else
-            Process.sleep(10)
-            {:cont, false}
-          end
-        end)
-
-      assert recovered
-      assert Catalog.snapshot().config_table != snapshot.config_table
-      assert Process.whereis(Catalog.Owner) == owner
-    after
-      Application.put_env(:lasso, :catalog_publication_barrier, original_barrier)
-
-      if owner = Process.whereis(Catalog.Owner),
-        do: send(owner, {:catalog_publication_continue, ref, :after_catalog_populate})
-    end
   end
 
   describe "build_from_config/0" do
@@ -376,45 +316,6 @@ defmodule Lasso.Providers.CatalogTest do
 
       :erlang.trace(self(), false, [:all])
       :erlang.trace_pattern({:ets, :lookup, 2}, false, [:local])
-    end
-
-    test "rejects a shared plan after its catalog table owner exits" do
-      register_chain(@profile_a, @chain_id, [
-        %{
-          id: "owner-bound-plan",
-          name: "Owner Bound Plan",
-          url: "https://owner-bound-plan.example.com",
-          priority: 1
-        }
-      ])
-
-      Catalog.build_from_config()
-      active = Catalog.snapshot()
-      assert {:ok, plan} = Catalog.get_routing_plan(active, @profile_a, @chain_id)
-
-      parent = self()
-
-      {owner, monitor} =
-        spawn_monitor(fn ->
-          table = :ets.new(:expired_catalog, [:set, :public])
-          send(parent, {:expired_catalog, self(), table})
-
-          receive do
-            :stop -> :ok
-          end
-        end)
-
-      assert_receive {:expired_catalog, ^owner, table}
-      send(owner, :stop)
-      assert_receive {:DOWN, ^monitor, :process, ^owner, :normal}
-
-      expired = %{
-        table: table,
-        generation: active.generation,
-        routing_plans: %{{@profile_a, @chain_id} => plan}
-      }
-
-      assert {:error, :not_found} = Catalog.get_routing_plan(expired, @profile_a, @chain_id)
     end
   end
 

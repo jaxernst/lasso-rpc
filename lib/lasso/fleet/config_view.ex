@@ -2,12 +2,12 @@ defmodule Lasso.Fleet.ConfigView do
   @moduledoc false
 
   alias Lasso.Config.ProfileMeta
+  alias Lasso.Fleet
 
-  @spec populate(:ets.tid(), Lasso.Fleet.t()) :: :ok
-  def populate(table, fleet) do
-    for spec <- fleet.documents do
-      store_profile(spec, Map.fetch!(fleet.profiles, spec.profile_id), table)
-    end
+  @spec build(Fleet.t()) :: map()
+  def build(fleet) do
+    profiles =
+      Enum.flat_map(fleet.documents, &profile_rows(&1, Map.fetch!(fleet.profiles, &1.profile_id)))
 
     chain_profiles =
       for %{profile_id: profile} <- fleet.documents,
@@ -16,16 +16,14 @@ defmodule Lasso.Fleet.ConfigView do
 
     indices = Enum.group_by(chain_profiles, &elem(&1, 0), &elem(&1, 1))
 
-    :ets.insert(table, [
+    Map.new([
       {{:profile_list}, Enum.map(fleet.documents, & &1.profile_id)},
       {{:all_chain_ids}, Map.keys(indices)}
-      | Enum.map(indices, fn {chain, profiles} -> {{:chain_profiles, chain}, profiles} end)
+      | profiles ++ Enum.map(indices, fn {chain, ids} -> {{:chain_profiles, chain}, ids} end)
     ])
-
-    :ok
   end
 
-  defp store_profile(spec, integer_chains, t) do
+  defp profile_rows(spec, integer_chains) do
     meta = %ProfileMeta{
       profile_id: spec.profile_id,
       scope: spec.scope,
@@ -37,10 +35,11 @@ defmodule Lasso.Fleet.ConfigView do
       unlisted: Map.get(spec, :unlisted, false)
     }
 
-    :ets.insert(t, [
+    [
       {{:profile, spec.profile_id, :meta}, meta},
       {{:profile, spec.profile_id, :chains}, integer_chains},
       {{:resolve, spec.scope, spec.slug}, spec.profile_id}
-    ])
+      | Enum.map(integer_chains, fn {id, chain} -> {{:profile, spec.profile_id, id}, chain} end)
+    ]
   end
 end

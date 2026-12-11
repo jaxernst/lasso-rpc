@@ -71,7 +71,7 @@ defmodule Lasso.RPC.Selection.Exhaustion do
       capture_failure: capture_failure(candidates),
       omitted_rejections: omitted_rejections(candidates),
       catalog_available: is_map(snapshot),
-      catalog_table_available: table_available?(snapshot),
+      catalog_table_available: is_map(snapshot),
       catalog_generation: catalog_generation(snapshot),
       config_generation: generation,
       captured_generation: captured_generation(candidates),
@@ -132,9 +132,6 @@ defmodule Lasso.RPC.Selection.Exhaustion do
 
   defp catalog_generation(%{generation: generation}), do: generation
   defp catalog_generation(_), do: nil
-
-  defp table_available?(%{table: table}), do: :ets.info(table) != :undefined
-  defp table_available?(_), do: false
 
   defp catalog_status(nil, _generation, _plan), do: :unavailable
 

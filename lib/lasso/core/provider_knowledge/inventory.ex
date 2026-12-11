@@ -16,8 +16,8 @@ defmodule Lasso.RPC.ProviderKnowledge.Inventory do
   @spec targets() :: [{binary(), pos_integer(), binary()}]
   def targets do
     case Catalog.snapshot() do
-      %{table: table} ->
-        for {{profile, chain}, plan} <- Catalog.routing_plans(table),
+      %{routing_plans: plans} ->
+        for {{profile, chain}, plan} <- plans,
             provider <- plan.providers,
             transport <- provider.transports,
             subject when not is_nil(subject) <- [

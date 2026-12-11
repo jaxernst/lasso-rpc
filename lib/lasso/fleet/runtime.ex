@@ -84,11 +84,11 @@ defmodule Lasso.Fleet.Runtime do
 
   defp catalog_coherent? do
     case Catalog.snapshot() do
-      %{table: table, generation: generation} ->
+      %{generation: generation} = snapshot ->
         Catalog.ready?() and generation == route_generation() and
           Lasso.RPC.AttemptProjection.routes_ready?(
             generation,
-            Catalog.routing_control_routes(table)
+            Catalog.routing_control_routes(snapshot)
           )
 
       nil ->

@@ -665,17 +665,33 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     :sys.get_state(CredentialHealth)
     assert Enum.any?(CredentialHealth.active("public"), &(&1.provider_id == "moving_credential"))
 
-    catalog = Catalog.table()
-    :ets.insert(catalog, {{:instance_refs, id}, ["premium"]})
-    CredentialHealth.observe_failure(failure)
-    :sys.get_state(CredentialHealth)
-    assert Enum.any?(CredentialHealth.active("premium"), &(&1.provider_id == "moving_credential"))
-    refute Enum.any?(CredentialHealth.active("public"), &(&1.provider_id == "moving_credential"))
+    key = {Catalog.publication(), :catalog, {:instance_refs, id}}
+    [{^key, refs}] = :ets.lookup(:lasso_fleet_views, key)
 
-    :ets.insert(catalog, {{:instance_refs, id}, []})
-    send(CredentialHealth, :heartbeat)
-    :sys.get_state(CredentialHealth)
-    refute Enum.any?(CredentialHealth.active(), &(&1.provider_id == "moving_credential"))
+    try do
+      :ets.insert(:lasso_fleet_views, {key, ["premium"]})
+
+      CredentialHealth.observe_failure(failure)
+      :sys.get_state(CredentialHealth)
+
+      assert Enum.any?(
+               CredentialHealth.active("premium"),
+               &(&1.provider_id == "moving_credential")
+             )
+
+      refute Enum.any?(
+               CredentialHealth.active("public"),
+               &(&1.provider_id == "moving_credential")
+             )
+
+      :ets.insert(:lasso_fleet_views, {key, []})
+
+      send(CredentialHealth, :heartbeat)
+      :sys.get_state(CredentialHealth)
+      refute Enum.any?(CredentialHealth.active(), &(&1.provider_id == "moving_credential"))
+    after
+      :ets.insert(:lasso_fleet_views, {key, refs})
+    end
   end
 
   describe "circuit breaker coordination" do

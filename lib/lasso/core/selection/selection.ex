@@ -244,8 +244,20 @@ defmodule Lasso.RPC.Selection do
 
   @doc "Selects eligible channels from one captured publication plan."
   @spec select_channels_from_plan(RoutingPlan.t(), String.t(), keyword()) :: [Channel.t()]
-  def select_channels_from_plan(%RoutingPlan{} = plan, method, opts),
-    do: select_channels_from_plan(Catalog.snapshot(), plan, method, opts)
+  def select_channels_from_plan(%RoutingPlan{} = plan, method, opts) do
+    case Catalog.snapshot() do
+      %{generation: generation, publication: publication} ->
+        select_channels_from_plan(
+          %{generation: generation, publication: publication},
+          plan,
+          method,
+          opts
+        )
+
+      nil ->
+        []
+    end
+  end
 
   defp select_channels_from_plan(snapshot, %RoutingPlan{} = plan, method, opts) do
     capture = {:ok, snapshot, plan}
@@ -699,11 +711,16 @@ defmodule Lasso.RPC.Selection do
     snapshot = Catalog.snapshot()
 
     case snapshot do
-      %{generation: generation} ->
+      %{generation: generation, publication: publication} ->
         case Catalog.get_routing_plan(snapshot, profile, chain_id) do
-          {:ok, %RoutingPlan{generation: ^generation} = plan} -> {:ok, snapshot, plan}
-          {:ok, _} -> selection_unavailable(snapshot, :plan_generation_mismatch)
-          _ -> selection_unavailable(snapshot, :plan_unavailable)
+          {:ok, %RoutingPlan{generation: ^generation} = plan} ->
+            {:ok, %{generation: generation, publication: publication}, plan}
+
+          {:ok, _} ->
+            selection_unavailable(snapshot, :plan_generation_mismatch)
+
+          _ ->
+            selection_unavailable(snapshot, :plan_unavailable)
         end
 
       _ ->
@@ -793,7 +810,7 @@ defmodule Lasso.RPC.Selection do
   end
 
   defp selection_snapshot_current?(snapshot, candidates) do
-    Catalog.snapshot() == snapshot and
+    Catalog.publication() == snapshot.publication and
       Enum.all?(candidates, &(&1.route_generation == snapshot.generation))
   end
 
