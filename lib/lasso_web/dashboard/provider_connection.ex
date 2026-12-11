@@ -30,22 +30,16 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
 
   def safe_endpoint(_), do: nil
 
-  def fetch_connections(profile) do
-    for {chain, entries} <- SystemView.providers(profile),
-        reference_height = profile_reference_height(profile, chain),
+  def fetch_connections(entry) do
+    for {chain, entries} <- entry.providers,
+        snapshot = SystemView.head_snapshot(entry, chain),
+        threshold = StatusHelpers.lag_threshold_blocks(entry.chains[chain]),
         provider <- entries do
-      build_provider_connection(provider, profile, chain, reference_height)
+      build_provider_connection(provider, entry.meta.profile_id, chain, snapshot, threshold)
     end
   end
 
-  defp profile_reference_height(profile, chain_id) do
-    case SystemView.head_snapshot(profile, chain_id) do
-      {:ok, %HeadSnapshot{qualification: :qualified, reference_height: height}} -> height
-      _unqualified_or_missing -> nil
-    end
-  end
-
-  defp build_provider_connection(profile_provider, profile, chain_id, reference_height) do
+  defp build_provider_connection(profile_provider, profile, chain_id, snapshot, threshold) do
     instance_id = profile_provider.instance_id
     provider_id = profile_provider.provider_id
 
@@ -124,10 +118,17 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
       block_height: Map.get(observation, :height),
       block_observed_at_ms: Map.get(observation, :observed_at_ms),
       block_stale_after_ms: Map.get(observation, :stale_after_ms),
-      consensus_height: reference_height,
-      blocks_behind: StatusHelpers.blocks_behind(chain_id, instance_id, profile)
+      consensus_height: qualified_height(snapshot),
+      lag_threshold_blocks: threshold,
+      request_budget_handle: instance_config[:request_budget_handle],
+      blocks_behind: StatusHelpers.blocks_behind(chain_id, instance_id, snapshot, threshold)
     }
   end
+
+  defp qualified_height(%HeadSnapshot{qualification: :qualified, reference_height: height}),
+    do: height
+
+  defp qualified_height(_), do: nil
 
   defp read_observation(chain_id, instance_id) do
     case Lasso.BlockSync.Observation.read(chain_id, instance_id) do

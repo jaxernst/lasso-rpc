@@ -51,6 +51,7 @@ defmodule Lasso.RPC.RequestOptions.Builder do
     build_and_validate(
       %RequestOptions{
         profile: profile,
+        profile_admission: conn.assigns[:profile_admission],
         strategy: strategy,
         provider_override: provider_override,
         transport: transport,

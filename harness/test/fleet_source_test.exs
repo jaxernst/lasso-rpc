@@ -6,6 +6,8 @@ defmodule Lasso.Harness.FleetSourceTest do
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.RPC.Response.Success
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias LassoWeb.Plugs.ProfileResolverPlug
+  alias LassoWeb.RPCController
 
   @moduletag :harness
   @moduletag feature: ["core-routing-13"]
@@ -117,6 +119,15 @@ defmodule Lasso.Harness.FleetSourceTest do
 
       route = %{system | rpc_url: String.replace(system.rpc_url, system.profile, scoped_id)}
       http = Rpc.call(route, @method)
+      request = %{"jsonrpc" => "2.0", "id" => 3, "method" => @method, "params" => []}
+
+      connections =
+        for params <- [request, %{"_json" => [request]}] do
+          conn = Plug.Test.conn(:post, "/rpc/profile/#{scoped_id}/fixture", params)
+          conn = %{conn | path_params: %{"profile" => scoped_id}}
+          ProfileResolverPlug.call(conn, [])
+        end
+
       wire = wire(route)
 
       try do
@@ -139,6 +150,13 @@ defmodule Lasso.Harness.FleetSourceTest do
         Rpc.send!(wire, @method, [], 2)
         assert_receive {:rpc_frame, ^ref, {:text, frame}}, 3_000
         assert %{"id" => 2, "error" => %{"code" => -32_000}} = Jason.decode!(frame)
+
+        for conn <- connections do
+          response = RPCController.rpc_base(conn, %{"chain_id" => "31337"})
+
+          assert [%{"id" => 3, "error" => %{"code" => -32_000}}] =
+                   List.wrap(Jason.decode!(response.resp_body))
+        end
 
         assert Enum.count(Fleet.drain(scoped_upstream), &(&1.request["method"] == @method)) ==
                  private_attempts

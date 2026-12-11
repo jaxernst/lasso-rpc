@@ -4,7 +4,7 @@ defmodule LassoWeb.MetricsController do
   require Logger
 
   alias Lasso.Benchmarking.BenchmarkStore
-  alias Lasso.Config.{ChainAlias, ConfigStore}
+  alias Lasso.Config.ChainAlias
   alias Lasso.Fleet.SystemView
   alias Lasso.Providers.Catalog
   alias LassoWeb.Dashboard.{MetricsHelpers, ProviderConnection, ProviderStatusProjection}
@@ -15,11 +15,14 @@ defmodule LassoWeb.MetricsController do
   @spec metrics(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def metrics(conn, %{"chain" => chain_name}) do
     Logger.info("Metrics requested for chain: #{chain_name}")
-    publication = Catalog.publication()
-    profile = ConfigStore.default_system_profile_id()
+    snapshot = Catalog.snapshot() || %{}
+    view = snapshot[:system_view] || %{}
+    profile = SystemView.default_profile_id(view)
+    entry = SystemView.entry(view, profile)
+    publication = snapshot[:publication]
 
-    with {:ok, chain} <- SystemView.chain(profile, chain_name),
-         metrics <- collect_chain_metrics(chain, profile),
+    with %{chain_id: _} = chain <- SystemView.chain(entry, chain_name),
+         metrics <- collect_chain_metrics(chain, entry),
          ^publication <- Catalog.publication() do
       json(conn, metrics)
     else
@@ -29,26 +32,29 @@ defmodule LassoWeb.MetricsController do
         |> json(%{
           error: "Chain not found",
           chain: chain_name,
-          available_chains: available_chain_aliases(profile)
+          available_chains: available_chain_aliases(entry)
         })
     end
   end
 
   def metrics(conn, _params) do
-    # No chain specified
+    view = SystemView.current()
+    entry = SystemView.entry(view, SystemView.default_profile_id(view))
+
     conn
     |> put_status(:bad_request)
     |> json(%{
       error: "Chain parameter required",
       usage: "/api/metrics/{chain_name}",
-      available_chains: available_chain_aliases(ConfigStore.default_system_profile_id())
+      available_chains: available_chain_aliases(entry)
     })
   end
 
   defp collect_chain_metrics(
          %{chain_id: chain_id, providers: provider_configs} = chain_config,
-         profile
+         entry
        ) do
+    profile = entry.meta.profile_id
     # Get performance data from BenchmarkStore
     chain_stats = BenchmarkStore.get_chain_wide_stats(profile, chain_id)
     realtime_stats = BenchmarkStore.get_realtime_stats(profile, chain_id)
@@ -64,7 +70,10 @@ defmodule LassoWeb.MetricsController do
     {p50, p95} = MetricsHelpers.get_windowed_percentiles_from_ets(profile, chain_id)
 
     connections =
-      ProviderConnection.fetch_connections(profile) |> Enum.filter(&(&1.chain_id == chain_id))
+      ProviderConnection.fetch_connections(%{
+        entry
+        | providers: Map.take(entry.providers, [chain_id])
+      })
 
     chain_performance = %{
       total_calls: total_calls,
@@ -235,9 +244,8 @@ defmodule LassoWeb.MetricsController do
     end
   end
 
-  defp available_chain_aliases(profile) do
-    profile
-    |> SystemView.chains()
+  defp available_chain_aliases(entry) do
+    entry.chains
     |> Enum.map(fn {chain_id, chain} ->
       ChainAlias.canonical_slug(chain_id, chain.url_aliases)
     end)

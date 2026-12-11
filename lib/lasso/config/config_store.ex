@@ -18,7 +18,7 @@ defmodule Lasso.Config.ConfigStore do
 
   @type profile_id :: String.t()
   @type scope :: ProfileMeta.scope()
-  @type profile_admission :: {pos_integer(), scope()}
+  @type profile_admission :: {profile_id(), scope()}
   @type profile_meta :: ProfileMeta.t()
 
   ## Public API - Profile Operations
@@ -93,11 +93,19 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec resolve(scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
   def resolve(scope, slug) when (scope == :system or is_binary(scope)) and is_binary(slug) do
-    case fetch_config({:resolve, scope, slug}) do
-      {:ok, profile_id} -> {:ok, profile_id}
-      _ -> {:error, :not_found}
+    resolve(:persistent_term.get(@persistent_term_key, nil), scope, slug)
+  end
+
+  @doc false
+  @spec resolve(map() | nil, scope(), String.t()) :: {:ok, profile_id()} | {:error, :not_found}
+  def resolve(%{publication: publication}, scope, slug) do
+    case Tables.lookup(publication, :config, {:resolve, scope, slug}, nil) do
+      nil -> {:error, :not_found}
+      id -> {:ok, id}
     end
   end
+
+  def resolve(nil, _scope, _slug), do: {:error, :not_found}
 
   @doc """
   Resolves a slug for an OSS request. The optional first argument is retained
@@ -162,16 +170,6 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   def get_profile(nil, _profile_id, _scope), do: {:error, :not_found}
-
-  @doc "Validates a prior admission against the snapshot used to route the request."
-  @spec admitted_profile?(map() | nil, profile_id(), profile_admission() | nil) :: boolean()
-  def admitted_profile?(_snapshot, _profile_id, nil), do: true
-
-  def admitted_profile?(%{publication: publication}, _profile_id, {publication, _scope}),
-    do: true
-
-  def admitted_profile?(snapshot, profile_id, {_publication, scope}),
-    do: match?({:ok, _}, get_profile(snapshot, profile_id, scope))
 
   @doc """
   Gets chain configuration for a specific `profile_id` and chain.

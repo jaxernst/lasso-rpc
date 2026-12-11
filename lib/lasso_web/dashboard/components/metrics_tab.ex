@@ -4,28 +4,12 @@ defmodule LassoWeb.Dashboard.Components.MetricsTab do
   """
   use LassoWeb, :live_component
 
-  alias Lasso.Fleet.SystemView
   alias LassoWeb.Components.DetailPanelComponents
   alias LassoWeb.Dashboard.{Formatting, Status}
 
   @impl true
   def update(assigns, socket) do
-    chain_changed =
-      socket.assigns[:metrics_selected_chain] != assigns.metrics_selected_chain or
-        socket.assigns[:selected_profile] != assigns.selected_profile
-
-    chain_config =
-      if chain_changed and not is_nil(assigns.metrics_selected_chain) do
-        case SystemView.chain(
-               assigns.selected_profile,
-               assigns.metrics_selected_chain
-             ) do
-          {:ok, config} -> config
-          {:error, _} -> %{chain_id: "Unknown"}
-        end
-      else
-        socket.assigns[:chain_config] || %{chain_id: "Unknown"}
-      end
+    chain_config = assigns.chain_config || %{chain_id: "Unknown"}
 
     cluster_node_ids = assigns[:cluster_node_ids] || []
     metrics_node_ids = extract_available_node_ids(assigns.provider_metrics)

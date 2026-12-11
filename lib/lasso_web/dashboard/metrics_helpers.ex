@@ -16,7 +16,6 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Config.ProfileValidator
-  alias Lasso.Fleet.SystemView
   alias LassoWeb.Dashboard.{Constants, Helpers, MetricsStore}
   alias LassoWeb.Dashboard.Metrics.Calculations
 
@@ -236,7 +235,7 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
     metrics =
       if chain do
-        calculate_provider_metrics(profile, chain, provider_id, assigns.routing_events)
+        provider_metrics(profile, chain, provider_id, assigns.routing_events)
       else
         empty_provider_metrics()
       end
@@ -258,17 +257,10 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
       end
 
     if chain do
-      calculate_provider_metrics(profile, chain, provider_id, routing_events)
+      provider_metrics(profile, chain, provider_id, routing_events)
     else
       empty_provider_metrics()
     end
-  end
-
-  # Private: Calculate provider metrics (shared logic)
-  defp calculate_provider_metrics(profile, chain, provider_id, routing_events) do
-    if SystemView.active?(profile),
-      do: provider_metrics(profile, chain, provider_id, routing_events),
-      else: empty_provider_metrics()
   end
 
   defp provider_metrics(profile, chain, provider_id, routing_events) do
@@ -332,12 +324,6 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   @doc "Get chain performance metrics (non-socket version)"
   def get_chain_performance_metrics(assigns, chain_name) do
-    if SystemView.active?(assigns.selected_profile),
-      do: chain_performance_metrics(assigns, chain_name),
-      else: %{}
-  end
-
-  defp chain_performance_metrics(assigns, chain_name) do
     profile = assigns.selected_profile
 
     # Chain-specific routing events (from 100-item buffer - used for "live feel" metrics)
@@ -583,51 +569,49 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
     |> Enum.filter(fn event -> (event[:ts_ms] || 0) >= one_minute_ago end)
   end
 
-  @spec fetch_cluster_metrics(profile :: String.t(), chain_id :: pos_integer()) :: %{
+  @spec fetch_cluster_metrics(
+          profile :: String.t(),
+          chain_id :: pos_integer(),
+          Lasso.Config.ChainConfig.t() | nil
+        ) :: %{
           provider_metrics: list(),
           method_metrics: list(),
           coverage: map(),
           stale: boolean(),
           cache_warming: boolean()
         }
-  def fetch_cluster_metrics(profile, chain_id) do
-    case SystemView.chain(profile, chain_id) do
-      {:ok, %{providers: provider_configs}} ->
-        %{data: provider_leaderboard, coverage: coverage, stale: stale} =
-          MetricsStore.get_provider_leaderboard(profile, chain_id)
+  def fetch_cluster_metrics(profile, chain_id, %{providers: provider_configs}) do
+    %{data: provider_leaderboard, coverage: coverage, stale: stale} =
+      MetricsStore.get_provider_leaderboard(profile, chain_id)
 
-        bulk_result = MetricsStore.get_bulk_method_performance(profile, chain_id)
-        bulk_data = bulk_result.data
+    bulk_result = MetricsStore.get_bulk_method_performance(profile, chain_id)
+    bulk_data = bulk_result.data
 
-        provider_ids = Enum.map(provider_configs, & &1.id)
+    provider_ids = Enum.map(provider_configs, & &1.id)
 
-        cache_warming =
-          provider_ids != [] and bulk_data == [] and bulk_result[:loading] == true
+    cache_warming =
+      provider_ids != [] and bulk_data == [] and bulk_result[:loading] == true
 
-        provider_metrics =
-          build_provider_metrics_from_bulk(
-            provider_ids,
-            provider_configs,
-            provider_leaderboard,
-            bulk_data
-          )
+    provider_metrics =
+      build_provider_metrics_from_bulk(
+        provider_ids,
+        provider_configs,
+        provider_leaderboard,
+        bulk_data
+      )
 
-        method_metrics = build_method_metrics_from_bulk(provider_configs, bulk_data)
+    method_metrics = build_method_metrics_from_bulk(provider_configs, bulk_data)
 
-        %{
-          provider_metrics: provider_metrics,
-          method_metrics: method_metrics,
-          coverage: coverage,
-          stale: stale,
-          cache_warming: cache_warming
-        }
-
-      {:error, :not_found} ->
-        empty_cluster_metrics()
-    end
+    %{
+      provider_metrics: provider_metrics,
+      method_metrics: method_metrics,
+      coverage: coverage,
+      stale: stale,
+      cache_warming: cache_warming
+    }
   end
 
-  defp empty_cluster_metrics do
+  def fetch_cluster_metrics(_profile, _chain_id, nil) do
     %{
       provider_metrics: [],
       method_metrics: [],

@@ -9,19 +9,12 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
 
   # Configuration: maximum blocks a provider can lag behind before showing as "syncing"
   # Read from application config at runtime
-  def lag_threshold_blocks(profile_id, chain_id) do
-    with profile when is_binary(profile) <- profile_id,
-         chain when is_integer(chain) and chain > 0 <- chain_id,
-         {:ok, config} <- SystemView.chain(profile, chain),
-         threshold when is_integer(threshold) and threshold >= 0 <-
-           config.monitoring.lag_alert_threshold_blocks do
-      threshold
-    else
-      _other ->
-        Application.get_env(:lasso, :dashboard_status, [])
-        |> Keyword.get(:lag_threshold_blocks, 10)
-    end
-  end
+  def lag_threshold_blocks(%{monitoring: %{lag_alert_threshold_blocks: threshold}})
+      when is_integer(threshold) and threshold >= 0,
+      do: threshold
+
+  def lag_threshold_blocks(_),
+    do: Keyword.get(Application.get_env(:lasso, :dashboard_status, []), :lag_threshold_blocks, 10)
 
   @doc """
   Determine the comprehensive status of a provider based on multiple factors:
@@ -200,32 +193,30 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
 
   def check_block_lag(chain_id, provider_id, profile_id)
       when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) do
-    threshold = lag_threshold_blocks(profile_id, chain_id)
+    entry = SystemView.entry(SystemView.current(), profile_id)
+    threshold = lag_threshold_blocks(entry.chains[chain_id])
 
-    cond do
-      not profile_instance?(profile_id, chain_id, provider_id) ->
+    case Enum.find(Map.get(entry.providers, chain_id, []), &(&1.instance_id == provider_id)) do
+      nil ->
         :unavailable
 
-      threshold == 0 ->
+      _ when threshold == 0 ->
         :synced
 
-      true ->
-        classify_head_lag(chain_id, provider_id, profile_id, threshold)
+      _ ->
+        classify_head_lag(
+          chain_id,
+          provider_id,
+          SystemView.head_snapshot(entry, chain_id),
+          threshold
+        )
     end
   end
 
   def check_block_lag(_chain, _provider_id, _profile_id), do: :unavailable
 
-  defp profile_instance?(profile_id, chain_id, instance_id) when is_binary(profile_id) do
-    profile_id
-    |> SystemView.providers(chain_id)
-    |> Enum.any?(&(&1.instance_id == instance_id))
-  end
-
-  defp profile_instance?(_profile_id, _chain_id, _instance_id), do: false
-
-  defp classify_head_lag(chain_id, instance_id, profile_id, threshold) do
-    assessments = transport_assessments(chain_id, instance_id, profile_id, threshold)
+  defp classify_head_lag(chain_id, instance_id, snapshot, threshold) do
+    assessments = transport_assessments(chain_id, instance_id, snapshot, threshold)
     assessed = Enum.reject(assessments, &(&1.status == :unknown))
 
     cond do
@@ -243,28 +234,19 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
     end
   end
 
-  defp transport_assessments(chain_id, instance_id, profile_id, threshold)
-       when is_binary(profile_id) do
-    case SystemView.head_snapshot(profile_id, chain_id) do
-      {:ok, snapshot} ->
-        chain_id
-        |> Registry.get_observations(instance_id)
-        |> Enum.map(fn observation ->
-          Observation.assess_transport(
-            chain_id,
-            instance_id,
-            observation.transport,
-            snapshot,
-            threshold
-          )
-        end)
+  defp transport_assessments(_chain_id, _instance_id, nil, _threshold), do: []
 
-      _unavailable ->
-        []
+  defp transport_assessments(chain_id, instance_id, snapshot, threshold) do
+    for observation <- Registry.get_observations(chain_id, instance_id) do
+      Observation.assess_transport(
+        chain_id,
+        instance_id,
+        observation.transport,
+        snapshot,
+        threshold
+      )
     end
   end
-
-  defp transport_assessments(_chain_id, _instance_id, _profile_id, _threshold), do: []
 
   @doc """
   Blocks behind the profile's qualified head, from the provider's best assessable
@@ -272,16 +254,10 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
   lag and the lagging status always agree. Returns nil when no transport can be
   compared with a qualified profile reference.
   """
-  def blocks_behind(chain_id, instance_id, profile_id)
-      when is_integer(chain_id) and chain_id > 0 and is_binary(instance_id) do
+  def blocks_behind(chain_id, instance_id, snapshot, threshold) do
     lags =
       for %{lag: lag} when is_integer(lag) <-
-            transport_assessments(
-              chain_id,
-              instance_id,
-              profile_id,
-              lag_threshold_blocks(profile_id, chain_id)
-            ),
+            transport_assessments(chain_id, instance_id, snapshot, threshold),
           do: lag
 
     if lags != [], do: max(0, -Enum.max(lags))

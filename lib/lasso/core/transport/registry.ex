@@ -1023,7 +1023,14 @@ defmodule Lasso.RPC.TransportRegistry do
     {:via, Registry, {Lasso.Registry, {:transport_registry, profile, chain_id}}}
   end
 
-  defp canonical_profile(profile), do: Lasso.Config.ProfileValidator.resolve_alias(profile)
+  defp canonical_profile(profile) do
+    slug = Lasso.Config.ProfileValidator.resolve_alias(profile)
+
+    case ConfigStore.resolve(:system, slug) do
+      {:ok, id} -> id
+      {:error, :not_found} -> slug
+    end
+  end
 
   defp resolve_chain_id(profile, chain_identifier, chain_config) do
     case Map.get(chain_config, :chain_id) do

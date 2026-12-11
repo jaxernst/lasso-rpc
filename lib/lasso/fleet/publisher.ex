@@ -443,7 +443,7 @@ defmodule Lasso.Fleet.Publisher do
       fleet: fleet,
       source_revisions: revisions,
       config_rows: config,
-      system_view: Lasso.Fleet.SystemView.build(config, rows),
+      system_view: Lasso.Fleet.SystemView.build(config, rows, plans, generation),
       generation: generation,
       routing_plans: plans,
       request_budgets: budgets,

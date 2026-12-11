@@ -30,6 +30,7 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
 
   alias Lasso.Config.{ConfigStore, ProfileValidator}
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Providers.Catalog
   alias LassoWeb.RPC.Helpers
 
   @default_profile ProfileValidator.default_profile()
@@ -39,15 +40,15 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
   def call(conn, _opts) do
     slug = Map.get(conn.path_params, "profile", @default_profile)
 
-    with {:ok, profile_id} <- effective_profile(conn, slug),
-         {:ok, meta} <- ConfigStore.get_profile(profile_id),
-         {:ok, display} <- profile_display(conn, meta) do
-      conn
-      |> put_resp_header("x-lasso-profile", display)
-      |> assign(:profile_slug, display)
-      |> assign(:profile_id, profile_id)
-      |> assign(:profile, meta)
-    else
+    case effective_profile(conn, Catalog.snapshot(), slug) do
+      {:ok, meta, display} ->
+        conn
+        |> put_resp_header("x-lasso-profile", display)
+        |> assign(:profile_slug, display)
+        |> assign(:profile_id, meta.profile_id)
+        |> assign(:profile, meta)
+        |> assign(:profile_admission, {meta.profile_id, meta.scope})
+
       {:error, :not_found} ->
         return_error(conn, :profile_not_found, "Profile '#{slug}' not found")
 
@@ -56,16 +57,21 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
     end
   end
 
-  defp effective_profile(%Plug.Conn{private: %{lasso_effective_profile: profile}}, _slug),
-    do: {:ok, profile}
+  defp effective_profile(
+         %Plug.Conn{private: %{lasso_effective_profile: profile}},
+         snapshot,
+         _slug
+       ) do
+    with {:ok, meta} <- ConfigStore.get_profile(snapshot, profile, nil), do: {:ok, meta, profile}
+  end
 
-  defp effective_profile(_conn, slug), do: ProfileValidator.validate(slug)
-
-  defp profile_display(%Plug.Conn{private: %{lasso_effective_profile: profile}}, _meta),
-    do: {:ok, profile}
-
-  defp profile_display(_conn, %{scope: :system, slug: slug}), do: {:ok, slug}
-  defp profile_display(_conn, _meta), do: {:error, :not_found}
+  defp effective_profile(_conn, snapshot, slug) do
+    with {:ok, canonical} <- ProfileValidator.validate_format(slug),
+         {:ok, id} <- ConfigStore.resolve(snapshot, :system, canonical),
+         {:ok, meta} <- ConfigStore.get_profile(snapshot, id, :system) do
+      {:ok, meta, meta.slug}
+    end
+  end
 
   defp return_error(conn, error_type, message) do
     {http_status, jsonrpc_code} = error_codes(error_type)

@@ -6,8 +6,10 @@ defmodule Lasso.Fleet.Source do
   from 1 to 128 bytes. Hosts resolve a slug in the scope they authorize with
   `Lasso.Config.ConfigStore.resolve/2` before routing by profile ID.
 
-  Changing the scope of a published ID returns `:profile_scope_changed`;
-  withdraw the old document or use a new ID when changing scopes.
+  Hosts must never reuse a profile ID across scopes, even after withdrawal.
+  Use a new ID when changing scopes. Changing the scope of a live ID returns
+  `:profile_scope_changed`. If a host reuses a retired ID under another scope,
+  requests admitted under the former scope fail closed.
   Validation errors leave the revision available for a corrected snapshot.
 
   Revisions are strictly increasing per source under Erlang term ordering.

@@ -3,8 +3,8 @@ defmodule Lasso.Fleet.SystemView do
 
   alias Lasso.Providers.Catalog
 
-  @spec build(map(), map()) :: map()
-  def build(config, catalog) do
+  @spec build(map(), map(), map(), non_neg_integer()) :: map()
+  def build(config, catalog, plans, generation) do
     Map.new(
       for {{:profile, id, :meta}, %{scope: :system} = meta} <- config do
         chains = Map.fetch!(config, {:profile, id, :chains})
@@ -19,7 +19,13 @@ defmodule Lasso.Fleet.SystemView do
             {chain_id, entries}
           end)
 
-        {id, %{meta: meta, chains: chains, providers: providers}}
+        heads =
+          Map.new(chains, fn {chain_id, _} ->
+            {chain_id, Map.fetch!(plans, {id, chain_id}).head_scope}
+          end)
+
+        {id,
+         %{meta: meta, chains: chains, providers: providers, heads: heads, generation: generation}}
       end
     )
   end
@@ -41,47 +47,29 @@ defmodule Lasso.Fleet.SystemView do
       List.first(profile_ids(view))
   end
 
-  @spec metadata(String.t() | nil) :: Lasso.Config.ProfileMeta.t() | nil
-  def metadata(profile), do: get_in(current(), [profile, :meta])
+  @spec entry(map(), String.t() | nil) :: map()
+  def entry(view, id), do: view[id] || %{meta: nil, chains: %{}, providers: %{}, heads: %{}}
 
-  @spec active?(String.t() | nil) :: boolean()
-  def active?(profile), do: Map.has_key?(current(), profile)
-
-  @spec chains(String.t() | nil) :: map()
-  def chains(profile), do: get_in(current(), [profile, :chains]) || %{}
-
-  @spec chain(String.t() | nil, pos_integer() | String.t()) ::
-          {:ok, Lasso.Config.ChainConfig.t()} | {:error, :not_found}
-  def chain(profile, chain) do
-    chains = chains(profile)
-
-    with {:ok, id} <- Lasso.Config.ConfigStore.resolve_chain_identifier(chains, chain),
-         %{} = config <- chains[id] do
-      {:ok, config}
-    else
-      _ -> {:error, :not_found}
+  @spec chain(map(), pos_integer() | String.t()) :: Lasso.Config.ChainConfig.t() | nil
+  def chain(%{chains: chains}, chain) do
+    case Lasso.Config.ConfigStore.resolve_chain_identifier(chains, chain) do
+      {:ok, id} -> chains[id]
+      :not_found -> nil
     end
   end
 
-  @spec providers(String.t() | nil) :: map()
-  def providers(profile), do: get_in(current(), [profile, :providers]) || %{}
-
-  @spec providers(String.t() | nil, pos_integer()) :: [map()]
-  def providers(profile, chain_id), do: get_in(current(), [profile, :providers, chain_id]) || []
-
-  @spec head_snapshot(String.t(), pos_integer()) ::
-          {:ok, Lasso.Observations.HeadSnapshot.t()} | {:error, :not_found}
-  def head_snapshot(profile, chain_id) do
-    with %{system_view: view, generation: generation} = snapshot <- Catalog.snapshot(),
-         true <- Map.has_key?(view, profile),
-         {:ok, plan} <- Catalog.get_routing_plan(snapshot, profile, chain_id) do
-      Lasso.BlockSync.Registry.get_head_snapshot(
-        plan.head_scope,
-        generation,
-        System.system_time(:millisecond)
-      )
+  @spec head_snapshot(map(), pos_integer()) :: Lasso.Observations.HeadSnapshot.t() | nil
+  def head_snapshot(entry, chain_id) do
+    with %{heads: %{^chain_id => scope}, generation: generation} <- entry,
+         {:ok, snapshot} <-
+           Lasso.BlockSync.Registry.get_head_snapshot(
+             scope,
+             generation,
+             System.system_time(:millisecond)
+           ) do
+      snapshot
     else
-      _ -> {:error, :not_found}
+      _ -> nil
     end
   end
 end

@@ -421,6 +421,18 @@ defmodule LassoWeb.RPCController do
 
   defp local_chain_id_result(request_id, chain_id, conn, opts \\ [])
        when is_integer(chain_id) and chain_id > 0 do
+    profile = routing_profile(conn)
+
+    case Lasso.RPC.Selection.capture(profile, chain_id, conn.assigns[:profile_admission]) do
+      {:unavailable, %{catalog_status: :profile_not_found}} ->
+        {:error, ProfileValidator.unknown_profile(profile)}
+
+      _ ->
+        local_chain_id_success(request_id, chain_id, conn, opts)
+    end
+  end
+
+  defp local_chain_id_success(request_id, chain_id, conn, opts) do
     raw_bytes =
       Jason.encode!(%{
         "jsonrpc" => "2.0",

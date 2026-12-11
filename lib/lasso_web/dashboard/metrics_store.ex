@@ -338,9 +338,10 @@ defmodule LassoWeb.Dashboard.MetricsStore do
              :get_rpc_method_performance_with_percentiles,
              :get_all_method_performance
            ] do
-    publication = Lasso.Providers.Catalog.publication()
+    snapshot = Lasso.Providers.Catalog.snapshot() || %{}
+    publication = snapshot[:publication]
 
-    with true <- SystemView.active?(profile),
+    with %{meta: %{}} <- SystemView.entry(snapshot[:system_view] || %{}, profile),
          data = apply(BenchmarkStore, function, args),
          ^publication <- Lasso.Providers.Catalog.publication() do
       data

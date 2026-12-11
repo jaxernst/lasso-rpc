@@ -45,22 +45,27 @@ defmodule LassoWeb.DashboardLiveTest do
       assert %{"chains" => [%{"chain_id" => "31337"}]} = json_response(chains, 200)
       assert get(build_conn(), "/api/metrics/31337").status == 200
 
+      renamed = %{system | name: "Renamed dashboard"}
+      assert :ok = Source.push({source, 2, [renamed]})
+      Eventually.assert_eventually(fn -> has_element?(view, "h3", renamed.name) end)
+      refute render(view) =~ system.name
+
       private = %{system | scope: "host", name: "Private dashboard"}
-      assert {:error, :profile_scope_changed} = Source.push({source, 2, [private]})
-      assert render(view) =~ "System dashboard"
+      assert {:error, :profile_scope_changed} = Source.push({source, 3, [private]})
+      assert render(view) =~ renamed.name
       refute render(view) =~ "Private dashboard"
 
-      assert :ok = Source.push({source, 2, []})
+      assert :ok = Source.push({source, 3, []})
       Eventually.assert_eventually(fn -> has_element?(view, "#dashboard-empty") end)
       refute render(view) =~ "System dashboard"
 
-      assert :ok = Source.push({source, 3, [private]})
+      assert :ok = Source.push({source, 4, [private]})
       assert render_click(view, "refresh_connections") =~ "No system profiles"
       refute render(view) =~ "Private dashboard"
       assert {:error, :not_found} = EventStream.ensure_started(system.profile_id)
 
-      assert :ok = Source.push({source, 4, []})
-      assert :ok = Source.push({source, 5, [system]})
+      assert :ok = Source.push({source, 5, []})
+      assert :ok = Source.push({source, 6, [system]})
       Eventually.assert_eventually(fn -> render(view) =~ "System dashboard" end)
       refute has_element?(view, "#dashboard-empty")
     after
@@ -146,7 +151,11 @@ defmodule LassoWeb.DashboardLiveTest do
       block_cache_updates: []
     }
 
-    send(view.pid, {:dashboard_batch, Map.put(batch, :profile, "public")})
+    send(
+      view.pid,
+      {:dashboard_batch,
+       Map.merge(batch, %{profile: "public", generation: ConfigStore.route_generation()})}
+    )
 
     render(view)
 
@@ -212,6 +221,7 @@ defmodule LassoWeb.DashboardLiveTest do
   defp dashboard_batch(block_states) do
     %{
       profile: "public",
+      generation: ConfigStore.route_generation(),
       health: %{},
       circuit_states: %{},
       block_states: block_states,

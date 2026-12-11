@@ -394,12 +394,15 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
      Keyword.get(opts, :bounded_delivery?, false), Keyword.get(opts, :profile_admission)}
   end
 
-  defp authorize_profile(_profile, nil), do: :ok
-
   defp authorize_profile(profile, admission) do
-    if ConfigStore.admitted_profile?(Lasso.Providers.Catalog.snapshot(), profile, admission),
-      do: :ok,
-      else: {:error, Lasso.Config.ProfileValidator.unknown_profile(profile)}
+    snapshot = Lasso.Providers.Catalog.snapshot()
+
+    with {^profile, scope} <- admission || {profile, nil},
+         {:ok, _} <- ConfigStore.get_profile(snapshot, profile, scope) do
+      :ok
+    else
+      _ -> {:error, Lasso.Config.ProfileValidator.unknown_profile(profile)}
+    end
   end
 
   defp unsubscribe_checked_message(subscription_id, opts) do

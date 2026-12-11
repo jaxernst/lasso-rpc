@@ -714,32 +714,52 @@ defmodule Lasso.RPC.Selection do
   @spec capture(String.t(), pos_integer(), ConfigStore.profile_admission() | nil) :: tuple()
   def capture(profile, chain_id, admission) do
     snapshot = Catalog.snapshot()
+    capture_plan(snapshot, profile, chain_id, admission || current_admission(snapshot, profile))
+  end
 
-    if ConfigStore.admitted_profile?(snapshot, profile, admission) do
-      capture_plan(snapshot, profile, chain_id)
-    else
-      selection_unavailable(snapshot, :profile_not_found)
+  defp current_admission(snapshot, profile) do
+    case ConfigStore.get_profile(snapshot, profile, nil) do
+      {:ok, %{scope: scope}} -> {profile, scope}
+      {:error, :not_found} -> :unknown
     end
   end
 
   defp capture_plan(
          %{generation: generation, publication: publication} = snapshot,
          profile,
-         chain_id
+         chain_id,
+         admission
        ) do
     case Catalog.get_routing_plan(snapshot, profile, chain_id) do
-      {:ok, %RoutingPlan{generation: ^generation} = plan} ->
+      {:ok, %RoutingPlan{generation: ^generation, scope: scope} = plan}
+      when admission == {profile, scope} ->
         {:ok, %{generation: generation, publication: publication}, plan}
+
+      {:ok, %RoutingPlan{generation: ^generation}} ->
+        selection_unavailable(snapshot, :profile_not_found)
 
       {:ok, _} ->
         selection_unavailable(snapshot, :plan_generation_mismatch)
 
-      _ ->
-        selection_unavailable(snapshot, :plan_unavailable)
+      {:error, :not_found} ->
+        case admission do
+          {^profile, scope} ->
+            case ConfigStore.get_profile(snapshot, profile, scope) do
+              {:ok, _} -> selection_unavailable(snapshot, :plan_unavailable)
+              {:error, :not_found} -> selection_unavailable(snapshot, :profile_not_found)
+            end
+
+          :unknown ->
+            selection_unavailable(snapshot, :plan_unavailable)
+        end
     end
   end
 
-  defp capture_plan(nil, _profile, _chain_id), do: selection_unavailable(nil, :unavailable)
+  defp capture_plan(nil, _profile, _chain_id, {_, _}),
+    do: selection_unavailable(nil, :profile_not_found)
+
+  defp capture_plan(nil, _profile, _chain_id, :unknown),
+    do: selection_unavailable(nil, :unavailable)
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()

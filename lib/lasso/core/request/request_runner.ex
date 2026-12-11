@@ -83,8 +83,15 @@ defmodule Lasso.RPC.RequestRunner do
     }
 
     case Shell.recover_missing(routes, state.walk) do
-      {:ok, walk} -> candidate(skipped(%{state | walk: walk}), id, binding)
-      {:unavailable, walk} -> refuse(%{state | walk: walk}, id, binding, :no_candidate)
+      {:ok, walk} ->
+        candidate(skipped(%{state | walk: walk}), id, binding)
+
+      {:refused, refusal, walk} ->
+        walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
+        Shell.finish({:capture_refused, refusal}, walk)
+
+      {:unavailable, walk} ->
+        refuse(%{state | walk: walk}, id, binding, :no_candidate)
     end
   end
 
@@ -162,8 +169,12 @@ defmodule Lasso.RPC.RequestRunner do
 
       {nil, {:capture_refused, refusal}, ctx, _held} ->
         case Shell.caller_and_deadline(ctx, walk.guard) do
-          :ok -> Shell.finish({:capture_refused, refusal}, %{walk | ctx: ctx})
-          closed -> refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, closed})
+          :ok ->
+            {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
+            Shell.finish({:capture_refused, refusal}, walk)
+
+          closed ->
+            refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, closed})
         end
 
       {nil, {:capture_closed, reason}, ctx, _held} ->

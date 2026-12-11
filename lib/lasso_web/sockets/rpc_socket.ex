@@ -500,7 +500,7 @@ defmodule LassoWeb.RPCSocket do
 
     case ConfigStore.get_profile(snapshot, profile, scope) do
       {:ok, meta} ->
-        run.({profile, strategy, actor, {snapshot.publication, meta.scope}})
+        run.({profile, strategy, actor, {profile, meta.scope}})
 
       {:error, :not_found} ->
         ByteBudget.release(reservation)
