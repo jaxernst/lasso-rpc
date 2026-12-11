@@ -18,8 +18,13 @@ docker run --rm caddy:2.10 caddy hash-password --plaintext "$basic_password" > "
 sed -e 's/rpc.example.com/localhost:4080/' \
   -e "s/127.0.0.1:4000/127.0.0.1:$upstream_port/" \
   deployment/proxy/Caddyfile > "$scratch/Caddyfile"
-sed "s/127.0.0.1:4000/127.0.0.1:$upstream_port/" \
+# nginx shares the runner's host network, where another service may already hold
+# port 443 on a different address; a wildcard bind then fails, so bind loopback.
+sed -e "s/127.0.0.1:4000/127.0.0.1:$upstream_port/" \
+  -e 's/listen 80;/listen 127.0.0.1:80;/' \
+  -e 's/listen 443 ssl;/listen 127.0.0.1:443 ssl;/' \
   deployment/proxy/nginx.conf > "$scratch/nginx.conf"
+grep -q 'listen 127.0.0.1:443 ssl;' "$scratch/nginx.conf"
 
 docker run --rm --network host \
   --env LASSO_BASIC_AUTH_HASH="$(cat "$scratch/hash")" \
