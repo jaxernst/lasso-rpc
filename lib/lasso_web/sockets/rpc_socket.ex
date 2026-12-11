@@ -411,7 +411,20 @@ defmodule LassoWeb.RPCSocket do
       {:reply, :ok, error_frame(error, nil), state}
     else
       items = Enum.with_index(requests, &batch_item(&1, &2, state, started))
-      pending = Enum.map(items, &Map.take(&1, [:index, :op_id, :method, :respond?, :request_id]))
+
+      pending =
+        Enum.map(
+          items,
+          &Map.take(&1, [
+            :index,
+            :op_id,
+            :method,
+            :respond?,
+            :request_id,
+            :notification_settlement
+          ])
+        )
+
       start_forwarded_item(state, {:batch, items}, %{pending: pending}, reservation)
     end
   end
@@ -436,6 +449,11 @@ defmodule LassoWeb.RPCSocket do
         {:invalid, error, id} ->
           {id, not RequestValidator.notification?(request), %{result: {:error, error}}}
       end
+
+    result =
+      if not respond? and RequestOutcome.configured?(),
+        do: Map.put(result, :notification_settlement, :atomics.new(1, [])),
+        else: result
 
     Map.merge(result, %{
       index: index,
@@ -771,7 +789,7 @@ defmodule LassoWeb.RPCSocket do
     do: Enum.each(items, &publish_pending(&1, state, ending, error, attempts))
 
   defp publish_pending(item, state, ending, error, attempts) do
-    if RequestOutcome.configured?() do
+    if RequestOutcome.configured?() and ItemOwner.claim_outcome(item) do
       RequestOutcome.publish(
         RequestOutcome.local(ending, error, %{
           op_id: item[:op_id],

@@ -142,6 +142,73 @@ defmodule Lasso.Harness.WebSocketBatchTest do
     end
   end
 
+  test "a completed batch notification stays billable when a later item loses its caller" do
+    fleet = Fleet.start!(self(), "ws-batch-notification")
+    tenant = Tenant.open!([fleet])
+    owner = self()
+    hold = make_ref()
+    previous = Application.fetch_env(:lasso, :outcome_callback)
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
+
+    on_exit(fn ->
+      case previous do
+        {:ok, callback} -> Application.put_env(:lasso, :outcome_callback, callback)
+        :error -> Application.delete_env(:lasso, :outcome_callback)
+      end
+    end)
+
+    wire =
+      tenant.rpc_url
+      |> String.replace_prefix("http:", "ws:")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    ref = wire.reference
+    Fleet.script(fleet, "eth_getBalance", [], {:answer, "0x1234"})
+    Fleet.script(fleet, "eth_gasPrice", [{:hold, hold}], {:answer, "0x1"})
+
+    try do
+      Client.cast(
+        wire.pid,
+        {:send,
+         [
+           %{jsonrpc: "2.0", method: "eth_getBalance", params: ["0x1", "latest"]},
+           %{jsonrpc: "2.0", method: "eth_gasPrice", id: 2}
+         ]}
+      )
+
+      assert_receive {:fleet, _, %{action: {:hold, ^hold}}}, 2_000
+
+      assert_receive {:outcome,
+                      %{
+                        method: "eth_getBalance",
+                        batch_position: 0,
+                        ending: :upstream_success,
+                        attempts: 1,
+                        billable?: true
+                      }}
+
+      Rpc.close!(wire)
+
+      assert_receive {:outcome,
+                      %{
+                        batch_position: 1,
+                        ending: :caller_gone,
+                        attempts: nil,
+                        billable?: false
+                      }},
+                     2_000
+
+      refute_receive {:outcome, %{batch_position: 0}}
+      refute_received {:rpc_frame, ^ref, {:text, _}}
+    after
+      Fleet.release(fleet, hold, {:answer, "0x1"})
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
   test "a batch refused before owner startup reports capacity with zero attempts" do
     fleet = Fleet.start!(self(), "ws-batch-refused")
     tenant = Tenant.open!([fleet])

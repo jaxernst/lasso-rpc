@@ -7,7 +7,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.SubscriptionParams
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestOutcome, RequestPipeline, Response}
   alias Lasso.RPC.Response.Capacity
   alias LassoWeb.RPC.{BatchResult, Helpers}
   alias LassoWeb.RPCController.BatchExecutor
@@ -66,6 +66,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
   defp execute_item({:batch, items}, socket) do
     {ready, pending} = Enum.split_with(items, &Map.has_key?(&1, :result))
+    ready = Enum.map(ready, &{&1, finish_notification(&1, &1.result)})
 
     %{items: results} =
       BatchExecutor.run(pending, &execute_batch_item(&1, socket, &2),
@@ -73,9 +74,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         max_active: 1
       )
 
-    batch_reply(
-      Enum.sort_by(results ++ Enum.map(ready, &{&1, &1.result}), fn {item, _} -> item.index end)
-    )
+    batch_reply(Enum.sort_by(results ++ ready, fn {item, _} -> item.index end))
   end
 
   defp execute_item(work, socket) do
@@ -85,18 +84,42 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
   def deadline(work), do: work.started_at_us + MethodPolicy.timeout_for(work.method) * 1_000
 
-  defp execute_batch_item(%{method: method}, _socket, _scope)
+  defp execute_batch_item(item, socket, scope),
+    do: finish_notification(item, run_batch_item(item, socket, scope))
+
+  defp run_batch_item(%{method: method}, _socket, _scope)
        when method in ["eth_subscribe", "eth_unsubscribe"],
        do: {:error, JError.new(-32_601, "Subscriptions require a unary WebSocket request")}
 
-  defp execute_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
+  defp run_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
     do: Helpers.get_chain_id(work.profile, work.chain_id)
 
-  defp execute_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+  defp run_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+
+  # The notification owner and socket teardown share this claim.
+  def claim_outcome(%{notification_settlement: claim}),
+    do: :atomics.compare_exchange(claim, 1, 0, 1) == :ok
+
+  def claim_outcome(_item), do: true
+
+  defp finish_notification(%{notification_settlement: _} = item, result) do
+    completion = BatchResult.finish(item, result, {:ws, nil, nil})
+    if claim_outcome(item), do: RequestOutcome.publish(completion.outcome)
+
+    Capacity.release(result, :batch_serialized)
+    :ok
+  end
+
+  defp finish_notification(_item, result), do: result
+
+  defp settled?(%{notification_settlement: claim}), do: :atomics.get(claim, 1) == 1
+  defp settled?(_item), do: false
 
   defp batch_reply(results) do
     items =
-      Enum.map(results, fn {item, result} -> BatchResult.finish(item, result, {:ws, nil, nil}) end)
+      for {item, result} <- results, not settled?(item) do
+        BatchResult.finish(item, result, {:ws, nil, nil})
+      end
 
     frames =
       for %{respond?: true, response: response} <- items do
