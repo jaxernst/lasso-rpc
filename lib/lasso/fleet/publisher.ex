@@ -55,12 +55,40 @@ defmodule Lasso.Fleet.Publisher do
 
   @impl true
   def handle_continue(:recover, state) do
-    {:noreply, recover_pending(state)}
+    state = recover_pending(state)
+
+    # The previous Publisher may have exited between preparing or committing the pointer and
+    # updating its projections. Restore those from the committed views without republishing them.
+    if snapshot = Catalog.snapshot(), do: restore_projections(snapshot)
+
+    {:noreply, state}
+  end
+
+  defp restore_projections(snapshot) do
+    AttemptProjection.reconcile_routes(
+      snapshot.generation,
+      Catalog.routing_control_routes(snapshot.table)
+    )
+
+    Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
+    announce_websocket_routes(snapshot.fleet)
+  rescue
+    ArgumentError -> :ok
   end
 
   @impl true
   def handle_call(:rebuild, _from, state) do
-    result = rebuild_current()
+    {fleet, generation} =
+      case Catalog.snapshot() do
+        %{fleet: fleet, generation: generation} ->
+          {fleet, generation}
+
+        nil ->
+          {:ok, fleet} = Lasso.Fleet.build([])
+          {fleet, 0}
+      end
+
+    result = republish(fleet, generation)
     {:reply, result, schedule_recovery(state, result)}
   end
 
@@ -170,12 +198,18 @@ defmodule Lasso.Fleet.Publisher do
     previous = Catalog.snapshot()
     generation = ConfigStore.route_generation() + 1
 
+    with {:ok, retirement, removed} <- publish_views(fleet, generation, revisions, deadline) do
+      {:ok, retirement, previous, removed}
+    end
+  end
+
+  defp publish_views(fleet, generation, revisions, deadline) do
     with {:ok, config} <- prepare_config_view(fleet) do
       case publish_fleet(fleet, config, generation, revisions, deadline) do
-        {:ok, retirement, removed} ->
-          {:ok, retirement, previous, removed}
+        {:ok, _, _} = result ->
+          result
 
-        {:error, _} = error ->
+        error ->
           Tables.release(config)
           error
       end
@@ -306,7 +340,7 @@ defmodule Lasso.Fleet.Publisher do
   defp pending_records, do: MapSet.new(Runtime.pending_cleanups())
 
   defp recover_pending(state) do
-    result = if Catalog.snapshot(), do: rebuild_current(), else: :ok
+    result = recover_workers(Catalog.snapshot())
     pending = pending_records()
     state = settle_waiters(%{state | monitors: monitor_workers(state.monitors)}, pending)
 
@@ -352,31 +386,30 @@ defmodule Lasso.Fleet.Publisher do
 
   defp deadline(timeout), do: System.monotonic_time(:millisecond) + timeout
 
-  defp rebuild_current do
-    previous = Catalog.snapshot()
-    {:ok, empty} = Lasso.Fleet.build([])
-    fleet = if previous, do: Map.get(previous, :fleet, empty), else: empty
-    generation = ConfigStore.route_generation()
+  defp recover_workers(nil), do: :ok
 
-    current = ConfigStore.published_table()
+  defp recover_workers(%{fleet: fleet, generation: generation} = snapshot) do
+    owner = Process.whereis(Tables)
 
-    config =
-      if current && :ets.info(current, :owner) == Process.whereis(Tables),
-        do: {:ok, current},
-        else: prepare_config_view(fleet)
-
-    with {:ok, table} <- config do
-      case publish_fleet(fleet, table, generation, revisions(), nil) do
-        {:ok, retirement, _removed} ->
-          Runtime.runtime_reconcile_status([
-            retirement,
-            Runtime.reconcile(previous, fleet, false)
-          ])
-
-        error ->
-          if table != current, do: Tables.release(table)
-          error
+    if :ets.info(snapshot.table, :owner) == owner and
+         :ets.info(snapshot.config_table, :owner) == owner do
+      with {:ok, _, stopped} <- Reconciler.prepare(fleet),
+           {:ok, _} <- Reconciler.prepare_chains(fleet) do
+        Runtime.runtime_reconcile_status([
+          Reconciler.retire(stopped, snapshot, nil),
+          Runtime.reconcile(snapshot, fleet, false)
+        ])
       end
+    else
+      republish(fleet, generation)
+    end
+  end
+
+  defp republish(fleet, generation) do
+    previous = Catalog.snapshot()
+
+    with {:ok, retirement, _} <- publish_views(fleet, generation, revisions(), nil) do
+      Runtime.runtime_reconcile_status([retirement, Runtime.reconcile(previous, fleet, false)])
     end
   end
 

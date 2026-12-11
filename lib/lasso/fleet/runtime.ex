@@ -436,61 +436,35 @@ defmodule Lasso.Fleet.Runtime do
     end
   end
 
-  defp detach_subscriptions({{profile, chain, provider, instance} = key, _}, deadline) do
-    detach_result =
-      if Catalog.lookup_instance_id(profile, chain, provider) == instance,
-        do: :ok,
-        else: detach(key, deadline)
+  defp detach_subscriptions(
+         {{profile, chain, provider, instance} = attachment, generation},
+         deadline
+       ) do
+    detach? = Catalog.lookup_instance_id(profile, chain, provider) != instance
 
-    with :ok <- detach_result,
-         {:ok, :ok} <-
-           retirement_call(
-             InstanceSubscriptionManager.via(instance),
-             {:await_retirement, key, deadline},
-             deadline,
-             :ok
-           ) do
-      :ok
+    with :ok <- request_detachment(detach?, profile, chain, provider, instance, deadline) do
+      retirement_call(
+        InstanceSubscriptionManager.via(instance),
+        {:await_retirement, attachment, generation, detach?, deadline},
+        deadline
+      )
     end
   end
 
-  defp detach({profile, chain, provider, instance}, deadline) do
-    case GenServer.whereis(UpstreamSubscriptionPool.via(profile, chain)) do
-      nil ->
-        :ok
+  defp request_detachment(false, _, _, _, _, _), do: :ok
 
-      pool ->
-        ref = Process.monitor(pool)
-
-        try do
-          with {:ok, :ok} <-
-                 retirement_call(
-                   pool,
-                   {:retire_attachment, provider, instance, ref, deadline},
-                   deadline,
-                   :ok
-                 ) do
-            receive do
-              {:attachment_detached, ^ref} -> :ok
-              {:DOWN, ^ref, :process, ^pool, _} -> :ok
-            after
-              remaining(deadline) -> {:error, :timeout}
-            end
-          end
-        after
-          send(pool, {:cancel_retirement, ref})
-          Process.demonitor(ref, [:flush])
-        end
-    end
+  defp request_detachment(true, profile, chain, provider, instance, deadline) do
+    retirement_call(
+      UpstreamSubscriptionPool.via(profile, chain),
+      {:retire_attachment, provider, instance},
+      deadline
+    )
   end
 
-  defp retirement_call(server, request, deadline, absent) do
-    case GenServer.call(server, request, remaining(deadline)) do
-      {:error, _} = error -> error
-      result -> {:ok, result}
-    end
+  defp retirement_call(server, request, deadline) do
+    GenServer.call(server, request, remaining(deadline))
   catch
-    :exit, {:noproc, _} -> {:ok, absent}
+    :exit, {:noproc, _} -> :ok
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, reason -> {:error, {:retirement_unavailable, reason}}
   end

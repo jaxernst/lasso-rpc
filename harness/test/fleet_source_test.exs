@@ -545,12 +545,18 @@ defmodule Lasso.Harness.FleetSourceTest do
       withdrawal = Task.async(fn -> Source.push({make_ref(), 1, without_profile(tenant)}) end)
       pid = provider.pid
 
+      assert_receive {:fleet, ^pid, %{action: {:error, -32_000, "backing node not connected"}}},
+                     3_000
+
+      table = Lasso.Providers.Catalog.snapshot().table
+
       assert_receive {:fleet, ^pid, %{action: {:hold, ^token}, connection: socket}}, 8_000
       assert Process.alive?(socket)
       assert Task.yield(withdrawal, 0) == nil
       assert :ok = Fleet.release(provider, token, {:answer, true})
       assert :ok = Task.await(withdrawal)
       assert Process.alive?(socket)
+      assert Lasso.Providers.Catalog.snapshot().table == table
     after
       if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Tenant.close!(tenant)

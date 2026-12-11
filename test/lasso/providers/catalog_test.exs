@@ -5,7 +5,7 @@ defmodule Lasso.Providers.CatalogTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.BoundedIdentifier
+  alias Lasso.RPC.{AttemptProjection, BoundedIdentifier}
 
   @profile_a "catalog_test_a"
   @profile_b "catalog_test_b"
@@ -29,7 +29,7 @@ defmodule Lasso.Providers.CatalogTest do
     })
   end
 
-  test "owner restart rebuilds a dead catalog without a configuration mutation" do
+  test "Publisher restart keeps the intact catalog without a configuration mutation" do
     register_chain(@profile_a, @chain_id, [
       %{
         id: "recovery-provider",
@@ -43,28 +43,22 @@ defmodule Lasso.Providers.CatalogTest do
     before = Catalog.snapshot()
     instance_id = Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider")
     assert is_binary(instance_id)
+    routes = Catalog.routing_control_routes(before.table)
+    :ok = AttemptProjection.prepare_routes(before.generation + 1, routes)
+    refute AttemptProjection.routes_ready?(before.generation, routes)
     owner = Process.whereis(Catalog.Owner)
     :ok = Supervisor.terminate_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
-    {:ok, _restarted} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
+    {:ok, restarted} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
+    :sys.get_state(restarted)
 
-    recovered =
-      Enum.reduce_while(1..100, false, fn _, _ ->
-        snapshot = Catalog.snapshot()
-
-        if snapshot.table != before.table and
-             Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider") == instance_id do
-          {:halt, true}
-        else
-          Process.sleep(10)
-          {:cont, false}
-        end
-      end)
-
-    assert recovered
-    assert Process.whereis(Catalog.Owner) != owner
+    assert restarted != owner
+    assert Catalog.snapshot().table == before.table
+    assert Catalog.snapshot().config_table == before.config_table
+    assert AttemptProjection.routes_ready?(before.generation, routes)
+    assert Catalog.lookup_instance_id(@profile_a, @chain_id, "recovery-provider") == instance_id
   end
 
-  test "failed crash recovery discards the unpublished table and retries" do
+  test "failed storage recovery discards the unpublished table and retries" do
     register_chain(@profile_a, @chain_id, [
       %{id: "retry-provider", name: "Retry", url: "https://retry.example.invalid", priority: 1}
     ])
@@ -73,13 +67,14 @@ defmodule Lasso.Providers.CatalogTest do
     snapshot = Catalog.snapshot()
     original_barrier = Application.get_env(:lasso, :catalog_publication_barrier)
     ref = make_ref()
-    :ok = Supervisor.terminate_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
+    owner = Process.whereis(Catalog.Owner)
+    storage = Process.whereis(Lasso.Fleet.Tables)
     Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
 
     try do
       existing = :ets.all()
-      {:ok, owner} = Supervisor.restart_child(Lasso.Fleet.Publisher.Supervisor, Catalog.Owner)
-      assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate, _}, 1_000
+      :ok = GenServer.stop(storage)
+      assert_receive {:catalog_publication_phase, ^owner, ^ref, :after_catalog_populate, _}, 3_000
 
       [unpublished] =
         Enum.filter(:ets.all(), fn table ->
@@ -112,7 +107,7 @@ defmodule Lasso.Providers.CatalogTest do
         end)
 
       assert recovered
-      assert Catalog.snapshot().config_table == snapshot.config_table
+      assert Catalog.snapshot().config_table != snapshot.config_table
       assert Process.whereis(Catalog.Owner) == owner
     after
       Application.put_env(:lasso, :catalog_publication_barrier, original_barrier)
