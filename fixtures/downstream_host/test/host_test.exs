@@ -115,6 +115,68 @@ defmodule DownstreamHostTest do
     end
   end
 
+  test "an engine supervisor code update preserves the boot clock and tables" do
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    engine = Process.whereis(Lasso.Supervisor)
+    start_time = Application.fetch_env!(:lasso, :start_time)
+    tables = owned_tables(engine)
+    assert Map.has_key?(tables, :lasso_fleet_views)
+
+    # Ensure resetting the millisecond clock would be observable.
+    Process.sleep(2)
+    :ok = :sys.suspend(engine)
+
+    try do
+      assert :ok = :sys.change_code(engine, :supervisor, :previous, [])
+    after
+      :sys.resume(engine)
+    end
+
+    assert Process.whereis(Lasso.Supervisor) == engine
+    assert owned_tables(engine) == tables
+    assert Application.fetch_env!(:lasso, :start_time) == start_time
+    assert_serving(port)
+  end
+
+  @tag capture_log: true
+  test "a host sees unavailable results while its engine is stopped" do
+    engine = Process.whereis(Lasso.Supervisor)
+    {:dictionary, dictionary} = Process.info(engine, :dictionary)
+    [parent | _] = Keyword.fetch!(dictionary, :"$ancestors")
+    endpoint = Process.whereis(DownstreamHost.Endpoint)
+    finch = __MODULE__.GapClient
+    start_supervised!(Supervisor.child_spec({Finch, name: finch}, id: finch))
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    :ok = :sys.suspend(parent)
+
+    try do
+      :ok = Supervisor.stop(engine, :shutdown)
+      assert Process.whereis(Lasso.Supervisor) == nil
+      assert %{status: "not_ready"} = Lasso.Providers.Readiness.check_node()
+      assert {:error, :not_found} = Lasso.Config.ConfigStore.resolve(:system, "public")
+      assert [] = Lasso.Providers.Catalog.list_all_instance_ids()
+      assert {:error, :budget_unavailable} = Lasso.Core.Request.ByteBudget.reserve(1)
+
+      request = %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 7}
+
+      assert {:ok, %Finch.Response{status: 503}} =
+               rpc_request(port, "/rpc/fixture", request, finch)
+    after
+      stop_supervised!(finch)
+      :sys.resume(parent)
+      replacement(Lasso.Supervisor, engine, 800)
+      replacement(DownstreamHost.Endpoint, endpoint, 300)
+      {:ok, {_, current_port}} = DownstreamHost.Endpoint.server_info(:http)
+      assert_serving(current_port)
+    end
+  end
+
+  defp owned_tables(engine) do
+    for table <- :ets.all(), :ets.info(table, :owner) == engine, into: %{} do
+      {:ets.info(table, :name), :ets.info(table, :id)}
+    end
+  end
+
   def forward_unavailability(_event, %{retry_ms: retry_ms}, %{subtree: subtree}, test) do
     send(test, {:configuration_unavailable, subtree, retry_ms})
   end
@@ -143,16 +205,18 @@ defmodule DownstreamHostTest do
   end
 
   defp post(port, path, body) do
-    assert {:ok, %Finch.Response{status: 200, body: response}} =
-             Finch.build(
-               :post,
-               "http://127.0.0.1:#{port}#{path}",
-               [{"content-type", "application/json"}],
-               Jason.encode!(body)
-             )
-             |> Finch.request(Lasso.Finch)
-
+    assert {:ok, %Finch.Response{status: 200, body: response}} = rpc_request(port, path, body)
     Jason.decode!(response)
+  end
+
+  defp rpc_request(port, path, body, finch \\ Lasso.Finch) do
+    Finch.build(
+      :post,
+      "http://127.0.0.1:#{port}#{path}",
+      [{"content-type", "application/json"}],
+      Jason.encode!(body)
+    )
+    |> Finch.request(finch)
   end
 
   defmodule Capture do

@@ -16,6 +16,16 @@ defmodule Lasso.Supervisor do
 
   @impl true
   def init([]) do
+    # OTP calls init/1 again during code changes. The existing table's owner
+    # identifies a booted supervisor, including one started by older code.
+    unless :ets.info(:lasso_fleet_views, :owner) == self(), do: initialize_engine()
+
+    Supervisor.init(publication_storage_children() ++ engine_children(),
+      strategy: :one_for_one
+    )
+  end
+
+  defp initialize_engine do
     Lasso.Observability.Tracing.configure(Application.get_env(:lasso, :otel_enabled, false))
 
     # Store application start time for uptime calculation
@@ -70,10 +80,6 @@ defmodule Lasso.Supervisor do
     ])
 
     Lasso.Core.Streaming.Ingress.create_tables!()
-
-    Supervisor.init(publication_storage_children() ++ engine_children(),
-      strategy: :one_for_one
-    )
   end
 
   defp engine_children do

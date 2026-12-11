@@ -14,20 +14,30 @@ defmodule Lasso.Fleet.Tables do
     :ets.new(@views, [:named_table, :public, :set, read_concurrency: true])
   end
 
+  # A host can replace the table owner between capturing a publication and reading it.
   @doc false
   @spec lookup(pos_integer() | nil, :config | :catalog, term(), term()) :: term()
-  def lookup(publication, view, key, default),
-    do: :ets.lookup_element(@views, {publication, view, key}, 2, default)
+  def lookup(publication, view, key, default) do
+    :ets.lookup_element(@views, {publication, view, key}, 2, default)
+  rescue
+    ArgumentError -> default
+  end
 
   @doc false
   @spec instance_ids(pos_integer() | nil) :: [String.t()]
   def instance_ids(publication) do
     :ets.select(@views, [{{{publication, :catalog, {:instance, :"$1"}}, :_}, [], [:"$1"]}])
+  rescue
+    ArgumentError -> []
   end
 
   @doc false
   @spec published?(pos_integer() | nil) :: boolean()
-  def published?(publication), do: :ets.member(@views, {:retire, publication})
+  def published?(publication) do
+    :ets.member(@views, {:retire, publication})
+  rescue
+    ArgumentError -> false
+  end
 
   @spec start_link(term()) :: GenServer.on_start()
   def start_link(_), do: GenServer.start_link(__MODULE__, %{}, name: __MODULE__)

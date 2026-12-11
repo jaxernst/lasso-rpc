@@ -57,9 +57,7 @@ defmodule Lasso.Fleet.Publisher do
     # Wait behind commits already submitted by the previous Publisher.
     case Tables.snapshot() do
       {:ok, snapshot} ->
-        state = recover_pending(state, snapshot)
-        if snapshot, do: restore_projections(snapshot)
-        {:noreply, state}
+        {:noreply, recover_pending(state, snapshot)}
 
       {:error, _} = error ->
         {:noreply, schedule_recovery(state, error)}
@@ -357,13 +355,17 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp reconcile_workers(snapshot, fleet) do
-    with {:ok, _, stopped} <- Reconciler.prepare(fleet),
-         {:ok, _} <- Reconciler.prepare_chains(fleet) do
-      Runtime.runtime_reconcile_status([
-        Reconciler.retire(stopped, snapshot),
-        Runtime.reconcile(snapshot, fleet, false)
-      ])
-    end
+    result =
+      with {:ok, _, stopped} <- Reconciler.prepare(fleet),
+           {:ok, _} <- Reconciler.prepare_chains(fleet) do
+        Runtime.runtime_reconcile_status([
+          Reconciler.retire(stopped, snapshot),
+          Runtime.reconcile(snapshot, fleet, false)
+        ])
+      end
+
+    restore_projections(snapshot)
+    result
   end
 
   defp republish(fleet, generation) do
@@ -440,13 +442,13 @@ defmodule Lasso.Fleet.Publisher do
     }
 
     publication_barrier(:after_control_populate, generation)
-    publication_barrier(:before_pointer_swap, generation)
 
     :ok = AttemptProjection.prepare_routes(generation, routes)
 
     unless AttemptProjection.routes_ready?(generation, routes),
       do: raise("incomplete routing control publication")
 
+    publication_barrier(:before_pointer_swap, generation)
     {:ok, snapshot, routes}
   catch
     kind, reason ->

@@ -403,6 +403,79 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "an interrupted commit restores learned provider order" do
+    alphabetic = Fleet.start!(self(), "a-slow")
+    fastest = Fleet.start!(self(), "z-fast")
+    tenant = Tenant.open!([alphabetic, fastest])
+    url = String.replace(tenant.rpc_url, "/priority/", "/fastest/")
+    credentials = %{rpc_url: url}
+    publisher = Process.whereis(Lasso.Providers.Catalog.Owner)
+    serializer = Process.whereis(Lasso.Fleet.Tables)
+    snapshot = Lasso.Providers.Catalog.snapshot()
+    routes = Lasso.Providers.Catalog.routing_control_routes(snapshot)
+    next_generation = snapshot.generation + 1
+    ref = make_ref()
+
+    try do
+      Fleet.pace(alphabetic, 60)
+      Fleet.script(alphabetic, @method, [], {:answer, "0x11"})
+      Fleet.script(fastest, @method, [], {:answer, "0x22"})
+
+      for {provider, answer} <- [{alphabetic, "0x11"}, {fastest, "0x22"}], _ <- 1..4 do
+        pinned = %{rpc_url: url <> "?provider_override=" <> provider.name}
+        assert %{status: 200, body: %{"result" => ^answer}} = Rpc.call(pinned, @method)
+      end
+
+      assert %{status: 200, body: %{"result" => "0x22"}} = Rpc.call(credentials, @method)
+
+      Application.put_env(:lasso, :catalog_publication_barrier, {self(), ref})
+      push = Task.async(fn -> Source.push({make_ref(), 1, snapshot.fleet.documents}) end)
+
+      for phase <- [:after_catalog_populate, :after_control_populate] do
+        assert_receive {:catalog_publication_phase, ^publisher, ^ref, ^phase, ^next_generation},
+                       3_000
+
+        send(publisher, {:catalog_publication_continue, ref, phase})
+      end
+
+      assert_receive {:catalog_publication_phase, ^publisher, ^ref, :before_pointer_swap,
+                      ^next_generation},
+                     3_000
+
+      assert Lasso.RPC.AttemptProjection.routes_ready?(next_generation, routes)
+      assert Lasso.Providers.Catalog.publication() == snapshot.publication
+
+      :ok = :sys.suspend(Lasso.Supervisor)
+
+      try do
+        monitor = Process.monitor(serializer)
+        Process.exit(serializer, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^serializer, :killed}
+        Application.delete_env(:lasso, :catalog_publication_barrier)
+        send(publisher, {:catalog_publication_continue, ref, :before_pointer_swap})
+        assert {:error, :fleet_tables_unavailable} = Task.await(push)
+      after
+        :sys.resume(Lasso.Supervisor)
+      end
+
+      Settle.await("Publisher recovery finishes without publishing a new fleet", fn ->
+        if not Lasso.Fleet.Publisher.recovery_pending?(), do: {:ok, :recovered}
+      end)
+
+      assert Lasso.Providers.Catalog.publication() == snapshot.publication
+      assert %{status: 200, body: %{"result" => "0x22"}} = Rpc.call(credentials, @method)
+    after
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap],
+          do: send(publisher, {:catalog_publication_continue, ref, phase})
+
+      Tenant.close!(tenant)
+      Fleet.stop(alphabetic)
+      Fleet.stop(fastest)
+    end
+  end
+
   test "control recovery retains the committed view and restores lost profile chains" do
     provider = Fleet.start!(self(), "snapshot-recovery")
     tenant = Tenant.open!([provider])

@@ -65,6 +65,8 @@ defmodule Lasso.Core.Request.ByteBudget do
       _missing ->
         {:error, :budget_unavailable}
     end
+  rescue
+    ArgumentError -> {:error, :budget_unavailable}
   end
 
   @spec release(Reservation.t()) :: :ok
@@ -81,13 +83,15 @@ defmodule Lasso.Core.Request.ByteBudget do
       _stale_or_missing ->
         :ok
     end
+  rescue
+    ArgumentError -> :ok
   end
 
   @spec stats() :: map()
   def stats do
     case configuration() do
       nil ->
-        %{available?: false, limit_bytes: 0, used_bytes: 0, reservations: 0}
+        unavailable_stats()
 
       config ->
         totals =
@@ -107,7 +111,11 @@ defmodule Lasso.Core.Request.ByteBudget do
           minimum_charge_bytes: config.minimum_charge_bytes
         })
     end
+  rescue
+    ArgumentError -> unavailable_stats()
   end
+
+  defp unavailable_stats, do: %{available?: false, limit_bytes: 0, used_bytes: 0, reservations: 0}
 
   @impl true
   def init(opts) do
@@ -172,7 +180,7 @@ defmodule Lasso.Core.Request.ByteBudget do
 
     config = %{
       owner: self(),
-      table: table,
+      table: :ets.whereis(table),
       generation: generation,
       limit_bytes: limit_bytes,
       bucket_ids: Enum.map(bucket_specs, &elem(&1, 0)),
