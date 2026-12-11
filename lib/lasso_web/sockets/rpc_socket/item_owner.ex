@@ -4,9 +4,13 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Streaming.SubscriptionRouter
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.SubscriptionParams
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestOutcome, RequestPipeline, Response}
+  alias Lasso.RPC.Response.Capacity
+  alias LassoWeb.RPC.Helpers
+  alias LassoWeb.RPCController.BatchExecutor
 
   defmodule Work do
     @moduledoc false
@@ -20,7 +24,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       :jsonrpc_id_present?,
       :started_at_us
     ]
-    defstruct @enforce_keys ++ [:provider_id, :jsonrpc_id, :op_id, subscription_known?: false]
+    defstruct @enforce_keys ++
+                [:provider_id, :jsonrpc_id, :op_id, :batch_position, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
@@ -37,8 +42,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
           }
   end
 
-  @spec start(pid(), reference(), Work.t()) :: {:ok, pid()} | {:error, term()}
-  def start(socket_pid, item_ref, %Work{} = work)
+  @spec start(pid(), reference(), Work.t() | {:batch, [map()]}) :: {:ok, pid()} | {:error, term()}
+  def start(socket_pid, item_ref, work)
       when is_pid(socket_pid) and is_reference(item_ref) do
     Task.Supervisor.start_child(
       Lasso.TaskSupervisor,
@@ -59,7 +64,102 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     :exit, _reason -> {:error, :supervisor_unavailable}
   end
 
-  defp execute_item(work, socket_pid) do
+  defp execute_item({:batch, items}, socket) do
+    {ready, pending} = Enum.split_with(items, &Map.has_key?(&1, :result))
+
+    %{items: results} =
+      BatchExecutor.run(pending, &execute_batch_item(&1, socket, &2),
+        caller: socket,
+        max_active: 1
+      )
+
+    batch_reply(
+      Enum.sort_by(results ++ Enum.map(ready, &{&1, &1.result}), fn {item, _} -> item.index end)
+    )
+  end
+
+  defp execute_item(work, socket) do
+    scope = ExecutionScope.monitored(self(), socket, deadline(work))
+    execute_item(work, socket, scope)
+  end
+
+  def deadline(work), do: work.started_at_us + MethodPolicy.timeout_for(work.method) * 1_000
+
+  defp execute_batch_item(%{method: method}, _socket, _scope)
+       when method in ["eth_subscribe", "eth_unsubscribe"],
+       do: {:error, JError.new(-32_601, "Subscriptions require a unary WebSocket request")}
+
+  defp execute_batch_item(%{work: %{method: "eth_chainId", params: []} = work}, _socket, _scope),
+    do: Helpers.get_chain_id(work.profile, work.chain_id)
+
+  defp execute_batch_item(%{work: work}, socket, scope), do: execute_item(work, socket, scope)
+
+  defp batch_reply(results) do
+    frames = for {%{respond?: true} = item, result} <- results, do: batch_entry(item, result)
+
+    outcomes =
+      Enum.map(results, fn {item, result} ->
+        {batch_outcome(item, result), if(item.respond? and item[:meta] == "notify", do: :notify)}
+      end)
+
+    lease =
+      Enum.find_value(results, fn {item, result} ->
+        if item.respond?, do: Capacity.lease(result)
+      end)
+
+    payload = if frames != [], do: IO.iodata_to_binary(["[", Enum.intersperse(frames, ","), "]"])
+
+    case if(lease, do: UpstreamAdmission.reserve_retention(lease, byte_size(payload)), else: :ok) do
+      :ok ->
+        Enum.each(results, fn {_, result} ->
+          if lease == nil or Capacity.lease(result) != lease,
+            do: Capacity.release(result, :batch_serialized)
+        end)
+
+        {:ok, %{raw_bytes: payload, capacity_lease: lease}, %{batch_outcomes: outcomes}}
+
+      {:error, _} ->
+        {:error, :response_handoff_failed}
+    end
+  end
+
+  defp batch_entry(_item, {:ok, %Response.Success{raw_bytes: bytes}, _ctx}), do: bytes
+
+  defp batch_entry(item, {:ok, value}),
+    do: Jason.encode!(%{jsonrpc: "2.0", result: value, id: item.request_id})
+
+  defp batch_entry(item, result),
+    do: Jason.encode!(JError.to_response(batch_error(result), item.request_id))
+
+  defp batch_outcome(_item, {_, _, %{outcome: outcome}}), do: outcome
+
+  defp batch_outcome(item, result) do
+    {ending, error} =
+      case result do
+        {:ok, _} -> {:local_success, nil}
+        {:error, :deadline_expired} -> {:deadline_expired, batch_error(result)}
+        _ -> {:local_error, batch_error(result)}
+      end
+
+    RequestOutcome.local(ending, error, %{
+      op_id: item.op_id,
+      method: item.method,
+      chain_id: item.chain_id,
+      batch_position: item.index,
+      ingress_transport: :ws
+    })
+  end
+
+  defp batch_error({:error, %JError{} = error, _ctx}), do: error
+  defp batch_error({:error, %JError{} = error}), do: error
+
+  defp batch_error(_),
+    do:
+      JError.new(-32_008, "Local request capacity unavailable",
+        category: :local_capacity_rejection
+      )
+
+  defp execute_item(work, socket_pid, scope) do
     context =
       RequestContext.new(work.chain_id, work.method, work.params,
         request_id: work.op_id,
@@ -68,21 +168,20 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         plug_start_time: work.started_at_us
       )
 
-    timeout_ms = MethodPolicy.timeout_for(work.method)
+    timeout_ms = div(ExecutionScope.deadline_us(scope) - work.started_at_us, 1_000)
 
     opts = %RequestOptions{
       profile: work.profile,
       strategy: work.strategy,
       timeout_ms: timeout_ms,
       ingress_transport: :ws,
+      batch_position: work.batch_position,
+      batch_item?: work.batch_position != nil,
       request_context: context,
       provider_override: work.provider_id,
       jsonrpc_id: work.jsonrpc_id,
       jsonrpc_id_present?: work.jsonrpc_id_present?
     }
-
-    deadline_us = work.started_at_us + timeout_ms * 1_000
-    scope = ExecutionScope.monitored(self(), socket_pid, deadline_us)
 
     execute(work, scope, socket_pid, context, opts)
   end

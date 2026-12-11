@@ -5,7 +5,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
   alias Lasso.RPC.Response.Capacity
 
   @default_max_active 4
-  @retained_item_keys [:index, :request_id, :respond?, :method]
+  @retained_item_keys [:index, :request_id, :respond?, :method, :op_id, :meta, :chain_id]
 
   defmodule Result do
     @moduledoc false
@@ -41,6 +41,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
       max_active: max_active,
       max_active_observed: 0,
       parent: self(),
+      caller: Keyword.get(opts, :caller, self()),
       pending: items,
       results: %{},
       supervisor: supervisor
@@ -77,10 +78,11 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     item_ref = make_ref()
     parent = state.parent
     executor = state.executor
+    caller = state.caller
 
     child = fn ->
       :ok = ExecutionScope.watch_caller(parent)
-      scope = ExecutionScope.monitored(self(), parent, item.deadline_us)
+      scope = ExecutionScope.monitored(self(), caller, item.deadline_us)
       result = executor.(item, scope)
 
       Capacity.deliver(result, parent, item_ref, {:batch_item_result, item_ref, self(), result})

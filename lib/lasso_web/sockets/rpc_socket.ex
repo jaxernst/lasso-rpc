@@ -366,6 +366,9 @@ defmodule LassoWeb.RPCSocket do
 
   defp handle_budgeted_text(text, state, started_at_us, reservation) do
     case Jason.decode(text) do
+      {:ok, requests} when is_list(requests) ->
+        handle_batch(requests, state, started_at_us, reservation)
+
       {:ok, decoded} ->
         case RequestValidator.validate(decoded) do
           {:ok, request} ->
@@ -392,6 +395,50 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
+  defp handle_batch(requests, state, started, reservation) do
+    if requests == [] or length(requests) > Helpers.max_batch_requests() do
+      ByteBudget.release(reservation)
+      error = JError.new(-32_600, "Invalid Request")
+      note_local_outcome(state, nil, :local_error, error)
+      {:reply, :ok, error_frame(error, nil), state}
+    else
+      items = Enum.with_index(requests, &batch_item(&1, &2, state, started))
+      pending = Enum.map(items, &Map.take(&1, [:index, :op_id, :method, :respond?, :request_id]))
+      start_forwarded_item(state, {:batch, items}, %{pending: pending}, reservation)
+    end
+  end
+
+  defp batch_item(request, index, state, started) do
+    op_id = RequestContext.new_request_id()
+
+    {id, respond?, result} =
+      case RequestValidator.validate(request) do
+        {:ok, %{"method" => method} = rpc} ->
+          id = rpc["id"]
+          respond? = Map.has_key?(rpc, "id")
+          work = unary_work(state, method, rpc["params"] || [], id, respond?, started, op_id)
+
+          {id, respond?,
+           %{
+             work: %{work | batch_position: index},
+             deadline_us: ItemOwner.deadline(work),
+             meta: rpc["lasso_meta"]
+           }}
+
+        {:invalid, error, id} ->
+          {id, not RequestValidator.notification?(request), %{result: {:error, error}}}
+      end
+
+    Map.merge(result, %{
+      index: index,
+      op_id: op_id,
+      method: method_of(request),
+      request_id: id,
+      respond?: respond?,
+      chain_id: state.chain_id
+    })
+  end
+
   defp handle_json_rpc(%{"method" => method} = request, state, started_at_us, reservation)
        when is_binary(method) do
     # Extract lasso_meta preference (notify or nil - inline mode removed)
@@ -416,7 +463,7 @@ defmodule LassoWeb.RPCSocket do
       |> handle_rpc_method(params, state, ctx)
       |> handle_local_result(id, respond?, lasso_meta_mode)
     else
-      start_forwarded_item(
+      start_forwarded_owner(
         state,
         method,
         params,
@@ -478,48 +525,6 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp start_forwarded_item(
-         state,
-         method,
-         params,
-         id,
-         respond?,
-         lasso_meta_mode,
-         started_at_us,
-         reservation
-       ) do
-    cond do
-      map_size(state.forwarded_items) >= @max_forwarded_items ->
-        ByteBudget.release(reservation)
-        state = count_item_owner(state, :capacity_rejected)
-        capacity_response(id, respond?, state, method)
-
-      state.forwarded_bytes + reservation.bytes > state.forwarded_byte_limit ->
-        ByteBudget.release(reservation)
-        state = count_item_owner(state, :byte_capacity_rejected)
-        capacity_response(id, respond?, state, method)
-
-      method == "eth_subscribe" and
-          map_size(state.subscriptions) + state.pending_subscription_adds +
-            state.orphaned_subscription_count >= @max_subscriptions ->
-        ByteBudget.release(reservation)
-        state = count_item_owner(state, :subscription_capacity_rejected)
-        subscription_capacity_response(id, respond?, state, method)
-
-      true ->
-        start_forwarded_owner(
-          state,
-          method,
-          params,
-          id,
-          respond?,
-          lasso_meta_mode,
-          started_at_us,
-          reservation
-        )
-    end
-  end
-
   defp start_forwarded_owner(
          state,
          method,
@@ -530,11 +535,23 @@ defmodule LassoWeb.RPCSocket do
          started_at_us,
          reservation
        ) do
-    item_ref = make_ref()
-    subscription_add? = method == "eth_subscribe"
     op_id = RequestContext.new_request_id()
+    work = unary_work(state, method, params, id, respond?, started_at_us, op_id)
 
-    work = %ItemOwner.Work{
+    item = %{
+      id: id,
+      op_id: op_id,
+      method: method,
+      respond?: respond?,
+      subscription_add?: method == "eth_subscribe",
+      lasso_meta_mode: lasso_meta_mode
+    }
+
+    start_forwarded_item(state, work, item, reservation)
+  end
+
+  defp unary_work(state, method, params, id, respond?, started_at_us, op_id) do
+    %ItemOwner.Work{
       chain_id: state.chain_id,
       op_id: op_id,
       method: method,
@@ -547,70 +564,84 @@ defmodule LassoWeb.RPCSocket do
       subscription_known?: subscription_known?(state, method, params),
       started_at_us: started_at_us
     }
+  end
 
-    case state.item_owner_module.start(self(), item_ref, work) do
+  defp start_forwarded_item(state, work, item, reservation) do
+    item_ref = make_ref()
+
+    started =
+      cond do
+        map_size(state.forwarded_items) >= @max_forwarded_items ->
+          {:error, :capacity_rejected}
+
+        state.forwarded_bytes + reservation.bytes > state.forwarded_byte_limit ->
+          {:error, :byte_capacity_rejected}
+
+        item[:subscription_add?] == true and
+            map_size(state.subscriptions) + state.pending_subscription_adds +
+              state.orphaned_subscription_count >= @max_subscriptions ->
+          {:error, :subscription_capacity_rejected}
+
+        true ->
+          state.item_owner_module.start(self(), item_ref, work)
+      end
+
+    case started do
       {:ok, owner_pid} ->
         monitor = Process.monitor(owner_pid)
 
-        item = %{
-          pid: owner_pid,
-          monitor: monitor,
-          id: id,
-          op_id: op_id,
-          method: method,
-          respond?: respond?,
-          subscription_add?: subscription_add?,
-          lasso_meta_mode: lasso_meta_mode,
-          byte_reservation: reservation
-        }
+        item = Map.merge(item, %{pid: owner_pid, monitor: monitor, byte_reservation: reservation})
 
         state = %{
           state
           | forwarded_items: Map.put(state.forwarded_items, item_ref, item),
             forwarded_monitors: Map.put(state.forwarded_monitors, monitor, item_ref),
             forwarded_bytes: state.forwarded_bytes + reservation.bytes,
-            pending_subscription_adds: increment_pending_subscriptions(state, subscription_add?)
+            pending_subscription_adds:
+              increment_pending_subscriptions(state, Map.get(item, :subscription_add?, false))
         }
 
         {:ok, state}
 
-      {:error, _reason} ->
+      {:error, :subscription_capacity_rejected} ->
         ByteBudget.release(reservation)
-        state = count_item_owner(state, :spawn_failed)
-        capacity_response(id, respond?, state, method, op_id)
+        state = count_item_owner(state, :subscription_capacity_rejected)
+        subscription_capacity_response(item.id, item.respond?, state, item.method)
+
+      {:error, reason} ->
+        ByteBudget.release(reservation)
+
+        event =
+          if reason in [:capacity_rejected, :byte_capacity_rejected],
+            do: reason,
+            else: :spawn_failed
+
+        state = count_item_owner(state, event)
+
+        case item do
+          %{pending: [_ | _]} -> as_reply(owner_down_response(item, state, :owner_spawn_failed))
+          _ -> capacity_response(item.id, item.respond?, state, item.method, item.op_id)
+        end
     end
   end
 
-  defp handle_local_result(
-         {:ok, result, new_state, updated_ctx},
-         id,
-         respond?,
-         lasso_meta_mode
-       ) do
-    outcome = note_context_outcome(:local_success, nil, updated_ctx)
-
-    if respond? do
-      frame = success_frame(result, id)
-      maybe_enqueue_metadata(lasso_meta_mode, outcome)
-      {:reply, :ok, frame, new_state}
-    else
-      {:ok, new_state}
-    end
+  defp handle_local_result({status, value, state, ctx}, id, respond?, mode) do
+    item = %{id: id, respond?: respond?, lasso_meta_mode: if(status == :ok, do: mode)}
+    as_reply(handle_forwarded_result({status, value, ctx}, item, state))
   end
 
-  defp handle_local_result(
-         {:error, reason, new_state, updated_ctx},
-         id,
-         respond?,
-         _lasso_meta_mode
-       ) do
-    note_context_outcome(:local_error, reason, updated_ctx)
+  defp as_reply({:push, frame, state}), do: {:reply, :ok, frame, state}
+  defp as_reply(result), do: result
 
-    if respond? do
-      {:reply, :ok, error_frame(reason, id), new_state}
-    else
-      {:ok, new_state}
-    end
+  defp handle_forwarded_result({:ok, frame, %{batch_outcomes: outcomes}}, _item, state) do
+    Enum.each(outcomes, fn {outcome, meta} ->
+      RequestOutcome.publish(outcome)
+      maybe_enqueue_metadata(meta, outcome)
+    end)
+
+    if frame.raw_bytes, do: {:push, {:text, frame.raw_bytes}, state}, else: {:ok, state}
+  after
+    Capacity.release(frame, :websocket_sent)
   end
 
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
@@ -692,7 +723,15 @@ defmodule LassoWeb.RPCSocket do
 
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error
     publish_pending(item, state, ending, error)
-    if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
+
+    case item do
+      %{pending: [_ | _] = items} ->
+        frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
+        if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
+
+      _ ->
+        if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
+    end
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx) do
@@ -707,12 +746,16 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
+  defp publish_pending(%{pending: items}, state, ending, error) when is_list(items),
+    do: Enum.each(items, &publish_pending(&1, state, ending, error))
+
   defp publish_pending(item, state, ending, error) do
     if RequestOutcome.configured?() do
       RequestOutcome.publish(
         RequestOutcome.local(ending, error, %{
           op_id: item[:op_id],
           method: item[:method],
+          batch_position: item[:index],
           chain_id: state.chain_id,
           ingress_transport: :ws,
           attempts: nil
