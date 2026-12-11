@@ -80,7 +80,12 @@ defmodule Lasso.Providers.CandidateListing do
              is_integer(generation) and generation >= 0 do
     with true <- Catalog.snapshot() == snapshot,
          true <- ConfigStore.route_generation() == generation,
-         {:ok, plan} <- Catalog.get_routing_plan(snapshot, profile, chain_id) do
+         admission =
+           Map.get_lazy(filters, :profile_admission, fn ->
+             ConfigStore.profile_admission(profile)
+           end),
+         {:ok, %{generation: ^generation}, plan} <-
+           Selection.capture(profile, chain_id, admission) do
       candidates = do_list_candidates(plan, filters, :full)
 
       if Catalog.snapshot() == snapshot and ConfigStore.route_generation() == generation,
@@ -258,7 +263,10 @@ defmodule Lasso.Providers.CandidateListing do
           {:ok, non_neg_integer() | nil}
   def get_min_recovery_time(profile, chain_id, opts) do
     profile
-    |> Selection.capture(chain_id)
+    |> Selection.capture(
+      chain_id,
+      Keyword.get_lazy(opts, :profile_admission, fn -> ConfigStore.profile_admission(profile) end)
+    )
     |> Selection.general_pool()
     |> Selection.providers()
     |> get_min_recovery_time(opts)

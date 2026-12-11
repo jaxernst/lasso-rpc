@@ -159,6 +159,15 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
+  @doc "Admits an exact profile ID at trusted entry points."
+  @spec profile_admission(profile_id()) :: profile_admission() | :unknown
+  def profile_admission(profile_id) do
+    case get_profile(profile_id) do
+      {:ok, %{scope: scope}} -> {profile_id, scope}
+      {:error, :not_found} -> :unknown
+    end
+  end
+
   @doc "Reads profile metadata from the captured publication and checks its admitted scope."
   @spec get_profile(map() | nil, profile_id(), scope() | nil) ::
           {:ok, profile_meta()} | {:error, :not_found}

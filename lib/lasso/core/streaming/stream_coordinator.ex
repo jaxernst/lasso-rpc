@@ -92,8 +92,12 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     opts = profile_failover_options(profile, chain_id, opts)
     max_backfill_blocks = Keyword.get(opts, :max_backfill_blocks, 32)
 
+    admission =
+      Keyword.get_lazy(opts, :profile_admission, fn -> ConfigStore.profile_admission(profile) end)
+
     state = %{
       profile: profile,
+      profile_admission: admission,
       chain_id: chain_id,
       key: key,
       primary_provider_id: Keyword.get(opts, :primary_provider_id),
@@ -109,19 +113,28 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       backfill_timeout: Keyword.get(opts, :backfill_timeout, 30_000),
       continuity_policy: Keyword.get(opts, :continuity_policy, :strict_abort),
       backfill_requester:
-        Keyword.get(opts, :backfill_requester, &Lasso.RPC.RequestPipeline.execute_owned/5),
+        Keyword.get(opts, :backfill_requester, fn scope, chain, method, params, request_opts ->
+          Lasso.RPC.RequestPipeline.execute_owned(scope, chain, method, params, %{
+            request_opts
+            | profile_admission: admission
+          })
+        end),
       backfill_provider_selector:
         Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
-          &pick_failover_http_provider(&1, &2, &3, &4, backfill_methods(key))
+          &pick_failover_http_provider(&1, &2, &3, &4, backfill_methods(key), admission)
         end),
       live_backfill_provider_selector:
         Keyword.get_lazy(opts, :live_backfill_provider_selector, fn ->
           Keyword.get_lazy(opts, :backfill_provider_selector, fn ->
-            &pick_backfill_http_provider(&1, &2, &3, &4, backfill_methods(key))
+            &pick_backfill_http_provider(&1, &2, &3, &4, backfill_methods(key), admission)
           end)
         end),
       replacement_requester:
-        Keyword.get(opts, :replacement_requester, &request_pool_replacement/5),
+        Keyword.get(
+          opts,
+          :replacement_requester,
+          &request_pool_replacement(&1, &2, &3, &4, &5, admission)
+        ),
       # Failover state machine
       failover_status: :active,
       failover_context: nil,
@@ -1059,7 +1072,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
             context.continuity_marker,
             context.continuity_snapshot,
             owner_id,
-            &select_backfill_retry(&1, &2, &3, &4, backfill_methods(key))
+            &select_backfill_retry(&1, &2, &3, &4, backfill_methods(key), state.profile_admission)
           )
 
         send(coordinator_pid, {:backfill_result, owner_id, self(), result})
@@ -1632,7 +1645,14 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         do: previous.excluded_providers,
         else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
 
-    capture = backfill_capture(state.profile, state.chain_id, backfill_methods(state.key))
+    capture =
+      backfill_capture(
+        state.profile,
+        state.chain_id,
+        backfill_methods(state.key),
+        state.profile_admission
+      )
+
     queued = Enum.uniq(excluded ++ retries)
     selection = backfill_source(capture, context.new_provider_id, queued, queued)
 
@@ -1715,7 +1735,8 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       state.profile,
       state.chain_id,
       state.key,
-      :continuity_exhausted
+      :continuity_exhausted,
+      state.profile_admission
     )
 
     tried_providers =
@@ -1795,6 +1816,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
            state.profile,
            state.chain_id,
            "eth_subscribe",
+           profile_admission: state.profile_admission,
            strategy: :priority,
            protocol: :ws,
            include_half_open: include_half_open,
@@ -1821,7 +1843,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
        do: %{attempts: override, provider_count: nil, source: :override}
 
   defp failover_budget(state) do
-    provider_count = ws_provider_count(state.profile, state.chain_id)
+    provider_count = ws_provider_count(state.profile, state.chain_id, state.profile_admission)
 
     if provider_count > 0 do
       attempts = min(provider_count * 2 + 1, @max_dynamic_failover_attempts)
@@ -1835,9 +1857,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp ws_provider_count(profile, chain_id) do
+  defp ws_provider_count(profile, chain_id, admission) do
     profile
-    |> Selection.capture(chain_id)
+    |> Selection.capture(chain_id, admission)
     |> Selection.route("eth_subscribe")
     |> Selection.providers()
     |> Enum.count(&(:ws in &1.transports))
@@ -1853,14 +1875,19 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods),
-    do:
-      backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, excluded)
-
-  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods),
+  defp select_backfill_retry(profile, chain_id, preferred, excluded, methods, admission),
     do:
       backfill_source(
-        backfill_capture(profile, chain_id, methods),
+        backfill_capture(profile, chain_id, methods, admission),
+        preferred,
+        excluded,
+        excluded
+      )
+
+  defp pick_failover_http_provider(profile, chain_id, preferred, excluded, methods, admission),
+    do:
+      backfill_source(
+        backfill_capture(profile, chain_id, methods, admission),
         preferred,
         excluded,
         Enum.uniq([preferred | excluded])
@@ -1878,13 +1905,30 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         excluded,
         methods \\ ["eth_getBlockByNumber"]
       ),
-      do: backfill_source(backfill_capture(profile, chain_id, methods), preferred, excluded, nil)
+      do:
+        pick_backfill_http_provider(
+          profile,
+          chain_id,
+          preferred,
+          excluded,
+          methods,
+          ConfigStore.profile_admission(profile)
+        )
+
+  defp pick_backfill_http_provider(profile, chain_id, preferred, excluded, methods, admission),
+    do:
+      backfill_source(
+        backfill_capture(profile, chain_id, methods, admission),
+        preferred,
+        excluded,
+        nil
+      )
 
   # A backfill sends every one of its methods over one channel: log streams also replay
   # eth_getLogs. A selection attempt takes one capture, narrowed to the providers each of
   # those methods' routes allows, for every choice it makes.
-  defp backfill_capture(profile, chain_id, methods),
-    do: profile |> Selection.capture(chain_id) |> Selection.route_all(methods)
+  defp backfill_capture(profile, chain_id, methods, admission),
+    do: profile |> Selection.capture(chain_id, admission) |> Selection.route_all(methods)
 
   # The ranked choice, then the preferred provider. A nil ranking exclusion takes the
   # preferred provider alone.
@@ -1924,9 +1968,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp request_pool_replacement(profile, chain_id, key, provider_id, coordinator_pid) do
+  defp request_pool_replacement(profile, chain_id, key, provider_id, coordinator_pid, admission) do
     pool_ref = Lasso.Core.Streaming.UpstreamSubscriptionPool.via(profile, chain_id)
-    GenServer.cast(pool_ref, {:resubscribe, key, provider_id, coordinator_pid})
+    GenServer.cast(pool_ref, {:resubscribe, key, provider_id, coordinator_pid, admission})
   end
 
   defp decode_hex(nil), do: 0

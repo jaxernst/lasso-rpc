@@ -19,7 +19,10 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
       ctx = RequestContext.new(@chain, @method, [], opts)
 
       assert {:ok, old, _} =
-               capture = tenant.profile |> Selection.capture(@chain) |> Selection.route(@method)
+               capture =
+               tenant.profile
+               |> Selection.capture(@chain, ConfigStore.profile_admission(tenant.profile))
+               |> Selection.route(@method)
 
       ctx = %{ctx | routing_capture: capture}
 
@@ -530,7 +533,12 @@ defmodule Lasso.Harness.RoutingSnapshotSwapTest do
 
   defp captured(tenant, opts) do
     ctx = RequestContext.new(@chain, @method, [], opts)
-    capture = tenant.profile |> Selection.capture(@chain) |> Selection.route(@method)
+
+    capture =
+      tenant.profile
+      |> Selection.capture(@chain, ConfigStore.profile_admission(tenant.profile))
+      |> Selection.route(@method)
+
     %{opts | request_context: %{ctx | routing_capture: capture}}
   end
 

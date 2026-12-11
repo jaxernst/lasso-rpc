@@ -2,8 +2,9 @@ defmodule Lasso.Harness.FleetSourceTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Streaming.StreamCoordinator
   alias Lasso.Fleet.Source
-  alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.RPC.{RequestOptions, RequestPipeline, Selection}
   alias Lasso.RPC.Response.Success
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
   alias LassoWeb.Plugs.ProfileResolverPlug
@@ -1073,6 +1074,69 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "established subscription failover refuses the previous ID under a new scope" do
+    old = Fleet.start!(self(), "previous-scope")
+    scoped = Fleet.start!(self(), "new-scope")
+    tenant = Tenant.open!([old], ws_options([old]))
+    alternate = Tenant.open!([scoped], ws_options([scoped]))
+    original = ConfigStore.published_fleet().documents
+    private = Enum.find(original, &(&1.profile_id == alternate.profile))
+    without_system = Enum.reject(original, &(&1.profile_id == tenant.profile))
+    restored = %{private | profile_id: tenant.profile, scope: "host-scope"}
+    source = make_ref()
+    socket = wire(tenant)
+
+    try do
+      Rpc.await_upstream_websocket(tenant, old)
+      subscribe(socket, ["newHeads"])
+
+      coordinator = StreamCoordinator.via(tenant.profile, 31_337, {:newHeads})
+      # Hold the established coordinator's work across retirement. The original
+      # chain owner can retire while an already-captured callback is pending.
+      old_state =
+        Settle.await("the system subscription is established", fn ->
+          case GenServer.whereis(coordinator) do
+            nil ->
+              nil
+
+            pid ->
+              state = :sys.get_state(pid)
+              if state.primary_provider_id == old.name, do: {:ok, state}
+          end
+        end)
+
+      assert :ok = Source.push({source, 1, without_system})
+      assert :ok = Source.push({source, 2, [restored | without_system]})
+      Rpc.await_upstream_websocket(alternate, scoped)
+
+      assert {:ok, replacement} =
+               Selection.select_provider(tenant.profile, 31_337, "eth_subscribe",
+                 profile_admission: {tenant.profile, "host-scope"},
+                 strategy: :priority,
+                 protocol: :ws,
+                 requires_subscribe_new_heads: true
+               )
+
+      assert replacement == scoped.name
+
+      subscriptions = Enum.count(Fleet.drain(scoped), &(&1.request["method"] == "eth_subscribe"))
+
+      assert {:noreply, %{failover_status: :degraded}} =
+               StreamCoordinator.handle_cast({:provider_unhealthy, old.name, nil}, old_state)
+
+      assert Enum.count(Fleet.drain(scoped), &(&1.request["method"] == "eth_subscribe")) ==
+               subscriptions
+    after
+      assert :ok = Source.push({source, 3, without_system})
+      assert :ok = Source.push({source, 4, original})
+      if Process.alive?(socket.pid), do: Rpc.close!(socket)
+      Tenant.close!(alternate)
+      Tenant.close!(tenant)
+      Fleet.stop(scoped)
+      Fleet.stop(old)
+    end
+  end
+
   test "withdrawal of an alias after same-instance handoff keeps the live upstream" do
     provider = Fleet.start!(self(), "handed-off")
     sibling = %{provider | name: provider.name <> "-alias"}
@@ -1083,7 +1147,12 @@ defmodule Lasso.Harness.FleetSourceTest do
       Rpc.await_upstream_websocket(tenant, provider)
       subscribe(wire, ["logs", %{}])
       {pool, slot, _manager} = alias_slot(tenant, provider, sibling)
-      GenServer.cast(pool, {:resubscribe, slot, sibling.name, self()})
+
+      GenServer.cast(
+        pool,
+        {:resubscribe, slot, sibling.name, self(), ConfigStore.profile_admission(tenant.profile)}
+      )
+
       assert_receive {:subscription_confirmed, name, _}, 3_000
       assert name == sibling.name
 
@@ -1112,7 +1181,12 @@ defmodule Lasso.Harness.FleetSourceTest do
       :ok = :sys.suspend(manager)
 
       try do
-        GenServer.cast(pool, {:resubscribe, slot, sibling.name, self()})
+        GenServer.cast(
+          pool,
+          {:resubscribe, slot, sibling.name, self(),
+           ConfigStore.profile_admission(tenant.profile)}
+        )
+
         await_message(manager, &match?({:"$gen_call", _, {:acquire, _, _, _, _}}, &1))
 
         :ok = :sys.suspend(pool)

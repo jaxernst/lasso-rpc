@@ -45,7 +45,7 @@ defmodule Lasso.RPC.RequestOptions do
 
   @type t :: %__MODULE__{
           profile: String.t(),
-          profile_admission: Lasso.Config.ConfigStore.profile_admission() | nil,
+          profile_admission: Lasso.Config.ConfigStore.profile_admission() | :unknown | nil,
           requested_profile: String.t() | nil,
           account_id: String.t() | nil,
           strategy: strategy,

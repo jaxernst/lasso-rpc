@@ -140,6 +140,18 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
     GenServer.cast(via(profile, chain_id), {:terminate, key, reason})
   end
 
+  @doc false
+  @spec terminate(
+          String.t(),
+          pos_integer(),
+          term(),
+          atom(),
+          Lasso.Config.ConfigStore.profile_admission() | :unknown
+        ) :: :ok
+  def terminate(profile, chain_id, key, reason, admission) do
+    GenServer.cast(via(profile, chain_id), {:terminate, key, reason, admission})
+  end
+
   # GenServer callbacks
 
   @impl true
@@ -295,6 +307,12 @@ defmodule Lasso.Core.Streaming.ClientSubscriptionRegistry do
   end
 
   @impl true
+  def handle_cast({:terminate, key, reason, admission}, state) do
+    if Lasso.Config.ConfigStore.profile_admission(state.profile) == admission,
+      do: handle_cast({:terminate, key, reason}, state),
+      else: {:noreply, state}
+  end
+
   def handle_cast({:terminate, key, reason}, state) do
     subscription_ids = Map.get(state.by_key, key, [])
 

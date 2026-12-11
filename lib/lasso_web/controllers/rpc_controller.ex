@@ -423,7 +423,11 @@ defmodule LassoWeb.RPCController do
        when is_integer(chain_id) and chain_id > 0 do
     profile = routing_profile(conn)
 
-    case Lasso.RPC.Selection.capture(profile, chain_id, conn.assigns[:profile_admission]) do
+    case Lasso.RPC.Selection.capture(
+           profile,
+           chain_id,
+           conn.assigns[:profile_admission] || ConfigStore.profile_admission(profile)
+         ) do
       {:unavailable, %{catalog_status: :profile_not_found}} ->
         {:error, ProfileValidator.unknown_profile(profile)}
 

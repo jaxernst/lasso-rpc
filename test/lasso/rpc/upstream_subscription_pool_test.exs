@@ -166,7 +166,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
 
       GenServer.cast(
         UpstreamSubscriptionPool.via(profile, chain_id),
-        {:resubscribe, key, "provider_2", coordinator_pid}
+        {:resubscribe, key, "provider_2", coordinator_pid,
+         Lasso.Config.ConfigStore.profile_admission(profile)}
       )
 
       assert_receive {:subscription_failed, _reason}, 1000
@@ -780,7 +781,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
 
       GenServer.cast(
         UpstreamSubscriptionPool.via(profile, chain_id),
-        {:resubscribe, {:newHeads}, secondary, self()}
+        {:resubscribe, {:newHeads}, secondary, self(),
+         Lasso.Config.ConfigStore.profile_admission(profile)}
       )
 
       assert TestHelper.eventually(fn ->
@@ -816,7 +818,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
 
       GenServer.cast(
         UpstreamSubscriptionPool.via(profile, chain_id),
-        {:resubscribe, key, "provider_2", self()}
+        {:resubscribe, key, "provider_2", self(),
+         Lasso.Config.ConfigStore.profile_admission(profile)}
       )
 
       receive do

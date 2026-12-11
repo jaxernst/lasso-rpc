@@ -170,6 +170,14 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts) do
+    opts =
+      if opts.profile_admission,
+        do: opts,
+        else: %{
+          opts
+          | profile_admission: Lasso.Config.ConfigStore.profile_admission(opts.profile)
+        }
+
     ctx = initialize_context(chain_id, method, params, opts)
     ctx = %{ctx | block_facts: Analysis.block_facts(method, params)}
 

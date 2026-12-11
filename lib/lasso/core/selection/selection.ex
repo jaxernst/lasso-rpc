@@ -62,6 +62,10 @@ defmodule Lasso.RPC.Selection do
     params = Keyword.get(opts, :params, [])
 
     selection_opts = %{
+      profile_admission:
+        Keyword.get_lazy(opts, :profile_admission, fn ->
+          ConfigStore.profile_admission(profile)
+        end),
       strategy: Keyword.get(opts, :strategy, :load_balanced),
       protocol: Keyword.get(opts, :protocol, :both),
       exclude: Keyword.get(opts, :exclude, []),
@@ -707,21 +711,9 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  @spec capture(String.t(), pos_integer()) :: tuple()
-  def capture(profile, chain_id), do: capture(profile, chain_id, nil)
-
-  @doc false
-  @spec capture(String.t(), pos_integer(), ConfigStore.profile_admission() | nil) :: tuple()
+  @spec capture(String.t(), pos_integer(), ConfigStore.profile_admission() | :unknown) :: tuple()
   def capture(profile, chain_id, admission) do
-    snapshot = Catalog.snapshot()
-    capture_plan(snapshot, profile, chain_id, admission || current_admission(snapshot, profile))
-  end
-
-  defp current_admission(snapshot, profile) do
-    case ConfigStore.get_profile(snapshot, profile, nil) do
-      {:ok, %{scope: scope}} -> {profile, scope}
-      {:error, :not_found} -> :unknown
-    end
+    capture_plan(Catalog.snapshot(), profile, chain_id, admission)
   end
 
   defp capture_plan(
@@ -830,8 +822,17 @@ defmodule Lasso.RPC.Selection do
     end
   end
 
-  defp capture_selection_snapshot(profile, chain_id, method, opts),
-    do: Keyword.get(opts, :captured_selection) || route(capture(profile, chain_id), method)
+  defp capture_selection_snapshot(profile, chain_id, method, opts) do
+    Keyword.get(opts, :captured_selection) ||
+      capture_selection(profile, chain_id, method, opts)
+  end
+
+  defp capture_selection(profile, chain_id, method, opts) do
+    admission =
+      Keyword.get_lazy(opts, :profile_admission, fn -> ConfigStore.profile_admission(profile) end)
+
+    route(capture(profile, chain_id, admission), method)
+  end
 
   defp selection_unavailable(snapshot, reason) do
     {:unavailable,
