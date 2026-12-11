@@ -2120,7 +2120,7 @@ defmodule Lasso.RPC.RequestPipeline do
     {ctx, replaced_attempt?} = clear_synthesized_provenance(value, ctx)
     :ok = MissingBlock.finish(status, value, ctx)
     :ok = ShadowAgreement.record(ctx)
-    request_terminal = build_request_terminal(status, value, ctx, replaced_attempt?)
+    {request_terminal, terminal} = decide_request_terminal(status, value, ctx, replaced_attempt?)
 
     ctx = %{
       ctx
@@ -2146,11 +2146,7 @@ defmodule Lasso.RPC.RequestPipeline do
     account_id = ctx.account_id
     ctx = release_execution_payloads(ctx)
 
-    outcome =
-      RequestOutcome.finish(status, value, ctx, %{
-        elapsed_us: request_terminal.elapsed_us,
-        ending: terminal_ending(request_terminal, status, RequestContext.terminal_reason(ctx))
-      })
+    outcome = RequestOutcome.finish(ctx, terminal, request_terminal.elapsed_us)
 
     RequestProjection.record_and_enqueue(
       request_terminal,
@@ -2175,14 +2171,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp clear_synthesized_provenance(_value, ctx), do: {ctx, false}
 
-  defp terminal_ending(%RequestTerminal.CallerAbandonment{}, _status, _reason), do: :caller_gone
-  defp terminal_ending(%RequestTerminal.Deadline{}, _status, _reason), do: :deadline
-  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :ok, _reason), do: :upstream_success
-  defp terminal_ending(%RequestTerminal.UpstreamResponse{}, :error, _reason), do: :upstream_error
-  defp terminal_ending(_fact, :ok, :transaction_found), do: :synthesized
-  defp terminal_ending(_fact, :ok, _reason), do: :local_success
-  defp terminal_ending(_fact, :error, _reason), do: :local_error
-
   defp request_projection_route(%RequestContext{executed_channel: %{} = route}), do: route
 
   defp request_projection_route(%RequestContext{} = ctx) do
@@ -2192,9 +2180,7 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @spec build_request_terminal(:ok | :error, term(), RequestContext.t(), boolean()) ::
-          RequestTerminal.t()
-  defp build_request_terminal(status, value, ctx, replaced_attempt?) do
+  defp decide_request_terminal(status, value, ctx, replaced_attempt?) do
     ending =
       ErrorChoice.request_ending(
         status,
@@ -2206,41 +2192,52 @@ defmodule Lasso.RPC.RequestPipeline do
         cancelled_reason(ctx),
         RequestContext.terminal_reason(ctx) == :caller_abandoned,
         match?(%RequestContext{public_response_attempt: %AttemptTerminal.Response{}}, ctx),
-        terminal_value(value, ctx),
+        terminal_value(value),
         match?(%{head_policy: %{mode: "global"}}, ctx)
       )
 
-    case ending do
-      :unsafe_indeterminate_exhaustion ->
-        RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx))
+    local =
+      case {status, RequestContext.terminal_reason(ctx)} do
+        {:ok, :transaction_found} -> :synthesized
+        {:ok, _reason} -> :local_success
+        {:error, _reason} -> :local_error
+      end
 
-      :caller_abandonment ->
-        RequestTerminal.CallerAbandonment.new(
-          request_terminal_attrs(ctx),
-          RequestContext.dispatch_certainty(ctx)
-        )
+    {fact, ending} =
+      case ending do
+        :unsafe_indeterminate_exhaustion ->
+          {RequestTerminal.UnsafeIndeterminateExhaustion.new(request_terminal_attrs(ctx)), local}
 
-      :upstream_response ->
-        build_upstream_request_terminal(ctx, ctx.public_response_attempt)
+        :caller_abandonment ->
+          {RequestTerminal.CallerAbandonment.new(
+             request_terminal_attrs(ctx),
+             RequestContext.dispatch_certainty(ctx)
+           ), :caller_gone}
 
-      :deadline ->
-        RequestTerminal.Deadline.new(
-          request_terminal_attrs(ctx),
-          RequestContext.dispatch_certainty(ctx)
-        )
+        :upstream_response ->
+          {build_upstream_request_terminal(ctx, ctx.public_response_attempt),
+           if(status == :ok, do: :upstream_success, else: :upstream_error)}
 
-      {:local_failure, reason} ->
-        RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), reason)
+        :deadline ->
+          {RequestTerminal.Deadline.new(
+             request_terminal_attrs(ctx),
+             RequestContext.dispatch_certainty(ctx)
+           ), :deadline}
 
-      {:local_success, reason} ->
-        RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), reason)
+        {:local_failure, reason} ->
+          {RequestTerminal.LocalFailure.new(request_terminal_attrs(ctx), reason), local}
 
-      :ordinary_exhaustion ->
-        RequestTerminal.OrdinaryExhaustion.new(
-          request_terminal_attrs(ctx),
-          final_exhaustion_reason(ctx)
-        )
-    end
+        {:local_success, reason} ->
+          {RequestTerminal.LocalSuccess.new(request_terminal_attrs(ctx), reason), local}
+
+        :ordinary_exhaustion ->
+          {RequestTerminal.OrdinaryExhaustion.new(
+             request_terminal_attrs(ctx),
+             final_exhaustion_reason(ctx)
+           ), local}
+      end
+
+    {fact, RequestOutcome.terminal(ending, value, ctx)}
   end
 
   defp cancelled_reason(%RequestContext{
@@ -2250,17 +2247,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp cancelled_reason(_ctx), do: :none
 
-  # A timeout ends the request as a deadline only when the context is a request context; any
-  # other error value ends as exhaustion.
-  defp terminal_value(%JError{category: :timeout}, %RequestContext{}),
-    do: {:some, {:timeout, false}}
-
-  defp terminal_value(%JError{category: :timeout}, _ctx), do: {:some, {:error, false}}
-
-  defp terminal_value(%JError{category: category, data: data}, _ctx),
+  defp terminal_value(%JError{category: category, data: data}),
     do: {:some, {category, match?(%{policy: "global"}, data)}}
 
-  defp terminal_value(_value, _ctx), do: :none
+  defp terminal_value(_value), do: :none
 
   defp build_upstream_request_terminal(ctx, attempt) do
     RequestTerminal.UpstreamResponse.new_runtime(

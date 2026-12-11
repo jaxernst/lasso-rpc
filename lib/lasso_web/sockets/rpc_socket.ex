@@ -587,7 +587,7 @@ defmodule LassoWeb.RPCSocket do
          respond?,
          lasso_meta_mode
        ) do
-    outcome = note_context_outcome(:ok, result, updated_ctx)
+    outcome = note_context_outcome(:local_success, nil, updated_ctx)
 
     if respond? do
       frame = success_frame(result, id)
@@ -604,7 +604,7 @@ defmodule LassoWeb.RPCSocket do
          respond?,
          _lasso_meta_mode
        ) do
-    note_context_outcome(:error, reason, updated_ctx)
+    note_context_outcome(:local_error, reason, updated_ctx)
 
     if respond? do
       {:reply, :ok, error_frame(reason, id), new_state}
@@ -615,7 +615,7 @@ defmodule LassoWeb.RPCSocket do
 
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
     {result, state} = apply_subscription_result(result, state)
-    outcome = note_context_outcome(:ok, result, updated_ctx)
+    outcome = note_context_outcome(:local_success, nil, updated_ctx)
 
     if item.respond? do
       frame = success_frame(result, item.id)
@@ -629,7 +629,7 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp handle_forwarded_result({:error, reason, updated_ctx}, item, state) do
-    outcome = note_context_outcome(:error, reason, updated_ctx)
+    outcome = note_context_outcome(:local_error, reason, updated_ctx)
 
     if item.respond? do
       frame = error_frame(reason, item.id)
@@ -695,8 +695,8 @@ defmodule LassoWeb.RPCSocket do
     if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
   end
 
-  defp note_context_outcome(status, value, %{outcome: existing} = ctx) do
-    outcome = existing || RequestOutcome.finish(status, value, ctx)
+  defp note_context_outcome(ending, value, %{outcome: existing} = ctx) do
+    outcome = existing || RequestOutcome.finish(ctx, RequestOutcome.local_terminal(ending, value))
     RequestOutcome.publish(outcome)
     outcome
   end

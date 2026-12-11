@@ -10,7 +10,6 @@ defmodule LassoWeb.RPC.Helpers do
   alias Lasso.Config.ConfigStore
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{BoundedIdentifier, RequestOutcome}
-  alias LassoCore.Outcome
 
   @max_batch_requests Application.compile_env(:lasso, :max_batch_requests, 50)
 
@@ -25,7 +24,7 @@ defmodule LassoWeb.RPC.Helpers do
       case Map.get(conn.params, "_json", conn.params) do
         batch when is_list(batch) and (batch == [] or length(batch) > @max_batch_requests) ->
           RequestOutcome.publish(
-            Outcome.envelope(id, conn.status || 200, error.code, error.category)
+            RequestOutcome.envelope(id, conn.status || 200, error.code, error.category)
           )
 
         [_ | _] = batch ->
@@ -54,7 +53,7 @@ defmodule LassoWeb.RPC.Helpers do
         category
       ) do
     if RequestOutcome.configured?() do
-      RequestOutcome.publish(Outcome.envelope(http_op_id(conn), status, code, category))
+      RequestOutcome.publish(RequestOutcome.envelope(http_op_id(conn), status, code, category))
     else
       :ok
     end
