@@ -45,6 +45,7 @@ defmodule Lasso.RPC.RequestContext do
           # Request identification
           request_id: String.t(),
           account_id: String.t() | nil,
+          actor_scope: term(),
           chain_id: pos_integer(),
           method: String.t(),
           params: list() | map(),
@@ -157,11 +158,12 @@ defmodule Lasso.RPC.RequestContext do
   @spec route_metadata(t()) :: map() | nil
   def route_metadata(ctx), do: Selection.route_metadata(ctx.routing_capture)
 
-  @derive {Inspect, except: [:routing_capture]}
+  @derive {Inspect, except: [:routing_capture, :actor_scope]}
   defstruct request_id: nil,
             outcome: nil,
             routing_capture: nil,
             account_id: nil,
+            actor_scope: nil,
             chain_id: nil,
             method: nil,
             params: [],
@@ -237,6 +239,7 @@ defmodule Lasso.RPC.RequestContext do
     %__MODULE__{
       request_id: request_id,
       account_id: Keyword.get(opts, :account_id),
+      actor_scope: Keyword.get(opts, :actor_scope),
       chain_id: chain_id,
       method: method,
       params: params,
@@ -257,6 +260,7 @@ defmodule Lasso.RPC.RequestContext do
     %__MODULE__{
       request_id: bounded_request_id(opts.request_id),
       account_id: opts.account_id,
+      actor_scope: Lasso.RPC.RequestOutcome.actor_scope(opts.actor_scope),
       chain_id: chain_id,
       method: method,
       params: params,

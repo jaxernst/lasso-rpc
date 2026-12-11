@@ -20,24 +20,18 @@ defmodule LassoWeb.RPC.Helpers do
   def reject_http_body(conn, error, chain_id \\ nil) do
     if RequestOutcome.configured?() do
       id = http_op_id(conn)
+      scope = actor_scope(conn)
 
       case Map.get(conn.params, "_json", conn.params) do
         batch when is_list(batch) and (batch == [] or length(batch) > @max_batch_requests) ->
-          RequestOutcome.publish(
-            RequestOutcome.envelope(id, conn.status || 200, error.code, error.category)
-          )
+          publish_envelope(id, conn.status || 200, error.code, error.category, scope)
 
         [_ | _] = batch ->
           for {item, index} <- Enum.with_index(batch),
-              do:
-                RequestOutcome.publish(
-                  RequestOutcome.local(:local_error, error, http_item(item, id, index, chain_id))
-                )
+              do: publish_rejected_item(item, id, index, chain_id, scope, error)
 
         item ->
-          RequestOutcome.publish(
-            RequestOutcome.local(:local_error, error, http_item(item, id, nil, chain_id))
-          )
+          publish_rejected_item(item, id, nil, chain_id, scope, error)
       end
     end
 
@@ -53,7 +47,7 @@ defmodule LassoWeb.RPC.Helpers do
         category
       ) do
     if RequestOutcome.configured?() do
-      RequestOutcome.publish(RequestOutcome.envelope(http_op_id(conn), status, code, category))
+      publish_envelope(http_op_id(conn), status, code, category, actor_scope(conn))
     else
       :ok
     end
@@ -73,7 +67,22 @@ defmodule LassoWeb.RPC.Helpers do
     BoundedIdentifier.encode_optional(id)
   end
 
-  defp http_item(body, id, index, chain_id) do
+  @doc false
+  def actor_scope(conn), do: RequestOutcome.actor_scope(conn.private[:lasso_actor_scope])
+
+  defp publish_envelope(id, status, code, category, scope) do
+    RequestOutcome.envelope(id, status, code, category)
+    |> Map.put(:actor_scope, scope)
+    |> RequestOutcome.publish()
+  end
+
+  defp publish_rejected_item(item, id, index, chain_id, scope, error),
+    do:
+      RequestOutcome.publish(
+        RequestOutcome.local(:local_error, error, http_item(item, id, index, chain_id, scope))
+      )
+
+  defp http_item(body, id, index, chain_id, scope) do
     method =
       case body do
         %{"method" => method} when is_binary(method) -> method
@@ -85,6 +94,7 @@ defmodule LassoWeb.RPC.Helpers do
       method: method,
       chain_id: chain_id,
       batch_position: index,
+      actor_scope: scope,
       ingress_transport: :http
     }
   end

@@ -35,7 +35,7 @@ defmodule LassoWeb.RPC.BatchResult do
   # Completion carries its own billing decision, including when the transport suppresses a reply.
   defp outcome(%{outcome: %{} = outcome}, _response, _item, _fallback), do: outcome
 
-  defp outcome(_context, response, item, {transport, op_id, chain_id}) do
+  defp outcome(_context, response, item, {transport, op_id, chain_id, actor_scope}) do
     {ending, attempts, error} =
       case response do
         %Response.Error{error: error} ->
@@ -52,6 +52,7 @@ defmodule LassoWeb.RPC.BatchResult do
       chain_id: item[:chain_id] || chain_id,
       batch_position: item.index,
       attempts: attempts,
+      actor_scope: Map.get(item, :actor_scope, actor_scope),
       ingress_transport: transport
     })
   end

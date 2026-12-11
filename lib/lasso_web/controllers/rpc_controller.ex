@@ -302,7 +302,7 @@ defmodule LassoWeb.RPCController do
           |> Map.fetch!(:items)
       end
 
-    fallback = {:http, Helpers.http_op_id(conn), chain}
+    fallback = {:http, Helpers.http_op_id(conn), chain, Helpers.actor_scope(conn)}
 
     {responses, discarded} =
       immediate
@@ -465,6 +465,7 @@ defmodule LassoWeb.RPCController do
         method: method,
         chain_id: chain,
         batch_position: index,
+        actor_scope: Helpers.actor_scope(conn),
         attempts: attempts,
         ingress_transport: :http
       })
@@ -610,7 +611,8 @@ defmodule LassoWeb.RPCController do
   end
 
   defp strategy_from(conn, params) do
-    conn.assigns[:requested_provider_strategy] ||
+    conn.private[:lasso_effective_strategy] ||
+      conn.assigns[:requested_provider_strategy] ||
       conn.assigns[:provider_strategy] ||
       Helpers.normalize_strategy_token(params["strategy"]) ||
       StrategyRegistry.default_strategy()

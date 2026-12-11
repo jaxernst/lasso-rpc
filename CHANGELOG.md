@@ -9,6 +9,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- Embedded hosts can select an HTTP route and authorize WebSocket requests with an opaque actor scope on Outcomes. Upgrade and message grants both return `{:ok, route, actor_scope}`.
+
 - WebSocket endpoints accept JSON-RPC batch messages and return one response array.
 
 - Hosts can supervise the routing engine as a Mix dependency and mount Lasso's

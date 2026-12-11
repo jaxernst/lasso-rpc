@@ -13,6 +13,7 @@ defmodule LassoWeb.RPCController.BatchExecutor do
     :op_id,
     :meta,
     :chain_id,
+    :actor_scope,
     :notification_settlement
   ]
 
