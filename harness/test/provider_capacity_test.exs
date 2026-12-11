@@ -2,6 +2,7 @@ defmodule Lasso.Harness.ProviderCapacityTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Discovery
   alias Lasso.Discovery.{Probes.Limits, Probes.WebSocket, Response}
   alias Lasso.Fleet.Source
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
@@ -113,9 +114,6 @@ defmodule Lasso.Harness.ProviderCapacityTest do
         send(owner, {:admitted_probe, pid})
         {:ok, {owner, ref}}
 
-      :discovery, %{target: {:endpoint, ^url, :http}, count: count} when count > 1 ->
-        {:deny, 100, :busy}
-
       :connection, %{target: {:endpoint, "ws://127.0.0.1:1", :ws}, origin: :discovery} ->
         {:deny, 80, :connections}
     end)
@@ -139,11 +137,52 @@ defmodule Lasso.Harness.ProviderCapacityTest do
 
       assert %{connected: false, error: {:provider_capacity, 80, :connections}} =
                WebSocket.probe("ws://127.0.0.1:1", timeout: 100)
+    after
+      Fleet.stop(fleet)
+    end
+  end
 
-      Fleet.pace(fleet, 0)
+  test "locally denied discovery measurements contribute no limit recommendation" do
+    fleet = Fleet.start!(self(), "capacity-discovery-limits")
+    single_calls = :atomics.new(1, [])
+    url = fleet.url
+    Fleet.script(fleet, "eth_blockNumber", [], {:answer, "0x1234"})
+    Fleet.script(fleet, "eth_getLogs", [], {:answer, []})
+    Application.put_env(:lasso, :provider_capacity, Adapter)
 
-      assert %{batch_requests: %{status: :inconclusive, reason: {:provider_capacity, 100, :busy}}} =
-               Limits.probe(url, tests: [:batch_requests])
+    Application.put_env(:lasso, :probe_capacity_fixture, fn
+      :discovery, %{target: {:endpoint, ^url, :http}, count: 1} ->
+        if :atomics.add_get(single_calls, 1, 1) <= 2, do: {:ok, nil}, else: {:deny, 100, :busy}
+
+      :discovery, %{target: {:endpoint, ^url, :http}} ->
+        {:deny, 100, :busy}
+    end)
+
+    on_exit(fn ->
+      Application.delete_env(:lasso, :provider_capacity)
+      Application.delete_env(:lasso, :probe_capacity_fixture)
+    end)
+
+    try do
+      probes = [:address_count, :batch_requests, :block_params]
+      results = Limits.probe(url, tests: probes)
+
+      for probe <- probes do
+        assert %{
+                 status: :inconclusive,
+                 value: nil,
+                 reason: {:provider_capacity, 100, :busy},
+                 recommendation: "Measurement skipped due to local provider capacity"
+               } = results[probe]
+      end
+
+      assert Discovery.generate_capabilities_config(%{limits: results}) == %{}
+
+      assert [
+               %{request: %{"method" => "eth_blockNumber"}},
+               %{request: %{"method" => "eth_getLogs", "params" => [%{"address" => [_]}]}}
+             ] =
+               Fleet.drain(fleet)
     after
       Fleet.stop(fleet)
     end

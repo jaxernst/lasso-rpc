@@ -75,8 +75,11 @@ defmodule Lasso.Discovery.Probes.Limits do
     current_block = get_current_block(url, timeout)
 
     Enum.reduce(tests, %{}, fn test, acc ->
-      result = run_test(test, url, chain, current_block, timeout, context)
-      Map.put(acc, test, result)
+      Map.put(
+        acc,
+        test,
+        measure(fn -> run_test(test, url, chain, current_block, timeout, context) end)
+      )
     end)
   end
 
@@ -86,9 +89,29 @@ defmodule Lasso.Discovery.Probes.Limits do
   @spec available_tests() :: [test_name()]
   def available_tests, do: @available_tests
 
+  # A local refusal ends this measurement before a reducer can treat it as provider evidence.
+  defp measure(run) do
+    run.()
+  catch
+    {__MODULE__, reason} ->
+      %{
+        status: :inconclusive,
+        value: nil,
+        reason: reason,
+        recommendation: "Measurement skipped due to local provider capacity"
+      }
+  end
+
+  defp measurement_result({:error, {:provider_capacity, _, _} = reason}),
+    do: throw({__MODULE__, reason})
+
+  defp measurement_result(result), do: result
+
   # Individual test implementations
 
-  defp run_test(:block_range, url, _chain, current_block, timeout, context) do
+  defp run_test(:block_range, url, _chain, height, timeout, context) do
+    current_block = measurement_result(height)
+
     if current_block do
       test_block_range(url, current_block, timeout, context)
     else
@@ -109,7 +132,7 @@ defmodule Lasso.Discovery.Probes.Limits do
   end
 
   defp run_test(:archive_support, url, _chain, current_block, timeout, context) do
-    test_archive_support(url, current_block, timeout, context)
+    test_archive_support(url, measurement_result(current_block), timeout, context)
   end
 
   defp run_test(:rate_limit, url, _chain, _current_block, timeout, _context) do
@@ -251,26 +274,17 @@ defmodule Lasso.Discovery.Probes.Limits do
   defp test_batch_requests(url, timeout) do
     test_sizes = [10, 50, 100]
 
-    {max_size, result} =
+    {max_size, _} =
       Enum.reduce_while(test_sizes, {0, nil}, fn size, {_acc, _} ->
         case test_batch_size(url, size, timeout) do
           {:ok, actual} -> {:cont, {size, actual}}
           {:partial, actual} -> {:halt, {actual, :partial}}
-          {:error, {:provider_capacity, _, _} = reason} -> {:halt, {0, reason}}
           {:error, _} -> {:halt, {0, :error}}
           {:server_error, _} -> {:cont, {0, nil}}
         end
       end)
 
     cond do
-      match?({:provider_capacity, _, _}, result) ->
-        %{
-          status: :inconclusive,
-          value: nil,
-          reason: result,
-          recommendation: "Batch measurement skipped due to local provider capacity"
-        }
-
       max_size >= 100 ->
         %{
           status: :supported,
@@ -296,7 +310,8 @@ defmodule Lasso.Discovery.Probes.Limits do
         %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: i}
       end
 
-    Response.batch(url, batch_requests, timeout, fn
+    url
+    |> Response.batch(batch_requests, timeout, fn
       {:ok, %{status: 200, body: response_body}} ->
         case Jason.decode(response_body) do
           {:ok, responses} when is_list(responses) ->
@@ -320,6 +335,7 @@ defmodule Lasso.Discovery.Probes.Limits do
       {:error, reason} ->
         {:error, reason}
     end)
+    |> measurement_result()
   end
 
   defp valid_batch_response?(responses, size) when length(responses) == size do
@@ -504,7 +520,7 @@ defmodule Lasso.Discovery.Probes.Limits do
       1..num_requests
       |> Task.async_stream(
         fn _i ->
-          case make_request(url, "eth_blockNumber", [], timeout) do
+          case request(url, "eth_blockNumber", [], timeout) do
             {:ok, %{"result" => _}} -> :ok
             {:ok, %{"error" => error}} -> {:error, error}
             {:rate_limited, _} -> :rate_limited
@@ -515,7 +531,10 @@ defmodule Lasso.Discovery.Probes.Limits do
         max_concurrency: 50,
         timeout: timeout + 1000
       )
-      |> Enum.to_list()
+      |> Enum.map(fn
+        {:ok, reply} -> {:ok, measurement_result(reply)}
+        exit -> exit
+      end)
 
     duration = System.monotonic_time(:millisecond) - start_time
 
@@ -567,20 +586,26 @@ defmodule Lasso.Discovery.Probes.Limits do
 
   # Helper: Get current block number
   defp get_current_block(url, timeout) do
-    case make_request(url, "eth_blockNumber", [], timeout) do
+    case request(url, "eth_blockNumber", [], timeout) do
       {:ok, %{"result" => hex}} ->
         case Quantity.decode(hex) do
           {:ok, height} -> height
           _ -> nil
         end
 
+      {:error, {:provider_capacity, _, _}} = denial ->
+        denial
+
       _ ->
         nil
     end
   end
 
+  defp make_request(url, method, params, timeout),
+    do: measurement_result(request(url, method, params, timeout))
+
   # Reject malformed envelopes and mismatched IDs before recording probe evidence.
-  defp make_request(url, method, params, timeout) do
+  defp request(url, method, params, timeout) do
     case Response.request_decoded(%{url: url}, method, params, timeout: timeout) do
       {:error, {:rate_limit, payload}} ->
         {:rate_limited, payload}

@@ -939,6 +939,8 @@ An acquire callback failure is counted and routing proceeds without a lease.
 Each acquire receives a `target` in its facts. Routed work uses
 `{:instance, instance_id, transport}`. Unresolved discovery uses
 `{:endpoint, url, transport}`, including when probing a WebSocket connection.
+Discovery limit measurements that encounter local capacity denial are
+inconclusive and contribute no configuration recommendation.
 Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
 lease if that owner is killed.
