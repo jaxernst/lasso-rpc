@@ -30,7 +30,7 @@ defmodule LassoWeb.Dashboard do
 
     socket = assign(socket, :active_tab, valid_tab(Map.get(params, "tab", "overview")))
 
-    profiles = available_profiles(ConfigStore.list_profiles())
+    profiles = available_profiles(ConfigStore.list_profile_ids_for_scope(:system))
     selected_profile = determine_initial_profile(params, session, profiles)
 
     if connected?(socket) do

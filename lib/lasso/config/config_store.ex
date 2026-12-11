@@ -247,10 +247,10 @@ defmodule Lasso.Config.ConfigStore do
   end
 
   @doc """
-  Lists all profile IDs in the file-backed `:system` scope.
+  Lists all profile IDs in the `:system` scope.
   """
   @spec list_profile_ids_for_scope(:system) :: [profile_id()]
-  def list_profile_ids_for_scope(:system), do: list_profiles()
+  def list_profile_ids_for_scope(:system), do: Enum.map(system_profiles(), & &1.profile_id)
 
   @doc """
   Returns display-ready profile summaries for the given scope.
@@ -270,27 +270,20 @@ defmodule Lasso.Config.ConfigStore do
           }
         ]
   def list_profile_summaries(:system) do
-    scope = :system
+    Enum.map(system_profiles(), &Map.take(&1, [:profile_id, :slug, :name, :logo, :unlisted]))
+  end
 
-    scope
-    |> list_profile_ids_for_scope()
-    |> Enum.flat_map(fn profile_id ->
-      case get_profile(profile_id) do
-        {:ok, meta} ->
-          [
-            %{
-              profile_id: profile_id,
-              slug: meta.slug,
-              name: meta.name,
-              logo: meta.logo,
-              unlisted: meta.unlisted
-            }
-          ]
+  defp system_profiles do
+    case :persistent_term.get(@persistent_term_key, nil) do
+      %{publication: publication} ->
+        for id <- Tables.lookup(publication, :config, {:profile_list}, []),
+            %ProfileMeta{scope: :system} = meta <-
+              [Tables.lookup(publication, :config, {:profile, id, :meta}, nil)],
+            do: meta
 
-        {:error, :not_found} ->
-          []
-      end
-    end)
+      _ ->
+        []
+    end
   end
 
   @doc """

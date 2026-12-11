@@ -60,7 +60,7 @@ defmodule Lasso.Config.ProfileValidator do
           | {:error, validation_error(), String.t()}
 
   @doc """
-  Validates a profile parameter and ensures it exists in ConfigStore.
+  Resolves a profile slug to its system profile ID.
 
   ## Examples
 
@@ -113,8 +113,8 @@ defmodule Lasso.Config.ProfileValidator do
 
   defp validate_existence(canonical, original) do
     case ConfigStore.resolve(:system, canonical) do
-      {:ok, _profile_id} ->
-        {:ok, canonical}
+      {:ok, profile_id} ->
+        {:ok, profile_id}
 
       {:error, :not_found} ->
         {:error, :profile_not_found, "Profile '#{original}' not found"}

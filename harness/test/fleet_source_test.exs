@@ -89,6 +89,85 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
+  test "standalone HTTP and WebSocket carry the system ID when its slug names a scoped profile" do
+    public_upstream = Fleet.start!(self(), "system-id")
+    scoped_upstream = Fleet.start!(self(), "scoped-id")
+    system = Tenant.open!([public_upstream])
+    scoped = Tenant.open!([scoped_upstream])
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+
+    try do
+      documents =
+        Enum.map(original, fn
+          %{profile_id: id} = doc when id == system.profile -> %{doc | slug: scoped.profile}
+          %{profile_id: id} = doc when id == scoped.profile -> %{doc | scope: "private"}
+          doc -> doc
+        end)
+
+      assert :ok = Source.push({source, 1, documents})
+      Fleet.script(public_upstream, @method, [], {:answer, "0x11"})
+      Fleet.script(scoped_upstream, @method, [], {:answer, "0x22"})
+
+      route = %{system | rpc_url: String.replace(system.rpc_url, system.profile, scoped.profile)}
+      http = Rpc.call(route, @method)
+      wire = wire(route)
+
+      try do
+        Rpc.send!(wire, @method, [], 1)
+        ref = wire.reference
+        assert_receive {:rpc_frame, ^ref, {:text, frame}}, 3_000
+        assert {http.body["result"], Jason.decode!(frame)["result"]} == {"0x11", "0x11"}
+        assert {"x-lasso-profile", scoped.profile} in http.headers
+      after
+        Rpc.close!(wire)
+      end
+    after
+      assert :ok = Source.push({source, 2, original})
+      Tenant.close!(scoped)
+      Tenant.close!(system)
+      Fleet.stop(scoped_upstream)
+      Fleet.stop(public_upstream)
+    end
+  end
+
+  test "a collision in the scoped slug index leaves the revision available for a corrected push" do
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+    first = scoped_document("index-a", "first")
+    second = scoped_document("index-b", "second")
+
+    try do
+      documents = original ++ [first, second]
+      assert :ok = Source.push({source, 1, documents})
+      collision = original ++ [first, %{second | scope: first.scope}]
+      assert {:error, :duplicate_profile_slug} = Source.push({source, 2, collision})
+      assert {:ok, "index-a"} = ConfigStore.resolve(first.scope, first.slug)
+      assert {:ok, "index-b"} = ConfigStore.resolve(second.scope, second.slug)
+      assert :ok = Source.push({source, 2, documents})
+    after
+      assert :ok = Source.push({source, 3, original})
+    end
+  end
+
+  test "standalone system inventory excludes scoped profiles and summaries" do
+    original = ConfigStore.published_fleet().documents
+    source = make_ref()
+    document = scoped_document("private-inventory", "host-scope")
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      assert document.profile_id in ConfigStore.list_profiles()
+      system_ids = for %{scope: :system, profile_id: id} <- original, do: id
+      assert Enum.sort(ConfigStore.list_profile_ids_for_scope(:system)) == Enum.sort(system_ids)
+
+      assert Enum.sort(Enum.map(ConfigStore.list_profile_summaries(:system), & &1.profile_id)) ==
+               Enum.sort(system_ids)
+    after
+      assert :ok = Source.push({source, 2, original})
+    end
+  end
+
   test "rejected pushes preserve traffic and a crashing source leaves the fleet serving" do
     provider = Fleet.start!(self(), "source")
     tenant = Tenant.open!([provider])
@@ -1275,6 +1354,10 @@ defmodule Lasso.Harness.FleetSourceTest do
   defp endpoint(tenant, path) do
     url = URI.merge(tenant.rpc_url, path) |> URI.to_string()
     Finch.build(:get, url) |> Finch.request(Lasso.Finch)
+  end
+
+  defp scoped_document(id, scope) do
+    %{profile_id: id, scope: scope, slug: "shared-slug", name: "Scoped profile", chains: %{}}
   end
 
   defp without_profile(tenant),

@@ -74,9 +74,10 @@ defmodule LassoWeb.RPCSocket do
 
     admission = Admission.configured()
 
-    with {:ok, %{profile: profile_slug, strategy: strategy} = route, scope} <-
+    with {:ok, %{profile: profile_id, strategy: strategy} = route, scope} <-
            connect_route(admission, transport_info, params["profile"], connection_id, strategy),
-         {:ok, profile_meta} <- ConfigStore.get_profile(profile_slug),
+         {:ok, profile_meta} <- ConfigStore.get_profile(profile_id),
+         {:ok, profile_slug} <- profile_display(admission, profile_meta),
          {:ok, chain_id} <- resolve_chain_id(profile_meta.profile_id, chain_identifier),
          :ok <-
            validate_provider_override(
@@ -144,13 +145,17 @@ defmodule LassoWeb.RPCSocket do
   defp connect_route(admission, transport, profile, connection, strategy) do
     case admission do
       nil ->
-        with {:ok, slug} <- validate_profile(profile, connection),
-             do: {:ok, %{profile: slug, strategy: strategy}, nil}
+        with {:ok, profile_id} <- validate_profile(profile, connection),
+             do: {:ok, %{profile: profile_id, strategy: strategy}, nil}
 
       adapter ->
         Admission.invoke(adapter, {:connect, transport})
     end
   end
+
+  defp profile_display(nil, %{scope: :system, slug: slug}), do: {:ok, slug}
+  defp profile_display(nil, _meta), do: {:error, :not_found}
+  defp profile_display(_admission, %{profile_id: profile_id}), do: {:ok, profile_id}
 
   @doc false
   def connect_error(conn, %JError{} = error), do: connect_error(conn, {403, [], error})

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.
+- Standalone HTTP and WebSocket routes use the system profile ID when it differs from the URL slug.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 
 ## [0.14.0] - 2026-12-11

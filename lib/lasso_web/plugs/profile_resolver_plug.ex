@@ -39,19 +39,17 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
   def call(conn, _opts) do
     slug = Map.get(conn.path_params, "profile", @default_profile)
 
-    case effective_profile(conn, slug) do
-      {:ok, profile} ->
-        case ConfigStore.get_profile(profile) do
-          {:ok, meta} ->
-            conn
-            |> put_resp_header("x-lasso-profile", profile)
-            |> assign(:profile_slug, profile)
-            |> assign(:profile_id, meta.profile_id)
-            |> assign(:profile, meta)
-
-          {:error, :not_found} ->
-            return_error(conn, :profile_not_found, "Profile '#{profile}' not found")
-        end
+    with {:ok, profile_id} <- effective_profile(conn, slug),
+         {:ok, meta} <- ConfigStore.get_profile(profile_id),
+         {:ok, display} <- profile_display(conn, meta) do
+      conn
+      |> put_resp_header("x-lasso-profile", display)
+      |> assign(:profile_slug, display)
+      |> assign(:profile_id, profile_id)
+      |> assign(:profile, meta)
+    else
+      {:error, :not_found} ->
+        return_error(conn, :profile_not_found, "Profile '#{slug}' not found")
 
       {:error, error_type, message} ->
         return_error(conn, error_type, message)
@@ -62,6 +60,12 @@ defmodule LassoWeb.Plugs.ProfileResolverPlug do
     do: {:ok, profile}
 
   defp effective_profile(_conn, slug), do: ProfileValidator.validate(slug)
+
+  defp profile_display(%Plug.Conn{private: %{lasso_effective_profile: profile}}, _meta),
+    do: {:ok, profile}
+
+  defp profile_display(_conn, %{scope: :system, slug: slug}), do: {:ok, slug}
+  defp profile_display(_conn, _meta), do: {:error, :not_found}
 
   defp return_error(conn, error_type, message) do
     {http_status, jsonrpc_code} = error_codes(error_type)

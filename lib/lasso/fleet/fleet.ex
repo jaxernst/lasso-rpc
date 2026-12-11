@@ -21,7 +21,8 @@ defmodule Lasso.Fleet do
 
   def build(%{documents: documents} = input) when is_list(documents) do
     with :ok <- validate_unique_profile_ids(documents),
-         :ok <- validate_documents(documents, Map.get(input, :global_publication?, false)) do
+         :ok <- validate_documents(documents, Map.get(input, :global_publication?, false)),
+         :ok <- validate_unique_profile_slugs(documents) do
       profiles =
         Map.new(documents, fn spec ->
           {spec.profile_id, Map.new(spec.chains, fn {_, chain} -> {chain.chain_id, chain} end)}
@@ -311,6 +312,14 @@ defmodule Lasso.Fleet do
     else
       {:error, :invalid_or_duplicate_profile_id}
     end
+  end
+
+  defp validate_unique_profile_slugs(documents) do
+    keys = Enum.map(documents, &{&1.scope, &1.slug})
+
+    if length(keys) == MapSet.size(MapSet.new(keys)),
+      do: :ok,
+      else: {:error, :duplicate_profile_slug}
   end
 
   @doc false
