@@ -143,7 +143,6 @@ defmodule DownstreamHostTest do
     engine = Process.whereis(Lasso.Supervisor)
     {:dictionary, dictionary} = Process.info(engine, :dictionary)
     [parent | _] = Keyword.fetch!(dictionary, :"$ancestors")
-    endpoint = Process.whereis(DownstreamHost.Endpoint)
     finch = __MODULE__.GapClient
     start_supervised!(Supervisor.child_spec({Finch, name: finch}, id: finch))
     {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
@@ -159,16 +158,46 @@ defmodule DownstreamHostTest do
 
       request = %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 7}
 
-      assert {:ok, %Finch.Response{status: 503}} =
+      assert {:ok, %Finch.Response{status: 503, body: body}} =
                rpc_request(port, "/rpc/fixture", request, finch)
+
+      assert %{
+               "jsonrpc" => "2.0",
+               "id" => nil,
+               "error" => %{
+                 "code" => -32_008,
+                 "message" => "Local request byte capacity unavailable"
+               }
+             } = Jason.decode!(body)
     after
       stop_supervised!(finch)
       :sys.resume(parent)
       replacement(Lasso.Supervisor, engine, 800)
-      replacement(DownstreamHost.Endpoint, endpoint, 300)
-      {:ok, {_, current_port}} = DownstreamHost.Endpoint.server_info(:http)
-      assert_serving(current_port)
+      assert_serving(await_http_port(System.monotonic_time(:millisecond) + 3_000))
     end
+  end
+
+  defp await_http_port(deadline) do
+    case http_listener() do
+      {:ok, {_, port}} when is_integer(port) ->
+        port
+
+      pending ->
+        if System.monotonic_time(:millisecond) >= deadline do
+          flunk("replacement endpoint did not register its HTTP listener: #{inspect(pending)}")
+        end
+
+        receive do
+        after
+          10 -> await_http_port(deadline)
+        end
+    end
+  end
+
+  defp http_listener do
+    DownstreamHost.Endpoint.server_info(:http)
+  rescue
+    ArgumentError -> {:error, :endpoint_starting}
   end
 
   defp owned_tables(engine) do
