@@ -90,6 +90,18 @@ defmodule LassoWeb.DashboardLiveTest do
       assert %{"chains" => []} = json_response(chains, 200)
       assert {:error, :not_found} = EventStream.ensure_started(scoped.profile_id)
       refute html =~ "Private dashboard"
+
+      system = %{
+        scoped
+        | profile_id: "returning-system",
+          scope: :system,
+          name: "Returning system"
+      }
+
+      assert :ok = Source.push({source, 2, [scoped, system]})
+      Eventually.assert_eventually(fn -> has_element?(view, "#network-topology") end)
+      assert :sys.get_state(view.pid).socket.assigns.selected_profile == system.profile_id
+      refute render(view) =~ "Private dashboard"
     after
       assert :ok = ConfigStore.reload()
     end

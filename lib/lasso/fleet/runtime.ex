@@ -51,8 +51,8 @@ defmodule Lasso.Fleet.Runtime do
   def reconcile(previous, fleet, notify_all?) do
     Phoenix.PubSub.local_broadcast(
       Lasso.PubSub,
-      Lasso.Topics.config_fleet_updated(),
-      :fleet_updated
+      Lasso.Topics.config_profile_changes(),
+      {:fleet_updated, Lasso.Fleet.SystemView.current()}
     )
 
     previous_fleet = (previous || %{})[:fleet]

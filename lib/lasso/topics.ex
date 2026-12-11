@@ -27,9 +27,6 @@ defmodule Lasso.Topics do
   @spec block_cache_updates(profile_id()) :: String.t()
   def block_cache_updates(profile_id), do: "block_cache:updates:#{profile_id}"
 
-  @spec config_fleet_updated() :: String.t()
-  def config_fleet_updated, do: "config:fleet_updated"
-
   @spec config_profile_updated(profile_id()) :: String.t()
   def config_profile_updated(profile_id), do: "config:profile_updated:#{profile_id}"
 

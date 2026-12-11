@@ -157,11 +157,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   @impl true
   def handle_call(
         {:subscribe, client_pid, pool_key, subscription_key, provider_constraint,
-         request_owner_pid, deadline_us, bounded_delivery?},
+         request_owner_pid, deadline_us, bounded_delivery?, admission},
         from,
         state
       ) do
     with :ok <- authorize_operation(request_owner_pid, client_pid, deadline_us),
+         :ok <- authorize_profile(state.profile, admission),
          :ok <- validate_provider_constraint(state, subscription_key, provider_constraint) do
       subscription_id = generate_id()
 
@@ -390,7 +391,15 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
     {:subscribe, client_pid, pool_key(key, provider_constraint), key, provider_constraint,
      Keyword.get(opts, :request_owner_pid), Keyword.get(opts, :deadline_us),
-     Keyword.get(opts, :bounded_delivery?, false)}
+     Keyword.get(opts, :bounded_delivery?, false), Keyword.get(opts, :profile_admission)}
+  end
+
+  defp authorize_profile(_profile, nil), do: :ok
+
+  defp authorize_profile(profile, admission) do
+    if ConfigStore.admitted_profile?(Lasso.Providers.Catalog.snapshot(), profile, admission),
+      do: :ok,
+      else: {:error, Lasso.Config.ProfileValidator.unknown_profile(profile)}
   end
 
   defp unsubscribe_checked_message(subscription_id, opts) do

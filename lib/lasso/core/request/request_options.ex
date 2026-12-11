@@ -17,6 +17,7 @@ defmodule Lasso.RPC.RequestOptions do
 
   @enforce_keys [:timeout_ms]
   defstruct profile: @default_profile,
+            profile_admission: nil,
             requested_profile: nil,
             account_id: nil,
             strategy: :load_balanced,
@@ -44,6 +45,7 @@ defmodule Lasso.RPC.RequestOptions do
 
   @type t :: %__MODULE__{
           profile: String.t(),
+          profile_admission: Lasso.Config.ConfigStore.profile_admission() | nil,
           requested_profile: String.t() | nil,
           account_id: String.t() | nil,
           strategy: strategy,

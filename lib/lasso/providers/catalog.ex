@@ -17,7 +17,8 @@ defmodule Lasso.Providers.Catalog do
           optional(:request_aggregates) => map(),
           optional(:request_budgets) => map(),
           optional(:fleet) => Fleet.t(),
-          optional(:source_revisions) => map()
+          optional(:source_revisions) => map(),
+          optional(:system_view) => map()
         }
 
   @doc """

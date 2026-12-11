@@ -9,6 +9,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   use LassoWeb, :live_component
 
   alias Lasso.BlockSync.Observation
+  alias Lasso.Fleet.SystemView
   alias LassoWeb.Components.DetailPanelComponents
   alias LassoWeb.Components.RegionSelector
 
@@ -16,8 +17,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
     Formatting,
     Helpers,
     ProviderStatusProjection,
-    StatusHelpers,
-    SystemProfile
+    StatusHelpers
   }
 
   require Logger
@@ -27,16 +27,16 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
     provider_connection = Enum.find(assigns.connections, &(&1.id == assigns.provider_id))
 
     budget =
-      SystemProfile.read(assigns.selected_profile, nil, fn ->
-        with %{instance_id: id} <- provider_connection,
-             {:ok, config} <- Lasso.Providers.Catalog.get_instance(id) do
-          Lasso.Core.Transport.UpstreamAdmission.budget_stats(
-            Map.get(config, :request_budget_handle)
-          )
-        else
-          _ -> nil
-        end
-      end)
+      with %{id: id, chain_id: chain, instance_id: instance} <- provider_connection,
+           %{instance: config} <-
+             Enum.find(
+               SystemView.providers(assigns.selected_profile, chain),
+               &(&1.provider_id == id and &1.instance_id == instance)
+             ) do
+        Lasso.Core.Transport.UpstreamAdmission.budget_stats(
+          Map.get(config, :request_budget_handle)
+        )
+      end
 
     socket = assign(socket, :request_budget, budget)
 

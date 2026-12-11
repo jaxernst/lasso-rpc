@@ -3,7 +3,8 @@ defmodule LassoWeb.Dashboard do
   use LassoWeb, :live_view
   require Logger
 
-  alias Lasso.Config.{ConfigStore, ProfileValidator}
+  alias Lasso.Config.ConfigStore
+  alias Lasso.Fleet.SystemView
   alias Lasso.Providers.Catalog
   alias LassoWeb.Components.ClusterStatus
   alias LassoWeb.Components.DashboardComponents
@@ -20,8 +21,7 @@ defmodule LassoWeb.Dashboard do
     Helpers,
     MessageHandlers,
     MetricsHelpers,
-    ProviderConnection,
-    SystemProfile
+    ProviderConnection
   }
 
   @staleness_threshold_ms 30_000
@@ -32,10 +32,13 @@ defmodule LassoWeb.Dashboard do
     socket = assign(socket, :active_tab, valid_tab(Map.get(params, "tab", "overview")))
 
     if connected?(socket),
-      do: Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_fleet_updated())
+      do: Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_changes())
 
-    profiles = ConfigStore.list_profile_ids_for_scope(:system)
-    selected_profile = determine_initial_profile(params, session, profiles)
+    projection = SystemView.current()
+    profiles = SystemView.profile_ids(projection)
+
+    selected_profile =
+      resolve_profile(params["profile"] || session["selected_profile"], projection)
 
     if connected?(socket) do
       subscribe_profile(selected_profile)
@@ -52,7 +55,7 @@ defmodule LassoWeb.Dashboard do
 
     # Transform profile's chain names into map structures for the UI
     available_chains =
-      SystemProfile.chains(selected_profile)
+      SystemView.chains(selected_profile)
       |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{
@@ -67,7 +70,7 @@ defmodule LassoWeb.Dashboard do
       socket
       |> assign(:profiles, profiles)
       |> assign(:selected_profile, selected_profile)
-      |> assign(:profile_chains, SystemProfile.chains(selected_profile) |> Map.keys())
+      |> assign(:profile_chains, SystemView.chains(selected_profile) |> Map.keys())
       |> assign(:connections, [])
       |> assign(:last_updated, DateTime.utc_now() |> DateTime.to_string())
       |> assign(:selected_chain, nil)
@@ -141,27 +144,11 @@ defmodule LassoWeb.Dashboard do
   defp valid_tab(tab) when tab in ["overview", "metrics", "system"], do: tab
   defp valid_tab(_tab), do: "overview"
 
-  defp determine_initial_profile(params, session, profiles) do
-    cond do
-      profile = Map.get(params, "profile") ->
-        resolve_profile(profile, profiles)
-
-      profile = Map.get(session, "selected_profile") ->
-        resolve_profile(profile, profiles)
-
-      true ->
-        ConfigStore.default_system_profile_id(profiles)
-    end
-  end
-
-  defp resolve_profile(requested, profiles) do
-    if requested in profiles do
+  defp resolve_profile(requested, projection) do
+    if Map.has_key?(projection, requested) do
       requested
     else
-      case ProfileValidator.validate(requested) do
-        {:ok, profile} -> profile
-        _ -> ConfigStore.default_system_profile_id(profiles)
-      end
+      SystemView.resolve_slug(projection, requested) || SystemView.default_profile_id(projection)
     end
   end
 
@@ -174,7 +161,7 @@ defmodule LassoWeb.Dashboard do
   defp load_profile_meta(socket) do
     profile = socket.assigns.selected_profile
 
-    profile_meta = SystemProfile.metadata(profile) || %{name: profile}
+    profile_meta = SystemView.metadata(profile) || %{name: profile}
 
     socket
     |> assign(:profile_display_name, profile_meta.name)
@@ -188,7 +175,7 @@ defmodule LassoWeb.Dashboard do
     subscribe_profile(new_profile)
 
     available_chains =
-      SystemProfile.chains(new_profile)
+      SystemView.chains(new_profile)
       |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{
@@ -201,7 +188,7 @@ defmodule LassoWeb.Dashboard do
 
     socket
     |> assign(:selected_profile, new_profile)
-    |> assign(:profile_chains, SystemProfile.chains(new_profile) |> Map.keys())
+    |> assign(:profile_chains, SystemView.chains(new_profile) |> Map.keys())
     |> assign(:available_chains, available_chains)
     |> assign(:selected_chain, nil)
     |> assign(:selected_provider, nil)
@@ -228,13 +215,13 @@ defmodule LassoWeb.Dashboard do
   end
 
   @impl true
-  def handle_info(:fleet_updated, socket) do
-    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+  def handle_info({:fleet_updated, projection}, socket) do
+    profiles = SystemView.profile_ids(projection)
     selected = socket.assigns.selected_profile
     socket = assign(socket, :profiles, profiles)
 
     target =
-      if selected in profiles, do: selected, else: ConfigStore.default_system_profile_id(profiles)
+      if selected in profiles, do: selected, else: SystemView.default_profile_id(projection)
 
     if target == selected do
       subscribe_profile(target)
@@ -249,13 +236,11 @@ defmodule LassoWeb.Dashboard do
   def handle_info({kind, %{profile: profile} = data}, socket)
       when kind in [:dashboard_batch, :dashboard_snapshot] do
     socket =
-      if profile == socket.assigns.selected_profile do
-        SystemProfile.read(profile, socket, fn ->
-          case kind do
-            :dashboard_batch -> apply_dashboard_batch(data, socket)
-            :dashboard_snapshot -> apply_dashboard_snapshot(data, socket)
-          end
-        end)
+      if profile == socket.assigns.selected_profile and SystemView.active?(profile) do
+        case kind do
+          :dashboard_batch -> apply_dashboard_batch(data, socket)
+          :dashboard_snapshot -> apply_dashboard_snapshot(data, socket)
+        end
       else
         socket
       end
@@ -467,7 +452,7 @@ defmodule LassoWeb.Dashboard do
 
   @impl true
   def render(assigns) do
-    if SystemProfile.active?(assigns.selected_profile),
+    if SystemView.active?(assigns.selected_profile),
       do: render_dashboard(assigns),
       else: render_empty(assigns)
   end
@@ -931,9 +916,10 @@ defmodule LassoWeb.Dashboard do
   def handle_params(params, _url, socket) do
     tab_param = Map.get(params, "tab")
 
-    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+    projection = SystemView.current()
+    profiles = SystemView.profile_ids(projection)
     requested = Map.get(params, "profile")
-    selected = resolve_profile(requested || socket.assigns.selected_profile, profiles)
+    selected = resolve_profile(requested || socket.assigns.selected_profile, projection)
     socket = assign(socket, :profiles, profiles)
 
     socket =
@@ -1066,12 +1052,11 @@ defmodule LassoWeb.Dashboard do
 
   @impl true
   def handle_event("request_provider_statuses", _params, socket) do
-    statuses =
-      SystemProfile.read(socket.assigns.selected_profile, %{}, fn ->
-        socket.assigns.provider_statuses
-      end)
-
-    {:noreply, push_event(socket, "provider-statuses", %{statuses: statuses, snapshot: true})}
+    {:noreply,
+     push_event(socket, "provider-statuses", %{
+       statuses: socket.assigns.provider_statuses,
+       snapshot: true
+     })}
   end
 
   @impl true
@@ -1134,7 +1119,7 @@ defmodule LassoWeb.Dashboard do
 
   defp refresh_available_chains(socket) do
     available_chains =
-      SystemProfile.chains(socket.assigns.selected_profile)
+      SystemView.chains(socket.assigns.selected_profile)
       |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{

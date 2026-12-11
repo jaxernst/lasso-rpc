@@ -5,6 +5,8 @@ defmodule LassoWeb.MetricsController do
 
   alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Config.{ChainAlias, ConfigStore}
+  alias Lasso.Fleet.SystemView
+  alias Lasso.Providers.Catalog
   alias LassoWeb.Dashboard.{MetricsHelpers, ProviderConnection, ProviderStatusProjection}
 
   @doc """
@@ -13,11 +15,13 @@ defmodule LassoWeb.MetricsController do
   @spec metrics(Plug.Conn.t(), map()) :: Plug.Conn.t()
   def metrics(conn, %{"chain" => chain_name}) do
     Logger.info("Metrics requested for chain: #{chain_name}")
+    publication = Catalog.publication()
     profile = ConfigStore.default_system_profile_id()
 
-    with profile when is_binary(profile) <- profile,
-         {:ok, chain_id} <- ConfigStore.lookup_chain_id_in_profile(profile, chain_name) do
-      json(conn, collect_chain_metrics(chain_id, profile))
+    with {:ok, chain} <- SystemView.chain(profile, chain_name),
+         metrics <- collect_chain_metrics(chain, profile),
+         ^publication <- Catalog.publication() do
+      json(conn, metrics)
     else
       _ ->
         conn
@@ -41,10 +45,10 @@ defmodule LassoWeb.MetricsController do
     })
   end
 
-  defp collect_chain_metrics(chain_id, profile) do
-    {:ok, chain_config} = ConfigStore.get_chain(profile, chain_id)
-    {:ok, provider_configs} = ConfigStore.get_providers(profile, chain_id)
-
+  defp collect_chain_metrics(
+         %{chain_id: chain_id, providers: provider_configs} = chain_config,
+         profile
+       ) do
     # Get performance data from BenchmarkStore
     chain_stats = BenchmarkStore.get_chain_wide_stats(profile, chain_id)
     realtime_stats = BenchmarkStore.get_realtime_stats(profile, chain_id)
@@ -233,12 +237,9 @@ defmodule LassoWeb.MetricsController do
 
   defp available_chain_aliases(profile) do
     profile
-    |> ConfigStore.list_chains_for_profile()
-    |> Enum.map(fn chain_id ->
-      case ConfigStore.get_chain(profile, chain_id) do
-        {:ok, chain_config} -> ChainAlias.canonical_slug(chain_id, chain_config.url_aliases)
-        {:error, :not_found} -> ChainAlias.canonical_slug(chain_id)
-      end
+    |> SystemView.chains()
+    |> Enum.map(fn {chain_id, chain} ->
+      ChainAlias.canonical_slug(chain_id, chain.url_aliases)
     end)
   end
 

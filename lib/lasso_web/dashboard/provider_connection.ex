@@ -3,9 +3,10 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
   Fetches and builds provider connection data for the Dashboard from ETS.
   """
 
+  alias Lasso.Fleet.SystemView
   alias Lasso.Observations.HeadSnapshot
-  alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
-  alias LassoWeb.Dashboard.{StatusHelpers, SystemProfile}
+  alias Lasso.Providers.InstanceState
+  alias LassoWeb.Dashboard.StatusHelpers
   require Logger
 
   @doc false
@@ -30,24 +31,15 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
   def safe_endpoint(_), do: nil
 
   def fetch_connections(profile) do
-    SystemProfile.read(profile, [], fn ->
-      profile
-      |> SystemProfile.chains()
-      |> Map.keys()
-      |> Enum.flat_map(&fetch_chain_connections(profile, &1))
-    end)
-  end
-
-  defp fetch_chain_connections(profile, chain_id) do
-    reference_height = profile_reference_height(profile, chain_id)
-
-    profile
-    |> Catalog.get_profile_providers(chain_id)
-    |> Enum.map(&build_provider_connection(&1, profile, chain_id, reference_height))
+    for {chain, entries} <- SystemView.providers(profile),
+        reference_height = profile_reference_height(profile, chain),
+        provider <- entries do
+      build_provider_connection(provider, profile, chain, reference_height)
+    end
   end
 
   defp profile_reference_height(profile, chain_id) do
-    case HeadEvidence.snapshot(profile, chain_id) do
+    case SystemView.head_snapshot(profile, chain_id) do
       {:ok, %HeadSnapshot{qualification: :qualified, reference_height: height}} -> height
       _unqualified_or_missing -> nil
     end
@@ -57,11 +49,7 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
     instance_id = profile_provider.instance_id
     provider_id = profile_provider.provider_id
 
-    instance_config =
-      case Catalog.get_instance(instance_id) do
-        {:ok, config} -> config
-        _ -> %{}
-      end
+    instance_config = profile_provider.instance
 
     url = Map.get(instance_config, :url)
     ws_url = Map.get(instance_config, :ws_url)

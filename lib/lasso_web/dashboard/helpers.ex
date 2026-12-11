@@ -4,7 +4,7 @@ defmodule LassoWeb.Dashboard.Helpers do
   """
 
   alias Lasso.Config.{ChainAlias, ConfigStore}
-  alias LassoWeb.Dashboard.SystemProfile
+  alias Lasso.Fleet.SystemView
 
   @doc "Convert various number types to float"
   def to_float(value) when is_integer(value), do: value * 1.0
@@ -90,7 +90,7 @@ defmodule LassoWeb.Dashboard.Helpers do
 
   @doc "Get chain ID from chain name using config"
   def get_chain_id(profile, chain_name) do
-    case SystemProfile.chain(profile, chain_name) do
+    case SystemView.chain(profile, chain_name) do
       {:ok, %{chain_id: chain_id}} when is_integer(chain_id) ->
         to_string(chain_id)
 
@@ -113,7 +113,7 @@ defmodule LassoWeb.Dashboard.Helpers do
 
   @doc "Get human-readable display name for a chain from config"
   def get_chain_display_name(profile, chain_identifier) do
-    case SystemProfile.chain(profile, chain_identifier) do
+    case SystemView.chain(profile, chain_identifier) do
       {:ok, %{display_name: display_name}} when is_binary(display_name) ->
         display_name
 

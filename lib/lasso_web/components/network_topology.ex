@@ -18,13 +18,14 @@ defmodule LassoWeb.NetworkTopology do
   use Phoenix.Component
 
   alias Lasso.Config.ChainAlias
-  alias LassoWeb.Dashboard.{ProviderStatusProjection, SystemProfile}
+  alias Lasso.Fleet.SystemView
+  alias LassoWeb.Dashboard.ProviderStatusProjection
   alias LassoWeb.TopologyConfig
 
   def compute_topology_data(connections, profile, opts \\ []) do
     layout = calculate_module_layout(connections, profile)
 
-    profile_chains = Keyword.get(opts, :chain_configs) || SystemProfile.chains(profile)
+    profile_chains = Keyword.get(opts, :chain_configs) || SystemView.chains(profile)
 
     chains =
       Map.new(layout.chains, fn {chain_id, chain_data} ->
@@ -198,7 +199,7 @@ defmodule LassoWeb.NetworkTopology do
   defp calculate_module_layout(connections, profile) do
     chains = group_connections_by_chain(connections)
     {center_x, center_y} = TopologyConfig.canvas_center()
-    all_chain_configs = SystemProfile.chains(profile)
+    all_chain_configs = SystemView.chains(profile)
 
     sorted_chains = order_chains_by_importance(chains, all_chain_configs)
     padding = TopologyConfig.spiral_spacing(map_size(chains))

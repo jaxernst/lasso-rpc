@@ -1,6 +1,8 @@
 defmodule DownstreamHostTest do
   use ExUnit.Case
 
+  alias Lasso.Config.ConfigStore
+  alias Lasso.Fleet.Source
   alias Lasso.RPC.Transport.WebSocket.Client
 
   test "the host serves HTTP, batch and WebSocket through its own endpoint" do
@@ -272,6 +274,45 @@ defmodule DownstreamHostTest do
                       billable?: false,
                       attempts: 0
                     }}
+  end
+
+  test "a host profile whose exact ID is a slug alias serves only through host admission" do
+    documents = ConfigStore.published_fleet().documents
+    system = Enum.find(documents, &(&1.profile_id == "public"))
+    hosted = %{system | profile_id: "default", slug: "host-only", scope: "fixture-host", name: ""}
+
+    previous_aliases = Application.fetch_env(:lasso, :profile_aliases)
+    Application.put_env(:lasso, :profile_aliases, %{"default" => "public"})
+
+    on_exit(fn ->
+      case previous_aliases do
+        {:ok, aliases} -> Application.put_env(:lasso, :profile_aliases, aliases)
+        :error -> Application.delete_env(:lasso, :profile_aliases)
+      end
+
+      Application.delete_env(:downstream_host, :admit_http)
+      assert :ok = ConfigStore.reload()
+    end)
+
+    assert :ok = Source.push({make_ref(), 1, [hosted | documents]})
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    request = %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: "exact"}
+
+    assert {:ok, %Finch.Response{status: 200} = standalone} =
+             rpc_request(port, "/rpc/profile/default/priority/fixture", request)
+
+    assert {"x-lasso-profile", "public"} in standalone.headers
+    assert %{"id" => "exact", "result" => "0x2a"} = Jason.decode!(standalone.body)
+
+    Application.put_env(:downstream_host, :admit_http, fn conn ->
+      Plug.Conn.put_private(conn, :lasso_effective_profile, "default")
+    end)
+
+    assert {:ok, %Finch.Response{status: 200} = admitted} =
+             rpc_request(port, "/rpc/profile/host-only/priority/fixture", request)
+
+    assert {"x-lasso-profile", "default"} in admitted.headers
+    assert %{"id" => "exact", "result" => "0x2a"} = Jason.decode!(admitted.body)
   end
 
   test "WebSocket upgrade and message grants put the route first" do

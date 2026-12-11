@@ -26,7 +26,6 @@ defmodule Lasso.Boot.InfrastructureStarter do
   require Logger
 
   alias Lasso.Config.ConfigStore
-  alias Lasso.Config.ProfileValidator
 
   @max_retries 5
   @base_retry_delay_ms 2_000
@@ -84,12 +83,13 @@ defmodule Lasso.Boot.InfrastructureStarter do
   end
 
   defp validate_public_profile do
-    case ProfileValidator.validate("public") do
+    case ConfigStore.resolve(:system, "public") do
       {:ok, _} ->
         Logger.info("Startup validation passed: 'public' profile found")
         :ok
 
-      {:error, _type, message} ->
+      {:error, :not_found} ->
+        message = "Profile 'public' not found"
         Logger.error("STARTUP FAILURE: #{message}")
         Logger.error("The 'public' profile must be configured at startup")
         Logger.error("Ensure config/profiles/public.yml exists and is valid")

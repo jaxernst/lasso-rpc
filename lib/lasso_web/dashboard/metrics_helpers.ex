@@ -15,8 +15,8 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
   require Logger
 
   alias Lasso.Benchmarking.BenchmarkStore
-  alias Lasso.Config.{ConfigStore, ProfileValidator}
-  alias LassoWeb.Dashboard.SystemProfile
+  alias Lasso.Config.ProfileValidator
+  alias Lasso.Fleet.SystemView
   alias LassoWeb.Dashboard.{Constants, Helpers, MetricsStore}
   alias LassoWeb.Dashboard.Metrics.Calculations
 
@@ -266,9 +266,9 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   # Private: Calculate provider metrics (shared logic)
   defp calculate_provider_metrics(profile, chain, provider_id, routing_events) do
-    SystemProfile.read(profile, empty_provider_metrics(), fn ->
-      provider_metrics(profile, chain, provider_id, routing_events)
-    end)
+    if SystemView.active?(profile),
+      do: provider_metrics(profile, chain, provider_id, routing_events),
+      else: empty_provider_metrics()
   end
 
   defp provider_metrics(profile, chain, provider_id, routing_events) do
@@ -332,9 +332,9 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   @doc "Get chain performance metrics (non-socket version)"
   def get_chain_performance_metrics(assigns, chain_name) do
-    SystemProfile.read(assigns.selected_profile, %{}, fn ->
-      chain_performance_metrics(assigns, chain_name)
-    end)
+    if SystemView.active?(assigns.selected_profile),
+      do: chain_performance_metrics(assigns, chain_name),
+      else: %{}
   end
 
   defp chain_performance_metrics(assigns, chain_name) do
@@ -591,14 +591,8 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
           cache_warming: boolean()
         }
   def fetch_cluster_metrics(profile, chain_id) do
-    SystemProfile.read(profile, empty_cluster_metrics(), fn ->
-      cluster_metrics(profile, chain_id)
-    end)
-  end
-
-  defp cluster_metrics(profile, chain_id) do
-    case ConfigStore.get_providers(profile, chain_id) do
-      {:ok, provider_configs} ->
+    case SystemView.chain(profile, chain_id) do
+      {:ok, %{providers: provider_configs}} ->
         %{data: provider_leaderboard, coverage: coverage, stale: stale} =
           MetricsStore.get_provider_leaderboard(profile, chain_id)
 

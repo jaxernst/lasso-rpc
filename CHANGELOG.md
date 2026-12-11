@@ -14,8 +14,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.
-- Fleet sources reject IDs reserved by slug aliases with `:profile_id_collides_with_slug_alias` and scope changes on published IDs with `:profile_scope_changed`. An invalid snapshot leaves the revision available.
+- Fleet profile IDs are exact, including IDs that match a standalone slug alias. Fleet sources reject scope changes on live IDs with `:profile_scope_changed` without consuming the revision.
 - Standalone HTTP and WebSocket routes use the resolved system profile ID when it differs from the URL slug.
+- Open WebSockets reject requests when the admitted profile has been withdrawn or republished under another scope.
+- Fleet sources accept empty binary profile names.
 - An open dashboard follows the system fleet when its selected profile is withdrawn and when system profiles return.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 

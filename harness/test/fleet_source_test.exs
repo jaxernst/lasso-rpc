@@ -11,18 +11,6 @@ defmodule Lasso.Harness.FleetSourceTest do
   @moduletag feature: ["core-routing-13"]
   @method "eth_gasPrice"
 
-  setup tags do
-    # These cases replay full censuses from a file-backed fixture, whose IDs
-    # include the compatibility aliases reserved for standalone startup.
-    unless tags[:configured_aliases] do
-      aliases = Application.fetch_env!(:lasso, :profile_aliases)
-      Application.put_env(:lasso, :profile_aliases, %{})
-      on_exit(fn -> Application.put_env(:lasso, :profile_aliases, aliases) end)
-    end
-
-    :ok
-  end
-
   test "opaque scopes resolve the same slug independently and isolated profiles open separate sockets" do
     upstream = Fleet.start!(self(), "scoped")
     system = Tenant.open!([upstream])
@@ -137,43 +125,34 @@ defmodule Lasso.Harness.FleetSourceTest do
         assert_receive {:rpc_frame, ^ref, {:text, frame}}, 3_000
         assert {http.body["result"], Jason.decode!(frame)["result"]} == {"0x11", "0x11"}
         assert {"x-lasso-profile", scoped_id} in http.headers
+
+        without_system = Enum.reject(documents, &(&1.profile_id == system.profile))
+        private = Enum.find(documents, &(&1.profile_id == scoped_id))
+        revived = %{private | profile_id: system.profile, slug: "revived-private"}
+
+        assert :ok = Source.push({source, 2, without_system})
+        assert :ok = Source.push({source, 3, [revived | without_system]})
+
+        private_attempts =
+          Enum.count(Fleet.drain(scoped_upstream), &(&1.request["method"] == @method))
+
+        Rpc.send!(wire, @method, [], 2)
+        assert_receive {:rpc_frame, ^ref, {:text, frame}}, 3_000
+        assert %{"id" => 2, "error" => %{"code" => -32_000}} = Jason.decode!(frame)
+
+        assert Enum.count(Fleet.drain(scoped_upstream), &(&1.request["method"] == @method)) ==
+                 private_attempts
       after
         Rpc.close!(wire)
       end
     after
-      assert :ok = Source.push({source, 2, original})
+      unaffected = Enum.reject(original, &(&1.profile_id == system.profile))
+      assert :ok = Source.push({source, 4, unaffected})
+      assert :ok = Source.push({source, 5, original})
       Tenant.close!(scoped)
       Tenant.close!(system)
       Fleet.stop(scoped_upstream)
       Fleet.stop(public_upstream)
-    end
-  end
-
-  @tag :configured_aliases
-  test "a source cannot publish IDs reserved by the configured slug aliases" do
-    source = make_ref()
-
-    documents =
-      Enum.reject(
-        ConfigStore.published_fleet().documents,
-        &(&1.profile_id in ["default", "public"])
-      )
-
-    assert "public" == Lasso.Config.ProfileValidator.resolve_alias("default")
-
-    try do
-      for id <- ["default", "public"], scope <- [:system, "host-scope"] do
-        reserved = scoped_document(id, scope)
-
-        assert {:error, :profile_id_collides_with_slug_alias} =
-                 Source.push({source, 1, documents ++ [reserved]})
-
-        assert {:error, :not_found} = ConfigStore.resolve(scope, reserved.slug)
-      end
-
-      assert :ok = Source.push({source, 1, documents})
-    after
-      assert :ok = ConfigStore.reload()
     end
   end
 

@@ -257,13 +257,20 @@ defmodule Lasso.RPC.RequestPipeline do
   defp capture_routing(%{routing_capture: nil} = ctx) do
     capture =
       ctx.routing_profile
-      |> Selection.capture(ctx.chain_id)
+      |> Selection.capture(ctx.chain_id, ctx.opts.profile_admission)
       |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
 
     %{ctx | routing_capture: capture}
   end
 
   defp capture_routing(ctx), do: ctx
+
+  defp validate_capture(
+         %{routing_capture: {:unavailable, %{catalog_status: :profile_not_found}}} = ctx
+       ) do
+    error = Lasso.Config.ProfileValidator.unknown_profile(ctx.opts.profile)
+    {:error, error, ctx}
+  end
 
   defp validate_capture(ctx) do
     case provider_override(ctx.opts, ctx) do

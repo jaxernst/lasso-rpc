@@ -4,9 +4,9 @@ defmodule LassoWeb.Dashboard.Components.MetricsTab do
   """
   use LassoWeb, :live_component
 
+  alias Lasso.Fleet.SystemView
   alias LassoWeb.Components.DetailPanelComponents
-  alias LassoWeb.Dashboard.Formatting
-  alias LassoWeb.Dashboard.{Status, SystemProfile}
+  alias LassoWeb.Dashboard.{Formatting, Status}
 
   @impl true
   def update(assigns, socket) do
@@ -16,7 +16,7 @@ defmodule LassoWeb.Dashboard.Components.MetricsTab do
 
     chain_config =
       if chain_changed and not is_nil(assigns.metrics_selected_chain) do
-        case SystemProfile.chain(
+        case SystemView.chain(
                assigns.selected_profile,
                assigns.metrics_selected_chain
              ) do

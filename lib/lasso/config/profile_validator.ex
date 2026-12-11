@@ -111,6 +111,15 @@ defmodule Lasso.Config.ProfileValidator do
     end
   end
 
+  @doc false
+  @spec unknown_profile(String.t()) :: Lasso.JSONRPC.Error.t()
+  def unknown_profile(profile) do
+    Lasso.JSONRPC.Error.new(-32_000, "Profile '#{profile}' not found",
+      category: :profile_not_found,
+      retriable?: false
+    )
+  end
+
   defp validate_existence(canonical, original) do
     case ConfigStore.resolve(:system, canonical) do
       {:ok, profile_id} ->

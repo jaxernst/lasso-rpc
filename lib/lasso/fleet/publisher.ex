@@ -99,7 +99,7 @@ defmodule Lasso.Fleet.Publisher do
 
     with :ok <- check_revision(revisions, source, revision),
          {:ok, fleet} <- Source.build(documents),
-         :ok <- validate_profile_boundaries(documents, ack),
+         :ok <- validate_profile_scopes(documents),
          {:ok, physical, previous, removed} <-
            publish_documents(fleet, Map.put(revisions, source, revision)) do
       if removed != [], do: Runtime.runtime_provider_removal_barrier()
@@ -211,25 +211,12 @@ defmodule Lasso.Fleet.Publisher do
     end
   end
 
-  defp validate_profile_boundaries(documents, ack) do
-    # Standalone files already own their alias-backed IDs. Host pushes cannot claim them.
-    aliases =
-      if ack == :retired, do: Application.get_env(:lasso, :profile_aliases, %{}), else: %{}
-
-    reserved = MapSet.new(Map.keys(aliases) ++ Map.values(aliases))
-
-    Enum.reduce_while(documents, :ok, fn %{profile_id: id, scope: scope}, :ok ->
-      cond do
-        MapSet.member?(reserved, id) ->
-          {:halt, {:error, :profile_id_collides_with_slug_alias}}
-
-        match?({:ok, %{scope: previous}} when previous != scope, ConfigStore.get_profile(id)) ->
-          {:halt, {:error, :profile_scope_changed}}
-
-        true ->
-          {:cont, :ok}
-      end
-    end)
+  defp validate_profile_scopes(documents) do
+    if Enum.any?(documents, fn %{profile_id: id, scope: scope} ->
+         match?({:ok, %{scope: previous}} when previous != scope, ConfigStore.get_profile(id))
+       end),
+       do: {:error, :profile_scope_changed},
+       else: :ok
   end
 
   defp check_revision(revisions, source, revision) do
@@ -456,6 +443,7 @@ defmodule Lasso.Fleet.Publisher do
       fleet: fleet,
       source_revisions: revisions,
       config_rows: config,
+      system_view: Lasso.Fleet.SystemView.build(config, rows),
       generation: generation,
       routing_plans: plans,
       request_budgets: budgets,

@@ -19,6 +19,7 @@ defmodule Lasso.RPC.Selection do
   require Lasso.RPC.Selection.ReplayProbe, as: ReplayProbe
 
   alias Lasso.BlockSync.Registry, as: BlockSyncRegistry
+  alias Lasso.Config.ConfigStore
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.{CandidateListing, Catalog}
 
@@ -707,26 +708,38 @@ defmodule Lasso.RPC.Selection do
   end
 
   @spec capture(String.t(), pos_integer()) :: tuple()
-  def capture(profile, chain_id) do
+  def capture(profile, chain_id), do: capture(profile, chain_id, nil)
+
+  @doc false
+  @spec capture(String.t(), pos_integer(), ConfigStore.profile_admission() | nil) :: tuple()
+  def capture(profile, chain_id, admission) do
     snapshot = Catalog.snapshot()
 
-    case snapshot do
-      %{generation: generation, publication: publication} ->
-        case Catalog.get_routing_plan(snapshot, profile, chain_id) do
-          {:ok, %RoutingPlan{generation: ^generation} = plan} ->
-            {:ok, %{generation: generation, publication: publication}, plan}
-
-          {:ok, _} ->
-            selection_unavailable(snapshot, :plan_generation_mismatch)
-
-          _ ->
-            selection_unavailable(snapshot, :plan_unavailable)
-        end
-
-      _ ->
-        selection_unavailable(snapshot, :unavailable)
+    if ConfigStore.admitted_profile?(snapshot, profile, admission) do
+      capture_plan(snapshot, profile, chain_id)
+    else
+      selection_unavailable(snapshot, :profile_not_found)
     end
   end
+
+  defp capture_plan(
+         %{generation: generation, publication: publication} = snapshot,
+         profile,
+         chain_id
+       ) do
+    case Catalog.get_routing_plan(snapshot, profile, chain_id) do
+      {:ok, %RoutingPlan{generation: ^generation} = plan} ->
+        {:ok, %{generation: generation, publication: publication}, plan}
+
+      {:ok, _} ->
+        selection_unavailable(snapshot, :plan_generation_mismatch)
+
+      _ ->
+        selection_unavailable(snapshot, :plan_unavailable)
+    end
+  end
+
+  defp capture_plan(nil, _profile, _chain_id), do: selection_unavailable(nil, :unavailable)
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()

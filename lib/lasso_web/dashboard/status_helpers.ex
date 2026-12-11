@@ -5,15 +5,14 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
   """
 
   alias Lasso.BlockSync.{Observation, Registry}
-  alias Lasso.Providers.{Catalog, HeadEvidence}
-  alias LassoWeb.Dashboard.SystemProfile
+  alias Lasso.Fleet.SystemView
 
   # Configuration: maximum blocks a provider can lag behind before showing as "syncing"
   # Read from application config at runtime
   def lag_threshold_blocks(profile_id, chain_id) do
     with profile when is_binary(profile) <- profile_id,
          chain when is_integer(chain) and chain > 0 <- chain_id,
-         {:ok, config} <- SystemProfile.chain(profile, chain),
+         {:ok, config} <- SystemView.chain(profile, chain),
          threshold when is_integer(threshold) and threshold >= 0 <-
            config.monitoring.lag_alert_threshold_blocks do
       threshold
@@ -201,14 +200,6 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
 
   def check_block_lag(chain_id, provider_id, profile_id)
       when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) do
-    SystemProfile.read(profile_id, :unavailable, fn ->
-      profile_block_lag(chain_id, provider_id, profile_id)
-    end)
-  end
-
-  def check_block_lag(_chain, _provider_id, _profile_id), do: :unavailable
-
-  defp profile_block_lag(chain_id, provider_id, profile_id) do
     threshold = lag_threshold_blocks(profile_id, chain_id)
 
     cond do
@@ -223,9 +214,11 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
     end
   end
 
+  def check_block_lag(_chain, _provider_id, _profile_id), do: :unavailable
+
   defp profile_instance?(profile_id, chain_id, instance_id) when is_binary(profile_id) do
     profile_id
-    |> Catalog.get_profile_providers(chain_id)
+    |> SystemView.providers(chain_id)
     |> Enum.any?(&(&1.instance_id == instance_id))
   end
 
@@ -252,15 +245,7 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
 
   defp transport_assessments(chain_id, instance_id, profile_id, threshold)
        when is_binary(profile_id) do
-    SystemProfile.read(profile_id, [], fn ->
-      scoped_assessments(chain_id, instance_id, profile_id, threshold)
-    end)
-  end
-
-  defp transport_assessments(_chain_id, _instance_id, _profile_id, _threshold), do: []
-
-  defp scoped_assessments(chain_id, instance_id, profile_id, threshold) do
-    case HeadEvidence.snapshot(profile_id, chain_id) do
+    case SystemView.head_snapshot(profile_id, chain_id) do
       {:ok, snapshot} ->
         chain_id
         |> Registry.get_observations(instance_id)
@@ -278,6 +263,8 @@ defmodule LassoWeb.Dashboard.StatusHelpers do
         []
     end
   end
+
+  defp transport_assessments(_chain_id, _instance_id, _profile_id, _threshold), do: []
 
   @doc """
   Blocks behind the profile's qualified head, from the provider's best assessable

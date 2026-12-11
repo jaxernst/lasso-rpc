@@ -16,7 +16,7 @@ defmodule LassoWeb.Dashboard.MetricsStore do
 
   alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Cluster.Topology
-  alias LassoWeb.Dashboard.SystemProfile
+  alias Lasso.Fleet.SystemView
 
   @cache_table :metrics_store_cache
   @cache_ttl_ms 15_000
@@ -338,9 +338,15 @@ defmodule LassoWeb.Dashboard.MetricsStore do
              :get_rpc_method_performance_with_percentiles,
              :get_all_method_performance
            ] do
-    SystemProfile.read(profile, {:badrpc, :not_found}, fn ->
-      apply(BenchmarkStore, function, args)
-    end)
+    publication = Lasso.Providers.Catalog.publication()
+
+    with true <- SystemView.active?(profile),
+         data = apply(BenchmarkStore, function, args),
+         ^publication <- Lasso.Providers.Catalog.publication() do
+      data
+    else
+      _ -> {:badrpc, :not_found}
+    end
   end
 
   defp get_responding_nodes do
