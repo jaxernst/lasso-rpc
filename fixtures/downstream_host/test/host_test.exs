@@ -258,7 +258,15 @@ defmodule DownstreamHostTest do
              post(port, "/rpc/profile/absent/fastest/fixture", req)
 
     assert_receive {:admitted_outcome,
-                    %{actor_scope: ^scope, strategy: :priority, ending: :local_success}}
+                    %{
+                      actor_scope: ^scope,
+                      strategy: :priority,
+                      ending: :local_success,
+                      service_profile: "public",
+                      effective_profile: "public",
+                      billable?: false,
+                      attempts: 0
+                    }}
   end
 
   test "WebSocket upgrade and message grants put the route first" do
@@ -279,7 +287,17 @@ defmodule DownstreamHostTest do
       assert_receive {:connected, ^socket}, 5_000
       Client.cast(socket, {:send, %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: 1}})
       assert_receive {:response, ^socket, %{"id" => 1, "result" => _}}, 5_000
-      assert_receive {:admitted_outcome, %{actor_scope: :fixture_message, strategy: :priority}}
+
+      assert_receive {:admitted_outcome,
+                      %{
+                        actor_scope: :fixture_message,
+                        strategy: :priority,
+                        ending: :local_success,
+                        service_profile: "public",
+                        effective_profile: "public",
+                        billable?: false,
+                        attempts: 0
+                      }}
     after
       GenServer.stop(socket)
     end

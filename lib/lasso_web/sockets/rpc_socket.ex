@@ -600,6 +600,8 @@ defmodule LassoWeb.RPCSocket do
           plug_start_time: started_at_us
         )
 
+      ctx = %{ctx | service_profile: profile, effective_profile: profile}
+
       method
       |> handle_rpc_method(params, state, profile, ctx)
       |> handle_local_result(id, respond?, lasso_meta_mode)

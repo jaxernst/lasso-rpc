@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Local JSON-RPC replies report the admitted profile in Outcomes on HTTP and WebSocket.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 
 ## [0.14.0] - 2026-12-11

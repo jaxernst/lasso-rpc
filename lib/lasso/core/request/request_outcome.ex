@@ -127,7 +127,7 @@ defmodule Lasso.RPC.RequestOutcome do
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),
-      service_profile: ctx.opts && ctx.opts.profile,
+      service_profile: if(ctx.opts, do: ctx.opts.profile, else: ctx.service_profile),
       requested_profile: ctx.requested_profile,
       effective_profile: ctx.effective_profile,
       fallback_depth: ctx.fallback_depth,
