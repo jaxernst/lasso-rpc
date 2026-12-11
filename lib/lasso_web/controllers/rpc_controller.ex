@@ -431,7 +431,7 @@ defmodule LassoWeb.RPCController do
     request_opts = RequestOptionsBuilder.from_conn(conn, "eth_chainId")
     request_opts = %{request_opts | batch_position: opts[:index]}
     ctx = Lasso.RPC.RequestContext.new(chain_id, "eth_chainId", [], request_opts)
-    ctx = %{ctx | opts: request_opts, effective_profile: request_opts.profile, status: :success}
+    ctx = %{ctx | opts: request_opts, status: :success}
 
     ctx = %{
       ctx
