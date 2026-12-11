@@ -55,6 +55,7 @@ defmodule Lasso.RPC.RequestOptions.Builder do
         provider_override: provider_override,
         transport: transport,
         ingress_transport: :http,
+        actor_scope: conn.private[:lasso_actor_scope],
         failover_on_override: overrides[:failover_on_override] || false,
         timeout_ms: overrides[:timeout_ms] || MethodPolicy.timeout_for(method),
         request_id:

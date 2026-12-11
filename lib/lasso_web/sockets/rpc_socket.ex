@@ -26,7 +26,7 @@ defmodule LassoWeb.RPCSocket do
   alias Lasso.JSONRPC.RequestValidator
   alias Lasso.RPC.{Observability, RequestContext, RequestOutcome, Response}
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
-  alias LassoWeb.RPC.Helpers
+  alias LassoWeb.RPC.{Admission, Helpers}
   alias LassoWeb.RPCSocket.ItemOwner
 
   # Heartbeat configuration (aggressive keepalive for subscription connections)
@@ -72,7 +72,8 @@ defmodule LassoWeb.RPCSocket do
 
     {strategy, provider_id} = extract_routing_params(uri, params)
 
-    with {:ok, profile_slug} <- validate_profile(params["profile"], connection_id),
+    with {:ok, scope, %{profile: profile_slug, strategy: strategy} = route} <-
+           connect_route(transport_info, params["profile"], connection_id, strategy),
          {:ok, profile_meta} <- ConfigStore.get_profile(profile_slug),
          {:ok, chain_id} <- resolve_chain_id(profile_meta.profile_id, chain_identifier),
          :ok <-
@@ -84,6 +85,8 @@ defmodule LassoWeb.RPCSocket do
            ) do
       socket_state = %{
         profile: profile_meta.profile_id,
+        actor_scope: RequestOutcome.actor_scope(scope),
+        admission_notify: route[:notify],
         profile_slug: profile_slug,
         chain_id: chain_id,
         strategy: strategy || StrategyRegistry.default_strategy(),
@@ -119,6 +122,12 @@ defmodule LassoWeb.RPCSocket do
 
       {:ok, socket_state}
     else
+      {:error, %JError{}} = error ->
+        error
+
+      {:error, {_, _, %JError{}}} = error ->
+        error
+
       reason ->
         Logger.warning("WebSocket connection rejected: #{inspect(reason)}",
           connection_id: connection_id,
@@ -127,6 +136,39 @@ defmodule LassoWeb.RPCSocket do
 
         :error
     end
+  end
+
+  defp connect_route(transport, profile, connection, strategy) do
+    case Admission.configured() do
+      nil ->
+        with {:ok, slug} <- validate_profile(profile, connection),
+             do: {:ok, nil, %{profile: slug, strategy: strategy}}
+
+      adapter ->
+        Admission.invoke(adapter, {:connect, transport})
+    end
+  end
+
+  @doc false
+  def connect_error(conn, %JError{} = error), do: connect_error(conn, {403, [], error})
+
+  def connect_error(conn, {status, headers, %JError{} = error}) do
+    conn
+    |> Plug.Conn.merge_resp_headers(headers)
+    |> Plug.Conn.put_status(status)
+    |> Phoenix.Controller.json(JError.to_response(error, nil))
+  end
+
+  @doc "Closes a connected socket for a host authorization decision."
+  def close(pid, reason), do: send(pid, {:rpc_host_close, reason})
+
+  defp host_close(reason, state) do
+    message =
+      if is_binary(reason) and byte_size(reason) <= 123 and String.valid?(reason),
+        do: reason,
+        else: "Access revoked"
+
+    {:stop, :host_closed, {1008, message}, state}
   end
 
   defp validate_profile(profile_param, connection_id) do
@@ -166,6 +208,9 @@ defmodule LassoWeb.RPCSocket do
 
   @impl true
   def init(state) do
+    if is_pid(state.admission_notify),
+      do: send(state.admission_notify, {:lasso_socket_connected, self(), state.actor_scope})
+
     # Start heartbeat timer
     heartbeat_ref = Process.send_after(self(), :send_heartbeat, @heartbeat_interval)
 
@@ -182,7 +227,7 @@ defmodule LassoWeb.RPCSocket do
 
       {:error, _reason} ->
         state = count_item_owner(state, :byte_capacity_rejected)
-        capacity_response(nil, true, state, nil)
+        capacity_response(state)
     end
   end
 
@@ -212,6 +257,9 @@ defmodule LassoWeb.RPCSocket do
     Logger.debug("[Client←] Received ping from client, responding with pong")
     {:reply, :ok, {:pong, ""}, state}
   end
+
+  @impl true
+  def handle_info({:rpc_host_close, reason}, state), do: host_close(reason, state)
 
   @impl true
   def handle_info(
@@ -372,7 +420,9 @@ defmodule LassoWeb.RPCSocket do
       {:ok, decoded} ->
         case RequestValidator.validate(decoded) do
           {:ok, request} ->
-            handle_json_rpc(request, state, started_at_us, reservation)
+            with_admission(state, request, started_at_us, reservation, fn route ->
+              handle_json_rpc(request, state, route, started_at_us, reservation)
+            end)
 
           {:invalid, error, response_id} ->
             ByteBudget.release(reservation)
@@ -395,6 +445,44 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
+  defp with_admission(state, message, started, reservation, run) do
+    case Admission.configured() do
+      nil ->
+        run.(connection_route(state))
+
+      adapter ->
+        requests = List.wrap(message)
+
+        methods =
+          for request <- requests,
+              {:ok, rpc} <- [RequestValidator.validate(request)],
+              do: rpc["method"]
+
+        case Admission.invoke(adapter, {:message, methods, length(requests), state.actor_scope}) do
+          {:ok, %{profile: profile, strategy: strategy}, scope} ->
+            if subscription_message?(message) and
+                 {profile, strategy} != {state.profile, state.strategy} do
+              ByteBudget.release(reservation)
+              error = JError.new(-32_002, "Subscription route requires reconnecting")
+              refusal(message, state, started, error)
+            else
+              run.({profile, strategy, RequestOutcome.actor_scope(scope)})
+            end
+
+          {:error, error} ->
+            ByteBudget.release(reservation)
+            refusal(message, state, started, error)
+        end
+    end
+  end
+
+  defp connection_route(state), do: {state.profile, state.strategy, state.actor_scope}
+
+  defp subscription_message?(%{"method" => method}),
+    do: method in ["eth_subscribe", "eth_unsubscribe"]
+
+  defp subscription_message?(_), do: false
+
   defp handle_batch(requests, state, started, reservation) do
     if requests == [] or length(requests) > Helpers.max_batch_requests() do
       ByteBudget.release(reservation)
@@ -403,33 +491,51 @@ defmodule LassoWeb.RPCSocket do
       if RequestOutcome.configured?() do
         op_id = RequestContext.new_request_id()
 
-        RequestOutcome.publish(
-          RequestOutcome.envelope(op_id, nil, error.code, error.category, :ws)
-        )
+        RequestOutcome.envelope(op_id, nil, error.code, error.category, :ws)
+        |> Map.put(:actor_scope, state.actor_scope)
+        |> RequestOutcome.publish()
       end
 
       {:reply, :ok, error_frame(error, nil), state}
     else
-      items = Enum.with_index(requests, &batch_item(&1, &2, state, started))
+      with_admission(state, requests, started, reservation, fn route ->
+        items = Enum.with_index(requests, &batch_item(&1, &2, state, route, started))
 
-      pending =
-        Enum.map(
-          items,
-          &Map.take(&1, [
-            :index,
-            :op_id,
-            :method,
-            :respond?,
-            :request_id,
-            :notification_settlement
-          ])
-        )
+        pending =
+          Enum.map(
+            items,
+            &Map.take(&1, [
+              :index,
+              :op_id,
+              :method,
+              :respond?,
+              :request_id,
+              :actor_scope,
+              :notification_settlement
+            ])
+          )
 
-      start_forwarded_item(state, {:batch, items}, %{pending: pending}, reservation)
+        start_forwarded_item(state, {:batch, items}, %{pending: pending}, reservation)
+      end)
     end
   end
 
-  defp batch_item(request, index, state, started) do
+  defp refusal(requests, state, started, error) when is_list(requests) do
+    items =
+      Enum.with_index(requests, &batch_item(&1, &2, state, connection_route(state), started))
+
+    as_reply(item_error(%{pending: items}, state, :local_error, error, 0))
+  end
+
+  defp refusal(request, state, _started, error) do
+    note_local_outcome(state, method_of(request), :local_error, error)
+
+    if Map.has_key?(request, "id"),
+      do: {:reply, :ok, error_frame(error, request["id"]), state},
+      else: {:ok, state}
+  end
+
+  defp batch_item(request, index, state, {_, _, actor_scope} = route, started) do
     op_id = RequestContext.new_request_id()
 
     {id, respond?, result} =
@@ -437,7 +543,9 @@ defmodule LassoWeb.RPCSocket do
         {:ok, %{"method" => method} = rpc} ->
           id = rpc["id"]
           respond? = Map.has_key?(rpc, "id")
-          work = unary_work(state, method, rpc["params"] || [], id, respond?, started, op_id)
+
+          work =
+            unary_work(state, route, method, rpc["params"] || [], id, respond?, started, op_id)
 
           {id, respond?,
            %{
@@ -461,12 +569,12 @@ defmodule LassoWeb.RPCSocket do
       method: method_of(request),
       request_id: id,
       respond?: respond?,
-      chain_id: state.chain_id
+      chain_id: state.chain_id,
+      actor_scope: actor_scope
     })
   end
 
-  defp handle_json_rpc(%{"method" => method} = request, state, started_at_us, reservation)
-       when is_binary(method) do
+  defp handle_json_rpc(%{"method" => method} = request, state, route, started_at_us, reservation) do
     # Extract lasso_meta preference (notify or nil - inline mode removed)
     lasso_meta_mode = lasso_meta_mode(request["lasso_meta"])
 
@@ -478,42 +586,50 @@ defmodule LassoWeb.RPCSocket do
     if local_request?(method, params) do
       ByteBudget.release(reservation)
 
+      {profile, strategy, actor_scope} = route
+
       ctx =
         RequestContext.new(state.chain_id, method, params,
           transport: :ws,
-          strategy: state.strategy,
+          strategy: strategy,
+          actor_scope: actor_scope,
           plug_start_time: started_at_us
         )
 
       method
-      |> handle_rpc_method(params, state, ctx)
+      |> handle_rpc_method(params, state, profile, ctx)
       |> handle_local_result(id, respond?, lasso_meta_mode)
     else
-      start_forwarded_owner(
-        state,
-        method,
-        params,
-        id,
-        respond?,
-        lasso_meta_mode,
-        started_at_us,
-        reservation
-      )
-    end
-  end
+      work =
+        unary_work(
+          state,
+          route,
+          method,
+          params,
+          id,
+          respond?,
+          started_at_us,
+          RequestContext.new_request_id()
+        )
 
-  defp handle_json_rpc(invalid, state, _started_at_us, reservation) do
-    ByteBudget.release(reservation)
-    error = JError.new(-32_600, "Invalid Request: missing required fields")
-    note_local_outcome(state, method_of(invalid), :local_error, error)
-    response = JError.to_response(error, request_id(invalid))
-    {:reply, :ok, {:text, Jason.encode!(response)}, state}
+      item = %{
+        actor_scope: work.actor_scope,
+        id: id,
+        op_id: work.op_id,
+        method: method,
+        respond?: respond?,
+        subscription_add?: method == "eth_subscribe",
+        lasso_meta_mode: lasso_meta_mode
+      }
+
+      start_forwarded_item(state, work, item, reservation)
+    end
   end
 
   ## RPC method handlers
 
-  defp handle_rpc_method("eth_chainId", [], state, ctx) do
-    case get_chain_id(state.profile, state.chain_id) do
+  defp handle_rpc_method("eth_chainId", [], state, profile, ctx) do
+    case get_chain_id(profile, state.chain_id) do
       {:ok, chain_id} ->
         updated_ctx = RequestContext.record_success(ctx, chain_id)
         {:ok, chain_id, state, updated_ctx}
@@ -531,7 +647,13 @@ defmodule LassoWeb.RPCSocket do
          state
        ) do
     if Map.has_key?(state.subscriptions, subscription_id) do
-      push_subscription_event(payload, state)
+      adapter = Admission.configured()
+
+      case adapter && Admission.invoke(adapter, {:delivery, subscription_id, state.actor_scope}) do
+        allowed when allowed in [nil, :ok] -> push_subscription_event(payload, state)
+        {:close, reason} -> host_close(reason, state)
+        _ -> host_close("Subscription admission unavailable", state)
+      end
     else
       {:ok, count_item_owner(state, :stale_subscription_event)}
     end
@@ -551,39 +673,24 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp start_forwarded_owner(
+  defp unary_work(
          state,
+         {profile, strategy, actor_scope},
          method,
          params,
          id,
          respond?,
-         lasso_meta_mode,
          started_at_us,
-         reservation
+         op_id
        ) do
-    op_id = RequestContext.new_request_id()
-    work = unary_work(state, method, params, id, respond?, started_at_us, op_id)
-
-    item = %{
-      id: id,
-      op_id: op_id,
-      method: method,
-      respond?: respond?,
-      subscription_add?: method == "eth_subscribe",
-      lasso_meta_mode: lasso_meta_mode
-    }
-
-    start_forwarded_item(state, work, item, reservation)
-  end
-
-  defp unary_work(state, method, params, id, respond?, started_at_us, op_id) do
     %ItemOwner.Work{
       chain_id: state.chain_id,
+      actor_scope: actor_scope,
       op_id: op_id,
       method: method,
       params: params,
-      profile: state.profile,
-      strategy: state.strategy,
+      profile: profile,
+      strategy: strategy,
       provider_id: state.provider_id,
       jsonrpc_id: id,
       jsonrpc_id_present?: respond?,
@@ -632,7 +739,7 @@ defmodule LassoWeb.RPCSocket do
       {:error, :subscription_capacity_rejected} ->
         ByteBudget.release(reservation)
         state = count_item_owner(state, :subscription_capacity_rejected)
-        subscription_capacity_response(item.id, item.respond?, state, item.method)
+        subscription_capacity_response(item, state)
 
       {:error, reason} ->
         ByteBudget.release(reservation)
@@ -644,15 +751,7 @@ defmodule LassoWeb.RPCSocket do
 
         state = count_item_owner(state, event)
 
-        case item do
-          %{pending: items} ->
-            error = capacity_error()
-            publish_pending(item, state, :local_error, error, 0)
-            as_reply(batch_error_reply(items, state, error))
-
-          _ ->
-            capacity_response(item.id, item.respond?, state, item.method, item.op_id)
-        end
+        as_reply(item_error(item, state, :local_error, capacity_error(), 0))
     end
   end
 
@@ -720,10 +819,10 @@ defmodule LassoWeb.RPCSocket do
     {:text, Jason.encode!(response)}
   end
 
-  defp capacity_response(id, respond?, state, method, op_id \\ nil) do
+  defp capacity_response(state) do
     error = capacity_error()
-    note_local_outcome(state, method, :local_error, error, op_id)
-    if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
+    note_local_outcome(state, nil, :local_error, error)
+    {:reply, :ok, error_frame(error, nil), state}
   end
 
   defp capacity_error do
@@ -734,7 +833,7 @@ defmodule LassoWeb.RPCSocket do
     )
   end
 
-  defp subscription_capacity_response(id, respond?, state, method) do
+  defp subscription_capacity_response(item, state) do
     error =
       JError.new(-32_008, "Subscription capacity unavailable",
         category: :local_capacity_rejection,
@@ -742,8 +841,7 @@ defmodule LassoWeb.RPCSocket do
         breaker_penalty?: false
       )
 
-    note_local_outcome(state, method, :local_error, error)
-    if respond?, do: {:reply, :ok, error_frame(error, id), state}, else: {:ok, state}
+    as_reply(item_error(item, state, :local_error, error, 0))
   end
 
   defp owner_down_response(item, state, reason) do
@@ -755,20 +853,20 @@ defmodule LassoWeb.RPCSocket do
       )
 
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error
-    publish_pending(item, state, ending, error)
+    item_error(item, state, ending, error, nil)
+  end
+
+  defp item_error(item, state, ending, error, attempts) do
+    publish_pending(item, state, ending, error, attempts)
 
     case item do
       %{pending: [_ | _] = items} ->
-        batch_error_reply(items, state, error)
+        frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
+        if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
 
       _ ->
         if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
     end
-  end
-
-  defp batch_error_reply(items, state, error) do
-    frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
-    if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx) do
@@ -777,9 +875,9 @@ defmodule LassoWeb.RPCSocket do
     outcome
   end
 
-  defp note_local_outcome(state, method, ending, error, op_id \\ nil) do
+  defp note_local_outcome(state, method, ending, error) do
     if RequestOutcome.configured?() do
-      RequestOutcome.publish(local_outcome(state, method, ending, error, op_id))
+      RequestOutcome.publish(local_outcome(state, method, ending, error))
     end
   end
 
@@ -795,6 +893,7 @@ defmodule LassoWeb.RPCSocket do
           op_id: item[:op_id],
           method: item[:method],
           batch_position: item[:index],
+          actor_scope: item[:actor_scope],
           chain_id: state.chain_id,
           ingress_transport: :ws,
           attempts: attempts
@@ -803,9 +902,10 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp local_outcome(state, method, ending, error, op_id) do
+  defp local_outcome(state, method, ending, error) do
     RequestOutcome.local(ending, error, %{
-      op_id: op_id || RequestContext.new_request_id(),
+      op_id: RequestContext.new_request_id(),
+      actor_scope: state.actor_scope,
       method: method,
       chain_id: state.chain_id,
       ingress_transport: :ws
@@ -857,9 +957,6 @@ defmodule LassoWeb.RPCSocket do
 
   defp local_request?("eth_chainId", []), do: true
   defp local_request?(_method, _params), do: false
-
-  defp request_id(value) when is_map(value), do: Map.get(value, "id")
-  defp request_id(_value), do: nil
 
   defp subscription_known?(state, "eth_unsubscribe", [subscription_id]),
     do: Map.has_key?(state.subscriptions, subscription_id)

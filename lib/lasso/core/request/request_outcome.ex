@@ -12,10 +12,8 @@ defmodule Lasso.RPC.RequestOutcome do
   `:caller_gone` when it can still publish. An untrappable kill yields no Outcome.
   """
 
-  require Logger
-
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{HeadPolicy, RequestContext, RequestProjection}
+  alias Lasso.RPC.{HeadPolicy, HostHook, RequestContext, RequestProjection}
   alias LassoCore.Outcome
 
   def finish(ctx, terminal, elapsed_us \\ nil) do
@@ -123,6 +121,7 @@ defmodule Lasso.RPC.RequestOutcome do
       origin: if(ctx.opts, do: ctx.opts.request_origin, else: :client),
       ingress_transport: if(ctx.opts, do: ctx.opts.ingress_transport, else: ctx.transport),
       batch_position: ctx.opts && ctx.opts.batch_position,
+      actor_scope: ctx.actor_scope,
       estimated_cu: ctx.opts && ctx.opts.estimated_cu,
       attempts: count,
       execution_safety: safety,
@@ -154,6 +153,10 @@ defmodule Lasso.RPC.RequestOutcome do
     }
   end
 
+  @doc false
+  def actor_scope(nil), do: nil
+  def actor_scope(scope), do: if(:erlang.external_size(scope) <= 128, do: scope)
+
   @spec configured?() :: boolean()
   def configured?, do: is_function(callback(), 1)
 
@@ -166,38 +169,18 @@ defmodule Lasso.RPC.RequestOutcome do
   def publish(outcome) do
     case callback() do
       callback when is_function(callback, 1) ->
-        started = System.monotonic_time()
-
-        result =
-          try do
-            callback.(outcome)
-            :ok
-          rescue
-            _error -> hook_failure(:error, outcome.ingress_transport)
-          catch
-            kind, _reason -> hook_failure(kind, outcome.ingress_transport)
-          end
-
-        :telemetry.execute(
+        HostHook.run(
+          fn -> callback.(outcome) end,
           [:lasso, :rpc, :outcome, :hook],
-          %{duration: System.monotonic_time() - started},
-          %{result: result, ingress_transport: outcome.ingress_transport}
+          %{ingress_transport: outcome.ingress_transport},
+          "RPC Outcome hook failed",
+          :ok
         )
+
+        :ok
 
       _disabled ->
         :ok
     end
-  end
-
-  defp hook_failure(kind, transport) do
-    Logger.warning("RPC Outcome hook failed", error_kind: kind)
-
-    :telemetry.execute(
-      [:lasso, :rpc, :outcome, :hook, :failure],
-      %{count: 1},
-      %{kind: kind, ingress_transport: transport}
-    )
-
-    :error
   end
 end

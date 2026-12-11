@@ -233,6 +233,34 @@ defmodule DownstreamHostTest do
            }
   end
 
+  test "host selection and actor scope reach an HTTP Outcome without entering the wire" do
+    owner = self()
+    scope = "fixture-opaque-actor"
+
+    Application.put_env(:downstream_host, :admit_http, fn conn ->
+      conn
+      |> Plug.Conn.put_private(:lasso_effective_profile, "public")
+      |> Plug.Conn.put_private(:lasso_effective_strategy, :priority)
+      |> Plug.Conn.put_private(:lasso_actor_scope, scope)
+    end)
+
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:admitted_outcome, &1}))
+
+    on_exit(fn ->
+      Application.delete_env(:downstream_host, :admit_http)
+      Application.delete_env(:lasso, :outcome_callback)
+    end)
+
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    req = %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: "admitted"}
+
+    assert %{"id" => "admitted", "result" => _} =
+             post(port, "/rpc/profile/absent/fastest/fixture", req)
+
+    assert_receive {:admitted_outcome,
+                    %{actor_scope: ^scope, strategy: :priority, ending: :local_success}}
+  end
+
   defp post(port, path, body) do
     assert {:ok, %Finch.Response{status: 200, body: response}} = rpc_request(port, path, body)
     Jason.decode!(response)

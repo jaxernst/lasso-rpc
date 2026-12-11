@@ -7,5 +7,13 @@ defmodule DownstreamHost.Endpoint do
   plug(Plug.RequestId)
   plug(LassoWeb.Plugs.PrepareRequest, parsers: [:json], pass: ["*/*"])
 
+  plug(:host_admission)
   plug(DownstreamHost.Router)
+
+  defp host_admission(conn, _) do
+    case Application.get_env(:downstream_host, :admit_http) do
+      admit when is_function(admit, 1) -> admit.(conn)
+      _ -> conn
+    end
+  end
 end

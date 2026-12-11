@@ -884,6 +884,43 @@ duration and result on
 `[:lasso, :rpc, :outcome, :hook]` and counts hook failures on
 `[:lasso, :rpc, :outcome, :hook, :failure]`. System requests skip the host callback.
 
+### Host admission
+
+An embedded HTTP endpoint can admit requests in a host plug after request
+preparation. Set `:lasso_effective_profile`, `:lasso_effective_strategy` and
+`:lasso_actor_scope` in the connection's private fields. The host owns refusals
+and can add its own response headers with `Plug.Conn.register_before_send/2`.
+The opaque scope has an external term size of at most 128 bytes. Core carries
+it to the terminal Outcome without exposing it in client metadata or telemetry.
+
+Set `:lasso, :admission` to a module implementing `LassoWeb.RPC.Admission` to
+authorize WebSocket upgrades, validated inbound messages, and subscription
+delivery. An upgrade grants `{:ok, actor_scope, route}`. A message grants
+`{:ok, route, actor_scope}` for the whole batch and leaves the connection scope
+and route intact. Subscribe and unsubscribe require the connection route.
+The host can change the connection's authorization by closing it and having
+the client reconnect. A catchable callback failure refuses admission.
+A connect route can include a `:notify` PID. Core
+sends it `{:lasso_socket_connected, socket_pid, actor_scope}` after upgrade so
+the host can revoke access via `LassoWeb.RPCSocket.close/2`. The callback runs
+inline and must limit itself to local, non-blocking work without linking,
+trapping exits, or sending exit signals.
+
+```elixir
+defmodule LocalAdmission do
+  @behaviour LassoWeb.RPC.Admission
+  @route %{profile: "example", strategy: :priority}
+
+  def admit({:connect, _transport_info}), do: {:ok, :example_actor, @route}
+  def admit({:message, _methods, _count, scope}), do: {:ok, @route, scope}
+  def admit({:delivery, _subscription_id, _scope}), do: :ok
+end
+```
+
+The example assumes the `example` profile is configured. The callback types
+document the HTTP upgrade refusal, JSON-RPC message refusal, and delivery
+close shapes.
+
 ### Client-Visible Metadata (Opt-in)
 
 **Query parameter**: `?include_meta=headers|body`

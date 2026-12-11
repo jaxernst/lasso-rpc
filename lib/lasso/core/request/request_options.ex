@@ -34,6 +34,7 @@ defmodule Lasso.RPC.RequestOptions do
             request_origin: :client,
             batch_item?: false,
             batch_position: nil,
+            actor_scope: nil,
             estimated_cu: nil,
             observation_activity: nil,
             capability_revalidation: nil,
@@ -58,6 +59,7 @@ defmodule Lasso.RPC.RequestOptions do
           request_origin: request_origin(),
           batch_item?: boolean(),
           batch_position: non_neg_integer() | nil,
+          actor_scope: term(),
           estimated_cu: non_neg_integer() | nil,
           observation_activity:
             :head | :diagnostic_head | :diagnostic_identity | :revalidation | nil,

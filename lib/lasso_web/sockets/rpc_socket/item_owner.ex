@@ -25,11 +25,14 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
       :started_at_us
     ]
     defstruct @enforce_keys ++
-                [:provider_id, :jsonrpc_id, :op_id, :batch_position, subscription_known?: false]
+                [:provider_id, :jsonrpc_id, :op_id, :batch_position] ++
+                [actor_scope: nil, subscription_known?: false]
 
     @type t :: %__MODULE__{
             chain_id: pos_integer(),
             op_id: binary() | nil,
+            batch_position: non_neg_integer() | nil,
+            actor_scope: term(),
             method: String.t(),
             params: list() | map(),
             profile: String.t(),
@@ -103,7 +106,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   def claim_outcome(_item), do: true
 
   defp finish_notification(%{notification_settlement: _} = item, result) do
-    completion = BatchResult.finish(item, result, {:ws, nil, nil})
+    completion = BatchResult.finish(item, result, {:ws, nil, nil, nil})
     if claim_outcome(item), do: RequestOutcome.publish(completion.outcome)
 
     Capacity.release(result, :batch_serialized)
@@ -118,7 +121,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp batch_reply(results) do
     items =
       for {item, result} <- results, not settled?(item) do
-        BatchResult.finish(item, result, {:ws, nil, nil})
+        BatchResult.finish(item, result, {:ws, nil, nil, nil})
       end
 
     frames =
@@ -151,6 +154,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     context =
       RequestContext.new(work.chain_id, work.method, work.params,
         request_id: work.op_id,
+        actor_scope: work.actor_scope,
         transport: :ws,
         strategy: work.strategy,
         plug_start_time: work.started_at_us

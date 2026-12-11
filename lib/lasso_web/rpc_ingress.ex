@@ -60,14 +60,18 @@ defmodule LassoWeb.RPCIngress do
       path: "",
       connect_info: [:peer_data, :x_headers, :uri],
       timeout: :timer.hours(2),
-      compress: false
+      compress: false,
+      error_handler: {LassoWeb.RPCSocket, :connect_error, []}
     ],
     longpoll: false
   ]
 
   @doc "Declares the WebSocket routes in the calling endpoint."
   defmacro websocket_routes do
-    quote bind_quoted: [strategies: @rpc_strategies, socket_options: @socket_options] do
+    quote bind_quoted: [
+            strategies: @rpc_strategies,
+            socket_options: Macro.escape(@socket_options)
+          ] do
       # Phoenix matches socket declarations in reverse order. Declare generic
       # routes before routes with literal strategy and provider segments.
       # Legacy routes (without profile parameter) - use "public" profile
