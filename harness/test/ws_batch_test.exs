@@ -1,6 +1,7 @@
 defmodule Lasso.Harness.WebSocketBatchTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
 
@@ -141,6 +142,85 @@ defmodule Lasso.Harness.WebSocketBatchTest do
       if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Tenant.close!(tenant)
       Fleet.stop(fleet)
+    end
+  end
+
+  test "disconnect bounds the batch owner while serialized responses stall in release" do
+    fleet = Fleet.start!(self(), "ws-batch-release")
+    tenant = Tenant.open!([fleet])
+    Fleet.script(fleet, "eth_getBalance", [], {:answer, "0x1234"})
+
+    wire =
+      tenant.rpc_url
+      |> String.replace("http://", "ws://")
+      |> String.replace("/rpc/", "/ws/rpc/")
+      |> Rpc.wire!()
+
+    owner = self()
+    handler = make_ref()
+    gate = :atomics.new(1, [])
+    shards = for {_, pid, _, _} <- Supervisor.which_children(UpstreamAdmission), do: pid
+
+    hook = fn
+      state, {:in, {:"$gen_call", {batch_owner, _}, {:release, _, :batch_serialized}}}, _ ->
+        send(owner, {:batch_release_stalled, batch_owner})
+        wait_for_release(gate, System.monotonic_time(:millisecond) + 7_000)
+        state
+
+      state, _, _ ->
+        state
+    end
+
+    for shard <- shards, do: :ok = :sys.install(shard, {handler, hook, nil})
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :upstream_admission, :released],
+        fn
+          _, _, %{reason: reason, retained?: true}, _
+          when reason in [:batch_serialized, :owner_down] ->
+            send(owner, :batch_lease_released)
+
+          _, _, _, _ ->
+            :ok
+        end,
+        nil
+      )
+
+    try do
+      Client.cast(
+        wire.pid,
+        {:send,
+         for id <- 1..3 do
+           %{jsonrpc: "2.0", method: "eth_getBalance", params: ["0x1", "latest"], id: id}
+         end}
+      )
+
+      assert_receive {:batch_release_stalled, batch_owner}, 2_000
+      monitor = Process.monitor(batch_owner)
+      # Allow a small scheduling margin around the five-second owner watchdog.
+      deadline = System.monotonic_time(:millisecond) + 5_500
+      remaining = fn -> max(0, deadline - System.monotonic_time(:millisecond)) end
+
+      Rpc.close!(wire)
+      assert_receive {:DOWN, ^monitor, :process, ^batch_owner, :killed}, remaining.()
+      :atomics.put(gate, 1, 1)
+      for _ <- 1..3, do: assert_receive(:batch_lease_released, remaining.())
+    after
+      :atomics.put(gate, 1, 1)
+      for shard <- shards, do: :sys.remove(shard, handler)
+      :telemetry.detach(handler)
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
+  defp wait_for_release(gate, deadline) do
+    if :atomics.get(gate, 1) == 0 and System.monotonic_time(:millisecond) < deadline do
+      Process.sleep(5)
+      wait_for_release(gate, deadline)
     end
   end
 end
