@@ -498,6 +498,7 @@ defmodule LassoWeb.RPCSocket do
 
         RequestOutcome.envelope(op_id, nil, error.code, error.category, :ws)
         |> Map.put(:actor_scope, state.actor_scope)
+        |> RequestOutcome.put_admitted_profile(state.profile)
         |> RequestOutcome.publish()
       end
 
@@ -515,12 +516,18 @@ defmodule LassoWeb.RPCSocket do
               :method,
               :respond?,
               :request_id,
-              :actor_scope,
               :notification_settlement
             ])
           )
 
-        start_forwarded_item(state, {:batch, items}, %{pending: pending}, reservation)
+        settlement = outcome_context(state, route)
+
+        start_forwarded_item(
+          state,
+          {:batch, items, settlement},
+          %{pending: pending, settlement: settlement},
+          reservation
+        )
       end)
     end
   end
@@ -528,18 +535,26 @@ defmodule LassoWeb.RPCSocket do
   defp refusal(requests, state, started, error, route) when is_list(requests) do
     items = Enum.with_index(requests, &batch_item(&1, &2, state, route, started))
 
-    as_reply(item_error(%{pending: items}, state, :local_error, error, 0))
+    as_reply(
+      item_error(
+        %{pending: items, settlement: outcome_context(state, route)},
+        state,
+        :local_error,
+        error,
+        0
+      )
+    )
   end
 
-  defp refusal(request, state, _started, error, {_, _, scope}) do
-    note_local_outcome(%{state | actor_scope: scope}, method_of(request), :local_error, error)
+  defp refusal(request, state, _started, error, route) do
+    note_local_outcome(state, method_of(request), :local_error, error, route)
 
     if Map.has_key?(request, "id"),
       do: {:reply, :ok, error_frame(error, request["id"]), state},
       else: {:ok, state}
   end
 
-  defp batch_item(request, index, state, {_, _, actor_scope} = route, started) do
+  defp batch_item(request, index, state, route, started) do
     op_id = RequestContext.new_request_id()
 
     {id, respond?, result} =
@@ -572,9 +587,7 @@ defmodule LassoWeb.RPCSocket do
       op_id: op_id,
       method: method_of(request),
       request_id: id,
-      respond?: respond?,
-      chain_id: state.chain_id,
-      actor_scope: actor_scope
+      respond?: respond?
     })
   end
 
@@ -600,6 +613,8 @@ defmodule LassoWeb.RPCSocket do
           plug_start_time: started_at_us
         )
 
+      ctx = RequestOutcome.put_admitted_profile(ctx, profile)
+
       method
       |> handle_rpc_method(params, state, profile, ctx)
       |> handle_local_result(id, respond?, lasso_meta_mode)
@@ -618,6 +633,7 @@ defmodule LassoWeb.RPCSocket do
 
       item = %{
         actor_scope: work.actor_scope,
+        profile: work.profile,
         id: id,
         op_id: work.op_id,
         method: method,
@@ -780,7 +796,7 @@ defmodule LassoWeb.RPCSocket do
 
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
     {result, state} = apply_subscription_result(result, state)
-    outcome = note_context_outcome(:local_success, nil, updated_ctx)
+    outcome = note_context_outcome(:local_success, nil, updated_ctx, item[:profile])
 
     if item.respond? do
       frame = success_frame(result, item.id)
@@ -794,7 +810,7 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp handle_forwarded_result({:error, reason, updated_ctx}, item, state) do
-    outcome = note_context_outcome(:local_error, reason, updated_ctx)
+    outcome = note_context_outcome(:local_error, reason, updated_ctx, item[:profile])
 
     if item.respond? do
       frame = error_frame(reason, item.id)
@@ -873,47 +889,59 @@ defmodule LassoWeb.RPCSocket do
     end
   end
 
-  defp note_context_outcome(ending, value, %{outcome: existing} = ctx) do
+  defp note_context_outcome(ending, value, %{outcome: existing} = ctx, profile) do
     outcome = existing || RequestOutcome.finish(ctx, RequestOutcome.local_terminal(ending, value))
-    RequestOutcome.publish(outcome)
+    outcome |> RequestOutcome.put_admitted_profile(profile) |> RequestOutcome.publish()
     outcome
   end
 
-  defp note_local_outcome(state, method, ending, error) do
+  defp note_local_outcome(state, method, ending, error, route \\ nil) do
     if RequestOutcome.configured?() do
-      RequestOutcome.publish(local_outcome(state, method, ending, error))
+      facts =
+        state
+        |> outcome_context(route || connection_route(state))
+        |> Map.merge(%{op_id: RequestContext.new_request_id(), method: method})
+
+      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
     end
+  end
+
+  defp outcome_context(state, {profile, _strategy, scope}),
+    do: outcome_context(state.chain_id, profile, scope)
+
+  defp outcome_context(chain_id, profile, scope) do
+    %{actor_scope: scope, chain_id: chain_id, ingress_transport: :ws}
+    |> RequestOutcome.put_admitted_profile(profile)
   end
 
   defp publish_pending(item, state, ending, error, attempts \\ nil)
 
-  defp publish_pending(%{pending: items}, state, ending, error, attempts),
-    do: Enum.each(items, &publish_pending(&1, state, ending, error, attempts))
+  defp publish_pending(
+         %{pending: items, settlement: settlement},
+         _state,
+         ending,
+         error,
+         attempts
+       ),
+       do: Enum.each(items, &publish_pending_item(&1, settlement, ending, error, attempts))
 
   defp publish_pending(item, state, ending, error, attempts) do
+    settlement = outcome_context(state.chain_id, item[:profile], item[:actor_scope])
+    publish_pending_item(item, settlement, ending, error, attempts)
+  end
+
+  defp publish_pending_item(item, settlement, ending, error, attempts) do
     if RequestOutcome.configured?() and ItemOwner.claim_outcome(item) do
-      RequestOutcome.publish(
-        RequestOutcome.local(ending, error, %{
+      facts =
+        Map.merge(settlement, %{
           op_id: item[:op_id],
           method: item[:method],
           batch_position: item[:index],
-          actor_scope: item[:actor_scope],
-          chain_id: state.chain_id,
-          ingress_transport: :ws,
           attempts: attempts
         })
-      )
-    end
-  end
 
-  defp local_outcome(state, method, ending, error) do
-    RequestOutcome.local(ending, error, %{
-      op_id: RequestContext.new_request_id(),
-      actor_scope: state.actor_scope,
-      method: method,
-      chain_id: state.chain_id,
-      ingress_transport: :ws
-    })
+      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
+    end
   end
 
   defp method_of(%{"method" => method}) when is_binary(method), do: method

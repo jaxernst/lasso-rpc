@@ -302,13 +302,13 @@ defmodule LassoWeb.RPCController do
           |> Map.fetch!(:items)
       end
 
-    fallback = {:http, Helpers.http_op_id(conn), chain, Helpers.actor_scope(conn)}
+    settlement = Helpers.http_outcome_context(conn, chain)
 
     {responses, discarded} =
       immediate
       |> Enum.concat(executed)
       |> Enum.sort_by(fn {item, _} -> item.index end)
-      |> Enum.map(fn {item, result} -> BatchResult.finish(item, result, fallback) end)
+      |> Enum.map(fn {item, result} -> BatchResult.finish(item, result, settlement) end)
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
@@ -441,35 +441,28 @@ defmodule LassoWeb.RPCController do
     {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes}, ctx}
   end
 
-  defp note_single({_, _, %{outcome: outcome}} = result, _conn, _request, _chain) do
-    RequestOutcome.publish(outcome)
+  defp note_single({_, _, %{outcome: outcome}} = result, conn, _request, _chain) do
+    outcome
+    |> RequestOutcome.put_admitted_profile(conn.assigns[:profile_id])
+    |> RequestOutcome.publish()
+
     result
   end
 
   defp note_single({:error, error} = result, conn, request, chain) do
-    note_local(conn, request_method(request), chain, nil, JError.from(error))
+    if RequestOutcome.configured?() do
+      error = JError.from(error)
+      {ending, attempts} = BatchResult.local_terminal(error)
+
+      facts =
+        conn
+        |> Helpers.http_outcome_context(chain)
+        |> Map.merge(%{method: request_method(request), attempts: attempts})
+
+      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
+    end
+
     result
-  end
-
-  defp note_local(conn, method, chain, index, error) do
-    if RequestOutcome.configured?(), do: publish_local(conn, method, chain, index, error)
-    :ok
-  end
-
-  defp publish_local(conn, method, chain, index, error) do
-    {ending, attempts} = BatchResult.local_terminal(error)
-
-    RequestOutcome.publish(
-      RequestOutcome.local(ending, error, %{
-        op_id: Helpers.http_op_id(conn),
-        method: method,
-        chain_id: chain,
-        batch_position: index,
-        actor_scope: Helpers.actor_scope(conn),
-        attempts: attempts,
-        ingress_transport: :http
-      })
-    )
   end
 
   defp request_method(%{"method" => method}) when is_binary(method), do: method

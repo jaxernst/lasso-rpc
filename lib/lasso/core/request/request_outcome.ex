@@ -21,6 +21,21 @@ defmodule Lasso.RPC.RequestOutcome do
     Map.merge(facts, Outcome.request(terminal, facts))
   end
 
+  @doc false
+  @spec put_admitted_profile(map(), String.t() | nil) :: map()
+  def put_admitted_profile(facts, nil), do: facts
+
+  def put_admitted_profile(%{service_profile: service, effective_profile: effective} = facts, _)
+      when is_binary(service) and is_binary(effective),
+      do: facts
+
+  def put_admitted_profile(facts, profile) do
+    Map.merge(facts, %{
+      service_profile: Map.get(facts, :service_profile) || profile,
+      effective_profile: Map.get(facts, :effective_profile) || profile
+    })
+  end
+
   def local(ending, error, attrs) do
     facts = attrs |> Map.put_new(:attempts, 0) |> Outcome.defaults()
     Map.merge(facts, Outcome.request(local_terminal(ending, error), facts))
@@ -127,7 +142,7 @@ defmodule Lasso.RPC.RequestOutcome do
       execution_safety: safety,
       classified_by: source,
       route: RequestContext.route_metadata(ctx),
-      service_profile: ctx.opts && ctx.opts.profile,
+      service_profile: if(ctx.opts, do: ctx.opts.profile, else: ctx.service_profile),
       requested_profile: ctx.requested_profile,
       effective_profile: ctx.effective_profile,
       fallback_depth: ctx.fallback_depth,

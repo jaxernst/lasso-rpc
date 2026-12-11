@@ -237,17 +237,10 @@ defmodule DownstreamHostTest do
     owner = self()
     scope = "fixture-opaque-actor"
 
-    Application.put_env(:downstream_host, :admit_http, fn conn ->
-      conn
-      |> Plug.Conn.put_private(:lasso_effective_profile, "public")
-      |> Plug.Conn.put_private(:lasso_effective_strategy, :priority)
-      |> Plug.Conn.put_private(:lasso_actor_scope, scope)
-    end)
-
+    grant_http(scope)
     Application.put_env(:lasso, :outcome_callback, &send(owner, {:admitted_outcome, &1}))
 
     on_exit(fn ->
-      Application.delete_env(:downstream_host, :admit_http)
       Application.delete_env(:lasso, :outcome_callback)
     end)
 
@@ -258,7 +251,27 @@ defmodule DownstreamHostTest do
              post(port, "/rpc/profile/absent/fastest/fixture", req)
 
     assert_receive {:admitted_outcome,
-                    %{actor_scope: ^scope, strategy: :priority, ending: :local_success}}
+                    %{
+                      actor_scope: ^scope,
+                      strategy: :priority,
+                      ending: :local_success,
+                      service_profile: "public",
+                      effective_profile: "public",
+                      billable?: false,
+                      attempts: 0
+                    }}
+
+    assert %{"id" => "invalid", "error" => %{"code" => -32_600}} =
+             post(port, "/rpc/profile/absent/fastest/fixture", %{jsonrpc: "2.0", id: "invalid"})
+
+    assert_receive {:admitted_outcome,
+                    %{
+                      actor_scope: ^scope,
+                      effective_profile: "public",
+                      service_profile: "public",
+                      billable?: false,
+                      attempts: 0
+                    }}
   end
 
   test "WebSocket upgrade and message grants put the route first" do
@@ -279,10 +292,119 @@ defmodule DownstreamHostTest do
       assert_receive {:connected, ^socket}, 5_000
       Client.cast(socket, {:send, %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: 1}})
       assert_receive {:response, ^socket, %{"id" => 1, "result" => _}}, 5_000
-      assert_receive {:admitted_outcome, %{actor_scope: :fixture_message, strategy: :priority}}
+
+      assert_receive {:admitted_outcome,
+                      %{
+                        actor_scope: :fixture_message,
+                        strategy: :priority,
+                        ending: :local_success,
+                        service_profile: "public",
+                        effective_profile: "public",
+                        billable?: false,
+                        attempts: 0
+                      }}
+
+      Client.cast(socket, {:send, %{jsonrpc: "2.0", id: "invalid"}})
+
+      assert_receive {:response, ^socket, %{"id" => "invalid", "error" => %{"code" => -32_600}}},
+                     5_000
+
+      assert_receive {:admitted_outcome,
+                      %{
+                        actor_scope: :fixture_connection,
+                        effective_profile: "public",
+                        service_profile: "public",
+                        billable?: false,
+                        attempts: 0
+                      }}
     after
       GenServer.stop(socket)
     end
+  end
+
+  test "HTTP and WebSocket batches attribute local, invalid, forwarded and notification items" do
+    owner = self()
+    scope = "fixture-opaque-actor"
+    grant_http(scope)
+    Application.put_env(:lasso, :admission, __MODULE__.Admission)
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:admitted_outcome, &1}))
+
+    on_exit(fn ->
+      Application.delete_env(:lasso, :admission)
+      Application.delete_env(:lasso, :outcome_callback)
+    end)
+
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    path = "/rpc/profile/absent/fastest/fixture"
+
+    batch = [
+      %{jsonrpc: "2.0", method: "eth_chainId", params: [], id: 1},
+      %{jsonrpc: "2.0", id: 3},
+      %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 2},
+      %{jsonrpc: "2.0", method: "eth_chainId", params: []}
+    ]
+
+    assert_batch_reply(post(port, path, batch))
+    assert_batch_outcomes(:http, scope)
+
+    url = "ws://127.0.0.1:#{port}/ws#{path}"
+    {:ok, socket} = Client.start_link(url, __MODULE__.Capture, self(), owner: self())
+
+    try do
+      assert_receive {:connected, ^socket}, 5_000
+      Client.cast(socket, {:send, batch})
+      assert_receive {:response, ^socket, reply}, 5_000
+
+      assert_batch_reply(reply)
+      assert_batch_outcomes(:ws, :fixture_message)
+      refute_receive {:response, ^socket, _}
+    after
+      GenServer.stop(socket)
+    end
+  end
+
+  defp grant_http(scope) do
+    Application.put_env(:downstream_host, :admit_http, fn conn ->
+      conn
+      |> Plug.Conn.put_private(:lasso_effective_profile, "public")
+      |> Plug.Conn.put_private(:lasso_effective_strategy, :priority)
+      |> Plug.Conn.put_private(:lasso_actor_scope, scope)
+    end)
+
+    on_exit(fn -> Application.delete_env(:downstream_host, :admit_http) end)
+  end
+
+  defp assert_batch_reply(reply) do
+    assert [
+             %{"id" => 1, "result" => "0x3039"},
+             %{"id" => 3, "error" => %{"code" => -32_600}},
+             %{"id" => 2, "result" => "0x2a"}
+           ] = reply
+  end
+
+  defp assert_batch_outcomes(transport, scope) do
+    admitted = %{
+      actor_scope: scope,
+      ingress_transport: transport,
+      effective_profile: "public",
+      service_profile: "public"
+    }
+
+    expected = [
+      Map.merge(admitted, %{method: "eth_chainId", billable?: false, attempts: 0}),
+      Map.merge(admitted, %{method: nil, billable?: false, attempts: 0}),
+      Map.merge(admitted, %{method: "eth_blockNumber", billable?: true, attempts: 1}),
+      Map.merge(admitted, %{method: "eth_chainId", billable?: false, attempts: 0})
+    ]
+
+    outcomes =
+      for {fields, index} <- Enum.with_index(expected) do
+        assert_receive {:admitted_outcome, %{batch_position: ^index} = outcome}
+        Map.take(outcome, Map.keys(fields))
+      end
+
+    assert outcomes == expected
+    refute_receive {:admitted_outcome, _}
   end
 
   defmodule Admission do
@@ -293,6 +415,11 @@ defmodule DownstreamHostTest do
 
     def admit({:message, ["eth_chainId"], 1, :fixture_connection}),
       do: {:ok, @route, :fixture_message}
+
+    def admit(
+          {:message, ["eth_chainId", "eth_blockNumber", "eth_chainId"], 4, :fixture_connection}
+        ),
+        do: {:ok, @route, :fixture_message}
   end
 
   defp post(port, path, body) do
