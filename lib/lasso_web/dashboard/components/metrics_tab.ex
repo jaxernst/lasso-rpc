@@ -6,7 +6,7 @@ defmodule LassoWeb.Dashboard.Components.MetricsTab do
 
   alias LassoWeb.Components.DetailPanelComponents
   alias LassoWeb.Dashboard.Formatting
-  alias LassoWeb.Dashboard.Status
+  alias LassoWeb.Dashboard.{Status, SystemProfile}
 
   @impl true
   def update(assigns, socket) do
@@ -16,7 +16,7 @@ defmodule LassoWeb.Dashboard.Components.MetricsTab do
 
     chain_config =
       if chain_changed and not is_nil(assigns.metrics_selected_chain) do
-        case Lasso.Config.ConfigStore.get_chain(
+        case SystemProfile.chain(
                assigns.selected_profile,
                assigns.metrics_selected_chain
              ) do

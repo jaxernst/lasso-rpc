@@ -17,14 +17,14 @@ defmodule LassoWeb.NetworkTopology do
   """
   use Phoenix.Component
 
-  alias Lasso.Config.{ChainAlias, ConfigStore}
-  alias LassoWeb.Dashboard.ProviderStatusProjection
+  alias Lasso.Config.ChainAlias
+  alias LassoWeb.Dashboard.{ProviderStatusProjection, SystemProfile}
   alias LassoWeb.TopologyConfig
 
   def compute_topology_data(connections, profile, opts \\ []) do
     layout = calculate_module_layout(connections, profile)
 
-    profile_chains = Keyword.get(opts, :chain_configs) || get_profile_chain_configs(profile)
+    profile_chains = Keyword.get(opts, :chain_configs) || SystemProfile.chains(profile)
 
     chains =
       Map.new(layout.chains, fn {chain_id, chain_data} ->
@@ -198,7 +198,7 @@ defmodule LassoWeb.NetworkTopology do
   defp calculate_module_layout(connections, profile) do
     chains = group_connections_by_chain(connections)
     {center_x, center_y} = TopologyConfig.canvas_center()
-    all_chain_configs = get_profile_chain_configs(profile)
+    all_chain_configs = SystemProfile.chains(profile)
 
     sorted_chains = order_chains_by_importance(chains, all_chain_configs)
     padding = TopologyConfig.spiral_spacing(map_size(chains))
@@ -416,13 +416,6 @@ defmodule LassoWeb.NetworkTopology do
 
   defp group_connections_by_chain(connections) do
     Enum.group_by(connections, & &1.chain_id)
-  end
-
-  defp get_profile_chain_configs(profile) do
-    case ConfigStore.get_profile_chains(profile) do
-      {:ok, chains} -> chains
-      {:error, :not_found} -> %{}
-    end
   end
 
   defp get_chain_topology(chain_id, all_chain_configs) do

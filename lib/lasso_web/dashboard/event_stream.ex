@@ -45,6 +45,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   alias Lasso.BlockSync.Observation
   alias Lasso.Cluster.Topology
   alias Lasso.Config.ConfigStore
+  alias LassoWeb.Dashboard.SystemProfile
   alias Lasso.Events.{HeadObserved, RoutingDecision, Subscription}
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.Catalog
@@ -157,7 +158,7 @@ defmodule LassoWeb.Dashboard.EventStream do
   Ensures an EventStream is running for the given profile.
   """
   def ensure_started(profile) do
-    if profile in ConfigStore.list_profile_ids_for_scope(:system),
+    if SystemProfile.active?(profile),
       do: start_stream(profile),
       else: {:error, :not_found}
   end
@@ -218,21 +219,21 @@ defmodule LassoWeb.Dashboard.EventStream do
   @doc """
   Get current metrics for a specific provider.
   """
-  def get_provider_metrics(profile, provider_id) do
-    case lookup(profile) do
-      [{pid, _}] -> GenServer.call(pid, {:get_provider_metrics, provider_id})
-      [] -> {:error, :not_running}
-    end
-  end
+  def get_provider_metrics(profile, provider_id),
+    do: read_metrics(profile, {:get_provider_metrics, provider_id})
 
   @doc """
   Get all provider metrics.
   """
-  def get_all_provider_metrics(profile) do
-    case lookup(profile) do
-      [{pid, _}] -> GenServer.call(pid, :get_all_provider_metrics)
-      [] -> {:error, :not_running}
-    end
+  def get_all_provider_metrics(profile), do: read_metrics(profile, :get_all_provider_metrics)
+
+  defp read_metrics(profile, request) do
+    SystemProfile.read(profile, {:error, :not_running}, fn ->
+      case lookup(profile) do
+        [{pid, _}] -> GenServer.call(pid, request)
+        [] -> {:error, :not_running}
+      end
+    end)
   end
 
   # Server Implementation
@@ -251,7 +252,7 @@ defmodule LassoWeb.Dashboard.EventStream do
     Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
 
     # Subscribe to circuit and block events for each chain
-    chains = ConfigStore.list_chains_for_profile(profile)
+    chains = Map.keys(SystemProfile.chains(profile))
     subscribed_chains = subscribe_to_chains(profile, chains)
 
     # Profile-scoped global topics
@@ -376,7 +377,7 @@ defmodule LassoWeb.Dashboard.EventStream do
         %{profile: profile} = state
       )
       when is_binary(node_id) and node_id != "" do
-    if Catalog.lookup_instance_id(profile, chain_id, provider_id) == instance_id do
+    if profile_instance_id(profile, chain_id, provider_id) == instance_id do
       case update_block_height(
              state,
              provider_id,
@@ -558,7 +559,7 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   # Profile config updated — re-subscribe to any new chain topics
   def handle_info({:profile_config_updated, profile}, %{profile: profile} = state) do
-    current_chains = ConfigStore.list_chains_for_profile(profile)
+    current_chains = Map.keys(SystemProfile.chains(profile))
     new_chains = MapSet.difference(MapSet.new(current_chains), state.subscribed_chains)
 
     cond do
@@ -589,6 +590,10 @@ defmodule LassoWeb.Dashboard.EventStream do
 
   # Subscribe a process with an explicit activity feed scope
   @impl true
+  def handle_cast({:subscribe, pid, :profile}, state)
+      when is_map_key(state.subscriber_scopes, pid),
+      do: {:noreply, state}
+
   def handle_cast({:subscribe, pid, scope}, state) do
     Process.monitor(pid)
 
@@ -605,6 +610,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       |> Enum.map(&sanitize_routing_event/1)
 
     snapshot = %{
+      profile: state.profile,
       metrics: state.provider_metrics,
       traffic_metrics: Map.get(state.traffic_metrics, scope),
       circuits: state.circuit_states,
@@ -613,7 +619,7 @@ defmodule LassoWeb.Dashboard.EventStream do
       events: recent_events
     }
 
-    send(pid, {:dashboard_snapshot, snapshot})
+    if SystemProfile.active?(state.profile), do: send(pid, {:dashboard_snapshot, snapshot})
 
     state = %{state | subscribers: subscribers, subscriber_scopes: subscriber_scopes}
 
@@ -666,7 +672,9 @@ defmodule LassoWeb.Dashboard.EventStream do
          now - state.last_traffic_refresh >= @traffic_refresh_interval_ms do
       task =
         Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-          TrafficCounters.cluster_windows(state.profile, scopes)
+          SystemProfile.read(state.profile, nil, fn ->
+            TrafficCounters.cluster_windows(state.profile, scopes)
+          end)
         end)
 
       %{state | traffic_task: task, last_traffic_refresh: now}
@@ -1034,19 +1042,9 @@ defmodule LassoWeb.Dashboard.EventStream do
   end
 
   defp find_chain_from_config(profile, provider_id) do
-    case ConfigStore.get_profile_chains(profile) do
-      {:ok, chains} ->
-        Enum.find_value(chains, fn {chain_id, chain_config} ->
-          providers = chain_config.providers || []
-
-          if Enum.any?(providers, fn p -> p.id == provider_id end) do
-            chain_id
-          end
-        end)
-
-      _ ->
-        nil
-    end
+    Enum.find_value(SystemProfile.chains(profile), fn {chain_id, chain_config} ->
+      if Enum.any?(chain_config.providers || [], &(&1.id == provider_id)), do: chain_id
+    end)
   end
 
   defp update_block_height(state, provider_id, chain, region, height, source, timestamp) do
@@ -1207,10 +1205,16 @@ defmodule LassoWeb.Dashboard.EventStream do
   end
 
   defp block_stale_after_ms(profile, chain_id, provider_id) do
-    case Catalog.lookup_instance_id(profile, chain_id, provider_id) do
+    case profile_instance_id(profile, chain_id, provider_id) do
       instance_id when is_binary(instance_id) -> Observation.stale_after_ms(instance_id, chain_id)
       _unknown -> nil
     end
+  end
+
+  defp profile_instance_id(profile, chain_id, provider_id) do
+    SystemProfile.read(profile, nil, fn ->
+      Catalog.lookup_instance_id(profile, chain_id, provider_id)
+    end)
   end
 
   # Batch flush — send one {:dashboard_batch, batch} per subscriber per tick
@@ -1218,12 +1222,16 @@ defmodule LassoWeb.Dashboard.EventStream do
   defp flush_pending(state) do
     batch = build_batch(state)
 
-    if batch_empty?(batch) do
+    if batch_empty?(batch) or not SystemProfile.active?(state.profile) do
       reset_pending(state)
     else
       for pid <- state.subscribers do
         scope = Map.get(state.subscriber_scopes, pid)
-        send(pid, {:dashboard_batch, filter_batch(batch, scope)})
+
+        send(
+          pid,
+          {:dashboard_batch, Map.put(filter_batch(batch, scope), :profile, state.profile)}
+        )
       end
 
       reset_pending(state)

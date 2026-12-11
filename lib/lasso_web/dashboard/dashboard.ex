@@ -4,6 +4,7 @@ defmodule LassoWeb.Dashboard do
   require Logger
 
   alias Lasso.Config.{ConfigStore, ProfileValidator}
+  alias Lasso.Providers.Catalog
   alias LassoWeb.Components.ClusterStatus
   alias LassoWeb.Components.DashboardComponents
   alias LassoWeb.Components.DashboardHeader
@@ -19,7 +20,8 @@ defmodule LassoWeb.Dashboard do
     Helpers,
     MessageHandlers,
     MetricsHelpers,
-    ProviderConnection
+    ProviderConnection,
+    SystemProfile
   }
 
   @staleness_threshold_ms 30_000
@@ -28,6 +30,9 @@ defmodule LassoWeb.Dashboard do
   @impl true
   def mount(params, session, socket) do
     socket = assign(socket, :active_tab, valid_tab(Map.get(params, "tab", "overview")))
+
+    if connected?(socket),
+      do: Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_fleet_updated())
 
     profiles = ConfigStore.list_profile_ids_for_scope(:system)
     selected_profile = determine_initial_profile(params, session, profiles)
@@ -47,7 +52,8 @@ defmodule LassoWeb.Dashboard do
 
     # Transform profile's chain names into map structures for the UI
     available_chains =
-      ConfigStore.list_chains_for_profile(selected_profile)
+      SystemProfile.chains(selected_profile)
+      |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{
           name: chain_name,
@@ -61,7 +67,7 @@ defmodule LassoWeb.Dashboard do
       socket
       |> assign(:profiles, profiles)
       |> assign(:selected_profile, selected_profile)
-      |> assign(:profile_chains, ConfigStore.list_chains_for_profile(selected_profile))
+      |> assign(:profile_chains, SystemProfile.chains(selected_profile) |> Map.keys())
       |> assign(:connections, [])
       |> assign(:last_updated, DateTime.utc_now() |> DateTime.to_string())
       |> assign(:selected_chain, nil)
@@ -168,11 +174,7 @@ defmodule LassoWeb.Dashboard do
   defp load_profile_meta(socket) do
     profile = socket.assigns.selected_profile
 
-    profile_meta =
-      case ConfigStore.get_profile(profile) do
-        {:ok, %{scope: :system} = meta} -> meta
-        _ -> %{name: profile}
-      end
+    profile_meta = SystemProfile.metadata(profile) || %{name: profile}
 
     socket
     |> assign(:profile_display_name, profile_meta.name)
@@ -186,7 +188,8 @@ defmodule LassoWeb.Dashboard do
     subscribe_profile(new_profile)
 
     available_chains =
-      ConfigStore.list_chains_for_profile(new_profile)
+      SystemProfile.chains(new_profile)
+      |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{
           name: chain_name,
@@ -198,19 +201,23 @@ defmodule LassoWeb.Dashboard do
 
     socket
     |> assign(:selected_profile, new_profile)
-    |> assign(:profile_chains, ConfigStore.list_chains_for_profile(new_profile))
+    |> assign(:profile_chains, SystemProfile.chains(new_profile) |> Map.keys())
     |> assign(:available_chains, available_chains)
     |> assign(:selected_chain, nil)
     |> assign(:selected_provider, nil)
     |> assign(:details_collapsed, true)
     |> assign(:events, [])
     |> assign(:routing_events, [])
+    |> assign(:latest_blocks, [])
+    |> assign(:provider_metrics, [])
+    |> assign(:method_metrics, [])
     |> assign(:traffic_metrics, nil)
     |> assign(:provider_events, [])
     |> assign(:metrics_selected_chain, default_metrics_chain)
     # Reset aggregator state for new profile
     |> assign(:live_provider_metrics, %{})
     |> assign(:cluster_circuit_states, %{})
+    |> assign(:cluster_health_counters, %{})
     |> assign(:cluster_block_heights, %{})
     |> assign(:available_node_ids, [])
     |> assign(:provider_statuses, %{})
@@ -220,32 +227,44 @@ defmodule LassoWeb.Dashboard do
     |> push_event("persist_profile", %{profile: new_profile})
   end
 
-  # Coalesced batch from EventStream — single message per tick replaces individual handlers
   @impl true
-  def handle_info({:dashboard_batch, batch}, socket) do
-    batch = Map.put_new(batch, :traffic_metrics, nil)
+  def handle_info(:fleet_updated, socket) do
+    profiles = ConfigStore.list_profile_ids_for_scope(:system)
+    selected = socket.assigns.selected_profile
+    socket = assign(socket, :profiles, profiles)
 
+    target =
+      if selected in profiles, do: selected, else: ConfigStore.default_system_profile_id(profiles)
+
+    if target == selected do
+      subscribe_profile(target)
+      {:noreply, socket}
+    else
+      send(self(), :refresh_cluster_metrics)
+      {:noreply, switch_profile(socket, target)}
+    end
+  end
+
+  @impl true
+  def handle_info({kind, %{profile: profile} = data}, socket)
+      when kind in [:dashboard_batch, :dashboard_snapshot] do
     socket =
-      socket
-      |> apply_health(batch.health)
-      |> apply_circuit_states(batch.circuit_states)
-      |> apply_block_states(batch.block_states)
-      |> apply_cluster(batch.cluster)
-      |> apply_node_ids(batch.node_ids)
-      |> apply_metrics(batch.metrics)
-      |> apply_traffic_metrics(batch.traffic_metrics)
-      |> apply_routing_events(batch.routing_events)
-      |> apply_circuit_events(batch.circuit_events)
-      |> apply_provider_events(batch.provider_events)
-      |> apply_subscription_events(batch.subscription_events)
-      |> apply_block_events(batch.block_events)
-      |> apply_sync_updates(batch.sync_updates)
-      |> apply_block_cache_updates(batch.block_cache_updates)
-      |> apply_heartbeat(batch.heartbeat)
-      |> finalize_batch(batch)
+      if profile == socket.assigns.selected_profile do
+        SystemProfile.read(profile, socket, fn ->
+          case kind do
+            :dashboard_batch -> apply_dashboard_batch(data, socket)
+            :dashboard_snapshot -> apply_dashboard_snapshot(data, socket)
+          end
+        end)
+      else
+        socket
+      end
 
     {:noreply, socket}
   end
+
+  def handle_info({kind, _}, socket) when kind in [:dashboard_batch, :dashboard_snapshot],
+    do: {:noreply, socket}
 
   # VM metrics update from centralized collector
   @impl true
@@ -299,10 +318,11 @@ defmodule LassoWeb.Dashboard do
 
       true ->
         profile = socket.assigns.selected_profile
+        publication = Catalog.publication()
 
         task =
           Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-            {profile, chain, MetricsHelpers.fetch_cluster_metrics(profile, chain)}
+            {profile, chain, publication, MetricsHelpers.fetch_cluster_metrics(profile, chain)}
           end)
 
         {:noreply, assign(socket, metrics_task: task, metrics_refresh_needed: false)}
@@ -315,9 +335,11 @@ defmodule LassoWeb.Dashboard do
     Process.demonitor(ref, [:flush])
     if socket.assigns[:metrics_refresh_needed], do: send(self(), :refresh_cluster_metrics)
 
+    publication = Catalog.publication()
+
     socket =
       case result do
-        {profile, chain,
+        {profile, chain, ^publication,
          %{provider_metrics: metrics, method_metrics: methods, coverage: cov, stale: stale} = data}
         when profile == socket.assigns.selected_profile and
                chain == socket.assigns.metrics_selected_chain ->
@@ -330,7 +352,7 @@ defmodule LassoWeb.Dashboard do
           |> assign(:metrics_stale, stale)
           |> assign(:metrics_task, nil)
 
-        {_profile, _chain, _result} ->
+        {_profile, _chain, _publication, _result} ->
           send(self(), :refresh_cluster_metrics)
           assign(socket, :metrics_task, nil)
 
@@ -399,35 +421,64 @@ defmodule LassoWeb.Dashboard do
     {:noreply, socket}
   end
 
-  # Batched snapshot on subscribe
-  def handle_info({:dashboard_snapshot, snapshot}, socket) do
-    cluster = snapshot.cluster
+  # Coalesced batch from EventStream — single message per tick replaces individual handlers
+  defp apply_dashboard_batch(batch, socket) do
+    batch = Map.put_new(batch, :traffic_metrics, nil)
 
     socket =
       socket
-      |> assign(:live_provider_metrics, snapshot.metrics)
-      |> assign(:cluster_circuit_states, snapshot.circuits)
-      |> assign(:cluster_health_counters, snapshot.health_counters)
-      |> assign(:cluster_status, cluster)
-      |> assign(:available_node_ids, cluster.node_ids || [])
-      |> assign(:metrics_coverage, %{responding: cluster.responding, total: cluster.expected})
-      |> apply_traffic_metrics(Map.get(snapshot, :traffic_metrics))
-      |> recompute_provider_statuses()
-      |> MessageHandlers.handle_events_snapshot(snapshot.events)
-      |> refresh_selected_chain_events()
-      |> mark_not_stale()
+      |> apply_health(batch.health)
+      |> apply_circuit_states(batch.circuit_states)
+      |> apply_block_states(batch.block_states)
+      |> apply_cluster(batch.cluster)
+      |> apply_node_ids(batch.node_ids)
+      |> apply_metrics(batch.metrics)
+      |> apply_traffic_metrics(batch.traffic_metrics)
+      |> apply_routing_events(batch.routing_events)
+      |> apply_circuit_events(batch.circuit_events)
+      |> apply_provider_events(batch.provider_events)
+      |> apply_subscription_events(batch.subscription_events)
+      |> apply_block_events(batch.block_events)
+      |> apply_sync_updates(batch.sync_updates)
+      |> apply_block_cache_updates(batch.block_cache_updates)
+      |> apply_heartbeat(batch.heartbeat)
+      |> finalize_batch(batch)
 
-    {:noreply, socket}
+    socket
+  end
+
+  # Batched snapshot on subscribe
+  defp apply_dashboard_snapshot(snapshot, socket) do
+    cluster = snapshot.cluster
+
+    socket
+    |> assign(:live_provider_metrics, snapshot.metrics)
+    |> assign(:cluster_circuit_states, snapshot.circuits)
+    |> assign(:cluster_health_counters, snapshot.health_counters)
+    |> assign(:cluster_status, cluster)
+    |> assign(:available_node_ids, cluster.node_ids || [])
+    |> assign(:metrics_coverage, %{responding: cluster.responding, total: cluster.expected})
+    |> apply_traffic_metrics(Map.get(snapshot, :traffic_metrics))
+    |> recompute_provider_statuses()
+    |> MessageHandlers.handle_events_snapshot(snapshot.events)
+    |> refresh_selected_chain_events()
+    |> mark_not_stale()
   end
 
   @impl true
-  def render(%{selected_profile: nil} = assigns) do
+  def render(assigns) do
+    if SystemProfile.active?(assigns.selected_profile),
+      do: render_dashboard(assigns),
+      else: render_empty(assigns)
+  end
+
+  defp render_empty(assigns) do
     ~H"""
     <p id="dashboard-empty">No system profiles are configured.</p>
     """
   end
 
-  def render(assigns) do
+  defp render_dashboard(assigns) do
     ~H"""
     <div
       class="flex h-full w-full flex-col"
@@ -1015,11 +1066,12 @@ defmodule LassoWeb.Dashboard do
 
   @impl true
   def handle_event("request_provider_statuses", _params, socket) do
-    {:noreply,
-     push_event(socket, "provider-statuses", %{
-       statuses: socket.assigns.provider_statuses,
-       snapshot: true
-     })}
+    statuses =
+      SystemProfile.read(socket.assigns.selected_profile, %{}, fn ->
+        socket.assigns.provider_statuses
+      end)
+
+    {:noreply, push_event(socket, "provider-statuses", %{statuses: statuses, snapshot: true})}
   end
 
   @impl true
@@ -1082,7 +1134,8 @@ defmodule LassoWeb.Dashboard do
 
   defp refresh_available_chains(socket) do
     available_chains =
-      Lasso.Config.ConfigStore.list_chains_for_profile(socket.assigns.selected_profile)
+      SystemProfile.chains(socket.assigns.selected_profile)
+      |> Map.keys()
       |> Enum.map(fn chain_name ->
         %{
           name: chain_name,

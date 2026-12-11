@@ -5,7 +5,7 @@ defmodule LassoWeb.Components.ProfileSelector do
   """
   use Phoenix.Component
 
-  alias Lasso.Config.ConfigStore
+  alias LassoWeb.Dashboard.SystemProfile
   alias Phoenix.LiveView.JS
 
   attr(:profiles, :list, required: true)
@@ -193,12 +193,12 @@ defmodule LassoWeb.Components.ProfileSelector do
 
   defp get_profile_data(profiles) do
     for profile <- profiles,
-        {:ok, %{scope: :system} = meta} <- [ConfigStore.get_profile(profile)] do
+        meta when not is_nil(meta) <- [SystemProfile.metadata(profile)] do
       {profile,
        %{
          name: meta.name,
          logo: meta.logo,
-         chain_count: length(ConfigStore.list_chains_for_profile(profile))
+         chain_count: map_size(SystemProfile.chains(profile))
        }}
     end
   end

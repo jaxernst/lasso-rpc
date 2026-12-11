@@ -6,6 +6,7 @@ defmodule LassoWeb.DashboardLiveTest do
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
   alias Lasso.Fleet.Source
+  alias Lasso.Test.Eventually
   alias LassoWeb.Dashboard.EventStream
 
   @endpoint LassoWeb.Endpoint
@@ -49,11 +50,19 @@ defmodule LassoWeb.DashboardLiveTest do
       assert render(view) =~ "System dashboard"
       refute render(view) =~ "Private dashboard"
 
-      assert {:ok, stream} = EventStream.ensure_started(system.profile_id)
       assert :ok = Source.push({source, 2, []})
-      assert {:ok, _} = EventStream.get_all_provider_metrics(system.profile_id)
-      assert :ok = Source.push({source, 3, [system]})
-      assert {:ok, ^stream} = EventStream.ensure_started(system.profile_id)
+      Eventually.assert_eventually(fn -> has_element?(view, "#dashboard-empty") end)
+      refute render(view) =~ "System dashboard"
+
+      assert :ok = Source.push({source, 3, [private]})
+      assert render_click(view, "refresh_connections") =~ "No system profiles"
+      refute render(view) =~ "Private dashboard"
+      assert {:error, :not_found} = EventStream.ensure_started(system.profile_id)
+
+      assert :ok = Source.push({source, 4, []})
+      assert :ok = Source.push({source, 5, [system]})
+      Eventually.assert_eventually(fn -> render(view) =~ "System dashboard" end)
+      refute has_element?(view, "#dashboard-empty")
     after
       assert :ok = ConfigStore.reload()
     end
@@ -125,7 +134,7 @@ defmodule LassoWeb.DashboardLiveTest do
       block_cache_updates: []
     }
 
-    send(view.pid, {:dashboard_batch, batch})
+    send(view.pid, {:dashboard_batch, Map.put(batch, :profile, "public")})
 
     render(view)
 
@@ -190,6 +199,7 @@ defmodule LassoWeb.DashboardLiveTest do
 
   defp dashboard_batch(block_states) do
     %{
+      profile: "public",
       health: %{},
       circuit_states: %{},
       block_states: block_states,

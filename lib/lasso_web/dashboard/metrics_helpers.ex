@@ -16,6 +16,7 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   alias Lasso.Benchmarking.BenchmarkStore
   alias Lasso.Config.{ConfigStore, ProfileValidator}
+  alias LassoWeb.Dashboard.SystemProfile
   alias LassoWeb.Dashboard.{Constants, Helpers, MetricsStore}
   alias LassoWeb.Dashboard.Metrics.Calculations
 
@@ -265,6 +266,12 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   # Private: Calculate provider metrics (shared logic)
   defp calculate_provider_metrics(profile, chain, provider_id, routing_events) do
+    SystemProfile.read(profile, empty_provider_metrics(), fn ->
+      provider_metrics(profile, chain, provider_id, routing_events)
+    end)
+  end
+
+  defp provider_metrics(profile, chain, provider_id, routing_events) do
     provider_score = BenchmarkStore.get_provider_score(profile, chain, provider_id)
     real_time_stats = BenchmarkStore.get_real_time_stats(profile, chain, provider_id)
     anomalies = BenchmarkStore.detect_performance_anomalies(profile, chain, provider_id)
@@ -325,6 +332,12 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
 
   @doc "Get chain performance metrics (non-socket version)"
   def get_chain_performance_metrics(assigns, chain_name) do
+    SystemProfile.read(assigns.selected_profile, %{}, fn ->
+      chain_performance_metrics(assigns, chain_name)
+    end)
+  end
+
+  defp chain_performance_metrics(assigns, chain_name) do
     profile = assigns.selected_profile
 
     # Chain-specific routing events (from 100-item buffer - used for "live feel" metrics)
@@ -578,6 +591,12 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
           cache_warming: boolean()
         }
   def fetch_cluster_metrics(profile, chain_id) do
+    SystemProfile.read(profile, empty_cluster_metrics(), fn ->
+      cluster_metrics(profile, chain_id)
+    end)
+  end
+
+  defp cluster_metrics(profile, chain_id) do
     case ConfigStore.get_providers(profile, chain_id) do
       {:ok, provider_configs} ->
         %{data: provider_leaderboard, coverage: coverage, stale: stale} =
@@ -610,14 +629,18 @@ defmodule LassoWeb.Dashboard.MetricsHelpers do
         }
 
       {:error, :not_found} ->
-        %{
-          provider_metrics: [],
-          method_metrics: [],
-          coverage: %{responding: 1, total: 1},
-          stale: false,
-          cache_warming: false
-        }
+        empty_cluster_metrics()
     end
+  end
+
+  defp empty_cluster_metrics do
+    %{
+      provider_metrics: [],
+      method_metrics: [],
+      coverage: %{responding: 1, total: 1},
+      stale: false,
+      cache_warming: false
+    }
   end
 
   @doc """

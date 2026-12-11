@@ -3,10 +3,9 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
   Fetches and builds provider connection data for the Dashboard from ETS.
   """
 
-  alias Lasso.Config.ConfigStore
   alias Lasso.Observations.HeadSnapshot
   alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
-  alias LassoWeb.Dashboard.StatusHelpers
+  alias LassoWeb.Dashboard.{StatusHelpers, SystemProfile}
   require Logger
 
   @doc false
@@ -31,9 +30,12 @@ defmodule LassoWeb.Dashboard.ProviderConnection do
   def safe_endpoint(_), do: nil
 
   def fetch_connections(profile) do
-    chains = ConfigStore.list_chains_for_profile(profile)
-
-    Enum.flat_map(chains, &fetch_chain_connections(profile, &1))
+    SystemProfile.read(profile, [], fn ->
+      profile
+      |> SystemProfile.chains()
+      |> Map.keys()
+      |> Enum.flat_map(&fetch_chain_connections(profile, &1))
+    end)
   end
 
   defp fetch_chain_connections(profile, chain_id) do

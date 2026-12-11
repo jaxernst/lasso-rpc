@@ -1,6 +1,7 @@
 defmodule LassoWeb.Dashboard.MetricsTaskTest do
   use ExUnit.Case, async: true
 
+  alias Lasso.Providers.Catalog
   alias LassoWeb.Dashboard
 
   defp socket(task) do
@@ -30,7 +31,9 @@ defmodule LassoWeb.Dashboard.MetricsTaskTest do
       cache_warming: true
     }
 
-    {:noreply, socket} = Dashboard.handle_info({ref, {"current", 1, data}}, socket)
+    {:noreply, socket} =
+      Dashboard.handle_info({ref, {"current", 1, Catalog.publication(), data}}, socket)
+
     assert socket.assigns.metrics_loading
     assert_received :refresh_cluster_metrics
   end
@@ -40,7 +43,7 @@ defmodule LassoWeb.Dashboard.MetricsTaskTest do
 
     {:noreply, socket} =
       Dashboard.handle_info(
-        {ref, {"old", 1, %{}}},
+        {ref, {"old", 1, Catalog.publication(), %{}}},
         socket(%Task{ref: ref, owner: self(), pid: self(), mfa: {__MODULE__, :test, 0}})
       )
 

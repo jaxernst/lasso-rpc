@@ -11,7 +11,14 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
   alias Lasso.BlockSync.Observation
   alias LassoWeb.Components.DetailPanelComponents
   alias LassoWeb.Components.RegionSelector
-  alias LassoWeb.Dashboard.{Formatting, Helpers, ProviderStatusProjection, StatusHelpers}
+
+  alias LassoWeb.Dashboard.{
+    Formatting,
+    Helpers,
+    ProviderStatusProjection,
+    StatusHelpers,
+    SystemProfile
+  }
 
   require Logger
 
@@ -20,14 +27,16 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
     provider_connection = Enum.find(assigns.connections, &(&1.id == assigns.provider_id))
 
     budget =
-      with %{instance_id: id} <- provider_connection,
-           {:ok, config} <- Lasso.Providers.Catalog.get_instance(id) do
-        Lasso.Core.Transport.UpstreamAdmission.budget_stats(
-          Map.get(config, :request_budget_handle)
-        )
-      else
-        _ -> nil
-      end
+      SystemProfile.read(assigns.selected_profile, nil, fn ->
+        with %{instance_id: id} <- provider_connection,
+             {:ok, config} <- Lasso.Providers.Catalog.get_instance(id) do
+          Lasso.Core.Transport.UpstreamAdmission.budget_stats(
+            Map.get(config, :request_budget_handle)
+          )
+        else
+          _ -> nil
+        end
+      end)
 
     socket = assign(socket, :request_budget, budget)
 
