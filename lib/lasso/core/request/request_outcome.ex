@@ -21,6 +21,13 @@ defmodule Lasso.RPC.RequestOutcome do
     Map.merge(facts, Outcome.request(terminal, facts))
   end
 
+  @doc false
+  @spec put_admitted_profile(map(), String.t() | nil) :: map()
+  def put_admitted_profile(facts, nil), do: facts
+
+  def put_admitted_profile(facts, profile),
+    do: Map.merge(facts, %{service_profile: profile, effective_profile: profile})
+
   def local(ending, error, attrs) do
     facts = attrs |> Map.put_new(:attempts, 0) |> Outcome.defaults()
     Map.merge(facts, Outcome.request(local_terminal(ending, error), facts))

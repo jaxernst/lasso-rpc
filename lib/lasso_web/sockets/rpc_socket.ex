@@ -554,6 +554,7 @@ defmodule LassoWeb.RPCSocket do
           {id, respond?,
            %{
              work: %{work | batch_position: index},
+             admitted_profile: work.profile,
              deadline_us: ItemOwner.deadline(work),
              meta: lasso_meta_mode(rpc["lasso_meta"])
            }}
@@ -600,7 +601,7 @@ defmodule LassoWeb.RPCSocket do
           plug_start_time: started_at_us
         )
 
-      ctx = %{ctx | service_profile: profile, effective_profile: profile}
+      ctx = RequestOutcome.put_admitted_profile(ctx, profile)
 
       method
       |> handle_rpc_method(params, state, profile, ctx)

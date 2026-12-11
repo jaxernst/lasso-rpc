@@ -46,7 +46,7 @@ defmodule LassoWeb.RPC.BatchResult do
           {:local_success, 0, nil}
       end
 
-    RequestOutcome.local(ending, error, %{
+    %{
       op_id: item[:op_id] || op_id,
       method: item.method,
       chain_id: item[:chain_id] || chain_id,
@@ -54,7 +54,9 @@ defmodule LassoWeb.RPC.BatchResult do
       attempts: attempts,
       actor_scope: Map.get(item, :actor_scope, actor_scope),
       ingress_transport: transport
-    })
+    }
+    |> RequestOutcome.put_admitted_profile(item[:admitted_profile])
+    |> then(&RequestOutcome.local(ending, error, &1))
   end
 
   defp owner_error(:response_handoff_failed),
