@@ -74,10 +74,10 @@ defmodule Lasso.Providers.CandidateListing do
         profile,
         chain_id,
         filters,
-        %{table: table, generation: generation} = snapshot
+        %{generation: generation} = snapshot
       )
       when is_map(filters) and is_integer(chain_id) and chain_id > 0 and
-             not is_nil(table) and is_integer(generation) and generation >= 0 do
+             is_integer(generation) and generation >= 0 do
     with true <- Catalog.snapshot() == snapshot,
          true <- ConfigStore.route_generation() == generation,
          {:ok, plan} <- Catalog.get_routing_plan(snapshot, profile, chain_id) do

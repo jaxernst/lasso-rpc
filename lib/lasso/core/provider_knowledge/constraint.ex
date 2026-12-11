@@ -114,7 +114,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   defp missing_block?(_outcome, _method), do: false
 
   defp head_height(channel) do
-    with %{table: _table} = snapshot <- Catalog.snapshot(),
+    with %{} = snapshot <- Catalog.snapshot(),
          {:ok, plan} <- Catalog.get_routing_plan(snapshot, channel.profile, channel.chain_id),
          {:ok, head_snapshot} <- BlockSyncRegistry.get_cached_head_snapshot(plan.head_scope) do
       HeadSnapshot.archive_reference_height(head_snapshot)
@@ -126,7 +126,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Constraint do
   end
 
   defp provider_head_height(channel) do
-    with %{table: _} = snapshot <- Catalog.snapshot(),
+    with %{} = snapshot <- Catalog.snapshot(),
          {:ok, plan} <- Catalog.get_routing_plan(snapshot, channel.profile, channel.chain_id),
          provider when not is_nil(provider) <-
            Enum.find(plan.providers, &(&1.instance_id == channel.instance_id)),

@@ -358,7 +358,7 @@ defmodule Lasso.RPC.SelectionTest do
 
       after_provider = Lasso.Providers.Catalog.snapshot()
       assert after_provider.generation == provider_snapshot.generation
-      refute after_provider.table == provider_snapshot.table
+      refute after_provider.publication == provider_snapshot.publication
 
       assert [] ==
                Selection.select_channels(profile, chain, "eth_blockNumber",
@@ -368,7 +368,7 @@ defmodule Lasso.RPC.SelectionTest do
 
       after_channels = Lasso.Providers.Catalog.snapshot()
       assert after_channels.generation == after_provider.generation
-      refute after_channels.table == after_provider.table
+      refute after_channels.publication == after_provider.publication
 
       assert {:ok, "snapshot_provider"} =
                Selection.select_provider(profile, chain, "eth_blockNumber",

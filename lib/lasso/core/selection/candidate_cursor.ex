@@ -45,7 +45,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   ]
   defstruct @enforce_keys ++
               [
-                snapshot: nil,
+                publication: nil,
                 pinned: [],
                 candidate_labels: [],
                 channel_lookup: :open,
@@ -91,7 +91,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @spec request_facts(t()) :: RequestFacts.t() | nil
   def request_facts(%__MODULE__{request_facts: facts}), do: facts
 
-  @spec new(Catalog.snapshot(), RoutingPlan.t(), String.t(), keyword()) :: t()
+  @spec new(%{publication: pos_integer()}, RoutingPlan.t(), String.t(), keyword()) :: t()
   def new(snapshot, %RoutingPlan{} = plan, method, opts) do
     transport = Keyword.get(opts, :transport, :both)
     head_snapshot = head_snapshot(plan)
@@ -110,7 +110,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   @doc "Builds a cursor over ranked candidates."
   @spec new_ranked(
-          Catalog.snapshot(),
+          %{publication: pos_integer()},
           RoutingPlan.t(),
           String.t(),
           keyword(),
@@ -147,7 +147,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       end)
 
     cursor = %__MODULE__{
-      snapshot: snapshot,
+      publication: snapshot.publication,
       hedge: hedge,
       plan: plan,
       method: method,
@@ -177,7 +177,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   @doc false
   @spec new(
-          Catalog.snapshot(),
+          %{publication: pos_integer()},
           RoutingPlan.t(),
           String.t(),
           keyword(),
@@ -204,7 +204,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     limit = Keyword.get(opts, :limit, 1000)
 
     cursor = %__MODULE__{
-      snapshot: snapshot,
+      publication: snapshot.publication,
       plan: plan,
       method: method,
       filters: filters,
@@ -342,7 +342,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
 
   defp current?(cursor) do
     ReplayProbe.read :catalog_current do
-      Catalog.snapshot() == cursor.snapshot
+      Catalog.publication() == cursor.publication
     end
   end
 

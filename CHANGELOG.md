@@ -27,6 +27,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Committed profile and catalog reads survive a restart of the fleet commit serializer.
+
 - Added `Lasso.Fleet.Source.push/2` for revisioned profiles and withdrawal acknowledgements.
   YAML reloads and existing runtime provider APIs now publish through the same Publisher.
   Routing keeps serving the committed fleet if the source or Publisher exhausts its restart budget.

@@ -186,7 +186,7 @@ Lasso.Application (:rest_for_one)
 │   │       ├── UpstreamSubscriptionPool
 │   │       └── StreamSupervisor
 │   │           └── StreamCoordinator (per subscription key)
-│   ├── Lasso.Fleet.Tables (committed snapshot storage)
+│   ├── Lasso.Fleet.Tables (commit serializer)
 │   ├── ControlSupervisor (publication)
 │   │   └── Publisher.Supervisor
 │   │       └── Fleet.Publisher
@@ -216,11 +216,13 @@ A source can wait for acknowledgement of the withdrawals pending at its commit. 
 has a deadline, and later commits add no work to it.
 
 The source and Publisher have separate restart budgets outside the routing workers' budget.
-A stable table owner keeps the committed snapshot throughout control restarts. A successor
-Publisher reads the snapshot through that owner, then reconciles workers and unfinished
-withdrawals. It rebuilds both indexes if the table owner exits. If a control subtree
-exhausts its budget, it restarts after a delay and health reports configuration availability
-while readiness and routing continue.
+The engine supervisor owns the ETS read views for immutable config and catalog rows.
+A persistent-term pointer selects one publication and supplies its routing plans. Requests
+retain only the entries they use, including the selected chain’s plan.
+A successor Publisher reads through the commit serializer to wait behind queued commits,
+then reconciles workers and unfinished withdrawals. Routing and readiness survive an exit
+of the serializer. If a control subtree exhausts its budget, it restarts after a delay and
+health reports configuration availability while routing continues.
 
 The instance subscription manager owns live membership for pool attachments and BlockSync
 consumers. A manager restart ends its upstream socket generation. The manager retries
@@ -232,7 +234,7 @@ so publication depends on local worker startup.
 **Lasso.Providers.Catalog** (Module, not GenServer)
 
 - Maps profiles to shared provider instances
-- Reads the catalog tables from the committed fleet snapshot
+- Reads immutable catalog indexes from the committed fleet snapshot
 - Provides O(1) lookups: instance config, instance refs, profile providers
 
 **Lasso.Providers.InstanceSupervisor**
@@ -1002,7 +1004,7 @@ end
 
 ### ConfigStore
 
-ETS-based configuration cache for fast lookups:
+ConfigStore reads configuration from the committed fleet snapshot.
 
 ```elixir
 {:ok, chain_config} = ConfigStore.get_chain(profile, "ethereum")

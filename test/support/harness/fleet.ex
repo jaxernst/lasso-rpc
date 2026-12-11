@@ -9,8 +9,8 @@ defmodule Lasso.Test.Harness.Fleet do
   use GenServer
 
   @doc "Starts one owned HTTP/WS upstream on loopback."
-  def start!(owner, name) do
-    {:ok, pid} = GenServer.start(__MODULE__, {owner, name})
+  def start!(owner, name, opts \\ []) do
+    {:ok, pid} = GenServer.start(__MODULE__, {owner, name, opts})
     GenServer.call(pid, :endpoint)
   end
 
@@ -57,7 +57,7 @@ defmodule Lasso.Test.Harness.Fleet do
   end
 
   @impl true
-  def init({owner, name}) do
+  def init({owner, name, opts}) do
     ref = {__MODULE__, make_ref()}
 
     {:ok, _, path} = listen(ref)
@@ -81,6 +81,7 @@ defmodule Lasso.Test.Harness.Fleet do
        name: name,
        scripts: %{},
        calls: [],
+       record_calls?: Keyword.get(opts, :record_calls?, true),
        holds: %{},
        delay_ms: 0
      }}
@@ -200,12 +201,12 @@ defmodule Lasso.Test.Harness.Fleet do
     Lasso.Test.Differential.Recorder.arrival(s.name, transport, request, action)
     report = %{fleet: s.name, transport: transport, request: request, action: action}
     report = if transport == :ws, do: Map.put(report, :connection, pid), else: report
-    send(s.owner, {:fleet, self(), report})
+    if s.record_calls? or match?({:hold, _}, action), do: send(s.owner, {:fleet, self(), report})
 
     s = %{
       s
       | scripts: Map.put(s.scripts, method, {remaining, fallback}),
-        calls: [report | s.calls]
+        calls: if(s.record_calls?, do: [report | s.calls], else: s.calls)
     }
 
     s =
