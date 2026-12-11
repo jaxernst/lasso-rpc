@@ -7,17 +7,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.14.0] - 2026-12-11
+
 ### Added
 
-- Hosts can apply shared provider capacity limits to dispatch, physical WebSocket connections and reconnects, subscriptions, and whole discovery runs.
-
-- Embedded hosts can select an HTTP route and authorize WebSocket requests with an opaque actor scope on Outcomes. Upgrade and message grants both return `{:ok, route, actor_scope}`.
-
+- Hosts can run Lasso as a Mix dependency. `Lasso.Supervisor` supervises the routing engine, and `LassoWeb.RPCIngress` mounts Lasso's HTTP, batch and WebSocket ingress in the host's own Phoenix endpoint. See [Running Lasso inside a host application](docs/ARCHITECTURE.md#running-lasso-inside-a-host-application).
+- `LassoWeb.RPC.Admission` lets a host select an HTTP route and authorize WebSocket upgrades, messages and subscription deliveries. Grants return `{:ok, route, actor_scope}`, and the opaque actor scope is carried on Outcomes.
+- `Lasso.RPC.ProviderCapacity` lets a host apply shared provider capacity limits to dispatch, physical WebSocket connections and reconnects, subscriptions, and whole discovery runs.
+- An optional `:outcome_callback` receives a body-free terminal Outcome for each request and rejected HTTP envelope.
+- `Lasso.Fleet.Source.push/2` publishes revisioned profiles and acknowledges completed withdrawals.
 - WebSocket endpoints accept JSON-RPC batch messages and return one response array.
 
-- Hosts can supervise the routing engine as a Mix dependency and mount Lasso's
-  HTTP, batch and WebSocket ingress in their own Phoenix endpoint.
-- Expose body-free terminal request and HTTP envelope Outcomes through an optional host callback.
+With no host hook configured, routing, replies and wire bytes are unchanged.
 
 ### Security
 
@@ -32,12 +33,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - Committed profile and catalog reads survive a restart of the fleet commit serializer.
-
-- Added `Lasso.Fleet.Source.push/2` for revisioned profiles and withdrawal acknowledgements.
-  YAML reloads and existing runtime provider APIs now publish through the same Publisher.
+- YAML reloads, runtime provider APIs and `Lasso.Fleet.Source.push/2` publish through one Publisher.
   Routing keeps serving the committed fleet if the source or Publisher exhausts its restart budget.
   Withdrawal acknowledgements cover cleanup outstanding at the revision's commit.
-
 - Declare provider history by resource with `limits.history_from`. Legacy YAML
   still loads. Partial legacy method lists leave the affected resource
   undeclared and emit a migration warning. The shipped profiles declare
@@ -47,7 +45,6 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   defer them within their availability tier. An explicit provider pin still
   goes first when eligible. This restores fallback for
   hash-object reads and changes the order for bare hashes.
-
 - An upstream's error claim is no longer checked against a second upstream. Lasso returns the upstream's error or continues failover as it would for any error.
 - A `null` block or empty logs answer that arrives in time is now served when Lasso skips the missing-block retry, even if Lasso's own work after it runs past the deadline. Before, it could become a deadline error.
 - After an upstream reports a missing numeric block on a fixed-block state read, Lasso can move candidates whose fresh head is below the block to the end of the next eight candidates. This reorders failover within the same dispatch budget. A read can still use the whole budget.
@@ -60,20 +57,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - WebSocket batch notifications publish their Outcome at completion, even if the socket closes before later items finish.
-
 - A stale-route measurement hedge is skipped when the configuration changed after its read's route was chosen. It no longer sends to an attachment that revision withdrew from the profile that triggered it.
 - A signed send that ends at its send limit keeps the upstream's own retry flag and `next_action`. Lasso used to clear them when another route was left, even though the error's `next_action` says the same signed transaction is safe to resend.
 - A signed send that ends at its send limit on an invalid or empty upstream body answers `-32000 Invalid upstream response`, and one whose last attempt times out answers `-32007 Request timeout`. They used to answer `-32700 Invalid JSON-RPC response format`, the code for a malformed client request, and `-32000 Unknown error`.
-
 - HTTP batch items and WebSocket requests have up to five seconds to finish recording abandonment and release resources after the client disconnects. Only an owner stuck past the shutdown bound is killed without a terminal event.
-
 - Local head protection can recover after a rollback or an incorrectly high upstream head. It still retries stale lower heads.
-
 - A height returned by `eth_blockNumber` is available to missing-block recovery before the client receives it, so a follow-up block read can retry the route that reported the height even while head projection is delayed.
-
 - An HTTP batch item now gets the upstream answer if it arrived in time, even when Lasso's processing finishes after the deadline. The batch could previously return `owner_unresponsive` and lose the answer.
 - When one HTTP batch item's processing exits abnormally, that item now returns its own `-32000` error with `data.reason` `owner_down`, and the other items keep their answers. The whole batch previously failed with HTTP 500.
-
 - Local block continuity limits a head against a qualified reference that is still fresh when the answer arrives. A head above the limit needs a fresh observation from another upstream. Three independent upstreams with agreeing recent cadence measurements can widen the response band. When blocks arrive in a burst, the first unsupported answer is refused and subsequent corroborated answers can be served. An above-bound refusal reports the reference credit used in the decision. See [block regression protection](docs/BLOCK_CONTINUITY.md).
 
 ## [0.13.0] - 2026-12-04
@@ -879,7 +870,8 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...HEAD
+[0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.11.0...v0.12.0
 [0.11.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.10.0...v0.11.0
