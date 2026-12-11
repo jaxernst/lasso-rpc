@@ -4,7 +4,7 @@ defmodule LassoWeb.RPC.BatchResult do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{RequestOutcome, Response}
 
-  def finish(item, result, fallback) do
+  def finish(item, result, settlement) do
     {response, context} = normalize(result, item.request_id)
 
     %{
@@ -14,7 +14,7 @@ defmodule LassoWeb.RPC.BatchResult do
       meta: item[:meta],
       response: response,
       context: context,
-      outcome: outcome(context, response, item, fallback)
+      outcome: outcome(context, response, item, settlement)
     }
   end
 
@@ -33,9 +33,10 @@ defmodule LassoWeb.RPC.BatchResult do
     do: %Response.Error{id: id, jsonrpc: "2.0", error: JError.from(error)}
 
   # Completion carries its own billing decision, including when the transport suppresses a reply.
-  defp outcome(%{outcome: %{} = outcome}, _response, _item, _fallback), do: outcome
+  defp outcome(%{outcome: %{} = outcome}, _response, _item, settlement),
+    do: RequestOutcome.put_admitted_profile(outcome, settlement[:service_profile])
 
-  defp outcome(_context, response, item, {transport, op_id, chain_id, actor_scope}) do
+  defp outcome(_context, response, item, settlement) do
     {ending, attempts, error} =
       case response do
         %Response.Error{error: error} ->
@@ -46,17 +47,15 @@ defmodule LassoWeb.RPC.BatchResult do
           {:local_success, 0, nil}
       end
 
-    %{
-      op_id: item[:op_id] || op_id,
-      method: item.method,
-      chain_id: item[:chain_id] || chain_id,
-      batch_position: item.index,
-      attempts: attempts,
-      actor_scope: Map.get(item, :actor_scope, actor_scope),
-      ingress_transport: transport
-    }
-    |> RequestOutcome.put_admitted_profile(item[:admitted_profile])
-    |> then(&RequestOutcome.local(ending, error, &1))
+    facts =
+      Map.merge(settlement, %{
+        op_id: item[:op_id] || settlement[:op_id],
+        method: item.method,
+        batch_position: item.index,
+        attempts: attempts
+      })
+
+    RequestOutcome.local(ending, error, facts)
   end
 
   defp owner_error(:response_handoff_failed),

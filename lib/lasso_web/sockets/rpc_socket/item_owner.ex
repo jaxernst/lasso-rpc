@@ -45,7 +45,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
           }
   end
 
-  @spec start(pid(), reference(), Work.t() | {:batch, [map()]}) :: {:ok, pid()} | {:error, term()}
+  @spec start(pid(), reference(), Work.t() | {:batch, [map()], map()}) ::
+          {:ok, pid()} | {:error, term()}
   def start(socket_pid, item_ref, work)
       when is_pid(socket_pid) and is_reference(item_ref) do
     Task.Supervisor.start_child(
@@ -67,17 +68,17 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     :exit, _reason -> {:error, :supervisor_unavailable}
   end
 
-  defp execute_item({:batch, items}, socket) do
+  defp execute_item({:batch, items, settlement}, socket) do
     {ready, pending} = Enum.split_with(items, &Map.has_key?(&1, :result))
-    ready = Enum.map(ready, &{&1, finish_notification(&1, &1.result)})
+    ready = Enum.map(ready, &{&1, finish_notification(&1, &1.result, settlement)})
 
     %{items: results} =
-      BatchExecutor.run(pending, &execute_batch_item(&1, socket, &2),
+      BatchExecutor.run(pending, &execute_batch_item(&1, socket, &2, settlement),
         caller: socket,
         max_active: 1
       )
 
-    batch_reply(Enum.sort_by(results ++ ready, fn {item, _} -> item.index end))
+    batch_reply(Enum.sort_by(results ++ ready, fn {item, _} -> item.index end), settlement)
   end
 
   defp execute_item(work, socket) do
@@ -87,8 +88,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
   def deadline(work), do: work.started_at_us + MethodPolicy.timeout_for(work.method) * 1_000
 
-  defp execute_batch_item(item, socket, scope),
-    do: finish_notification(item, run_batch_item(item, socket, scope))
+  defp execute_batch_item(item, socket, scope, settlement),
+    do: finish_notification(item, run_batch_item(item, socket, scope), settlement)
 
   defp run_batch_item(%{method: method}, _socket, _scope)
        when method in ["eth_subscribe", "eth_unsubscribe"],
@@ -105,23 +106,23 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
 
   def claim_outcome(_item), do: true
 
-  defp finish_notification(%{notification_settlement: _} = item, result) do
-    completion = BatchResult.finish(item, result, {:ws, nil, nil, nil})
+  defp finish_notification(%{notification_settlement: _} = item, result, settlement) do
+    completion = BatchResult.finish(item, result, settlement)
     if claim_outcome(item), do: RequestOutcome.publish(completion.outcome)
 
     Capacity.release(result, :batch_serialized)
     :ok
   end
 
-  defp finish_notification(_item, result), do: result
+  defp finish_notification(_item, result, _settlement), do: result
 
   defp settled?(%{notification_settlement: claim}), do: :atomics.get(claim, 1) == 1
   defp settled?(_item), do: false
 
-  defp batch_reply(results) do
+  defp batch_reply(results, settlement) do
     items =
       for {item, result} <- results, not settled?(item) do
-        BatchResult.finish(item, result, {:ws, nil, nil, nil})
+        BatchResult.finish(item, result, settlement)
       end
 
     frames =

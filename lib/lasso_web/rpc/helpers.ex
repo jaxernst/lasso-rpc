@@ -19,19 +19,18 @@ defmodule LassoWeb.RPC.Helpers do
   @spec reject_http_body(Plug.Conn.t(), JError.t(), pos_integer() | nil) :: :ok
   def reject_http_body(conn, error, chain_id \\ nil) do
     if RequestOutcome.configured?() do
-      id = http_op_id(conn)
-      scope = actor_scope(conn)
+      facts = http_outcome_context(conn, chain_id)
 
       case Map.get(conn.params, "_json", conn.params) do
         batch when is_list(batch) and (batch == [] or length(batch) > @max_batch_requests) ->
-          publish_envelope(id, conn.status || 200, error.code, error.category, scope)
+          publish_envelope(facts, conn.status || 200, error.code, error.category)
 
         [_ | _] = batch ->
           for {item, index} <- Enum.with_index(batch),
-              do: publish_rejected_item(item, id, index, chain_id, scope, error)
+              do: publish_rejected_item(item, index, facts, error)
 
         item ->
-          publish_rejected_item(item, id, nil, chain_id, scope, error)
+          publish_rejected_item(item, nil, facts, error)
       end
     end
 
@@ -47,7 +46,7 @@ defmodule LassoWeb.RPC.Helpers do
         category
       ) do
     if RequestOutcome.configured?() do
-      publish_envelope(http_op_id(conn), status, code, category, actor_scope(conn))
+      publish_envelope(http_outcome_context(conn, nil), status, code, category)
     else
       :ok
     end
@@ -70,33 +69,33 @@ defmodule LassoWeb.RPC.Helpers do
   @doc false
   def actor_scope(conn), do: RequestOutcome.actor_scope(conn.private[:lasso_actor_scope])
 
-  defp publish_envelope(id, status, code, category, scope) do
-    RequestOutcome.envelope(id, status, code, category)
-    |> Map.put(:actor_scope, scope)
+  @doc false
+  @spec http_outcome_context(Plug.Conn.t(), pos_integer() | nil) :: map()
+  def http_outcome_context(conn, chain_id) do
+    %{
+      op_id: http_op_id(conn),
+      chain_id: chain_id,
+      actor_scope: actor_scope(conn),
+      ingress_transport: :http
+    }
+    |> RequestOutcome.put_admitted_profile(conn.assigns[:profile_id])
+  end
+
+  defp publish_envelope(facts, status, code, category) do
+    RequestOutcome.envelope(facts.op_id, status, code, category)
+    |> Map.merge(Map.take(facts, [:actor_scope, :service_profile, :effective_profile]))
     |> RequestOutcome.publish()
   end
 
-  defp publish_rejected_item(item, id, index, chain_id, scope, error),
-    do:
-      RequestOutcome.publish(
-        RequestOutcome.local(:local_error, error, http_item(item, id, index, chain_id, scope))
-      )
-
-  defp http_item(body, id, index, chain_id, scope) do
+  defp publish_rejected_item(item, index, facts, error) do
     method =
-      case body do
+      case item do
         %{"method" => method} when is_binary(method) -> method
         _ -> nil
       end
 
-    %{
-      op_id: id,
-      method: method,
-      chain_id: chain_id,
-      batch_position: index,
-      actor_scope: scope,
-      ingress_transport: :http
-    }
+    facts = Map.merge(facts, %{batch_position: index, method: method})
+    RequestOutcome.publish(RequestOutcome.local(:local_error, error, facts))
   end
 
   @doc """
