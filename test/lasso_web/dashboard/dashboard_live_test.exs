@@ -95,12 +95,12 @@ defmodule LassoWeb.DashboardLiveTest do
         scoped
         | profile_id: "returning-system",
           scope: :system,
-          name: "Returning system"
+          name: ""
       }
 
       assert :ok = Source.push({source, 2, [scoped, system]})
       Eventually.assert_eventually(fn -> has_element?(view, "#network-topology") end)
-      assert :sys.get_state(view.pid).socket.assigns.selected_profile == system.profile_id
+      assert has_element?(view, "#profile-selector-trigger", system.profile_id)
       refute render(view) =~ "Private dashboard"
     after
       assert :ok = ConfigStore.reload()

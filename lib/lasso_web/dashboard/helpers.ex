@@ -6,6 +6,11 @@ defmodule LassoWeb.Dashboard.Helpers do
   alias Lasso.Config.{ChainAlias, ConfigStore}
   alias Lasso.Fleet.SystemView
 
+  @doc "Uses the profile ID as the dashboard label when the display name is empty."
+  @spec profile_display_name(String.t() | nil, String.t() | nil) :: String.t() | nil
+  def profile_display_name("", profile_id), do: profile_id
+  def profile_display_name(name, _profile_id), do: name
+
   @doc "Convert various number types to float"
   def to_float(value) when is_integer(value), do: value * 1.0
   def to_float(value) when is_float(value), do: value

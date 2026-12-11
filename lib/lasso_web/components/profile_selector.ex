@@ -6,6 +6,7 @@ defmodule LassoWeb.Components.ProfileSelector do
   use Phoenix.Component
 
   alias Lasso.Fleet.SystemView
+  alias LassoWeb.Dashboard.Helpers
   alias Phoenix.LiveView.JS
 
   attr(:profiles, :list, required: true)
@@ -196,7 +197,7 @@ defmodule LassoWeb.Components.ProfileSelector do
         meta when not is_nil(meta) <- [SystemView.metadata(profile)] do
       {profile,
        %{
-         name: meta.name,
+         name: Helpers.profile_display_name(meta.name, profile),
          logo: meta.logo,
          chain_count: map_size(SystemView.chains(profile))
        }}

@@ -164,7 +164,7 @@ defmodule LassoWeb.Dashboard do
     profile_meta = SystemView.metadata(profile) || %{name: profile}
 
     socket
-    |> assign(:profile_display_name, profile_meta.name)
+    |> assign(:profile_display_name, Helpers.profile_display_name(profile_meta.name, profile))
     |> assign(:effective_rps_limit, Map.get(profile_meta, :rps_limit))
   end
 
@@ -225,7 +225,7 @@ defmodule LassoWeb.Dashboard do
 
     if target == selected do
       subscribe_profile(target)
-      {:noreply, socket}
+      {:noreply, load_profile_meta(socket)}
     else
       send(self(), :refresh_cluster_metrics)
       {:noreply, switch_profile(socket, target)}
