@@ -37,7 +37,7 @@ defmodule Lasso.Supervisor do
     :ets.new(:transport_channel_cache, [:named_table, :public, :set, read_concurrency: true])
 
     # Pending channel closes survive a ConfigStore restart during runtime removal.
-    :ets.new(:lasso_runtime_provider_cleanup, [:named_table, :public, :set])
+    :ets.new(:lasso_runtime_provider_cleanup, [:named_table, :public, :bag])
 
     # Shared provider instance state (health, circuit, rate limits)
     # Written by ProbeCoordinator, CircuitBreaker, Observability; read by CandidateListing
@@ -150,6 +150,8 @@ defmodule Lasso.Supervisor do
 
       # Add a local Registry for dynamic process names (high-cardinality)
       {Registry, keys: :unique, name: Lasso.Registry, partitions: System.schedulers_online()},
+      {Registry,
+       keys: :duplicate, name: Lasso.Fleet.SendDrain, partitions: System.schedulers_online()},
 
       # Start block cache for real-time block data from WebSocket subscriptions
       Lasso.Core.BlockCache,
@@ -173,12 +175,16 @@ defmodule Lasso.Supervisor do
       # Profile-scoped chain supervisor for (profile, chain) pairs
       Lasso.ProfileChainSupervisor,
 
-      # Stable owners retain ETS snapshots across ConfigStore/Catalog restarts.
-      Lasso.Providers.Catalog.Owner,
-      Lasso.Config.ConfigStore.Owner,
-
-      # Start configuration store for centralized config caching
-      {Lasso.Config.ConfigStore, get_config_store_opts()},
+      # Retain the committed routing tables when control workers stop.
+      Lasso.Fleet.Tables,
+      {Lasso.Fleet.ControlSupervisor,
+       {Lasso.Fleet.Publisher.Supervisor, [Lasso.Providers.Catalog.Owner]}},
+      {Lasso.Fleet.ControlSupervisor,
+       {Lasso.Fleet.Source.Supervisor,
+        [
+          {Task.Supervisor, name: Lasso.Fleet.Source.Tasks},
+          {Lasso.Config.ConfigStore, get_config_store_opts()}
+        ]}},
 
       # Supervised bootstrap loads profiles and starts shared infrastructure.
       Lasso.Boot.InfrastructureStarter,

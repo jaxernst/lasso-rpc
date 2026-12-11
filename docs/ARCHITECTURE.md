@@ -160,48 +160,74 @@ Each `(profile, chain)` pair owns its routing configuration and profile metrics.
 The supervision tree is profile-scoped. Upstream instances, with their health, circuit breakers and transports, are shared by every profile that references them:
 
 ```
-Lasso.Application
-├── Phoenix.PubSub
-├── Finch (HTTP pool)
-├── Cluster.Supervisor (libcluster node discovery)
-├── Task.Supervisor (async operations)
-├── Lasso.Cluster.Topology (cluster membership & health)
-├── Lasso.Benchmarking.BenchmarkStore
-├── Lasso.Benchmarking.Persistence
-├── Lasso.Config.ConfigStore
-├── Lasso.Fleet.Publisher
-├── LassoWeb.Dashboard.MetricsStore (cluster-wide metrics cache)
-├── Lasso.Dashboard.StreamSupervisor (DynamicSupervisor)
-│   └── EventStream {profile} (real-time dashboard aggregation)
-├── Lasso.Providers.InstanceDynamicSupervisor (shared provider infrastructure)
-│   └── InstanceSupervisor {instance_id} (one per unique upstream)
-│       ├── CircuitBreaker {instance_id, :http}
-│       ├── CircuitBreaker {instance_id, :ws}
-│       ├── WSConnection {instance_id}
-│       └── InstanceSubscriptionManager {instance_id}
-├── Lasso.Providers.ProbeSupervisor (DynamicSupervisor)
-│   └── ProbeCoordinator {chain} (one per unique chain)
-├── Lasso.BlockSync.DynamicSupervisor
-│   └── BlockSync.Worker {chain, instance_id} (one per unique instance per chain)
-├── ProfileChainSupervisor (DynamicSupervisor)
-│   └── ChainSupervisor {profile, chain}
-│       ├── TransportRegistry
-│       ├── ClientSubscriptionRegistry
-│       ├── UpstreamSubscriptionPool
-│       └── StreamSupervisor
-│           └── StreamCoordinator (per subscription key)
-└── LassoWeb.Endpoint
+Lasso.Application (:rest_for_one)
+├── Lasso.Supervisor (:one_for_one, also started directly by hosts)
+│   ├── Phoenix.PubSub
+│   ├── Finch (HTTP pool)
+│   ├── Cluster.Supervisor (libcluster node discovery)
+│   ├── Task.Supervisor (async operations)
+│   ├── Lasso.Cluster.Topology (cluster membership & health)
+│   ├── Lasso.Benchmarking.BenchmarkStore
+│   ├── Lasso.Benchmarking.Persistence
+│   ├── Lasso.Providers.InstanceDynamicSupervisor
+│   │   └── InstanceSupervisor {instance_id}
+│   │       ├── CircuitBreaker {instance_id, :http}
+│   │       ├── CircuitBreaker {instance_id, :ws}
+│   │       ├── WSConnection {instance_id}
+│   │       └── InstanceSubscriptionManager {instance_id}
+│   ├── Lasso.Providers.ProbeSupervisor
+│   │   └── ProbeCoordinator {chain}
+│   ├── Lasso.BlockSync.DynamicSupervisor
+│   │   └── BlockSync.Worker {chain, instance_id}
+│   ├── Lasso.ProfileChainSupervisor
+│   │   └── ChainSupervisor {profile, chain}
+│   │       ├── TransportRegistry
+│   │       ├── ClientSubscriptionRegistry
+│   │       ├── UpstreamSubscriptionPool
+│   │       └── StreamSupervisor
+│   │           └── StreamCoordinator (per subscription key)
+│   ├── Lasso.Fleet.Tables (committed snapshot storage)
+│   ├── ControlSupervisor (publication)
+│   │   └── Publisher.Supervisor
+│   │       └── Fleet.Publisher
+│   └── ControlSupervisor (source)
+│       └── Source.Supervisor
+│           ├── Source.Tasks
+│           └── ConfigStore
+├── LassoWeb.Endpoint
+├── Plug.Cowboy.Drainer
+└── LassoWeb.Dashboard.Supervisor
+    ├── TrafficCounters
+    ├── MetricsStore
+    ├── StreamRegistry
+    ├── StreamSupervisor
+    │   └── EventStream {profile}
+    └── VMMetricsCollector
 ```
 
 ### Key Components
 
-The validated fleet supplies ConfigStore indexes and provider catalog entries. The Publisher
-starts missing provider workers and profile transport registries, attaches live request-budget
-counters, then exposes both sets of indexes through one persistent-term snapshot. The Reconciler
-stops removed provider workers after publication. A failed preparation retains the previous
-snapshot and stops the workers it started. Fleet validation checks endpoint syntax before
-preparation. WebSocket workers connect asynchronously, so publication depends on local worker
-startup.
+A fleet source loads documents off the request path and pushes a complete snapshot with its
+source identity and an ordered revision. The Publisher rejects stale revisions and invalid
+documents before changing the committed snapshot. Identical documents build the same fleet
+independently of source revisions. The Publisher starts missing workers before exposing the
+ConfigStore read view and catalog through one pointer, then retires removed attachments.
+A source can wait for acknowledgement of the withdrawals pending at its commit. The wait
+has a deadline, and later commits add no work to it.
+
+The source and Publisher have separate restart budgets outside the routing workers' budget.
+A stable table owner keeps the committed snapshot throughout control restarts. A successor
+Publisher reads the snapshot through that owner, then reconciles workers and unfinished
+withdrawals. It rebuilds both indexes if the table owner exits. If a control subtree
+exhausts its budget, it restarts after a delay and health reports configuration availability
+while readiness and routing continue.
+
+The instance subscription manager owns live membership for pool attachments and BlockSync
+consumers. A manager restart ends its upstream socket generation. The manager retries
+unfinished unsubscribes independently of the source's acknowledgement deadline. Withdrawal covers the attachment's consumers and any upstream subscriptions they
+alone held. An already idle subscription on an instance another profile still uses remains
+subject to the instance's 60-second grace period. WebSocket workers connect asynchronously,
+so publication depends on local worker startup.
 
 **Lasso.Providers.Catalog** (Module, not GenServer)
 
@@ -281,7 +307,8 @@ startup.
 
 - Per-(profile, chain) GenServer multiplexing client subscriptions to minimal upstream connections
 - Resolves `provider_id` → `instance_id` via Catalog
-- Calls `InstanceSubscriptionManager.ensure_subscription` to share upstream subscriptions across profiles
+- Acquires and releases subscriptions through `InstanceSubscriptionManager`, which owns shared
+  upstream subscriptions and retries unfinished unsubscribes
 - Registers in `InstanceSubscriptionRegistry` to receive events
 
 **StreamCoordinator** (`Lasso.Core.Streaming.StreamCoordinator`)
@@ -983,9 +1010,10 @@ ETS-based configuration cache for fast lookups:
 
 **Two-phase initialization**:
 
-1. The bootstrap process loads and validates profiles after the worker supervisors start.
-2. ConfigStore builds the indexes and hands the fleet to the Publisher. Phoenix starts after
-   publication and bootstrap complete.
+1. After the worker supervisors start, bootstrap asks the built-in source to load the profile
+   documents and submit a revision.
+2. The Publisher validates the documents, builds the fleet and indexes, and commits the
+   snapshot. Phoenix starts after publication and bootstrap complete.
 
 **Configuration backend abstraction**:
 

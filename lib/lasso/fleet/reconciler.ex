@@ -4,7 +4,7 @@ defmodule Lasso.Fleet.Reconciler do
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
-  alias Lasso.RPC.{ChainSupervisor, TransportRegistry}
+  alias Lasso.RPC.ChainSupervisor
 
   @supervisor Lasso.Providers.InstanceDynamicSupervisor
 
@@ -56,16 +56,14 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @spec prepare_chains(Lasso.Fleet.t(), :all | :instances) ::
+  @spec prepare_chains(Lasso.Fleet.t()) ::
           {:ok, [profile_chain()]} | {:error, term()}
-  def prepare_chains(_fleet, :instances), do: {:ok, []}
-
-  def prepare_chains(fleet, :all) do
+  def prepare_chains(fleet) do
     chains =
       for {profile, chains} <- fleet.profiles,
           Lasso.Config.ProfileValidator.resolve_alias(profile) == profile,
           {chain, config} <- chains,
-          not is_pid(GenServer.whereis(TransportRegistry.via_name(profile, chain))),
+          not chain_running?(profile, chain),
           do: {profile, chain, config}
 
     Enum.reduce_while(chains, {:ok, []}, fn {profile, chain, config}, {:ok, started} ->
@@ -85,6 +83,13 @@ defmodule Lasso.Fleet.Reconciler do
     end)
   end
 
+  defp chain_running?(profile, chain) do
+    case GenServer.whereis(ChainSupervisor.via_name(profile, chain)) do
+      nil -> false
+      pid -> DynamicSupervisorCall.child_current?(Lasso.ProfileChainSupervisor, pid)
+    end
+  end
+
   @spec stop_chains([profile_chain()]) :: :ok
   def stop_chains(chains) do
     Enum.each(chains, fn {profile, chain} ->
@@ -102,7 +107,7 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @spec retire(running(), Catalog.snapshot() | nil) :: :ok
+  @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)
 
   def retire(stops, previous) do
@@ -116,35 +121,28 @@ defmodule Lasso.Fleet.Reconciler do
     stop(stops)
   end
 
-  @spec stop(running()) :: :ok
+  @spec stop(running()) :: :ok | {:error, term()}
   def stop(instances) do
-    Enum.each(instances, fn {id, _pid} ->
-      result =
-        case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-          nil -> :ok
-          pid -> DynamicSupervisorCall.terminate_child(@supervisor, pid)
-        end
-
-      case result do
-        :ok ->
-          InstanceState.clear(id)
-
-        {:error, :not_found} ->
-          if GenServer.whereis(InstanceSupervisor.via_name(id)),
-            do: schedule_retirement(),
-            else: InstanceState.clear(id)
-
-        {:error, _} ->
-          schedule_retirement()
-      end
-    end)
-
-    :ok
+    instances
+    |> Enum.map(fn {id, _pid} -> stop_instance(id) end)
+    |> Enum.find(:ok, &match?({:error, _}, &1))
   end
 
-  defp schedule_retirement do
-    if store = Process.whereis(Lasso.Config.ConfigStore),
-      do: send(store, {:runtime_reconcile_needed, :instance_stop})
+  defp stop_instance(id) do
+    result =
+      case GenServer.whereis(InstanceSupervisor.via_name(id)) do
+        nil -> :ok
+        pid -> DynamicSupervisorCall.terminate_child(@supervisor, pid)
+      end
+
+    case {result, GenServer.whereis(InstanceSupervisor.via_name(id))} do
+      {_, nil} ->
+        InstanceState.clear(id)
+        :ok
+
+      {failure, _pid} ->
+        {:error, {:instance_retirement_pending, id, failure}}
+    end
   end
 
   defp start(id, instance) do
@@ -160,9 +158,19 @@ defmodule Lasso.Fleet.Reconciler do
 
   defp start_child(supervisor, spec) do
     case DynamicSupervisor.start_child(supervisor, spec) do
-      {:ok, _} = started -> started
-      {:error, {:already_started, pid}} -> {:existing, pid}
-      failure -> {:error, failure}
+      {:ok, _} = started ->
+        started
+
+      {:error, {:already_started, pid}} when supervisor == Lasso.ProfileChainSupervisor ->
+        if DynamicSupervisorCall.child_current?(supervisor, pid),
+          do: {:existing, pid},
+          else: {:error, :previous_supervisor_child}
+
+      {:error, {:already_started, pid}} ->
+        {:existing, pid}
+
+      failure ->
+        {:error, failure}
     end
   catch
     :exit, reason -> {:error, {:supervisor_exit, reason}}

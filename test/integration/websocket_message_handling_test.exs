@@ -122,7 +122,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     end)
 
     :ok = InstanceSubscriptionRegistry.register_consumer(instance, {:newHeads})
-    assert {:ok, :new} = InstanceSubscriptionManager.ensure_subscription(instance, {:newHeads})
+    assert {:ok, :new} = InstanceSubscriptionManager.acquire(instance, {:newHeads})
     socket = :sys.get_state(connection).connection
     generation = :sys.get_state(connection).connection_id
     [upstream_id] = Map.keys(:sys.get_state(connection).subscription_delivery)

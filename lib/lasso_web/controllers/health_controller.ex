@@ -21,6 +21,7 @@ defmodule LassoWeb.HealthController do
 
     health_status = %{
       status: "healthy",
+      configuration_changes_available: Lasso.Fleet.ControlSupervisor.available?(),
       timestamp: DateTime.utc_now(),
       uptime_seconds: uptime_seconds,
       version: Application.spec(:lasso, :vsn) |> to_string(),

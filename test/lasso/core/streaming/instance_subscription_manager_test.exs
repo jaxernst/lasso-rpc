@@ -84,7 +84,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "first consumer creates new upstream subscription", %{instance_id: instance_id} do
       key = {:logs, %{"address" => "0xtest123"}}
 
-      {:ok, status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, status} = InstanceSubscriptionManager.acquire(instance_id, key)
       assert status == :new
 
       Process.sleep(100)
@@ -102,7 +102,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       consumer1 =
         spawn(fn ->
           InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-          {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+          {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
           send(test_pid, :first_subscribed)
           receive do: (:exit -> :ok)
         end)
@@ -116,7 +116,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       consumer2 =
         spawn(fn ->
           InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-          {:ok, status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+          {:ok, status} = InstanceSubscriptionManager.acquire(instance_id, key)
           send(test_pid, {:second_consumer, status})
           receive do: (:exit -> :ok)
         end)
@@ -131,15 +131,15 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       send(consumer2, :exit)
     end
 
-    test "release_subscription marks for teardown when last consumer leaves", %{
+    test "release marks for teardown when the last consumer leaves", %{
       instance_id: instance_id
     } do
       key = {:logs, %{"address" => "0xrelease_test"}}
 
-      {:ok, _status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(100)
 
-      InstanceSubscriptionManager.release_subscription(instance_id, key)
+      InstanceSubscriptionManager.release(instance_id, key)
       Process.sleep(100)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -153,13 +153,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "new consumer cancels pending teardown", %{instance_id: instance_id} do
       key = {:newHeads}
 
-      {:ok, _status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(100)
 
-      InstanceSubscriptionManager.release_subscription(instance_id, key)
+      InstanceSubscriptionManager.release(instance_id, key)
       Process.sleep(50)
 
-      {:ok, :existing} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, :existing} = InstanceSubscriptionManager.acquire(instance_id, key)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
       assert status.active_subscriptions[key].marked_for_teardown == false
@@ -176,7 +176,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       consumer =
         spawn(fn ->
           InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-          {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+          {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
           send(test_pid, :subscribed)
           receive do: (:exit -> :ok)
         end)
@@ -200,7 +200,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       consumer1 =
         spawn(fn ->
           InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-          {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+          {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
           receive do
             {:stream_ingress, token,
@@ -216,7 +216,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       consumer2 =
         spawn(fn ->
           InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-          {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+          {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
           receive do
             {:stream_ingress, token,
@@ -253,8 +253,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       key1 = {:newHeads}
       key2 = {:logs, %{"address" => "0x123"}}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key1)
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key2)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key1)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key2)
       Process.sleep(200)
 
       status_before = InstanceSubscriptionManager.get_status(instance_id)
@@ -272,7 +272,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
   end
 
   describe "concurrent access" do
-    test "concurrent ensure_subscription calls handled safely", %{instance_id: instance_id} do
+    test "concurrent acquisitions share an upstream subscription", %{instance_id: instance_id} do
       key = {:logs, %{"address" => "0xconcurrent_test"}}
       test_pid = self()
 
@@ -282,7 +282,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
             InstanceSubscriptionRegistry.register_consumer(instance_id, key)
 
             result =
-              InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+              InstanceSubscriptionManager.acquire(instance_id, key)
 
             send(test_pid, {:result, i, result})
             receive do: (:exit -> :ok)
@@ -317,9 +317,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       key = {:newHeads}
 
       for _ <- 1..5 do
-        {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+        {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
         Process.sleep(10)
-        InstanceSubscriptionManager.release_subscription(instance_id, key)
+        InstanceSubscriptionManager.release(instance_id, key)
         Process.sleep(10)
       end
 
@@ -342,8 +342,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       key1 = {:newHeads}
       key2 = {:logs, %{"address" => "0x123"}}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key1)
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key2)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key1)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key2)
       Process.sleep(200)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -353,7 +353,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       id2 = status.active_subscriptions[key2].upstream_id
       assert id1 != id2
 
-      InstanceSubscriptionManager.release_subscription(instance_id, key1)
+      InstanceSubscriptionManager.release(instance_id, key1)
       Process.sleep(100)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -376,7 +376,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
       conn_id_1 = establish_connection(instance_id)
 
-      {:ok, _status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(100)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -386,7 +386,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       conn_id_2 = establish_connection(instance_id)
       assert conn_id_1 != conn_id_2
 
-      {:ok, _status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(100)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -399,7 +399,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       fake_instance_id = "unknown_instance_#{System.unique_integer([:positive])}"
       {:ok, pid} = InstanceSubscriptionManager.start_link({1, fake_instance_id})
 
-      result = InstanceSubscriptionManager.ensure_subscription(fake_instance_id, {:newHeads})
+      result = InstanceSubscriptionManager.acquire(fake_instance_id, {:newHeads})
       assert result == {:error, :connection_unknown}
 
       GenServer.stop(pid)
@@ -408,7 +408,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "returns error when provider is disconnected", %{instance_id: instance_id} do
       key = {:newHeads}
 
-      {:ok, _status} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
 
       [{manager_pid, _}] =
         Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
@@ -416,7 +416,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test}})
       Process.sleep(50)
 
-      result = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      result = InstanceSubscriptionManager.acquire(instance_id, key)
       assert result == {:error, :not_connected}
     end
 
@@ -455,7 +455,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "invalid newHeads frames do not dispatch or renew liveness", %{instance_id: instance_id} do
       key = {:newHeads}
       InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-      assert {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      assert {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
       [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
       before = :sys.get_state(manager_pid).active_subscriptions[key]
@@ -476,7 +476,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       instance_id: instance_id
     } do
       key = {:newHeads}
-      assert {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      assert {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
       [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
       before = :sys.get_state(manager_pid)
@@ -490,7 +490,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "subscription with events is not marked stale", %{instance_id: instance_id} do
       key = {:newHeads}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -516,7 +516,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     } do
       key = {:newHeads}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -543,7 +543,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       key = {:newHeads}
 
       InstanceSubscriptionRegistry.register_consumer(instance_id, key)
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
       [{manager_pid, _}] =
@@ -578,7 +578,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "logs subscriptions don't have staleness monitoring", %{instance_id: instance_id} do
       key = {:logs, %{"address" => "0xtest_no_staleness"}}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -602,7 +602,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "stale timer messages are ignored (race condition fix)", %{instance_id: instance_id} do
       key = {:newHeads}
 
-      {:ok, _} = InstanceSubscriptionManager.ensure_subscription(instance_id, key)
+      {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
       [{manager_pid, _}] =

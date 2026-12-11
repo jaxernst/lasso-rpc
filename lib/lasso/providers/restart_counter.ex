@@ -22,8 +22,7 @@ defmodule Lasso.Providers.RestartCounter do
   ## Ownership
 
   The ETS table `:lasso_restart_counts` is owned by
-  `Lasso.Providers.Catalog.Owner` (a long-lived GenServer that already
-  owns the Catalog persistent_term-backed table). Owning ETS from a
+  `Lasso.Fleet.Tables` (the committed snapshot table owner). Owning ETS from a
   process that outlives every worker means counters survive worker
   restarts but die cleanly with the application.
 
@@ -40,7 +39,7 @@ defmodule Lasso.Providers.RestartCounter do
   @type key :: {:block_sync, String.t()} | {:probe_coord, pos_integer()}
 
   @doc """
-  Creates the restart-counter ETS table. Called by `Catalog.Owner.init/1`.
+  Creates the restart-counter ETS table. Called by the snapshot table owner on boot.
 
   Idempotent: a duplicate create from a test reload is a no-op.
   """

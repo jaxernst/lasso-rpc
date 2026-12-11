@@ -1,6 +1,6 @@
 defmodule Lasso.Core.Streaming.InstanceSubscriptionRegistry do
   @moduledoc """
-  Registry for tracking consumers of instance-scoped upstream WebSocket subscriptions.
+  Dispatches instance-scoped upstream WebSocket events to registered recipients.
 
   Uses Elixir's Registry with `:duplicate` keys to allow multiple consumers
   (e.g., multiple UpstreamSubscriptionPools) per subscription.

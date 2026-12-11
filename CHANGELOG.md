@@ -25,6 +25,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Added `Lasso.Fleet.Source.push/2` for revisioned profiles and withdrawal acknowledgements.
+  YAML reloads and existing runtime provider APIs now publish through the same Publisher.
+  Routing keeps serving the committed fleet if the source or Publisher exhausts its restart budget.
+  Withdrawal acknowledgements cover cleanup outstanding at the revision's commit.
+
 - Declare provider history by resource with `limits.history_from`. Legacy YAML
   still loads. Partial legacy method lists leave the affected resource
   undeclared and emit a migration warning. The shipped profiles declare

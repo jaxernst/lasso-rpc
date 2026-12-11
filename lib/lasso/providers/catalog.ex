@@ -45,7 +45,11 @@ defmodule Lasso.Providers.Catalog do
           optional(:head_scopes_by_instance) => %{
             String.t() => [Lasso.Observations.HeadScope.t()]
           },
-          optional(:request_aggregates) => map()
+          optional(:request_aggregates) => map(),
+          optional(:request_budgets) => map(),
+          optional(:config_table) => :ets.tid() | nil,
+          optional(:fleet) => Fleet.t(),
+          optional(:source_revisions) => map()
         }
 
   @doc """
@@ -340,11 +344,6 @@ defmodule Lasso.Providers.Catalog do
   @spec snapshot() :: snapshot() | nil
   def snapshot do
     case :persistent_term.get(@persistent_term_key, nil) do
-      %{table: table, generation: generation, routing_plans: routing_plans} = snapshot
-      when not is_nil(table) and is_integer(generation) and generation >= 0 and
-             is_map(routing_plans) ->
-        snapshot
-
       %{table: table, generation: generation} = snapshot
       when not is_nil(table) and is_integer(generation) and generation >= 0 ->
         snapshot

@@ -8,7 +8,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   Uses InstanceSubscriptionManager for upstream subscription lifecycle:
   - Resolves provider_id → instance_id via Catalog
-  - Calls InstanceSubscriptionManager.ensure_subscription for shared upstream subs
+  - Calls InstanceSubscriptionManager.acquire for shared upstream subs
   - Registers in InstanceSubscriptionRegistry to receive events
   - Translates instance_id events back to profile-specific provider_id
   """
@@ -210,6 +210,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   end
 
   @impl true
+  def handle_call({:retire_attachment, provider, instance}, _from, state) do
+    {:reply, :ok, remove_attachment(state, provider, instance)}
+  end
+
+  @impl true
   def handle_call({:unsubscribe, subscription_id}, _from, state) do
     {_removed?, state} = remove_client_subscription(state, subscription_id)
     {:reply, :ok, state}
@@ -332,6 +337,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           establishment_attempt_token: nil,
           establishment_attempt_pid: nil,
           establishment_attempt_ref: nil,
+          establishment_attempt_provider_id: nil,
           establishment_attempt_instance_id: nil,
           establishment_attempt_exclusions: [],
           resubscribe_token: nil,
@@ -364,6 +370,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
             establishment_attempt_token: nil,
             establishment_attempt_pid: nil,
             establishment_attempt_ref: nil,
+            establishment_attempt_provider_id: nil,
             establishment_attempt_instance_id: nil,
             establishment_attempt_exclusions: [],
             resubscribe_token: nil,
@@ -463,17 +470,26 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           send(coordinator_pid, {:subscription_failed, :no_instance})
           {:noreply, state}
         else
-          InstanceSubscriptionRegistry.register_consumer(new_instance_id, entry.subscription_key)
+          InstanceSubscriptionRegistry.register_consumer(
+            new_instance_id,
+            entry.subscription_key
+          )
+
           token = make_ref()
           pool_pid = self()
           subscription_key = entry.subscription_key
+          generation = ConfigStore.route_generation()
+          member = member(state, pool_key, new_provider_id, new_instance_id)
 
           {owner_pid, owner_ref} =
             spawn_monitor(fn ->
               result =
-                InstanceSubscriptionManager.ensure_subscription(
+                acquire(
                   new_instance_id,
-                  subscription_key
+                  subscription_key,
+                  member,
+                  generation,
+                  15_000
                 )
 
               send(
@@ -558,11 +574,13 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     pool_pid = self()
     timeout_ms = establishment_attempt_timeout(entry)
     subscription_key = entry.subscription_key
+    revision = ConfigStore.route_generation()
+    member = member(state, pool_key, provider_id, instance_id)
 
     {owner_pid, owner_ref} =
       spawn_monitor(fn ->
         result =
-          attempt_upstream_subscribe(provider_id, instance_id, subscription_key, timeout_ms)
+          attempt_upstream_subscribe(member, instance_id, subscription_key, revision, timeout_ms)
 
         send(
           pool_pid,
@@ -576,6 +594,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       | establishment_attempt_token: token,
         establishment_attempt_pid: owner_pid,
         establishment_attempt_ref: owner_ref,
+        establishment_attempt_provider_id: provider_id,
         establishment_attempt_instance_id: instance_id,
         establishment_attempt_exclusions: excluded_providers
     }
@@ -610,7 +629,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
       {:noreply, new_state}
     else
-      release_unused_registration(state, instance_id, entry.subscription_key)
+      release_unused(state, pool_key, provider_id, instance_id)
       retry_readiness(state, pool_key, generation, excluded_providers)
     end
   end
@@ -734,12 +753,27 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
-  defp attempt_upstream_subscribe(provider_id, instance_id, key, timeout_ms) do
+  defp member(state, slot, provider, instance),
+    do: {self(), slot, {state.profile, state.chain_id, provider, instance}}
+
+  defp acquire(instance, key, {_, _, {profile, chain, provider, _}} = member, generation, timeout) do
+    if read_instance_id(profile, chain, provider) == instance,
+      do: InstanceSubscriptionManager.acquire(instance, key, member, generation, timeout),
+      else: {:error, :provider_removed}
+  end
+
+  defp attempt_upstream_subscribe(
+         {_, _, {_, _, provider_id, _}} = member,
+         instance_id,
+         key,
+         generation,
+         timeout_ms
+       ) do
     Logger.debug(
       "Attempting upstream subscribe via instance #{instance_id} for key #{inspect(key)}"
     )
 
-    case InstanceSubscriptionManager.ensure_subscription(instance_id, key, timeout_ms) do
+    case acquire(instance_id, key, member, generation, timeout_ms) do
       {:ok, status} ->
         {:ok, status}
 
@@ -765,6 +799,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         establishment_attempt_token: nil,
         establishment_attempt_pid: nil,
         establishment_attempt_ref: nil,
+        establishment_attempt_provider_id: nil,
         establishment_attempt_instance_id: nil,
         establishment_attempt_exclusions: []
     }
@@ -994,23 +1029,15 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   # Deferred release of old instance subscription after transition
   def handle_info({:deferred_release, pool_key, old_provider_id, old_instance_id}, state) do
     case Map.get(state.keys, pool_key) do
-      %{transitioning_from: ^old_provider_id} = entry ->
-        unless instance_in_use_elsewhere?(
-                 state,
-                 pool_key,
-                 old_instance_id,
-                 entry.subscription_key
-               ) do
-          InstanceSubscriptionRegistry.unregister_consumer(
-            old_instance_id,
-            entry.subscription_key
-          )
-
-          InstanceSubscriptionManager.release_subscription(
-            old_instance_id,
-            entry.subscription_key
-          )
-        end
+      %{transitioning_from: ^old_provider_id, transitioning_from_instance_id: ^old_instance_id} =
+          entry ->
+        release_upstream(
+          state,
+          pool_key,
+          old_provider_id,
+          old_instance_id,
+          entry.instance_id == old_instance_id
+        )
 
         updated_entry =
           entry
@@ -1061,7 +1088,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         new_state = %{state | keys: Map.put(state.keys, pool_key, cleared_entry)}
 
         if not match?({:ok, _}, result),
-          do: release_unused_registration(new_state, instance_id, entry.subscription_key)
+          do: release_unused(new_state, pool_key, provider_id, instance_id)
 
         handle_establishment_result(
           new_state,
@@ -1075,14 +1102,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         )
 
       _stale ->
-        release_unused_registration(state, instance_id, subscription_key(pool_key))
-
-        if match?({:ok, _status}, result) do
-          InstanceSubscriptionManager.release_subscription(
-            instance_id,
-            subscription_key(pool_key)
-          )
-        end
+        release_unused(state, pool_key, provider_id, instance_id)
 
         {:noreply, state}
     end
@@ -1104,16 +1124,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         new_state = %{state | keys: Map.put(state.keys, pool_key, cleared_entry)}
 
         if not match?({:ok, _}, result),
-          do: release_unused_registration(new_state, new_instance_id, entry.subscription_key)
+          do: release_unused(new_state, pool_key, new_provider_id, new_instance_id)
 
         if match?({:ok, _}, result) and
              not valid_establishment_target?(state, new_provider_id, new_instance_id) do
-          release_unused_registration(new_state, new_instance_id, entry.subscription_key)
-
-          InstanceSubscriptionManager.release_subscription(
-            new_instance_id,
-            entry.subscription_key
-          )
+          release_unused(new_state, pool_key, new_provider_id, new_instance_id)
 
           send(coordinator_pid, {:subscription_failed, :provider_removed})
           {:noreply, new_state}
@@ -1130,14 +1145,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         end
 
       _stale ->
-        release_unused_registration(state, new_instance_id, subscription_key(pool_key))
-
-        if match?({:ok, _status}, result) do
-          InstanceSubscriptionManager.release_subscription(
-            new_instance_id,
-            subscription_key(pool_key)
-          )
-        end
+        release_unused(state, pool_key, new_provider_id, new_instance_id)
 
         {:noreply, state}
     end
@@ -1154,10 +1162,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         cleared_entry = clear_establishment_attempt(entry)
         new_state = %{state | keys: Map.put(state.keys, pool_key, cleared_entry)}
 
-        release_unused_registration(
+        release_unused(
           new_state,
-          entry.establishment_attempt_instance_id,
-          entry.subscription_key
+          pool_key,
+          entry.establishment_attempt_provider_id,
+          entry.establishment_attempt_instance_id
         )
 
         retry_readiness(new_state, pool_key, generation, exclusions)
@@ -1173,10 +1182,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
             send(coordinator_pid, {:subscription_failed, :replacement_owner_down})
             new_state = %{state | keys: Map.put(state.keys, pool_key, cleared_entry)}
 
-            release_unused_registration(
+            release_unused(
               new_state,
-              entry.resubscribe_instance_id,
-              entry.subscription_key
+              pool_key,
+              entry.resubscribe_provider_id,
+              entry.resubscribe_instance_id
             )
 
             {:noreply, new_state}
@@ -1323,6 +1333,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         state
       ) do
     if InstanceSubscriptionRegistry.current_consumer?(instance_id, subscription_key, signal) do
+      for {slot, %{subscription_key: ^subscription_key}} <- state.keys do
+        release_upstream(state, slot, :all, instance_id)
+      end
+
       InstanceSubscriptionRegistry.unregister_consumer(instance_id, subscription_key)
 
       handle_info(
@@ -1376,27 +1390,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     {:noreply, new_state}
   end
 
-  def handle_info({:runtime_provider_removed, profile, provider_id, instance_id}, state) do
-    if profile == state.profile do
-      state = invalidate_establishing_attempts(state, instance_id)
-      state = invalidate_resubscribe_attempts(state, provider_id, instance_id)
-
-      new_state =
-        Enum.reduce(state.keys, state, fn {key, entry}, acc ->
-          if entry.status == :active and entry.primary_provider_id == provider_id and
-               entry.instance_id == instance_id do
-            dispatch_failover(acc, key, provider_id, pick_next_provider(acc, key, provider_id))
-          else
-            acc
-          end
-        end)
-
-      {:noreply, new_state}
-    else
-      {:noreply, state}
-    end
-  end
-
   # InstanceSubscriptionManager restarted - schedule async re-establishment for each affected key
   def handle_info({:instance_sub_manager_restarted, instance_id}, state) do
     state = invalidate_establishing_attempts(state, instance_id)
@@ -1428,7 +1421,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     new_state =
       case Map.get(state.keys, key) do
         %{instance_id: ^instance_id, status: :active} = entry ->
-          InstanceSubscriptionRegistry.register_consumer(instance_id, entry.subscription_key)
+          InstanceSubscriptionRegistry.register_consumer(
+            instance_id,
+            entry.subscription_key
+          )
+
           dispatch_failover(state, key, entry.primary_provider_id, entry.primary_provider_id)
 
         _ ->
@@ -1450,6 +1447,20 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   def handle_info(_, state), do: {:noreply, state}
 
+  defp remove_attachment(state, provider, instance) do
+    state = invalidate_establishing_attempts(state, instance)
+    state = invalidate_resubscribe_attempts(state, provider, instance)
+
+    Enum.reduce(state.keys, state, fn {key, entry}, acc ->
+      if entry.status == :active and entry.primary_provider_id == provider and
+           entry.instance_id == instance do
+        dispatch_failover(acc, key, provider, pick_next_provider(acc, key, provider))
+      else
+        acc
+      end
+    end)
+  end
+
   defp invalidate_establishing_attempts(state, instance_id, only_key \\ :all) do
     Enum.reduce(state.keys, state, fn
       {key,
@@ -1467,7 +1478,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         updated = clear_establishment_attempt(entry)
         GenServer.cast(self(), {:establish_upstream, key, entry.establishment_generation, []})
         next = %{acc | keys: Map.put(acc.keys, key, updated)}
-        release_unused_registration(next, instance_id, entry.subscription_key)
+
+        release_unused(next, key, entry.establishment_attempt_provider_id, instance_id)
+
         next
 
       _, acc ->
@@ -1489,11 +1502,10 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
            is_pid(entry.resubscribe_pid) do
         Process.demonitor(entry.resubscribe_ref, [:flush])
         Process.exit(entry.resubscribe_pid, :kill)
-        InstanceSubscriptionManager.release_subscription(instance_id, entry.subscription_key)
         send(entry.resubscribe_coordinator_pid, {:subscription_failed, reason})
         updated = clear_resubscribe_attempt(entry)
         next = %{acc | keys: Map.put(acc.keys, key, updated)}
-        release_unused_registration(next, instance_id, entry.subscription_key)
+        release_unused(next, key, provider_id, instance_id)
         next
       else
         acc
@@ -1529,16 +1541,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
 
   # Internal helpers
 
-  defp release_overwritten_transition(state, pool_key, entry, key, new_instance_id) do
-    previous_instance_id = Map.get(entry, :transitioning_from_instance_id)
-
-    if previous_instance_id && previous_instance_id != new_instance_id &&
-         not instance_in_use_elsewhere?(state, pool_key, previous_instance_id, key) do
-      InstanceSubscriptionRegistry.unregister_consumer(previous_instance_id, key)
-      InstanceSubscriptionManager.release_subscription(previous_instance_id, key)
+  defp release_overwritten_transition(state, slot, entry, new_provider, new_instance) do
+    with %{transitioning_from: provider, transitioning_from_instance_id: instance} <- entry,
+         false <- {provider, instance} == {new_provider, new_instance} do
+      release_upstream(state, slot, provider, instance, instance == new_instance)
     end
-
-    :ok
   end
 
   defp start_coordinator_for_key(state, pool_key) do
@@ -1697,12 +1704,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       entry ->
         release_entry_upstreams(state, pool_key, entry)
 
-        updated = %{
-          entry
-          | status: :failed,
-            primary_provider_id: nil,
-            instance_id: nil
-        }
+        updated =
+          %{entry | status: :failed, primary_provider_id: nil, instance_id: nil}
+          |> Map.drop([:transitioning_from, :transitioning_from_instance_id])
 
         %{state | keys: Map.put(state.keys, pool_key, updated)}
     end
@@ -1763,44 +1767,63 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     end
   end
 
-  defp release_entry_upstreams(state, pool_key, entry) do
-    entry_instances(entry)
-    |> Enum.reject(&is_nil/1)
-    |> Enum.uniq()
-    |> Enum.each(fn instance_id ->
-      unless instance_in_use_elsewhere?(state, pool_key, instance_id, entry.subscription_key) do
-        InstanceSubscriptionRegistry.unregister_consumer(instance_id, entry.subscription_key)
-        InstanceSubscriptionManager.release_subscription(instance_id, entry.subscription_key)
-      end
-    end)
-  end
+  defp release_entry_upstreams(state, slot, entry) do
+    for pid <- [entry.establishment_attempt_pid, entry.resubscribe_pid],
+        is_pid(pid),
+        do: Process.exit(pid, :kill)
 
-  defp entry_instances(entry),
-    do: [
-      entry.instance_id,
-      Map.get(entry, :transitioning_from_instance_id),
-      entry.establishment_attempt_instance_id,
-      entry.resubscribe_instance_id
-    ]
-
-  defp release_unused_registration(state, instance_id, subscription_key) do
-    in_use? =
-      Enum.any?(state.keys, fn {_key, entry} ->
-        entry.subscription_key == subscription_key and instance_id in entry_instances(entry)
-      end)
-
-    unless in_use? do
-      InstanceSubscriptionRegistry.unregister_consumer(instance_id, subscription_key)
-      InstanceSubscriptionManager.release_subscription(instance_id, subscription_key)
+    for {instance, key} <- Registry.keys(InstanceSubscriptionRegistry, self()),
+        key == entry.subscription_key do
+      release_upstream(state, slot, :all, instance)
     end
   end
 
-  defp instance_in_use_elsewhere?(state, pool_key, instance_id, subscription_key) do
-    Enum.any?(state.keys, fn {other_key, entry} ->
-      other_key != pool_key and entry.subscription_key == subscription_key and
-        instance_id in entry_instances(entry)
+  defp release_upstream(state, slot, provider, instance, keep_registration? \\ false) do
+    InstanceSubscriptionManager.release(
+      instance,
+      slot,
+      provider,
+      ConfigStore.route_generation()
+    )
+
+    key = subscription_key(slot)
+
+    unless keep_registration? or event_consumer_elsewhere?(state, slot, instance, key) do
+      InstanceSubscriptionRegistry.unregister_consumer(instance, key)
+    end
+  end
+
+  defp release_unused(state, slot, provider, instance) do
+    entry = state.keys[slot]
+    attachment = {provider, instance}
+
+    unless entry &&
+             attachment in [
+               {entry.primary_provider_id, entry.instance_id},
+               {entry[:transitioning_from], entry[:transitioning_from_instance_id]},
+               {entry.establishment_attempt_provider_id, entry.establishment_attempt_instance_id},
+               {entry.resubscribe_provider_id, entry.resubscribe_instance_id}
+             ] do
+      release_upstream(state, slot, provider, instance, consumes_instance?(entry, instance))
+    end
+  end
+
+  defp event_consumer_elsewhere?(state, slot, instance, key) do
+    Enum.any?(state.keys, fn {other, entry} ->
+      other != slot and entry.subscription_key == key and consumes_instance?(entry, instance)
     end)
   end
+
+  defp consumes_instance?(nil, _instance), do: false
+
+  defp consumes_instance?(entry, instance),
+    do:
+      instance in [
+        entry.instance_id,
+        Map.get(entry, :transitioning_from_instance_id),
+        entry.establishment_attempt_instance_id,
+        entry.resubscribe_instance_id
+      ]
 
   defp remove_client_subscription(state, subscription_id) do
     case ClientSubscriptionRegistry.remove_client(state.profile, state.chain_id, subscription_id) do
@@ -1879,6 +1902,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       | establishment_attempt_token: nil,
         establishment_attempt_pid: nil,
         establishment_attempt_ref: nil,
+        establishment_attempt_provider_id: nil,
         establishment_attempt_instance_id: nil,
         establishment_attempt_exclusions: []
     }
@@ -1902,9 +1926,13 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       state,
       pool_key,
       entry,
-      subscription_key,
+      new_provider_id,
       new_instance_id
     )
+
+    if old_instance_id == new_instance_id and old_provider_id != new_provider_id do
+      release_upstream(state, pool_key, old_provider_id, old_instance_id, true)
+    end
 
     transition_fields =
       if old_instance_id && old_instance_id != new_instance_id do

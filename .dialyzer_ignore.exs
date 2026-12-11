@@ -32,7 +32,6 @@
   ~r"lib/lasso/vm_metrics_collector.ex.*pattern_match",
 
   # Upstream subscription error handling
-  ~r"lib/lasso/core/streaming/instance_subscription_manager.ex.*pattern_match",
 
   # =============================================================================
   # Pattern Match Coverage (Cosmetic)

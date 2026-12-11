@@ -189,7 +189,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       send(manager_pid, {:ws_disconnected, instance_id, %{reason: :readiness_test}})
 
       assert TestHelper.eventually(fn ->
-               Lasso.Core.Streaming.InstanceSubscriptionManager.ensure_subscription(
+               Lasso.Core.Streaming.InstanceSubscriptionManager.acquire(
                  instance_id,
                  {:newHeads}
                ) == {:error, :not_connected}

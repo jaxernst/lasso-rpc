@@ -171,9 +171,9 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     assert {:error, {:runtime_reconcile_pending, _}} =
              Providers.remove_provider(chain_id, provider_id)
 
-    cleanup_key = {"public", chain_id, provider_id}
+    cleanup_key = {"public", chain_id, provider_id, instance_id}
 
-    assert [{^cleanup_key, {^instance_id, ^old_generation}}] =
+    assert [{^cleanup_key, ^old_generation}] =
              :ets.lookup(:lasso_runtime_provider_cleanup, cleanup_key)
 
     assert Catalog.lookup_instance_id("public", chain_id, provider_id) == nil
@@ -387,10 +387,6 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
       assert :ok = Task.await(removal, 7_000)
       assert ConfigStore.get_provider("public", chain_id, removed_id) == {:error, :not_found}
       assert ConfigStore.status().runtime_reconcile_pending
-
-      # Join the queued cleanup now, regardless of the retry backoff.
-      state = :sys.get_state(ConfigStore)
-      Process.cancel_timer(state.runtime_reconcile_timer)
     after
       Application.delete_env(:lasso, :catalog_publication_barrier)
 
@@ -401,15 +397,13 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
       Task.shutdown(removal, :brutal_kill)
     end
 
-    send(ConfigStore, :retry_runtime_reconcile)
-
     Lasso.Test.Eventually.assert_eventually(
       fn -> GenServer.whereis(InstanceSupervisor.via_name(instance_id)) == nil end,
       timeout: 10_000
     )
   end
 
-  test "ConfigStore recovery replays a shared alias removal notification" do
+  test "Publisher recovery retires a shared alias without stopping the surviving instance" do
     suffix = System.unique_integer([:positive])
     chain_id = 900_000_000 + rem(suffix, 90_000_000)
     provider_id = "alias-recovery-#{suffix}"
@@ -436,7 +430,15 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
              })
 
     on_exit(fn ->
-      ConfigStore.remove_profile(other_profile)
+      # The compatibility caller can still be restarting after its Publisher call exited.
+      Lasso.Test.Eventually.assert_eventually(fn ->
+        try do
+          ConfigStore.remove_profile(other_profile) in [:ok, {:error, :profile_not_found}]
+        catch
+          :exit, _ -> false
+        end
+      end)
+
       ChainHelper.remove_chain("public", chain_id)
     end)
 
@@ -455,9 +457,8 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     instance_id = Catalog.lookup_instance_id("public", chain_id, provider_id)
     assert Catalog.lookup_instance_id(other_profile, chain_id, provider_id) == instance_id
 
-    Lasso.Core.Streaming.InstanceEventBus.subscribe(
-      Lasso.Topics.instance_sub_manager_restarted(chain_id)
-    )
+    worker = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
+    assert is_pid(worker)
 
     barrier_ref = make_ref()
     Application.put_env(:lasso, :runtime_provider_removal_barrier, {self(), barrier_ref})
@@ -466,26 +467,31 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     {_remover, remover_ref} =
       spawn_monitor(fn -> Providers.remove_provider(chain_id, provider_id) end)
 
-    assert_receive {:runtime_provider_removal_published, config_store, ^barrier_ref}, 5_000
+    assert_receive {:runtime_provider_removal_published, publisher, ^barrier_ref}, 5_000
     assert ConfigStore.get_provider("public", chain_id, provider_id) == {:error, :not_found}
     assert Catalog.get_instance_refs(instance_id) == [other_profile]
-    refute_receive {:runtime_provider_removed, "public", ^provider_id, ^instance_id}, 50
+
+    assert {{"public", chain_id, provider_id, instance_id}, _} =
+             Enum.find(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _} ->
+               key == {"public", chain_id, provider_id, instance_id}
+             end)
 
     Application.delete_env(:lasso, :runtime_provider_removal_barrier)
-    Process.exit(config_store, :kill)
+    Process.exit(publisher, :kill)
     assert_receive {:DOWN, ^remover_ref, :process, _pid, _reason}, 5_000
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      restarted = Process.whereis(ConfigStore)
-      is_pid(restarted) and restarted != config_store
+      restarted = Process.whereis(Catalog.Owner)
+      is_pid(restarted) and restarted != publisher
     end)
-
-    assert_receive {:runtime_provider_removed, "public", ^provider_id, ^instance_id}, 5_000
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      not ConfigStore.status().runtime_reconcile_pending
+      Enum.all?(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _} ->
+        key != {"public", chain_id, provider_id, instance_id}
+      end)
     end)
 
+    assert GenServer.whereis(InstanceSupervisor.via_name(instance_id)) == worker
     assert Catalog.get_instance_refs(instance_id) == [other_profile]
   end
 end

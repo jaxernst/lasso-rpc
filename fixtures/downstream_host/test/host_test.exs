@@ -66,6 +66,82 @@ defmodule DownstreamHostTest do
     refute_receive {:outcome, _}
   end
 
+  test "exhausted fleet control restarts leave the host endpoint serving" do
+    {:ok, {_, port}} = DownstreamHost.Endpoint.server_info(:http)
+    engine = Process.whereis(Lasso.Supervisor)
+    endpoint = Process.whereis(DownstreamHost.Endpoint)
+    tables = Process.whereis(Lasso.Fleet.Tables)
+    handler = make_ref()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :fleet, :configuration_unavailable],
+        &__MODULE__.forward_unavailability/4,
+        self()
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+
+    for {worker, subtree} <- [
+          {Lasso.Config.ConfigStore, Lasso.Fleet.Source.Supervisor},
+          {Lasso.Providers.Catalog.Owner, Lasso.Fleet.Publisher.Supervisor}
+        ] do
+      previous_subtree = Process.whereis(subtree)
+
+      for attempt <- 1..4 do
+        pid = Process.whereis(worker)
+        monitor = Process.monitor(pid)
+        Process.exit(pid, :kill)
+        assert_receive {:DOWN, ^monitor, :process, ^pid, :killed}, 1_000
+
+        if attempt < 4 do
+          assert is_pid(replacement(worker, pid, 100))
+        else
+          assert_receive {:configuration_unavailable, ^subtree, retry_ms}, 1_000
+          assert retry_ms > 0
+          assert Process.whereis(subtree) == nil
+        end
+
+        assert_serving(port)
+      end
+
+      assert is_pid(replacement(subtree, previous_subtree, 300))
+      assert is_pid(replacement(worker, nil, 100))
+      assert Process.whereis(Lasso.Supervisor) == engine
+      assert Process.whereis(DownstreamHost.Endpoint) == endpoint
+      assert Process.whereis(Lasso.Fleet.Tables) == tables
+      assert_serving(port)
+    end
+  end
+
+  def forward_unavailability(_event, %{retry_ms: retry_ms}, %{subtree: subtree}, test) do
+    send(test, {:configuration_unavailable, subtree, retry_ms})
+  end
+
+  defp replacement(_name, _previous, 0), do: flunk("control process did not restart")
+
+  defp replacement(name, previous, attempts) do
+    case Process.whereis(name) do
+      pid when is_pid(pid) and pid != previous ->
+        pid
+
+      _ ->
+        Process.sleep(10)
+        replacement(name, previous, attempts - 1)
+    end
+  end
+
+  defp assert_serving(port) do
+    request = %{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 6}
+
+    assert post(port, "/rpc/fixture", request) == %{
+             "jsonrpc" => "2.0",
+             "result" => "0x2a",
+             "id" => 6
+           }
+  end
+
   defp post(port, path, body) do
     assert {:ok, %Finch.Response{status: 200, body: response}} =
              Finch.build(

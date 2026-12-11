@@ -32,7 +32,7 @@ defmodule Lasso.RPC.MethodNotFoundRoutingTest do
           [
             LassoWeb.Endpoint,
             Lasso.Config.ConfigStore,
-            Lasso.Config.ConfigStore.Owner,
+            Lasso.Fleet.Tables,
             Lasso.Providers.Catalog.Owner,
             Lasso.ProfileChainSupervisor,
             Lasso.Core.Request.ByteBudget,
