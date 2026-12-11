@@ -144,7 +144,7 @@ defmodule LassoWeb.Dashboard do
         resolve_profile(profile, profiles)
 
       true ->
-        List.first(profiles)
+        ConfigStore.default_system_profile_id(profiles)
     end
   end
 
@@ -152,28 +152,18 @@ defmodule LassoWeb.Dashboard do
     if requested in profiles do
       requested
     else
-      with {:ok, profile} <- ProfileValidator.validate(requested),
-           true <- profile in profiles do
-        profile
-      else
-        _ -> List.first(profiles)
+      case ProfileValidator.validate(requested) do
+        {:ok, profile} -> profile
+        _ -> ConfigStore.default_system_profile_id(profiles)
       end
     end
   end
 
   defp subscribe_profile(nil), do: :ok
-
-  defp subscribe_profile(profile) do
-    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
-    EventStream.subscribe(profile)
-  end
+  defp subscribe_profile(profile), do: EventStream.subscribe(profile)
 
   defp unsubscribe_profile(nil), do: :ok
-
-  defp unsubscribe_profile(profile) do
-    Phoenix.PubSub.unsubscribe(Lasso.PubSub, Lasso.Topics.config_profile_updated(profile))
-    EventStream.unsubscribe(profile)
-  end
+  defp unsubscribe_profile(profile), do: EventStream.unsubscribe(profile)
 
   defp load_profile_meta(socket) do
     profile = socket.assigns.selected_profile
@@ -215,9 +205,6 @@ defmodule LassoWeb.Dashboard do
     |> assign(:details_collapsed, true)
     |> assign(:events, [])
     |> assign(:routing_events, [])
-    |> assign(:latest_blocks, [])
-    |> assign(:provider_metrics, [])
-    |> assign(:method_metrics, [])
     |> assign(:traffic_metrics, nil)
     |> assign(:provider_events, [])
     |> assign(:metrics_selected_chain, default_metrics_chain)
@@ -231,34 +218,6 @@ defmodule LassoWeb.Dashboard do
     |> fetch_connections(new_profile)
     |> recompute_provider_statuses()
     |> push_event("persist_profile", %{profile: new_profile})
-  end
-
-  @impl true
-  def handle_info(
-        {:profile_config_updated, profile},
-        %{assigns: %{selected_profile: profile}} = socket
-      ) do
-    profiles = ConfigStore.list_profile_ids_for_scope(:system)
-    socket = assign(socket, :profiles, profiles)
-
-    if profile in profiles do
-      {:noreply, socket}
-    else
-      {:noreply, switch_profile(socket, List.first(profiles))}
-    end
-  end
-
-  def handle_info({:profile_config_updated, _previous_profile}, socket), do: {:noreply, socket}
-
-  def handle_info({kind, %{profile: profile} = payload}, socket)
-      when kind in [:dashboard_batch, :dashboard_snapshot] do
-    case {socket.assigns.selected_profile, ConfigStore.get_profile(profile)} do
-      {^profile, {:ok, %{scope: :system}}} ->
-        handle_info({kind, Map.delete(payload, :profile)}, socket)
-
-      _ ->
-        {:noreply, socket}
-    end
   end
 
   # Coalesced batch from EventStream — single message per tick replaces individual handlers

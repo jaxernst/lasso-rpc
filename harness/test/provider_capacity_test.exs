@@ -388,6 +388,8 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     owner = self()
     token = make_ref()
 
+    aliases = Application.fetch_env!(:lasso, :profile_aliases)
+    Application.put_env(:lasso, :profile_aliases, %{})
     Application.put_env(:lasso, :provider_capacity, Adapter)
     Application.put_env(:lasso, :capacity_fixture, fn _ -> {:ok, nil} end)
 
@@ -403,6 +405,8 @@ defmodule Lasso.Harness.ProviderCapacityTest do
     end)
 
     on_exit(fn ->
+      Application.put_env(:lasso, :profile_aliases, aliases)
+
       for key <- [:provider_capacity, :capacity_fixture, :probe_capacity_fixture],
           do: Application.delete_env(:lasso, key)
     end)

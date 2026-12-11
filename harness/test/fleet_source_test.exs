@@ -11,6 +11,18 @@ defmodule Lasso.Harness.FleetSourceTest do
   @moduletag feature: ["core-routing-13"]
   @method "eth_gasPrice"
 
+  setup tags do
+    # These cases replay full censuses from a file-backed fixture, whose IDs
+    # include the compatibility aliases reserved for standalone startup.
+    unless tags[:configured_aliases] do
+      aliases = Application.fetch_env!(:lasso, :profile_aliases)
+      Application.put_env(:lasso, :profile_aliases, %{})
+      on_exit(fn -> Application.put_env(:lasso, :profile_aliases, aliases) end)
+    end
+
+    :ok
+  end
+
   test "opaque scopes resolve the same slug independently and isolated profiles open separate sockets" do
     upstream = Fleet.start!(self(), "scoped")
     system = Tenant.open!([upstream])
@@ -94,22 +106,28 @@ defmodule Lasso.Harness.FleetSourceTest do
     scoped_upstream = Fleet.start!(self(), "scoped-id")
     system = Tenant.open!([public_upstream])
     scoped = Tenant.open!([scoped_upstream])
+    scoped_id = scoped.profile <> "-host"
     original = ConfigStore.published_fleet().documents
     source = make_ref()
 
     try do
       documents =
         Enum.map(original, fn
-          %{profile_id: id} = doc when id == system.profile -> %{doc | slug: scoped.profile}
-          %{profile_id: id} = doc when id == scoped.profile -> %{doc | scope: "private"}
-          doc -> doc
+          %{profile_id: id} = doc when id == system.profile ->
+            %{doc | slug: scoped_id}
+
+          %{profile_id: id} = doc when id == scoped.profile ->
+            %{doc | scope: "private", profile_id: scoped_id}
+
+          doc ->
+            doc
         end)
 
       assert :ok = Source.push({source, 1, documents})
       Fleet.script(public_upstream, @method, [], {:answer, "0x11"})
       Fleet.script(scoped_upstream, @method, [], {:answer, "0x22"})
 
-      route = %{system | rpc_url: String.replace(system.rpc_url, system.profile, scoped.profile)}
+      route = %{system | rpc_url: String.replace(system.rpc_url, system.profile, scoped_id)}
       http = Rpc.call(route, @method)
       wire = wire(route)
 
@@ -118,7 +136,7 @@ defmodule Lasso.Harness.FleetSourceTest do
         ref = wire.reference
         assert_receive {:rpc_frame, ^ref, {:text, frame}}, 3_000
         assert {http.body["result"], Jason.decode!(frame)["result"]} == {"0x11", "0x11"}
-        assert {"x-lasso-profile", scoped.profile} in http.headers
+        assert {"x-lasso-profile", scoped_id} in http.headers
       after
         Rpc.close!(wire)
       end
@@ -131,36 +149,53 @@ defmodule Lasso.Harness.FleetSourceTest do
     end
   end
 
-  test "a scoped profile whose ID is a system slug alias serves by its opaque ID" do
-    upstream = Fleet.start!(self(), "alias-shaped-id")
-    tenant = Tenant.open!([upstream])
-    original = ConfigStore.published_fleet().documents
+  @tag :configured_aliases
+  test "a source cannot publish IDs reserved by the configured slug aliases" do
     source = make_ref()
-    template = Enum.find(original, &(&1.profile_id == tenant.profile))
-    scoped = %{template | profile_id: "default", scope: "host-scope", slug: "private"}
-    documents = Enum.reject(original, &(&1.profile_id == scoped.profile_id)) ++ [scoped]
+
+    documents =
+      Enum.reject(
+        ConfigStore.published_fleet().documents,
+        &(&1.profile_id in ["default", "public"])
+      )
+
+    assert "public" == Lasso.Config.ProfileValidator.resolve_alias("default")
 
     try do
+      for id <- ["default", "public"], scope <- [:system, "host-scope"] do
+        reserved = scoped_document(id, scope)
+
+        assert {:error, :profile_id_collides_with_slug_alias} =
+                 Source.push({source, 1, documents ++ [reserved]})
+
+        assert {:error, :not_found} = ConfigStore.resolve(scope, reserved.slug)
+      end
+
       assert :ok = Source.push({source, 1, documents})
-      assert {:ok, "public"} = Lasso.Config.ProfileValidator.validate("default")
-      assert {:ok, "default"} = ConfigStore.resolve("host-scope", "private")
-      Fleet.script(upstream, @method, [], {:answer, "0x17"})
-
-      opts = %RequestOptions{
-        profile: "default",
-        strategy: :priority,
-        transport: :http,
-        timeout_ms: 2_000
-      }
-
-      assert {:ok, response, _context} =
-               RequestPipeline.execute_via_channels(31_337, @method, [], opts)
-
-      assert {:ok, "0x17"} = Success.decode_result(response)
     after
-      assert :ok = Source.push({source, 2, original})
-      Tenant.close!(tenant)
-      Fleet.stop(upstream)
+      assert :ok = ConfigStore.reload()
+    end
+  end
+
+  test "changing a published profile scope leaves the revision available for a new ID" do
+    source = make_ref()
+    original = ConfigStore.published_fleet().documents
+    system = scoped_document("existing-system", :system)
+    scoped = scoped_document("new-scoped", "host")
+    slug = system.slug
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [system]})
+
+      assert {:error, :profile_scope_changed} =
+               Source.push({source, 2, original ++ [%{system | scope: "host"}]})
+
+      assert {:ok, "existing-system"} = ConfigStore.resolve(:system, slug)
+      assert {:error, :not_found} = ConfigStore.resolve("host", slug)
+      assert :ok = Source.push({source, 2, original ++ [scoped]})
+      assert {:ok, "new-scoped"} = ConfigStore.resolve("host", slug)
+    after
+      assert :ok = Source.push({source, 3, original})
     end
   end
 

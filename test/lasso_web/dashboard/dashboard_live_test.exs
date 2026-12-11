@@ -6,7 +6,6 @@ defmodule LassoWeb.DashboardLiveTest do
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
   alias Lasso.Fleet.Source
-  alias Lasso.Test.Eventually
   alias LassoWeb.Dashboard.EventStream
 
   @endpoint LassoWeb.Endpoint
@@ -20,43 +19,52 @@ defmodule LassoWeb.DashboardLiveTest do
     assert html =~ "Self-hosted"
   end
 
-  test "a live dashboard drops a profile that moves out of system scope" do
-    original = ConfigStore.published_fleet().documents
+  test "standalone defaults resolve a system slug to its published ID" do
     source = make_ref()
 
-    public = %{
-      profile_id: "public",
+    system = %{
+      profile_id: "dashboard-system",
       slug: "public",
       scope: :system,
       name: "System dashboard",
-      chains: %{}
+      chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
     }
 
     try do
-      assert :ok = Source.push({source, 1, [public]})
+      assert :ok = Source.push({source, 1, [system]})
+
+      assert {:error, {:live_redirect, %{to: "/dashboard/dashboard-system?tab=overview"}}} =
+               live(build_conn(), "/dashboard")
+
       {:ok, view, html} = live(build_conn(), "/dashboard/public")
       assert html =~ "System dashboard"
-      assert {:ok, stream} = EventStream.ensure_started("public")
-      ref = Process.monitor(stream)
+      refute has_element?(view, "#dashboard-empty")
 
-      scoped = %{public | scope: "host", name: "Private dashboard"}
-      assert :ok = Source.push({source, 2, [scoped]})
-      assert_receive {:DOWN, ^ref, :process, ^stream, :normal}, 3_000
-      assert {:error, :not_found} = EventStream.ensure_started("public")
-      Eventually.assert_eventually(fn -> has_element?(view, "#dashboard-empty") end)
+      chains = get(build_conn(), "/api/chains")
+      assert %{"chains" => [%{"chain_id" => "31337"}]} = json_response(chains, 200)
+      assert get(build_conn(), "/api/metrics/31337").status == 200
+
+      private = %{system | scope: "host", name: "Private dashboard"}
+      assert {:error, :profile_scope_changed} = Source.push({source, 2, [private]})
+      assert render(view) =~ "System dashboard"
       refute render(view) =~ "Private dashboard"
+
+      assert {:ok, stream} = EventStream.ensure_started(system.profile_id)
+      assert :ok = Source.push({source, 2, []})
+      assert {:ok, _} = EventStream.get_all_provider_metrics(system.profile_id)
+      assert :ok = Source.push({source, 3, [system]})
+      assert {:ok, ^stream} = EventStream.ensure_started(system.profile_id)
     after
-      assert :ok = Source.push({source, 3, original})
+      assert :ok = ConfigStore.reload()
     end
   end
 
-  test "empty system inventory leaves dashboard and chain metrics empty" do
-    original = ConfigStore.published_fleet().documents
+  test "empty system inventory leaves dashboard, chains and chain metrics empty" do
     source = make_ref()
 
     scoped = %{
-      profile_id: "public",
-      slug: "private",
+      profile_id: "private-dashboard",
+      slug: "public",
       scope: "host",
       name: "Private dashboard",
       chains: %{"fixture" => %ChainConfig{chain_id: 31_337, providers: []}}
@@ -65,13 +73,16 @@ defmodule LassoWeb.DashboardLiveTest do
     try do
       assert :ok = Source.push({source, 1, [scoped]})
       metrics = get(build_conn(), "/api/metrics/31337")
+      chains = get(build_conn(), "/api/chains")
       {:ok, view, html} = live(build_conn(), "/dashboard/public")
 
       assert {metrics.status, has_element?(view, "#dashboard-empty")} == {404, true}
       assert %{"available_chains" => []} = Jason.decode!(metrics.resp_body)
+      assert %{"chains" => []} = json_response(chains, 200)
+      assert {:error, :not_found} = EventStream.ensure_started(scoped.profile_id)
       refute html =~ "Private dashboard"
     after
-      assert :ok = Source.push({source, 2, original})
+      assert :ok = ConfigStore.reload()
     end
   end
 

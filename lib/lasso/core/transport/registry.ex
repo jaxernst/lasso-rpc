@@ -95,6 +95,8 @@ defmodule Lasso.RPC.TransportRegistry do
         ) :: GenServer.on_start()
   def start_link({profile, chain_id, chain_config})
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
+    profile = canonical_profile(profile)
+
     GenServer.start_link(__MODULE__, {profile, chain_id, chain_config},
       name: via_name(profile, chain_id)
     )
@@ -102,6 +104,8 @@ defmodule Lasso.RPC.TransportRegistry do
 
   def start_link({profile, chain_identifier, chain_config})
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier, chain_config) do
       GenServer.start_link(
         __MODULE__,
@@ -147,12 +151,15 @@ defmodule Lasso.RPC.TransportRegistry do
   def get_channel(profile, chain_id, provider_id, transport, opts)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and
              is_binary(provider_id) and is_atom(transport) do
+    profile = canonical_profile(profile)
     get_canonical_channel(profile, chain_id, provider_id, transport, opts)
   end
 
   def get_channel(profile, chain_identifier, provider_id, transport, opts)
       when is_binary(profile) and is_binary(chain_identifier) and is_binary(provider_id) and
              is_atom(transport) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       get_channel(profile, chain_id, provider_id, transport, opts)
     end
@@ -249,7 +256,7 @@ defmodule Lasso.RPC.TransportRegistry do
       {:error, :registry_timeout}
     else
       GenServer.call(
-        via_name(profile, chain_id),
+        canonical_via_name(profile, chain_id),
         {:get_channel, provider_id, transport, opts},
         timeout
       )
@@ -271,6 +278,8 @@ defmodule Lasso.RPC.TransportRegistry do
           :ok | {:error, term()}
   def initialize_provider_channels(profile, chain_id, provider_id, provider_config)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
+    profile = canonical_profile(profile)
+
     GenServer.call(
       via_name(profile, chain_id),
       {:initialize_provider_channels, provider_id, provider_config}
@@ -279,6 +288,8 @@ defmodule Lasso.RPC.TransportRegistry do
 
   def initialize_provider_channels(profile, chain_identifier, provider_id, provider_config)
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       initialize_provider_channels(profile, chain_id, provider_id, provider_config)
     end
@@ -294,13 +305,15 @@ defmodule Lasso.RPC.TransportRegistry do
   def list_provider_channels(profile, chain_id, provider_id)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
     GenServer.call(
-      via_name(profile, chain_id),
+      via_name(canonical_profile(profile), chain_id),
       {:list_provider_channels, provider_id}
     )
   end
 
   def list_provider_channels(profile, chain_identifier, provider_id)
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       list_provider_channels(profile, chain_id, provider_id)
     end
@@ -316,13 +329,15 @@ defmodule Lasso.RPC.TransportRegistry do
   def get_candidate_channels(profile, chain_id, filters)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 and is_map(filters) do
     GenServer.call(
-      via_name(profile, chain_id),
+      via_name(canonical_profile(profile), chain_id),
       {:get_candidate_channels, filters}
     )
   end
 
   def get_candidate_channels(profile, chain_identifier, filters)
       when is_binary(profile) and is_binary(chain_identifier) and is_map(filters) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       get_candidate_channels(profile, chain_id, filters)
     end
@@ -338,13 +353,15 @@ defmodule Lasso.RPC.TransportRegistry do
   def refresh_capabilities(profile, chain_id, provider_id, transport)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
     GenServer.cast(
-      via_name(profile, chain_id),
+      via_name(canonical_profile(profile), chain_id),
       {:refresh_capabilities, provider_id, transport}
     )
   end
 
   def refresh_capabilities(profile, chain_identifier, provider_id, transport)
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       refresh_capabilities(profile, chain_id, provider_id, transport)
     end
@@ -360,13 +377,15 @@ defmodule Lasso.RPC.TransportRegistry do
   def close_channel(profile, chain_id, provider_id, transport)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
     GenServer.cast(
-      via_name(profile, chain_id),
+      via_name(canonical_profile(profile), chain_id),
       {:close_channel, provider_id, transport}
     )
   end
 
   def close_channel(profile, chain_identifier, provider_id, transport)
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     with {:ok, chain_id} <- resolve_chain_id(profile, chain_identifier) do
       close_channel(profile, chain_id, provider_id, transport)
     end
@@ -999,12 +1018,14 @@ defmodule Lasso.RPC.TransportRegistry do
   @spec via_name(String.t(), pos_integer()) :: {:via, Registry, {atom(), tuple()}}
   def via_name(profile, chain_id)
       when is_binary(profile) and is_integer(chain_id) and chain_id > 0 do
-    {:via, Registry, {Lasso.Registry, {:transport_registry, profile, chain_id}}}
+    profile |> canonical_profile() |> canonical_via_name(chain_id)
   end
 
   @spec via_name(String.t(), String.t()) :: {:via, Registry, {atom(), tuple()}}
   def via_name(profile, chain_identifier)
       when is_binary(profile) and is_binary(chain_identifier) do
+    profile = canonical_profile(profile)
+
     case resolve_chain_id(profile, chain_identifier) do
       {:ok, chain_id} ->
         via_name(profile, chain_id)
@@ -1016,6 +1037,12 @@ defmodule Lasso.RPC.TransportRegistry do
 
   @spec via_name(pos_integer() | String.t()) :: {:via, Registry, {atom(), tuple()}}
   def via_name(chain_identifier), do: via_name(@default_profile, chain_identifier)
+
+  defp canonical_via_name(profile, chain_id) do
+    {:via, Registry, {Lasso.Registry, {:transport_registry, profile, chain_id}}}
+  end
+
+  defp canonical_profile(profile), do: Lasso.Config.ProfileValidator.resolve_alias(profile)
 
   defp resolve_chain_id(profile, chain_identifier, chain_config) do
     case Map.get(chain_config, :chain_id) do

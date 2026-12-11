@@ -61,7 +61,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
   @doc "Bounded routing cohort, independent of a provider's sharing scope."
   @spec cohort(binary()) :: :public | :premium | :custom | :other
   def cohort(profile) do
-    case profile do
+    case Lasso.Config.ProfileValidator.resolve_alias(profile) do
       "public" -> :public
       "public-safe" -> :public
       "premium" -> :premium

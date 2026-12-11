@@ -6,6 +6,11 @@ defmodule Lasso.Fleet.Source do
   from 1 to 128 bytes. Hosts resolve a slug in the scope they authorize with
   `Lasso.Config.ConfigStore.resolve/2` before routing by profile ID.
 
+  Profile IDs reserved by configured slug aliases (keys and targets) are rejected
+  with `:profile_id_collides_with_slug_alias`. Changing the scope of a published
+  ID returns `:profile_scope_changed`; use a new ID when changing scopes.
+  Validation errors leave the revision available for a corrected snapshot.
+
   Revisions are strictly increasing per source under Erlang term ordering.
   A successful reply acknowledges publication and retirement. A timeout leaves
   the caller without an acknowledgement and the Publisher may still finish.

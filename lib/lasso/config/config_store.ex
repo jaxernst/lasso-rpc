@@ -335,6 +335,15 @@ defmodule Lasso.Config.ConfigStore do
     end
   end
 
+  @doc "Resolves the default system slug or takes the first available system profile."
+  @spec default_system_profile_id([profile_id()]) :: profile_id() | nil
+  def default_system_profile_id(profiles \\ list_profile_ids_for_scope(:system)) do
+    case resolve(:system, Lasso.Config.ProfileValidator.resolve_alias(@default_profile)) do
+      {:ok, id} -> if(id in profiles, do: id, else: List.first(profiles))
+      {:error, :not_found} -> List.first(profiles)
+    end
+  end
+
   @doc """
   Gets all chains for the default profile as a map keyed by `chain_id`.
 
@@ -342,7 +351,7 @@ defmodule Lasso.Config.ConfigStore do
   """
   @spec get_all_chains() :: %{pos_integer() => ChainConfig.t()}
   def get_all_chains do
-    case get_profile_chains(@default_profile) do
+    case get_profile_chains(default_system_profile_id()) do
       {:ok, chains} -> chains
       {:error, :not_found} -> %{}
     end
