@@ -2,8 +2,8 @@
 // fresh and correct within the application deadline, with every upstream call counted against one
 // allowance. The spec in workloads/ pins the request side and the scoring rules. README.md, section
 // Workloads, explains them.
-// Usage: node workload.mjs run <spec name or path>   runs the spec's cases and arms with run.sh, then scores
-//        node workload.mjs <results dir>             scores workload runs already in that directory
+// Usage: node workload.mjs run <spec name>   runs the spec's cases and arms with run.sh, then scores
+//        node workload.mjs <results dir>     scores workload runs already in that directory
 import fs from "node:fs";
 import path from "node:path";
 import crypto from "node:crypto";
@@ -17,6 +17,8 @@ const OUTCOMES = ["fresh", "late", "stale", "wrong", "refused", "timeout", "miss
 // The runner may start a read up to this long after its scheduled arrival; beyond it the run
 // could not keep its own schedule, and the comparison is inconclusive.
 const MAX_DISPATCH_LAG_MS = 100;
+// Node timers can fire a millisecond before their scheduled time.
+const MIN_DISPATCH_LAG_MS = -1;
 const EXAMPLES_PER_OUTCOME = 3;
 
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
@@ -47,10 +49,12 @@ export function arrivals(spec, rate = spec.arrivals.rate_per_s) {
 }
 export const traceSha = (trace) => sha256(JSON.stringify(trace));
 
-// A spec and its arrival traces. `trace(rate)` returns the trace at a load-sweep level, or the
-// primary trace, and refuses one that no longer hashes to its pinned value.
-export function loadSpec(nameOrPath) {
-  const file = nameOrPath.endsWith(".json") ? path.resolve(nameOrPath) : path.join(KIT, "workloads", `${nameOrPath}.json`);
+// A spec in workloads/, by name, and its arrival traces. The runner and the scorer read specs only
+// from there, so a run and its score cannot use different files. `trace(rate)` returns the trace at a
+// load-sweep level, or the primary trace, and refuses one that no longer hashes to its pinned value.
+export function loadSpec(name) {
+  if (!/^[\w-]+$/.test(name)) throw new Error(`${name}: give the name of a spec in ${path.join(KIT, "workloads")}`);
+  const file = path.join(KIT, "workloads", `${name}.json`);
   const bytes = fs.readFileSync(file);
   const spec = JSON.parse(bytes);
   const pinned = (rate) => (rate === spec.arrivals.rate_per_s ? spec.trace_sha256 : spec.load_sweep?.levels.find((l) => l.rate_per_s === rate)?.trace_sha256);
@@ -109,16 +113,38 @@ function accountingGaps(calls, receipt, token, answered, callsByTag) {
   return gaps;
 }
 
+// The tag the runner gives the read at `seq`, which every upstream call it causes carries.
+function tagOf(method, seq) {
+  const s = BigInt(seq).toString(16).padStart(10, "0");
+  return method === "eth_call" ? "0x70a08231" + s.padStart(64, "0") : (method === "eth_getBalance" ? "0xb1" : "0xa1") + s.padStart(38, "0");
+}
+
 // Reads one candidate's run: its trace, records by scheduled sequence and upstream calls, and the
-// reasons, if any, that its comparison is inconclusive whatever the scoring parameters.
-function loadRun(dir, ws) {
+// reasons, if any, that its comparison is inconclusive whatever the scoring parameters. The trace
+// comes from where the run sits in the results (scenario, arm, repeat), and each record must match
+// its frozen arrival there, so editing a record's times or swapping runs cannot change a score.
+function loadRun(dir, ws, { scenario, arm, runId }) {
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
   const inconclusive = [];
+  const rate = ws.spec.load_sweep?.levels.find((l) => l.scenario === scenario && l.rate_per_s !== ws.spec.arrivals.rate_per_s)?.rate_per_s ?? null;
   let trace = [];
-  try { trace = ws.trace(meta.workload?.arrival_rate_per_s ?? undefined); } catch (e) { inconclusive.push(e.message); }
+  try { trace = ws.trace(rate ?? undefined); } catch (e) { inconclusive.push(e.message); }
+  const token = readJson(path.join(dir, "mock-config.json"))?.token;
+  if (meta.scenario !== scenario || meta.candidate !== arm || meta.run_id !== runId || (meta.workload?.arrival_rate_per_s ?? null) !== rate || !String(token).startsWith(`${runId}/${arm}/`))
+    inconclusive.push(`the run's metadata or mock token is not for ${runId} ${arm} at ${rate ?? ws.spec.arrivals.rate_per_s} reads per second`);
+  if (!Number.isFinite(meta.run_start) || !Number.isFinite(meta.run_end)) inconclusive.push("the run has no finite start and end times");
   const records = readJsonl(path.join(dir, "client.jsonl")) ?? [];
   const lines = readJsonl(path.join(dir, "upstream.jsonl"));
-  const bySeq = new Map(records.filter((r) => r.t_sched !== undefined).map((r) => [r.seq, r]));
+  const bySeq = new Map();
+  let unbound = 0;
+  for (const r of records.filter((r) => r.t_sched !== undefined)) {
+    const a = Number.isInteger(r.seq) ? trace[r.seq] : undefined;
+    const bound = a && !bySeq.has(r.seq) && r.t_sched === meta.run_start + a.at && r.method === a.method && r.burst === a.burst && r.tag === tagOf(a.method, r.seq)
+      && Number.isFinite(r.t_send) && Number.isFinite(r.t_recv) && r.t_send - r.t_sched >= MIN_DISPATCH_LAG_MS && r.t_recv >= r.t_send;
+    if (bound) bySeq.set(r.seq, r);
+    else unbound++;
+  }
+  if (unbound) inconclusive.push(`${unbound} client records do not match their scheduled arrival, or carry missing or out-of-order times`);
   if (meta.error) inconclusive.push(`run error: ${String(meta.error).split("\n")[0]}`);
   if (meta.real || !meta.blocks) inconclusive.push("no independent reference chain");
   if (meta.workload?.spec_sha256 !== ws.sha256) inconclusive.push("the run used a different workload spec");
@@ -134,7 +160,7 @@ function loadRun(dir, ws) {
   const callsByTag = new Map();
   for (const c of calls) if (c.tag) callsByTag.set(c.tag, [...(callsByTag.get(c.tag) ?? []), c]);
   if (!lines) inconclusive.push("no upstream log");
-  else inconclusive.push(...accountingGaps(calls, readJson(path.join(dir, "upstream-receipt.json")), readJson(path.join(dir, "mock-config.json"))?.token,
+  else inconclusive.push(...accountingGaps(calls, readJson(path.join(dir, "upstream-receipt.json")), token,
     [...bySeq.values()].filter((r) => r.rpc_ok), callsByTag));
 
   const clientTags = new Set([...bySeq.values()].map((r) => r.tag));
@@ -228,12 +254,20 @@ function scoreWorkload(resDir, ws, runDirs) {
     for (const arm of candidates) {
       const dir = path.join(resDir, runDir, arm);
       if (!fs.existsSync(path.join(dir, "meta.json"))) continue;
-      loaded.push({ scenario, arm, repeat, run: runDir, dir, data: loadRun(dir, ws) });
+      loaded.push({ scenario, arm, repeat, run: runDir, dir, data: loadRun(dir, ws, { scenario, arm, runId: runDir }) });
     }
   }
+  const plan = readJson(path.join(resDir, "plan.json"));
+  const absent = (plan?.scenarios ?? specScenarios(ws.spec)).filter((s) => specScenarios(ws.spec).includes(s)).flatMap((scenario) =>
+    (plan?.candidates ?? ws.spec.arms).flatMap((arm) => Array.from({ length: plan?.repeats ?? ws.spec.repeats }, (_, i) => i + 1)
+      .filter((repeat) => !loaded.some((l) => l.scenario === scenario && l.arm === arm && l.repeat === repeat))
+      .map((repeat) => ({ scenario, arm, repeat }))));
+  // An inconclusive run is unmeasured: it keeps its reasons and raw call counts but gets no score.
   const at = (params) => loaded.map((l) => ({ scenario: l.scenario, arm: l.arm, repeat: l.repeat, run: l.run, dir: l.dir,
     inconclusive: l.data.inconclusive, budget: l.data.budget,
-    ...evaluate(l.data, params, ws.spec.cases.find((c) => c.scenario === l.scenario)?.phases, params === primary) }));
+    ...(l.data.inconclusive.length ? { scheduled: l.data.trace.length, score: null }
+      : evaluate(l.data, params, ws.spec.cases.find((c) => c.scenario === l.scenario)?.phases, params === primary)) }));
+  const measured = (x) => Boolean(x) && x.score !== null;
   const results = at(primary);
   const find = (rows, scenario, arm, repeat) => rows.find((x) => x.scenario === scenario && x.arm === arm && x.repeat === repeat);
   const repeats = Array.from({ length: ws.spec.repeats }, (_, i) => i + 1);
@@ -254,7 +288,7 @@ function scoreWorkload(resDir, ws, runDirs) {
       }
       return { lost: lost.length, won: a.rows.filter((x, k) => x.outcome === "fresh" && b.rows[k].outcome !== "fresh").length };
     });
-    return { verdict: verdict(pairs, ws), diff_pp: pairs.map(({ a, b }) => (a && b ? (a.score - b.score) * 100 : null)), reads: reads };
+    return { verdict: verdict(pairs, ws), diff_pp: pairs.map(({ a, b }) => (measured(a) && measured(b) ? (a.score - b.score) * 100 : null)), reads: reads };
   };
   const comparisons = scenarios.flatMap((scenario) => ws.spec.win.arms.flatMap((arm) => ws.spec.win.baselines.map((baseline) =>
     ({ scenario, arm, baseline, ...compare(results, scenario, arm, baseline, true) }))));
@@ -265,7 +299,10 @@ function scoreWorkload(resDir, ws, runDirs) {
     ...ws.spec.sensitivity.deadline_ms.map((d) => ({ ...primary, deadline_ms: d })),
     ...ws.spec.sensitivity.tolerance_blocks.map((t) => ({ ...primary, tolerance_blocks: t })),
   ].filter((p, i, all) => all.findIndex((q) => q.deadline_ms === p.deadline_ms && q.tolerance_blocks === p.tolerance_blocks) === i);
-  const meanScore = (rows, scenario, arm) => mean(repeats.map((r) => find(rows, scenario, arm, r)?.score).filter((x) => x !== undefined));
+  const meanScore = (rows, scenario, arm) => {
+    const xs = repeats.map((r) => find(rows, scenario, arm, r));
+    return xs.every(measured) ? mean(xs.map((x) => x.score)) : null;
+  };
   const sensitivity = grid.map((params) => {
     const rows = params.deadline_ms === primary.deadline_ms && params.tolerance_blocks === primary.tolerance_blocks ? results : at(params);
     return { ...params, scores: Object.fromEntries(scenarios.map((s) => [s, Object.fromEntries(ws.spec.arms.map((a) => [a, meanScore(rows, s, a)]))])),
@@ -276,17 +313,19 @@ function scoreWorkload(resDir, ws, runDirs) {
   const loadSweep = ws.spec.load_sweep && ws.spec.load_sweep.levels.filter((l) => scenarios.includes(l.scenario)).map((l) => ({
     rate_per_s: l.rate_per_s, scenario: l.scenario,
     arms: Object.fromEntries(ws.spec.arms.map((a) => {
-      const rows = repeats.map((r) => find(results, l.scenario, a, r)).filter(Boolean);
+      const rows = repeats.map((r) => find(results, l.scenario, a, r));
+      if (!rows.every(measured)) return [a, { score: null, calls_per_read: null, background_calls: null, within_budget: null }];
       return [a, { score: mean(rows.map((x) => x.score)), calls_per_read: mean(rows.map((x) => x.budget.calls_per_read)), background_calls: mean(rows.map((x) => x.budget.background_calls)),
-        within_budget: rows.length ? rows.every((x) => x.budget.within) : null }];
+        within_budget: rows.every((x) => x.budget.within) }];
     })),
     verdicts: Object.fromEntries(ws.spec.win.arms.map((a) => [a, compare(results, l.scenario, a, baseline).verdict])),
   }));
 
   // What each arm pays in upstream calls for its latency, against the primary baseline.
   const latencyCost = scenarios.flatMap((scenario) => ws.spec.arms.filter((a) => a !== baseline).map((arm) => {
-    const pairs = repeats.map((r) => [find(results, scenario, arm, r), find(results, scenario, baseline, r)]).filter(([a, b]) => a && b);
-    const d = (f) => (pairs.length ? mean(pairs.map(([a, b]) => f(a) - f(b))) : null);
+    const pairs = repeats.map((r) => [find(results, scenario, arm, r), find(results, scenario, baseline, r)]);
+    if (!pairs.every(([a, b]) => measured(a) && measured(b))) return { scenario, arm, baseline, unmeasured: true };
+    const d = (f) => mean(pairs.map(([a, b]) => f(a) - f(b)));
     const both = (f) => pairs.every(([a, b]) => f(a) !== null && f(b) !== null);
     return { scenario, arm, baseline, extra_calls_per_1000_reads: d((x) => x.budget.calls_per_read * 1000),
       p50_usable_ms_change: both((x) => x.p50_usable_ms) ? d((x) => x.p50_usable_ms) : null,
@@ -294,30 +333,34 @@ function scoreWorkload(resDir, ws, runDirs) {
       p99_answer_ms_change: d((x) => x.p99_answer_ms), score_pp_change: d((x) => x.score * 100) };
   }));
 
+  const completeClaim = "Every planned run exists, every scheduled read has a record, the upstream log matches the mock's receipt, every answered read reached an upstream, the reference chain is present, and the runner kept its schedule.";
   const checks = results.flatMap((x) => {
     const common = { scenario: x.scenario, candidate: x.arm, repeat: x.repeat, applicable: true };
     const complete = !x.inconclusive.length;
     const out = [
-      { id: "workload.complete_trace", claim: "Every scheduled read has a record, the upstream log matches the mock's receipt, every answered read reached an upstream, the reference chain is present, and the runner kept its schedule.",
+      { id: "workload.complete_trace", claim: completeClaim,
         ...common, status: complete ? "passed" : "incomplete", observed: { scheduled: x.scheduled, reasons: x.inconclusive }, bar: { max_dispatch_lag_ms: MAX_DISPATCH_LAG_MS }, detail: null },
       { id: "workload.within_budget", claim: "All upstream calls, including failed attempts, retries, hedges and background checks, stay within the common allowance.",
         ...common, status: complete ? (x.budget.within ? "passed" : "failed") : "incomplete", observed: x.budget.calls, bar: { max: x.budget.allowance }, detail: x.budget },
     ];
     if (ws.spec.win.arms.includes(x.arm)) {
       const b = find(results, x.scenario, baseline, x.repeat);
-      const diff = b ? (x.score - b.score) * 100 : null;
+      const diff = measured(x) && measured(b) ? (x.score - b.score) * 100 : null;
       const status = !complete || !b || b.inconclusive.length ? "incomplete" : diff >= ws.spec.win.min_pp && x.budget.within ? "passed" : "failed";
       out.push({ id: "workload.fresh_within_deadline", claim: `Delivers at least ${ws.spec.win.min_pp} percentage points more fresh, correct reads within ${ws.spec.deadline_ms} ms than ${baseline}, inside the allowance.`,
         ...common, status, observed: { score: x.score, baseline_score: b?.score ?? null, diff_pp: diff }, bar: { against: baseline, min_pp: ws.spec.win.min_pp }, detail: null });
     }
     return out;
-  });
+  }).concat(absent.map(({ scenario, arm, repeat }) => ({ id: "workload.complete_trace", claim: completeClaim, scenario, candidate: arm, repeat, applicable: true,
+    status: "incomplete", observed: { scheduled: null, reasons: ["no run recorded"] }, bar: { max_dispatch_lag_ms: MAX_DISPATCH_LAG_MS }, detail: null })));
   const missingScenarios = specScenarios(ws.spec).filter((s) => !scenarios.includes(s));
   return { spec: ws.spec, spec_file: path.relative(KIT, ws.file), spec_sha256: ws.sha256, primary, scenarios, missing_scenarios: missingScenarios,
-    results, comparisons, sensitivity, load_sweep: loadSweep ?? null, latency_cost: latencyCost, checks, losses };
+    absent, results, comparisons, sensitivity, load_sweep: loadSweep ?? null, latency_cost: latencyCost, checks, losses };
 }
 
 // ---------- tables ----------
+// Shown for anything that needs an inconclusive run's score.
+const UNMEASURED = "unmeasured";
 const pctStr = (x) => (x === null || x === undefined ? "n/a" : `${(x * 100).toFixed(1)}%`);
 const ms = (x) => (x === null || x === undefined ? "unbounded" : `${Math.round(x)}`);
 const signed = (x, digits = 1) => (x === null || x === undefined ? "n/a" : `${x >= 0 ? "+" : ""}${x.toFixed(digits)}`);
@@ -342,11 +385,11 @@ function markdown(w, kit) {
       `|---|${repeats.map(() => "---:").join("|")}|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|---:|`);
     for (const arm of spec.arms) {
       const rows = repeats.map((r) => w.results.find((x) => x.scenario === scenario && x.arm === arm && x.repeat === r));
-      const present = rows.filter(Boolean);
-      const sum = (o) => present.reduce((a, x) => a + x.outcomes[o], 0);
-      const cell = (x) => (!x ? "missing" : `${pctStr(x.score)}${x.inconclusive.length ? " (inconclusive)" : ""}${x.budget.within ? "" : " (over budget)"}`);
-      const worst = present.length ? pctStr(Math.min(...present.map((x) => x.score))) : "n/a";
-      const list = (f) => present.map(f).join(", ");
+      const all = rows.every((x) => x && x.score !== null);
+      const sum = (o) => (all ? rows.reduce((a, x) => a + x.outcomes[o], 0) : UNMEASURED);
+      const cell = (x) => (!x ? "missing" : x.score === null ? UNMEASURED : `${pctStr(x.score)}${x.budget.within ? "" : " (over budget)"}`);
+      const worst = all ? pctStr(Math.min(...rows.map((x) => x.score))) : UNMEASURED;
+      const list = (f) => rows.map((x) => (x && x.score !== null ? f(x) : UNMEASURED)).join(", ");
       lines.push(`| ${arm} | ${rows.map(cell).join(" | ")} | ${worst} | ${["stale", "wrong", "late", "refused", "timeout", "missed"].map(sum).join(" | ")} | ${list((x) => (x.budget.client_calls / x.scheduled).toFixed(2))} | ${list((x) => x.budget.background_calls)} | ${list((x) => ms(x.p99_usable_ms))} | ${list((x) => ms(x.p99_answer_ms))} |`);
     }
     lines.push("");
@@ -355,8 +398,9 @@ function markdown(w, kit) {
       lines.push("Credited reads by phase, summed over repeats, with the reasons the rest earned nothing.", "",
         `| arm | ${phases.map((p) => `${p.name} (${p.from_s}-${p.to_s} s)`).join(" | ")} |`, `|---|${phases.map(() => "---").join("|")}|`);
       for (const arm of spec.arms) {
-        const present = w.results.filter((x) => x.scenario === scenario && x.arm === arm && x.by_phase);
+        const present = repeats.map((r) => w.results.find((x) => x.scenario === scenario && x.arm === arm && x.repeat === r));
         const cell = (i) => {
+          if (!present.every((x) => x?.by_phase)) return UNMEASURED;
           const sum = (o) => present.reduce((a, x) => a + x.by_phase[i].outcomes[o], 0);
           const total = present.reduce((a, x) => a + x.by_phase[i].scheduled, 0);
           const misses = OUTCOMES.filter((o) => o !== "fresh" && sum(o)).map((o) => `${sum(o)} ${o === "missed" ? "never dispatched" : o}`);
@@ -369,7 +413,7 @@ function markdown(w, kit) {
   }
   lines.push("## Comparisons", "", `A win needs at least ${spec.win.min_pp} percentage points in every paired repeat, with the arm inside the allowance in each. Reads lost are reads the baseline credited and the arm did not; \`losses.jsonl\` holds each one with both raw rows.`, "",
     "| case | arm | baseline | verdict | difference per repeat (pp) | reads lost per repeat | reads won per repeat |", "|---|---|---|---|---|---|---|");
-  for (const x of w.comparisons) lines.push(`| ${x.scenario} | ${x.arm} | ${x.baseline} | ${x.verdict} | ${x.diff_pp.map((d) => signed(d)).join(", ")} | ${x.reads.map((r) => r?.lost ?? "n/a").join(", ")} | ${x.reads.map((r) => r?.won ?? "n/a").join(", ")} |`);
+  for (const x of w.comparisons) lines.push(`| ${x.scenario} | ${x.arm} | ${x.baseline} | ${x.verdict} | ${x.diff_pp.map((d) => (d === null ? UNMEASURED : signed(d))).join(", ")} | ${x.reads.map((r) => r?.lost ?? UNMEASURED).join(", ")} | ${x.reads.map((r) => r?.won ?? UNMEASURED).join(", ")} |`);
   if (w.load_sweep?.length) {
     const flips = spec.win.arms.map((a) => {
       const changes = w.load_sweep.slice(1).filter((l, i) => l.verdicts[a] !== w.load_sweep[i].verdicts[a]);
@@ -378,14 +422,14 @@ function markdown(w, kit) {
     lines.push("", `## Load sweep: ${spec.load_sweep.parameter}`, "", `Case ${spec.load_sweep.case} at each rate, mean over repeats. Verdicts against ${baseline}.`, "",
       `| reads per second | ${spec.arms.join(" | ")} | ${spec.win.arms.map((a) => `${a} verdict`).join(" | ")} |`, `|---:|${spec.arms.map(() => "---:").join("|")}|${spec.win.arms.map(() => "---").join("|")}|`);
     for (const l of w.load_sweep) {
-      const cell = (a) => { const x = l.arms[a]; return x.score === null ? "missing" : `${pctStr(x.score)}, ${x.calls_per_read.toFixed(2)} calls/read${x.within_budget ? "" : " (over budget)"}`; };
+      const cell = (a) => { const x = l.arms[a]; return x.score === null ? UNMEASURED : `${pctStr(x.score)}, ${x.calls_per_read.toFixed(2)} calls/read${x.within_budget ? "" : " (over budget)"}`; };
       lines.push(`| ${l.rate_per_s} | ${spec.arms.map(cell).join(" | ")} | ${spec.win.arms.map((a) => l.verdicts[a]).join(" | ")} |`);
     }
     lines.push("", ...flips);
   }
   lines.push("", "## Upstream calls against latency", "", `Mean over repeats, against ${baseline}.`, "",
     "| case | arm | extra calls per 1,000 reads | p50 usable change ms | p99 usable change ms | p99 answer change ms | score change pp |", "|---|---|---:|---:|---:|---:|---:|");
-  for (const x of w.latency_cost) lines.push(`| ${x.scenario} | ${x.arm} | ${signed(x.extra_calls_per_1000_reads, 0)} | ${signed(x.p50_usable_ms_change, 0)} | ${signed(x.p99_usable_ms_change, 0)} | ${signed(x.p99_answer_ms_change, 0)} | ${signed(x.score_pp_change)} |`);
+  for (const x of w.latency_cost) lines.push(x.unmeasured ? `| ${x.scenario} | ${x.arm} |${` ${UNMEASURED} |`.repeat(5)}` : `| ${x.scenario} | ${x.arm} | ${signed(x.extra_calls_per_1000_reads, 0)} | ${signed(x.p50_usable_ms_change, 0)} | ${signed(x.p99_usable_ms_change, 0)} | ${signed(x.p99_answer_ms_change, 0)} | ${signed(x.score_pp_change)} |`);
   lines.push("", "## Sensitivity", "", `Mean score over repeats with one scoring parameter moved. Verdicts are against ${baseline}; a starred verdict differs from the primary one.`, "");
   const primaryVerdict = (s, a) => w.sensitivity.find((p) => p.deadline_ms === w.primary.deadline_ms && p.tolerance_blocks === w.primary.tolerance_blocks).verdicts[s][a];
   for (const scenario of w.scenarios) {
@@ -393,14 +437,15 @@ function markdown(w, kit) {
       `|---:|---:|${spec.arms.map(() => "---:").join("|")}|${spec.win.arms.map(() => "---").join("|")}|`);
     for (const p of w.sensitivity) {
       const verdicts = spec.win.arms.map((a) => `${p.verdicts[scenario][a]}${p.verdicts[scenario][a] === primaryVerdict(scenario, a) ? "" : " *"}`);
-      lines.push(`| ${p.deadline_ms} | ${p.tolerance_blocks} | ${spec.arms.map((a) => pctStr(p.scores[scenario][a])).join(" | ")} | ${verdicts.join(" | ")} |`);
+      lines.push(`| ${p.deadline_ms} | ${p.tolerance_blocks} | ${spec.arms.map((a) => (p.scores[scenario][a] === null ? UNMEASURED : pctStr(p.scores[scenario][a]))).join(" | ")} | ${verdicts.join(" | ")} |`);
     }
     lines.push("");
   }
   const inconclusive = w.results.filter((x) => x.inconclusive.length);
-  if (inconclusive.length) {
+  if (inconclusive.length || w.absent.length) {
     lines.push("## Inconclusive runs", "");
     for (const x of inconclusive) lines.push(`- ${x.run} ${x.arm}: ${x.inconclusive.join("; ")}`);
+    for (const x of w.absent) lines.push(`- ${x.scenario}-r${x.repeat} ${x.arm}: no run recorded`);
     lines.push("");
   }
   return lines.join("\n");
@@ -410,6 +455,7 @@ function markdown(w, kit) {
 function releaseVersion(rel) {
   try { return fs.readFileSync(path.join(rel, "releases", "start_erl.data"), "utf8").trim().split(/\s+/)[1] ?? null; } catch { return null; }
 }
+const incomplete = (workloads) => workloads.some((w) => w.absent.length || w.results.some((x) => x.inconclusive.length));
 const writeJsonl = (file, rows) => fs.writeFileSync(file, rows.map((r) => JSON.stringify(r)).join("\n") + (rows.length ? "\n" : ""));
 
 // Scores every workload found in a results directory. Writes workload.json and workload.md there,
@@ -426,7 +472,7 @@ export function score(resDir) {
   if (!byWorkload.size) throw new Error(`no workload runs in ${resDir}`);
   const kit = readJson(path.join(resDir, "kit.json"));
   const workloads = [...byWorkload].map(([name, dirs]) => scoreWorkload(resDir, loadSpec(name), dirs.sort()));
-  for (const w of workloads) for (const x of w.results) writeJsonl(path.join(x.dir, "reads.jsonl"), x.rows);
+  for (const w of workloads) for (const x of w.results) if (x.rows) writeJsonl(path.join(x.dir, "reads.jsonl"), x.rows);
   writeJsonl(path.join(resDir, "losses.jsonl"), workloads.flatMap((w) => w.losses));
   const summary = workloads.map(({ checks: _, losses: __, results, ...w }) =>
     ({ ...w, results: results.map(({ rows: _r, dir: _d, ...x }) => x) }));
@@ -447,7 +493,7 @@ function run(specArg) {
   fs.writeFileSync(path.join(out, "kit.json"), JSON.stringify({ ...kit, lasso_rel: rel, lasso_version: releaseVersion(rel) }, null, 2));
   const workloads = score(out);
   console.log(`workload tables: ${path.join(out, "workload.md")}\nmachine-readable: ${path.join(out, "workload.json")}`);
-  return status === 0 && !workloads.some((w) => w.results.some((x) => x.inconclusive.length)) ? 0 : 1;
+  return status === 0 && !incomplete(workloads) ? 0 : 1;
 }
 
 if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) {
@@ -456,5 +502,5 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
   const resDir = path.resolve(first ?? path.join(KIT, "results", "runs"));
   const workloads = score(resDir);
   console.log(`workload tables: ${path.join(resDir, "workload.md")}`);
-  process.exit(workloads.some((w) => w.results.some((x) => x.inconclusive.length)) ? 1 : 0);
+  process.exit(incomplete(workloads) ? 1 : 0);
 }

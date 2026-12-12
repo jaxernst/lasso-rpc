@@ -229,7 +229,7 @@ A workload asks one question of a scenario set: how many of the reads an applica
 PORT_BASE=62510 node scripts/trial/workload.mjs run latest-reads
 ```
 
-This runs every scenario of the spec with every arm, repeats them, and writes `workload.md`, `workload.json` and `losses.jsonl` into `scripts/trial/results/<spec>-<UTC time>/`, next to the usual `tables.md`. Each arm's run directory also gets `reads.jsonl`, one scored row per scheduled read. It goes through `run.sh`, so Lasso comes from this checkout's release unless `LASSO_REL` is set, and `OUT` names another results directory. `kit.json` records the kit commit, any local changes to the kit, the Lasso version and the Node.js version. `node scripts/trial/workload.mjs <results dir>` scores existing runs again. Both exit 1 when a run is inconclusive; a tie or a loss is a result and exits 0.
+This runs every scenario of the spec with every arm, repeats them, and writes `workload.md`, `workload.json` and `losses.jsonl` into `scripts/trial/results/<spec>-<UTC time>/`, next to the usual `tables.md`. Each arm's run directory also gets `reads.jsonl`, one scored row per scheduled read. It goes through `run.sh`, so Lasso comes from this checkout's release unless `LASSO_REL` is set, and `OUT` names another results directory. `kit.json` records the kit commit, any local changes to the kit, the Lasso version and the Node.js version. `run` takes the name of a spec in `workloads/`, the only place the runner and the scorer read specs from. `node scripts/trial/workload.mjs <results dir>` scores existing runs again. Both exit 1 when a run is inconclusive or a planned run is missing; a tie or a loss is a result and exits 0.
 
 | spec | scenarios | arms | about |
 |---|---|---|---|
@@ -287,13 +287,16 @@ The reference head comes from the mock chain, a function of time that every mock
 
 Every upstream JSON-RPC call the mocks log counts against the allowance, from the mocks' start to their stop: client reads, failed attempts, retries, hedges, and the proxy's own health checks, head polls and probes. Calls that carry a scheduled read's tag are client calls; the rest are background calls. When a mock stops it writes `upstream-receipt.json`, its own count of calls per upstream, tagged and untagged, kept apart from the log. A run is inconclusive when:
 
+- a scenario, arm and repeat in the run's `plan.json` has no run;
 - the upstream log or its receipt is missing, or they disagree on any upstream's calls;
 - a read answered with a result has no upstream call in the log;
 - a scheduled read has no record, or the run used another spec or trace;
+- a client record does not match its read's frozen arrival (scheduled time, method, client burst and tag), has missing or out-of-order times, or repeats a read;
+- the run's metadata or its mock's identity token names another scenario, arm, repeat or arrival rate than where the run sits;
 - the reference chain is missing;
 - the runner started any read more than 100 ms after its scheduled arrival.
 
-A comparison with an inconclusive repeat is inconclusive. To check that a damaged log is caught, copy a scored results directory, cut one arm's `upstream.jsonl` to 20 lines, empty it, or delete it or its `upstream-receipt.json`, and score the copy: that arm's checks all come back `incomplete`.
+An inconclusive run is unmeasured: it gets no score, and every worst repeat, sum, mean, difference and verdict that needs it shows `unmeasured` or `inconclusive` instead. A comparison with an inconclusive repeat is inconclusive. To check that a damaged log is caught, copy a scored results directory, cut one arm's `upstream.jsonl` to 20 lines, empty it, or delete it or its `upstream-receipt.json`, and score the copy: that arm's checks all come back `incomplete`.
 
 `workload.md` reports, per scenario:
 
