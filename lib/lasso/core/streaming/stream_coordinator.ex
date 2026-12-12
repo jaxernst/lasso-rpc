@@ -1645,10 +1645,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         state.profile_admission
       )
 
-    # A failure counts against the instance that failed. Once a publication withdraws or
-    # replaces that instance, its provider ID stays selectable and the range waits for a
+    # A failure counts against the instance that failed. Once a later publication withdraws
+    # or replaces that instance, its provider ID stays selectable and the range waits for a
     # current source within the recovery deadline.
-    withdrawn? = not current_instance?(capture, previous.plan.channel)
+    withdrawn? = withdrawn?(capture, previous.plan.channel)
 
     retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
     retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
@@ -1736,8 +1736,17 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     end
   end
 
-  defp current_instance?(capture, %Channel{provider_id: provider, instance_id: instance}),
-    do: match?({:ok, _, %{instance_id: ^instance}, _}, Selection.provider(capture, provider))
+  defp withdrawn?({:ok, %{generation: generation}, _} = capture, %Channel{} = channel)
+       when generation != channel.route_generation do
+    instance = channel.instance_id
+
+    not match?(
+      {:ok, _, %{instance_id: ^instance}, _},
+      Selection.provider(capture, channel.provider_id)
+    )
+  end
+
+  defp withdrawn?(_capture, _channel), do: false
 
   defp enter_degraded_mode(state, budget, reason \\ nil) do
     cancel_backfill_owner(state)
