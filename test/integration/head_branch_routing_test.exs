@@ -6,7 +6,7 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.Selection
   alias Lasso.RPC.Selection.CandidateCursor
 
@@ -55,20 +55,21 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
       assert :ws in transports
       assert Catalog.lookup_instance_id(profile, chain, provider) == instance_id
 
-      assert [{mock_pid, _}] =
-               Elixir.Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance_id})
+      mock_pid =
+        GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance_id))
 
-      assert [{{:ws_status, ^instance_id}, %{status: :connected}}] =
-               :ets.lookup(:lasso_instance_state, {:ws_status, instance_id})
+      socket_id = Catalog.ws_socket_id(instance_id)
+
+      assert %{status: :connected} = InstanceState.read_ws_status(instance_id)
 
       assert {:ok,
               %Snapshot{
-                breaker_id: {^instance_id, :ws},
+                breaker_id: {^socket_id, :ws},
                 owner_pid: ^mock_pid,
                 ready?: true,
                 state: :closed,
                 control_health: :healthy
-              }} = Snapshot.lookup({instance_id, :ws})
+              }} = Snapshot.lookup({socket_id, :ws})
 
       assert Process.alive?(mock_pid)
     end

@@ -66,9 +66,9 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
   defp cleanup_connection(endpoint) do
     # Clean up WebSocket connection
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    stop_registered({:via, Registry, {Lasso.Registry, ws_key}})
+    stop_registered(ws_name)
 
     # Clean up circuit breaker
     cb_id = "#{resolve_instance_id(endpoint)}:ws"
@@ -109,7 +109,13 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       )
 
     instance = resolve_instance_id(endpoint)
-    manager = start_supervised!({InstanceSubscriptionManager, {chain, instance}})
+
+    manager =
+      start_supervised!(
+        {InstanceSubscriptionManager,
+         {instance, %{chain_id: chain, instances: [instance], new_heads_timeout_ms: 42_000}}}
+      )
+
     {connection, endpoint} = start_connection_with_cb(endpoint)
     on_exit(fn -> cleanup_connection(endpoint) end)
     {:ok, _, _} = TelemetrySync.await_event(collector, timeout: 2_000)
@@ -117,12 +123,16 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     Lasso.Test.Eventually.assert_eventually(fn ->
       match?(
         %{connection_state: %{status: :connected}},
-        InstanceSubscriptionManager.get_status(instance)
+        GenServer.call(manager, :get_status)
       )
     end)
 
     :ok = InstanceSubscriptionRegistry.register_consumer(instance, {:newHeads})
-    assert {:ok, :new} = InstanceSubscriptionManager.acquire(instance, {:newHeads})
+    member = {self(), {:newHeads}, nil}
+
+    assert {:ok, :new} =
+             GenServer.call(manager, {:acquire, instance, {:newHeads}, member, 0, 15_000})
+
     socket = :sys.get_state(connection).connection
     generation = :sys.get_state(connection).connection_id
     [upstream_id] = Map.keys(:sys.get_state(connection).subscription_delivery)
@@ -130,10 +140,12 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     :sys.get_state(socket)
 
     rpc =
-      Task.async(fn -> Connection.request(instance, "eth_blockNumber", [], 5_000, "held-rpc") end)
+      Task.async(fn ->
+        Connection.request(instance, instance, "eth_blockNumber", [], 5_000, "held-rpc")
+      end)
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      Connection.status(instance).pending_requests == 1
+      socket_status(instance).pending_requests == 1
     end)
 
     :ok = :sys.suspend(manager)
@@ -147,7 +159,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       })
 
       :sys.get_state(socket)
-      Connection.status(instance)
+      socket_status(instance)
     end
 
     assert Ingress.stats().messages == before + 128
@@ -162,7 +174,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     assert {:ok, "0x64"} = Lasso.RPC.Response.Success.decode_result(response)
     assert :sys.get_state(connection).connection == socket
     assert :sys.get_state(connection).connection_id == generation
-    assert Connection.status(instance).connected
+    assert socket_status(instance).connected
     TestSupport.MockWSClient.set_response_delay(socket, 0)
     :sys.get_state(socket)
     :ok = :sys.resume(manager)
@@ -187,6 +199,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       # Send request
       result =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -217,6 +230,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
           Task.async(fn ->
             result =
               Connection.request(
+                resolve_instance_id(endpoint),
                 resolve_instance_id(endpoint),
                 "eth_getBlockByNumber",
                 ["0x#{Integer.to_string(i, 16)}", false],
@@ -260,6 +274,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
             # Each request will get a unique ID from WSConnection
             Connection.request(
               resolve_instance_id(endpoint),
+              resolve_instance_id(endpoint),
               "eth_blockNumber",
               [],
               5_000
@@ -274,7 +289,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
       # Verify no crashes and connection is still healthy
       assert Process.alive?(pid)
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == true
 
       cleanup_connection(endpoint)
@@ -301,6 +316,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       # Send request that will get error response
       result =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -372,6 +388,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       result =
         Connection.request(
           resolve_instance_id(endpoint),
+          resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
           2_000
@@ -405,6 +422,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
       result =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -449,6 +467,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       result =
         Connection.request(
           resolve_instance_id(endpoint),
+          resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
           500
@@ -462,7 +481,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
       # Connection should still be healthy
       assert Process.alive?(pid)
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == true
 
       # Should be able to send new request
@@ -470,6 +489,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
       result2 =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -511,6 +531,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       task =
         Task.async(fn ->
           Connection.request(
+            resolve_instance_id(endpoint),
             resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
@@ -570,6 +591,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
         Task.async(fn ->
           Connection.request(
             resolve_instance_id(endpoint),
+            resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
             500
@@ -594,4 +616,6 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       cleanup_connection(endpoint)
     end
   end
+
+  defp socket_status(socket_id), do: GenServer.call(Connection.via_socket(socket_id), :status)
 end

@@ -260,7 +260,9 @@ defmodule Lasso.Test.CircuitBreakerHelper do
             Lasso.Providers.Catalog.lookup_instance_id(profile, chain, provider_id)
           end)
 
-        {instance_id || chain_provider, transport}
+        if instance_id,
+          do: Lasso.Core.Support.CircuitBreaker.owner({instance_id, transport}),
+          else: {chain_provider, transport}
 
       _ ->
         {chain_provider, transport}

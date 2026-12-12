@@ -173,7 +173,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
 
     cleanup_key = {"public", chain_id, provider_id, instance_id}
 
-    assert [{^cleanup_key, ^old_generation}] =
+    assert [{^cleanup_key, ^old_generation, _socket}] =
              :ets.lookup(:lasso_runtime_provider_cleanup, cleanup_key)
 
     assert Catalog.lookup_instance_id("public", chain_id, provider_id) == nil
@@ -471,8 +471,8 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     assert ConfigStore.get_provider("public", chain_id, provider_id) == {:error, :not_found}
     assert Catalog.get_instance_refs(instance_id) == [other_profile]
 
-    assert {{"public", chain_id, provider_id, instance_id}, _} =
-             Enum.find(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _} ->
+    assert {{"public", chain_id, provider_id, instance_id}, _, _} =
+             Enum.find(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _, _} ->
                key == {"public", chain_id, provider_id, instance_id}
              end)
 
@@ -486,7 +486,7 @@ defmodule Lasso.Integration.RuntimeProviderLifecycleTest do
     end)
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      Enum.all?(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _} ->
+      Enum.all?(Lasso.Fleet.Runtime.pending_cleanups(), fn {key, _, _} ->
         key != {"public", chain_id, provider_id, instance_id}
       end)
     end)

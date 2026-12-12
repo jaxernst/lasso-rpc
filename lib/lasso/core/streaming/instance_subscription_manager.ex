@@ -1,19 +1,22 @@
 defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   @moduledoc """
-  Per-instance manager for upstream WebSocket subscriptions.
+  Per-socket manager for upstream WebSocket subscriptions.
 
-  One manager per `instance_id`, living under InstanceSupervisor. Owns the upstream
-  subscription lifecycle (eth_subscribe/eth_unsubscribe), connection tracking,
-  staleness detection, and teardown grace period.
+  One manager per physical socket, living under `Lasso.Providers.SocketSupervisor`.
+  Owns the upstream subscription lifecycle (eth_subscribe/eth_unsubscribe),
+  connection tracking, staleness detection, and teardown grace period.
 
-  The pool and BlockSync acquire and release membership here.
-  InstanceSubscriptionRegistry delivers events to their registered processes.
+  The pool and BlockSync acquire and release membership here through the logical
+  instance they route to; instances on one socket share its upstream subscriptions.
+  Memberships are keyed by their instance, so one owner may hold the same subscription
+  through several instances of a socket and releasing or withdrawing one keeps the others. InstanceSubscriptionRegistry
+  delivers events to their registered processes.
 
   ## Message Flow
 
       WSConnection receives event
           │
-          └─► PubSub broadcast to "ws:subs:instance:{instance_id}"
+          └─► Ingress send to the socket's manager
                   │
                   └─► InstanceSubscriptionManager
                           │
@@ -29,7 +32,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   alias Lasso.Fleet.Runtime
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadObservation
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
@@ -39,13 +42,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   @teardown_grace_period_ms 60_000
   @stale_connection_cleanup_ms 300_000
   @new_subscription_grace_ms 30_000
-  @default_new_heads_staleness_threshold_ms 42_000
 
   @type sub_key :: {:newHeads} | {:logs, map()}
 
   defstruct [
-    :instance_id,
+    :socket_id,
     :chain_id,
+    attached: [],
     active_subscriptions: %{},
     retiring: %{},
     unconfirmed_leases: [],
@@ -59,23 +62,24 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   # Client API
 
-  @spec start_link({pos_integer(), String.t()} | {pos_integer(), String.t(), pos_integer()}) ::
-          GenServer.on_start()
-  def start_link({chain_id, instance_id})
-      when is_integer(chain_id) and chain_id > 0 and is_binary(instance_id) do
-    start_link({chain_id, instance_id, calculate_staleness_threshold(instance_id, chain_id)})
-  end
+  @doc """
+  Starts the manager of a socket's fleet row. The row's attached instances and newHeads
+  timeout are refreshed from each fleet publication.
+  """
+  @spec start_link({String.t(), map()}) :: GenServer.on_start()
+  def start_link({socket_id, %{chain_id: chain_id}} = args)
+      when is_binary(socket_id) and is_integer(chain_id) and chain_id > 0,
+      do: GenServer.start_link(__MODULE__, args, name: via_socket(socket_id))
 
-  def start_link({chain_id, instance_id, timeout} = args)
-      when is_integer(chain_id) and chain_id > 0 and is_binary(instance_id) and
-             is_integer(timeout) and timeout > 0 do
-    GenServer.start_link(__MODULE__, args, name: via(instance_id))
-  end
-
+  @doc "Names the subscription manager of the socket a published instance attaches to."
   @spec via(String.t()) :: {:via, Registry, {atom(), tuple()}}
-  def via(instance_id) when is_binary(instance_id) do
-    {:via, Registry, {Lasso.Registry, {:instance_sub_manager, instance_id}}}
-  end
+  def via(instance_id) when is_binary(instance_id),
+    do: via_socket(Catalog.ws_socket_id(instance_id))
+
+  @doc "Names a socket's subscription manager by its socket ID."
+  @spec via_socket(String.t() | nil) :: {:via, Registry, {atom(), tuple()}}
+  def via_socket(socket_id),
+    do: {:via, Registry, {Lasso.Registry, {:instance_sub_manager, socket_id}}}
 
   @spec acquire(String.t(), sub_key()) :: {:ok, :new | :existing} | {:error, term()}
   def acquire(instance, key), do: acquire(instance, key, {self(), key, nil}, 0, 15_000)
@@ -84,7 +88,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   @spec acquire(String.t(), sub_key(), tuple(), non_neg_integer(), pos_integer()) ::
           {:ok, :new | :existing} | {:error, term()}
   def acquire(instance, key, member, generation, timeout) do
-    GenServer.call(via(instance), {:acquire, key, member, generation, timeout}, timeout + 100)
+    GenServer.call(
+      via(instance),
+      {:acquire, instance, key, member, generation, timeout},
+      timeout + 100
+    )
   catch
     :exit, {:noproc, _} -> {:error, :noproc}
     :exit, {:timeout, _} -> {:error, :timeout}
@@ -92,7 +100,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   @spec release(String.t(), term(), term(), non_neg_integer()) :: :ok
   def release(instance, slot, provider \\ :all, generation \\ 0) do
-    GenServer.cast(via(instance), {:release, self(), slot, provider, generation})
+    GenServer.cast(via(instance), {:release, instance, self(), slot, provider, generation})
   end
 
   @spec get_status(String.t()) :: map()
@@ -105,37 +113,28 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   # GenServer Callbacks
 
   @impl true
-  def init({chain_id, instance_id, new_heads_staleness_threshold_ms}) do
+  def init({socket_id, socket}) do
     Process.flag(:trap_exit, true)
-    InstanceEventBus.subscribe(Lasso.Topics.ws_subs_instance(instance_id))
-    InstanceEventBus.subscribe(Lasso.Topics.ws_conn_instance(instance_id))
-    Phoenix.PubSub.subscribe(Lasso.PubSub, Lasso.Topics.instance_config_updated(instance_id))
+    InstanceEventBus.subscribe(Lasso.Topics.ws_subs_instance(socket_id))
+    InstanceEventBus.subscribe(Lasso.Topics.ws_conn_instance(socket_id))
 
     Process.send_after(self(), :cleanup_check, @cleanup_interval_ms)
 
-    InstanceEventBus.broadcast(
-      Lasso.Topics.instance_sub_manager_restarted(chain_id),
-      {:instance_sub_manager_restarted, instance_id}
-    )
-
-    {:ok,
-     %__MODULE__{
-       instance_id: instance_id,
-       chain_id: chain_id,
-       new_heads_staleness_threshold_ms: new_heads_staleness_threshold_ms
-     }}
+    state = %__MODULE__{socket_id: socket_id, chain_id: socket.chain_id}
+    {:ok, apply_row(state, SocketSupervisor.row(socket_id, socket))}
   end
 
   @impl true
   def handle_call(
-        {:acquire, key, {pool, _, attachment} = member, generation, timeout},
+        {:acquire, instance, key, {pool, slot, attachment}, generation, timeout},
         {caller, _},
         state
       ) do
     if Process.alive?(caller) and Process.alive?(pool) do
-      case handle_subscription_call(state, key, attachment, timeout) do
+      case handle_subscription_call(state, instance, key, attachment, timeout) do
         {:reply, {:ok, _} = result, state} ->
           identity = {key, state.active_subscriptions[key].upstream_id}
+          member = {pool, slot, attachment, instance}
           members = Map.put(state.members, member, {identity, generation})
           {:reply, result, %{state | members: members}}
 
@@ -147,8 +146,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  def handle_call({:await_retirement, record, detach?}, from, state) do
-    state = reap_members(state)
+  def handle_call({:await_retirement, {{_, _, _, instance}, _, _} = record, detach?}, from, state) do
+    state = state |> reap_members() |> detach_withdrawn(instance)
 
     {:noreply,
      advance_retirement(put_in(state.retirement_waiters[record], {from, detach?}), record)}
@@ -157,7 +156,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   @impl true
   def handle_call(:get_status, _from, state) do
     status = %{
-      instance_id: state.instance_id,
+      socket_id: state.socket_id,
       chain_id: state.chain_id,
       connection_state: state.connection_state,
       active_subscriptions:
@@ -178,7 +177,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:reply, status, state}
   end
 
-  defp handle_subscription_call(state, sub_key, attachment, timeout_ms) do
+  defp handle_subscription_call(state, instance, sub_key, attachment, timeout_ms) do
     case state.connection_state do
       nil ->
         {:reply, {:error, :connection_unknown}, state}
@@ -187,7 +186,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         {:reply, {:error, :not_connected}, state}
 
       %{connection_id: current_conn_id} ->
-        handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms)
+        request = {instance, sub_key, current_conn_id, attachment, timeout_ms}
+        handle_subscription_request(state, request)
     end
   end
 
@@ -201,20 +201,31 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  def handle_cast({:release, owner, slot, provider, generation}, state) do
+  def handle_cast({:release, instance, owner, slot, provider, generation}, state) do
     {released, members} =
       Enum.split_with(state.members, fn
-        {{^owner, ^slot, _}, _} when provider == :all -> true
-        {{^owner, ^slot, {_, _, ^provider, _}}, _} -> true
+        {{^owner, ^slot, _, ^instance}, _} when provider == :all -> true
+        {{^owner, ^slot, {_, _, ^provider, _}, ^instance}, _} -> true
         _ -> false
       end)
 
     {:noreply, state |> release_members(released, members, generation) |> advance_retirements()}
   end
 
+  # An instance withdrawn from this socket loses every membership, including background
+  # ones that name no attachment, so its retirement waits for their unsubscribes.
+  defp detach_withdrawn(state, instance) do
+    if Catalog.ws_socket_id(instance) == state.socket_id do
+      state
+    else
+      {released, members} = Enum.split_with(state.members, &match?({{_, _, _, ^instance}, _}, &1))
+      release_members(state, released, members, ConfigStore.route_generation())
+    end
+  end
+
   defp reap_members(state) do
     {dead, members} =
-      Enum.split_with(state.members, fn {{pid, _, _}, _} -> not Process.alive?(pid) end)
+      Enum.split_with(state.members, fn {{pid, _, _, _}, _} -> not Process.alive?(pid) end)
 
     state
     |> release_members(dead, members, ConfigStore.route_generation())
@@ -223,8 +234,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   defp release_members(state, released, live, generation) do
     Enum.reduce(released, %{state | members: Map.new(live)}, fn
-      {{_, _, attachment}, {{key, upstream_id} = identity, joined}}, acc ->
-        records = if attachment, do: Runtime.withdrawals(attachment, joined, generation), else: []
+      {{_, _, attachment, instance}, {{key, upstream_id} = identity, joined}}, acc ->
+        records = Runtime.withdrawals(attachment || instance, joined, generation)
 
         cond do
           records == [] ->
@@ -262,15 +273,15 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     Lasso.Core.Streaming.Ingress.consume(token, fn -> handle_info(message, state) end)
   end
 
-  def handle_info({:subscription_event, instance_id, upstream_id, payload, received_at}, state)
-      when instance_id == state.instance_id do
+  def handle_info({:subscription_event, socket_id, upstream_id, payload, received_at}, state)
+      when socket_id == state.socket_id do
     case Map.get(state.upstream_index, upstream_id) do
       nil ->
         orphan_count = state.orphan_event_count + 1
 
         if orphan_count == 1 or rem(orphan_count, 100) == 0 do
           Logger.debug("Orphaned subscription events",
-            instance_id: state.instance_id,
+            socket_id: state.socket_id,
             count: orphan_count
           )
         end
@@ -280,25 +291,20 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
       sub_key ->
         if semantically_live_event?(state, sub_key, payload) do
-          case InstanceSubscriptionRegistry.dispatch(
-                 state.instance_id,
-                 sub_key,
-                 {:instance_subscription_event, state.instance_id, sub_key, payload, received_at}
-               ) do
-            :ok ->
-              {:noreply, update_subscription_liveness(state, sub_key, received_at)}
-
-            {:error, refused} ->
-              for {pid, meta} <- refused do
-                send(
-                  pid,
-                  {:instance_subscription_invalidated, state.instance_id, sub_key,
-                   :ingress_refused, meta.refusal_signal}
-                )
-              end
-
-              {:noreply, update_subscription_liveness(state, sub_key, received_at)}
+          for instance <- state.attached,
+              event = {:instance_subscription_event, instance, sub_key, payload, received_at},
+              {:error, refused} <- [
+                InstanceSubscriptionRegistry.dispatch(instance, sub_key, event)
+              ],
+              {pid, meta} <- refused do
+            send(
+              pid,
+              {:instance_subscription_invalidated, instance, sub_key, :ingress_refused,
+               meta.refusal_signal}
+            )
           end
+
+          {:noreply, update_subscription_liveness(state, sub_key, received_at)}
         else
           emit_telemetry(:invalid_event, state, sub_key)
           {:noreply, state}
@@ -306,25 +312,25 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  def handle_info(:instance_config_updated, state) do
-    state =
-      state
-      |> Map.put(
-        :new_heads_staleness_threshold_ms,
-        calculate_staleness_threshold(state.instance_id, state.chain_id)
-      )
-      |> reschedule_new_heads_staleness()
+  def handle_info(:fleet_published, state) do
+    prepared = %{
+      instances: state.attached,
+      new_heads_timeout_ms: state.new_heads_staleness_threshold_ms
+    }
 
-    {:noreply, state}
+    {:noreply,
+     state
+     |> apply_row(SocketSupervisor.row(state.socket_id, prepared))
+     |> reschedule_new_heads_staleness()}
   end
 
   def handle_info({:subscription_teardown, identity, ref, result}, state) do
     case state.retiring[identity] do
-      {^ref, _, lease} when result == :ok ->
+      {^ref, _, lease, _} when result == :ok ->
         ProviderCapacity.release(lease)
         {:noreply, state |> complete_teardown(identity) |> advance_retirements()}
 
-      {^ref, _, _} ->
+      {^ref, _, _, _} ->
         Process.send_after(self(), {:retry_unsubscribe, identity, ref}, @unsubscribe_retry_ms)
         {:noreply, state}
 
@@ -335,8 +341,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   def handle_info({:retry_unsubscribe, identity, ref}, state) do
     case state.retiring[identity] do
-      {^ref, records, lease} -> {:noreply, send_unsubscribe(state, identity, records, lease)}
-      _ -> {:noreply, state}
+      {^ref, records, lease, instance} ->
+        {:noreply, send_unsubscribe(state, identity, records, lease, instance)}
+
+      _ ->
+        {:noreply, state}
     end
   end
 
@@ -368,8 +377,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   end
 
   # Connection established - track state and invalidate stale subscriptions
-  def handle_info({:ws_connected, instance_id, connection_id}, state)
-      when instance_id == state.instance_id do
+  def handle_info({:ws_connected, socket_id, connection_id}, state)
+      when socket_id == state.socket_id do
     state =
       case state.connection_state do
         %{connection_id: previous, status: :connected} when previous != connection_id ->
@@ -388,13 +397,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:noreply, %{state | connection_state: conn_state}}
   end
 
-  def handle_info({:ws_disconnected, instance_id, _error}, state)
-      when instance_id == state.instance_id do
+  def handle_info({:ws_disconnected, socket_id, _error}, state)
+      when socket_id == state.socket_id do
     handle_disconnect(state)
   end
 
-  def handle_info({:ws_closed, instance_id, _code, _error}, state)
-      when instance_id == state.instance_id do
+  def handle_info({:ws_closed, socket_id, _code, _error}, state)
+      when socket_id == state.socket_id do
     handle_disconnect(state)
   end
 
@@ -432,12 +441,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         state
 
       sub_key ->
-        InstanceSubscriptionRegistry.dispatch(
-          state.instance_id,
-          sub_key,
-          {:instance_subscription_invalidated, state.instance_id, sub_key, :ingress_refused}
-        )
-
+        invalidate(state, sub_key, :ingress_refused)
         start_teardown(state, {sub_key, upstream_id})
     end
   end
@@ -459,11 +463,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     for {sub_key, info} <- state.active_subscriptions do
       if info.staleness_timer_ref, do: Process.cancel_timer(info.staleness_timer_ref)
 
-      InstanceSubscriptionRegistry.dispatch(
-        state.instance_id,
-        sub_key,
-        {:instance_subscription_invalidated, state.instance_id, sub_key, reason}
-      )
+      invalidate(state, sub_key, reason)
     end
 
     advance_retirements(%{
@@ -480,33 +480,33 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     for {_, info} <- state.active_subscriptions,
         do: ProviderCapacity.release(info[:capacity_lease])
 
-    for {_, {_, _, lease}} <- state.retiring, do: ProviderCapacity.release(lease)
+    for {_, {_, _, lease, _}} <- state.retiring, do: ProviderCapacity.release(lease)
     for lease <- state.unconfirmed_leases, do: ProviderCapacity.release(lease)
     :ok
   end
 
-  defp handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms) do
+  defp handle_subscription_request(state, {_, sub_key, current_conn_id, _, _} = request) do
     case Map.get(state.active_subscriptions, sub_key) do
       nil ->
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, request)
 
       %{marked_for_teardown_at: nil, connection_id: ^current_conn_id} ->
         {:reply, {:ok, :existing}, state}
 
       %{marked_for_teardown_at: nil, connection_id: _stale_conn_id} = sub_info ->
         Logger.info("Detected stale subscription, recreating",
-          instance_id: state.instance_id,
+          socket_id: state.socket_id,
           sub_key: inspect(sub_key)
         )
 
         emit_telemetry(:stale_subscription_detected, state, sub_key)
         ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, sub_info.upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, request)
 
       %{connection_id: ^current_conn_id} = sub_info ->
         Logger.debug("Cancelling teardown for subscription",
-          instance_id: state.instance_id,
+          socket_id: state.socket_id,
           sub_key: inspect(sub_key)
         )
 
@@ -517,7 +517,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       %{upstream_id: upstream_id} = sub_info ->
         ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, request)
     end
   end
 
@@ -532,13 +532,16 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     %{state | active_subscriptions: new_subs, upstream_index: new_index}
   end
 
-  defp create_new_subscription(state, sub_key, connection_id, attachment, timeout_ms) do
+  defp create_new_subscription(
+         state,
+         {instance, sub_key, connection_id, attachment, timeout_ms}
+       ) do
     decision =
       with {:ok, lease} <-
              ProviderCapacity.acquire(:subscription, fn ->
-               subscription_facts(state, sub_key, attachment)
+               subscription_facts(state, instance, sub_key, attachment)
              end) do
-        subscribe_with_lease(state.instance_id, sub_key, timeout_ms, lease)
+        subscribe_with_lease(state.socket_id, instance, sub_key, timeout_ms, lease)
       end
 
     case decision do
@@ -550,6 +553,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
         sub_info = %{
           upstream_id: upstream_id,
+          instance: instance,
           capacity_lease: lease,
           connection_id: connection_id,
           created_at: now,
@@ -563,7 +567,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         new_index = Map.put(state.upstream_index, upstream_id, sub_key)
 
         Logger.info("Created upstream subscription",
-          instance_id: state.instance_id,
+          socket_id: state.socket_id,
           sub_key: inspect(sub_key),
           upstream_id: upstream_id,
           connection_id: connection_id
@@ -583,7 +587,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
       {:error, reason} ->
         Logger.debug("Failed to create upstream subscription",
-          instance_id: state.instance_id,
+          socket_id: state.socket_id,
           sub_key: inspect(sub_key),
           reason: inspect(reason)
         )
@@ -592,7 +596,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  defp subscription_facts(state, key, attachment) do
+  defp subscription_facts(state, instance, key, attachment) do
     {profile, provider} =
       case attachment do
         {profile, _, provider, _} -> {profile, provider}
@@ -600,7 +604,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       end
 
     %{
-      target: {:instance, state.instance_id, :ws},
+      target: {:instance, instance, :ws},
+      socket: state.socket_id,
       chain_id: state.chain_id,
       profile: profile,
       provider_id: provider,
@@ -608,8 +613,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     }
   end
 
-  defp subscribe_with_lease(instance, key, timeout, lease) do
-    case create_upstream_subscription(instance, key, timeout) do
+  defp subscribe_with_lease(socket, instance, key, timeout, lease) do
+    case create_upstream_subscription(socket, instance, key, timeout) do
       {:ok, id} ->
         {:ok, id, lease}
 
@@ -626,10 +631,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp create_upstream_subscription(instance_id, sub_key, timeout_ms) do
+  defp create_upstream_subscription(socket, instance, sub_key, timeout_ms) do
     params = subscription_params(sub_key)
 
-    case Connection.request(instance_id, "eth_subscribe", params, timeout_ms) do
+    case Connection.request(socket, instance, "eth_subscribe", params, timeout_ms) do
       {:ok, %Response.Success{} = response} ->
         Response.Success.decode_result(response)
 
@@ -641,7 +646,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   defp subscription_params({:newHeads}), do: ["newHeads"]
   defp subscription_params({:logs, filter}), do: ["logs", filter]
 
-  defp holds?({{pid, _, _}, {identity, _}}, identity), do: Process.alive?(pid)
+  defp holds?({{pid, _, _, _}, {identity, _}}, identity), do: Process.alive?(pid)
   defp holds?(_, _), do: false
 
   defp shared?(state, identity), do: Enum.any?(state.members, &holds?(&1, identity))
@@ -650,17 +655,17 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     Enum.reduce(Map.keys(state.retirement_waiters), state, &advance_retirement(&2, &1))
   end
 
-  defp advance_retirement(state, {attachment, generation} = record) do
+  defp advance_retirement(state, {attachment, generation, _socket} = record) do
     {from, detach?} = state.retirement_waiters[record]
 
     live? =
       detach? and
         Enum.any?(state.members, fn
-          {{_, _, ^attachment}, {_, joined}} -> joined <= generation
+          {{_, _, ^attachment, _}, {_, joined}} -> joined <= generation
           _ -> false
         end)
 
-    pending? = Enum.any?(state.retiring, fn {_, {_, records, _}} -> record in records end)
+    pending? = Enum.any?(state.retiring, fn {_, {_, records, _, _}} -> record in records end)
 
     if live? or pending? do
       state
@@ -674,29 +679,29 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   # unsubscribe, even if a re-add acquires another subscription before it finishes.
   defp start_teardown(state, {key, upstream_id} = identity, records \\ []) do
     case state.retiring[identity] do
-      {ref, existing, lease} ->
-        put_in(state.retiring[identity], {ref, Enum.uniq(existing ++ records), lease})
+      {ref, existing, lease, instance} ->
+        put_in(state.retiring[identity], {ref, Enum.uniq(existing ++ records), lease, instance})
 
       nil ->
-        lease = get_in(state.active_subscriptions, [key, :capacity_lease])
+        sub_info = Map.get(state.active_subscriptions, key, %{})
 
         state
         |> remove_subscription(key, upstream_id)
-        |> send_unsubscribe(identity, records, lease)
+        |> send_unsubscribe(identity, records, sub_info[:capacity_lease], sub_info[:instance])
     end
   end
 
-  defp send_unsubscribe(state, {_, upstream_id} = identity, records, lease) do
+  defp send_unsubscribe(state, {_, upstream_id} = identity, records, lease, instance) do
     ref = make_ref()
     manager = self()
-    instance = state.instance_id
+    socket = state.socket_id
 
     Task.start(fn ->
-      result = unsubscribe_upstream(instance, upstream_id, @unsubscribe_timeout_ms)
+      result = unsubscribe_upstream(socket, instance || socket, upstream_id)
       send(manager, {:subscription_teardown, identity, ref, result})
     end)
 
-    put_in(state.retiring[identity], {ref, records, lease})
+    put_in(state.retiring[identity], {ref, records, lease, instance})
   end
 
   defp complete_teardown(state, {key, _} = identity) do
@@ -705,8 +710,14 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     %{state | retiring: Map.delete(state.retiring, identity), members: members}
   end
 
-  defp unsubscribe_upstream(instance, upstream_id, timeout) do
-    case Connection.request(instance, "eth_unsubscribe", [upstream_id], timeout) do
+  defp unsubscribe_upstream(socket, instance, upstream_id) do
+    case Connection.request(
+           socket,
+           instance,
+           "eth_unsubscribe",
+           [upstream_id],
+           @unsubscribe_timeout_ms
+         ) do
       {:ok, %Response.Success{} = success} ->
         case Response.Success.decode_result(success) do
           {:ok, true} -> :ok
@@ -722,21 +733,30 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :telemetry.execute(
       [:lasso, :upstream_subscriptions, event],
       %{count: 1},
-      %{instance_id: state.instance_id, chain_id: state.chain_id, sub_key: inspect(sub_key)}
+      %{socket_id: state.socket_id, chain_id: state.chain_id, sub_key: inspect(sub_key)}
     )
   end
 
-  defp calculate_staleness_threshold(instance_id, chain_id) do
-    case Catalog.get_instance_refs(instance_id) do
-      [ref_profile | _] ->
-        case ConfigStore.get_chain(ref_profile, chain_id) do
-          {:ok, config} -> config.websocket.new_heads_timeout_ms
-          _ -> @default_new_heads_staleness_threshold_ms
-        end
-
-      _ ->
-        @default_new_heads_staleness_threshold_ms
+  defp invalidate(state, sub_key, reason) do
+    for instance <- state.attached do
+      InstanceSubscriptionRegistry.dispatch(
+        instance,
+        sub_key,
+        {:instance_subscription_invalidated, instance, sub_key, reason}
+      )
     end
+  end
+
+  # Newly attached instances learn the manager exists so their consumers acquire through it.
+  defp apply_row(state, %{instances: attached, new_heads_timeout_ms: timeout}) do
+    for instance <- attached -- state.attached do
+      InstanceEventBus.broadcast(
+        Lasso.Topics.instance_sub_manager_restarted(state.chain_id),
+        {:instance_sub_manager_restarted, instance}
+      )
+    end
+
+    %{state | attached: attached, new_heads_staleness_threshold_ms: timeout}
   end
 
   defp schedule_staleness_check(_state, {:logs, _filter}, _delay_ms), do: nil
@@ -797,7 +817,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   defp invalidate_stale_subscription(state, sub_key, sub_info, stale_duration_ms, threshold_ms) do
     Logger.warning("Subscription stale - no events received",
-      instance_id: state.instance_id,
+      socket_id: state.socket_id,
       sub_key: inspect(sub_key),
       stale_duration_ms: stale_duration_ms,
       threshold_ms: threshold_ms,
@@ -807,17 +827,13 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :telemetry.execute(
       [:lasso, :upstream_subscriptions, :staleness_detected],
       %{count: 1, stale_duration_ms: stale_duration_ms},
-      %{instance_id: state.instance_id, chain_id: state.chain_id, sub_key: inspect(sub_key)}
+      %{socket_id: state.socket_id, chain_id: state.chain_id, sub_key: inspect(sub_key)}
     )
 
     # Fan out Subscription.Stale to all profiles referencing this instance
     broadcast_stale_to_profiles(state, sub_key, stale_duration_ms)
 
-    InstanceSubscriptionRegistry.dispatch(
-      state.instance_id,
-      sub_key,
-      {:instance_subscription_invalidated, state.instance_id, sub_key, :subscription_stale}
-    )
+    invalidate(state, sub_key, :subscription_stale)
 
     {:noreply, start_teardown(state, {sub_key, sub_info.upstream_id})}
   end
@@ -827,7 +843,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       {:ok, %HeadObservation{}},
       HeadObservation.new_head(
         state.chain_id,
-        state.instance_id,
+        state.socket_id,
         payload,
         System.system_time(:millisecond)
       )
@@ -872,12 +888,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     do: max(@new_subscription_grace_ms, state.new_heads_staleness_threshold_ms)
 
   defp broadcast_stale_to_profiles(state, sub_key, stale_duration_ms) do
-    profiles = Catalog.get_instance_refs(state.instance_id)
-
-    for profile <- profiles do
+    for instance <- state.attached,
+        profile <- Catalog.get_instance_refs(instance) do
       provider_id =
-        Catalog.reverse_lookup_provider_id(profile, state.chain_id, state.instance_id) ||
-          state.instance_id
+        Catalog.reverse_lookup_provider_id(profile, state.chain_id, instance) || instance
 
       event = %Subscription.Stale{
         ts: System.system_time(:millisecond),

@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   @moduletag :integration
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
+  alias Lasso.Providers.{Catalog, InstanceState, SocketSupervisor}
 
   alias Lasso.RPC.{
     Channel,
@@ -378,7 +378,12 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       ])
 
     id = Catalog.lookup_instance_id("public", chain, "capable")
-    :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :disconnected}})
+
+    :ets.insert(
+      :lasso_instance_state,
+      {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(id)}, %{status: :disconnected}}
+    )
+
     params = ["0x0000000000000000000000000000000000000001", "0x1"]
 
     order = [
@@ -533,12 +538,14 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     for {provider, transport} <- [{"bad-a", :ws}, {"capable", :http}] do
       id = Catalog.lookup_instance_id("public", chain, provider)
 
+      breaker_id = CircuitBreaker.owner({id, transport})
+
       :sys.replace_state(
-        GenServer.whereis(CircuitBreaker.via_name({id, transport})),
+        GenServer.whereis(CircuitBreaker.via_name(breaker_id)),
         &%{&1 | state: :half_open}
       )
 
-      {:ok, breaker} = Snapshot.lookup({id, transport})
+      {:ok, breaker} = Snapshot.lookup(breaker_id)
       Snapshot.put(%{breaker | state: :half_open})
     end
 
@@ -581,8 +588,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     [{^key, channel}] = :ets.lookup(:transport_channel_cache, key)
 
     action = fn ->
-      CircuitBreaker.open({rejected, :ws})
-      assert CircuitBreaker.get_state({rejected, :ws}).state == :open
+      CircuitBreaker.open(CircuitBreaker.owner({rejected, :ws}))
+      assert CircuitBreaker.get_state(CircuitBreaker.owner({rejected, :ws})).state == :open
     end
 
     :ets.insert(
@@ -743,7 +750,10 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       # registry events before a late connection can replace a controlled channel.
       if :ws in provider.transports do
         assert :ok =
-                 Supervisor.terminate_child(InstanceSupervisor.via_name(id), {:ws_connection, id})
+                 Supervisor.terminate_child(
+                   SocketSupervisor.via_name(Catalog.ws_socket_id(id)),
+                   :ws_connection
+                 )
 
         assert :ok = TransportRegistry.close_channel_sync("public", chain, provider.id, :ws)
       end
@@ -753,11 +763,15 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
         {{:health_probe, id}, %{status: :healthy, http_status: :healthy, consecutive_failures: 0}}
       )
 
-      :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :connected}})
+      :ets.insert(
+        :lasso_instance_state,
+        {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(id)}, %{status: :connected}}
+      )
 
       for transport <- provider.transports do
-        CircuitBreaker.close({id, transport})
-        assert CircuitBreaker.get_state({id, transport}).state == :closed
+        breaker_id = CircuitBreaker.owner({id, transport})
+        CircuitBreaker.close(breaker_id)
+        assert CircuitBreaker.get_state(breaker_id).state == :closed
         Lasso.BlockSync.Registry.put_height(chain, id, 100_000_000, transport)
 
         channel =

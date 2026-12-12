@@ -448,7 +448,7 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   # The suspended connection still holds the send's authorization call.
   defp authorization_queued?(connection) do
     {:messages, messages} = Process.info(connection, :messages)
-    Enum.any?(messages, &match?({:"$gen_call", _, {:authorize_transport, _, _, _, _}}, &1))
+    Enum.any?(messages, &match?({:"$gen_call", _, {:authorize_transport, _, _, _, _, _}}, &1))
   end
 
   defp ws_call(tenant) do
@@ -481,8 +481,8 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
   defp connected!(tenant, fleet, tries \\ 100) do
     instance = instance(tenant, fleet)
 
-    case Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance}) do
-      [{pid, _}] when tries > 0 ->
+    case GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance)) do
+      pid when is_pid(pid) and tries > 0 ->
         if Lasso.RPC.Transport.WebSocket.Connection.status(instance).connected,
           do: pid,
           else: retry_connected(tenant, fleet, tries)

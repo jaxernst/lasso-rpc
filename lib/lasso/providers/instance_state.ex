@@ -7,6 +7,8 @@ defmodule Lasso.Providers.InstanceState do
   functions with consistent default shapes and `ArgumentError` guards.
   """
 
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.Catalog
   alias Lasso.Core.Support.CircuitBreaker.{ControlRing, Snapshot, Storage}
 
   @default_probe %{
@@ -219,7 +221,7 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp live_circuit_snapshot(instance_id, transport) do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{owner_pid: owner_pid, ready?: true} = snapshot} when is_pid(owner_pid) ->
         if Process.alive?(owner_pid), do: {:ok, snapshot}, else: :unavailable
 
@@ -336,7 +338,7 @@ defmodule Lasso.Providers.InstanceState do
   def record_rate_limit(instance_id, transport, ttl_ms, epoch)
       when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
              ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: ^epoch, owner_pid: owner}} when is_pid(owner) ->
         if Process.alive?(owner) do
           put_longer_rate_limit({:rate_limit, instance_id, transport}, %{
@@ -354,7 +356,7 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp local_circuit_epoch(instance_id, transport) do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: epoch}} -> epoch
       _missing -> nil
     end
@@ -363,7 +365,8 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp current_local_cooldown?(%{circuit_epoch: _} = cooldown, instance_id, transport),
-    do: current_cooldown?(cooldown, Snapshot.lookup({instance_id, transport}))
+    do:
+      current_cooldown?(cooldown, Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})))
 
   defp current_local_cooldown?(_unscoped, _instance_id, _transport), do: true
 
@@ -459,9 +462,17 @@ defmodule Lasso.Providers.InstanceState do
     last_event_ms: nil
   }
 
+  @doc "Reads the connection status of the physical socket a published instance attaches to."
   @spec read_ws_status(String.t()) :: map()
-  def read_ws_status(instance_id) when is_binary(instance_id) do
-    case safe_lookup({:ws_status, instance_id}) do
+  def read_ws_status(instance_id) when is_binary(instance_id),
+    do: read_socket_status(Catalog.ws_socket_id(instance_id))
+
+  @doc "Reads a physical socket's connection status by its socket ID."
+  @spec read_socket_status(String.t() | nil) :: map()
+  def read_socket_status(nil), do: @default_ws_status
+
+  def read_socket_status(socket_id) do
+    case safe_lookup({:ws_status, socket_id}) do
       [{_, data}] -> Map.merge(@default_ws_status, data)
       [] -> @default_ws_status
     end
@@ -492,13 +503,10 @@ defmodule Lasso.Providers.InstanceState do
       {:chain_identity, instance_id, :http},
       {:health_block_sync, instance_id},
       {:health_routing, instance_id},
-      {:circuit, instance_id, :http},
-      {:circuit, instance_id, :ws},
       {:rate_limit, instance_id, :http},
       {:rate_limit, instance_id, :ws},
       {:rate_limit_routing, instance_id, :http},
-      {:rate_limit_routing, instance_id, :ws},
-      {:ws_status, instance_id}
+      {:rate_limit_routing, instance_id, :ws}
     ]
 
     Enum.each(keys, fn key ->
@@ -511,18 +519,28 @@ defmodule Lasso.Providers.InstanceState do
 
     clear_scoped_routing_state(instance_id)
 
-    Enum.each([:http, :ws], fn transport ->
-      breaker_id = {instance_id, transport}
-      clear_breaker_table(Storage.snapshot_table(), breaker_id)
-      clear_breaker_table(Storage.lease_table(), breaker_id)
-      ControlRing.delete(breaker_id)
-    end)
+    clear_breaker({instance_id, :http})
+  end
 
+  @doc """
+  Deletes a retired socket's connection status and WS breaker state. Withdrawing one
+  attached instance leaves both as they were; they clear only when the socket retires.
+  """
+  @spec clear_socket(String.t()) :: :ok
+  def clear_socket(socket_id) when is_binary(socket_id) do
+    clear_row(:lasso_instance_state, {:ws_status, socket_id})
+    clear_breaker({socket_id, :ws})
+  end
+
+  defp clear_breaker(breaker_id) do
+    clear_row(Storage.snapshot_table(), breaker_id)
+    clear_row(Storage.lease_table(), breaker_id)
+    ControlRing.delete(breaker_id)
     :ok
   end
 
-  defp clear_breaker_table(table, breaker_id) do
-    :ets.delete(table, breaker_id)
+  defp clear_row(table, key) do
+    :ets.delete(table, key)
   rescue
     ArgumentError -> :ok
   end

@@ -161,7 +161,7 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
         handler_id,
         [:lasso, :upstream_subscriptions, :invalid_event],
         fn _event, _measurements, metadata, _config ->
-          send(parent, {:invalid_head, metadata.instance_id})
+          send(parent, {:invalid_head, metadata.socket_id})
         end,
         nil
       )
@@ -172,7 +172,8 @@ defmodule Lasso.RPC.HeadRealWsUpstreamTest do
     worker_before_invalid = GenServer.whereis(Worker.via(chain, minority_id))
     assert is_pid(worker_before_invalid)
     send(connected[minority], {:head, %{"number" => "0xzz", "hash" => "0xbad"}})
-    assert_receive {:invalid_head, ^minority_id}, 5_000
+    minority_socket = Lasso.Providers.Catalog.ws_socket_id(minority_id)
+    assert_receive {:invalid_head, ^minority_socket}, 5_000
     assert GenServer.whereis(Worker.via(chain, minority_id)) == worker_before_invalid
     assert Registry.get_observation(chain, minority_id, :ws) == {:error, :not_found}
 

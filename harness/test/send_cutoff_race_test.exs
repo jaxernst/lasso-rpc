@@ -309,8 +309,8 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
   defp connected!(tenant, fleet, tries \\ 100) do
     instance = instance(tenant, fleet)
 
-    case Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance}) do
-      [{pid, _}] when tries > 0 ->
+    case GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance)) do
+      pid when is_pid(pid) and tries > 0 ->
         if Lasso.RPC.Transport.WebSocket.Connection.status(instance).connected,
           do: pid,
           else: retry_connected(tenant, fleet, tries)
@@ -332,7 +332,7 @@ defmodule Lasso.Test.Harness.SendCutoffRaceTest do
   # the attempt's cutoff.
   defp authorization_deadline(connection, fleet) do
     await_message([connection], "the send never reached #{fleet.name}'s WebSocket", fn
-      {:"$gen_call", _, {:authorize_transport, _, _, deadline_us, _}} -> deadline_us
+      {:"$gen_call", _, {:authorize_transport, _, _, _, deadline_us, _}} -> deadline_us
       _ -> nil
     end)
   end

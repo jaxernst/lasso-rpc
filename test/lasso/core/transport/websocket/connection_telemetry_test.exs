@@ -34,14 +34,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
     circuit_breaker_config = %{failure_threshold: 3, recovery_timeout: 200, success_threshold: 1}
     instance_id = "#{endpoint.chain_id}:#{endpoint.id}"
 
-    {:ok, _} =
-      CircuitBreaker.start_link({{instance_id, :ws}, circuit_breaker_config})
+    start_supervised!({CircuitBreaker, {{instance_id, :ws}, circuit_breaker_config}})
 
     on_exit(fn ->
-      # Clean up WebSocket connection
       cleanup_ws_connection(endpoint)
-      # Clean up circuit breaker
-      cleanup_circuit_breaker(endpoint.chain_id, endpoint.id)
+      InstanceState.clear(instance_id)
+      InstanceState.clear_socket(instance_id)
       # Clean up application config
       Application.put_env(:lasso, :ws_client_module, original_ws_client)
       Application.delete_env(:lasso, :ws_client_opts)
@@ -50,25 +48,14 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
     %{endpoint: endpoint}
   end
 
+  # The connection is linked to the exited test process and may still be stopping.
   defp cleanup_ws_connection(endpoint) do
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
-
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}}) do
-      nil -> :ok
-      pid -> catch_exit(GenServer.stop(pid, :normal))
+    with pid when is_pid(pid) <-
+           GenServer.whereis(Connection.via_socket(resolve_instance_id(endpoint))) do
+      ref = Process.monitor(pid)
+      Process.exit(pid, :kill)
+      assert_receive {:DOWN, ^ref, :process, ^pid, _}, 5_000
     end
-  end
-
-  defp cleanup_circuit_breaker(chain_id, provider_id) do
-    instance_id = "#{chain_id}:#{provider_id}"
-    key = "#{instance_id}:ws"
-
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, {:circuit_breaker, key}}}) do
-      nil -> :ok
-      pid -> catch_exit(GenServer.stop(pid, :normal))
-    end
-
-    InstanceState.clear(instance_id)
   end
 
   defp resolve_instance_id(endpoint) do
@@ -81,8 +68,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       {:ok, pid} = Connection.start_link(endpoint)
       instance_id = resolve_instance_id(endpoint)
 
-      assert GenServer.whereis(Connection.via_instance_name(instance_id)) == pid
-      assert Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance_id}) != []
+      assert GenServer.whereis(Connection.via_socket(instance_id)) == pid
 
       assert Registry.lookup(
                Lasso.Registry,
@@ -362,6 +348,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       assert {:error, %Lasso.JSONRPC.Error{category: :invalid_params}} =
                Connection.request(
                  resolve_instance_id(endpoint),
+                 resolve_instance_id(endpoint),
                  "eth_call",
                  [self()],
                  100
@@ -385,6 +372,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       # Send a request
       Task.async(fn ->
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -417,6 +405,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       _task =
         Task.async(fn ->
           Connection.request(
+            resolve_instance_id(endpoint),
             resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
@@ -454,6 +443,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       # Send request with short timeout
       Task.async(fn ->
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
