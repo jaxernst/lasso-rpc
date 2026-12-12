@@ -156,7 +156,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     instances =
       Map.new(state.instances, fn
-        {id, %{probe_ref: ^ref} = inst} -> {id, %{inst | probe_ref: nil}}
+        {id, %{probe_ref: ^ref} = inst} -> {id, %{inst | probe_ref: nil, due_sent_monotonic: nil}}
         entry -> entry
       end)
 
@@ -193,7 +193,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
           updated
           | probe_ref: nil,
             probe_timeouts: probe_timeouts(inst, result),
-            due_sent_monotonic: if(result == :success, do: inst.due_sent_monotonic)
+            due_sent_monotonic: due_wait_from(inst, result)
         }
 
         # The breaker's own state, not the routing view: a restarted breaker reads as half-open
@@ -221,6 +221,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   defp probe_timeouts(inst, result),
     do: if(timeout?(result), do: inst.probe_timeouts + 1, else: 0)
+
+  # Only a due probe's success starts the due wait. A due send stamps both times alike, and any
+  # later send moves the last probe time past the stamp.
+  defp due_wait_from(%{due_sent_monotonic: sent, last_probe_monotonic: sent}, :success), do: sent
+  defp due_wait_from(_inst, _result), do: nil
 
   defp timeout?({:failure, %Finch.TransportError{reason: :timeout}}), do: true
   defp timeout?(_result), do: false
