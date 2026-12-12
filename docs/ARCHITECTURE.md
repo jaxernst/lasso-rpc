@@ -248,7 +248,9 @@ so publication depends on local worker startup.
   restarts within its instance instead of counting them against every socket
 - Readiness checks an instance's actual transport owners. A publication clears the
   routing state of each instance it activates before commit exposes it, so a returning
-  endpoint starts clean whatever happened to its earlier withdrawal
+  endpoint starts clean whatever happened to its earlier withdrawal. When a withdrawal's
+  retirement finishes, the Publisher deletes those rows unless the committed fleet
+  publishes the instance again
 
 **Lasso.Providers.SocketSupervisor**
 

@@ -410,10 +410,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
         headers = Map.get(instance, :headers, [{"content-type", "application/json"}])
 
         observation = ChainIdentity.capture(instance_id, snapshot)
+        epoch = breaker_epoch(instance_id)
 
         task =
           Task.Supervisor.async_nolink(Lasso.TaskSupervisor, fn ->
-            do_http_probe(instance_id, url, chain_id, headers, observation)
+            do_http_probe(instance_id, url, chain_id, headers, {observation, epoch})
           end)
 
         mark_probe_attempt(state, instance_id, %{inst | probe_ref: task.ref}, now)
@@ -436,7 +437,16 @@ defmodule Lasso.Providers.ProbeCoordinator do
     %{state | instances: Map.put(state.instances, instance_id, updated_inst)}
   end
 
-  defp do_http_probe(instance_id, url, chain_id, headers, observation) do
+  # A probe's cooldown belongs to the breaker lifetime it was sent under, so an answer that
+  # outlives a withdrawal cannot hold out the instance's next activation.
+  defp breaker_epoch(instance_id) do
+    case Snapshot.lookup({instance_id, :http}) do
+      {:ok, %{epoch: epoch}} -> epoch
+      :missing -> nil
+    end
+  end
+
+  defp do_http_probe(instance_id, url, chain_id, headers, origin) do
     body =
       Jason.encode!(%{"jsonrpc" => "2.0", "method" => "eth_chainId", "params" => [], "id" => 1})
 
@@ -455,7 +465,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
                 _ -> nil
               end
           ],
-          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, observation)
+          &handle_probe_response_with_cooldown(&1, instance_id, chain_id, origin)
         )
       end)
 
@@ -468,12 +478,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
     end
   end
 
-  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, observation) do
+  defp handle_probe_response_with_cooldown(response, instance_id, chain_id, {observation, epoch}) do
     result = handle_http_probe_response(response, instance_id, chain_id, observation)
 
     case {result, response} do
-      {{^instance_id, {:rate_limited, _}}, {:ok, payload}} ->
-        InstanceState.record_rate_limit(instance_id, :http, probe_cooldown_ms(payload))
+      {{^instance_id, {:rate_limited, _}}, {:ok, payload}} when is_integer(epoch) ->
+        InstanceState.record_rate_limit(instance_id, :http, probe_cooldown_ms(payload), epoch)
 
       _ ->
         :ok

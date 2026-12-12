@@ -502,6 +502,18 @@ defmodule Lasso.SharedWebSocketTest do
     assert :ok = Source.push({source, 2, []})
   end
 
+  test "a withdrawn instance's verdicts are deleted once its retirement finishes",
+       %{source: source} do
+    [a] = fixtures(["retired"])
+    node = profile("retired", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    assert :ok = Source.push({source, 2, []})
+    assert ChainIdentity.check(id, :http) == :ok
+  end
+
   test "an endpoint re-added after its publisher exited mid-withdrawal starts with clean verdicts",
        %{source: source} do
     [a] = fixtures(["interrupted"])
@@ -606,9 +618,11 @@ defmodule Lasso.SharedWebSocketTest do
     assert ChainIdentity.check(id, :http) == :ok
     assert %{status: 200, body: %{"result" => "0xb"}} = http(leaves.slug, "eth_gasPrice")
 
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
     Fleet.release(a, :unsubscribe, {:answer, true})
     assert :ok = Task.await(withdrawal, 10_000)
     assert :ok = Task.await(republish, 10_000)
+    assert ChainIdentity.check(id, :http) == {:error, :chain_identity_rejected}
 
     Rpc.close!(wire)
     assert :ok = Source.push({source, 4, []})
