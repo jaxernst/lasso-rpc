@@ -491,7 +491,7 @@ defmodule Lasso.Providers.InstanceState do
   @doc """
   Deletes an instance's health, identity and rate-limit rows.
 
-  Called when the instance's withdrawal completes. Without this,
+  Called before a publication activates the instance. Without this,
   deterministic-instance-id rebinding on re-activation would resurrect stale
   verdicts: a previously `:unhealthy` instance would start life unhealthy on the
   next activation, before any probe has run. Breaker rows belong to the breaker's

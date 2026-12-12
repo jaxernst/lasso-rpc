@@ -8,7 +8,7 @@ defmodule Lasso.SharedWebSocketTest do
   alias Lasso.Core.Streaming.{Ingress, InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
-  alias Lasso.Fleet.{Runtime, Source, Tables}
+  alias Lasso.Fleet.{Source, Tables}
   alias Lasso.Observability.Prometheus
   alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
@@ -502,7 +502,7 @@ defmodule Lasso.SharedWebSocketTest do
     assert :ok = Source.push({source, 2, []})
   end
 
-  test "a withdrawal whose publisher exits after commit still clears the instance's verdicts",
+  test "an endpoint re-added after its publisher exited mid-withdrawal starts with clean verdicts",
        %{source: source} do
     [a] = fixtures(["interrupted"])
     node = profile("interrupted", :system, [provider("node", a.url, a)])
@@ -534,15 +534,83 @@ defmodule Lasso.SharedWebSocketTest do
 
     Eventually.assert_eventually(fn ->
       successor = Process.whereis(Catalog.Owner)
-      is_pid(successor) and successor != publisher and Runtime.pending_cleanups() == []
+      is_pid(successor) and successor != publisher
     end)
 
-    assert ChainIdentity.check(id, :http) == :ok
     assert :ok = Source.push({source, 3, [node]})
     assert Catalog.lookup_instance_id(node.profile_id, @chain, "node") == id
     assert ChainIdentity.check(id, :http) == :ok
     assert %{status: 200, body: %{"result" => "0x3e8"}} = http(node.slug, "eth_blockNumber")
 
+    assert :ok = Source.push({source, 4, []})
+  end
+
+  test "an endpoint republished while its withdrawal awaits an unsubscribe serves with clean verdicts",
+       %{source: source} do
+    [a, b, backup] = fixtures(["pending-a", "pending-b", "pending-backup"])
+
+    for fleet <- [a, b, backup] do
+      Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(102)})
+
+      Fleet.script(
+        fleet,
+        "eth_getBlockByNumber",
+        [],
+        {:respond,
+         fn %{"params" => [number | _]} ->
+           height = if number == "latest", do: 102, else: decode_hex(number)
+           {:answer, header(height)}
+         end}
+      )
+    end
+
+    Fleet.script(b, "eth_gasPrice", [], {:answer, "0xb"})
+    stays = profile("pending-stays", :system, [provider("node", a.url, a)])
+    spare = provider("backup", backup.url, backup, priority: 2)
+    leaves = profile("pending-leaves", :system, [provider("node", b.url, a), spare])
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+
+    id = Catalog.lookup_instance_id(leaves.profile_id, @chain, "node")
+    await_connected(id)
+    wire = subscribe!(leaves.slug)
+    upstream = await_subscribe(a)
+    Fleet.notify(upstream, header(100))
+    assert_head!(wire, 100)
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    InstanceState.record_rate_limit(id, :http, 60_000)
+
+    Fleet.script(a, "eth_unsubscribe", [], {:hold, :unsubscribe})
+    withdrawn = profile(leaves.slug, :system, [spare])
+    withdrawal = Task.async(fn -> Source.push({source, 2, [stays, withdrawn]}) end)
+
+    backup_pid = backup.pid
+
+    assert_receive {:fleet, ^backup_pid,
+                    %{transport: :ws, request: %{"method" => "eth_subscribe"}} = replacement},
+                   10_000
+
+    assert_head!(wire, 101)
+    assert_head!(wire, 102)
+    Fleet.notify(replacement, header(103))
+    assert_head!(wire, 103)
+
+    assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
+    republish = Task.async(fn -> Source.push({source, 3, [stays, leaves]}) end)
+
+    Eventually.assert_eventually(fn ->
+      Catalog.lookup_instance_id(leaves.profile_id, @chain, "node") == id
+    end)
+
+    assert Task.yield(withdrawal, 0) == nil
+    assert ChainIdentity.check(id, :http) == :ok
+    assert %{status: 200, body: %{"result" => "0xb"}} = http(leaves.slug, "eth_gasPrice")
+
+    Fleet.release(a, :unsubscribe, {:answer, true})
+    assert :ok = Task.await(withdrawal, 10_000)
+    assert :ok = Task.await(republish, 10_000)
+
+    Rpc.close!(wire)
     assert :ok = Source.push({source, 4, []})
   end
 

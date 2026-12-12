@@ -23,9 +23,22 @@ defmodule Lasso.Fleet.Reconciler do
   Starts the fleet's missing transport owners and returns those to stop: an
   `InstanceSupervisor` for each instance with an HTTP URL and a `SocketSupervisor`
   for each physical socket.
+
+  Instances the committed fleet does not publish start from clean routing state, so a
+  returning endpoint never inherits verdicts from an earlier lifecycle.
   """
   @spec prepare(Lasso.Fleet.t()) :: {:ok, running(), running()} | {:error, term()}
   def prepare(fleet) do
+    committed =
+      case Catalog.snapshot() do
+        %{fleet: committed} -> committed.rows
+        _unpublished -> %{}
+      end
+
+    for {{:instance, id} = key, _instance} <- fleet.rows,
+        not Map.has_key?(committed, key),
+        do: InstanceState.clear(id)
+
     desired =
       for {{:instance, id}, instance} <- fleet.rows,
           owner <- owners(id, instance),

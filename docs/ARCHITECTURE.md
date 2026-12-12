@@ -246,9 +246,9 @@ so publication depends on local worker startup.
 - Started under `InstanceDynamicSupervisor`, which keeps the default restart
   intensity and also holds every socket. The wrapper keeps a crashing breaker's
   restarts within its instance instead of counting them against every socket
-- Readiness checks an instance's actual transport owners. An unpublished instance's
-  routing state clears when a pending withdrawal of it completes, so the cleanup
-  survives a Publisher exit between commit and retirement
+- Readiness checks an instance's actual transport owners. A publication clears the
+  routing state of each instance it activates before commit exposes it, so a returning
+  endpoint starts clean whatever happened to its earlier withdrawal
 
 **Lasso.Providers.SocketSupervisor**
 
