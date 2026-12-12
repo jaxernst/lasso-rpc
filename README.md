@@ -133,7 +133,8 @@ Without Docker on Linux, download the standalone archive for x86_64 or aarch64
 from the
 [v0.14.0 release](https://github.com/jaxernst/lasso-rpc/releases/tag/v0.14.0). It
 runs without Erlang, Docker or environment variables and serves the bundled
-profiles on port 4000:
+profiles on port 4000. To route through your own providers, see
+[Configuration](#configuration):
 
 ```bash
 gh release download v0.14.0 --repo jaxernst/lasso-rpc --pattern 'lasso-*-linux-x86_64.tar.gz'
@@ -237,8 +238,9 @@ custom providers, upgrades, and rollback.
 
 Profiles are YAML files. In Docker, follow the
 [host-mounted profile setup](docs/DEPLOYMENT.md#custom-profiles-and-credentials);
-in a source checkout, edit `config/profiles/`. Keep a valid `public.yml` and match
-each additional filename to its `slug`.
+with a standalone archive, point `LASSO_PROFILES_DIR` at a directory you own, as
+shown below; in a source checkout, edit `config/profiles/`. Keep a valid
+`public.yml` and match each additional filename to its `slug`.
 
 Save this as `my-app.yml` in your profiles directory:
 
@@ -276,11 +278,28 @@ Recreate the container after adding a profile:
 docker compose up -d --force-recreate --wait
 ```
 
+With a standalone archive, keep profiles outside the unpacked `lasso/`
+directory so an upgrade doesn't replace them. Copy the bundled profiles once,
+save `my-app.yml` next to them, then check the files and start the node on that
+directory:
+
+```bash
+mkdir -p ~/lasso-profiles
+cp lasso/config/profiles/*.yml ~/lasso-profiles/
+export LASSO_PROFILES_DIR="$HOME/lasso-profiles"
+lasso/bin/lasso check-config
+lasso/bin/lasso start
+```
+
+Restart the node after later edits; `reload` needs the Erlang distribution that
+a standalone node leaves off.
+
 Then use `http://localhost:4000/rpc/profile/my-app/ethereum` or
-`ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. Later YAML edits apply
-with a [configuration reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials);
-a failed reload keeps the active configuration. Environment or mount changes
-need a container recreate.
+`ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. In Docker, later YAML
+edits apply with a
+[configuration reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials); a
+failed reload keeps the active configuration. Environment or mount changes need
+a container recreate.
 
 Profiles separate routing configuration; they are not access controls. Profile
 `rps_limit` applies to the dashboard tester, not incoming RPC traffic.

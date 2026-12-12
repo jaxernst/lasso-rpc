@@ -13,6 +13,7 @@ defmodule LassoWeb.StrategyAliasContractTest do
     "lib/lasso_web/components/simulator_controls.ex" => "dashboard buttons send canonical names",
     "lib/lasso_web/dashboard/endpoint_helpers.ex" => "dashboard labels",
     "scripts/trial/README.md" => "trial kit candidate table",
+    "scripts/trial/qualify/fresh-reads.json" => "qualification spec names the canonical route",
     "scripts/trial/runner.mjs" => "trial kit sends the canonical route"
   }
 

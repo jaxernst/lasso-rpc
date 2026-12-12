@@ -36,7 +36,11 @@ This runs the default set (S1, S2, S2m, S3, S4, S5, S6, S9b, S9s, S9m) three tim
 REPEATS=1 DURATION=60 CANDIDATES=direct,lasso,lasso-fastest scripts/trial/run.sh S2,S4,B1
 ```
 
-At a release tag, `run.sh` exits 0 only when that release meets every expected outcome for the scenarios it ran.
+A run like this is exploratory: it measures, and its verdict says so. To qualify a claim about a release, run a qualification spec (see [Verdicts and qualification](#verdicts-and-qualification)):
+
+```sh
+QUALIFY=fresh-reads scripts/trial/run.sh
+```
 
 To run one scenario by hand: `node scripts/trial/runner.mjs <scenario> [candidates] [duration_s]`, then `node scripts/trial/analyze.mjs [results dir]`.
 
@@ -112,6 +116,7 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | S10 | 13 chains, 3 upstreams each at 20, 60, 120 ms | none for 10 minutes |
 | S11 | 20, 60, 120 ms; at 60 s up1 starts taking 2 s per answer | reads |
 | S12 | up1 20 ms but holds every tenth read it receives and never answers it; up2 60 ms; up3 120 ms | reads |
+| C1 | every upstream leaves the first log out of each `eth_getLogs` answer | log reads; a negative control |
 | P1 | up1 refuses balance reads; up2 60 ms, up3 120 ms | balance reads pinned to up1 with failover, through the embedded request API |
 | L1 | up1 20 ms and up2 60 ms keep state for the last 128 blocks and answer older state reads with `missing trie node`; up3 120 ms keeps all state | reads, with 30% of balance and call reads at the block 1,000 below the head |
 | L2 | up1 20 ms answers every `eth_getBalance` at `latest` with `-32000 upstream could not serve this request`; up2 60 ms; up3 120 ms | reads |
@@ -119,11 +124,12 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | L1d | as L1, with the first two providers declaring a 128-block state limit | same as L1 |
 | D1 | up1 is the sole configured provider and declares a 10-block log span limit | 100-block log reads |
 | D2 | only up1 reachable, declaring receipt reads unsupported | receipt reads |
+| D2a | 20, 60, 120 ms, all three declaring receipt reads unsupported | receipt reads |
 | D3 | 20, 60, 120 ms | batches of two balance reads with body metadata requested |
 | B1 | see below | wide `eth_getLogs` backfill |
 | R | real endpoints from `UPSTREAMS` | reads |
 
-L1 through L3, L1d and D1 through D3 are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
+C1, L1 through L3, L1d, D1 through D3 and D2a are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
 
 In S5, each Lasso candidate starts with one state read pinned to up2 before the timed workload. This gives up2 a latency sample while up1 is still unmeasured for state reads. The timed reads use the candidate's usual strategy, so discovering up1 doesn't depend on the first read picking it by chance.
 
@@ -147,7 +153,9 @@ Sends are real EIP-1559 transfers: 0 value to a fixed address, signed with a fix
 
 ### Success
 
-A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a receipt is not null, `eth_getLogs` returns exactly one log for every tenth block in the range, each from the requested address, with no duplicates, gaps or blocks outside the range, `eth_chainId` names the scenario's chain, and a send returns the transaction's hash. A result that fails a check counts as a failure, listed as `invalid result` in the errors. `client.jsonl` keeps both: `rpc_ok` for any result, `ok` for a checked one. Success rates, latencies and repeat spreads use `ok`.
+A request succeeds when a JSON-RPC result arrives and passes the kit's result checks (the fixture): a receipt is not null, `eth_getLogs` returns exactly one log for every tenth block in the range, each from the requested address, with no duplicates, gaps or blocks outside the range, `eth_chainId` names the scenario's chain, and a send returns the transaction's hash. A result that fails a check counts as a failure, listed as `invalid result` in the errors. `client.jsonl` keeps both: `rpc_ok` for any result, `ok` for a checked one. Success rates, latencies and repeat spreads use `ok`.
+
+The tables also keep three outcomes apart for each candidate: answered (any HTTP response), JSON-RPC results (`rpc_ok`, right or wrong), and checked results that were wrong, by problem. A wrong answer is an RPC success and a fixture failure at once, and the kit reports it as both.
 
 ## Expected outcomes
 
@@ -158,7 +166,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `refused_sends_after_30s` | upstream JSON-RPC errors and HTTP 429 responses per tagged read after the first 30 s, including refusals on requests that ultimately succeed |
 | `up1_send_share_after_30s` | fraction of tagged upstream sends after the first 30 s that went to up1 |
 | `p95_after_30s` | p95 latency in ms for successful reads after the first 30 s |
-| `declared_refusal_sends` | count of tagged sends to up1 or up2 for an older-than-128-block state read in L1d, or to up1 for an over-span log read in D1 or receipt read in D2. In D1 each such send represents one mock quota token |
+| `declared_refusal_sends` | count of tagged sends to up1 or up2 for an older-than-128-block state read in L1d, to up1 for an over-span log read in D1 or receipt read in D2, or to any upstream for a receipt read in D2a. In D1 each such send represents one mock quota token |
 | `batch_route_evidence` | share of scheduled batch entries that returned their own executed channel in `lasso_meta` |
 | `success_after_30s` | share of reads that succeed after the first 30 s |
 | `success_after_switch_60s` | share of reads that succeed starting 60 s after the fault switch |
@@ -168,7 +176,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `sends_delivered` | share of client sends that returned the transaction hash |
 | `switched_share_last_120s` | share of upstream calls for tagged reads sent in the run's last 120 s that went to the upstreams the switch changed |
 
-`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and pass or fail. A bar passes only when every repeat meets it, so a missing or failed repeat fails it. A scenario or candidate with no entry is not checked. A bar with `against` subtracts the named candidate’s metric from the checked candidate’s metric within each repeat. Differences between shares are shown in percentage points. Use `metric` to give a second bar on the same metric its own key. A missing reference fails a paired bar. `analyze.mjs` exits 2 when a bar fails, and `run.sh` then exits nonzero.
+`analyze.mjs` checks each bar against every repeat and writes an Expected outcomes section into `tables.md` and `results.json`: the bar, the range measured across repeats, and passed, failed or incomplete. A bar fails when any repeat misses it, passes when every repeat meets it, and is otherwise incomplete: a repeat was missing or failed, or the metric was not measured. A scenario or candidate with no entry is not checked; in an exploratory run the verdict lists the bars that were skipped because their candidate did not run. A bar with `against` subtracts the named candidate’s metric from the checked candidate’s metric within each repeat. Differences between shares are shown in percentage points. Use `metric` to give a second bar on the same metric its own key. A missing reference leaves a paired bar incomplete. In an exploratory run `analyze.mjs` exits 2 when a bar fails, and `run.sh` then exits nonzero.
 
 The current bars:
 
@@ -194,11 +202,56 @@ The current bars:
 | L1d | `lasso-unlearned` | zero sends to either provider on state reads older than its declared 128-block limit |
 | D1 | `lasso-learned` | zero sends to the declared span-capped provider on over-span reads |
 | D2 | `lasso-learned` | zero sends to the provider declaring the requested method unsupported |
+| D2a | `lasso-learned` | zero upstream sends when every provider declares the requested method unsupported |
 | D3 | `lasso-learned` | each batch entry has route evidence |
 
 The paired L2 and S3 runs measure the false-error and 429 cases without a learning threshold. Neither case showed a repeatable learning gain.
 
 A bar stays in the file while it fails. The failure is the result.
+
+## Verdicts and qualification
+
+Every result starts with a verdict. It is built from checks: one per bar, candidate and repeat (`bar.<key>`, the bar's key in `expected.json`), and one result check per candidate and repeat (`fixture.correct`: every answer the fixture could check was right). A check is passed, failed or incomplete, and incomplete when it could not be evaluated: the run is missing or failed, the metric was not measured, or the fixture had nothing to check.
+
+A run counts as evidence only when its client log holds every request the runner recorded sending (`requests` in `meta.json`). A shorter log, or no recorded count, makes every check on that run incomplete rather than judging the records that survived. A missing `upstream.jsonl` makes upstream call counts and every metric derived from them unknown, not zero, so checks that need them are incomplete. A present log must also account for the tagged requests: when a tagged request that got a result has no upstream call in the log, or a call made for a tagged request has no outcome, the routing metrics (calls per request, hung and refused upstreams, shares and switches) are unknown too, while the counts of observed calls still show. `results.json` states all three under `evidence` for each candidate (`client_log`, `upstream_log`, `upstream_trace`). Trace completeness is inferred from client tags. An upstream call lost for a read that failed, or for a secondary attempt, is not yet detected. `verdict.mjs` defines checks and verdicts.
+
+Without a spec the verdict is **exploratory**. The tables are measurements, and the checks are reported without qualifying anything.
+
+A qualification spec in `qualify/` declares what a claim needs:
+
+```json
+{
+  "description": "what the claim says",
+  "required": [
+    { "scenario": "S4", "candidates": ["lasso-fastest", "lasso-bf"], "arms": ["direct"], "repeats": 3, "checks": ["bar.stale_rate", "fixture.correct"] }
+  ]
+}
+```
+
+Every candidate must carry every listed check on each of `repeats` repeats. An arm is a comparison candidate: each of its repeats needs at least one check that could be evaluated, and its own results do not decide the verdict. The verdict is:
+
+- **failed** when any required check failed;
+- **incomplete** when a required check, candidate, arm or repeat has no evaluated check, or when no required check could be evaluated at all. The Missing evidence table names each gap;
+- **passed** otherwise.
+
+`QUALIFY=<name>` (a spec in `qualify/`, or a path) makes `run.sh` run the spec's scenarios, candidates, arms and repeats unless the command line, `CANDIDATES` or `REPEATS` says otherwise, and records the spec in `plan.json`. Leaving out a required candidate or repeat this way gives an incomplete verdict, never a pass. `QUALIFY=<name> node analyze.mjs <results dir>` judges finished results against another spec. With a spec, `analyze.mjs` exits 0 when passed, 2 when failed and 3 when incomplete, and `run.sh` exits nonzero unless the verdict passed.
+
+| spec | claim |
+|---|---|
+| `fresh-reads` | S4: `lasso-fastest` and `lasso-bf` keep stale reads at or under 2% with every checked answer right, in each of three repeats, with `direct` as the comparison arm |
+| `omitted-log-control` | C1, a negative control: the fixture reports the omitted log on `direct` and `lasso` |
+
+### Controls
+
+A control scenario (`control` in `scenarios.json`) makes every upstream wrong on purpose. Its candidates get `control.fixture_caught` in place of `fixture.correct`, which passes when the fixture reports wrong results. Control rows and run headings say "intentional bad control". A passing control shows the result check works; a failing one means the kit missed the fault. Neither says anything about the candidate.
+
+### Run identity
+
+`results.json` records, for every run, the kit's git commit and any local changes under `scripts/trial`, the Lasso version (and the archive and its checksum when `run.sh` downloaded it), Node.js and the platform, the full scenario definition, the seed, request rate, duration, jitter, client timeout, block time and pattern, and the environment settings that change behavior. The verdict lists every check with its measured value, bar and result. The Verdict section of `tables.md` summarizes the same.
+
+### Upstream calls
+
+Each candidate reports upstream calls three ways: client-triggered (calls carrying a client request's tag, exact, sends included, and unknown when the trace is incomplete), untagged during the run (monitoring, health checks and the untagged client methods a candidate forwards), and every call the mocks observed from startup to shutdown, by upstream and by method. Answered requests, JSON-RPC results and result checks also count every client request, sends included; the read tables still describe reads only.
 
 ## Repeats
 
@@ -223,9 +276,10 @@ The scenarios are built so the differences they show are larger than these bound
 | `ENDPOINT_URL` | your endpoint's URL. Needed for `endpoint`; when it is set, `run.sh` adds `endpoint` to the default candidates. |
 | `ENDPOINT_CMD` | optional command that starts your endpoint for each run. |
 | `ENDPOINT_WAIT_S` | how long to wait for a started proxy, your endpoint or the first `UPSTREAMS` URL to answer (default 120). |
-| `CANDIDATES` | comma-separated candidates for `run.sh` (default `direct,race2,lasso,lasso-fastest,lasso-bf`). |
+| `QUALIFY` | a qualification spec in `qualify/` or a path. Sets the default scenarios, candidates and repeats, and gives the run a qualification verdict. |
+| `CANDIDATES` | comma-separated candidates for `run.sh` (default `direct,race2,lasso,lasso-fastest,lasso-bf`, or the spec's candidates and arms). |
 | `TRIAL_LEARNING_OFF` | set to `1` to run `lasso-learned` with all four learned effects off and keep its bars active. |
-| `REPEATS`, `DURATION` | `run.sh` repeats (default 3) and seconds per scenario (default 180). |
+| `REPEATS`, `DURATION` | `run.sh` repeats (default 3, or the spec's) and seconds per scenario (default 180). |
 | `OUT` | `run.sh` results directory (default `scripts/trial/results/<UTC time>`). It must not exist yet; `run.sh` refuses an existing one. |
 | `PORT_BASE` | first port the kit uses (default 43000). It uses 60 ports per candidate, 360 in all. |
 | `RUN_ID`, `RESULTS_DIR` | `runner.mjs` run name (default: the scenario and the UTC time) and parent directory (default `scripts/trial/results/runs`). The runner refuses a run directory that already exists. |
@@ -243,7 +297,7 @@ curl -X POST localhost:43229/config/up1 -d '{"hang": true}'
 curl -X POST localhost:43229/config/up1 -d '{"hang": false, "behind": 5, "rate_429": 0.3}'
 ```
 
-Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth tagged read), `read_error_share` (fraction of tagged reads answered with a retryable JSON-RPC error), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
+Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth tagged read), `omit_log` (leave the first log out of each `eth_getLogs` answer), `read_error_share` (fraction of tagged reads answered with a retryable JSON-RPC error), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
 
 ## Real endpoints
 
@@ -254,12 +308,14 @@ UPSTREAMS=https://rpc-a.example,https://rpc-b.example,https://rpc-c.example CHAI
 
 `direct` uses the first URL and `race2` the first two. The workload takes its head from polling the first URL once a second, and its receipt reads use transactions mined at least 3 blocks below that head, refreshed every 15 s. Without mocks the tables report success, errors and latency only. Upstream calls, stale reads and backwards answers need the mock logs and clock, so they show as n/a and stay out of repeat checks. To try this mode without public endpoints, start `node scripts/trial/mock.mjs <config.json>` yourself and pass its URLs as `UPSTREAMS` with `CHAIN_ID=137`. Each candidate sends 900 requests in 3 minutes (`race2` sends that to two endpoints), so mind rate limits.
 
-The URLs are written into the configuration files under `results/`. If they contain keys, remove those files before sharing results. The runner prints the same warning.
+The URLs are written into the configuration files under `results/<run>/`. If they contain keys, remove those files before sharing anything but `results.json` and `tables.md`. The runner prints the same warning.
 
 ## Output
 
 Before a run starts, the kit checks that every port the candidate will use is free, including ports meant to stay closed, and that the mock answering its control port is the one it just started. A busy port fails the run.
 
+
+`results.json` and `tables.md` are the outputs to share. `analyze.mjs` passes every string in them through one sanitizer: it replaces the values of `UPSTREAMS`, `ENDPOINT_URL` and `ENDPOINT_CMD`, any URL, or dotted host or IP with a port and no scheme (such as `rpc.example:8545`), whose host is not 127.0.0.1, localhost or ::1, and any absolute local path with a placeholder, and strips user names and passwords from loopback URLs. A failed run's error appears as its first line only, without the executable or file it names. The per-run directories keep the generated configuration, logs and full errors as they were.
 
 A downloaded archive and its unpacked release are in `release/` in the results directory. `results/<run>/<candidate>/` holds `client.jsonl` (one line per client request), `upstream.jsonl` (a `call` line when each upstream request arrives and an `outcome` line, `ok`, `error`, `429` or `hang`, when it is settled; a call with no outcome line counts as `unanswered`), `meta.json`, `proxy.log`, `mock.log`, and `resources.json` for idle scenarios. `analyze.mjs` reads `.jsonl.gz` files too.
 
