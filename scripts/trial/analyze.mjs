@@ -618,10 +618,18 @@ function shareableUrl(raw) {
     return "<endpoint not recorded>";
   }
 }
+// A dotted host or IP with a port and no scheme, as in "dial tcp rpc.example:8545", with any
+// credentials before it and path or query after it. It gets the same loopback rule as a URL.
+// Single-label names are left alone so mock keys such as "up2:429" survive.
+const HOST_PORT = /(?<![\w.:\/@%~+-])(?:[\w.%~+-]+(?::[^\s"'`<>|@\/]*)?@)?(?:\[[0-9a-f:.]+\]|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*|\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}(?![\w.])[^\s"'`<>|]*/gi;
 function shareable(text) {
   let out = text;
   for (const v of configured) out = out.split(v).join("<not recorded>");
   return out.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>|]+/gi, shareableUrl)
+    .replace(HOST_PORT, (token) => {
+      const kept = shareableUrl(`http://${token}`);
+      return kept.startsWith("<") ? kept : token.includes("@") ? kept.slice("http://".length) : token;
+    })
     .replace(/(^|[\s"'(=:,[])(?:~(?=\/))?(\/[\w.@+-]+)+\/?/g, "$1<path>");
 }
 const shareableValue = (v) => (typeof v === "string" ? shareable(v)
