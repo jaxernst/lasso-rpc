@@ -88,8 +88,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
       http_state: :closed,
       ws_state: :closed,
       ws_connected: false,
-      consecutive_failures: 0,
-      consecutive_successes: 0,
       has_http: false,
       has_ws: false
     })
@@ -158,7 +156,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
         region_data,
         provider_connection,
         cluster_circuits,
-        cluster_health_counters,
         provider_id,
         available_node_ids
       )
@@ -277,7 +274,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
          _region_data,
          provider_connection,
          cluster_circuits,
-         _cluster_health_counters,
          provider_id,
          available_node_ids
        ) do
@@ -300,8 +296,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
         http_state: Map.get(conn, :http_circuit_state, :closed),
         ws_state: Map.get(conn, :ws_circuit_state, :closed),
         ws_connected: Map.get(conn, :ws_connected, false),
-        consecutive_failures: Map.get(conn, :consecutive_failures, 0),
-        consecutive_successes: Map.get(conn, :consecutive_successes, 0),
         has_http: has_http,
         has_ws: has_ws
       }
@@ -329,13 +323,11 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
          _region_data,
          provider_connection,
          cluster_circuits,
-         cluster_health_counters,
          provider_id,
          _available_node_ids
        ) do
     conn = provider_connection || %{}
     live_circuit = Map.get(cluster_circuits, {provider_id, selected_region}, %{})
-    health_counters = Map.get(cluster_health_counters, {provider_id, selected_region}, %{})
 
     # For per-region view, only use cluster data for that region
     # Default to :closed (healthy) when no data exists - don't fall back to local node state
@@ -344,8 +336,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
       http_state: live_circuit[:http] || :closed,
       ws_state: live_circuit[:ws] || :closed,
       ws_connected: live_circuit[:ws_connected] || false,
-      consecutive_failures: health_counters[:consecutive_failures] || 0,
-      consecutive_successes: health_counters[:consecutive_successes] || 0,
       has_http: Map.get(conn, :url) != nil,
       has_ws: Map.get(conn, :ws_url) != nil
     }
@@ -607,8 +597,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
         {circuit.ws_state, nil}
       end
 
-    failures = Map.get(circuit, :consecutive_failures, 0)
-    successes = Map.get(circuit, :consecutive_successes, 0)
     region_count = Map.get(circuit, :region_count, 1)
 
     assigns =
@@ -617,11 +605,7 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
       |> assign(:ws_state, ws_state)
       |> assign(:http_counts, http_counts)
       |> assign(:ws_counts, ws_counts)
-      |> assign(:is_aggregate, is_aggregate)
       |> assign(:region_count, region_count)
-      |> assign(:failures, failures)
-      |> assign(:failures_class, if(failures > 0, do: "text-red-400", else: "text-gray-300"))
-      |> assign(:successes, successes)
 
     ~H"""
     <div class="space-y-2">
@@ -643,15 +627,6 @@ defmodule LassoWeb.Dashboard.Components.ProviderDetailsPanel do
           connected={Map.get(@circuit_data, :ws_connected, false)}
           class="mt-3"
         />
-      </div>
-
-      <div :if={!@is_aggregate} class="flex justify-between text-xs text-gray-500 pt-2">
-        <span>
-          Failures: <span class={@failures_class}>{@failures}/5</span> threshold
-        </span>
-        <span>
-          Successes: <span class="text-emerald-400">{@successes}</span> consecutive
-        </span>
       </div>
     </div>
     """
