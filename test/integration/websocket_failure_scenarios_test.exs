@@ -84,7 +84,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       assert status.last_close.reconnect_scheduled? == (recovery != :terminal)
       assert byte_size(status.last_close.reason) <= 123
       assert is_integer(status.last_close.observed_at_ms)
-      assert Connection.status(instance).last_close == status.last_close
+      assert socket_status(instance).last_close == status.last_close
 
       for secret <- ["fixture_secret_0123456789", "abc123", "two words"] do
         refute log =~ secret
@@ -379,6 +379,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         Task.async(fn ->
           Connection.request(
             resolve_instance_id(endpoint),
+            resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
             15_000
@@ -431,6 +432,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         for i <- 1..3 do
           Task.async(fn ->
             Connection.request(
+              resolve_instance_id(endpoint),
               resolve_instance_id(endpoint),
               "eth_blockNumber_#{i}",
               [],
@@ -485,6 +487,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       result =
         Connection.request(
           resolve_instance_id(endpoint),
+          resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
           10_000
@@ -518,6 +521,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       # Send request with shorter timeout
       result =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -565,7 +569,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       assert match?({:error, :timeout}, result)
 
       # Status should show not connected
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == false
 
       cleanup_connection(endpoint)
@@ -675,8 +679,8 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       assert meta1.reconnect_attempt == 1
 
       # Both should be operational
-      status1 = Connection.status(resolve_instance_id(endpoint1))
-      status2 = Connection.status(resolve_instance_id(endpoint2))
+      status1 = socket_status(resolve_instance_id(endpoint1))
+      status2 = socket_status(resolve_instance_id(endpoint2))
       assert status1.connected == true
       assert status2.connected == true
 
@@ -684,4 +688,6 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
       cleanup_connection(endpoint2)
     end
   end
+
+  defp socket_status(socket_id), do: GenServer.call(Connection.via_socket(socket_id), :status)
 end

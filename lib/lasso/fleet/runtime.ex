@@ -386,12 +386,23 @@ defmodule Lasso.Fleet.Runtime do
   @spec pending_cleanups() :: [cleanup()]
   def pending_cleanups, do: :ets.tab2list(@pending_cleanup_table)
 
-  @spec withdrawals(cleanup_key(), non_neg_integer(), non_neg_integer()) :: [cleanup()]
-  def withdrawals(attachment, joined, released) do
-    for {_, generation, _} = record <- :ets.lookup(@pending_cleanup_table, attachment),
+  @doc """
+  Returns the pending withdrawals that cover a membership joined at `joined` and released at
+  `released`: those of its attachment, or of every attachment of its instance for a
+  background membership that names none.
+  """
+  @spec withdrawals(cleanup_key() | String.t(), non_neg_integer(), non_neg_integer()) ::
+          [cleanup()]
+  def withdrawals(attachment_or_instance, joined, released) do
+    for {_, generation, _} = record <- pending(attachment_or_instance),
         joined <= generation and generation < released,
         do: record
   end
+
+  defp pending(instance) when is_binary(instance),
+    do: :ets.match_object(@pending_cleanup_table, {{:_, :_, :_, instance}, :_, :_})
+
+  defp pending(attachment), do: :ets.lookup(@pending_cleanup_table, attachment)
 
   @spec close_attachments([cleanup()], integer()) :: {:ok | {:error, term()}, [cleanup()]}
   def close_attachments(records, deadline) do

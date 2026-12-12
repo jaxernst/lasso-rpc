@@ -1,7 +1,7 @@
 defmodule Lasso.Fleet.Reconciler do
   @moduledoc false
 
-  alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionManager}
+  alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
   alias Lasso.RPC.ChainSupervisor
@@ -130,11 +130,6 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @doc """
-  Stops retired instances and sockets. An instance withdrawn from a socket that stays
-  attached to others is detached, so the socket releases that instance's
-  subscriptions and keeps serving the rest.
-  """
   @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)
 
@@ -145,10 +140,6 @@ defmodule Lasso.Fleet.Reconciler do
         Lasso.Topics.instance_sub_manager_restarted(instance.chain_id),
         {:instance_sub_manager_restarted, id}
       )
-
-      with socket when is_binary(socket) <- Map.get(instance, :ws_socket_id),
-           false <- Map.has_key?(stops, {:ws_socket, socket}),
-           do: InstanceSubscriptionManager.detach(socket, id)
     end
 
     stop(stops)

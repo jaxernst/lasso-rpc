@@ -131,7 +131,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       assert meta2.reconnect_attempt == 1
 
       # Verify status shows connected
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == true
 
       cleanup_connection(endpoint)
@@ -422,7 +422,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       assert metadata.max_attempts == 2
 
       # Verify no more reconnections attempted
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == false
 
       cleanup_connection(endpoint)
@@ -502,7 +502,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 2_000)
 
       # Verify initial state
-      initial_status = Connection.status(resolve_instance_id(endpoint))
+      initial_status = socket_status(resolve_instance_id(endpoint))
       assert initial_status.endpoint_id == endpoint.id
       assert initial_status.connected == true
 
@@ -514,7 +514,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 2_000)
 
       # Verify state maintained
-      reconnected_status = Connection.status(resolve_instance_id(endpoint))
+      reconnected_status = socket_status(resolve_instance_id(endpoint))
       assert reconnected_status.endpoint_id == endpoint.id
       assert reconnected_status.connected == true
       # Reconnect attempts should have incremented then reset
@@ -550,6 +550,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
         Task.async(fn ->
           Connection.request(
             resolve_instance_id(endpoint),
+            resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
             5_000
@@ -572,4 +573,6 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       cleanup_connection(endpoint)
     end
   end
+
+  defp socket_status(socket_id), do: GenServer.call(Connection.via_socket(socket_id), :status)
 end

@@ -22,7 +22,7 @@ defmodule Lasso.Providers.SocketSupervisor do
     children = [
       %{
         id: :subscription_manager,
-        start: {__MODULE__, :start_subscription_manager, [socket_id, socket]},
+        start: {InstanceSubscriptionManager, :start_link, [{socket_id, socket}]},
         shutdown: 5_000
       },
       %{
@@ -35,24 +35,21 @@ defmodule Lasso.Providers.SocketSupervisor do
     Supervisor.init(children, strategy: :rest_for_one)
   end
 
-  @doc false
-  @spec start_subscription_manager(String.t(), map()) :: GenServer.on_start()
-  def start_subscription_manager(socket_id, socket) do
-    attached = attached(socket_id, socket.instances)
-    InstanceSubscriptionManager.start_link({socket.chain_id, socket_id, attached})
-  end
-
   @doc """
-  Returns the logical instances attached to a socket: the committed publication's set,
-  or the prepared set before the socket's first publication commits.
+  Returns a socket's fleet row: the committed publication's, or the prepared row before
+  the socket's first publication commits.
   """
-  @spec attached(String.t(), [String.t()]) :: [String.t()]
-  def attached(socket_id, prepared) do
+  @spec row(String.t(), map()) :: map()
+  def row(socket_id, prepared) do
     case Catalog.get_ws_socket(socket_id) do
-      {:ok, %{instances: instances}} -> instances
+      {:ok, row} -> row
       {:error, :not_found} -> prepared
     end
   end
+
+  @doc "Returns the logical instances attached to a socket; see `row/2`."
+  @spec attached(String.t(), [String.t()]) :: [String.t()]
+  def attached(socket_id, prepared), do: row(socket_id, %{instances: prepared}).instances
 
   @spec via_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_name(socket_id), do: {:via, Registry, {Lasso.Registry, {:socket_supervisor, socket_id}}}

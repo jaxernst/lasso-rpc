@@ -81,7 +81,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       {:ok, pid} = Connection.start_link(endpoint)
       instance_id = resolve_instance_id(endpoint)
 
-      assert GenServer.whereis(Connection.via_instance_name(instance_id)) == pid
+      assert GenServer.whereis(Connection.via_socket(instance_id)) == pid
 
       assert Registry.lookup(
                Lasso.Registry,
@@ -361,6 +361,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       assert {:error, %Lasso.JSONRPC.Error{category: :invalid_params}} =
                Connection.request(
                  resolve_instance_id(endpoint),
+                 resolve_instance_id(endpoint),
                  "eth_call",
                  [self()],
                  100
@@ -384,6 +385,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       # Send a request
       Task.async(fn ->
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -416,6 +418,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       _task =
         Task.async(fn ->
           Connection.request(
+            resolve_instance_id(endpoint),
             resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
@@ -453,6 +456,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       # Send request with short timeout
       Task.async(fn ->
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],

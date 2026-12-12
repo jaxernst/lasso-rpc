@@ -54,7 +54,7 @@ defmodule Lasso.Fleet do
       end)
 
     {collisions, rows} = Map.pop(rows, :warnings, [])
-    rows = put_ws_sockets(rows)
+    rows = put_ws_sockets(rows, profiles)
 
     plans =
       for {{:routing_plan, profile, chain}, plan} <- rows, into: %{}, do: {{profile, chain}, plan}
@@ -220,7 +220,9 @@ defmodule Lasso.Fleet do
         sharing_mode: provider.sharing_mode
       )
 
-  defp put_ws_sockets(rows) do
+  # A socket serves every profile attached through its instances, so it detects stale
+  # newHeads at the earliest deadline any of those profiles requires.
+  defp put_ws_sockets(rows, profiles) do
     attachments =
       for {{:instance, id}, %{ws_socket_id: socket} = instance} <- rows,
           is_binary(socket),
@@ -230,12 +232,22 @@ defmodule Lasso.Fleet do
     |> Enum.sort()
     |> Enum.group_by(&elem(&1, 0), &Tuple.delete_at(&1, 0))
     |> Enum.reduce(rows, fn {socket, [{_, owner} | _] = attached}, rows ->
+      instances = Enum.map(attached, &elem(&1, 0))
+
+      timeout =
+        Enum.min(
+          for id <- instances,
+              profile <- Map.fetch!(rows, {:instance_refs, id}),
+              do: profiles[profile][owner.chain_id].websocket.new_heads_timeout_ms
+        )
+
       Map.put(rows, {:ws_socket, socket}, %{
         chain_id: owner.chain_id,
         name: owner.name,
         ws_url: owner.ws_url,
         headers: owner.headers,
-        instances: Enum.map(attached, &elem(&1, 0))
+        instances: instances,
+        new_heads_timeout_ms: timeout
       })
     end)
   end

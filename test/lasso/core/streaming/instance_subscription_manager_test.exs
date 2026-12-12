@@ -395,7 +395,12 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
     test "returns error when connection state is unknown" do
       fake_instance_id = "unknown_instance_#{System.unique_integer([:positive])}"
-      {:ok, pid} = InstanceSubscriptionManager.start_link({1, fake_instance_id, []})
+
+      {:ok, pid} =
+        InstanceSubscriptionManager.start_link(
+          {fake_instance_id, %{chain_id: 1, instances: [], new_heads_timeout_ms: 42_000}}
+        )
+
       member = {self(), {:newHeads}, nil}
 
       result =

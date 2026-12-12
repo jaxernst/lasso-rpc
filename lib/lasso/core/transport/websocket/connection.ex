@@ -206,6 +206,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @spec authorize_transport(
           String.t(),
           String.t(),
+          String.t(),
           pid(),
           integer(),
           binary(),
@@ -221,6 +222,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
              | :invalid_transport_id
              | :not_connected}
   def authorize_transport(
+        socket_id,
         instance_id,
         transport_id,
         owner,
@@ -229,7 +231,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         timeout_ms
       ) do
     GenServer.call(
-      via_instance_name(instance_id),
+      via_socket(socket_id),
       {:authorize_transport, instance_id, transport_id, owner, deadline_us, encoded},
       timeout_ms
     )
@@ -238,7 +240,15 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   @doc false
-  @spec register_transport(String.t(), {pid(), term()}, term(), pid(), integer(), timeout()) ::
+  @spec register_transport(
+          String.t(),
+          String.t(),
+          {pid(), term()},
+          term(),
+          pid(),
+          integer(),
+          timeout()
+        ) ::
           {:ok, reference()}
           | {:error,
              :capacity
@@ -246,9 +256,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
              | :duplicate_transport_id
              | :invalid_transport_id
              | :stale_connection}
-  def register_transport(instance_id, snapshot, transport_id, owner, deadline_us, timeout_ms) do
+  def register_transport(
+        socket_id,
+        instance_id,
+        snapshot,
+        transport_id,
+        owner,
+        deadline_us,
+        timeout_ms
+      ) do
     GenServer.call(
-      via_instance_name(instance_id),
+      via_socket(socket_id),
       {:register_transport, instance_id, snapshot, transport_id, owner, deadline_us},
       timeout_ms
     )
@@ -263,9 +281,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           binary(),
           timeout()
         ) :: :ok | {:error, :cancelled | :deadline | :queue_unknown | :stale_connection}
-  def queue_transport(instance_id, transport_id, generation, token, encoded, timeout_ms) do
+  def queue_transport(socket_id, transport_id, generation, token, encoded, timeout_ms) do
     GenServer.call(
-      via_instance_name(instance_id),
+      via_socket(socket_id),
       {:queue_transport, transport_id, generation, token, encoded},
       timeout_ms
     )
@@ -275,9 +293,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   @doc false
   @spec cancel_transport(String.t(), term(), term(), reference()) :: :ok
-  def cancel_transport(instance_id, transport_id, generation, token) do
+  def cancel_transport(socket_id, transport_id, generation, token) do
     GenServer.cast(
-      via_instance_name(instance_id),
+      via_socket(socket_id),
       {:cancel_transport, transport_id, generation, token}
     )
   end
@@ -298,14 +316,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   @doc """
-  Performs a unary JSON-RPC request over the WebSocket connection with response correlation.
-
-  The connection is the physical socket serving `instance_id`; the request is
-  charged to that instance's request budget.
+  Performs a unary JSON-RPC request over a physical socket with response correlation,
+  charged to the request budget of `instance_id`, an instance attached to it.
 
   Returns {:ok, result} | {:error, reason}.
   """
   @spec request(
+          String.t(),
           String.t(),
           String.t(),
           list() | map() | nil,
@@ -313,26 +330,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           String.t() | nil
         ) ::
           {:ok, Response.Success.t()} | {:error, JError.t()}
-  def request(target, method, params, timeout_ms \\ 30_000, request_id \\ nil)
-
-  def request(instance_id, method, params, timeout_ms, request_id) when is_binary(instance_id),
-    do:
-      call_request(
-        via_instance_name(instance_id),
-        instance_id,
-        method,
-        params,
-        timeout_ms,
-        request_id
-      )
-
-  @doc false
-  # Addresses the socket directly and charges the request to an attached instance's
-  # budget; the instance may already be detached.
-  @spec socket_request(String.t(), String.t(), String.t(), list(), non_neg_integer()) ::
-          {:ok, Response.Success.t()} | {:error, JError.t()}
-  def socket_request(socket_id, instance_id, method, params, timeout_ms),
-    do: call_request(via_socket(socket_id), instance_id, method, params, timeout_ms, nil)
+  def request(socket_id, instance_id, method, params, timeout_ms \\ 30_000, request_id \\ nil),
+    do: call_request(via_socket(socket_id), instance_id, method, params, timeout_ms, request_id)
 
   defp call_request(name, instance_id, method, params, timeout_ms, request_id) do
     GenServer.call(
@@ -2866,16 +2865,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp maybe_put_reconnect_reason(metadata, _reason), do: metadata
 
-  @doc """
-  Names the physical WebSocket an instance attaches to. An instance outside the published
-  fleet, such as one whose connection `start_link/1` started, names its own socket.
-  """
+  @doc "Names the physical WebSocket a published instance attaches to."
   @spec via_instance_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_instance_name(instance_id) when is_binary(instance_id),
-    do: via_socket(Catalog.ws_socket_id(instance_id) || instance_id)
+    do: via_socket(Catalog.ws_socket_id(instance_id))
 
-  @doc false
-  @spec via_socket(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
+  @doc "Names a physical WebSocket by its socket ID."
+  @spec via_socket(String.t() | nil) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_socket(socket_id),
     do: {:via, Registry, {Lasso.Registry, {:ws_conn_instance, socket_id}}}
 

@@ -83,7 +83,9 @@ defmodule Lasso.WebSocketPubSubIsolationTest do
     assert {:ok, pid} =
              :rpc.call(node, DynamicSupervisor, :start_child, [
                Lasso.Providers.InstanceDynamicSupervisor,
-               {InstanceSubscriptionManager, {chain_id, instance_id, [instance_id]}}
+               {InstanceSubscriptionManager,
+                {instance_id,
+                 %{chain_id: chain_id, instances: [instance_id], new_heads_timeout_ms: 42_000}}}
              ])
 
     pid

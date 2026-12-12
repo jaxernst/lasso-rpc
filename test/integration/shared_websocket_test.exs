@@ -5,6 +5,7 @@ defmodule Lasso.SharedWebSocketTest do
   @moduletag timeout: 60_000
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Core.Streaming.InstanceSubscriptionManager
   alias Lasso.Fleet.Source
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
@@ -267,33 +268,93 @@ defmodule Lasso.SharedWebSocketTest do
     assert :ok = Source.push({source, 4, []})
   end
 
-  test "a retained staleness policy edit reaches the shared socket", %{source: source} do
-    [a] = fixtures(["policy-a"])
-    node = provider("node", a.url, a)
-    assert :ok = Source.push({source, 1, [profile("policy", :system, [node])]})
+  test "a retained staleness edit on a non-leading instance sets the shared socket's policy",
+       %{source: source} do
+    [a, b] = fixtures(["policy-a", "policy-b"])
+    one = profile("policy-one", :system, [provider("node", a.url, a)])
+    two = profile("policy-two", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [one, two]})
 
-    id = Catalog.lookup_instance_id("policy", @chain, "node")
-    socket = Catalog.ws_socket_id(id)
-    await_connected(id)
+    id = &Catalog.lookup_instance_id(&1.profile_id, @chain, "node")
+    [lead, trailing] = Enum.sort_by([one, two], id)
+    [socket] = Enum.uniq(for p <- [lead, trailing], do: Catalog.ws_socket_id(id.(p)))
+    for p <- [lead, trailing], do: await_connected(id.(p))
     connected_sockets(a)
 
-    wire = subscribe!("policy")
+    wire = subscribe!(lead.slug)
     upstream = await_subscribe(a)
     Fleet.notify(upstream, header(40))
     assert_head!(wire, 40)
 
     stale = Settle.listen([:lasso, :upstream_subscriptions, :staleness_detected])
-    edited = profile("policy", :system, [node], new_heads_timeout_ms: 300)
-    assert :ok = Source.push({source, 2, [edited]})
-    assert Catalog.lookup_instance_id("policy", @chain, "node") == id
+    [node] = trailing.chains["anvil"].providers
+    edited = profile(trailing.slug, :system, [node], new_heads_timeout_ms: 300)
+    assert :ok = Source.push({source, 2, [lead, edited]})
+    assert id.(edited) == id.(trailing)
     assert connected_sockets(a) == 0
 
     {_, %{stale_duration_ms: waited}, _} = Settle.event(stale, &(&1.socket_id == socket))
     assert waited < 5_000
     assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
 
-    Rpc.close!(wire)
     assert :ok = Source.push({source, 3, []})
+  end
+
+  test "background-only withdrawal is acknowledged only after its upstream unsubscribe",
+       %{source: source} do
+    [a, b] = fixtures(["background-a", "background-b"])
+    stays = profile("background-stays", :system, [provider("node", a.url, a)])
+
+    leaves =
+      profile("background-leaves", :system, [
+        provider("node", b.url, a, background_observations: true)
+      ])
+
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+    leaves_id = Catalog.lookup_instance_id(leaves.profile_id, @chain, "node")
+
+    assert Catalog.ws_socket_id(leaves_id) ==
+             Catalog.ws_socket_id(Catalog.lookup_instance_id(stays.profile_id, @chain, "node"))
+
+    await_subscribe(a)
+
+    Fleet.script(a, "eth_unsubscribe", [], {:hold, :unsubscribe})
+    withdrawal = Task.async(fn -> Source.push({source, 2, [stays]}) end)
+
+    assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
+    assert Task.yield(withdrawal, 500) == nil
+
+    Fleet.release(a, :unsubscribe, {:answer, true})
+    assert :ok = Task.await(withdrawal, 10_000)
+    assert :ok = Source.push({source, 3, []})
+  end
+
+  test "releasing one instance's membership keeps another instance's on the same socket",
+       %{source: source} do
+    [a, b] = fixtures(["release-a", "release-b"])
+    one = profile("release-one", :system, [provider("node", a.url, a)])
+    two = profile("release-two", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [one, two]})
+
+    [one_id, two_id] =
+      ids = for p <- [one, two], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+
+    for id <- ids, do: await_connected(id)
+
+    for {p, id} <- [{one, one_id}, {two, two_id}] do
+      member = {self(), :slot, {p.profile_id, @chain, "node", id}}
+      assert {:ok, _} = InstanceSubscriptionManager.acquire(id, {:newHeads}, member, 1, 5_000)
+    end
+
+    await_subscribe(a)
+    InstanceSubscriptionManager.release(one_id, :slot, "node", 1)
+    InstanceSubscriptionManager.release(one_id, :slot)
+
+    assert %{consumer_count: 1, marked_for_teardown: false} =
+             InstanceSubscriptionManager.get_status(two_id).active_subscriptions[{:newHeads}]
+
+    InstanceSubscriptionManager.release(two_id, :slot)
+    assert :ok = Source.push({source, 2, []})
   end
 
   test "HTTP-only and isolated providers keep their own transports", %{source: source} do

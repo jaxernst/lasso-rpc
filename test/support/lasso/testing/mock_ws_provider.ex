@@ -604,7 +604,8 @@ defmodule Lasso.Testing.MockWSProvider do
 
   defp start_instance_subscription_manager(chain_id, socket_id, instance_id) do
     case Lasso.Core.Streaming.InstanceSubscriptionManager.start_link(
-           {chain_id, socket_id, [instance_id]}
+           {socket_id,
+            %{chain_id: chain_id, instances: [instance_id], new_heads_timeout_ms: 42_000}}
          ) do
       {:ok, _pid} ->
         :ok

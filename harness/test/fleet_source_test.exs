@@ -801,7 +801,7 @@ defmodule Lasso.Harness.FleetSourceTest do
       attachment = {tenant.profile, 31_337, old.name, instance}
 
       Settle.await("retirement waiter registered before the pool dies", fn ->
-        if Enum.any?(Map.keys(:sys.get_state(manager).retirement_waiters), fn {key, _} ->
+        if Enum.any?(Map.keys(:sys.get_state(manager).retirement_waiters), fn {key, _, _} ->
              key == attachment
            end),
            do: {:ok, :registered}
@@ -1123,7 +1123,7 @@ defmodule Lasso.Harness.FleetSourceTest do
            ConfigStore.profile_admission(tenant.profile)}
         )
 
-        await_message(manager, &match?({:"$gen_call", _, {:acquire, _, _, _, _}}, &1))
+        await_message(manager, &match?({:"$gen_call", _, {:acquire, _, _, _, _, _}}, &1))
 
         :ok = :sys.suspend(pool)
 
@@ -1265,7 +1265,10 @@ defmodule Lasso.Harness.FleetSourceTest do
       assert Task.yield(readd, 200) == nil
 
       instance = Lasso.Providers.Catalog.lookup_instance_id(survivor.profile, 31_337, old.name)
-      supervisor = Lasso.Providers.InstanceSupervisor.via_name(instance)
+
+      supervisor =
+        Lasso.Providers.SocketSupervisor.via_name(Lasso.Providers.Catalog.ws_socket_id(instance))
+
       manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
       manager_ref = Process.monitor(manager)
       socket_ref = Process.monitor(socket)

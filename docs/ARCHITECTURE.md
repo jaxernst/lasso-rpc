@@ -319,7 +319,9 @@ so publication depends on local worker startup.
 - Handles subscription lifecycle (`eth_subscribe`, `eth_unsubscribe`) with the upstream provider
 - Opens one upstream subscription per key per socket and tracks members by instance
 - Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
-  addressing each event to the consumer's instance
+  addressing each event to every attached instance
+- Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
+  through its instances, read from the socket's fleet row
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 

@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- `Lasso.RPC.Transport.WebSocket.Connection.request` takes the physical socket ID before the attached instance whose request budget it charges, and `Connection.via_socket/1` names a socket directly.
 - WebSocket connection telemetry and the upstream subscription events identify the physical socket. Connection events carry the socket ID as `provider_id`, which Prometheus exposes as the `instance_id` label, and `[:lasso, :upstream_subscriptions, _]` events carry `socket_id` in place of `instance_id`. The two IDs differ for a provider with both an HTTP and a WebSocket URL.
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.
 - Fleet profile IDs are exact, including IDs that match a standalone slug alias. Fleet sources reject scope changes on live IDs with `:profile_scope_changed` without consuming the revision.
