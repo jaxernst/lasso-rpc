@@ -287,12 +287,21 @@ defmodule Lasso.Harness.PinnedOriginTest do
   test "TLS names and verifies the hostname", %{tmp_dir: tmp_dir} do
     port = start_tls_upstream("pinned.invalid", tmp_dir)
 
-    assert {:ok, %{status: 200}} = bounded("https://pinned.invalid:#{port}")
+    # Upstream pools take the trusted roots at start, so this one trusts the test CA.
+    finch = :"pinned_tls_#{Unique.integer()}"
+
+    start_supervised!(
+      {Finch, name: finch, pools: %{default: Lasso.Application.http_pool_options()}}
+    )
+
+    assert {:ok, %{status: 200}} = bounded("https://pinned.invalid:#{port}", finch_name: finch)
     assert_received {:resolved, "pinned.invalid"}
     assert_received {:sni, ~c"pinned.invalid"}
     assert_received {:upstream, "eth_blockNumber", "pinned.invalid:" <> _}
 
-    assert {:error, %Finch.TransportError{}} = bounded("https://other.invalid:#{port}")
+    assert {:error, %Finch.TransportError{}} =
+             bounded("https://other.invalid:#{port}", finch_name: finch)
+
     refute_received {:upstream, _, _}
   end
 
