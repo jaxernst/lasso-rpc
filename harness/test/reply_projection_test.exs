@@ -11,13 +11,27 @@ defmodule Lasso.Harness.ReplyProjectionTest do
 
   @balance %{method: "eth_getBalance", params: ["0x1", "latest"]}
   @call %{method: "eth_call", params: [%{to: "0x2", data: "0x"}, "latest"]}
+  @reverted %{"code" => 3, "message" => "execution reverted", "data" => "0x08c379a0"}
+  @generic %{"code" => 3, "message" => "Internal error"}
   @failure [:lasso, :rpc, :reply, :hook, :failure]
 
   setup do
     previous =
       Map.new([:reply_callback, :outcome_callback], &{&1, Application.fetch_env(:lasso, &1)})
 
+    test_pid = self()
+    handler = "reply-projection-failure-#{inspect(test_pid)}"
+
+    :telemetry.attach(
+      handler,
+      @failure,
+      fn _event, %{count: 1}, _metadata, _ -> send(test_pid, :projection_failed) end,
+      nil
+    )
+
     on_exit(fn ->
+      :telemetry.detach(handler)
+
       for {key, value} <- previous do
         case value do
           {:ok, callback} -> Application.put_env(:lasso, key, callback)
@@ -33,8 +47,16 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     with_fleet(&projects_replies/1)
   end
 
-  test "a failing callback delivers results unchanged and errors as a generic error" do
+  test "the callback context names the profiles, the producing provider and relayed replies" do
+    with_fleet(&names_context/1)
+  end
+
+  test "a failing or malformed callback delivers results unchanged and errors as a generic error" do
     with_fleet(&fails_closed/1)
+  end
+
+  test "rejected envelopes and notifications never reach the callback" do
+    with_fleet(&skips_envelopes/1)
   end
 
   test "projection leaves Outcomes, billing facts and upstream sends unchanged" do
@@ -42,62 +64,139 @@ defmodule Lasso.Harness.ReplyProjectionTest do
   end
 
   defp projects_replies(ctx) do
+    project(fn
+      {:ok, %Response.Success{}}, %{method: "eth_getBalance"} -> {:ok, "0xbeef"}
+      {:error, %JError{code: 3} = error}, _ -> {:error, %{error | code: -32_050}}
+    end)
+
+    assert exchange(ctx) ==
+             expected({:result, "0xbeef"}, {:error, %{@reverted | "code" => -32_050}})
+
+    project(fn
+      {:ok, _}, _ -> {:ok, :failed}
+      {:error, error}, _ -> {:error, %{error | message: "masked", data: %{"kept" => [1]}}}
+    end)
+
+    assert exchange(ctx) ==
+             expected(
+               {:result, "failed"},
+               {:error, %{"code" => 3, "message" => "masked", "data" => %{"kept" => [1]}}}
+             )
+
+    refute_received :projection_failed
+  end
+
+  defp names_context(ctx) do
     owner = self()
 
     Application.put_env(:lasso, :reply_callback, fn reply, context ->
-      send(owner, {:projected, reply, context})
-
-      case reply do
-        {:ok, %Response.Success{}} when context.method == "eth_getBalance" -> {:ok, "0xbeef"}
-        {:error, %JError{code: 3} = error} -> {:error, %{error | code: -32_050}}
-        other -> other
-      end
+      send(owner, {:context, context.request_id, reply, context})
+      reply
     end)
 
-    projected = [{:result, "0xbeef"}, {:error, -32_050, "execution reverted", "0x08c379a0"}]
-    assert exchange(ctx) == for(_ <- 1..4, do: projected)
+    Fleet.script(ctx.fleet, "eth_estimateGas", [], {:status, 500, [], "upstream down"})
+
+    http(ctx.tenant, request(@balance, "success"))
+    http(ctx.tenant, request(@call, "relayed"))
+    http(ctx.tenant, request(%{method: "eth_estimateGas", params: [%{}]}, "normalized"))
+    http(ctx.tenant, request(%{method: "eth_sendTransaction", params: [%{}]}, "local"))
+    ws(ctx.wire, request(%{method: "eth_unsubscribe", params: ["0xabc"]}, "unsubscribe"))
 
     profile = ctx.tenant.profile
     provider = ctx.fleet.name
 
-    assert_received {:projected, {:error, %JError{provider_id: ^provider, source: :jsonrpc}},
-                     %{
-                       request_id: "http-call",
-                       method: "eth_call",
-                       chain_id: 31_337,
-                       origin: :client,
-                       ingress_transport: :http,
-                       batch_position: nil,
-                       requested_profile: ^profile,
-                       service_profile: ^profile,
-                       effective_profile: ^profile
-                     }}
+    shared = %{
+      chain_id: 31_337,
+      origin: :client,
+      batch_position: nil,
+      service_profile: profile,
+      effective_profile: profile
+    }
 
-    assert_received {:projected, {:ok, %Response.Success{}},
-                     %{request_id: "ws-batch-balance", ingress_transport: :ws, batch_position: 0}}
+    assert_received {:context, "success", {:ok, %Response.Success{}}, success}
+
+    assert Map.take(success, [:method, :requested_profile, :provider_id, :relayed?]) ==
+             %{
+               method: "eth_getBalance",
+               requested_profile: profile,
+               provider_id: provider,
+               relayed?: true
+             }
+
+    assert_received {:context, "relayed", {:error, %JError{source: :jsonrpc}}, relayed}
+    assert %{provider_id: ^provider, relayed?: true, ingress_transport: :http} = relayed
+
+    assert_received {:context, "normalized", {:error, %JError{source: source}}, normalized}
+    assert source != :jsonrpc
+    assert %{provider_id: ^provider, relayed?: false, method: "eth_estimateGas"} = normalized
+
+    assert_received {:context, "local", {:error, %JError{}}, local}
+    assert %{provider_id: nil, relayed?: false, method: "eth_sendTransaction"} = local
+
+    assert_received {:context, "unsubscribe", {:ok, false}, unsubscribe}
+    assert %{provider_id: nil, relayed?: false, ingress_transport: :ws} = unsubscribe
+
+    for context <- [success, relayed, normalized, local, unsubscribe],
+        do: assert(Map.take(context, Map.keys(shared)) == shared)
   end
 
   defp fails_closed(ctx) do
-    test_pid = self()
-    handler = "reply-projection-failure-#{inspect(test_pid)}"
+    broken = ~s({"jsonrpc":"1.0","id":"wrong","result":1})
 
-    :telemetry.attach(
-      handler,
-      @failure,
-      fn _event, %{count: 1}, _metadata, _ -> send(test_pid, :projection_failed) end,
-      nil
-    )
+    callbacks = [
+      fn _reply, _context -> raise "host failure" end,
+      fn _reply, _context -> :malformed end,
+      fn
+        {:ok, %Response.Success{} = success}, _ -> {:ok, %{success | raw_bytes: broken}}
+        {:error, error}, _ -> {:error, %{error | code: "bad"}}
+      end,
+      fn
+        {:ok, _}, _ -> {:ok, %{"pid" => self()}}
+        {:error, error}, _ -> {:error, %{error | message: nil}}
+      end,
+      fn
+        {:ok, _}, _ -> {:ok, %JError{code: 1, message: "not a result"}}
+        {:error, error}, _ -> {:error, %{error | data: self()}}
+      end
+    ]
 
-    on_exit(fn -> :telemetry.detach(handler) end)
-
-    for callback <- [fn _reply, _context -> raise "host failure" end, fn _, _ -> :malformed end] do
+    for callback <- callbacks do
       Application.put_env(:lasso, :reply_callback, callback)
-      generic = [{:result, "0x1234"}, {:error, 3, "Internal error", nil}]
-      assert exchange(ctx) == for(_ <- 1..4, do: generic)
+      assert exchange(ctx) == expected({:result, "0x1234"}, {:error, @generic})
 
       for _ <- 1..8, do: assert_received(:projection_failed)
       refute_received :projection_failed
     end
+
+    Application.delete_env(:lasso, :reply_callback)
+    assert exchange(ctx) == expected({:result, "0x1234"}, {:error, @reverted})
+  end
+
+  defp skips_envelopes(ctx) do
+    owner = self()
+
+    Application.put_env(:lasso, :reply_callback, fn reply, context ->
+      send(owner, {:projected, reply, context})
+      reply
+    end)
+
+    notification = Map.delete(request(@balance, nil), :id)
+
+    for body <- ["123", "null", ~s("text"), "[]", "[{", Jason.encode!(notification)],
+        do: post(ctx.tenant, body)
+
+    post(ctx.tenant, Jason.encode!([notification]))
+
+    for body <- [123, nil, "text", []] do
+      assert %{"jsonrpc" => "2.0", "error" => %{"code" => -32_600}} = ws(ctx.wire, body)
+    end
+
+    ref = ctx.wire.reference
+    Client.cast(ctx.wire.pid, {:send, notification})
+    Client.cast(ctx.wire.pid, {:send, [notification]})
+    refute_receive {:rpc_frame, ^ref, _}, 300
+
+    refute_received {:projected, _, _}
   end
 
   defp keeps_facts(ctx) do
@@ -133,6 +232,8 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     end
   end
 
+  defp project(callback), do: Application.put_env(:lasso, :reply_callback, callback)
+
   defp with_fleet(fun) do
     fleet = Fleet.start!(self(), "reply-projection")
     tenant = Tenant.open!([fleet])
@@ -164,22 +265,32 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     |> Enum.map(fn replies -> replies |> List.wrap() |> List.flatten() |> Enum.map(&reply/1) end)
   end
 
+  defp expected(balance, call) do
+    for {balance_id, call_id} <- [
+          {"http-balance", "http-call"},
+          {"http-batch-balance", "http-batch-call"},
+          {"ws-balance", "ws-call"},
+          {"ws-batch-balance", "ws-batch-call"}
+        ],
+        do: [{balance_id, balance}, {call_id, call}]
+  end
+
   defp request(%{method: method, params: params}, id),
     do: %{jsonrpc: "2.0", id: id, method: method, params: params}
 
   defp prefix(batch, prefix), do: Enum.map(batch, &%{&1 | id: prefix <> &1.id})
 
   defp http(tenant, body) do
-    {:ok, %{status: 200, body: bytes}} =
-      Finch.build(
-        :post,
-        tenant.rpc_url,
-        [{"content-type", "application/json"}],
-        Jason.encode!(body)
-      )
+    {_status, bytes} = post(tenant, Jason.encode!(body))
+    Jason.decode!(bytes)
+  end
+
+  defp post(tenant, body) do
+    {:ok, %{status: status, body: bytes}} =
+      Finch.build(:post, tenant.rpc_url, [{"content-type", "application/json"}], body)
       |> Finch.request(Lasso.Finch)
 
-    Jason.decode!(bytes)
+    {status, bytes}
   end
 
   defp ws(wire, body) do
@@ -189,10 +300,13 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     Jason.decode!(bytes)
   end
 
-  defp reply(%{"result" => result}), do: {:result, result}
+  defp reply(%{"jsonrpc" => "2.0", "id" => id, "result" => result} = reply)
+       when map_size(reply) == 3,
+       do: {id, {:result, result}}
 
-  defp reply(%{"error" => error}),
-    do: {:error, error["code"], error["message"], error["data"]}
+  defp reply(%{"jsonrpc" => "2.0", "id" => id, "error" => error} = reply)
+       when map_size(reply) == 3,
+       do: {id, {:error, error}}
 
   defp ws_url(tenant) do
     tenant.rpc_url

@@ -38,7 +38,6 @@ defmodule LassoWeb.RPC.BatchResult do
 
     case projected do
       %JError{} = error -> error_response(error, id)
-      %Response.Success{} = success -> success
       value -> success(value, id)
     end
   end

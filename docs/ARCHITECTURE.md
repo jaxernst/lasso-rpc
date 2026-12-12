@@ -919,19 +919,24 @@ duration and result on
 Set `:lasso, :reply_callback` to a two-arity function to rewrite client
 replies before they are serialized. Core calls it once for each reply to a
 request: HTTP and WebSocket requests, and each answered item of an HTTP or
-WebSocket batch. Subscription notifications and envelope rejections (parse
-errors, empty or oversized batches, unknown chains or profiles) are not
-projected. The callback receives `{:ok, result}` or `{:error, %Lasso.JSONRPC.Error{}}`
-and a body-free context with the JSON-RPC request id, method, chain ID, origin,
-ingress transport, batch position, and requested, service and effective profiles.
-An upstream result arrives undecoded as a `Lasso.RPC.Response.Success`. An
-error keeps its `provider_id`; a relayed upstream reply carries
-`source: :jsonrpc`, and an error Lasso built carries another source or none. The callback returns the
-reply to serialize under the request's id: the same reply, `{:ok, value}` with
-any JSON-encodable value, or `{:error, error}`. It runs after the terminal
-answer and its Outcome are fixed, so it cannot change routing, attempts,
-billing facts or the Outcome. It runs inline under the same limits as the
-Outcome hook. If it raises or returns any other shape, an error reply is
+WebSocket batch. Subscription notifications, JSON-RPC notifications and
+envelope rejections (parse errors, non-object bodies, empty or oversized
+batches, unknown chains or profiles) are not projected. The callback receives
+`{:ok, result}` or `{:error, %Lasso.JSONRPC.Error{}}`, where an upstream result
+arrives undecoded as a `Lasso.RPC.Response.Success`, and a body-free context:
+the JSON-RPC request id, method, chain ID, the Outcome's origin, ingress
+transport, batch position, the requested profile (nil when the request named
+none), the service and effective profiles, `provider_id` for the provider that
+produced the reply, and `relayed?`, true when the reply is the upstream's own
+answer and false when Lasso built it.
+
+The callback returns one of three shapes: the reply it received, unchanged;
+`{:ok, value}` with a JSON-encodable value that is not a struct, delivered as
+the result under the request's id; or `{:error, %Lasso.JSONRPC.Error{}}` with
+an integer code, a binary message and encodable data. It runs after the
+terminal answer and its Outcome are fixed, so it cannot change routing,
+attempts, billing facts or the Outcome. It runs inline under the same limits as
+the Outcome hook. If it raises or returns any other shape, an error reply is
 delivered as `Internal error` with its original code and no data, a result is
 delivered unchanged, and Core emits `[:lasso, :rpc, :reply, :hook, :failure]`.
 Every call emits its duration on `[:lasso, :rpc, :reply, :hook]`. When the key

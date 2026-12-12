@@ -437,10 +437,10 @@ defmodule LassoWeb.RPCSocket do
             ByteBudget.release(reservation)
             outcome = note_local_outcome(state, method_of(decoded), :local_error, error)
 
-            if RequestValidator.notification?(decoded) do
-              {:ok, state}
-            else
-              {:reply, :ok, reply_frame(error, outcome, response_id), state}
+            cond do
+              RequestValidator.notification?(decoded) -> {:ok, state}
+              is_map(decoded) -> {:reply, :ok, reply_frame(error, outcome, response_id), state}
+              true -> {:reply, :ok, frame(error, response_id), state}
             end
         end
 
@@ -920,8 +920,11 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx, profile) do
-    outcome = existing || RequestOutcome.finish(ctx, RequestOutcome.local_terminal(ending, value))
-    outcome |> RequestOutcome.put_admitted_profile(profile) |> RequestOutcome.publish()
+    outcome =
+      (existing || RequestOutcome.finish(ctx, RequestOutcome.local_terminal(ending, value)))
+      |> RequestOutcome.put_admitted_profile(profile)
+
+    RequestOutcome.publish(outcome)
     outcome
   end
 

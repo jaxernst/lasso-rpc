@@ -4,10 +4,16 @@ defmodule Lasso.RPC.ReplyProjection do
 
   The callback takes `(reply, context)` and returns the reply to serialize. A reply is
   `{:ok, result}` or `{:error, %Lasso.JSONRPC.Error{}}`. An upstream result arrives as an
-  undecoded `Lasso.RPC.Response.Success`; return it unchanged or return `{:ok, value}` with
-  any JSON-encodable value to replace it. The context is body-free: the JSON-RPC request
-  id, method, chain, origin, ingress transport, batch position and the requested, service
-  and effective profiles.
+  undecoded `Lasso.RPC.Response.Success`. The callback returns one of:
+
+    * the reply it received, unchanged;
+    * `{:ok, value}` with a JSON value, which Lasso encodes under the request's id;
+    * `{:error, error}` with an integer code, a binary message and encodable data.
+
+  The context is body-free: the JSON-RPC request id, method, chain, origin, ingress
+  transport, batch position, the requested, service and effective profiles, the provider
+  that produced the reply, and `relayed?`, which is true when the reply is an upstream's
+  own answer and false when Lasso built or normalized it.
 
   Projection runs after the terminal answer and its Outcome are fixed, so it never changes
   routing, attempts or billing facts. When the callback raises or returns anything else,
@@ -39,31 +45,35 @@ defmodule Lasso.RPC.ReplyProjection do
 
   defp run(callback, reply, outcome, request_id) do
     tagged = tag(reply)
-    context = context(outcome, request_id)
+    context = context(reply, outcome, request_id)
 
     HostHook.run(
-      fn -> untag(callback.(tagged, context), tagged, reply) end,
+      fn -> {:projected, accept(callback.(tagged, context), tagged, reply)} end,
       [:lasso, :rpc, :reply, :hook],
       %{ingress_transport: context.ingress_transport},
       "RPC reply hook failed",
       :failed
     )
     |> case do
+      {:projected, projected} -> projected
       :failed -> fail_closed(reply)
-      projected -> projected
     end
   end
 
   defp tag(%JError{} = error), do: {:error, error}
   defp tag(result), do: {:ok, result}
 
-  defp untag(tagged, tagged, reply), do: reply
-  defp untag({:error, %JError{} = error}, _tagged, _reply), do: %{error | capacity_lease: nil}
-  defp untag({:ok, %Response.Success{} = s}, _tagged, _reply), do: %{s | capacity_lease: nil}
+  defp accept(tagged, tagged, reply), do: reply
 
-  defp untag({:ok, result}, _tagged, _reply) do
-    _ = Jason.encode_to_iodata!(result)
-    result
+  defp accept({:ok, value}, _tagged, _reply) when not is_struct(value) do
+    _ = Jason.encode_to_iodata!(value)
+    value
+  end
+
+  defp accept({:error, %JError{code: code, message: message} = error}, _tagged, _reply)
+       when is_integer(code) and is_binary(message) do
+    _ = Jason.encode_to_iodata!(JError.to_response(error, nil))
+    %{error | capacity_lease: nil}
   end
 
   defp fail_closed(%JError{code: code}),
@@ -71,7 +81,7 @@ defmodule Lasso.RPC.ReplyProjection do
 
   defp fail_closed(result), do: result
 
-  defp context(outcome, request_id) do
+  defp context(reply, outcome, request_id) do
     %{
       request_id: request_id,
       method: outcome[:method],
@@ -79,9 +89,19 @@ defmodule Lasso.RPC.ReplyProjection do
       origin: outcome[:origin],
       ingress_transport: outcome[:ingress_transport],
       batch_position: outcome[:batch_position],
-      requested_profile: outcome[:requested_profile] || outcome[:service_profile],
+      requested_profile: outcome[:requested_profile],
       service_profile: outcome[:service_profile],
-      effective_profile: outcome[:effective_profile]
+      effective_profile: outcome[:effective_profile],
+      provider_id: provider(reply, outcome),
+      relayed?: relayed?(reply, outcome)
     }
   end
+
+  defp provider(%JError{provider_id: provider}, outcome),
+    do: outcome[:served_provider] || provider
+
+  defp provider(_result, outcome), do: outcome[:served_provider]
+
+  defp relayed?(%JError{source: source}, _outcome), do: source == :jsonrpc
+  defp relayed?(_result, outcome), do: outcome[:upstream_kind] == :success
 end
