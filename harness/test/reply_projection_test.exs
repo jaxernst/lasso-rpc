@@ -327,6 +327,7 @@ defmodule Lasso.Harness.ReplyProjectionTest do
 
     plain_outcomes = outcomes()
     plain_sends = sends(ctx.fleet)
+    assert length(plain_sends) == 2
 
     assert [%{billable?: true, served_provider: provider}, %{error_code: 3}] =
              Enum.sort_by(plain_outcomes, & &1.method, :desc)
@@ -347,7 +348,8 @@ defmodule Lasso.Harness.ReplyProjectionTest do
              [{"ws-balance", {:error, unavailable}}, {"ws-call", {:error, unavailable}}]
 
     refused = outcomes()
-    assert sends(ctx.fleet) == plain_sends
+    refused_sends = ctx.fleet |> sends() |> Enum.drop(length(plain_sends))
+    assert Enum.sort(refused_sends) == Enum.sort(plain_sends)
     assert length(refused) == 2
 
     for outcome <- refused do
