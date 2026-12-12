@@ -600,9 +600,9 @@ head += "\nRun identity (full detail per run in `results.json`):\n\n" +
 md = head + md;
 
 // results.json and tables.md are the shareable outputs, and every string in them, keys included,
-// passes through shareable() before it is written. Configured endpoint values and URLs whose host
-// is not loopback are replaced, credentials are stripped from loopback URLs, and absolute local
-// paths are replaced. The per-run directories keep the configuration, logs and full errors.
+// passes through shareable() before it is written. Configured endpoint values, together with any
+// path or query that follows them, and URLs whose host is not loopback are replaced, credentials
+// are stripped from loopback URLs, and absolute local paths are replaced. The per-run directories keep the configuration, logs and full errors.
 const configured = [...(process.env.UPSTREAMS ?? "").split(","), process.env.ENDPOINT_URL, process.env.ENDPOINT_CMD]
   .map((v) => v?.trim()).filter((v) => v && v.length > 3);
 const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
@@ -624,7 +624,7 @@ function shareableUrl(raw) {
 const HOST_PORT = /(?<![\w.:\/@%~+-])(?:[\w.%~+-]+(?::[^\s"'`<>|@\/]*)?@)?(?:\[[0-9a-f:.]+\]|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*|\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}(?![\w.])[^\s"'`<>|]*/gi;
 function shareable(text) {
   let out = text;
-  for (const v of configured) out = out.split(v).join("<not recorded>");
+  for (const v of configured) out = out.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[^\\s\"'`<>|]*", "g"), "<not recorded>");
   return out.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>|]+/gi, shareableUrl)
     .replace(HOST_PORT, (token) => {
       const kept = shareableUrl(`http://${token}`);
