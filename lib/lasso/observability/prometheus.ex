@@ -19,6 +19,7 @@ defmodule Lasso.Observability.Prometheus do
   alias Lasso.BlockSync.Observation
   alias Lasso.BlockSync.Registry, as: BlockRegistry
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers.Catalog
 
@@ -410,7 +411,7 @@ defmodule Lasso.Observability.Prometheus do
   defp blocks_behind(_profile, _chain, _instance_id, _transport), do: :unknown
 
   defp circuit_state(id, transport) when is_binary(id) do
-    case Snapshot.lookup({id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({id, transport})) do
       {:ok, %{control_health: :degraded}} -> :half_open
       {:ok, %{state: state}} -> state
       :missing -> :unknown

@@ -7,7 +7,7 @@ defmodule Lasso.RPC.ProviderCapacity do
   for a known provider instance or `{:endpoint, url, transport}` for an
   unresolved discovery endpoint. Dispatch, connection and subscription facts
   also carry `facts.projection`, the `Lasso.Fleet.Projection` value of the
-  caller's generation, or `nil` without a builder.
+  publication the acquisition captured, or `nil` without a builder.
   """
   alias Lasso.RPC.HostHook
 

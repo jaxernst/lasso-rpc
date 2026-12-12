@@ -232,16 +232,13 @@ defmodule Lasso.RPC.TransportRegistry do
   defp reusable_after_pending_cleanup?(profile, chain_id, provider_id, channel) do
     key = {profile, chain_id, provider_id, channel.instance_id}
 
-    Enum.all?(:ets.lookup(:lasso_runtime_provider_cleanup, key), fn {_, removal_generation} ->
+    Enum.all?(:ets.lookup(:lasso_runtime_provider_cleanup, key), fn {_, removal_generation, _} ->
       channel.route_generation > removal_generation
     end)
   end
 
   defp do_get_channel(profile, chain_id, provider_id, transport, opts) do
-    deadline_us =
-      Keyword.get_lazy(opts, :deadline_us, fn ->
-        System.monotonic_time(:microsecond) + @registry_call_us
-      end)
+    deadline_us = opts[:deadline_us] || System.monotonic_time(:microsecond) + @registry_call_us
 
     if transport == :ws, do: await_first_connect(opts[:instance_id], deadline_us)
 

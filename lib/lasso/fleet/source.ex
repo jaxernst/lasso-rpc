@@ -21,7 +21,7 @@ defmodule Lasso.Fleet.Source do
   acknowledged version of a rejected document and push the rest. A push still
   checks the whole fleet: duplicate profile IDs, scoped slug collisions and the
   global publication mode. A host can also configure a `Lasso.Fleet.Projection`
-  builder to attach its own capacity facts to each prepared generation. A
+  builder to attach its own capacity facts to each generation it publishes. A
   rejection by validation or by that builder publishes nothing and leaves the
   revision available.
 

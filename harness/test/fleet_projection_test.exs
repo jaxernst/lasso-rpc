@@ -2,10 +2,8 @@ defmodule Lasso.Harness.FleetProjectionTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
-  alias Lasso.Core.Support.GapFiller
   alias Lasso.Fleet.Source
-  alias Lasso.Providers.{Catalog, InstanceId, InstanceSupervisor}
-  alias Lasso.RPC.Selection
+  alias Lasso.Providers.{Catalog, InstanceId, InstanceSupervisor, SocketSupervisor}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
   @moduletag :harness
@@ -103,13 +101,12 @@ defmodule Lasso.Harness.FleetProjectionTest do
     %{original: original, source: source}
   end
 
-  test "timed-out pushes each open sockets under their own projection and the limit holds",
+  test "a socket opens once its publication commits, under that projection, within the limit",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-overlap")
     first = document("overlap-first-protected", upstream, "/first")
     second = document("overlap-second-protected", upstream, "/second")
-    third = document("overlap-third", upstream, "/third")
-    [first_ws, second_ws, third_ws] = Enum.map([first, second, third], &ws_target/1)
+    [first_ws, second_ws] = Enum.map([first, second], &ws_target/1)
 
     try do
       assert :ok = Source.push({source, 1, original ++ [first]})
@@ -117,30 +114,19 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert_receive {:capacity, :connection, ^first_ws, ^first_build, {:granted, lease}}, 5_000
 
       publisher = hold_publication()
-
       assert {:error, :timeout} = Source.push({source, 2, original ++ [first, second]}, 50)
       second_build = built_for(second)
 
       assert_receive {:catalog_publication_phase, ^publisher, ref, :after_catalog_populate, _},
                      5_000
 
-      assert_receive {:capacity, :connection, ^second_ws, ^second_build, :denied}, 5_000
-
-      assert {:error, :timeout} =
-               Source.push({source, 3, original ++ [first, second, third]}, 50)
-
-      staged = Task.async(fn -> Source.push({source, 4, original ++ [first, third]}) end)
+      refute_receive {:capacity, :connection, ^second_ws, _, _}, 200
 
       Application.delete_env(:lasso, :catalog_publication_barrier)
       send(publisher, {:catalog_publication_continue, ref, :after_catalog_populate})
-      assert :ok = Task.await(staged, 10_000)
-
-      third_build = built_for(third)
-      assert_receive {:capacity, :connection, ^third_ws, ^third_build}, 5_000
-      assert length(Enum.uniq([first_build, second_build, third_build])) == 3
+      assert_receive {:capacity, :connection, ^second_ws, ^second_build, :denied}, 5_000
       refute_received {:capacity, :connection, ^second_ws, _, {:granted, _}}
       refute_received {:released, ^lease}
-      assert Catalog.snapshot().source_revisions[source] == 4
     after
       Fleet.stop(upstream)
     end
@@ -236,11 +222,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  test "a restarted connection or instance acquires under the committed projection",
+  test "a restarted socket acquires under the committed projection",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-restart")
     document = document("restart-protected", upstream, "/restart")
-    instance = instance_id(document)
     ws = ws_target(document)
 
     try do
@@ -254,11 +239,11 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
       assert :ok = Source.push({source, 2, original ++ [%{document | name: "Restart B"}]})
       b = built_for(document)
-      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
+      supervisor = socket_supervisor(document)
 
-      :ok = Supervisor.terminate_child(supervisor, {:ws_connection, instance})
+      :ok = Supervisor.terminate_child(supervisor, :ws_connection)
       assert_receive {:released, ^first}, 5_000
-      {:ok, _} = Supervisor.restart_child(supervisor, {:ws_connection, instance})
+      {:ok, _} = Supervisor.restart_child(supervisor, :ws_connection)
       assert_receive {:capacity, :connection, ^ws, ^b, {:granted, second}}, 5_000
 
       Process.exit(supervisor, :kill)
@@ -269,115 +254,98 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  test "a build that restarts a retained instance opens it under its own projection",
-       %{original: original, source: source} do
-    upstream = Fleet.start!(self(), "projection-prepared-restart")
-    document = document("prepared-restart", upstream, "/prepared")
-    instance = instance_id(document)
-    ws = ws_target(document)
-
-    try do
-      assert :ok = Source.push({source, 1, original ++ [document]})
-      a = built_for(document)
-      assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
-
-      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
-
-      :ok =
-        DynamicSupervisor.terminate_child(Lasso.Providers.InstanceDynamicSupervisor, supervisor)
-
-      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Restart B"}]})
-      b = built_for(document)
-      assert_receive {:capacity, :connection, ^ws, opened}, 5_000
-      assert opened == b
-    after
-      Fleet.stop(upstream)
-    end
-  end
-
-  test "a connection an abandoned build started restarts under the recovered projection",
+  test "a socket an abandoned build started never opens",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-abandoned")
-    document = document("abandoned", upstream, "/abandoned")
-    instance = instance_id(document)
-    ws = ws_target(document)
+    kept = document("abandoned-kept", upstream, "/kept")
+    added = document("abandoned-added-protected", upstream, "/added")
+    added_ws = ws_target(added)
 
     try do
-      assert :ok = Source.push({source, 1, original ++ [document]})
-      a = built_for(document)
-      assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
-
-      :ok =
-        DynamicSupervisor.terminate_child(
-          Lasso.Providers.InstanceDynamicSupervisor,
-          GenServer.whereis(InstanceSupervisor.via_name(instance))
-        )
-
+      assert :ok = Source.push({source, 1, original ++ [kept]})
+      built_for(kept)
       publisher = hold_publication()
-      renamed = %{document | name: "Abandoned B"}
-      Task.start(fn -> Source.push({source, 2, original ++ [renamed]}) end)
-      b = built_for(document)
+      Task.start(fn -> Source.push({source, 2, original ++ [kept, added]}) end)
+      built_for(added)
 
       assert_receive {:catalog_publication_phase, ^publisher, _, :after_catalog_populate, _},
                      5_000
 
-      assert_receive {:capacity, :connection, ^ws, ^b}, 5_000
+      supervisor = socket_supervisor(added)
+      :ok = Supervisor.terminate_child(supervisor, :ws_connection)
+      {:ok, _} = Supervisor.restart_child(supervisor, :ws_connection)
+      refute_receive {:capacity, :connection, ^added_ws, _, _}, 300
+      refute_received {:capacity, :connection, ^added_ws, _}
 
       Application.delete_env(:lasso, :catalog_publication_barrier)
       Process.exit(publisher, :kill)
 
-      Settle.await("a successor Publisher recovered the committed build", fn ->
+      Settle.await("a successor retired the abandoned socket", fn ->
         if Process.whereis(Catalog.Owner) not in [nil, publisher] and
-             not Lasso.Fleet.Publisher.recovery_pending?(),
-           do: {:ok, :recovered}
+             not Lasso.Fleet.Publisher.recovery_pending?() and socket_supervisor(added) == nil,
+           do: {:ok, :retired}
       end)
 
-      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
-      :ok = Supervisor.terminate_child(supervisor, {:ws_connection, instance})
-      {:ok, _} = Supervisor.restart_child(supervisor, {:ws_connection, instance})
-      assert_receive {:capacity, :connection, ^ws, restarted}, 5_000
-      assert restarted == a
+      refute_received {:capacity, :connection, ^added_ws, _, _}
+      refute_received {:capacity, :connection, ^added_ws, _}
+      assert Catalog.snapshot().source_revisions[source] == 1
     after
       Fleet.stop(upstream)
     end
   end
 
-  test "each backfill read takes its channel and facts from one current publication",
+  test "a live subscription keeps every event across a publication that retains its socket",
        %{original: original, source: source} do
-    upstream = Fleet.start!(self(), "projection-backfill")
-    document = http_only(document("backfill", upstream, "/backfill"))
-    [target] = http_targets(document)
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: nil} end)
+    upstream = Fleet.start!(self(), "projection-retained")
+    script_chain(upstream, chain)
+    document = gap_document("retained", [upstream])
+    [provider] = chain(document).providers
+    shared = %{provider | url: upstream.url <> "/shared"}
+
+    attached =
+      put_in(gap_document("retained-attached", [upstream]), [:chains, "anvil"], %{
+        chain(document)
+        | providers: [shared]
+      })
+
+    ws = ws_target(document)
+    port = LassoWeb.Endpoint.config(:http)[:port]
 
     try do
       assert :ok = Source.push({source, 1, original ++ [document]})
       a = built_for(document)
-      plan = backfill_plan(document)
-      assert {:ok, 1_000} = GapFiller.fetch_head(plan)
-      assert_receive {:capacity, :system_dispatch, ^target, ^a}, 5_000
+      assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/retained/priority/31337")
+      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], c: nil, late: nil}
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
+      w = emit(w, chain, w.subs[upstream.name], 101..103)
 
-      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Backfill B"}]})
-      b = built_for(document)
-      assert {:ok, 1_000} = GapFiller.fetch_head(plan)
-      assert_receive {:capacity, :system_dispatch, ^target, ^b}, 5_000
+      renamed = %{document | name: "Retained B"}
+      assert :ok = Source.push({source, 2, original ++ [renamed, attached]})
+      built_for(attached)
+      w = emit(w, chain, w.subs[upstream.name], 104..106)
 
-      moved = http_only(document("backfill", upstream, "/moved"))
-      assert :ok = Source.push({source, 3, original ++ [moved]})
-      built_for(moved)
-      assert {:error, :provider_removed} = GapFiller.fetch_head(plan)
-      refute_receive {:capacity, :system_dispatch, ^target, _}, 200
+      assert Enum.map(w.events, &hex(&1["number"])) == Enum.to_list(101..106)
+      assert [_] = w.subs[upstream.name]
+      refute_received {:capacity, :connection, _, _}
+      Rpc.close!(wire)
     after
       Fleet.stop(upstream)
+      Agent.stop(chain)
     end
   end
 
-  # A serves the stream, B replaces it over WebSocket and C, which has no socket, is the
-  # backfill's first source until a publication withdraws it mid-read.
+  # A serves the stream and B replaces it over WebSocket. C, which has no socket, is the
+  # backfill's first source until a publication replaces it with D under C's provider ID
+  # while B's block reads fail.
   @tag timeout: 60_000
-  test "a backfill whose source is withdrawn mid-run fills the gap from a published provider",
+  test "a backfill whose source is replaced mid-run fills the gap from the replacement",
        %{original: original, source: source} do
-    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil} end)
-    [a, b, c] = for name <- ~w(a b c), do: Fleet.start!(self(), "projection-gap-#{name}")
-    Enum.each([a, b, c], &script_chain(&1, chain))
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: nil} end)
+    [a, b, c, d] = for name <- ~w(a b c d), do: Fleet.start!(self(), "projection-gap-#{name}")
+    Enum.each([a, b, c, d], &script_chain(&1, chain))
     document = gap_document("gap", [a, b, c])
     assert :ok = Source.push({source, 1, original ++ [document]})
     built_for(document)
@@ -389,25 +357,25 @@ defmodule Lasso.Harness.FleetProjectionTest do
       Rpc.await_upstream_websocket(rpc(document), a)
       Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
       w = gap_until(w, &(&1.sub != nil and &1.subs[a.name] != nil), "subscriptions on A")
-
-      w =
-        Enum.reduce(101..105, w, fn n, w ->
-          Agent.update(chain, &%{&1 | head: n})
-          for report <- w.subs[a.name], do: Fleet.notify(report, gap_block(n))
-          gap_until(w, &(length(&1.events) == n - 100), "head #{n} from A")
-        end)
+      w = emit(w, chain, w.subs[a.name], 101..105)
 
       Agent.update(chain, &%{&1 | head: 108, dead: a.name, hold: c.name})
       :ok = Fleet.suspend_listener(a)
       for report <- w.subs[a.name], do: send(report.connection, :fixture_disconnect)
       w = gap_until(w, &(&1.holds != []), "a backfill read held on C")
 
-      # C retires once its held read finishes, so the push acknowledges after the release.
-      withdrawn = gap_document("gap", [a, b])
-      withdrawal = Task.async(fn -> Source.push({source, 2, original ++ [withdrawn]}, 20_000) end)
-      current = built_for(withdrawn)
+      [_, _, provider] = chain(document).providers
+      providers = List.replace_at(chain(document).providers, 2, %{provider | url: d.url})
+      replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: providers})
+      Agent.update(chain, &%{&1 | failing: b.name})
 
-      Settle.await("the withdrawal committed", fn ->
+      # C retires once its held read finishes, so the push acknowledges after the release.
+      replacement =
+        Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
+
+      current = built_for(replaced)
+
+      Settle.await("the replacement committed", fn ->
         if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
       end)
 
@@ -418,7 +386,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
       end
 
       w =
-        gap_until(%{w | holds: [], late: 0}, &(length(&1.events) == 8), "the gap from B", 20_000)
+        gap_until(%{w | holds: [], late: 0}, &(length(&1.events) == 8), "the gap from D", 20_000)
 
       Agent.update(chain, &%{&1 | head: 109})
       for report <- w.subs[b.name], do: Fleet.notify(report, gap_block(109))
@@ -427,19 +395,20 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert Enum.map(w.events, &hex(&1["number"])) == Enum.to_list(101..109)
       assert Enum.map(w.events, & &1["hash"]) == Enum.map(101..109, &gap_block(&1)["hash"])
       assert w.late == 0
-      [_a, b_http, c_http] = http_targets(document)
-      assert_received {:capacity, :system_dispatch, ^b_http, ^current}
+      [_a, _b, c_http] = http_targets(document)
+      [_a, _b, d_http] = http_targets(replaced)
+      assert_received {:capacity, :system_dispatch, ^d_http, ^current}
       refute_received {:capacity, :system_dispatch, ^c_http, ^current}
-      assert :ok = Task.await(withdrawal, 20_000)
+      assert :ok = Task.await(replacement, 20_000)
     after
-      Rpc.close!(wire)
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
       Fleet.resume_listener(a)
-      Enum.each([a, b, c], &Fleet.stop/1)
+      Enum.each([a, b, c, d], &Fleet.stop/1)
       Agent.stop(chain)
     end
   end
 
-  test "a transaction confirmation keeps the send's admitted projection",
+  test "a transaction confirmation acquires under the publication current when it runs",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-confirmation")
     held = make_ref()
@@ -456,19 +425,19 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert_receive {:fleet, _, %{action: {:hold, ^held}}}, 5_000
 
       assert :ok = Source.push({source, 2, original ++ [%{document | name: "Confirmation B"}]})
-      built_for(document)
+      b = built_for(document)
 
       rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
       assert :ok = Fleet.release(upstream, held, rejection)
       assert_receive {:capacity, :system_dispatch, ^target, confirmed}, 5_000
-      assert confirmed == a
+      assert confirmed == b
       assert %{body: %{"error" => _}} = Task.await(send)
     after
       Fleet.stop(upstream)
     end
   end
 
-  test "a reader keeps its captured projection until it finishes",
+  test "a failover attempt acquires under the publication current at failover",
        %{original: original, source: source} do
     primary = Fleet.start!(self(), "projection-reader-primary")
     fallback = Fleet.start!(self(), "projection-reader-fallback")
@@ -506,7 +475,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
                      5_000
 
       assert :ok = Fleet.release(primary, held, {:status, 503, [], "unavailable"})
-      assert_receive {:capacity, :dispatch, ^fallback_target, ^a}, 5_000
+      assert_receive {:capacity, :dispatch, ^fallback_target, ^b}, 5_000
       assert %{body: %{"result" => "0x2"}} = Task.await(request)
 
       Settle.await("the finished reader releases its projection", fn ->
@@ -602,7 +571,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
       id: "node",
       name: "Node",
       url: upstream.url <> path,
-      ws_url: upstream.ws_url,
+      ws_url: upstream.ws_url <> path,
       priority: 1,
       background_observations: false,
       subscribe_new_heads: false
@@ -650,19 +619,17 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
   defp ws_target(document), do: {:instance, instance_id(document), :ws}
 
+  defp socket_supervisor(document) do
+    socket = InstanceId.socket_id(31_337, hd(chain(document).providers))
+    GenServer.whereis(SocketSupervisor.via_name(socket))
+  end
+
   defp http_targets(document),
     do: for(p <- chain(document).providers, do: {:instance, InstanceId.derive(31_337, p), :http})
 
   defp rpc(document) do
     port = LassoWeb.Endpoint.config(:http)[:port]
     %{rpc_url: "http://127.0.0.1:#{port}/rpc/profile/#{document.slug}/priority/31337"}
-  end
-
-  defp backfill_plan(document) do
-    profile = document.profile_id
-    capture = Selection.capture(profile, 31_337, ConfigStore.profile_admission(profile))
-    {:ok, channel} = Selection.channel(capture, "node", :http)
-    GapFiller.Plan.new(profile, 31_337, channel, self(), 5_000)
   end
 
   defp gap_document(id, fleets) do
@@ -683,17 +650,19 @@ defmodule Lasso.Harness.FleetProjectionTest do
     put_in(doc, [:chains, "anvil"], %{chain(doc) | providers: providers})
   end
 
-  # Every upstream serves one chain at `head`; the dead one drops each request, and numbered
-  # block reads over HTTP on the held one wait for release.
+  # Every upstream serves one chain at `head`. The dead one drops each request, the failing
+  # one refuses HTTP, and numbered block reads over HTTP on the held one wait for release.
   defp script_chain(fleet, chain) do
     respond = fn answer ->
       {:respond,
        fn request, transport ->
          state = Agent.get(chain, & &1)
 
-         if state.dead == fleet.name,
-           do: {:disconnect, 1011},
-           else: answer.(request, transport, state)
+         cond do
+           state.dead == fleet.name -> {:disconnect, 1011}
+           state.failing == fleet.name and transport == :http -> {:status, 503, [], "down"}
+           true -> answer.(request, transport, state)
+         end
        end}
     end
 
@@ -736,6 +705,14 @@ defmodule Lasso.Harness.FleetProjectionTest do
   end
 
   defp gap_hash(n), do: "0x" <> Base.encode16(:crypto.hash(:sha256, "gap-#{n}"), case: :lower)
+
+  defp emit(w, chain, reports, range) do
+    Enum.reduce(range, w, fn n, w ->
+      Agent.update(chain, &%{&1 | head: n})
+      for report <- reports, do: Fleet.notify(report, gap_block(n))
+      gap_until(w, &(length(&1.events) == n - 100), "head #{n}")
+    end)
+  end
 
   defp gap_until(w, done?, name, timeout \\ 10_000),
     do: gap_until(w, done?, name, timeout, System.monotonic_time(:millisecond) + timeout)
@@ -840,7 +817,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
           into: MapSet.new(),
           do: div(size - @marker_base, @marker_step)
 
-    case Lasso.Fleet.Projection.value(Catalog.snapshot()[:projection]) do
+    case Catalog.snapshot()[:projection] do
       %{build: build} -> MapSet.put(held, build)
       nil -> held
     end

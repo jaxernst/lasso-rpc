@@ -1,9 +1,10 @@
 defmodule Lasso.Providers.InstanceId do
   @moduledoc """
-  Deterministic identity derivation for physical upstream connections.
+  Deterministic identity derivation for upstream instances and physical sockets.
 
-  A `provider_instance_id` uniquely identifies a physical upstream connection.
-  Identity is keyed by `(chain_id, normalized_url, normalized_ws_url, auth)`.
+  A `provider_instance_id` identifies an upstream instance: the unit of routing,
+  health and accounting. Identity is keyed by
+  `(chain_id, normalized_url, normalized_ws_url, auth)`.
   The optional `:isolated` sharing mode additionally salts the identity with a
   profile ID; otherwise matching authenticated endpoints are shared across
   profiles.
@@ -12,7 +13,8 @@ defmodule Lasso.Providers.InstanceId do
 
   HTTP and WebSocket endpoint URLs are both identity-relevant, so profiles with
   the same HTTP endpoint but different WebSocket configuration do not share an
-  instance.
+  instance. Instances that share a WebSocket endpoint and credentials share one
+  physical socket, keyed by `socket_id/3`.
   """
 
   alias Lasso.Config.ChainConfig.Provider
@@ -31,24 +33,48 @@ defmodule Lasso.Providers.InstanceId do
       salts the hash with the profile id and forces per-profile isolation.
   """
   @spec derive(pos_integer(), Provider.t(), keyword()) :: String.t()
-  def derive(chain_id, provider_config, opts \\ []) when is_integer(chain_id) and chain_id > 0 do
+  def derive(chain_id, provider_config, opts \\ []) when is_integer(chain_id) and chain_id > 0,
+    do:
+      hash_id(
+        chain_id,
+        provider_config.url,
+        Map.get(provider_config, :ws_url),
+        provider_config,
+        opts
+      )
+
+  @doc """
+  Derives the physical WebSocket key for a provider with a WebSocket URL.
+
+  The key covers the chain, normalized WS URL, credentials and the same isolation
+  boundary as `derive/3`, but not the HTTP URL, so logical instances that differ
+  only in their HTTP endpoint attach to one upstream socket. A WS-only provider's
+  socket key equals its instance ID.
+  """
+  @spec socket_id(pos_integer(), Provider.t(), keyword()) :: String.t()
+  def socket_id(chain_id, %{ws_url: ws_url} = provider_config, opts \\ [])
+      when is_integer(chain_id) and chain_id > 0 and is_binary(ws_url),
+      do: hash_id(chain_id, nil, ws_url, provider_config, opts)
+
+  defp hash_id(chain_id, url, ws_url, provider_config, opts) do
     sharing_mode = Keyword.get(opts, :sharing_mode, :auto)
     profile_id = Keyword.get(opts, :profile_id) || Keyword.get(opts, :profile)
-
-    url = optional_normalize_url(provider_config.url)
-    ws_url = optional_normalize_url(Map.get(provider_config, :ws_url))
+    normalized_url = optional_normalize_url(url)
+    normalized_ws_url = optional_normalize_url(ws_url)
     auth = auth_fingerprint(provider_config)
 
     hash_input =
       cond do
         sharing_mode == :isolated and is_binary(profile_id) ->
-          :erlang.term_to_binary({chain_id, url, ws_url, auth, {:profile, profile_id}})
+          :erlang.term_to_binary(
+            {chain_id, normalized_url, normalized_ws_url, auth, {:profile, profile_id}}
+          )
 
         sharing_mode == :isolated ->
           raise ArgumentError, "sharing_mode :isolated requires :profile_id or :profile"
 
         true ->
-          :erlang.term_to_binary({chain_id, url, ws_url, auth})
+          :erlang.term_to_binary({chain_id, normalized_url, normalized_ws_url, auth})
       end
 
     hash_suffix =
@@ -56,9 +82,7 @@ defmodule Lasso.Providers.InstanceId do
       |> Base.encode16(case: :lower)
       |> binary_part(0, 12)
 
-    host_hint = extract_host_hint(provider_config.url || provider_config.ws_url)
-
-    "#{chain_id}:#{host_hint}:#{hash_suffix}"
+    "#{chain_id}:#{extract_host_hint(url || ws_url)}:#{hash_suffix}"
   end
 
   @doc """

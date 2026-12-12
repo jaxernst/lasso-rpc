@@ -65,9 +65,9 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
 
   defp cleanup_connection(endpoint) do
     # Clean up WebSocket connection
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}}) do
+    case GenServer.whereis(ws_name) do
       nil -> :ok
       pid when is_pid(pid) -> if Process.alive?(pid), do: GenServer.stop(pid, :normal)
     end
@@ -113,6 +113,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
       task =
         Task.async(fn ->
           Connection.request(
+            resolve_instance_id(endpoint),
             resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
@@ -196,6 +197,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
         Task.async(fn ->
           Connection.request(
             resolve_instance_id(endpoint),
+            resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
             5_000
@@ -254,7 +256,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
 
       # Connection should be healthy
       assert Process.alive?(pid)
-      status = Connection.status(resolve_instance_id(endpoint))
+      status = socket_status(resolve_instance_id(endpoint))
       assert status.connected == true
 
       cleanup_connection(endpoint)
@@ -293,6 +295,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
       result =
         Connection.request(
           resolve_instance_id(endpoint),
+          resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
           2_000
@@ -319,6 +322,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
       task =
         Task.async(fn ->
           Connection.request(
+            resolve_instance_id(endpoint),
             resolve_instance_id(endpoint),
             "eth_blockNumber",
             [],
@@ -415,6 +419,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
       result =
         Connection.request(
           resolve_instance_id(endpoint),
+          resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
           2_000
@@ -479,6 +484,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
           Task.async(fn ->
             Connection.request(
               resolve_instance_id(endpoint),
+              resolve_instance_id(endpoint),
               "eth_blockNumber",
               [],
               500
@@ -502,6 +508,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
 
       result =
         Connection.request(
+          resolve_instance_id(endpoint),
           resolve_instance_id(endpoint),
           "eth_blockNumber",
           [],
@@ -537,6 +544,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
         for _i <- 1..3 do
           Task.async(fn ->
             Connection.request(
+              resolve_instance_id(endpoint),
               resolve_instance_id(endpoint),
               "eth_blockNumber",
               [],
@@ -579,7 +587,7 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
         for i <- 1..10 do
           Task.async(fn ->
             # Query status multiple times
-            status = Connection.status(resolve_instance_id(endpoint))
+            status = socket_status(resolve_instance_id(endpoint))
             {i, status}
           end)
         end
@@ -629,4 +637,6 @@ defmodule Lasso.Integration.WebSocketEdgeCasesTest do
       cleanup_connection(endpoint)
     end
   end
+
+  defp socket_status(socket_id), do: GenServer.call(Connection.via_socket(socket_id), :status)
 end

@@ -57,31 +57,30 @@ Set `:lasso, :fleet_projection` to a module implementing `Lasso.Fleet.Projection
 to attach host facts to each generation. The Publisher calls its `build/1` with
 the validated fleet before the build starts any provider worker. The input lists
 each profile's scope and slug, each finalized instance ID with its chain, capacity
-targets and referencing profiles, and each profile's provider reference with its
-descriptor. `{:ok, projection}` attaches the value to that generation. An error,
-raise or invalid return rejects the build: nothing is published and the revision
-stays available. Rebuilding or recovering a committed generation reuses its
-projection without calling `build/1`. The callback runs inside the Publisher with
-no deadline, so it must do only local, non-blocking work and return immutable
-data. The provider capacity adapter receives the value as `facts.projection`. A
-routed request uses the generation it was admitted under for its whole life; when
-a failover refreshes a stale plan, it skips instances that generation does not
-hold. Work a request owns, such as a transaction confirmation or a stale-read
-hedge, keeps that request's admitted generation. Each stream backfill read is its
-own acquisition and takes the current publication; once that publication no longer
-holds the backfill's instance, the read is refused and the stream replans the
-range onto a provider the publication holds. A subscription uses the generation
-its pool captured to open it. An upstream WebSocket connection a build starts
-waits for that build's projection until the build publishes or its Publisher
-exits; any other start, including a restart after that, uses the committed
-publication's; and each later publication that keeps the instance hands its
-projection to the live connection. Core keeps no table of projections: each one
-lives in its publication, the captures of readers still serving from it and the
-connections using it, and is reclaimed with them. Supervisor start arguments never
-hold one, so a restart cannot replay an old generation. A failed or rejected build
-leaves nothing behind, whether or not its caller timed out. Connections share one
-encoded copy per generation and decode it on each acquire, so keep the projection
-compact.
+targets, physical socket and referencing profiles, and each profile's provider
+reference with its descriptor. `{:ok, projection}` attaches the value to that
+generation. An error, raise or invalid return rejects the build: nothing is
+published and the revision stays available. Rebuilding or recovering a committed
+generation reuses its projection without calling `build/1`. The callback runs
+inside the Publisher with no deadline, so it must do only local, non-blocking work
+and return immutable data. The provider capacity adapter receives the value as
+`facts.projection`. Each acquisition takes its channel and projection from one
+capture of the committed publication, and a failover that refreshes a stale plan
+takes both from the fresh capture. Work a request starts, such as a transaction
+confirmation, a stale-read hedge or a stream backfill read, makes its own
+acquisition under the publication current when it runs and is refused if that
+publication no longer holds its instance. A stream then replans the remaining
+range onto a current instance; with no current source the range waits until the
+stream's recovery deadline, after which the stream ends continuity as it does for
+any unrecoverable gap. A lease already held keeps the facts it was acquired with.
+A build may start a physical socket's workers before it commits, but the socket
+connects only once the committed publication holds it, and every connect,
+including a restart, acquires under that publication's projection. A WebSocket
+request that finds a committed socket still on its first connect waits for it
+within its deadline. Core keeps no table of projections: each one lives in its
+publication and the captures of work still running under it, and is reclaimed with
+them. A failed or rejected build leaves nothing behind, whether or not its caller
+timed out.
 
 ---
 
@@ -208,11 +207,12 @@ Lasso.Application (:rest_for_one)
 │   ├── Lasso.Benchmarking.BenchmarkStore
 │   ├── Lasso.Benchmarking.Persistence
 │   ├── Lasso.Providers.InstanceDynamicSupervisor
-│   │   └── InstanceSupervisor {instance_id}
-│   │       ├── CircuitBreaker {instance_id, :http}
-│   │       ├── CircuitBreaker {instance_id, :ws}
-│   │       ├── WSConnection {instance_id}
-│   │       └── InstanceSubscriptionManager {instance_id}
+│   │   ├── InstanceSupervisor {instance_id}
+│   │   │   └── CircuitBreaker {instance_id, :http}
+│   │   └── SocketSupervisor {socket_id}
+│   │       ├── CircuitBreaker {socket_id, :ws}
+│   │       ├── InstanceSubscriptionManager {socket_id}
+│   │       └── WSConnection {socket_id}
 │   ├── Lasso.Providers.ProbeSupervisor
 │   │   └── ProbeCoordinator {chain}
 │   ├── Lasso.BlockSync.DynamicSupervisor
@@ -277,10 +277,33 @@ so publication depends on local worker startup.
 
 **Lasso.Providers.InstanceSupervisor**
 
-- Per-instance supervisor for shared circuit breakers, WebSocket connection, and upstream subscription manager
-- One supervisor per unique `instance_id` (derived from chain + URL + auth)
+- Per-instance supervisor for the instance's shared HTTP circuit breaker
+- One supervisor per unique `instance_id` (derived from chain + URL + WS URL + auth)
 - Started under `InstanceDynamicSupervisor`
-- Children: CircuitBreaker (HTTP), CircuitBreaker (WS), WSConnection, InstanceSubscriptionManager
+- Children: CircuitBreaker (HTTP), when the instance has an HTTP URL
+
+**Lasso.Providers.SocketSupervisor**
+
+- Owns one physical upstream WebSocket, its WS circuit breaker and its subscription
+  manager
+- One supervisor per unique `socket_id` (derived from chain + WS URL + auth and the
+  same isolation boundary as the instance, but not the HTTP URL)
+- Instances that differ only in their HTTP URL attach to one socket. Routing, health,
+  HTTP circuits and accounting stay on each instance ID. The socket stores its
+  connection status once under its socket ID; `InstanceState.read_ws_status/1`
+  resolves an attached instance to it. An instance's subscriptions move with the
+  socket on failover
+- The socket's WS breaker judges the one connection for every attached instance.
+  Readers holding an instance ID (selection and failover, reconnect admission,
+  Prometheus circuit gauges, diagnostics and the dashboard) resolve it with
+  `CircuitBreaker.owner/1`, and its transition telemetry and circuit events name each
+  attached instance, so metric labels stay per instance. Withdrawing one attachment
+  leaves the breaker and the connection status as they were; both clear when the
+  socket retires
+- Retiring an instance releases only its own subscription members. The socket closes
+  when its last attached instance is retired
+- `Lasso.Providers.Catalog.physical_sockets/0` returns each socket ID with its
+  attached instance IDs from the committed fleet
 
 **Lasso.Providers.ProbeCoordinator**
 
@@ -306,16 +329,16 @@ so publication depends on local worker startup.
 
 **CircuitBreaker** (`Lasso.Core.Support.CircuitBreaker`)
 
-- GenServer tracking failures per `{instance_id, transport}`
+- GenServer tracking failures per `{instance_id, :http}` or per `{socket_id, :ws}`
 - Implements open/half-open/closed state machine
-- Writes state to `:lasso_instance_state` ETS on every transition
+- Writes its snapshot on every transition; circuit readers use the snapshot
 - Shared across all profiles using the same upstream
 
 **WSConnection** (`Lasso.RPC.Transport.WebSocket.Connection`)
 
-- GenServer managing persistent WebSocket connection
-- Started under InstanceSupervisor with the instance configuration supplied by the fleet
-- Shared across all profiles using the same upstream
+- GenServer managing one physical upstream WebSocket
+- Started under SocketSupervisor with the socket configuration supplied by the fleet
+- Shared across all profiles and instances attached to the same socket
 
 **BlockSync.Supervisor** (`Lasso.BlockSync.Supervisor`)
 
@@ -338,10 +361,13 @@ so publication depends on local worker startup.
 
 **InstanceSubscriptionManager** (`Lasso.Core.Streaming.InstanceSubscriptionManager`)
 
-- Per-instance_id GenServer managing upstream WebSocket subscriptions
+- Per-socket GenServer managing upstream WebSocket subscriptions for every attached instance
 - Handles subscription lifecycle (`eth_subscribe`, `eth_unsubscribe`) with the upstream provider
-- Receives events from WSConnection via PubSub topic `ws:subs:instance:{instance_id}`
-- Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry)
+- Opens one upstream subscription per key per socket and tracks members by instance
+- Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
+  addressing each event to every attached instance
+- Detects stale `newHeads` at the shortest `new_heads_timeout_ms` among the profiles attached
+  through its instances, read from the socket's fleet row
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -814,7 +840,9 @@ selection API and its types. `select_channels/4` returns a plain list of
 
 ## Circuit Breaker System
 
-Per-provider, per-transport circuit breakers.
+Per-instance HTTP circuit breakers and per-socket WS circuit breakers. Instances
+attached to one physical socket share its WS breaker, because one connection's
+failures say the same thing about each of them.
 
 ### State Machine
 
@@ -975,7 +1003,10 @@ definitive connection loss. A timed-out subscribe keeps its lease until the
 connection is lost, since the upstream subscription ID is unknown.
 An acquire callback failure is counted and routing proceeds without a lease.
 Each acquire receives a `target` in its facts. Routed work uses
-`{:instance, instance_id, transport}`. Unresolved discovery uses
+`{:instance, instance_id, transport}`. A physical socket takes one connection
+lease however many instances attach to it. Connection and subscription
+acquires add a `socket` fact with the socket ID, and their target names an
+attached instance. Unresolved discovery uses
 `{:endpoint, url, transport}`, using the run's input URL without Basic
 credentials and the transport indicated by its scheme. Discovery acquires
 one lease before a run and holds it across all of its HTTP and WebSocket
@@ -985,7 +1016,7 @@ Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
 lease if that owner is killed. With a `Lasso.Fleet.Projection` builder
 configured, dispatch, connection and subscription facts also carry the
-`projection` of the caller's generation.
+`projection` of the publication the acquisition captured.
 
 ### Client-Visible Metadata (Opt-in)
 

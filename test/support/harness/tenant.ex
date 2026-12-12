@@ -188,7 +188,9 @@ defmodule Lasso.Test.Harness.Tenant do
     instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
 
     connected? =
-      match?([{_, _}], Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance})) and
+      is_pid(
+        GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance))
+      ) and
         Lasso.RPC.Transport.WebSocket.Connection.status(instance).connected
 
     cond do

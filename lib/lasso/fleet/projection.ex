@@ -10,7 +10,8 @@ defmodule Lasso.Fleet.Projection do
     * `:generation`, the route generation the build publishes as;
     * `:profiles`, each exact profile ID with its `:scope` and `:slug`;
     * `:instances`, each finalized instance ID with its `:chain_id`, the capacity
-      `:targets` it serves and the profile IDs that reference it;
+      `:targets` it serves, the `:ws_socket_id` of the physical socket it attaches
+      to (or nil) and the profile IDs that reference it;
     * `:references`, each `{profile_id, chain_id, provider_id}` with its
       `:instance_id` and the document's `:provider` descriptor.
 
@@ -26,24 +27,22 @@ defmodule Lasso.Fleet.Projection do
   across generations.
 
   Core passes the projection as `facts.projection` to `Lasso.RPC.ProviderCapacity`.
-  A routed request uses the generation it was admitted under for its whole life;
-  if a failover refreshes a stale plan, it skips instances that generation does not
-  hold. Work a request owns, such as a transaction confirmation or a stale-read
-  hedge, keeps that request's admitted generation. Each stream backfill read is its
-  own acquisition and takes the current publication; once that publication no
-  longer holds the backfill's instance, the read is refused and the stream replans
-  the range onto a provider the publication holds. A subscription uses the
-  generation its pool captured to open it. An upstream WebSocket connection a build
-  starts waits for that build's projection until the build publishes or its
-  Publisher exits; any other start, including a restart after that, uses the
-  committed publication's projection. Each later publication that keeps the instance hands its projection
-  to the live connection. Without a configured builder,
-  `facts.projection` is `nil`.
+  Each acquisition takes its channel and projection from one capture of the
+  committed publication, and a failover that refreshes a stale plan takes both
+  from the fresh capture. Work a request starts, such as a transaction
+  confirmation, a stale-read hedge or a stream backfill read, makes its own
+  acquisition under the publication current when it runs and is refused if that
+  publication no longer holds its instance. A stream then replans the remaining
+  range onto a current instance; with no current source the range waits until the
+  stream's recovery deadline. A lease already held keeps the facts it was acquired
+  with. A build may start a physical socket's workers before it commits, but the
+  socket connects only once the committed publication holds it, and every connect,
+  including a restart, acquires under that publication's projection. Without a
+  configured builder, `facts.projection` is `nil`.
 
   Core keeps no table of projections. A generation's projection lives in its
-  publication, its readers' captures and the connections using it, so it is
-  reclaimed with them. Connections share one encoded copy per generation and
-  decode it for each acquire.
+  publication and in the captures of work still running under it, so it is
+  reclaimed with them.
   """
 
   alias Lasso.RPC.HostHook
@@ -55,6 +54,7 @@ defmodule Lasso.Fleet.Projection do
             String.t() => %{
               chain_id: pos_integer(),
               targets: [Lasso.RPC.ProviderCapacity.target()],
+              ws_socket_id: String.t() | nil,
               profiles: [String.t()]
             }
           },
@@ -102,6 +102,7 @@ defmodule Lasso.Fleet.Projection do
            %{
              chain_id: instance.chain_id,
              targets: targets(id, instance),
+             ws_socket_id: instance.ws_socket_id,
              profiles: Map.fetch!(fleet.rows, {:instance_refs, id})
            }}
         end,
