@@ -82,9 +82,9 @@ defmodule Lasso.Testing.MockWSProvider do
              {chain_id, spec, instance_id, socket_id},
              name: Lasso.RPC.Transport.WebSocket.Connection.via_socket(socket_id)
            ) do
-      Enum.each([:http, :ws], fn transport ->
+      Enum.each([{instance_id, :http}, {socket_id, :ws}], fn breaker_id ->
         Snapshot.put(%Snapshot{
-          breaker_id: {instance_id, transport},
+          breaker_id: breaker_id,
           state: :closed,
           generation: 1,
           epoch: System.unique_integer([:positive, :monotonic]),

@@ -533,12 +533,14 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     for {provider, transport} <- [{"bad-a", :ws}, {"capable", :http}] do
       id = Catalog.lookup_instance_id("public", chain, provider)
 
+      breaker_id = CircuitBreaker.owner({id, transport})
+
       :sys.replace_state(
-        GenServer.whereis(CircuitBreaker.via_name({id, transport})),
+        GenServer.whereis(CircuitBreaker.via_name(breaker_id)),
         &%{&1 | state: :half_open}
       )
 
-      {:ok, breaker} = Snapshot.lookup({id, transport})
+      {:ok, breaker} = Snapshot.lookup(breaker_id)
       Snapshot.put(%{breaker | state: :half_open})
     end
 
@@ -581,8 +583,8 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
     [{^key, channel}] = :ets.lookup(:transport_channel_cache, key)
 
     action = fn ->
-      CircuitBreaker.open({rejected, :ws})
-      assert CircuitBreaker.get_state({rejected, :ws}).state == :open
+      CircuitBreaker.open(CircuitBreaker.owner({rejected, :ws}))
+      assert CircuitBreaker.get_state(CircuitBreaker.owner({rejected, :ws})).state == :open
     end
 
     :ets.insert(
@@ -759,8 +761,9 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :connected}})
 
       for transport <- provider.transports do
-        CircuitBreaker.close({id, transport})
-        assert CircuitBreaker.get_state({id, transport}).state == :closed
+        breaker_id = CircuitBreaker.owner({id, transport})
+        CircuitBreaker.close(breaker_id)
+        assert CircuitBreaker.get_state(breaker_id).state == :closed
         Lasso.BlockSync.Registry.put_height(chain, id, 100_000_000, transport)
 
         channel =

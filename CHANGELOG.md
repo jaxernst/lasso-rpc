@@ -14,6 +14,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- Each physical socket owns one WS circuit breaker, keyed `{socket_id, :ws}` and supervised with the socket. `Lasso.Core.Support.CircuitBreaker.owner/1` resolves the breaker that judges an instance's transport. WS circuit metrics and events keep their per-instance labels, and withdrawing one attached instance leaves the shared breaker as it was.
 - `Lasso.RPC.Transport.WebSocket.Connection.request` takes the physical socket ID before the attached instance whose request budget it charges, and `Connection.via_socket/1` names a socket directly.
 - WebSocket connection telemetry and the upstream subscription events identify the physical socket. Connection events carry the socket ID as `provider_id`, which Prometheus exposes as the `instance_id` label, and `[:lasso, :upstream_subscriptions, _]` events carry `socket_id` in place of `instance_id`. The two IDs differ for a provider with both an HTTP and a WebSocket URL.
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.

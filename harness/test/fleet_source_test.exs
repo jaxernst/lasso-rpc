@@ -1214,7 +1214,14 @@ defmodule Lasso.Harness.FleetSourceTest do
 
       socket = Process.monitor(upstream.connection)
       manager = GenServer.whereis(Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance))
-      circuit = GenServer.whereis(Lasso.Core.Support.CircuitBreaker.via_name({instance, :ws}))
+
+      circuit =
+        GenServer.whereis(
+          Lasso.Core.Support.CircuitBreaker.via_name(
+            Lasso.Core.Support.CircuitBreaker.owner({instance, :ws})
+          )
+        )
+
       Process.exit(manager, :kill)
 
       assert_receive {:DOWN, ^socket, :process, _, _}, 3_000
@@ -1226,7 +1233,11 @@ defmodule Lasso.Harness.FleetSourceTest do
 
       refute replacement.connection == upstream.connection
 
-      assert GenServer.whereis(Lasso.Core.Support.CircuitBreaker.via_name({instance, :ws})) ==
+      assert GenServer.whereis(
+               Lasso.Core.Support.CircuitBreaker.via_name(
+                 Lasso.Core.Support.CircuitBreaker.owner({instance, :ws})
+               )
+             ) ==
                circuit
 
       deliver_head(replacement, tenant.profile, instance, 711)

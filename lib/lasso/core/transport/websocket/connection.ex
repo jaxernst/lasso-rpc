@@ -373,8 +373,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     # Check circuit state manually instead of using CircuitBreaker.call
     # This prevents successful connections from resetting the failure count,
     # allowing disconnect failures to accumulate for "accept then drop" patterns
-    case circuits_open?(state, &match?(%{state: :open}, CircuitBreaker.get_state(&1))) do
-      true ->
+    case CircuitBreaker.get_state(circuit(state)) do
+      %{state: :open} ->
         Logger.debug("Circuit breaker open for #{state.endpoint.id}, skipping connect attempt")
 
         jerr =
@@ -400,7 +400,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         state = schedule_reconnect(state)
         {:noreply, state}
 
-      false ->
+      _ ->
         do_connect(state)
     end
   end
@@ -465,7 +465,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     if jerr.breaker_penalty? do
-      _ = report_circuits(state, jerr)
+      _ = CircuitBreaker.report_external_bounded(circuit(state), {:error, jerr})
     end
 
     :telemetry.execute(
@@ -1107,7 +1107,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           {:ws_stable, provider_id}
         end)
 
-        signal_circuit_recovery(state)
+        CircuitBreaker.signal_recovery_cast(circuit(state))
 
         %{state | reconnect_attempts: 0, connection_stable: true}
       else
@@ -1354,7 +1354,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     circuit_state =
       if should_penalize do
-        report_circuits(state, jerr_with_penalty)
+        CircuitBreaker.report_external_bounded(circuit(state), {:error, jerr_with_penalty})
       else
         :not_penalized
       end
@@ -1472,7 +1472,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         breaker_penalty: jerr_with_penalty.breaker_penalty?
       )
 
-      circuit_state = report_circuits(state, jerr_with_penalty)
+      circuit_state =
+        CircuitBreaker.report_external_bounded(circuit(state), {:error, jerr_with_penalty})
 
       Logger.debug("Circuit breaker state after disconnect",
         provider_id: state.endpoint.id,
@@ -1650,7 +1651,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:ws_stable, provider_id}
     end)
 
-    signal_circuit_recovery(state)
+    CircuitBreaker.signal_recovery_cast(circuit(state))
 
     {:noreply,
      %{state | reconnect_attempts: 0, stability_timer_ref: nil, connection_stable: true}}
@@ -1718,7 +1719,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     # Always penalize circuit breaker for unexpected exits
     jerr_with_penalty = %{jerr | breaker_penalty?: true}
-    circuit_state = report_circuits(state, jerr_with_penalty)
+
+    circuit_state =
+      CircuitBreaker.report_external_bounded(circuit(state), {:error, jerr_with_penalty})
 
     Logger.debug("Circuit breaker state after WebSocket client exit",
       provider_id: state.endpoint.id,
@@ -1966,8 +1969,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   defp schedule_reconnect_with_circuit_check(state) do
-    case circuits_open?(state, &match?({:ok, %Snapshot{state: :open}}, Snapshot.lookup(&1))) do
-      true ->
+    case Snapshot.lookup(circuit(state)) do
+      {:ok, %Snapshot{state: :open}} ->
         # Circuit is open - use longer delay before next reconnect attempt
         Logger.debug("Circuit breaker open for #{state.endpoint.id}, delaying reconnect")
 
@@ -1996,7 +1999,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         write_ws_status(new_state, :reconnecting)
         new_state
 
-      false ->
+      _ ->
         # Circuit closed or half-open - use normal reconnect logic
         schedule_reconnect(state)
     end
@@ -2877,17 +2880,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp lead_instance(state), do: List.first(state.attached, state.socket_id)
 
-  defp circuits_open?(%{attached: []}, _open?), do: false
-
-  defp circuits_open?(state, open?),
-    do: Enum.all?(state.attached, &open?.({&1, :ws}))
-
-  defp report_circuits(state, jerr),
-    do:
-      Enum.map(state.attached, &CircuitBreaker.report_external_bounded({&1, :ws}, {:error, jerr}))
-
-  defp signal_circuit_recovery(state),
-    do: Enum.each(state.attached, &CircuitBreaker.signal_recovery_cast({&1, :ws}))
+  defp circuit(state), do: {state.socket_id, :ws}
 
   # Instances attached since the last announcement learn the socket's current state.
   defp announce_attached(state, attached) do

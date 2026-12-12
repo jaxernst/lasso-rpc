@@ -124,8 +124,10 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     instance_id = Catalog.lookup_instance_id(profile, chain_id, "certifiable")
     :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
 
+    breaker_id = Lasso.Core.Support.CircuitBreaker.owner({instance_id, :ws})
+
     Snapshot.put(%Snapshot{
-      breaker_id: {instance_id, :ws},
+      breaker_id: breaker_id,
       state: :closed,
       generation: 1,
       epoch: 1,
@@ -167,7 +169,7 @@ defmodule Lasso.Core.Streaming.StreamCoordinatorBackgroundOwnerTest do
     on_exit(fn ->
       :ets.delete(:lasso_instance_state, {:ws_status, instance_id})
       :ets.delete(:transport_channel_cache, {profile, chain_id, "certifiable", :ws})
-      :ets.delete(Storage.snapshot_table(), {instance_id, :ws})
+      :ets.delete(Storage.snapshot_table(), breaker_id)
       ChainHelper.remove_chain(profile, chain_id)
       Catalog.build_from_config()
     end)

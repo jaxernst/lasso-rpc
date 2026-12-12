@@ -3,13 +3,16 @@ defmodule Lasso.Providers.SocketSupervisor do
   Supervises one physical upstream WebSocket and the subscriptions multiplexed on it.
 
   Logical instances with the same socket key (`Lasso.Providers.InstanceId.socket_id/3`)
-  attach to one socket. Each instance keeps its own routing identity, circuit breakers
-  and accounting; the socket fans connection state out to every attached instance.
+  attach to one socket. The socket's WS circuit breaker judges the physical connection
+  for every attached instance and retires with the socket. Each instance keeps its own
+  routing identity, HTTP circuit breaker and accounting; the socket fans connection
+  state out to every attached instance.
   """
 
   use Supervisor
 
   alias Lasso.Core.Streaming.InstanceSubscriptionManager
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.Transport.WebSocket.Connection
 
@@ -20,6 +23,13 @@ defmodule Lasso.Providers.SocketSupervisor do
   @impl true
   def init({socket_id, socket}) do
     children = [
+      %{
+        id: {:circuit, :ws},
+        start:
+          {CircuitBreaker, :start_link,
+           [{{socket_id, :ws}, CircuitBreaker.transport_config(:ws)}]},
+        shutdown: 5_000
+      },
       %{
         id: :subscription_manager,
         start: {InstanceSubscriptionManager, :start_link, [{socket_id, socket}]},

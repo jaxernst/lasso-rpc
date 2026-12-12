@@ -9,6 +9,7 @@ defmodule Lasso.RPC.Selection.Exhaustion do
   require Logger
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot, as: BreakerSnapshot
   alias Lasso.Providers.{Catalog, InstanceState}
 
@@ -214,7 +215,7 @@ defmodule Lasso.RPC.Selection.Exhaustion do
   end
 
   defp breaker(instance, transport) do
-    case BreakerSnapshot.lookup({instance, transport}) do
+    case BreakerSnapshot.lookup(CircuitBreaker.owner({instance, transport})) do
       {:ok, snapshot} ->
         owner_alive? = Process.alive?(snapshot.owner_pid)
 

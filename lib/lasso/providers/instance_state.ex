@@ -7,6 +7,7 @@ defmodule Lasso.Providers.InstanceState do
   functions with consistent default shapes and `ArgumentError` guards.
   """
 
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.{ControlRing, Snapshot, Storage}
 
   @default_probe %{
@@ -219,7 +220,7 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp live_circuit_snapshot(instance_id, transport) do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{owner_pid: owner_pid, ready?: true} = snapshot} when is_pid(owner_pid) ->
         if Process.alive?(owner_pid), do: {:ok, snapshot}, else: :unavailable
 
@@ -336,7 +337,7 @@ defmodule Lasso.Providers.InstanceState do
   def record_rate_limit(instance_id, transport, ttl_ms, epoch)
       when is_binary(instance_id) and transport in [:http, :ws] and is_integer(ttl_ms) and
              ttl_ms > 0 and is_integer(epoch) and epoch >= 0 do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: ^epoch, owner_pid: owner}} when is_pid(owner) ->
         if Process.alive?(owner) do
           put_longer_rate_limit({:rate_limit, instance_id, transport}, %{
@@ -354,7 +355,7 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp local_circuit_epoch(instance_id, transport) do
-    case Snapshot.lookup({instance_id, transport}) do
+    case Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
       {:ok, %{epoch: epoch}} -> epoch
       _missing -> nil
     end
@@ -363,7 +364,8 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   defp current_local_cooldown?(%{circuit_epoch: _} = cooldown, instance_id, transport),
-    do: current_cooldown?(cooldown, Snapshot.lookup({instance_id, transport}))
+    do:
+      current_cooldown?(cooldown, Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})))
 
   defp current_local_cooldown?(_unscoped, _instance_id, _transport), do: true
 
@@ -492,8 +494,6 @@ defmodule Lasso.Providers.InstanceState do
       {:chain_identity, instance_id, :http},
       {:health_block_sync, instance_id},
       {:health_routing, instance_id},
-      {:circuit, instance_id, :http},
-      {:circuit, instance_id, :ws},
       {:rate_limit, instance_id, :http},
       {:rate_limit, instance_id, :ws},
       {:rate_limit_routing, instance_id, :http},
@@ -511,13 +511,20 @@ defmodule Lasso.Providers.InstanceState do
 
     clear_scoped_routing_state(instance_id)
 
-    Enum.each([:http, :ws], fn transport ->
-      breaker_id = {instance_id, transport}
-      clear_breaker_table(Storage.snapshot_table(), breaker_id)
-      clear_breaker_table(Storage.lease_table(), breaker_id)
-      ControlRing.delete(breaker_id)
-    end)
+    clear_breaker({instance_id, :http})
+  end
 
+  @doc """
+  Deletes a retired breaker's snapshot, lease and control ring. A socket's WS breaker
+  is cleared only when the socket retires, so withdrawing one attached instance leaves
+  it as it was.
+  """
+  @spec clear_breaker(CircuitBreaker.breaker_id()) :: :ok
+  def clear_breaker({id, transport} = breaker_id) do
+    clear_breaker_table(:lasso_instance_state, {:circuit, id, transport})
+    clear_breaker_table(Storage.snapshot_table(), breaker_id)
+    clear_breaker_table(Storage.lease_table(), breaker_id)
+    ControlRing.delete(breaker_id)
     :ok
   end
 

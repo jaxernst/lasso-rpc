@@ -171,9 +171,9 @@ Lasso.Application (:rest_for_one)
 │   ├── Lasso.Benchmarking.Persistence
 │   ├── Lasso.Providers.InstanceDynamicSupervisor
 │   │   ├── InstanceSupervisor {instance_id}
-│   │   │   ├── CircuitBreaker {instance_id, :http}
-│   │   │   └── CircuitBreaker {instance_id, :ws}
+│   │   │   └── CircuitBreaker {instance_id, :http}
 │   │   └── SocketSupervisor {socket_id}
+│   │       ├── CircuitBreaker {socket_id, :ws}
 │   │       ├── InstanceSubscriptionManager {socket_id}
 │   │       └── WSConnection {socket_id}
 │   ├── Lasso.Providers.ProbeSupervisor
@@ -240,20 +240,27 @@ so publication depends on local worker startup.
 
 **Lasso.Providers.InstanceSupervisor**
 
-- Per-instance supervisor for shared circuit breakers
+- Per-instance supervisor for the instance's shared HTTP circuit breaker
 - One supervisor per unique `instance_id` (derived from chain + URL + WS URL + auth)
 - Started under `InstanceDynamicSupervisor`
-- Children: CircuitBreaker (HTTP), CircuitBreaker (WS)
+- Children: CircuitBreaker (HTTP), when the instance has an HTTP URL
 
 **Lasso.Providers.SocketSupervisor**
 
-- Owns one physical upstream WebSocket and its subscription manager
+- Owns one physical upstream WebSocket, its WS circuit breaker and its subscription
+  manager
 - One supervisor per unique `socket_id` (derived from chain + WS URL + auth and the
   same isolation boundary as the instance, but not the HTTP URL)
 - Instances that differ only in their HTTP URL attach to one socket. Routing, health,
-  circuits and accounting stay on each instance ID. The socket reports connection
-  status and circuit outcomes to every attached instance, and an instance's
-  subscriptions move with the socket on failover
+  HTTP circuits and accounting stay on each instance ID. The socket reports
+  connection status to every attached instance, and an instance's subscriptions move
+  with the socket on failover
+- The socket's WS breaker judges the one connection for every attached instance.
+  Readers holding an instance ID (selection and failover, reconnect admission,
+  Prometheus circuit gauges, diagnostics and the dashboard) resolve it with
+  `CircuitBreaker.owner/1`, and its transition telemetry and circuit events name each
+  attached instance, so metric labels stay per instance. Withdrawing one attachment
+  leaves the breaker as it was; it retires with the socket
 - Retiring an instance releases only its own subscription members. The socket closes
   when its last attached instance is retired
 - `Lasso.Providers.Catalog.physical_sockets/0` returns each socket ID with its
@@ -283,7 +290,7 @@ so publication depends on local worker startup.
 
 **CircuitBreaker** (`Lasso.Core.Support.CircuitBreaker`)
 
-- GenServer tracking failures per `{instance_id, transport}`
+- GenServer tracking failures per `{instance_id, :http}` or per `{socket_id, :ws}`
 - Implements open/half-open/closed state machine
 - Writes state to `:lasso_instance_state` ETS on every transition
 - Shared across all profiles using the same upstream
@@ -794,7 +801,9 @@ selection API and its types. `select_channels/4` returns a plain list of
 
 ## Circuit Breaker System
 
-Per-provider, per-transport circuit breakers.
+Per-instance HTTP circuit breakers and per-socket WS circuit breakers. Instances
+attached to one physical socket share its WS breaker, because one connection's
+failures say the same thing about each of them.
 
 ### State Machine
 

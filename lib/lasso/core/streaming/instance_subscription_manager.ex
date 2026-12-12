@@ -8,8 +8,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   The pool and BlockSync acquire and release membership here through the logical
   instance they route to; instances on one socket share its upstream subscriptions.
-  Each member remembers its instance, so capacity facts name it and detaching a
-  withdrawn instance releases only its members. InstanceSubscriptionRegistry
+  Memberships are keyed by their instance, so one owner may hold the same subscription
+  through several instances of a socket and releasing or withdrawing one keeps the others. InstanceSubscriptionRegistry
   delivers events to their registered processes.
 
   ## Message Flow
@@ -126,7 +126,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   @impl true
   def handle_call(
-        {:acquire, instance, key, {pool, _, attachment} = member, generation, timeout},
+        {:acquire, instance, key, {pool, slot, attachment}, generation, timeout},
         {caller, _},
         state
       ) do
@@ -134,7 +134,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       case handle_subscription_call(state, instance, key, attachment, timeout) do
         {:reply, {:ok, _} = result, state} ->
           identity = {key, state.active_subscriptions[key].upstream_id}
-          members = Map.put(state.members, member, {identity, generation, instance})
+          member = {pool, slot, attachment, instance}
+          members = Map.put(state.members, member, {identity, generation})
           {:reply, result, %{state | members: members}}
 
         reply ->
@@ -203,8 +204,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   def handle_cast({:release, instance, owner, slot, provider, generation}, state) do
     {released, members} =
       Enum.split_with(state.members, fn
-        {{^owner, ^slot, _}, {_, _, ^instance}} when provider == :all -> true
-        {{^owner, ^slot, {_, _, ^provider, _}}, {_, _, ^instance}} -> true
+        {{^owner, ^slot, _, ^instance}, _} when provider == :all -> true
+        {{^owner, ^slot, {_, _, ^provider, _}, ^instance}, _} -> true
         _ -> false
       end)
 
@@ -217,14 +218,14 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     if Catalog.ws_socket_id(instance) == state.socket_id do
       state
     else
-      {released, members} = Enum.split_with(state.members, &match?({_, {_, _, ^instance}}, &1))
+      {released, members} = Enum.split_with(state.members, &match?({{_, _, _, ^instance}, _}, &1))
       release_members(state, released, members, ConfigStore.route_generation())
     end
   end
 
   defp reap_members(state) do
     {dead, members} =
-      Enum.split_with(state.members, fn {{pid, _, _}, _} -> not Process.alive?(pid) end)
+      Enum.split_with(state.members, fn {{pid, _, _, _}, _} -> not Process.alive?(pid) end)
 
     state
     |> release_members(dead, members, ConfigStore.route_generation())
@@ -233,7 +234,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   defp release_members(state, released, live, generation) do
     Enum.reduce(released, %{state | members: Map.new(live)}, fn
-      {{_, _, attachment}, {{key, upstream_id} = identity, joined, instance}}, acc ->
+      {{_, _, attachment, instance}, {{key, upstream_id} = identity, joined}}, acc ->
         records = Runtime.withdrawals(attachment || instance, joined, generation)
 
         cond do
@@ -645,7 +646,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   defp subscription_params({:newHeads}), do: ["newHeads"]
   defp subscription_params({:logs, filter}), do: ["logs", filter]
 
-  defp holds?({{pid, _, _}, {identity, _, _}}, identity), do: Process.alive?(pid)
+  defp holds?({{pid, _, _, _}, {identity, _}}, identity), do: Process.alive?(pid)
   defp holds?(_, _), do: false
 
   defp shared?(state, identity), do: Enum.any?(state.members, &holds?(&1, identity))
@@ -660,7 +661,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     live? =
       detach? and
         Enum.any?(state.members, fn
-          {{_, _, ^attachment}, {_, joined, _}} -> joined <= generation
+          {{_, _, ^attachment, _}, {_, joined}} -> joined <= generation
           _ -> false
         end)
 
@@ -705,7 +706,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   defp complete_teardown(state, {key, _} = identity) do
     emit_telemetry(:subscription_destroyed, state, key)
-    members = Map.reject(state.members, fn {_, {held, _, _}} -> held == identity end)
+    members = Map.reject(state.members, fn {_, {held, _}} -> held == identity end)
     %{state | retiring: Map.delete(state.retiring, identity), members: members}
   end
 

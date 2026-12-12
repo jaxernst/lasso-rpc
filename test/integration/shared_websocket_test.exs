@@ -5,9 +5,12 @@ defmodule Lasso.SharedWebSocketTest do
   @moduletag timeout: 60_000
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
-  alias Lasso.Core.Streaming.InstanceSubscriptionManager
+  alias Lasso.Core.Streaming.{Ingress, InstanceSubscriptionManager, InstanceSubscriptionRegistry}
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Fleet.Source
-  alias Lasso.Providers.Catalog
+  alias Lasso.Observability.Prometheus
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.Test.Eventually
@@ -357,6 +360,93 @@ defmodule Lasso.SharedWebSocketTest do
     assert :ok = Source.push({source, 2, []})
   end
 
+  test "one owner's default memberships on two instances of a socket are independent",
+       %{source: source} do
+    [a, b] = fixtures(["default-a", "default-b"])
+    stays = profile("default-stays", :system, [provider("node", a.url, a)])
+    leaves = profile("default-leaves", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+
+    [stays_id, leaves_id] =
+      ids = for p <- [stays, leaves], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+
+    for id <- ids, do: await_connected(id)
+    :ok = InstanceSubscriptionRegistry.register_consumer(stays_id, {:newHeads})
+    for id <- ids, do: assert({:ok, _} = InstanceSubscriptionManager.acquire(id, {:newHeads}))
+    assert {:ok, :existing} = InstanceSubscriptionManager.acquire(leaves_id, {:newHeads})
+    upstream = await_subscribe(a)
+
+    InstanceSubscriptionManager.release(leaves_id, {:newHeads})
+    assert :ok = Source.push({source, 2, [stays]})
+    refute_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 300
+
+    assert %{consumer_count: 1, marked_for_teardown: false} =
+             InstanceSubscriptionManager.get_status(stays_id).active_subscriptions[{:newHeads}]
+
+    Fleet.notify(upstream, header(50))
+
+    assert_receive {:stream_ingress, token,
+                    {:instance_subscription_event, ^stays_id, {:newHeads}, _, _}},
+                   5_000
+
+    Ingress.release(token)
+    InstanceSubscriptionManager.release(stays_id, {:newHeads})
+    assert :ok = Source.push({source, 3, []})
+  end
+
+  test "a shared socket's failures open the circuit of every attached instance until it retires",
+       %{source: source} do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    thresholds = Map.new([:network_error, :server_error, :connect_failure], &{&1, 2})
+
+    Application.put_env(:lasso, :circuit_breaker,
+      failure_threshold: 2,
+      category_thresholds: thresholds
+    )
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    [a, b] = fixtures(["circuit-a", "circuit-b"])
+    stays = profile("circuit-stays", :system, [provider("node", a.url, a)])
+    leaves = profile("circuit-leaves", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+
+    [stays_id, leaves_id] =
+      ids = for p <- [stays, leaves], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+
+    [socket] = Enum.uniq(Enum.map(ids, &Catalog.ws_socket_id/1))
+    for id <- ids, do: await_connected(id)
+
+    disconnect_until_open(a, stays_id, 4)
+
+    for id <- ids, do: assert(%{state: :open} = InstanceState.read_circuit(id, :ws))
+    scrape = Prometheus.scrape()
+
+    for p <- [stays, leaves] do
+      assert scrape =~
+               ~r/lasso_circuit_state\{[^}]*profile="#{p.slug}"[^}]*transport="ws",state="open"\} 1/
+    end
+
+    assert {:ok, opened} = Snapshot.lookup({socket, :ws})
+    assert :ok = Source.push({source, 2, [stays]})
+    assert Catalog.physical_sockets() == %{socket => [stays_id]}
+    assert CircuitBreaker.owner({leaves_id, :ws}) == {nil, :ws}
+
+    assert {:ok, after_withdrawal} = Snapshot.lookup({socket, :ws})
+
+    assert Map.take(after_withdrawal, [:state, :failure_count, :generation, :epoch, :owner_pid]) ==
+             Map.take(opened, [:state, :failure_count, :generation, :epoch, :owner_pid])
+
+    assert %{state: :open} = InstanceState.read_circuit(stays_id, :ws)
+
+    assert :ok = Source.push({source, 3, []})
+    assert Snapshot.lookup({socket, :ws}) == :missing
+  end
+
   test "HTTP-only and isolated providers keep their own transports", %{source: source} do
     [a, b] = fixtures(["own-a", "own-b"])
 
@@ -549,6 +639,26 @@ defmodule Lasso.SharedWebSocketTest do
     Eventually.assert_eventually(fn ->
       match?(%{connected: true}, Connection.status(instance_id))
     end)
+  end
+
+  # Each accepted connection is dropped at once, so the socket keeps failing without ever
+  # staying connected.
+  defp disconnect_until_open(fleet, instance_id, attempts) when attempts > 0 do
+    pid = fleet.pid
+
+    assert_receive {:fleet, ^pid,
+                    %{request: %{"method" => "fixture_connected"}, connection: connection}},
+                   15_000
+
+    send(connection, :fixture_disconnect)
+
+    open? =
+      Enum.any?(1..20, fn _ ->
+        Process.sleep(50)
+        match?(%{state: :open}, InstanceState.read_circuit(instance_id, :ws))
+      end)
+
+    unless open?, do: disconnect_until_open(fleet, instance_id, attempts - 1)
   end
 
   defp connection_leases(count) do

@@ -1,13 +1,11 @@
 defmodule Lasso.Providers.InstanceSupervisor do
   @moduledoc """
-  Per-instance supervisor that owns the instance's shared circuit breakers.
-
-  One InstanceSupervisor per unique `instance_id`. Children:
-  - Shared CircuitBreaker for `:http` (if URL configured)
-  - Shared CircuitBreaker for `:ws` (if WS URL configured)
+  Per-instance supervisor that owns the instance's HTTP circuit breaker, when the
+  instance has an HTTP URL.
 
   An instance with a WS URL attaches to the physical socket named by its
-  `ws_socket_id`, run by `Lasso.Providers.SocketSupervisor`.
+  `ws_socket_id`; `Lasso.Providers.SocketSupervisor` runs that socket and its WS
+  circuit breaker.
   """
 
   use Supervisor
@@ -29,47 +27,22 @@ defmodule Lasso.Providers.InstanceSupervisor do
 
   @impl true
   def init({instance_id, instance}) do
-    configured_circuit = Map.new(Application.get_env(:lasso, :circuit_breaker, []))
-
-    circuit_config = %{
-      failure_threshold: 5,
-      recovery_timeout: 60_000,
-      success_threshold: 2,
-      shared_mode: true
-    }
-
-    http_circuit_config =
-      circuit_config |> Map.merge(configured_circuit) |> Map.put(:shared_mode, true)
-
-    ws_circuit_config =
-      circuit_config
-      |> Map.put(:success_threshold, 1)
-      |> Map.merge(configured_circuit)
-      |> Map.put(:shared_mode, true)
-
     children =
-      []
-      |> maybe_add_circuit(:http, instance_id, instance.url, http_circuit_config)
-      |> maybe_add_circuit(:ws, instance_id, instance.ws_url, ws_circuit_config)
-      |> Enum.reverse()
+      if is_binary(instance.url) do
+        [
+          %{
+            id: {:circuit, :http},
+            start:
+              {CircuitBreaker, :start_link,
+               [{{instance_id, :http}, CircuitBreaker.transport_config(:http)}]},
+            shutdown: 5_000
+          }
+        ]
+      else
+        []
+      end
 
-    Supervisor.init(children, strategy: :rest_for_one)
-  end
-
-  defp maybe_add_circuit(children, transport, instance_id, url, config) when is_binary(url) do
-    child = %{
-      id: {:circuit, transport},
-      start: {CircuitBreaker, :start_link, [{{instance_id, transport}, config}]},
-      type: :worker,
-      restart: :permanent,
-      shutdown: 5_000
-    }
-
-    [child | children]
-  end
-
-  defp maybe_add_circuit(children, _transport, _instance_id, _url, _config) do
-    children
+    Supervisor.init(children, strategy: :one_for_one)
   end
 
   @spec via_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}

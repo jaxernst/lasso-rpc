@@ -1,6 +1,7 @@
 defmodule Lasso.Observability.PrometheusRuntime do
   @moduledoc "Read-only BEAM and upstream snapshot evidence for Prometheus scrapes."
 
+  alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Observability.PrometheusMetrics, as: Metrics
   alias Lasso.Providers.Catalog
@@ -106,7 +107,7 @@ defmodule Lasso.Observability.PrometheusRuntime do
       Enum.flat_map([:http, :ws], fn transport ->
         transport_labels = labels ++ [transport: transport]
 
-        case instance_id && Snapshot.lookup({instance_id, transport}) do
+        case instance_id && Snapshot.lookup(CircuitBreaker.owner({instance_id, transport})) do
           {:ok, s} ->
             family("lasso_circuit_ready", :gauge, "Circuit owner ready for admission", [
               {if(s.ready?, do: 1, else: 0), transport_labels}

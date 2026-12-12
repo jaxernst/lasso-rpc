@@ -39,8 +39,8 @@ defmodule Lasso.Config.EffectiveRuntimePolicyTest do
 
     instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, provider)
 
-    state =
-      :sys.get_state({:via, Registry, {Lasso.Registry, {:circuit_breaker, "#{instance}:ws"}}})
+    breaker = Lasso.Core.Support.CircuitBreaker.owner({instance, :ws})
+    state = :sys.get_state(Lasso.Core.Support.CircuitBreaker.via_name(breaker))
 
     assert state.failure_threshold == 9
     assert state.success_threshold == 4

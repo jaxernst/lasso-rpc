@@ -476,7 +476,7 @@ defmodule Lasso.Providers.CandidateListingTest do
 
   defp set_circuit_state(instance_id, transport, state, recovery_deadline_ms \\ nil) do
     Snapshot.put(%Snapshot{
-      breaker_id: {instance_id, transport},
+      breaker_id: Lasso.Core.Support.CircuitBreaker.owner({instance_id, transport}),
       state: state,
       generation: 1,
       epoch: 1,
@@ -518,7 +518,12 @@ defmodule Lasso.Providers.CandidateListingTest do
       :ets.delete(@instance_table, {:circuit, pp.instance_id, :http})
       :ets.delete(@instance_table, {:circuit, pp.instance_id, :ws})
       :ets.delete(Storage.snapshot_table(), {pp.instance_id, :http})
-      :ets.delete(Storage.snapshot_table(), {pp.instance_id, :ws})
+
+      :ets.delete(
+        Storage.snapshot_table(),
+        Lasso.Core.Support.CircuitBreaker.owner({pp.instance_id, :ws})
+      )
+
       :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :http})
       :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :ws})
       :ets.delete(@instance_table, {:ws_status, pp.instance_id})

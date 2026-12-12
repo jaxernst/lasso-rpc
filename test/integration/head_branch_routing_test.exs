@@ -58,17 +58,19 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
       mock_pid =
         GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance_id))
 
+      socket_id = Catalog.ws_socket_id(instance_id)
+
       assert [{{:ws_status, ^instance_id}, %{status: :connected}}] =
                :ets.lookup(:lasso_instance_state, {:ws_status, instance_id})
 
       assert {:ok,
               %Snapshot{
-                breaker_id: {^instance_id, :ws},
+                breaker_id: {^socket_id, :ws},
                 owner_pid: ^mock_pid,
                 ready?: true,
                 state: :closed,
                 control_health: :healthy
-              }} = Snapshot.lookup({instance_id, :ws})
+              }} = Snapshot.lookup({socket_id, :ws})
 
       assert Process.alive?(mock_pid)
     end
