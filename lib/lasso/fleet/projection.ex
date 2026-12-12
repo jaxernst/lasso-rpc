@@ -63,8 +63,8 @@ defmodule Lasso.Fleet.Projection do
           }
         }
 
-  @typedoc "A generation's projection: the value readers capture and its shared encoding."
-  @type t :: {term(), binary()} | nil
+  @typedoc "A generation's projection, or nil without a builder."
+  @type t :: term()
 
   @callback build(input()) :: {:ok, term()} | {:error, term()}
 
@@ -81,7 +81,7 @@ defmodule Lasso.Fleet.Projection do
     HostHook.run(
       fn ->
         case builder.build(input(fleet, generation)) do
-          {:ok, value} -> {:ok, {value, :erlang.term_to_binary(value)}}
+          {:ok, value} -> {:ok, value}
           {:error, reason} -> {:error, {:projection_rejected, reason}}
         end
       end,
@@ -91,21 +91,6 @@ defmodule Lasso.Fleet.Projection do
       {:error, :projection_failed}
     )
   end
-
-  @doc false
-  @spec value(t()) :: term()
-  def value({value, _encoded}), do: value
-  def value(nil), do: nil
-
-  @doc false
-  @spec shared(t()) :: binary() | nil
-  def shared({_value, encoded}), do: encoded
-  def shared(nil), do: nil
-
-  @doc false
-  @spec decode(binary() | nil) :: term()
-  def decode(nil), do: nil
-  def decode(encoded), do: :erlang.binary_to_term(encoded)
 
   defp input(fleet, generation) do
     %{

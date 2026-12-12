@@ -261,16 +261,14 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # Narrow the capture to the providers the classified request may reach. The first capture,
-  # or the owner's for owned work, stays the admitted capture for the request's life.
+  # Narrow the capture to the providers the classified request may reach.
   defp capture_routing(%{routing_capture: nil} = ctx) do
     capture =
       ctx.routing_profile
       |> Selection.capture(ctx.chain_id, ctx.opts.profile_admission)
       |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
 
-    admitted = ctx.admitted_capture || ctx.opts.admitted_capture || capture
-    %{ctx | routing_capture: capture, admitted_capture: admitted}
+    %{ctx | routing_capture: capture}
   end
 
   defp capture_routing(ctx), do: ctx
@@ -397,9 +395,9 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp channel_source(:captured, %RequestOptions{captured_channel: channel}) do
-    fn _ctx ->
+    fn ctx ->
       case channel do
-        %Channel{} -> [channel]
+        %Channel{} -> owned_channel(channel, ctx.routing_capture, RequestContext.deadline_us(ctx))
         {:unavailable, _} = unavailable -> unavailable
       end
     end
@@ -498,6 +496,22 @@ defmodule Lasso.RPC.RequestPipeline do
       end
     end
   end
+
+  # Owned work borrows its owner's channel. Under a host projection it acquires over its own
+  # capture instead, which must still hold that instance.
+  defp owned_channel(channel, {:ok, %{projection: projection}, _} = capture, deadline_us)
+       when projection != nil do
+    instance = channel.instance_id
+
+    case Selection.channel(capture, channel.provider_id, channel.transport,
+           deadline_us: deadline_us
+         ) do
+      {:ok, %Channel{instance_id: ^instance} = current} -> [current]
+      _ -> {:unavailable, %{catalog_status: :instance_withdrawn}}
+    end
+  end
+
+  defp owned_channel(channel, _capture, _deadline_us), do: [channel]
 
   defp strict_pin_serves_history?(declaration, _ctx) when map_size(declaration) == 0, do: true
 
@@ -876,7 +890,7 @@ defmodule Lasso.RPC.RequestPipeline do
         origin: ctx.opts.request_origin,
         deadline_us: RequestContext.deadline_us(ctx),
         count: 1,
-        projection: Selection.projection(ctx.admitted_capture)
+        projection: Selection.projection(ctx.routing_capture)
       }
     end)
   end
@@ -1132,8 +1146,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            excluded = MapSet.union(previous.excluded_provider_ids, unadmitted_providers(ctx))
-            pop_refreshed(source, ctx, guard, held, excluded)
+            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->
             {nil, {:capture_refused, refusal}, ctx, []}
@@ -1147,15 +1160,6 @@ defmodule Lasso.RPC.RequestPipeline do
       closed ->
         {nil, {:capture_closed, closed}, ctx, []}
     end
-  end
-
-  # Capacity facts stay with the admitted publication's projection, so a refreshed plan
-  # skips providers on instances that publication does not hold.
-  defp unadmitted_providers(%{admitted_capture: admitted, routing_capture: refreshed}) do
-    for provider <- Selection.providers(refreshed),
-        not Selection.admits?(admitted, provider.instance_id),
-        into: MapSet.new(),
-        do: provider.id
   end
 
   defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do

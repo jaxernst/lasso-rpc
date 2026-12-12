@@ -1637,14 +1637,6 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
     retryable? = match?({:connection_admission, _}, reason)
     previous = context.backfill_context
 
-    retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
-    retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
-
-    excluded =
-      if retryable?,
-        do: previous.excluded_providers,
-        else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
-
     capture =
       backfill_capture(
         state.profile,
@@ -1652,6 +1644,19 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         backfill_methods(state.key),
         state.profile_admission
       )
+
+    # A failure counts against the instance that failed. Once a publication withdraws or
+    # replaces that instance, its provider ID stays selectable and the range waits for a
+    # current source within the recovery deadline.
+    withdrawn? = not current_instance?(capture, previous.plan.channel)
+
+    retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
+    retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
+
+    excluded =
+      if retryable? or withdrawn?,
+        do: previous.excluded_providers,
+        else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
 
     queued = Enum.uniq(excluded ++ retries)
     selection = backfill_source(capture, context.new_provider_id, queued, queued)
@@ -1723,9 +1728,16 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
           {:error, :no_http_provider}
       end
     else
-      _ -> {:error, :no_http_provider}
+      {:error, :no_http_provider} when withdrawn? ->
+        {:retry, put_in(state.failover_context.backfill_owner_pid, nil)}
+
+      _ ->
+        {:error, :no_http_provider}
     end
   end
+
+  defp current_instance?(capture, %Channel{provider_id: provider, instance_id: instance}),
+    do: match?({:ok, _, %{instance_id: ^instance}, _}, Selection.provider(capture, provider))
 
   defp enter_degraded_mode(state, budget, reason \\ nil) do
     cancel_backfill_owner(state)

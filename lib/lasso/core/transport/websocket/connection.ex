@@ -83,7 +83,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
-  alias Lasso.Fleet.Projection
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{ProviderCapacity, Response}
@@ -116,28 +115,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_link(%Endpoint{} = endpoint) do
     instance_id = endpoint_instance_id(endpoint)
 
-    GenServer.start_link(__MODULE__, {endpoint, nil}, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
   end
 
-  @doc """
-  Starts/returns the shared WebSocket connection for an instance_id.
-  """
-  @spec start_shared_link(String.t()) :: GenServer.on_start()
-  def start_shared_link(instance_id) when is_binary(instance_id) do
-    case catalog_get_with_retry(instance_id) do
-      {:ok, instance} ->
-        start_shared_link(instance_id, instance)
-
-      {:error, reason} ->
-        Logger.warning(
-          "Cannot start shared WS connection for #{instance_id}: catalog lookup failed (#{inspect(reason)})"
-        )
-
-        {:error, reason}
-    end
-  end
-
-  @doc false
+  @doc "Starts the shared WebSocket connection for a catalog instance."
   @spec start_shared_link(String.t(), map()) :: GenServer.on_start()
   def start_shared_link(instance_id, instance) do
     endpoint = %Endpoint{
@@ -149,13 +130,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: instance.chain_id
     }
 
-    cause =
-      case instance do
-        %{prepared: {generation, publisher}} -> {:prepared, generation, publisher}
-        _ -> :published
-      end
-
-    GenServer.start_link(__MODULE__, {endpoint, cause}, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -174,16 +149,14 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init({%Endpoint{} = endpoint, cause}) do
+  def init(%Endpoint{} = endpoint) do
     Process.flag(:trap_exit, true)
 
     instance_id = endpoint_instance_id(endpoint)
-    projection = starting_projection(cause)
 
     state = %{
       endpoint: endpoint,
       provider_capacity: :pending,
-      projection: projection,
       profile: endpoint.profile,
       instance_id: instance_id,
       connection: nil,
@@ -204,46 +177,18 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_id: nil
     }
 
-    write_ws_status(state, :reconnecting)
+    write_ws_status(state, :connecting)
 
-    case first_connect(state) do
-      nil -> {:ok, state}
-      continue -> {:ok, state, continue}
-    end
-  end
-
-  # A connection a build starts waits for that build's projection until the build
-  # publishes. Any other start, including a restart after publication or after the
-  # preparing Publisher died, uses the committed publication's.
-  defp starting_projection(nil), do: nil
-
-  defp starting_projection(cause) do
-    snapshot = Catalog.snapshot()
-
-    if preparing?(cause, snapshot),
-      do: :pending,
-      else: Projection.shared(snapshot[:projection])
-  end
-
-  defp preparing?({:prepared, generation, publisher}, snapshot) do
-    (snapshot == nil or snapshot.generation < generation) and Process.alive?(publisher)
-  end
-
-  defp preparing?(:published, _snapshot), do: false
-
-  defp first_connect(%{projection: :pending}), do: nil
-
-  # Stagger the initial connection attempt with a random delay so we don't
-  # synchronize with sibling WS connections to the same CDN at boot. When the
-  # jitter window is 0 (e.g. in tests) we connect immediately.
-  defp first_connect(_state) do
+    # Stagger the initial connection attempt with a random delay so we don't
+    # synchronize with sibling WS connections to the same CDN at boot. When the
+    # jitter window is 0 (e.g. in tests) we connect immediately.
     case startup_jitter_ms() do
       0 ->
-        {:continue, :connect}
+        {:ok, state, {:continue, :connect}}
 
       max ->
         Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        nil
+        {:ok, state}
     end
   end
 
@@ -468,17 +413,23 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     do: {:noreply, state}
 
   defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
-    facts = fn ->
-      %{
-        target: {:instance, state.instance_id, :ws},
-        profile: state.profile,
-        projection: Projection.decode(state.projection)
-      }
-    end
+    case committed_projection(state) do
+      {:ok, projection} ->
+        facts = fn ->
+          %{
+            target: {:instance, state.instance_id, :ws},
+            profile: state.profile,
+            projection: projection
+          }
+        end
 
-    case ProviderCapacity.acquire(:connection, facts) do
-      {:ok, lease} -> connect_with_lease(state, breaker_id, lease)
-      {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+        case ProviderCapacity.acquire(:connection, facts) do
+          {:ok, lease} -> connect_with_lease(state, breaker_id, lease)
+          {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+        end
+
+      :unpublished ->
+        {:noreply, state}
     end
   end
 
@@ -502,6 +453,21 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         connect_failed(state, breaker_id, error)
     end
   end
+
+  # A shared socket opens only while the committed publication holds its instance, under
+  # that publication's projection. Until then it stays idle, and the next publication's
+  # notification connects it.
+  defp committed_projection(%{profile: @shared_profile, instance_id: instance_id}) do
+    case Catalog.snapshot() do
+      %{fleet: %{rows: rows}} = snapshot when is_map_key(rows, {:instance, instance_id}) ->
+        {:ok, snapshot[:projection]}
+
+      _ ->
+        :unpublished
+    end
+  end
+
+  defp committed_projection(_state), do: {:ok, nil}
 
   defp connect_with_lease(state, breaker_id, lease) do
     do_connect(%{state | provider_capacity: {:ok, lease}}, breaker_id)
@@ -1096,23 +1062,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
 
-  def handle_info({:fleet_published, projection}, %{connected: true} = state),
-    do: {:noreply, announce_connected_profiles(%{state | projection: projection})}
+  def handle_info(:fleet_published, %{connected: true} = state),
+    do: {:noreply, announce_connected_profiles(state)}
 
-  def handle_info({tag, projection}, %{projection: :pending} = state)
-      when tag in [:fleet_prepared, :fleet_published] do
-    state = %{state | projection: projection}
+  def handle_info(:fleet_published, %{connection: nil, reconnect_ref: nil} = state),
+    do: {:noreply, state, {:continue, :connect}}
 
-    case first_connect(state) do
-      nil -> {:noreply, state}
-      continue -> {:noreply, state, continue}
-    end
-  end
-
-  def handle_info({:fleet_prepared, _projection}, state), do: {:noreply, state}
-
-  def handle_info({:fleet_published, projection}, state),
-    do: {:noreply, %{state | projection: projection}}
+  def handle_info(:fleet_published, state), do: {:noreply, state}
 
   def handle_info(
         {:ws_connected, connection, connection_generation},
@@ -3043,23 +2999,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp profile_provider_refs(%{profile: profile, endpoint: endpoint})
        when is_binary(profile) and is_binary(endpoint.id) do
     [{profile, endpoint.id}]
-  end
-
-  @catalog_retry_attempts 3
-  @catalog_retry_delay_ms 200
-
-  defp catalog_get_with_retry(instance_id, attempt \\ 1) do
-    case Catalog.get_instance(instance_id) do
-      {:ok, _} = ok ->
-        ok
-
-      {:error, :not_found} when attempt < @catalog_retry_attempts ->
-        Process.sleep(@catalog_retry_delay_ms * attempt)
-        catalog_get_with_retry(instance_id, attempt + 1)
-
-      {:error, _} = err ->
-        err
-    end
   end
 
   defp write_ws_status(state, status) do

@@ -523,6 +523,44 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  test "WebSocket work right after commit waits for the new socket's first connect",
+       %{original: original, source: source} do
+    capacity = Application.fetch_env!(:lasso, :projection_capacity)
+
+    Application.put_env(:lasso, :projection_capacity, fn
+      :connection, facts ->
+        Process.sleep(300)
+        capacity.(:connection, facts)
+
+      kind, facts ->
+        capacity.(kind, facts)
+    end)
+
+    upstream = Fleet.start!(self(), "projection-activation")
+    base = document("activation", upstream, "/activation")
+    [provider] = chain(base).providers
+    providers = [%{provider | subscribe_new_heads: true}]
+    document = put_in(base, [:chains, "anvil"], %{chain(base) | providers: providers})
+    query = URI.encode_query(transport: "ws", provider_override: "node")
+    pinned = %{rpc_url: rpc(document).rpc_url <> "?" <> query}
+    port = LassoWeb.Endpoint.config(:http)[:port]
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/activation/priority/31337")
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+      assert %{status: 200, body: %{"result" => "0x10"}} = Rpc.call(pinned, @method)
+      assert_receive {:fleet, _, %{transport: :ws, request: %{"method" => @method}}}
+      assert_receive {:rpc_frame, _, {:text, reply}}, 5_000
+      assert %{"id" => 1, "result" => subscription} = Jason.decode!(reply)
+      assert is_binary(subscription)
+      assert_received {:fleet, _, %{transport: :ws, request: %{"method" => "eth_subscribe"}}}
+      Rpc.close!(wire)
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
   test "preflight keys document results by profile ID and keeps whole-fleet checks",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-preflight")

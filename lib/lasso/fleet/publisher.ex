@@ -71,7 +71,7 @@ defmodule Lasso.Fleet.Publisher do
     )
 
     Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
-    announce_websocket_routes(snapshot)
+    announce_websocket_routes(snapshot.fleet)
   rescue
     ArgumentError -> :ok
   end
@@ -355,8 +355,7 @@ defmodule Lasso.Fleet.Publisher do
 
   defp reconcile_workers(snapshot, fleet) do
     result =
-      with {:ok, _, stopped} <-
-             Reconciler.prepare(fleet, snapshot.generation, snapshot[:projection]),
+      with {:ok, _, stopped} <- Reconciler.prepare(fleet),
            {:ok, _} <- Reconciler.prepare_chains(fleet) do
         Runtime.runtime_reconcile_status([
           Reconciler.retire(stopped, snapshot),
@@ -368,8 +367,7 @@ defmodule Lasso.Fleet.Publisher do
     result
   end
 
-  # A committed generation is republished with the projection it committed, so its
-  # connections never see two values for one generation.
+  # A committed generation is republished with the projection it committed.
   defp republish(%{fleet: fleet, generation: generation} = snapshot) do
     previous = Catalog.snapshot()
 
@@ -380,7 +378,7 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp publish_fleet(fleet, generation, projection, revisions) do
-    with {:ok, started, stopped} <- Reconciler.prepare(fleet, generation, projection) do
+    with {:ok, started, stopped} <- Reconciler.prepare(fleet) do
       case Reconciler.prepare_chains(fleet) do
         {:ok, chains} ->
           case commit(fleet, generation, projection, stopped, revisions) do
@@ -409,19 +407,17 @@ defmodule Lasso.Fleet.Publisher do
       AttemptProjection.commit_routes(generation, routes)
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
-      announce_websocket_routes(snapshot)
+      announce_websocket_routes(fleet)
 
       {:ok, Reconciler.retire(stopped, previous), removed}
     end
   end
 
-  defp announce_websocket_routes(%{fleet: fleet} = snapshot) do
-    projection = Projection.shared(snapshot[:projection])
-
+  defp announce_websocket_routes(fleet) do
     for {{:instance, id}, %{ws_url: url}} <- fleet.rows,
         is_binary(url),
         pid = GenServer.whereis(Connection.via_instance_name(id)) do
-      send(pid, {:fleet_published, projection})
+      send(pid, :fleet_published)
     end
   end
 
