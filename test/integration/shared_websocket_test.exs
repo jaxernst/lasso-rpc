@@ -8,9 +8,9 @@ defmodule Lasso.SharedWebSocketTest do
   alias Lasso.Core.Streaming.{Ingress, InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
-  alias Lasso.Fleet.Source
+  alias Lasso.Fleet.{Runtime, Source, Tables}
   alias Lasso.Observability.Prometheus
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.Test.Eventually
@@ -500,6 +500,50 @@ defmodule Lasso.SharedWebSocketTest do
     end)
 
     assert :ok = Source.push({source, 2, []})
+  end
+
+  test "a withdrawal whose publisher exits after commit still clears the instance's verdicts",
+       %{source: source} do
+    [a] = fixtures(["interrupted"])
+    node = profile("interrupted", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+    await_connected(id)
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    InstanceState.record_rate_limit(id, :http, 60_000)
+    assert ChainIdentity.check(id, :http) == {:error, :chain_identity_rejected}
+
+    publisher = Process.whereis(Catalog.Owner)
+    :ok = :meck.new(Tables, [:passthrough])
+
+    :ok =
+      :meck.expect(Tables, :commit, fn snapshot ->
+        committed = :meck.passthrough([snapshot])
+        if self() == publisher, do: Process.exit(self(), :kill)
+        committed
+      end)
+
+    try do
+      assert {:error, {:publisher_unavailable, _}} = Source.push({source, 2, []})
+    after
+      :meck.unload(Tables)
+    end
+
+    assert Catalog.get_instance(id) == {:error, :not_found}
+
+    Eventually.assert_eventually(fn ->
+      successor = Process.whereis(Catalog.Owner)
+      is_pid(successor) and successor != publisher and Runtime.pending_cleanups() == []
+    end)
+
+    assert ChainIdentity.check(id, :http) == :ok
+    assert :ok = Source.push({source, 3, [node]})
+    assert Catalog.lookup_instance_id(node.profile_id, @chain, "node") == id
+    assert ChainIdentity.check(id, :http) == :ok
+    assert %{status: 200, body: %{"result" => "0x3e8"}} = http(node.slug, "eth_blockNumber")
+
+    assert :ok = Source.push({source, 4, []})
   end
 
   test "HTTP-only and isolated providers keep their own transports", %{source: source} do

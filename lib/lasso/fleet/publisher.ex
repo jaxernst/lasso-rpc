@@ -369,7 +369,7 @@ defmodule Lasso.Fleet.Publisher do
       with {:ok, _, stopped} <- Reconciler.prepare(fleet),
            {:ok, _} <- Reconciler.prepare_chains(fleet) do
         Runtime.runtime_reconcile_status([
-          Reconciler.retire(stopped, snapshot, fleet),
+          Reconciler.stop(stopped),
           Runtime.reconcile(snapshot, fleet, false)
         ])
       end
@@ -418,7 +418,7 @@ defmodule Lasso.Fleet.Publisher do
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       announce_websocket_routes(fleet)
 
-      {:ok, Reconciler.retire(stopped, previous, fleet), removed}
+      {:ok, Reconciler.stop(stopped), removed}
     end
   end
 

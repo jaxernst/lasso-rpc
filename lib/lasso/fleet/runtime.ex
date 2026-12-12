@@ -13,7 +13,7 @@ defmodule Lasso.Fleet.Runtime do
 
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Fleet.{Reconciler, SendDrain}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.RPC.TransportRegistry
 
@@ -452,7 +452,16 @@ defmodule Lasso.Fleet.Runtime do
          :ok <- SendDrain.await([record], deadline),
          :ok <- await_subscriptions(socket, record, detach?) do
       :ets.delete_object(@pending_cleanup_table, record)
-      :ok
+      clear_withdrawn_instance(instance)
+    end
+  end
+
+  # The ledger outlives a Publisher that exits between commit and cleanup, so a
+  # returning endpoint never inherits the withdrawn instance's verdicts.
+  defp clear_withdrawn_instance(instance) do
+    case Catalog.get_instance(instance) do
+      {:error, :not_found} -> InstanceState.clear(instance)
+      {:ok, _published} -> :ok
     end
   end
 

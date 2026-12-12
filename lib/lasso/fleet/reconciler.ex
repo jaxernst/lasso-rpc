@@ -1,7 +1,6 @@
 defmodule Lasso.Fleet.Reconciler do
   @moduledoc false
 
-  alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
   alias Lasso.RPC.ChainSupervisor
@@ -151,31 +150,6 @@ defmodule Lasso.Fleet.Reconciler do
       pid -> {:ok, pid}
     end
   end
-
-  @doc """
-  Stops withdrawn transport owners and clears the routing state of every instance
-  row the new fleet withdrew from `previous`.
-  """
-  @spec retire(running(), Catalog.snapshot() | nil, Lasso.Fleet.t()) :: :ok | {:error, term()}
-  def retire(stops, %{fleet: previous}, fleet) do
-    withdrawn =
-      for {{:instance, id} = key, instance} <- previous.rows,
-          not Map.has_key?(fleet.rows, key),
-          do: {id, instance}
-
-    for {id, instance} <- withdrawn do
-      InstanceEventBus.broadcast(
-        Lasso.Topics.instance_sub_manager_restarted(instance.chain_id),
-        {:instance_sub_manager_restarted, id}
-      )
-    end
-
-    result = stop(stops)
-    Enum.each(withdrawn, fn {id, _instance} -> InstanceState.clear(id) end)
-    result
-  end
-
-  def retire(stops, _previous, _fleet), do: stop(stops)
 
   @spec stop(running()) :: :ok | {:error, term()}
   def stop(children) do
