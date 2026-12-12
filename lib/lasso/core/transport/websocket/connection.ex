@@ -83,6 +83,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
+  alias Lasso.Fleet.Projection
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{ProviderCapacity, Response}
@@ -115,7 +116,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_link(%Endpoint{} = endpoint) do
     instance_id = endpoint_instance_id(endpoint)
 
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, nil}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -148,7 +149,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: instance.chain_id
     }
 
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, Map.get(instance, :projection)},
+      name: via_instance_name(instance_id)
+    )
   end
 
   @doc """
@@ -167,7 +170,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init(%Endpoint{} = endpoint) do
+  def init({%Endpoint{} = endpoint, projection}) do
     Process.flag(:trap_exit, true)
 
     instance_id = endpoint_instance_id(endpoint)
@@ -175,6 +178,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     state = %{
       endpoint: endpoint,
       provider_capacity: :pending,
+      projection: projection,
       profile: endpoint.profile,
       instance_id: instance_id,
       connection: nil,
@@ -432,7 +436,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
     facts = fn ->
-      %{target: {:instance, state.instance_id, :ws}, profile: state.profile}
+      %{
+        target: {:instance, state.instance_id, :ws},
+        profile: state.profile,
+        projection: Projection.decode(state.projection)
+      }
     end
 
     case ProviderCapacity.acquire(:connection, facts) do
@@ -1055,10 +1063,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
 
-  def handle_info(:fleet_published, %{connected: true} = state),
-    do: {:noreply, announce_connected_profiles(state)}
+  def handle_info({:fleet_published, projection}, %{connected: true} = state),
+    do: {:noreply, announce_connected_profiles(%{state | projection: projection})}
 
-  def handle_info(:fleet_published, state), do: {:noreply, state}
+  def handle_info({:fleet_published, projection}, state),
+    do: {:noreply, %{state | projection: projection}}
 
   def handle_info(
         {:ws_connected, connection, connection_generation},

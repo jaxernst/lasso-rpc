@@ -788,11 +788,17 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          timeout,
          admission
        ) do
-    route = %{profile: profile, chain_id: chain, profile_admission: admission}
+    capture =
+      subscription_capture(%{profile: profile, chain_id: chain, profile_admission: admission})
 
-    if read_instance_id(route, provider) == instance,
-      do: InstanceSubscriptionManager.acquire(instance, key, member, generation, timeout),
-      else: {:error, :provider_removed}
+    case Selection.provider(capture, provider) do
+      {:ok, _, %{instance_id: ^instance}, _} ->
+        cause = {generation, Selection.projection(capture)}
+        InstanceSubscriptionManager.acquire(instance, key, member, cause, timeout)
+
+      _ ->
+        {:error, :provider_removed}
+    end
   end
 
   defp attempt_upstream_subscribe(

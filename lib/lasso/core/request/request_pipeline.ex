@@ -873,7 +873,8 @@ defmodule Lasso.RPC.RequestPipeline do
         chain_id: ctx.chain_id,
         origin: ctx.opts.request_origin,
         deadline_us: RequestContext.deadline_us(ctx),
-        count: 1
+        count: 1,
+        projection: Selection.projection(ctx.routing_capture)
       }
     end)
   end

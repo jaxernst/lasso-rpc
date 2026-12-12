@@ -3,6 +3,7 @@ defmodule Lasso.Fleet.Reconciler do
 
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
+  alias Lasso.Fleet.Projection
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
   alias Lasso.RPC.ChainSupervisor
 
@@ -20,8 +21,8 @@ defmodule Lasso.Fleet.Reconciler do
     }
   end
 
-  @spec prepare(Lasso.Fleet.t()) :: {:ok, running(), running()} | {:error, term()}
-  def prepare(fleet) do
+  @spec prepare(Lasso.Fleet.t(), Projection.t()) :: {:ok, running(), running()} | {:error, term()}
+  def prepare(fleet, projection) do
     instances = Map.new(for {{:instance, id}, instance} <- fleet.rows, do: {id, instance})
 
     with {:ok, children} <- DynamicSupervisorCall.children(@supervisor) do
@@ -39,7 +40,9 @@ defmodule Lasso.Fleet.Reconciler do
         chain = fleet.profiles[profile][instance.chain_id]
 
         instance =
-          Map.put(instance, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          instance
+          |> Map.put(:prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          |> with_projection(Projection.shared(projection))
 
         case start(id, instance) do
           {:ok, pid} ->
@@ -100,11 +103,19 @@ defmodule Lasso.Fleet.Reconciler do
   def ensure(id) do
     with {:ok, instance} <- Catalog.get_instance(id) do
       case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-        nil -> start(id, instance)
+        nil -> start(id, with_projection(instance, published_projection()))
         pid -> {:ok, pid}
       end
     end
   end
+
+  defp published_projection, do: Projection.shared((Catalog.snapshot() || %{})[:projection])
+
+  # Only an upstream WebSocket connection reads its starting generation's projection.
+  defp with_projection(%{ws_url: url} = instance, projection) when is_binary(url),
+    do: Map.put(instance, :projection, projection)
+
+  defp with_projection(instance, _projection), do: instance
 
   @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)

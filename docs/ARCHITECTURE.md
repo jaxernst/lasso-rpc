@@ -45,6 +45,32 @@ error renderer to `LassoWeb.ErrorJSON`.
 The [downstream fixture](../fixtures/downstream_host) shows the host config,
 profile and ingress setup, and exercises both transports against a local upstream.
 
+A host that loads profiles itself pushes complete snapshots through
+`Lasso.Fleet.Source.push/2`. `Lasso.Fleet.Source.preflight/1` runs the same
+validation without publishing and returns each document's result keyed by exact
+profile ID, including provider errors and scope changes on live IDs. The host can
+keep the last acknowledged version of a rejected document and push the rest. The
+push still rejects the whole fleet for duplicate IDs, scoped slug collisions or a
+global head policy without durable block publication.
+
+Set `:lasso, :fleet_projection` to a module implementing `Lasso.Fleet.Projection`
+to attach host facts to each generation. The Publisher calls its `build/1` with
+the validated fleet before the build starts any provider worker. The input lists
+each profile's scope and slug, each finalized instance ID with its chain, capacity
+targets and referencing profiles, and each profile's provider reference with its
+descriptor. `{:ok, projection}` attaches the value to that generation. An error,
+raise or invalid return rejects the build: nothing is published and the revision
+stays available. The provider capacity adapter receives the value as
+`facts.projection`. A routed request uses the generation it captured, or the one
+it re-captures when a failover finds its plan stale; a subscription uses the
+generation its pool captured when opening it; and an upstream WebSocket connection
+uses the generation that started it until a later generation publishes it. Core
+keeps no table of projections: each one lives in its publication, the captures of
+readers still serving from it and the connections it started, and is reclaimed
+with them. A failed or rejected build leaves nothing behind, whether or not its
+caller timed out. Connections share one encoded copy per generation and decode it
+on each acquire, so keep the projection compact.
+
 ---
 
 ## Geo-Distributed Proxy Design
@@ -945,7 +971,9 @@ probes. A denial returns `{:deny, retry_after_ms, reason}` before any probe
 is sent and produces no provider evidence or configuration recommendation.
 Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
-lease if that owner is killed.
+lease if that owner is killed. With a `Lasso.Fleet.Projection` builder
+configured, dispatch, connection and subscription facts also carry the
+`projection` of the caller's generation.
 
 ### Client-Visible Metadata (Opt-in)
 

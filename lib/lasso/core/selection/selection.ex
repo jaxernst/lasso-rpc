@@ -725,7 +725,7 @@ defmodule Lasso.RPC.Selection do
     case Catalog.get_routing_plan(snapshot, profile, chain_id) do
       {:ok, %RoutingPlan{generation: ^generation, scope: scope} = plan}
       when admission == {profile, scope} ->
-        {:ok, %{generation: generation, publication: publication}, plan}
+        {:ok, captured(snapshot, generation, publication), plan}
 
       {:ok, %RoutingPlan{generation: ^generation}} ->
         selection_unavailable(snapshot, :profile_not_found)
@@ -752,6 +752,19 @@ defmodule Lasso.RPC.Selection do
 
   defp capture_plan(nil, _profile, _chain_id, :unknown),
     do: selection_unavailable(nil, :unavailable)
+
+  defp captured(snapshot, generation, publication) do
+    %{
+      generation: generation,
+      publication: publication,
+      projection: Lasso.Fleet.Projection.value(snapshot[:projection])
+    }
+  end
+
+  @doc "The host projection of the publication a capture holds."
+  @spec projection(tuple()) :: term()
+  def projection({:ok, %{projection: projection}, _plan}), do: projection
+  def projection(_capture), do: nil
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()
