@@ -16,6 +16,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Changed
 
 - The Outcome of a WebSocket `eth_subscribe` or `eth_unsubscribe` request carries its admitted service and effective profiles, so its `lasso_meta` names the profile like other replies.
+- A WebSocket batch whose serialized reply finds no response-byte capacity publishes the Outcomes its items already reached, instead of replacing them with local errors. The client still gets the `-32000` owner error for each answered item.
 - Each physical socket owns one WS circuit breaker, keyed `{socket_id, :ws}` and supervised with the socket. `Lasso.Core.Support.CircuitBreaker.owner/1` resolves the breaker that judges an instance's transport. WS circuit metrics and events keep their per-instance labels, and withdrawing one attached instance leaves the shared breaker as it was.
 - A physical socket stores its connection status once, under its socket ID. `Lasso.Providers.InstanceState.read_ws_status/1` resolves an attached instance to its socket, `InstanceState.read_socket_status/1` reads a socket by ID, and the status clears when the socket retires.
 - Circuit breakers no longer mirror their state into `{:circuit, id, transport}` rows of `:lasso_instance_state`; read the breaker snapshot instead. `Lasso.Core.Support.CircuitBreaker.signal_recovery_cast/1`, which had no effect, is removed.

@@ -1,6 +1,7 @@
 defmodule Lasso.Harness.ReplyProjectionTest do
   use ExUnit.Case, async: false
 
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Response
   alias Lasso.RPC.Transport.WebSocket.Client
@@ -65,6 +66,10 @@ defmodule Lasso.Harness.ReplyProjectionTest do
 
   test "a projected batch keeps its upstream bytes charged through handoff" do
     with_fleet(&charges_batches/1)
+  end
+
+  test "a projected batch refused byte capacity keeps its facts and projects once" do
+    with_fleet(fn ctx -> with_response_budget(16_384, fn -> refused_batch(ctx) end) end)
   end
 
   test "rejected envelopes and notifications never reach the callback" do
@@ -310,6 +315,68 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     after
       200 -> []
     end
+  end
+
+  defp refused_batch(ctx) do
+    owner = self()
+    Application.put_env(:lasso, :outcome_callback, &send(owner, {:outcome, &1}))
+    batch = prefix([request(@balance, "balance"), request(@call, "call")], "ws-")
+
+    assert ctx.wire |> ws(batch) |> Enum.map(&reply/1) ==
+             [{"ws-balance", {:result, "0x1234"}}, {"ws-call", {:error, @reverted}}]
+
+    plain = {outcomes(), sends(ctx.fleet)}
+
+    project(fn {kind, _} = reply, context ->
+      send(owner, {:hook, context.request_id})
+      if kind == :ok, do: {:ok, String.duplicate("f", 32_768)}, else: reply
+    end)
+
+    unavailable = %{
+      "code" => -32_000,
+      "message" => "Request outcome unavailable after owner exit"
+    }
+
+    assert ctx.wire |> ws(batch) |> Enum.map(&reply/1) ==
+             [{"ws-balance", {:error, unavailable}}, {"ws-call", {:error, unavailable}}]
+
+    assert {outcomes(), sends(ctx.fleet)} == plain
+    assert_received {:hook, "ws-balance"}
+    assert_received {:hook, "ws-call"}
+    refute_received {:hook, _}
+
+    Settle.await("batch leases released", fn ->
+      case UpstreamAdmission.stats() do
+        %{response_bytes: 0} -> {:ok, :released}
+        stats -> stats
+      end
+    end)
+  end
+
+  defp with_response_budget(bytes, fun) do
+    keys = [:upstream_inflight_response_byte_limit, :upstream_response_byte_limit]
+    previous = Map.new(keys, &{&1, Application.fetch_env(:lasso, &1)})
+    Application.put_env(:lasso, :upstream_inflight_response_byte_limit, bytes)
+    Application.put_env(:lasso, :upstream_response_byte_limit, div(bytes, 2))
+    restart_admission()
+
+    try do
+      fun.()
+    after
+      for {key, value} <- previous do
+        case value do
+          {:ok, limit} -> Application.put_env(:lasso, key, limit)
+          :error -> Application.delete_env(:lasso, key)
+        end
+      end
+
+      restart_admission()
+    end
+  end
+
+  defp restart_admission do
+    :ok = Supervisor.terminate_child(Lasso.Supervisor, UpstreamAdmission)
+    {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, UpstreamAdmission)
   end
 
   defp skips_envelopes(ctx) do

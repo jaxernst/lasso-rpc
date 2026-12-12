@@ -826,6 +826,18 @@ defmodule LassoWeb.RPCSocket do
     Capacity.release(frame, :websocket_sent)
   end
 
+  # The batch settled but its payload found no byte capacity: its facts stand and the
+  # client gets the bounded handoff failure without a second projection.
+  defp handle_forwarded_result(
+         {:error, :response_handoff_failed, %{batch_outcomes: outcomes}},
+         %{pending: items},
+         state
+       ) do
+    Enum.each(outcomes, fn {outcome, _meta} -> RequestOutcome.publish(outcome) end)
+    entries = for %{respond?: true, request_id: id} <- items, do: encode(owner_error(), id)
+    batch_frame(entries, state)
+  end
+
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
     {result, state} = apply_subscription_result(result, state)
     outcome = note_context_outcome(:local_success, nil, updated_ctx, item[:profile])
@@ -897,15 +909,16 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp owner_down_response(item, state, reason) do
-    error =
-      JError.new(-32_000, "Request outcome unavailable after owner exit",
-        category: :server_error,
-        retriable?: false,
-        breaker_penalty?: false
-      )
-
     ending = if reason == :deadline_expired, do: :deadline, else: :local_error
-    item_error(item, state, ending, error, nil)
+    item_error(item, state, ending, owner_error(), nil)
+  end
+
+  defp owner_error do
+    JError.new(-32_000, "Request outcome unavailable after owner exit",
+      category: :server_error,
+      retriable?: false,
+      breaker_penalty?: false
+    )
   end
 
   defp item_error(%{pending: items} = item, state, ending, error, attempts) do
@@ -914,10 +927,7 @@ defmodule LassoWeb.RPCSocket do
             Enum.zip(items, publish_pending(item, state, ending, error, attempts)),
           do: error |> ReplyProjection.project(outcome, id, state.requested_profile) |> encode(id)
 
-    if entries == [],
-      do: {:ok, state},
-      else:
-        {:push, {:text, IO.iodata_to_binary(["[", Enum.intersperse(entries, ","), "]"])}, state}
+    batch_frame(entries, state)
   end
 
   defp item_error(item, state, ending, error, attempts) do
@@ -927,6 +937,11 @@ defmodule LassoWeb.RPCSocket do
       do: {:push, reply_frame(error, outcome, item.id, state), state},
       else: {:ok, state}
   end
+
+  defp batch_frame([], state), do: {:ok, state}
+
+  defp batch_frame(entries, state),
+    do: {:push, {:text, IO.iodata_to_binary(["[", Enum.intersperse(entries, ","), "]"])}, state}
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx, profile) do
     outcome =

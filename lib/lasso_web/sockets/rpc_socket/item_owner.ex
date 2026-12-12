@@ -180,7 +180,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         {:ok, %{raw_bytes: payload, capacity_lease: lease}, %{batch_outcomes: outcomes}}
 
       {:error, _} ->
-        {:error, :response_handoff_failed}
+        {:error, :response_handoff_failed, %{batch_outcomes: outcomes}}
     end
   end
 
