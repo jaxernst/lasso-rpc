@@ -753,18 +753,20 @@ defmodule Lasso.RPC.Selection do
   defp capture_plan(nil, _profile, _chain_id, :unknown),
     do: selection_unavailable(nil, :unavailable)
 
-  defp captured(snapshot, generation, publication) do
-    %{
-      generation: generation,
-      publication: publication,
-      projection: Lasso.Fleet.Projection.value(snapshot[:projection])
-    }
-  end
+  defp captured(snapshot, generation, publication),
+    do: %{generation: generation, publication: publication, projection: snapshot[:projection]}
 
   @doc "The host projection of the publication a capture holds."
-  @spec projection(tuple()) :: term()
-  def projection({:ok, %{projection: projection}, _plan}), do: projection
+  @spec projection(tuple() | nil) :: term()
+  def projection({:ok, %{projection: projection}, _plan}),
+    do: Lasso.Fleet.Projection.value(projection)
+
   def projection(_capture), do: nil
+
+  @doc "Whether a capture's publication carries a host projection."
+  @spec projected?(tuple() | nil) :: boolean()
+  def projected?({:ok, %{projection: projection}, _plan}), do: projection != nil
+  def projected?(_capture), do: false
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()

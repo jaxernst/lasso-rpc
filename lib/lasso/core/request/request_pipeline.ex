@@ -874,7 +874,7 @@ defmodule Lasso.RPC.RequestPipeline do
         origin: ctx.opts.request_origin,
         deadline_us: RequestContext.deadline_us(ctx),
         count: 1,
-        projection: Selection.projection(ctx.routing_capture)
+        projection: Selection.projection(ctx.admitted_capture || ctx.routing_capture)
       }
     end)
   end
@@ -1125,12 +1125,14 @@ defmodule Lasso.RPC.RequestPipeline do
   defp recapture_candidate(previous, ctx, guard, held) do
     case caller_and_deadline(ctx, guard) do
       :ok ->
-        ctx = capture_routing(%{ctx | routing_capture: nil})
+        admitted = ctx.admitted_capture || ctx.routing_capture
+        ctx = capture_routing(%{ctx | admitted_capture: admitted, routing_capture: nil})
 
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
+            excluded = MapSet.union(previous.excluded_provider_ids, unadmitted_providers(ctx))
+            pop_refreshed(source, ctx, guard, held, excluded)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->
             {nil, {:capture_refused, refusal}, ctx, []}
@@ -1143,6 +1145,21 @@ defmodule Lasso.RPC.RequestPipeline do
 
       closed ->
         {nil, {:capture_closed, closed}, ctx, []}
+    end
+  end
+
+  # Capacity facts stay with the admitted publication's projection, so a refreshed plan
+  # skips providers on instances that publication does not hold.
+  defp unadmitted_providers(%{admitted_capture: admitted, routing_capture: refreshed}) do
+    if Selection.projected?(admitted) do
+      held = MapSet.new(Selection.providers(admitted), & &1.instance_id)
+
+      for provider <- Selection.providers(refreshed),
+          not MapSet.member?(held, provider.instance_id),
+          into: MapSet.new(),
+          do: provider.id
+    else
+      MapSet.new()
     end
   end
 

@@ -16,17 +16,26 @@ defmodule Lasso.Fleet.Projection do
 
   `{:ok, projection}` attaches the immutable projection to that generation, and
   `{:error, reason}` rejects the build before any worker starts. A raise or an
-  invalid return rejects it too. The callback runs inside the Publisher, so it
-  must do only local, non-blocking work.
+  invalid return rejects it too.
+
+  The callback runs inside the Publisher with no deadline, so it must do only
+  local, non-blocking work: a callback that blocks stalls every later publication,
+  even after its push caller times out. The returned term must be immutable data;
+  an ETS table, atomics reference or other mutable handle inside it is shared
+  across generations.
 
   Core passes the projection as `facts.projection` to `Lasso.RPC.ProviderCapacity`.
-  Routed requests and subscriptions use the generation they captured. An upstream
-  WebSocket connection uses the generation that started it, then each later
-  generation that publishes it. Without a configured builder, `facts.projection`
-  is `nil`.
+  A routed request uses the generation it was admitted under for its whole life;
+  if a failover refreshes a stale plan, it skips instances that generation does not
+  hold. A subscription uses the generation its pool captured to open it. An upstream
+  WebSocket connection prepared by a build uses that build's projection; a
+  connection started or restarted for a published instance uses the committed
+  publication's projection. Each later publication that keeps the instance hands
+  its projection to the live connection. Without a configured builder,
+  `facts.projection` is `nil`.
 
   Core keeps no table of projections. A generation's projection lives in its
-  publication, its readers' captures and the connections it started, so it is
+  publication, its readers' captures and the connections using it, so it is
   reclaimed with them. Connections share one encoded copy per generation and
   decode it for each acquire.
   """
@@ -61,6 +70,10 @@ defmodule Lasso.Fleet.Projection do
       builder -> run(builder, fleet, generation)
     end
   end
+
+  @doc false
+  @spec configured?() :: boolean()
+  def configured?, do: Application.get_env(:lasso, :fleet_projection) != nil
 
   defp run(builder, fleet, generation) do
     HostHook.run(
@@ -105,13 +118,17 @@ defmodule Lasso.Fleet.Projection do
              profiles: Map.fetch!(fleet.rows, {:instance_refs, id})
            }}
         end,
-      references:
-        for {{:provider_instance_id, profile, chain, provider_id}, id} <- fleet.rows,
-            into: %{} do
-          provider = Enum.find(fleet.profiles[profile][chain].providers, &(&1.id == provider_id))
-          {{profile, chain, provider_id}, %{instance_id: id, provider: provider}}
-        end
+      references: references(fleet)
     }
+  end
+
+  defp references(fleet) do
+    for {profile, chains} <- fleet.profiles,
+        {chain, config} <- chains,
+        provider <- config.providers,
+        {:ok, id} <- [Map.fetch(fleet.rows, {:provider_instance_id, profile, chain, provider.id})],
+        into: %{},
+        do: {{profile, chain, provider.id}, %{instance_id: id, provider: provider}}
   end
 
   defp targets(id, instance) do

@@ -158,10 +158,11 @@ defmodule Lasso.RPC.RequestContext do
   @spec route_metadata(t()) :: map() | nil
   def route_metadata(ctx), do: Selection.route_metadata(ctx.routing_capture)
 
-  @derive {Inspect, except: [:routing_capture, :actor_scope]}
+  @derive {Inspect, except: [:routing_capture, :admitted_capture, :actor_scope]}
   defstruct request_id: nil,
             outcome: nil,
             routing_capture: nil,
+            admitted_capture: nil,
             account_id: nil,
             actor_scope: nil,
             chain_id: nil,

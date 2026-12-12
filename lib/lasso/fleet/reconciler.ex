@@ -6,6 +6,7 @@ defmodule Lasso.Fleet.Reconciler do
   alias Lasso.Fleet.Projection
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
   alias Lasso.RPC.ChainSupervisor
+  alias Lasso.RPC.Transport.WebSocket.Connection
 
   @supervisor Lasso.Providers.InstanceDynamicSupervisor
 
@@ -40,12 +41,11 @@ defmodule Lasso.Fleet.Reconciler do
         chain = fleet.profiles[profile][instance.chain_id]
 
         instance =
-          instance
-          |> Map.put(:prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
-          |> with_projection(Projection.shared(projection))
+          Map.put(instance, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
 
         case start(id, instance) do
           {:ok, pid} ->
+            hand_projection(id, instance, projection)
             {:cont, {:ok, Map.put(started, id, pid), stops}}
 
           {:existing, _pid} ->
@@ -103,19 +103,20 @@ defmodule Lasso.Fleet.Reconciler do
   def ensure(id) do
     with {:ok, instance} <- Catalog.get_instance(id) do
       case GenServer.whereis(InstanceSupervisor.via_name(id)) do
-        nil -> start(id, with_projection(instance, published_projection()))
+        nil -> start(id, instance)
         pid -> {:ok, pid}
       end
     end
   end
 
-  defp published_projection, do: Projection.shared((Catalog.snapshot() || %{})[:projection])
+  # The prepared projection travels by message, not in start arguments a supervisor
+  # would retain and replay after the build publishes.
+  defp hand_projection(id, %{ws_url: url}, {_value, encoded}) when is_binary(url) do
+    if pid = GenServer.whereis(Connection.via_instance_name(id)),
+      do: send(pid, {:fleet_prepared, encoded})
+  end
 
-  # Only an upstream WebSocket connection reads its starting generation's projection.
-  defp with_projection(%{ws_url: url} = instance, projection) when is_binary(url),
-    do: Map.put(instance, :projection, projection)
-
-  defp with_projection(instance, _projection), do: instance
+  defp hand_projection(_id, _instance, _projection), do: :ok
 
   @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)

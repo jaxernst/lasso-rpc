@@ -494,7 +494,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
           token = make_ref()
           pool_pid = self()
           subscription_key = entry.subscription_key
-          generation = ConfigStore.route_generation()
           member = member(state, pool_key, new_provider_id, new_instance_id)
 
           {owner_pid, owner_ref} =
@@ -504,7 +503,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
                   new_instance_id,
                   subscription_key,
                   member,
-                  generation,
                   15_000,
                   state.profile_admission
                 )
@@ -595,7 +593,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
     pool_pid = self()
     timeout_ms = establishment_attempt_timeout(entry)
     subscription_key = entry.subscription_key
-    revision = ConfigStore.route_generation()
     member = member(state, pool_key, provider_id, instance_id)
 
     {owner_pid, owner_ref} =
@@ -605,7 +602,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
             member,
             instance_id,
             subscription_key,
-            revision,
             timeout_ms,
             state.profile_admission
           )
@@ -780,19 +776,14 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
   defp member(state, slot, provider, instance),
     do: {self(), slot, {state.profile, state.chain_id, provider, instance}}
 
-  defp acquire(
-         instance,
-         key,
-         {_, _, {profile, chain, provider, _}} = member,
-         generation,
-         timeout,
-         admission
-       ) do
+  # One capture validates the instance and supplies the generation and projection the
+  # subscription joins under.
+  defp acquire(instance, key, {_, _, {profile, chain, provider, _}} = member, timeout, admission) do
     capture =
       subscription_capture(%{profile: profile, chain_id: chain, profile_admission: admission})
 
     case Selection.provider(capture, provider) do
-      {:ok, _, %{instance_id: ^instance}, _} ->
+      {:ok, %{generation: generation}, %{instance_id: ^instance}, _} ->
         cause = {generation, Selection.projection(capture)}
         InstanceSubscriptionManager.acquire(instance, key, member, cause, timeout)
 
@@ -805,7 +796,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
          {_, _, {_, _, provider_id, _}} = member,
          instance_id,
          key,
-         generation,
          timeout_ms,
          admission
        ) do
@@ -813,7 +803,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
       "Attempting upstream subscribe via instance #{instance_id} for key #{inspect(key)}"
     )
 
-    case acquire(instance_id, key, member, generation, timeout_ms, admission) do
+    case acquire(instance_id, key, member, timeout_ms, admission) do
       {:ok, status} ->
         {:ok, status}
 

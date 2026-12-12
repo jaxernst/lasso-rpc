@@ -229,6 +229,35 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  test "a restarted connection or instance acquires under the committed projection",
+       %{original: original, source: source} do
+    upstream = Fleet.start!(self(), "projection-restart")
+    document = document("restart-protected", upstream, "/restart")
+    instance = instance_id(document)
+    ws = ws_target(document)
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      a = built_for(document)
+      assert_receive {:capacity, :connection, ^ws, ^a, {:granted, first}}, 5_000
+
+      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Restart B"}]})
+      b = built_for(document)
+      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
+
+      :ok = Supervisor.terminate_child(supervisor, {:ws_connection, instance})
+      assert_receive {:released, ^first}, 5_000
+      {:ok, _} = Supervisor.restart_child(supervisor, {:ws_connection, instance})
+      assert_receive {:capacity, :connection, ^ws, ^b, {:granted, second}}, 5_000
+
+      Process.exit(supervisor, :kill)
+      assert_receive {:released, ^second}, 5_000
+      assert_receive {:capacity, :connection, ^ws, ^b, {:granted, _}}, 5_000
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
   test "a reader keeps its captured projection until it finishes",
        %{original: original, source: source} do
     primary = Fleet.start!(self(), "projection-reader-primary")
@@ -267,8 +296,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
                      5_000
 
       assert :ok = Fleet.release(primary, held, {:status, 503, [], "unavailable"})
-      assert_receive {:capacity, :dispatch, ^fallback_target, failover}, 5_000
-      assert failover in [a, b]
+      assert_receive {:capacity, :dispatch, ^fallback_target, ^a}, 5_000
       assert %{body: %{"result" => "0x2"}} = Task.await(request)
 
       Settle.await("the finished reader releases its projection", fn ->

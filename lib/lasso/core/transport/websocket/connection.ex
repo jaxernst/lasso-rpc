@@ -116,7 +116,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_link(%Endpoint{} = endpoint) do
     instance_id = endpoint_instance_id(endpoint)
 
-    GenServer.start_link(__MODULE__, {endpoint, nil}, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, false}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -149,9 +149,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: instance.chain_id
     }
 
-    GenServer.start_link(__MODULE__, {endpoint, Map.get(instance, :projection)},
-      name: via_instance_name(instance_id)
-    )
+    GenServer.start_link(__MODULE__, {endpoint, true}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -170,10 +168,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init({%Endpoint{} = endpoint, projection}) do
+  def init({%Endpoint{} = endpoint, shared?}) do
     Process.flag(:trap_exit, true)
 
     instance_id = endpoint_instance_id(endpoint)
+    projection = if shared?, do: starting_projection(instance_id)
 
     state = %{
       endpoint: endpoint,
@@ -201,16 +200,37 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     write_ws_status(state, :reconnecting)
 
-    # Stagger the initial connection attempt with a random delay so we don't
-    # synchronize with sibling WS connections to the same CDN at boot. When the
-    # jitter window is 0 (e.g. in tests) we connect immediately.
+    case first_connect(state) do
+      nil -> {:ok, state}
+      continue -> {:ok, state, continue}
+    end
+  end
+
+  # A published instance starts under the committed publication, which a restart also
+  # reads. An instance its build is still preparing waits for that build's projection.
+  defp starting_projection(instance_id) do
+    case Catalog.snapshot() do
+      %{fleet: %{rows: rows}} = snapshot when is_map_key(rows, {:instance, instance_id}) ->
+        Projection.shared(snapshot[:projection])
+
+      _ ->
+        if Projection.configured?(), do: :pending
+    end
+  end
+
+  defp first_connect(%{projection: :pending}), do: nil
+
+  # Stagger the initial connection attempt with a random delay so we don't
+  # synchronize with sibling WS connections to the same CDN at boot. When the
+  # jitter window is 0 (e.g. in tests) we connect immediately.
+  defp first_connect(_state) do
     case startup_jitter_ms() do
       0 ->
-        {:ok, state, {:continue, :connect}}
+        {:continue, :connect}
 
       max ->
         Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        {:ok, state}
+        nil
     end
   end
 
@@ -1065,6 +1085,18 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info({:fleet_published, projection}, %{connected: true} = state),
     do: {:noreply, announce_connected_profiles(%{state | projection: projection})}
+
+  def handle_info({tag, projection}, %{projection: :pending} = state)
+      when tag in [:fleet_prepared, :fleet_published] do
+    state = %{state | projection: projection}
+
+    case first_connect(state) do
+      nil -> {:noreply, state}
+      continue -> {:noreply, state, continue}
+    end
+  end
+
+  def handle_info({:fleet_prepared, _projection}, state), do: {:noreply, state}
 
   def handle_info({:fleet_published, projection}, state),
     do: {:noreply, %{state | projection: projection}}
