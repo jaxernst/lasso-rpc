@@ -22,8 +22,9 @@ defmodule Lasso.Fleet.Reconciler do
     }
   end
 
-  @spec prepare(Lasso.Fleet.t(), Projection.t()) :: {:ok, running(), running()} | {:error, term()}
-  def prepare(fleet, projection) do
+  @spec prepare(Lasso.Fleet.t(), non_neg_integer(), Projection.t()) ::
+          {:ok, running(), running()} | {:error, term()}
+  def prepare(fleet, generation, projection) do
     instances = Map.new(for {{:instance, id}, instance} <- fleet.rows, do: {id, instance})
 
     with {:ok, children} <- DynamicSupervisorCall.children(@supervisor) do
@@ -41,7 +42,9 @@ defmodule Lasso.Fleet.Reconciler do
         chain = fleet.profiles[profile][instance.chain_id]
 
         instance =
-          Map.put(instance, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          instance
+          |> Map.put(:prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          |> mark_prepared(generation, projection)
 
         case start(id, instance) do
           {:ok, pid} ->
@@ -109,9 +112,15 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  # The prepared projection travels by message, not in start arguments a supervisor
-  # would retain and replay after the build publishes.
-  defp hand_projection(id, %{ws_url: url}, {_value, encoded}) when is_binary(url) do
+  # A connection this build starts waits for the build's projection. Its start arguments
+  # name only the generation, since a supervisor retains them for every later restart.
+  defp mark_prepared(%{ws_url: url} = instance, generation, {_value, _encoded})
+       when is_binary(url),
+       do: Map.put(instance, :prepared_generation, generation)
+
+  defp mark_prepared(instance, _generation, _projection), do: instance
+
+  defp hand_projection(id, %{prepared_generation: _}, {_value, encoded}) do
     if pid = GenServer.whereis(Connection.via_instance_name(id)),
       do: send(pid, {:fleet_prepared, encoded})
   end

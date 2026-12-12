@@ -763,10 +763,15 @@ defmodule Lasso.RPC.Selection do
 
   def projection(_capture), do: nil
 
-  @doc "Whether a capture's publication carries a host projection."
-  @spec projected?(tuple() | nil) :: boolean()
-  def projected?({:ok, %{projection: projection}, _plan}), do: projection != nil
-  def projected?(_capture), do: false
+  @doc """
+  Whether work admitted under `capture` may reach `instance_id` with that capture's
+  projection: always without a host projection, otherwise only when the capture holds it.
+  """
+  @spec admits?(tuple() | nil, String.t()) :: boolean()
+  def admits?({:ok, %{projection: projection}, plan}, instance_id) when projection != nil,
+    do: Enum.any?(plan.providers, &(&1.instance_id == instance_id))
+
+  def admits?(_capture, _instance_id), do: true
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()

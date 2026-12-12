@@ -39,7 +39,8 @@ defmodule Lasso.RPC.StaleHedge do
     AttemptProjection,
     RequestContext,
     RequestOptions,
-    RequestPipeline
+    RequestPipeline,
+    Selection
   }
 
   alias Lasso.Config.MethodPolicy
@@ -118,6 +119,7 @@ defmodule Lasso.RPC.StaleHedge do
   defp start(cursor, key, ctx) do
     timeout_ms = MethodPolicy.timeout_for(ctx.method)
     {chain_id, method, params} = {ctx.chain_id, ctx.method, ctx.params}
+    admitted = ctx.admitted_capture
 
     # A plain spawn: starting the hedge never waits on or exits through another process, so it
     # cannot delay or lose the client's answer. Its own deadline bounds its lifetime.
@@ -127,7 +129,7 @@ defmodule Lasso.RPC.StaleHedge do
       prepare_by_us = System.monotonic_time(:microsecond) + timeout_ms * 1_000
       cursor = %{cursor | deadline_us: prepare_by_us}
 
-      case hedge(cursor, {chain_id, method, params}, timeout_ms) do
+      case hedge(cursor, {chain_id, method, params}, timeout_ms, admitted) do
         true ->
           :ets.update_counter(@table, key, {3, 1})
           :ets.update_element(@table, key, {4, true})
@@ -139,13 +141,14 @@ defmodule Lasso.RPC.StaleHedge do
   end
 
   # Sends the hedge when its route is found and takes it; whether the send reached an upstream.
-  defp hedge(cursor, {_chain_id, method, params} = request, timeout_ms) do
+  defp hedge(cursor, {_chain_id, method, params} = request, timeout_ms, admitted) do
     case CandidateCursor.hedge_channel(cursor) do
       {:ok, target} ->
-        AdapterFilter.method_supported?(target, method) and
+        Selection.admits?(admitted, target.instance_id) and
+          AdapterFilter.method_supported?(target, method) and
           Request.hedge_within_span?(span(method, target, params)) and
           AdapterFilter.validate_params(target, method, params) == :ok and
-          dispatched?(send_hedge(target, request, timeout_ms))
+          dispatched?(send_hedge(target, request, timeout_ms, admitted))
 
       _refused ->
         false
@@ -243,10 +246,11 @@ defmodule Lasso.RPC.StaleHedge do
   defp reopen(key),
     do: :ets.update_element(@table, key, {2, System.monotonic_time(:millisecond) - 1})
 
-  defp send_hedge(target, {chain_id, method, params}, timeout_ms) do
+  defp send_hedge(target, {chain_id, method, params}, timeout_ms, admitted) do
     opts = %RequestOptions{
       profile: target.profile,
       captured_channel: target,
+      admitted_capture: admitted,
       transport: target.transport,
       request_origin: :system,
       timeout_ms: timeout_ms,

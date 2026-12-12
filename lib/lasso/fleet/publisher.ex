@@ -357,7 +357,8 @@ defmodule Lasso.Fleet.Publisher do
 
   defp reconcile_workers(snapshot, fleet) do
     result =
-      with {:ok, _, stopped} <- Reconciler.prepare(fleet, snapshot[:projection]),
+      with {:ok, _, stopped} <-
+             Reconciler.prepare(fleet, snapshot.generation, snapshot[:projection]),
            {:ok, _} <- Reconciler.prepare_chains(fleet) do
         Runtime.runtime_reconcile_status([
           Reconciler.retire(stopped, snapshot),
@@ -379,7 +380,7 @@ defmodule Lasso.Fleet.Publisher do
 
   defp publish_fleet(fleet, generation, revisions) do
     with {:ok, projection} <- Projection.build(fleet, generation),
-         {:ok, started, stopped} <- Reconciler.prepare(fleet, projection) do
+         {:ok, started, stopped} <- Reconciler.prepare(fleet, generation, projection) do
       case Reconciler.prepare_chains(fleet) do
         {:ok, chains} ->
           case commit(fleet, generation, projection, stopped, revisions) do

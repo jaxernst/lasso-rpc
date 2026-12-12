@@ -9,6 +9,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
   @moduletag :harness
   @moduletag feature: ["core-config-4"]
   @method "eth_gasPrice"
+  @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
   @marker_base 1_048_576
   @marker_step 4_096
 
@@ -51,6 +52,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
     Application.put_env(:lasso, :projection_capacity, fn
       :dispatch, %{origin: :client, target: target, projection: projection} ->
         send(owner, {:capacity, :dispatch, target, build(projection)})
+        {:ok, nil}
+
+      :dispatch, %{origin: :system, target: target, projection: projection} ->
+        send(owner, {:capacity, :system_dispatch, target, build(projection)})
         {:ok, nil}
 
       :connection, %{target: target, projection: projection} ->
@@ -258,6 +263,61 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  test "a build that restarts a retained instance opens it under its own projection",
+       %{original: original, source: source} do
+    upstream = Fleet.start!(self(), "projection-prepared-restart")
+    document = document("prepared-restart", upstream, "/prepared")
+    instance = instance_id(document)
+    ws = ws_target(document)
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      a = built_for(document)
+      assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
+
+      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
+
+      :ok =
+        DynamicSupervisor.terminate_child(Lasso.Providers.InstanceDynamicSupervisor, supervisor)
+
+      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Restart B"}]})
+      b = built_for(document)
+      assert_receive {:capacity, :connection, ^ws, opened}, 5_000
+      assert opened == b
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
+  test "a transaction confirmation keeps the send's admitted projection",
+       %{original: original, source: source} do
+    upstream = Fleet.start!(self(), "projection-confirmation")
+    held = make_ref()
+    Fleet.script(upstream, "eth_sendRawTransaction", [{:hold, held}], {:answer, "0x0"})
+    Fleet.script(upstream, "eth_getTransactionByHash", [], {:answer, nil})
+    document = http_only(document("confirmation", upstream, ""))
+    [target] = http_targets(document)
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      a = built_for(document)
+      send = Task.async(fn -> Rpc.call(rpc(document), "eth_sendRawTransaction", [@raw]) end)
+      assert_receive {:capacity, :dispatch, ^target, ^a}, 5_000
+      assert_receive {:fleet, _, %{action: {:hold, ^held}}}, 5_000
+
+      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Confirmation B"}]})
+      built_for(document)
+
+      rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
+      assert :ok = Fleet.release(upstream, held, rejection)
+      assert_receive {:capacity, :system_dispatch, ^target, confirmed}, 5_000
+      assert confirmed == a
+      assert %{body: %{"error" => _}} = Task.await(send)
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
   test "a reader keeps its captured projection until it finishes",
        %{original: original, source: source} do
     primary = Fleet.start!(self(), "projection-reader-primary")
@@ -390,6 +450,11 @@ defmodule Lasso.Harness.FleetProjectionTest do
   end
 
   defp chain(document), do: document.chains["anvil"]
+
+  defp http_only(document) do
+    providers = for provider <- chain(document).providers, do: %{provider | ws_url: nil}
+    put_in(document, [:chains, "anvil"], %{chain(document) | providers: providers})
+  end
 
   defp bad_url(document), do: %{hd(chain(document).providers) | url: "ftp://127.0.0.1/bad"}
 

@@ -116,7 +116,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_link(%Endpoint{} = endpoint) do
     instance_id = endpoint_instance_id(endpoint)
 
-    GenServer.start_link(__MODULE__, {endpoint, false}, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, nil}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -149,7 +149,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: instance.chain_id
     }
 
-    GenServer.start_link(__MODULE__, {endpoint, true}, name: via_instance_name(instance_id))
+    cause =
+      case instance do
+        %{prepared_generation: generation} -> {:prepared, generation}
+        _ -> :published
+      end
+
+    GenServer.start_link(__MODULE__, {endpoint, cause}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -168,11 +174,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init({%Endpoint{} = endpoint, shared?}) do
+  def init({%Endpoint{} = endpoint, cause}) do
     Process.flag(:trap_exit, true)
 
     instance_id = endpoint_instance_id(endpoint)
-    projection = if shared?, do: starting_projection(instance_id)
+    projection = starting_projection(cause)
 
     state = %{
       endpoint: endpoint,
@@ -206,15 +212,18 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  # A published instance starts under the committed publication, which a restart also
-  # reads. An instance its build is still preparing waits for that build's projection.
-  defp starting_projection(instance_id) do
-    case Catalog.snapshot() do
-      %{fleet: %{rows: rows}} = snapshot when is_map_key(rows, {:instance, instance_id}) ->
-        Projection.shared(snapshot[:projection])
+  # A connection a build starts waits for that build's projection until the build
+  # publishes. Any other start, including a restart after publication, uses the committed
+  # publication's.
+  defp starting_projection(nil), do: nil
 
-      _ ->
-        if Projection.configured?(), do: :pending
+  defp starting_projection(cause) do
+    snapshot = Catalog.snapshot()
+
+    case {cause, snapshot} do
+      {{:prepared, _}, nil} -> :pending
+      {{:prepared, generation}, %{generation: committed}} when committed < generation -> :pending
+      _ -> Projection.shared(snapshot[:projection])
     end
   end
 

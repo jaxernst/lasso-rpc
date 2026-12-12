@@ -27,11 +27,13 @@ defmodule Lasso.Fleet.Projection do
   Core passes the projection as `facts.projection` to `Lasso.RPC.ProviderCapacity`.
   A routed request uses the generation it was admitted under for its whole life;
   if a failover refreshes a stale plan, it skips instances that generation does not
-  hold. A subscription uses the generation its pool captured to open it. An upstream
-  WebSocket connection prepared by a build uses that build's projection; a
-  connection started or restarted for a published instance uses the committed
-  publication's projection. Each later publication that keeps the instance hands
-  its projection to the live connection. Without a configured builder,
+  hold. Work a request owns, such as a transaction confirmation or a stale-read
+  hedge, keeps that request's admitted generation. A subscription uses the
+  generation its pool captured to open it. An upstream WebSocket connection a build
+  starts waits for that build's projection until the build publishes; any other
+  start, including a restart after that, uses the committed publication's
+  projection. Each later publication that keeps the instance hands its projection
+  to the live connection. Without a configured builder,
   `facts.projection` is `nil`.
 
   Core keeps no table of projections. A generation's projection lives in its
@@ -70,10 +72,6 @@ defmodule Lasso.Fleet.Projection do
       builder -> run(builder, fleet, generation)
     end
   end
-
-  @doc false
-  @spec configured?() :: boolean()
-  def configured?, do: Application.get_env(:lasso, :fleet_projection) != nil
 
   defp run(builder, fleet, generation) do
     HostHook.run(

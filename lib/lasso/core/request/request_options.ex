@@ -24,6 +24,8 @@ defmodule Lasso.RPC.RequestOptions do
             provider_override: nil,
             # Internal owned backfill: borrow this captured route without reselection.
             captured_channel: nil,
+            # The capture the owner was admitted under; owned work keeps its capacity facts.
+            admitted_capture: nil,
             transport: nil,
             # Actual ingress, independent of the upstream transport preference.
             ingress_transport: :unavailable,
@@ -51,6 +53,7 @@ defmodule Lasso.RPC.RequestOptions do
           strategy: strategy,
           provider_override: String.t() | nil,
           captured_channel: Lasso.RPC.Channel.t() | {:unavailable, map()} | nil,
+          admitted_capture: tuple() | nil,
           transport: transport,
           ingress_transport: ingress_transport(),
           failover_on_override: boolean,

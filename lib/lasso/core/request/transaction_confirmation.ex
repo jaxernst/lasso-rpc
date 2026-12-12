@@ -194,6 +194,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
       ctx.opts
       | profile: channel.profile,
         captured_channel: channel,
+        admitted_capture: ctx.admitted_capture,
         provider_override: nil,
         transport: channel.transport,
         request_origin: :system,

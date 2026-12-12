@@ -64,17 +64,19 @@ stays available. The callback runs inside the Publisher with no deadline, so it
 must do only local, non-blocking work and return immutable data. The provider
 capacity adapter receives the value as `facts.projection`. A routed request uses
 the generation it was admitted under for its whole life; when a failover refreshes
-a stale plan, it skips instances that generation does not hold. A subscription
-uses the generation its pool captured to open it. An upstream WebSocket connection
-prepared by a build uses that build's projection, a connection started or
-restarted for a published instance uses the committed publication's, and each
-later publication that keeps the instance hands its projection to the live
-connection. Core keeps no table of projections: each one lives in its publication,
-the captures of readers still serving from it and the connections using it, and is
-reclaimed with them. Supervisor start arguments never hold one, so a restart
-cannot replay an old generation. A failed or rejected build leaves nothing behind,
-whether or not its caller timed out. Connections share one encoded copy per
-generation and decode it on each acquire, so keep the projection compact.
+a stale plan, it skips instances that generation does not hold. Work a request
+owns, such as a transaction confirmation or a stale-read hedge, keeps that
+request's admitted generation. A subscription uses the generation its pool
+captured to open it. An upstream WebSocket connection a build starts waits for
+that build's projection until the build publishes; any other start, including a
+restart after that, uses the committed publication's; and each later publication
+that keeps the instance hands its projection to the live connection. Core keeps no
+table of projections: each one lives in its publication, the captures of readers
+still serving from it and the connections using it, and is reclaimed with them.
+Supervisor start arguments never hold one, so a restart cannot replay an old
+generation. A failed or rejected build leaves nothing behind, whether or not its
+caller timed out. Connections share one encoded copy per generation and decode it
+on each acquire, so keep the projection compact.
 
 ---
 
