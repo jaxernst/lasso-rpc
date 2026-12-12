@@ -6,26 +6,31 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
   only the dialed address changes.
 
   Each hostname and address pair has its own Finch pool, and Finch never retires an empty
-  lazy pool. The processes here, partitioned by origin, keep the pool of the address each
-  origin currently uses and stop an older one once no sender holds it.
+  lazy pool. This supervisor therefore starts each of them under a
+  `Lasso.Core.Transport.HTTP.Dial.Pool`, which stops the pool once it is idle.
   """
 
-  use GenServer
+  use Supervisor
 
+  alias Lasso.Core.Transport.HTTP.Dial.Pool
   alias Lasso.Core.Transport.OriginResolver
+
+  @registry __MODULE__.Registry
+  @pools __MODULE__.Pools
 
   @doc "Finch pool options for upstream HTTP."
   @spec pool_options() :: keyword()
   def pool_options do
-    config = Application.fetch_env!(:lasso, :http_pool)
-    size = positive_pool_value!(config, :size)
-    count = positive_pool_value!(config, :count)
+    config =
+      :lasso
+      |> Application.fetch_env!(:http_pool)
+      |> Keyword.put_new(:max_idle_time, :timer.seconds(60))
 
     [
       protocols: [:http1],
-      size: size,
-      count: count,
-      pool_max_idle_time: :timer.seconds(60),
+      size: positive_pool_value!(config, :size),
+      count: positive_pool_value!(config, :count),
+      pool_max_idle_time: positive_pool_value!(config, :max_idle_time),
       conn_opts: [
         idle_timeout: 60_000,
         transport_opts: [
@@ -51,10 +56,7 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
     end
   end
 
-  @doc """
-  `Finch.stream_while/5` that dials a routed request's address. The calling process holds
-  the address's pool until it exits, so call it from a process that sends once.
-  """
+  @doc "`Finch.stream_while/5` that dials a routed request's address."
   @spec stream_while(Finch.Request.t(), Finch.name(), acc, Finch.stream_while(acc), keyword()) ::
           {:ok, acc} | {:error, Exception.t(), acc}
         when acc: term()
@@ -65,8 +67,7 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
         fun,
         options
       ) do
-    origin = {finch_name, request.scheme, request.host, request.port}
-    pool = GenServer.call(server(origin), {:hold, origin, addresses}, :infinity)
+    pool = running_or_new_pool(finch_name, request, addresses)
     request = %{request | host: pool.host, pool_tag: pool.tag}
 
     # A pool Finch started itself would use the address as the hostname.
@@ -77,72 +78,65 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
     do: Finch.stream_while(request, finch_name, acc, fun, options)
 
   @doc false
-  @spec start_link(term()) :: GenServer.on_start()
-  def start_link(_opts), do: GenServer.start_link(__MODULE__, :ok)
+  @spec start_link(term()) :: Supervisor.on_start()
+  def start_link(_opts), do: Supervisor.start_link(__MODULE__, :ok, name: __MODULE__)
 
   @impl true
-  def init(:ok), do: {:ok, %{origins: %{}, holders: %{}}}
+  def init(:ok) do
+    children = [
+      {Registry, keys: :unique, name: @registry},
+      {DynamicSupervisor, name: @pools}
+    ]
 
-  @impl true
-  def handle_call({:hold, origin, addresses}, {holder, _tag}, state) do
-    {current, pools} = Map.get(state.origins, origin, {nil, %{}})
-    # A resolver may rotate the order of one answer, so a listed address stays current.
-    address = if current in addresses, do: current, else: hd(addresses)
-    {pool, held} = Map.get(pools, address, {nil, 0})
-    pool = ensure_pool(origin, address, pool)
-    pools = Map.put(pools, address, {pool, held + 1})
-    holders = Map.put(state.holders, Process.monitor(holder), {origin, address})
-
-    {:reply, pool, retire(%{state | holders: holders}, origin, address, pools)}
+    # Sends find pools through the registry, so neither outlives the other.
+    Supervisor.init(children, strategy: :one_for_all)
   end
 
-  @impl true
-  def handle_info({:DOWN, monitor, :process, _holder, _reason}, state) do
-    {{origin, address}, holders} = Map.pop!(state.holders, monitor)
-    {current, pools} = Map.fetch!(state.origins, origin)
-    pools = Map.update!(pools, address, fn {pool, held} -> {pool, held - 1} end)
-
-    {:noreply, retire(%{state | holders: holders}, origin, current, pools)}
+  # A resolver may rotate the order of one answer, so an address with a running pool wins.
+  defp running_or_new_pool(finch_name, request, [first | _] = addresses) do
+    Enum.find_value(addresses, fn address ->
+      pool = pool(request, address)
+      if Pool.use_running(@registry, finch_name, pool), do: pool
+    end) || start_pool(finch_name, request, first)
   end
 
-  defp retire(state, {finch_name, _, _, _} = origin, current, pools) do
-    {idle, kept} =
-      Map.split_with(pools, fn {address, {_pool, held}} -> held == 0 and address != current end)
+  # Concurrent first sends queue on the supervisor, so the pool is up when this returns.
+  # A start that fails leaves the send with no pool, which Finch reports before dispatch.
+  defp start_pool(finch_name, %Finch.Request{host: hostname} = request, address) do
+    options = pool_options()
+    pool = pool(request, address)
 
-    Enum.each(idle, fn {_address, {pool, 0}} -> Finch.stop_pool(finch_name, pool) end)
-    %{state | origins: Map.put(state.origins, origin, {current, kept})}
-  end
-
-  defp ensure_pool(origin, address, nil), do: start_pool(origin, address)
-
-  defp ensure_pool({finch_name, _, _, _} = origin, address, pool) do
-    case Finch.find_pool(finch_name, pool) do
-      {:ok, _pid} -> pool
-      :error -> start_pool(origin, address)
-    end
-  end
-
-  # Each start has its own tag, so a stopped pool's lingering registration is never found.
-  defp start_pool({finch_name, scheme, hostname, port}, address) do
-    pool = %Finch.Pool{
-      scheme: scheme,
-      host: address |> :inet.ntoa() |> to_string(),
-      port: port,
-      tag: {:origin, hostname, System.unique_integer()}
+    args = %{
+      finch_name: finch_name,
+      pool: pool,
+      options: address_options(options, hostname, address),
+      max_idle_time: Keyword.fetch!(options, :pool_max_idle_time),
+      sender: self()
     }
 
-    options =
-      Keyword.update!(pool_options(), :conn_opts, fn conn_opts ->
-        conn_opts
-        |> Keyword.put(:hostname, hostname)
-        |> Keyword.update!(:transport_opts, &Keyword.put(&1, :inet6, tuple_size(address) == 8))
-      end)
-
-    :ok = Finch.start_pool(finch_name, pool, options)
+    _ = DynamicSupervisor.start_child(@pools, {Pool, {@registry, args}})
     pool
   end
 
-  defp server(origin), do: {:via, PartitionSupervisor, {__MODULE__, origin}}
+  defp pool(%Finch.Request{scheme: scheme, host: hostname, port: port}, address) do
+    %Finch.Pool{
+      scheme: scheme,
+      host: address |> :inet.ntoa() |> to_string(),
+      port: port,
+      tag: {:origin, hostname}
+    }
+  end
+
+  # `Dial.Pool` retires these pools, and reads their in-use count to do it.
+  defp address_options(options, hostname, address) do
+    options
+    |> Keyword.merge(pool_max_idle_time: :infinity, start_pool_metrics?: true)
+    |> Keyword.update!(:conn_opts, fn conn_opts ->
+      conn_opts
+      |> Keyword.put(:hostname, hostname)
+      |> Keyword.update!(:transport_opts, &Keyword.put(&1, :inet6, tuple_size(address) == 8))
+    end)
+  end
 
   defp positive_pool_value!(config, key) do
     case Keyword.fetch(config, key) do

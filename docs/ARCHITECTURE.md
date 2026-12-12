@@ -969,8 +969,17 @@ still lists it, and otherwise the first one. Scheme, hostname and port stay the
 upstream admission key, and the hostname stays the `Host` header, TLS SNI and
 certificate name. Each hostname and address pair has its own connection pool, so
 hostnames sharing an address share none of these. Pools are started only when a
-send has passed admission, inside its deadline. When an origin moves to another
-address, the older pool is stopped once no request is using it.
+send has passed admission, inside its deadline.
+
+Each of these pools belongs to one supervised process and stops with it. It stops
+after `:max_idle_time` without a send, 60 seconds unless `:lasso, :http_pool`
+sets it in milliseconds. A pool still serving a request then stops within one
+more idle time after the request finishes, so an origin holds one pool per
+address dialed within the idle time, plus those serving a request. The same
+setting is Finch's `pool_max_idle_time` for every other upstream HTTP pool. A
+send to a running pool only reads a registry. A stalled pool start therefore
+delays only sends that need a new pool, each up to its own deadline, and a send
+that has given up starts none.
 
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
 the configured provider and never carry the dialed address. Finch's own

@@ -16,6 +16,9 @@ defmodule Lasso.Harness.PinnedOriginTest do
   @moduletag feature: ["core-dial-address-1"]
   @moduletag timeout: 60_000
 
+  # Every dialed pool starts under this supervisor.
+  @pool_starter Lasso.Core.Transport.HTTP.Dial.Pools
+
   defmodule Upstream do
     import Plug.Conn
 
@@ -234,20 +237,29 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
-  test "a stalled pool start does not outlast the request deadline" do
+  test "a stalled pool start blocks no warmed origin and starts nothing for expired sends" do
     finch = start_finch()
-    url = "http://stalled.invalid:#{start_upstream()}"
-    :ok = :sys.suspend(pool_starter(finch))
+    port = start_upstream()
+    [warm, cold] = for name <- ["warm", "cold"], do: "http://#{name}.invalid:#{port}"
+    assert {:ok, %{status: 200}} = bounded(warm, finch_name: finch)
 
-    send = Task.async(fn -> bounded(url, finch_name: finch, receive_timeout: 200) end)
+    :ok = :sys.suspend(@pool_starter)
+    on_exit(fn -> resume(@pool_starter) end)
 
+    send = Task.async(fn -> bounded(cold, finch_name: finch, receive_timeout: 200) end)
     assert {:ok, {:error, %Finch.TransportError{reason: :timeout}}} = Task.yield(send, 2_000)
+    assert {:ok, %{status: 200}} = bounded(warm, finch_name: finch, receive_timeout: 200)
 
-    :ok = :sys.resume(pool_starter(finch))
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    :ok = :sys.resume(@pool_starter)
+    # The queued start is handled before this returns, and its sender is gone.
+    _ = :sys.get_state(@pool_starter)
+    assert pool_count(finch) == 1
+    assert {:ok, %{status: 200}} = bounded(cold, finch_name: finch)
+    assert pool_count(finch) == 2
   end
 
-  test "repeated address changes leave one pool, whether sends succeed, fail or are refused" do
+  test "repeated address changes leave no idle pool, whether sends succeed, fail or are refused" do
+    keep_idle_pools_for(200)
     finch = start_finch()
     port = start_upstream()
     start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
@@ -267,13 +279,14 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
       resolve_to([Enum.at(loopbacks, rem(round, 2))])
       assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-
-      # Stopped pools are gone from Finch, not merely idle.
-      settle_pool_count(finch, 1)
     end
+
+    # Stopped pools are gone from Finch, not merely idle.
+    settle_pool_count(finch, 0)
   end
 
   test "an address change keeps the old pool until its requests finish" do
+    keep_idle_pools_for(200)
     finch = start_finch()
     port = start_upstream()
     start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
@@ -288,12 +301,79 @@ defmodule Lasso.Harness.PinnedOriginTest do
     assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
     assert pool_count(finch) == 2
 
+    # Only the old pool, which holds a request, outlasts the idle time.
+    settle_pool_count(finch, 1)
+    Process.sleep(500)
+    assert pool_count(finch) == 1
+
     send(upstream, :release)
     assert {:ok, %{status: 200}} = Task.await(held)
-    settle_pool_count(finch, 1)
+    settle_pool_count(finch, 0)
+  end
 
-    # A rotated answer that still lists the current address starts no pool.
-    resolve_to([v4, v6])
+  test "a rotated answer that still lists a pooled address starts no pool" do
+    finch = start_finch()
+    port = start_upstream()
+    url = "http://listed.invalid:#{port}"
+    {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
+
+    resolve_to([v4])
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+
+    # Nothing listens on the IPv6 loopback, so only the pooled address can answer.
+    resolve_to([v6, v4])
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    assert pool_count(finch) == 1
+  end
+
+  test "a pool that keeps being sent to outlives the idle time" do
+    keep_idle_pools_for(400)
+    finch = start_finch()
+    port = start_upstream()
+    url = "http://busy.invalid:#{port}"
+    pool = finch_pool("busy.invalid", "127.0.0.1", port)
+
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    assert {:ok, worker} = Finch.find_pool(finch, pool)
+
+    for _ <- 1..10 do
+      Process.sleep(100)
+      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    end
+
+    assert Finch.find_pool(finch, pool) == {:ok, worker}
+  end
+
+  test "a pool goes with its owner, the owners' supervisor or its Finch instance" do
+    finch = start_finch()
+    port = start_upstream()
+    url = "http://owned.invalid:#{port}"
+    pool = finch_pool("owned.invalid", "127.0.0.1", port)
+
+    for restart <- [
+          fn -> Process.exit(pool_owner(finch, pool), :kill) end,
+          fn -> Process.exit(Process.whereis(@pool_starter), :kill) end,
+          fn -> Supervisor.stop(finch, :shutdown) end
+        ] do
+      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+      {:ok, worker} = Finch.find_pool(finch, pool)
+      monitor = Process.monitor(worker)
+
+      restart.()
+      assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
+
+      Settle.await("restarted owners and Finch with no pool", fn ->
+        with starter when is_pid(starter) <- Process.whereis(@pool_starter),
+             supervisor when is_pid(supervisor) <- Process.whereis(finch),
+             # Answered once the instance has started its registries.
+             [_ | _] <- Supervisor.which_children(supervisor),
+             0 <- pool_count(finch),
+             nil <- pool_owner(finch, pool) do
+          {:ok, starter}
+        end
+      end)
+    end
+
     assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
     assert pool_count(finch) == 1
   end
@@ -333,9 +413,25 @@ defmodule Lasso.Harness.PinnedOriginTest do
     name
   end
 
-  # Finch has no public pool count, and its supervisor starts every pool.
-  defp pool_starter(finch), do: :"#{finch}.PoolSupervisor"
-  defp pool_count(finch), do: DynamicSupervisor.count_children(pool_starter(finch)).active
+  # Upstream pools are unused for a minute before they stop, unless a test shortens that.
+  defp keep_idle_pools_for(milliseconds) do
+    config = Application.fetch_env!(:lasso, :http_pool)
+    Application.put_env(:lasso, :http_pool, Keyword.put(config, :max_idle_time, milliseconds))
+    on_exit(fn -> Application.put_env(:lasso, :http_pool, config) end)
+  end
+
+  defp finch_pool(hostname, address, port),
+    do: %Finch.Pool{scheme: :http, host: address, port: port, tag: {:origin, hostname}}
+
+  # Every pool of a Finch instance registers here, however it was started.
+  defp pool_count(finch), do: Registry.count(:"#{finch}.SupervisorRegistry")
+
+  defp pool_owner(finch, pool) do
+    case Registry.lookup(Lasso.Core.Transport.HTTP.Dial.Registry, {finch, pool}) do
+      [{owner, _last_used}] -> owner
+      [] -> nil
+    end
+  end
 
   defp settle_pool_count(finch, expected) do
     Settle.await("#{expected} pools", fn ->
@@ -344,6 +440,10 @@ defmodule Lasso.Harness.PinnedOriginTest do
         count -> count
       end
     end)
+  end
+
+  defp resume(process) do
+    if pid = Process.whereis(process), do: :sys.resume(pid)
   end
 
   defp start_fleet(name), do: Fleet.start!(self(), "#{name}-#{Unique.integer()}")
