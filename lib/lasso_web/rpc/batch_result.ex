@@ -2,32 +2,57 @@ defmodule LassoWeb.RPC.BatchResult do
   @moduledoc false
 
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{RequestOutcome, Response}
+  alias Lasso.RPC.{ReplyProjection, RequestOutcome, Response}
+  alias Lasso.RPC.Response.Capacity
 
   def finish(item, result, settlement) do
     {response, context} = normalize(result, item.request_id)
+    outcome = outcome(context, response, item, settlement)
 
     %{
       index: item.index,
       request_id: item.request_id,
       respond?: item.respond?,
       meta: item[:meta],
-      response: response,
+      response:
+        if(item.respond?, do: project(response, outcome, item.request_id), else: response),
       context: context,
-      outcome: outcome(context, response, item, settlement)
+      outcome: outcome
     }
   end
 
-  defp normalize({:ok, response, context}, _id), do: {response, context}
+  defp project(response, outcome, id) do
+    reply = reply(response)
 
-  defp normalize({:ok, value}, id) do
-    bytes = Jason.encode!(%{jsonrpc: "2.0", result: value, id: id})
-    {%Response.Success{id: id, jsonrpc: "2.0", raw_bytes: bytes}, nil}
+    case ReplyProjection.project(reply, outcome, id) do
+      ^reply -> response
+      projected -> replace(response, projected, id)
+    end
   end
 
+  defp reply(%Response.Error{error: error}), do: error
+  defp reply(response), do: response
+
+  defp replace(response, projected, id) do
+    Capacity.release(response, :projected)
+
+    case projected do
+      %JError{} = error -> error_response(error, id)
+      %Response.Success{} = success -> success
+      value -> success(value, id)
+    end
+  end
+
+  defp normalize({:ok, response, context}, _id), do: {response, context}
+  defp normalize({:ok, value}, id), do: {success(value, id), nil}
   defp normalize({:error, error, context}, id), do: {error_response(error, id), context}
   defp normalize({:error, %JError{} = error}, id), do: {error_response(error, id), nil}
   defp normalize({:error, reason}, id), do: {error_response(owner_error(reason), id), nil}
+
+  defp success(value, id) do
+    bytes = Jason.encode!(%{jsonrpc: "2.0", result: value, id: id})
+    %Response.Success{id: id, jsonrpc: "2.0", raw_bytes: bytes}
+  end
 
   defp error_response(error, id),
     do: %Response.Error{id: id, jsonrpc: "2.0", error: JError.from(error)}

@@ -24,7 +24,7 @@ defmodule LassoWeb.RPCSocket do
   alias Lasso.Core.Request.ByteBudget
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
-  alias Lasso.RPC.{Observability, RequestContext, RequestOutcome, Response}
+  alias Lasso.RPC.{Observability, ReplyProjection, RequestContext, RequestOutcome, Response}
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
   alias LassoWeb.RPC.{Admission, Helpers}
   alias LassoWeb.RPCSocket.ItemOwner
@@ -435,13 +435,12 @@ defmodule LassoWeb.RPCSocket do
 
           {:invalid, error, response_id} ->
             ByteBudget.release(reservation)
-            note_local_outcome(state, method_of(decoded), :local_error, error)
+            outcome = note_local_outcome(state, method_of(decoded), :local_error, error)
 
             if RequestValidator.notification?(decoded) do
               {:ok, state}
             else
-              response = JError.to_response(error, response_id)
-              {:reply, :ok, {:text, Jason.encode!(response)}, state}
+              {:reply, :ok, reply_frame(error, outcome, response_id), state}
             end
         end
 
@@ -449,8 +448,7 @@ defmodule LassoWeb.RPCSocket do
         ByteBudget.release(reservation)
         error = JError.new(-32_700, "Parse error")
         note_local_outcome(state, nil, :local_error, error)
-        response = JError.to_response(error, nil)
-        {:reply, :ok, {:text, Jason.encode!(response)}, state}
+        {:reply, :ok, frame(error, nil), state}
     end
   end
 
@@ -529,7 +527,7 @@ defmodule LassoWeb.RPCSocket do
         |> RequestOutcome.publish()
       end
 
-      {:reply, :ok, error_frame(error, nil), state}
+      {:reply, :ok, frame(error, nil), state}
     else
       with_admission(state, requests, started, reservation, fn route ->
         items = Enum.with_index(requests, &batch_item(&1, &2, state, route, started))
@@ -574,10 +572,10 @@ defmodule LassoWeb.RPCSocket do
   end
 
   defp refusal(request, state, _started, error, route) do
-    note_local_outcome(state, method_of(request), :local_error, error, route)
+    outcome = note_local_outcome(state, method_of(request), :local_error, error, route)
 
     if Map.has_key?(request, "id"),
-      do: {:reply, :ok, error_frame(error, request["id"]), state},
+      do: {:reply, :ok, reply_frame(error, outcome, request["id"]), state},
       else: {:ok, state}
   end
 
@@ -827,7 +825,7 @@ defmodule LassoWeb.RPCSocket do
     outcome = note_context_outcome(:local_success, nil, updated_ctx, item[:profile])
 
     if item.respond? do
-      frame = success_frame(result, item.id)
+      frame = reply_frame(result, outcome, item.id)
       maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
@@ -841,7 +839,7 @@ defmodule LassoWeb.RPCSocket do
     outcome = note_context_outcome(:local_error, reason, updated_ctx, item[:profile])
 
     if item.respond? do
-      frame = error_frame(reason, item.id)
+      frame = reason |> JError.from() |> reply_frame(outcome, item.id)
       maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
@@ -856,21 +854,21 @@ defmodule LassoWeb.RPCSocket do
     owner_down_response(item, state, :result_unavailable)
   end
 
-  defp success_frame(%Response.Success{raw_bytes: bytes}, _id), do: {:text, bytes}
+  defp reply_frame(reply, outcome, id),
+    do: reply |> ReplyProjection.project(outcome, id) |> frame(id)
 
-  defp success_frame(result, id) do
-    {:text, Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result})}
-  end
+  defp frame(reply, id), do: {:text, encode(reply, id)}
 
-  defp error_frame(reason, id) do
-    response = reason |> JError.from() |> JError.to_response(id)
-    {:text, Jason.encode!(response)}
-  end
+  defp encode(%Response.Success{raw_bytes: bytes}, _id), do: bytes
+  defp encode(%JError{} = error, id), do: Jason.encode!(JError.to_response(error, id))
+
+  defp encode(result, id),
+    do: Jason.encode!(%{"jsonrpc" => "2.0", "id" => id, "result" => result})
 
   defp capacity_response(state) do
     error = capacity_error()
     note_local_outcome(state, nil, :local_error, error)
-    {:reply, :ok, error_frame(error, nil), state}
+    {:reply, :ok, frame(error, nil), state}
   end
 
   defp capacity_error do
@@ -904,17 +902,21 @@ defmodule LassoWeb.RPCSocket do
     item_error(item, state, ending, error, nil)
   end
 
+  defp item_error(%{pending: items} = item, state, ending, error, attempts) do
+    entries =
+      for {%{respond?: true, request_id: id}, outcome} <-
+            Enum.zip(items, publish_pending(item, state, ending, error, attempts)),
+          do: error |> ReplyProjection.project(outcome, id) |> encode(id)
+
+    if entries == [],
+      do: {:ok, state},
+      else:
+        {:push, {:text, IO.iodata_to_binary(["[", Enum.intersperse(entries, ","), "]"])}, state}
+  end
+
   defp item_error(item, state, ending, error, attempts) do
-    publish_pending(item, state, ending, error, attempts)
-
-    case item do
-      %{pending: [_ | _] = items} ->
-        frames = for %{respond?: true, request_id: id} <- items, do: JError.to_response(error, id)
-        if frames == [], do: {:ok, state}, else: {:push, {:text, Jason.encode!(frames)}, state}
-
-      _ ->
-        if item.respond?, do: {:push, error_frame(error, item.id), state}, else: {:ok, state}
-    end
+    outcome = publish_pending(item, state, ending, error, attempts)
+    if item.respond?, do: {:push, reply_frame(error, outcome, item.id), state}, else: {:ok, state}
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx, profile) do
@@ -930,7 +932,9 @@ defmodule LassoWeb.RPCSocket do
         |> outcome_context(route || connection_route(state))
         |> Map.merge(%{op_id: RequestContext.new_request_id(), method: method})
 
-      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
+      outcome = RequestOutcome.local(ending, error, facts)
+      RequestOutcome.publish(outcome)
+      outcome
     end
   end
 
@@ -951,7 +955,7 @@ defmodule LassoWeb.RPCSocket do
          error,
          attempts
        ),
-       do: Enum.each(items, &publish_pending_item(&1, settlement, ending, error, attempts))
+       do: Enum.map(items, &publish_pending_item(&1, settlement, ending, error, attempts))
 
   defp publish_pending(item, state, ending, error, attempts) do
     settlement = outcome_context(state.chain_id, item[:profile], item[:actor_scope])
@@ -968,7 +972,9 @@ defmodule LassoWeb.RPCSocket do
           attempts: attempts
         })
 
-      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
+      outcome = RequestOutcome.local(ending, error, facts)
+      RequestOutcome.publish(outcome)
+      outcome
     end
   end
 
