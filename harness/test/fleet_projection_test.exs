@@ -2,8 +2,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Core.Support.GapFiller
   alias Lasso.Fleet.Source
   alias Lasso.Providers.{Catalog, InstanceId, InstanceSupervisor}
+  alias Lasso.RPC.Selection
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
   @moduletag :harness
@@ -246,6 +248,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
       a = built_for(document)
       assert_receive {:capacity, :connection, ^ws, ^a, {:granted, first}}, 5_000
 
+      assert :ok = Lasso.Fleet.Publisher.rebuild()
+      refute_receive {:projection_built, _, _}, 200
+      assert served_under(document) == a
+
       assert :ok = Source.push({source, 2, original ++ [%{document | name: "Restart B"}]})
       b = built_for(document)
       supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
@@ -286,6 +292,150 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert opened == b
     after
       Fleet.stop(upstream)
+    end
+  end
+
+  test "a connection an abandoned build started restarts under the recovered projection",
+       %{original: original, source: source} do
+    upstream = Fleet.start!(self(), "projection-abandoned")
+    document = document("abandoned", upstream, "/abandoned")
+    instance = instance_id(document)
+    ws = ws_target(document)
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      a = built_for(document)
+      assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
+
+      :ok =
+        DynamicSupervisor.terminate_child(
+          Lasso.Providers.InstanceDynamicSupervisor,
+          GenServer.whereis(InstanceSupervisor.via_name(instance))
+        )
+
+      publisher = hold_publication()
+      renamed = %{document | name: "Abandoned B"}
+      Task.start(fn -> Source.push({source, 2, original ++ [renamed]}) end)
+      b = built_for(document)
+
+      assert_receive {:catalog_publication_phase, ^publisher, _, :after_catalog_populate, _},
+                     5_000
+
+      assert_receive {:capacity, :connection, ^ws, ^b}, 5_000
+
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+      Process.exit(publisher, :kill)
+
+      Settle.await("a successor Publisher recovered the committed build", fn ->
+        if Process.whereis(Catalog.Owner) not in [nil, publisher] and
+             not Lasso.Fleet.Publisher.recovery_pending?(),
+           do: {:ok, :recovered}
+      end)
+
+      supervisor = GenServer.whereis(InstanceSupervisor.via_name(instance))
+      :ok = Supervisor.terminate_child(supervisor, {:ws_connection, instance})
+      {:ok, _} = Supervisor.restart_child(supervisor, {:ws_connection, instance})
+      assert_receive {:capacity, :connection, ^ws, restarted}, 5_000
+      assert restarted == a
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
+  test "each backfill read takes its channel and facts from one current publication",
+       %{original: original, source: source} do
+    upstream = Fleet.start!(self(), "projection-backfill")
+    document = http_only(document("backfill", upstream, "/backfill"))
+    [target] = http_targets(document)
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      a = built_for(document)
+      plan = backfill_plan(document)
+      assert {:ok, 1_000} = GapFiller.fetch_head(plan)
+      assert_receive {:capacity, :system_dispatch, ^target, ^a}, 5_000
+
+      assert :ok = Source.push({source, 2, original ++ [%{document | name: "Backfill B"}]})
+      b = built_for(document)
+      assert {:ok, 1_000} = GapFiller.fetch_head(plan)
+      assert_receive {:capacity, :system_dispatch, ^target, ^b}, 5_000
+
+      moved = http_only(document("backfill", upstream, "/moved"))
+      assert :ok = Source.push({source, 3, original ++ [moved]})
+      built_for(moved)
+      assert {:error, :provider_removed} = GapFiller.fetch_head(plan)
+      refute_receive {:capacity, :system_dispatch, ^target, _}, 200
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
+  # A serves the stream, B replaces it over WebSocket and C, which has no socket, is the
+  # backfill's first source until a publication withdraws it mid-read.
+  @tag timeout: 60_000
+  test "a backfill whose source is withdrawn mid-run fills the gap from a published provider",
+       %{original: original, source: source} do
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil} end)
+    [a, b, c] = for name <- ~w(a b c), do: Fleet.start!(self(), "projection-gap-#{name}")
+    Enum.each([a, b, c], &script_chain(&1, chain))
+    document = gap_document("gap", [a, b, c])
+    assert :ok = Source.push({source, 1, original ++ [document]})
+    built_for(document)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/gap/priority/31337")
+    w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], c: c.name, late: nil}
+
+    try do
+      Rpc.await_upstream_websocket(rpc(document), a)
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[a.name] != nil), "subscriptions on A")
+
+      w =
+        Enum.reduce(101..105, w, fn n, w ->
+          Agent.update(chain, &%{&1 | head: n})
+          for report <- w.subs[a.name], do: Fleet.notify(report, gap_block(n))
+          gap_until(w, &(length(&1.events) == n - 100), "head #{n} from A")
+        end)
+
+      Agent.update(chain, &%{&1 | head: 108, dead: a.name, hold: c.name})
+      :ok = Fleet.suspend_listener(a)
+      for report <- w.subs[a.name], do: send(report.connection, :fixture_disconnect)
+      w = gap_until(w, &(&1.holds != []), "a backfill read held on C")
+
+      # C retires once its held read finishes, so the push acknowledges after the release.
+      withdrawn = gap_document("gap", [a, b])
+      withdrawal = Task.async(fn -> Source.push({source, 2, original ++ [withdrawn]}, 20_000) end)
+      current = built_for(withdrawn)
+
+      Settle.await("the withdrawal committed", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      Agent.update(chain, &%{&1 | hold: nil})
+
+      for token <- w.holds do
+        :ok = Fleet.release(c, token, {:answer, gap_block(105)})
+      end
+
+      w =
+        gap_until(%{w | holds: [], late: 0}, &(length(&1.events) == 8), "the gap from B", 20_000)
+
+      Agent.update(chain, &%{&1 | head: 109})
+      for report <- w.subs[b.name], do: Fleet.notify(report, gap_block(109))
+      w = gap_until(w, &(length(&1.events) == 9), "head 109 from B")
+
+      assert Enum.map(w.events, &hex(&1["number"])) == Enum.to_list(101..109)
+      assert Enum.map(w.events, & &1["hash"]) == Enum.map(101..109, &gap_block(&1)["hash"])
+      assert w.late == 0
+      [_a, b_http, c_http] = http_targets(document)
+      assert_received {:capacity, :system_dispatch, ^b_http, ^current}
+      refute_received {:capacity, :system_dispatch, ^c_http, ^current}
+      assert :ok = Task.await(withdrawal, 20_000)
+    after
+      Rpc.close!(wire)
+      Fleet.resume_listener(a)
+      Enum.each([a, b, c], &Fleet.stop/1)
+      Agent.stop(chain)
     end
   end
 
@@ -469,6 +619,136 @@ defmodule Lasso.Harness.FleetProjectionTest do
     port = LassoWeb.Endpoint.config(:http)[:port]
     %{rpc_url: "http://127.0.0.1:#{port}/rpc/profile/#{document.slug}/priority/31337"}
   end
+
+  defp backfill_plan(document) do
+    profile = document.profile_id
+    capture = Selection.capture(profile, 31_337, ConfigStore.profile_admission(profile))
+    {:ok, channel} = Selection.channel(capture, "node", :http)
+    GapFiller.Plan.new(profile, 31_337, channel, self(), 5_000)
+  end
+
+  defp gap_document(id, fleets) do
+    providers =
+      for {fleet, priority} <- Enum.with_index(fleets, 1) do
+        %ChainConfig.Provider{
+          id: fleet.name,
+          name: fleet.name,
+          url: fleet.url,
+          ws_url: if(priority < 3, do: fleet.ws_url),
+          priority: priority,
+          background_observations: false,
+          subscribe_new_heads: priority < 3
+        }
+      end
+
+    doc = document(id, hd(fleets), "")
+    put_in(doc, [:chains, "anvil"], %{chain(doc) | providers: providers})
+  end
+
+  # Every upstream serves one chain at `head`; the dead one drops each request, and numbered
+  # block reads over HTTP on the held one wait for release.
+  defp script_chain(fleet, chain) do
+    respond = fn answer ->
+      {:respond,
+       fn request, transport ->
+         state = Agent.get(chain, & &1)
+
+         if state.dead == fleet.name,
+           do: {:disconnect, 1011},
+           else: answer.(request, transport, state)
+       end}
+    end
+
+    Fleet.script(fleet, "eth_blockNumber", [], respond.(fn _, _, s -> {:answer, hex(s.head)} end))
+
+    Fleet.script(
+      fleet,
+      "eth_getBlockByNumber",
+      [],
+      respond.(fn %{"params" => [tag | _]}, transport, s ->
+        numbered? = String.starts_with?(tag, "0x")
+        n = if numbered?, do: hex(tag), else: s.head
+
+        cond do
+          numbered? and transport == :http and s.hold == fleet.name -> {:hold, make_ref()}
+          n <= s.head -> {:answer, gap_block(n)}
+          true -> {:answer, nil}
+        end
+      end)
+    )
+
+    Fleet.script(
+      fleet,
+      "eth_subscribe",
+      [],
+      respond.(fn _, _, _ -> {:answer, hex(System.unique_integer([:positive]))} end)
+    )
+  end
+
+  defp gap_block(n) do
+    %{
+      "number" => hex(n),
+      "hash" => gap_hash(n),
+      "parentHash" => gap_hash(n - 1),
+      "timestamp" => hex(1_700_000_000 + n),
+      "miner" => "0x" <> String.duplicate("0", 40),
+      "gasLimit" => "0x1c9c380",
+      "gasUsed" => "0x0"
+    }
+  end
+
+  defp gap_hash(n), do: "0x" <> Base.encode16(:crypto.hash(:sha256, "gap-#{n}"), case: :lower)
+
+  defp gap_until(w, done?, name, timeout \\ 10_000),
+    do: gap_until(w, done?, name, timeout, System.monotonic_time(:millisecond) + timeout)
+
+  defp gap_until(w, done?, name, timeout, deadline) do
+    ref = w.ref
+
+    if done?.(w) do
+      w
+    else
+      receive do
+        {:rpc_frame, ^ref, {:text, bytes}} ->
+          w |> gap_frame(Jason.decode!(bytes)) |> gap_until(done?, name, timeout, deadline)
+
+        {:rpc_disconnect, ^ref, reason} ->
+          flunk("#{name}: client closed #{inspect(reason)}")
+
+        {:fleet, _pid, report} ->
+          w |> gap_track(report) |> gap_until(done?, name, timeout, deadline)
+      after
+        max(deadline - System.monotonic_time(:millisecond), 0) ->
+          flunk("#{name}: #{inspect(Map.take(w, [:events, :holds, :late]))}")
+      end
+    end
+  end
+
+  defp gap_frame(w, %{"id" => 1, "result" => sub}), do: %{w | sub: sub}
+
+  defp gap_frame(%{sub: sub} = w, %{"params" => %{"subscription" => sub, "result" => head}}),
+    do: %{w | events: w.events ++ [head]}
+
+  defp gap_frame(w, _frame), do: w
+
+  defp gap_track(w, %{transport: :ws, request: %{"method" => "eth_subscribe"}} = report),
+    do: update_in(w.subs, &Map.update(&1, report.fleet, [report], fn r -> r ++ [report] end))
+
+  defp gap_track(%{c: c} = w, %{fleet: c, transport: :http, action: {:hold, token}}),
+    do: %{w | holds: w.holds ++ [token]}
+
+  defp gap_track(%{c: c, late: late} = w, %{
+         fleet: c,
+         transport: :http,
+         request: %{"method" => "eth_getBlockByNumber", "params" => ["0x" <> _ | _]}
+       })
+       when is_integer(late),
+       do: %{w | late: late + 1}
+
+  defp gap_track(w, _report), do: w
+
+  defp hex("0x" <> digits), do: String.to_integer(digits, 16)
+  defp hex(n) when is_integer(n), do: "0x" <> Integer.to_string(n, 16)
 
   defp without_commit_storage(fun) do
     serializer = Process.whereis(Lasso.Fleet.Tables)

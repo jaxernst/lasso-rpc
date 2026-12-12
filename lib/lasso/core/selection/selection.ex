@@ -763,6 +763,11 @@ defmodule Lasso.RPC.Selection do
 
   def projection(_capture), do: nil
 
+  @doc "Whether a capture holds a host projection."
+  @spec projected?(tuple() | nil) :: boolean()
+  def projected?({:ok, %{projection: projection}, _plan}), do: projection != nil
+  def projected?(_capture), do: false
+
   @doc """
   Whether work admitted under `capture` may reach `instance_id` with that capture's
   projection: always without a host projection, otherwise only when the capture holds it.

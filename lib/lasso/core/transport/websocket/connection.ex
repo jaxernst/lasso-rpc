@@ -151,7 +151,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     cause =
       case instance do
-        %{prepared_generation: generation} -> {:prepared, generation}
+        %{prepared: {generation, publisher}} -> {:prepared, generation, publisher}
         _ -> :published
       end
 
@@ -213,19 +213,23 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   # A connection a build starts waits for that build's projection until the build
-  # publishes. Any other start, including a restart after publication, uses the committed
-  # publication's.
+  # publishes. Any other start, including a restart after publication or after the
+  # preparing Publisher died, uses the committed publication's.
   defp starting_projection(nil), do: nil
 
   defp starting_projection(cause) do
     snapshot = Catalog.snapshot()
 
-    case {cause, snapshot} do
-      {{:prepared, _}, nil} -> :pending
-      {{:prepared, generation}, %{generation: committed}} when committed < generation -> :pending
-      _ -> Projection.shared(snapshot[:projection])
-    end
+    if preparing?(cause, snapshot),
+      do: :pending,
+      else: Projection.shared(snapshot[:projection])
   end
+
+  defp preparing?({:prepared, generation, publisher}, snapshot) do
+    (snapshot == nil or snapshot.generation < generation) and Process.alive?(publisher)
+  end
+
+  defp preparing?(:published, _snapshot), do: false
 
   defp first_connect(%{projection: :pending}), do: nil
 

@@ -78,17 +78,14 @@ defmodule Lasso.Fleet.Publisher do
 
   @impl true
   def handle_call(:rebuild, _from, state) do
-    {fleet, generation} =
-      case Catalog.snapshot() do
-        %{fleet: fleet, generation: generation} ->
-          {fleet, generation}
-
-        nil ->
+    snapshot =
+      Catalog.snapshot() ||
+        (
           {:ok, fleet} = Lasso.Fleet.build([])
-          {fleet, 0}
-      end
+          %{fleet: fleet, generation: 0}
+        )
 
-    result = republish(fleet, generation)
+    result = republish(snapshot)
     {:reply, result, schedule_recovery(state, result)}
   end
 
@@ -199,7 +196,8 @@ defmodule Lasso.Fleet.Publisher do
     previous = Catalog.snapshot()
     generation = ConfigStore.route_generation() + 1
 
-    with {:ok, retirement, removed} <- publish_fleet(fleet, generation, revisions) do
+    with {:ok, projection} <- Projection.build(fleet, generation),
+         {:ok, retirement, removed} <- publish_fleet(fleet, generation, projection, revisions) do
       {:ok, retirement, previous, removed}
     end
   end
@@ -349,10 +347,10 @@ defmodule Lasso.Fleet.Publisher do
 
   defp recover_workers(nil), do: :ok
 
-  defp recover_workers(%{fleet: fleet, generation: generation} = snapshot) do
+  defp recover_workers(%{fleet: fleet} = snapshot) do
     if Tables.published?(snapshot.publication),
       do: reconcile_workers(snapshot, fleet),
-      else: republish(fleet, generation)
+      else: republish(snapshot)
   end
 
   defp reconcile_workers(snapshot, fleet) do
@@ -370,17 +368,19 @@ defmodule Lasso.Fleet.Publisher do
     result
   end
 
-  defp republish(fleet, generation) do
+  # A committed generation is republished with the projection it committed, so its
+  # connections never see two values for one generation.
+  defp republish(%{fleet: fleet, generation: generation} = snapshot) do
     previous = Catalog.snapshot()
 
-    with {:ok, retirement, _} <- publish_fleet(fleet, generation, revisions()) do
+    with {:ok, retirement, _} <-
+           publish_fleet(fleet, generation, snapshot[:projection], revisions()) do
       Runtime.runtime_reconcile_status([retirement, Runtime.reconcile(previous, fleet, false)])
     end
   end
 
-  defp publish_fleet(fleet, generation, revisions) do
-    with {:ok, projection} <- Projection.build(fleet, generation),
-         {:ok, started, stopped} <- Reconciler.prepare(fleet, generation, projection) do
+  defp publish_fleet(fleet, generation, projection, revisions) do
+    with {:ok, started, stopped} <- Reconciler.prepare(fleet, generation, projection) do
       case Reconciler.prepare_chains(fleet) do
         {:ok, chains} ->
           case commit(fleet, generation, projection, stopped, revisions) do

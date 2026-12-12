@@ -3,13 +3,14 @@ defmodule Lasso.Core.Support.GapFiller do
   HTTP backfill utilities with one immutable route and absolute request budget.
   """
 
+  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.{ErrorNormalizer, LogRangeLimit}
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
-  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.{RequestContext, RequestOptions, RequestPipeline, Response, Selection}
 
   defmodule Plan do
     @moduledoc false
@@ -276,7 +277,8 @@ defmodule Lasso.Core.Support.GapFiller do
   # decoded result.
   defp held_request(plan, method, params) do
     with {:ok, timeout_ms} <- remaining_timeout_ms(plan.deadline_us),
-         true <- Process.alive?(plan.caller_pid) or {:error, :caller_abandoned} do
+         true <- Process.alive?(plan.caller_pid) or {:error, :caller_abandoned},
+         {:ok, channel, capture} <- read_route(plan) do
       scope =
         if plan.caller_pid == self(),
           do: ExecutionScope.local(self(), plan.deadline_us),
@@ -285,9 +287,10 @@ defmodule Lasso.Core.Support.GapFiller do
       opts = %RequestOptions{
         profile: plan.profile,
         strategy: :priority,
-        provider_override: plan.channel.provider_id,
-        captured_channel: plan.channel,
-        transport: plan.channel.transport,
+        provider_override: channel.provider_id,
+        captured_channel: channel,
+        admitted_capture: capture,
+        transport: channel.transport,
         failover_on_override: false,
         timeout_ms: timeout_ms,
         request_origin: :system,
@@ -319,6 +322,27 @@ defmodule Lasso.Core.Support.GapFiller do
         other ->
           {:error, {:unexpected_request_result, other}}
       end
+    end
+  end
+
+  # Each read is its own acquisition. Under a host projection it takes the current
+  # publication and reaches the plan's instance over that publication's channel, with that
+  # publication's facts, or is refused once the publication no longer holds the instance.
+  defp read_route(%Plan{channel: planned} = plan) do
+    capture =
+      Selection.capture(plan.profile, plan.chain_id, ConfigStore.profile_admission(plan.profile))
+
+    if Selection.projected?(capture),
+      do: projected_route(capture, plan),
+      else: {:ok, planned, nil}
+  end
+
+  defp projected_route(capture, %Plan{channel: %{instance_id: instance} = planned} = plan) do
+    case Selection.channel(capture, planned.provider_id, planned.transport,
+           deadline_us: plan.deadline_us
+         ) do
+      {:ok, %{instance_id: ^instance} = channel} -> {:ok, channel, capture}
+      _ -> {:error, :provider_removed}
     end
   end
 

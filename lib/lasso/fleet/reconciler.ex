@@ -112,15 +112,16 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  # A connection this build starts waits for the build's projection. Its start arguments
-  # name only the generation, since a supervisor retains them for every later restart.
+  # A connection this build starts waits for the build's projection while the preparing
+  # Publisher lives and the generation is uncommitted. Its start arguments name only the
+  # generation and the Publisher, since a supervisor retains them for every later restart.
   defp mark_prepared(%{ws_url: url} = instance, generation, {_value, _encoded})
        when is_binary(url),
-       do: Map.put(instance, :prepared_generation, generation)
+       do: Map.put(instance, :prepared, {generation, self()})
 
   defp mark_prepared(instance, _generation, _projection), do: instance
 
-  defp hand_projection(id, %{prepared_generation: _}, {_value, encoded}) do
+  defp hand_projection(id, %{prepared: _}, {_value, encoded}) do
     if pid = GenServer.whereis(Connection.via_instance_name(id)),
       do: send(pid, {:fleet_prepared, encoded})
   end

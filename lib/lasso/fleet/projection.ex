@@ -16,7 +16,8 @@ defmodule Lasso.Fleet.Projection do
 
   `{:ok, projection}` attaches the immutable projection to that generation, and
   `{:error, reason}` rejects the build before any worker starts. A raise or an
-  invalid return rejects it too.
+  invalid return rejects it too. Rebuilding or recovering a committed generation
+  reuses its projection without calling `build/1`.
 
   The callback runs inside the Publisher with no deadline, so it must do only
   local, non-blocking work: a callback that blocks stalls every later publication,
@@ -28,11 +29,14 @@ defmodule Lasso.Fleet.Projection do
   A routed request uses the generation it was admitted under for its whole life;
   if a failover refreshes a stale plan, it skips instances that generation does not
   hold. Work a request owns, such as a transaction confirmation or a stale-read
-  hedge, keeps that request's admitted generation. A subscription uses the
+  hedge, keeps that request's admitted generation. Each stream backfill read is its
+  own acquisition and takes the current publication; once that publication no
+  longer holds the backfill's instance, the read is refused and the stream replans
+  the range onto a provider the publication holds. A subscription uses the
   generation its pool captured to open it. An upstream WebSocket connection a build
-  starts waits for that build's projection until the build publishes; any other
-  start, including a restart after that, uses the committed publication's
-  projection. Each later publication that keeps the instance hands its projection
+  starts waits for that build's projection until the build publishes or its
+  Publisher exits; any other start, including a restart after that, uses the
+  committed publication's projection. Each later publication that keeps the instance hands its projection
   to the live connection. Without a configured builder,
   `facts.projection` is `nil`.
 

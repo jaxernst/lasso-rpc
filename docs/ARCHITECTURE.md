@@ -60,23 +60,28 @@ each profile's scope and slug, each finalized instance ID with its chain, capaci
 targets and referencing profiles, and each profile's provider reference with its
 descriptor. `{:ok, projection}` attaches the value to that generation. An error,
 raise or invalid return rejects the build: nothing is published and the revision
-stays available. The callback runs inside the Publisher with no deadline, so it
-must do only local, non-blocking work and return immutable data. The provider
-capacity adapter receives the value as `facts.projection`. A routed request uses
-the generation it was admitted under for its whole life; when a failover refreshes
-a stale plan, it skips instances that generation does not hold. Work a request
-owns, such as a transaction confirmation or a stale-read hedge, keeps that
-request's admitted generation. A subscription uses the generation its pool
-captured to open it. An upstream WebSocket connection a build starts waits for
-that build's projection until the build publishes; any other start, including a
-restart after that, uses the committed publication's; and each later publication
-that keeps the instance hands its projection to the live connection. Core keeps no
-table of projections: each one lives in its publication, the captures of readers
-still serving from it and the connections using it, and is reclaimed with them.
-Supervisor start arguments never hold one, so a restart cannot replay an old
-generation. A failed or rejected build leaves nothing behind, whether or not its
-caller timed out. Connections share one encoded copy per generation and decode it
-on each acquire, so keep the projection compact.
+stays available. Rebuilding or recovering a committed generation reuses its
+projection without calling `build/1`. The callback runs inside the Publisher with
+no deadline, so it must do only local, non-blocking work and return immutable
+data. The provider capacity adapter receives the value as `facts.projection`. A
+routed request uses the generation it was admitted under for its whole life; when
+a failover refreshes a stale plan, it skips instances that generation does not
+hold. Work a request owns, such as a transaction confirmation or a stale-read
+hedge, keeps that request's admitted generation. Each stream backfill read is its
+own acquisition and takes the current publication; once that publication no longer
+holds the backfill's instance, the read is refused and the stream replans the
+range onto a provider the publication holds. A subscription uses the generation
+its pool captured to open it. An upstream WebSocket connection a build starts
+waits for that build's projection until the build publishes or its Publisher
+exits; any other start, including a restart after that, uses the committed
+publication's; and each later publication that keeps the instance hands its
+projection to the live connection. Core keeps no table of projections: each one
+lives in its publication, the captures of readers still serving from it and the
+connections using it, and is reclaimed with them. Supervisor start arguments never
+hold one, so a restart cannot replay an old generation. A failed or rejected build
+leaves nothing behind, whether or not its caller timed out. Connections share one
+encoded copy per generation and decode it on each acquire, so keep the projection
+compact.
 
 ---
 
