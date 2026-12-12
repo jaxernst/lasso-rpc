@@ -1,6 +1,6 @@
 # core-dial-address-1
 
-- `core-dial-address-1` With `:lasso, :custom_origin_resolver` set and the built-in HTTP client in use, every upstream HTTP send dials the address it returns: routed requests, identity probes, config connectivity checks and discovery. The hostname stays the `Host` header, the TLS SNI and certificate name and the admission key, and shares no pool with another hostname. A refused or failed HTTP resolution sends nothing, routing tries the next candidate and no circuit records a failure. Pool startup stays inside the request deadline, a stalled start delays no send to a running pool, a dialed pool stops once idle and serving no request, none outlives its owner, and Lasso's evidence, `lasso_meta` and metric labels never carry the dialed address.
+- `core-dial-address-1` With `:lasso, :custom_origin_resolver` set when Lasso starts, every new upstream HTTP connection dials an address it returns, whatever the send: routed requests, identity probes, config connectivity checks and discovery. The hostname stays the `Host` header, the TLS SNI and certificate name, the pool key and the admission key, and shares no pool with another hostname. A send that reuses a pooled connection calls nothing, and that connection keeps the address it was dialed with. A refused or failed resolution fails the connection before anything is sent, routing tries the next candidate and no circuit records a failure. Lasso's evidence, `lasso_meta`, metric labels and Finch telemetry never carry the dialed address.
 
 [Area and shared preconditions](README.md).
 
@@ -11,11 +11,11 @@ Guard: `harness/test/pinned_origin_test.exs` uses real HTTP and HTTPS upstreams 
 Run Lasso with a resolver that returns a loopback address for chosen `.invalid` hostnames and refuses or raises for others. Point fixture upstreams at those hostnames, over IPv4, IPv6 and TLS with a certificate for one of the names.
 
 - Read through a profile whose first two upstreams are refused and whose third is allowed. Every read is served by the third after one send, and the refused fixtures receive nothing.
-- With a short `:max_idle_time`, change one hostname's answer many times across sends that succeed, fail and are refused. Finch soon holds no pool. A request held on an old address for several idle times finishes, and its pool stops afterwards.
-- Suspend the supervisor that starts dialed pools. A send that needs a new pool times out at its deadline and starts none after the supervisor resumes. A send to a running pool succeeds throughout.
-- Kill the process that owns a pool, then the supervisor of those processes. The pool stops each time, and the next send starts one.
-- Read `lasso_meta`, `/metrics` and request terminal telemetry after a pinned read. None contains the address.
+- Send twice to one hostname. The resolver is called once and both requests arrive from one address.
+- Hold a request on that connection, change the answer and send again. The new request arrives at the new address. Then refuse the hostname: sends still succeed on the pooled connections.
+- Answer with an address nothing listens on, then a live one. The live one serves.
+- Read `lasso_meta`, `/metrics`, request terminal telemetry and Finch request telemetry after a pinned read. None contains the address.
 - Send to two hostnames that resolve to one address. Each fixture request carries its own `Host`, and a full admission limit for one leaves the other open.
-- Send over TLS to a name the certificate covers, written in capitals with a trailing dot, then to one it does not cover. The first succeeds with the lowercase name as SNI; the second fails before any request arrives.
+- Send over TLS to a name the certificate covers, then to one it does not cover. The first succeeds with that name as SNI; the second fails before any request arrives.
 
-The oracle is each fixture's received requests, `Host` headers and SNI, the client replies, Finch's pool count and the request terminal telemetry.
+The oracle is each fixture's received requests, peer addresses, `Host` headers and SNI, the resolver's calls, the client replies and the request terminal and Finch telemetry.

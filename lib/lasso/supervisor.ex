@@ -136,11 +136,8 @@ defmodule Lasso.Supervisor do
       {Finch,
        name: Lasso.Finch,
        pools: %{
-         :default => Lasso.Core.Transport.HTTP.Dial.pool_options()
+         :default => http_pool_options()
        }},
-
-      # Pools for resolver-dialed addresses, each retired once idle
-      Lasso.Core.Transport.HTTP.Dial,
 
       # Start benchmark store for performance metrics
       Lasso.Benchmarking.BenchmarkStore,
@@ -208,6 +205,44 @@ defmodule Lasso.Supervisor do
     if Application.get_env(:lasso, :block_publication, [])[:journal],
       do: [Lasso.BlockPublication.Repo],
       else: []
+  end
+
+  @doc false
+  @spec http_pool_options() :: keyword()
+  def http_pool_options do
+    config = Application.fetch_env!(:lasso, :http_pool)
+    size = positive_pool_value!(config, :size)
+    count = positive_pool_value!(config, :count)
+
+    [
+      protocols: [:http1],
+      size: size,
+      count: count,
+      pool_max_idle_time: :timer.seconds(60),
+      conn_opts: [
+        idle_timeout: 60_000,
+        transport_opts:
+          [
+            timeout: 5_000,
+            reuse_sessions: true
+          ] ++ dial_options()
+      ]
+    ]
+  end
+
+  # With a resolver, every new upstream connection dials an address it returns.
+  defp dial_options do
+    case Application.get_env(:lasso, :custom_origin_resolver) do
+      nil -> []
+      _resolver -> [tcp_module: Lasso.Core.Transport.HTTP.Dial]
+    end
+  end
+
+  defp positive_pool_value!(config, key) do
+    case Keyword.fetch(config, key) do
+      {:ok, value} when is_integer(value) and value > 0 -> value
+      _other -> raise ArgumentError, "http pool #{key} must be a positive integer"
+    end
   end
 
   defp get_config_store_opts do

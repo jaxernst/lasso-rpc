@@ -1,8 +1,8 @@
 defmodule Lasso.Harness.PinnedOriginTest do
   @moduledoc """
-  A configured origin resolver chooses the address every upstream HTTP send dials. The
-  upstreams here have `.invalid` hostnames, which no DNS answers, so anything they receive
-  went through the resolver.
+  A configured origin resolver chooses the address every new upstream HTTP connection
+  dials. The upstreams here have `.invalid` hostnames, which no DNS answers, so anything
+  they receive went through the resolver.
   """
   use ExUnit.Case, async: false
 
@@ -16,9 +16,6 @@ defmodule Lasso.Harness.PinnedOriginTest do
   @moduletag feature: ["core-dial-address-1"]
   @moduletag timeout: 60_000
 
-  # Every dialed pool starts under this supervisor.
-  @pool_starter Lasso.Core.Transport.HTTP.Dial.Pools
-
   defmodule Upstream do
     import Plug.Conn
 
@@ -26,6 +23,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
     def call(conn, observer) do
       {:ok, body, conn} = read_body(conn)
+      send(observer, {:peer, conn.remote_ip})
 
       if conn.request_path == "/hold" do
         send(observer, {:holding, self()})
@@ -107,9 +105,10 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
-  test "evidence, lasso_meta and metric labels never carry the dialed address" do
+  test "evidence, lasso_meta, metric labels and Finch telemetry never carry the dialed address" do
     fleet = start_fleet("labels")
     terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+    finch_requests = Settle.listen([:finch, :request, :start])
     tenant = Tenant.open!([hostname(fleet, "labels.invalid")])
 
     try do
@@ -137,11 +136,17 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
       assert metrics =~ ~s(provider="#{fleet.name}")
 
-      for surface <- [Jason.encode!(meta), metrics, inspect(terminal, limit: :infinity)] do
+      {_, _, %{request: finch_request}} =
+        Settle.event(finch_requests, &(&1.request.host == "labels.invalid"), 5_000)
+
+      surfaces = [Jason.encode!(meta), metrics, terminal, finch_request]
+
+      for surface <- Enum.map(surfaces, &inspect(&1, limit: :infinity)) do
         refute surface =~ "127.0.0.1"
         refute surface =~ "{127, 0, 0, 1}"
       end
     after
+      Settle.unlisten(finch_requests)
       Settle.unlisten(terminals)
       Tenant.close!(tenant)
       Fleet.stop(fleet)
@@ -205,8 +210,8 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
     assert Client.request(%{url: url}, "eth_blockNumber", []) == refusal
     assert Client.request_prepared(%{url: url}, prepared) == refusal
-    assert bounded(url) == {:error, :dial_refused}
-    refute_received {:upstream, _, _}
+    assert {:error, %Finch.TransportError{reason: :dial_refused}} = bounded(url)
+    refute_received {:peer, _}
   end
 
   test "hostnames sharing an address keep separate admission and pools" do
@@ -237,159 +242,52 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
-  test "a stalled pool start blocks no warmed origin and starts nothing for expired sends" do
-    finch = start_finch()
-    port = start_upstream()
-    [warm, cold] = for name <- ["warm", "cold"], do: "http://#{name}.invalid:#{port}"
-    assert {:ok, %{status: 200}} = bounded(warm, finch_name: finch)
-
-    :ok = :sys.suspend(@pool_starter)
-    on_exit(fn -> resume(@pool_starter) end)
-
-    send = Task.async(fn -> bounded(cold, finch_name: finch, receive_timeout: 200) end)
-    assert {:ok, {:error, %Finch.TransportError{reason: :timeout}}} = Task.yield(send, 2_000)
-    assert {:ok, %{status: 200}} = bounded(warm, finch_name: finch, receive_timeout: 200)
-
-    :ok = :sys.resume(@pool_starter)
-    # The queued start is handled before this returns, and its sender is gone.
-    _ = :sys.get_state(@pool_starter)
-    assert pool_count(finch) == 1
-    assert {:ok, %{status: 200}} = bounded(cold, finch_name: finch)
-    assert pool_count(finch) == 2
-  end
-
-  test "repeated address changes leave no idle pool, whether sends succeed, fail or are refused" do
-    keep_idle_pools_for(200)
-    finch = start_finch()
-    port = start_upstream()
-    start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
-    url = "http://rotating.invalid:#{port}"
-    loopbacks = [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]
-
-    for round <- 1..6 do
-      # Refused by the deadline gate, so no pool is started for this address.
-      resolve_to([{192, 0, 2, round}])
-
-      assert {:error, {:local_capacity_rejection, :deadline}} =
-               bounded(url, finch_name: finch, timeout: 0)
-
-      # Unreachable, so the send is cancelled or fails and leaves an empty pool.
-      resolve_to([{192, 0, 2, 100 + round}])
-      assert {:error, _} = bounded(url, finch_name: finch, receive_timeout: 100)
-
-      resolve_to([Enum.at(loopbacks, rem(round, 2))])
-      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    end
-
-    # Stopped pools are gone from Finch, not merely idle.
-    settle_pool_count(finch, 0)
-  end
-
-  test "an address change keeps the old pool until its requests finish" do
-    keep_idle_pools_for(200)
-    finch = start_finch()
+  test "each new connection resolves, and a pooled connection keeps its address" do
     port = start_upstream()
     start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
     url = "http://moving.invalid:#{port}"
     {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
 
-    resolve_to([v4])
-    held = Task.async(fn -> bounded(url <> "/hold", finch_name: finch) end)
+    answer_with(fn _ -> {:ok, [v4]} end)
+    assert {:ok, %{status: 200}} = bounded(url)
+    assert {:ok, %{status: 200}} = bounded(url)
+    assert_received {:resolved, "moving.invalid"}
+    refute_received {:resolved, _}
+    assert [^v4, ^v4] = peers()
+
+    # The held request occupies the pooled connection, so the next send opens another.
+    answer_with(fn _ -> {:ok, [v6]} end)
+    held = Task.async(fn -> bounded(url <> "/hold") end)
     assert_receive {:holding, upstream}
+    assert {:ok, %{status: 200}} = bounded(url)
+    assert [^v4, ^v6] = peers()
 
-    resolve_to([v6])
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    assert pool_count(finch) == 2
-
-    # Only the old pool, which holds a request, outlasts the idle time.
-    settle_pool_count(finch, 1)
-    Process.sleep(500)
-    assert pool_count(finch) == 1
-
+    # A refusal applies to new connections; both pooled ones still serve.
+    answer_with(fn _ -> {:error, :origin_not_permitted} end)
     send(upstream, :release)
     assert {:ok, %{status: 200}} = Task.await(held)
-    settle_pool_count(finch, 0)
+    assert {:ok, %{status: 200}} = bounded(url)
+    assert [_reused] = peers()
   end
 
-  test "a rotated answer that still lists a pooled address starts no pool" do
-    finch = start_finch()
-    port = start_upstream()
-    url = "http://listed.invalid:#{port}"
-    {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
-
-    resolve_to([v4])
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-
-    # Nothing listens on the IPv6 loopback, so only the pooled address can answer.
-    resolve_to([v6, v4])
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    assert pool_count(finch) == 1
-  end
-
-  test "a pool that keeps being sent to outlives the idle time" do
-    keep_idle_pools_for(400)
-    finch = start_finch()
-    port = start_upstream()
-    url = "http://busy.invalid:#{port}"
-    pool = finch_pool("busy.invalid", "127.0.0.1", port)
-
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    assert {:ok, worker} = Finch.find_pool(finch, pool)
-
-    for _ <- 1..10 do
-      Process.sleep(100)
-      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    end
-
-    assert Finch.find_pool(finch, pool) == {:ok, worker}
-  end
-
-  test "a pool goes with its owner, the owners' supervisor or its Finch instance" do
-    finch = start_finch()
-    port = start_upstream()
-    url = "http://owned.invalid:#{port}"
-    pool = finch_pool("owned.invalid", "127.0.0.1", port)
-
-    for restart <- [
-          fn -> Process.exit(pool_owner(finch, pool), :kill) end,
-          fn -> Process.exit(Process.whereis(@pool_starter), :kill) end,
-          fn -> Supervisor.stop(finch, :shutdown) end
-        ] do
-      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-      {:ok, worker} = Finch.find_pool(finch, pool)
-      monitor = Process.monitor(worker)
-
-      restart.()
-      assert_receive {:DOWN, ^monitor, :process, _, _}, 5_000
-
-      Settle.await("restarted owners and Finch with no pool", fn ->
-        with starter when is_pid(starter) <- Process.whereis(@pool_starter),
-             supervisor when is_pid(supervisor) <- Process.whereis(finch),
-             # Answered once the instance has started its registries.
-             [_ | _] <- Supervisor.which_children(supervisor),
-             0 <- pool_count(finch),
-             nil <- pool_owner(finch, pool) do
-          {:ok, starter}
-        end
-      end)
-    end
-
-    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
-    assert pool_count(finch) == 1
-  end
-
-  test "an IPv6 answer is dialed" do
+  test "an answer is dialed in order over IPv4 or IPv6" do
     port = start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6])
 
     assert {:ok, %{status: 200}} = bounded("http://six.invalid:#{port}")
     assert_received {:upstream, "eth_blockNumber", "six.invalid:" <> _}
+    assert [{0, 0, 0, 0, 0, 0, 0, 1}] = peers()
+
+    # Nothing listens on the IPv4 loopback at this port, so the second address serves.
+    answer_with(fn _ -> {:ok, [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]} end)
+    assert {:ok, %{status: 200}} = bounded("http://either.invalid:#{port}")
+    assert [{0, 0, 0, 0, 0, 0, 0, 1}] = peers()
   end
 
   @tag :tmp_dir
-  test "TLS names and verifies the hostname, without its trailing dot", %{tmp_dir: tmp_dir} do
+  test "TLS names and verifies the hostname", %{tmp_dir: tmp_dir} do
     port = start_tls_upstream("pinned.invalid", tmp_dir)
 
-    assert {:ok, %{status: 200}} = bounded("https://PINNED.invalid.:#{port}")
+    assert {:ok, %{status: 200}} = bounded("https://pinned.invalid:#{port}")
     assert_received {:resolved, "pinned.invalid"}
     assert_received {:sni, ~c"pinned.invalid"}
     assert_received {:upstream, "eth_blockNumber", "pinned.invalid:" <> _}
@@ -404,46 +302,21 @@ defmodule Lasso.Harness.PinnedOriginTest do
     Client.Finch.bounded_request(request, opts, consumer)
   end
 
-  defp resolve_to(addresses),
-    do: Application.put_env(:lasso, :custom_origin_resolver, fn _ -> {:ok, addresses} end)
+  defp answer_with(resolver) do
+    observer = self()
 
-  defp start_finch do
-    name = :"pinned_finch_#{Unique.integer()}"
-    start_supervised!({Finch, name: name})
-    name
-  end
-
-  # Upstream pools are unused for a minute before they stop, unless a test shortens that.
-  defp keep_idle_pools_for(milliseconds) do
-    config = Application.fetch_env!(:lasso, :http_pool)
-    Application.put_env(:lasso, :http_pool, Keyword.put(config, :max_idle_time, milliseconds))
-    on_exit(fn -> Application.put_env(:lasso, :http_pool, config) end)
-  end
-
-  defp finch_pool(hostname, address, port),
-    do: %Finch.Pool{scheme: :http, host: address, port: port, tag: {:origin, hostname}}
-
-  # Every pool of a Finch instance registers here, however it was started.
-  defp pool_count(finch), do: Registry.count(:"#{finch}.SupervisorRegistry")
-
-  defp pool_owner(finch, pool) do
-    case Registry.lookup(Lasso.Core.Transport.HTTP.Dial.Registry, {finch, pool}) do
-      [{owner, _last_used}] -> owner
-      [] -> nil
-    end
-  end
-
-  defp settle_pool_count(finch, expected) do
-    Settle.await("#{expected} pools", fn ->
-      case pool_count(finch) do
-        ^expected -> {:ok, expected}
-        count -> count
-      end
+    Application.put_env(:lasso, :custom_origin_resolver, fn host ->
+      send(observer, {:resolved, host})
+      resolver.(host)
     end)
   end
 
-  defp resume(process) do
-    if pid = Process.whereis(process), do: :sys.resume(pid)
+  defp peers do
+    receive do
+      {:peer, address} -> [address | peers()]
+    after
+      0 -> []
+    end
   end
 
   defp start_fleet(name), do: Fleet.start!(self(), "#{name}-#{Unique.integer()}")

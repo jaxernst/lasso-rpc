@@ -955,42 +955,36 @@ close shapes.
 
 Set `:lasso, :custom_origin_resolver` to choose the address dialed for every
 upstream connection. It is a function of the hostname that returns
-`{:ok, [ip_address]}` or `{:error, reason}`. HTTP sends (routed requests, block
-polls, identity probes, config connectivity checks and discovery) and upstream
-WebSocket connections call it. It runs inline on the request path, so it must
-only read local state. Unset, addresses resolve as usual. A host that replaces
-`:http_client` dials whatever Lasso sends through that client. Identity probes,
-connectivity checks and discovery's limit probes always use the built-in client,
-so they call the function either way.
+`{:ok, [ip_address]}` or `{:error, reason}`. Every new upstream HTTP connection
+calls it, whatever the send (routed requests, block polls, identity probes,
+config connectivity checks and discovery), and so does every upstream WebSocket
+connection. It runs while a send waits for its connection, so it must only read
+local state. Set it before Lasso starts: HTTP pools take it up at boot. Unset,
+addresses resolve as usual. A host that replaces `:http_client` dials whatever
+Lasso sends through that client. Identity probes, connectivity checks and
+discovery's limit probes always use the built-in client, so they call the
+function either way.
 
-HTTP lowercases the hostname and drops a trailing dot before calling the
-function. It dials the address it already uses for that origin while the answer
-still lists it, and otherwise the first one. Scheme, hostname and port stay the
-upstream admission key, and the hostname stays the `Host` header, TLS SNI and
-certificate name. Each hostname and address pair has its own connection pool, so
-hostnames sharing an address share none of these. Pools are started only when a
-send has passed admission, inside its deadline.
-
-Each of these pools belongs to one supervised process and stops with it. It stops
-after `:max_idle_time` without a send, 60 seconds unless `:lasso, :http_pool`
-sets it in milliseconds. A pool still serving a request then stops within one
-more idle time after the request finishes, so an origin holds one pool per
-address dialed within the idle time, plus those serving a request. The same
-setting is Finch's `pool_max_idle_time` for every other upstream HTTP pool. A
-send to a running pool only reads a registry. A stalled pool start therefore
-delays only sends that need a new pool, each up to its own deadline, and a send
-that has given up starts none.
+HTTP resolves per connection, not per request. The function receives the
+hostname as written in the URL, and the connection tries the answer's addresses
+in order. The hostname stays the pool key, the upstream admission key, the
+`Host` header, TLS SNI and certificate name, so hostnames sharing an address
+share none of these. A pooled connection keeps its validated address until it
+closes, and a send that reuses it calls nothing. A pool stops after 60 seconds
+without a send, and an upstream that closes idle connections bounds the rest.
+Lasso keeps no answer between calls.
 
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
-the configured provider and never carry the dialed address. Finch's own
-telemetry is the exception: `[:finch, :request, :start]` reports the address in
-`request.host`, and `[:finch, :connect, :start]` reports it in `host`. A host
-that labels metrics with those fields sees addresses.
+the configured provider and never carry the dialed address. Finch's
+`[:finch, :request, :start]` and `[:finch, :connect, :start]` telemetry report
+the hostname, not the address.
 
-On HTTP, an error, an invalid answer or a raised exception refuses the send
-before it is dispatched: nothing is sent, routing tries the next candidate and no
-circuit records a failure. A WebSocket connection treats the same result as a
-failed connection and follows its reconnect handling.
+On HTTP, an error, an invalid answer or a raised exception fails the new
+connection with `:dial_refused`, before anything is sent: routing tries the next
+candidate and no circuit records a failure. A send that finds an idle pooled
+connection uses it, so a refusal takes effect for an origin as its connections
+are replaced. A WebSocket connection treats the same result as a failed
+connection and follows its reconnect handling.
 
 ### Shared provider capacity
 

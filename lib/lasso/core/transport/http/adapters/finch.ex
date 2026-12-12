@@ -8,7 +8,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   alias Lasso.Core.Support.ErrorNormalizer
   alias Lasso.RPC.RateLimitState
   alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
-  alias Lasso.Core.Transport.HTTP.{Dial, DispatchTracker}
+  alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Providers.ProviderHeaders
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias LassoCore.Attempt.{Http, Reply}
@@ -27,8 +27,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
     request = %{request | headers: put_identity_encoding(request.headers)}
 
-    with %Finch.Request{} = request <- route(request),
-         {:ok, request_options} <- request_options(deadline_us, nil, opts),
+    with {:ok, request_options} <- request_options(deadline_us, nil, opts),
          {:ok, lease} <- acquire_admission(request, nil, opts) do
       try do
         case UpstreamAdmission.admit_budget(Keyword.get(opts, :request_budget), :http) do
@@ -167,41 +166,34 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   end
 
   defp run_request(request, finch_name, deadline_us, context, tracker_token, opts) do
-    with %Finch.Request{} = request <- route(request),
-         {:ok, lease} <- acquire_admission(request, context, opts) do
-      result =
-        run_admitted_request(
-          request,
-          finch_name,
-          deadline_us,
-          context,
-          tracker_token,
-          opts,
-          lease
-        )
+    case acquire_admission(request, context, opts) do
+      {:ok, lease} ->
+        result =
+          run_admitted_request(
+            request,
+            finch_name,
+            deadline_us,
+            context,
+            tracker_token,
+            opts,
+            lease
+          )
 
-      case result do
-        {:ok, {:raw, _body, ^lease, _status}} = retained ->
-          retained
+        case result do
+          {:ok, {:raw, _body, ^lease, _status}} = retained ->
+            retained
 
-        {:ok, {:raw, _body, ^lease}} = retained ->
-          retained
+          {:ok, {:raw, _body, ^lease}} = retained ->
+            retained
 
-        other ->
-          UpstreamAdmission.release(lease, :request_finished)
-          other
-      end
-    else
+          other ->
+            UpstreamAdmission.release(lease, :request_finished)
+            other
+        end
+
       {:error, reason} ->
         AttemptProtocol.predispatch_failure(context, :local)
         {:error, {:local_capacity_rejection, reason}}
-    end
-  end
-
-  defp route(request) do
-    case Application.get_env(:lasso, :custom_origin_resolver) do
-      nil -> request
-      resolver -> Dial.route(request, resolver)
     end
   end
 
@@ -419,7 +411,7 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           outcome =
             try do
               {:returned,
-               Dial.stream_while(request, finch_name, initial, stream_fun, finch_options)}
+               Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)}
             rescue
               error -> {:raised, error, __STACKTRACE__}
             catch
@@ -653,6 +645,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   defp wire_error(_error), do: :other
 
   defp normalize_finch_error(%Finch.TransportError{reason: :timeout}), do: {:error, :timeout}
+
+  defp normalize_finch_error(%Finch.TransportError{reason: :dial_refused}),
+    do: {:error, {:local_capacity_rejection, :dial_refused}}
 
   defp normalize_finch_error(%Finch.TransportError{reason: reason}),
     do: {:error, {:network_error, transport_message(reason)}}

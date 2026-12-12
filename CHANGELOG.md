@@ -11,7 +11,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
 - Instances that share a WebSocket URL and credentials but differ in their HTTP URL share one upstream socket and one connection lease. `Lasso.Providers.Catalog.physical_sockets/0` lists each socket with its attached instances, `Lasso.Providers.Catalog.ws_socket_id/1` names an instance's socket, and connection and subscription capacity acquires carry a `socket` fact.
-- `:lasso, :custom_origin_resolver` chooses the address the built-in client dials for every upstream HTTP send, as it already did for upstream WebSocket connections. The hostname keeps its `Host` header, SNI, certificate check and admission key, and Lasso's own metrics and evidence never carry the dialed address. Finch telemetry does. An HTTP refusal sends nothing. A dialed address's pool stops after `:max_idle_time` in `:lasso, :http_pool` without a send, 60 seconds by default. See [Upstream address pinning](docs/ARCHITECTURE.md#upstream-address-pinning).
+- `:lasso, :custom_origin_resolver` chooses the address each new upstream HTTP connection dials, as it already did for upstream WebSocket connections. The hostname keeps its `Host` header, SNI, certificate check, pool and admission key, and neither Lasso's metrics and evidence nor Finch telemetry carry the dialed address. A refusal fails the connection before anything is sent. Set it before Lasso starts. See [Upstream address pinning](docs/ARCHITECTURE.md#upstream-address-pinning).
 
 ### Changed
 
