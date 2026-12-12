@@ -28,6 +28,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 - After a successful probe triggered by a request timeout, the upstream's next timeout-triggered identity probe waits its chain-identity interval, at least 2 s and at most 60 s. An upstream that answers probes while its reads keep timing out now gets about one such probe per interval instead of one every 2 s, so it receives fewer identity probes. Scheduled probes and probes after a failed probe keep their current timing.
 
+### Security
+
+- mint is 1.12.0, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
+
+### Fixed
+
+- Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream.
+
 ## [0.14.0] - 2026-12-11
 
 ### Added
