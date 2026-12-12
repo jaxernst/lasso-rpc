@@ -139,6 +139,10 @@ defmodule Lasso.Supervisor do
          :default => Lasso.Core.Transport.HTTP.Dial.pool_options()
        }},
 
+      # Retire the pools of addresses a pinned hostname no longer resolves to
+      {PartitionSupervisor,
+       child_spec: Lasso.Core.Transport.HTTP.Dial, name: Lasso.Core.Transport.HTTP.Dial},
+
       # Start benchmark store for performance metrics
       Lasso.Benchmarking.BenchmarkStore,
 

@@ -24,6 +24,11 @@ defmodule Lasso.Harness.PinnedOriginTest do
     def call(conn, observer) do
       {:ok, body, conn} = read_body(conn)
 
+      if conn.request_path == "/hold" do
+        send(observer, {:holding, self()})
+        assert_release()
+      end
+
       {method, response} =
         case Jason.decode!(body) do
           batch when is_list(batch) -> {:batch, Enum.map(batch, &answer/1)}
@@ -35,6 +40,12 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
 
     defp answer(request), do: %{jsonrpc: "2.0", id: request["id"], result: "0x7a69"}
+
+    defp assert_release do
+      receive do
+        :release -> :ok
+      end
+    end
   end
 
   setup do
@@ -88,6 +99,47 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
       assert_received {:resolved, "routed.invalid"}
     after
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
+  test "evidence, lasso_meta and metric labels never carry the dialed address" do
+    fleet = start_fleet("labels")
+    terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+    tenant = Tenant.open!([hostname(fleet, "labels.invalid")])
+
+    try do
+      url = Tenant.credentials(tenant).rpc_url
+
+      assert %{body: %{"result" => "0x10", "lasso_meta" => meta}} =
+               Rpc.call(%{rpc_url: url <> "?include_meta=body"}, "eth_getBalance", [
+                 "0x1",
+                 "latest"
+               ])
+
+      assert meta["selected_provider"]["id"] == fleet.name
+
+      terminal =
+        Settle.event(
+          terminals,
+          &(&1.profile == tenant.profile and &1.method == "eth_getBalance"),
+          5_000
+        )
+
+      %URI{port: port} = URI.parse(url)
+
+      {:ok, %{body: metrics}} =
+        Finch.build(:get, "http://127.0.0.1:#{port}/metrics") |> Finch.request(Lasso.Finch)
+
+      assert metrics =~ ~s(provider="#{fleet.name}")
+
+      for surface <- [Jason.encode!(meta), metrics, inspect(terminal, limit: :infinity)] do
+        refute surface =~ "127.0.0.1"
+        refute surface =~ "{127, 0, 0, 1}"
+      end
+    after
+      Settle.unlisten(terminals)
       Tenant.close!(tenant)
       Fleet.stop(fleet)
     end
@@ -182,6 +234,70 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
+  test "a stalled pool start does not outlast the request deadline" do
+    finch = start_finch()
+    url = "http://stalled.invalid:#{start_upstream()}"
+    :ok = :sys.suspend(pool_starter(finch))
+
+    send = Task.async(fn -> bounded(url, finch_name: finch, receive_timeout: 200) end)
+
+    assert {:ok, {:error, %Finch.TransportError{reason: :timeout}}} = Task.yield(send, 2_000)
+
+    :ok = :sys.resume(pool_starter(finch))
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+  end
+
+  test "repeated address changes leave one pool, whether sends succeed, fail or are refused" do
+    finch = start_finch()
+    port = start_upstream()
+    start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
+    url = "http://rotating.invalid:#{port}"
+    loopbacks = [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]
+
+    for round <- 1..6 do
+      # Refused by the deadline gate, so no pool is started for this address.
+      resolve_to([{192, 0, 2, round}])
+
+      assert {:error, {:local_capacity_rejection, :deadline}} =
+               bounded(url, finch_name: finch, timeout: 0)
+
+      # Unreachable, so the send is cancelled or fails and leaves an empty pool.
+      resolve_to([{192, 0, 2, 100 + round}])
+      assert {:error, _} = bounded(url, finch_name: finch, receive_timeout: 100)
+
+      resolve_to([Enum.at(loopbacks, rem(round, 2))])
+      assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+
+      # Stopped pools are gone from Finch, not merely idle.
+      settle_pool_count(finch, 1)
+    end
+  end
+
+  test "an address change keeps the old pool until its requests finish" do
+    finch = start_finch()
+    port = start_upstream()
+    start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6], port)
+    url = "http://moving.invalid:#{port}"
+    {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
+
+    resolve_to([v4])
+    held = Task.async(fn -> bounded(url <> "/hold", finch_name: finch) end)
+    assert_receive {:holding, upstream}
+
+    resolve_to([v6])
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    assert pool_count(finch) == 2
+
+    send(upstream, :release)
+    assert {:ok, %{status: 200}} = Task.await(held)
+    settle_pool_count(finch, 1)
+
+    # A rotated answer that still lists the current address starts no pool.
+    resolve_to([v4, v6])
+    assert {:ok, %{status: 200}} = bounded(url, finch_name: finch)
+    assert pool_count(finch) == 1
+  end
+
   test "an IPv6 answer is dialed" do
     port = start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6])
 
@@ -208,19 +324,41 @@ defmodule Lasso.Harness.PinnedOriginTest do
     Client.Finch.bounded_request(request, opts, consumer)
   end
 
+  defp resolve_to(addresses),
+    do: Application.put_env(:lasso, :custom_origin_resolver, fn _ -> {:ok, addresses} end)
+
+  defp start_finch do
+    name = :"pinned_finch_#{Unique.integer()}"
+    start_supervised!({Finch, name: name})
+    name
+  end
+
+  # Finch has no public pool count, and its supervisor starts every pool.
+  defp pool_starter(finch), do: :"#{finch}.PoolSupervisor"
+  defp pool_count(finch), do: DynamicSupervisor.count_children(pool_starter(finch)).active
+
+  defp settle_pool_count(finch, expected) do
+    Settle.await("#{expected} pools", fn ->
+      case pool_count(finch) do
+        ^expected -> {:ok, expected}
+        count -> count
+      end
+    end)
+  end
+
   defp start_fleet(name), do: Fleet.start!(self(), "#{name}-#{Unique.integer()}")
 
   defp hostname(fleet, host),
     do: %{fleet | url: String.replace(fleet.url, "127.0.0.1", host)}
 
-  defp start_upstream(ip \\ {127, 0, 0, 1}, socket_opts \\ []) do
+  defp start_upstream(ip \\ {127, 0, 0, 1}, socket_opts \\ [], port \\ 0) do
     ref = {Upstream, make_ref()}
 
     {:ok, _} =
       Plug.Cowboy.http(Upstream, self(),
         ref: ref,
         ip: ip,
-        port: 0,
+        port: port,
         transport_options: [socket_opts: socket_opts]
       )
 

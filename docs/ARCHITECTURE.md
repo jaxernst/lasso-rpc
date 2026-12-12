@@ -962,14 +962,25 @@ only read local state. Unset, addresses resolve as usual. A host that replaces
 connectivity checks and discovery's limit probes always use the built-in client,
 so they call the function either way.
 
-HTTP dials the first address returned. Scheme, hostname and port stay the
-upstream admission key, the `Host` header, the TLS SNI and certificate name, and
-the pool identity, so hostnames sharing an address share none of these. HTTP
-lowercases the hostname and drops a trailing dot before calling the function.
+HTTP lowercases the hostname and drops a trailing dot before calling the
+function. It dials the address it already uses for that origin while the answer
+still lists it, and otherwise the first one. Scheme, hostname and port stay the
+upstream admission key, and the hostname stays the `Host` header, TLS SNI and
+certificate name. Each hostname and address pair has its own connection pool, so
+hostnames sharing an address share none of these. Pools are started only when a
+send has passed admission, inside its deadline. When an origin moves to another
+address, the older pool is stopped once no request is using it.
 
-An error, an invalid answer or a raised exception refuses the send before it is
-dispatched: nothing is sent, routing tries the next candidate and no circuit
-records a failure.
+Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
+the configured provider and never carry the dialed address. Finch's own
+telemetry is the exception: `[:finch, :request, :start]` reports the address in
+`request.host`, and `[:finch, :connect, :start]` reports it in `host`. A host
+that labels metrics with those fields sees addresses.
+
+On HTTP, an error, an invalid answer or a raised exception refuses the send
+before it is dispatched: nothing is sent, routing tries the next candidate and no
+circuit records a failure. A WebSocket connection treats the same result as a
+failed connection and follows its reconnect handling.
 
 ### Shared provider capacity
 

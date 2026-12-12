@@ -19,9 +19,12 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
   end
 
   test "adapter source uses only the public Finch streaming seam" do
-    source = File.read!("lib/lasso/core/transport/http/adapters/finch.ex")
+    adapter = File.read!("lib/lasso/core/transport/http/adapters/finch.ex")
+    dial = File.read!("lib/lasso/core/transport/http/dial.ex")
+    source = adapter <> dial
 
-    assert source =~ "Finch.stream_while(request, finch_name"
+    assert adapter =~ "Dial.stream_while(request, finch_name"
+    assert dial =~ "Finch.stream_while(request, finch_name"
     refute source =~ "Finch.HTTP1"
     refute source =~ "Finch.Pool.Manager"
     refute source =~ "NimblePool"
