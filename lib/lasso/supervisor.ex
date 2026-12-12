@@ -221,10 +221,9 @@ defmodule Lasso.Supervisor do
       pool_max_idle_time: :timer.seconds(60),
       conn_opts: [
         idle_timeout: 60_000,
-        transport_opts: [
-          timeout: 5_000,
-          reuse_sessions: true
-        ]
+        transport_opts:
+          [timeout: 5_000, reuse_sessions: true] ++
+            Lasso.Core.Transport.TrustedRoots.transport_opts()
       ]
     ]
   end
