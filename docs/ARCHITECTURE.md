@@ -704,6 +704,7 @@ Per-chain health probe coordinator (one per unique chain):
 - Periodic `eth_chainId` probes (health check + version detection)
 - Exponential backoff on failure (2s base, 30s max, ±20% jitter)
 - Probes an instance on the next tick after a request to it times out, beside the scheduled visit, with at most one probe of an instance in flight
+- After such a probe succeeds, the next one waits the instance's chain-identity interval, at least 2s and at most 60s, so an upstream that answers probes while its reads time out is not probed every few seconds
 - Reports chain identity and probe health; two consecutive probe timeouts open the HTTP circuit
 - Writes health status to `:lasso_instance_state` ETS
 
