@@ -18,6 +18,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - An instance has at most one probe in flight
   - An instance whose request timed out is probed on the next tick, beside the
     scheduled visit, in the order instances were marked due
+  - After a successful due probe, the instance's next due probe waits its chain-identity
+    interval, at least 2s and at most 60s; a scheduled probe or a failure starts no such wait
   - Two consecutive probe timeouts open the instance's HTTP circuit; probes never
     close a circuit or count toward its probation
   - A probe refused locally before it is sent stays due
@@ -50,6 +52,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   @auth_backoff_ms 120_000
   @jitter_percent 0.2
   @probe_timeouts_to_open 2
+  @max_due_spacing_ms 60_000
 
   @type instance_state :: %{
           instance_id: String.t(),
@@ -59,7 +62,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
           cached_interval_ms: non_neg_integer() | nil,
           cached_at: integer() | nil,
           probe_ref: reference() | nil,
-          probe_timeouts: non_neg_integer()
+          probe_timeouts: non_neg_integer(),
+          due_sent_monotonic: integer() | nil
         }
 
   defstruct [
@@ -152,7 +156,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   def handle_info({:DOWN, ref, :process, _pid, _reason}, state) do
     instances =
       Map.new(state.instances, fn
-        {id, %{probe_ref: ^ref} = inst} -> {id, %{inst | probe_ref: nil}}
+        {id, %{probe_ref: ^ref} = inst} -> {id, %{inst | probe_ref: nil, due_sent_monotonic: nil}}
         entry -> entry
       end)
 
@@ -185,7 +189,12 @@ defmodule Lasso.Providers.ProbeCoordinator do
               %{inst | consecutive_failures: new_failures, current_backoff_ms: backoff}
           end
 
-        updated = %{updated | probe_ref: nil, probe_timeouts: probe_timeouts(inst, result)}
+        updated = %{
+          updated
+          | probe_ref: nil,
+            probe_timeouts: probe_timeouts(inst, result),
+            due_sent_monotonic: due_wait_from(inst, result)
+        }
 
         # The breaker's own state, not the routing view: a restarted breaker reads as half-open
         # to routing while it stays open with its recovery deadline.
@@ -212,6 +221,11 @@ defmodule Lasso.Providers.ProbeCoordinator do
 
   defp probe_timeouts(inst, result),
     do: if(timeout?(result), do: inst.probe_timeouts + 1, else: 0)
+
+  # Only a due probe's success starts the due wait. A due send stamps both times alike, and any
+  # later send moves the last probe time past the stamp.
+  defp due_wait_from(%{due_sent_monotonic: sent, last_probe_monotonic: sent}, :success), do: sent
+  defp due_wait_from(_inst, _result), do: nil
 
   defp timeout?({:failure, %Finch.TransportError{reason: :timeout}}), do: true
   defp timeout?(_result), do: false
@@ -252,7 +266,8 @@ defmodule Lasso.Providers.ProbeCoordinator do
               cached_interval_ms: nil,
               cached_at: nil,
               probe_ref: nil,
-              probe_timeouts: 0
+              probe_timeouts: 0,
+              due_sent_monotonic: nil
             }
 
         {id, inst_state}
@@ -295,23 +310,34 @@ defmodule Lasso.Providers.ProbeCoordinator do
     now = System.monotonic_time(:millisecond)
     due = Enum.filter(state.due, &(Map.has_key?(state.instances, &1) and referenced?(&1, state)))
 
-    case Enum.find(due, &due?(Map.fetch!(state.instances, &1), now)) do
+    case Enum.find(due, &due?(state, Map.fetch!(state.instances, &1), now)) do
       nil ->
         %{state | due: due}
 
       instance_id ->
         state = %{state | due: List.delete(due, instance_id)}
-        probe_instance(state, instance_id, Map.fetch!(state.instances, instance_id), now)
+        inst = %{Map.fetch!(state.instances, instance_id) | due_sent_monotonic: now}
+        probe_instance(state, instance_id, inst, now)
     end
   end
 
-  defp due?(%{probe_ref: ref}, _now) when is_reference(ref), do: false
+  defp due?(_state, %{probe_ref: ref}, _now) when is_reference(ref), do: false
 
-  defp due?(inst, now) do
+  # Requests to an upstream that answers probes but times out on reads would otherwise keep
+  # sending a due probe every few seconds. Only a due probe's success starts the wait, so the
+  # first timeout after a scheduled success is probed at once, and the cap keeps a hang that
+  # starts after a due success from waiting out a long identity interval.
+  defp due?(state, inst, now) do
+    due_spacing_ms =
+      min(effective_probe_interval_ms(state, inst.instance_id) || 0, @max_due_spacing_ms)
+
     not InstanceState.read_rate_limit(inst.instance_id, :http).rate_limited and
-      (is_nil(inst.last_probe_monotonic) or
-         now - inst.last_probe_monotonic >= max(@base_backoff_ms, inst.current_backoff_ms))
+      elapsed?(inst.last_probe_monotonic, max(@base_backoff_ms, inst.current_backoff_ms), now) and
+      elapsed?(inst.due_sent_monotonic, due_spacing_ms, now)
   end
+
+  defp elapsed?(nil, _spacing_ms, _now), do: true
+  defp elapsed?(sent_at, spacing_ms, now), do: now - sent_at >= spacing_ms
 
   defp scheduled_tick(state) do
     case state.probe_order do
@@ -360,15 +386,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
         {false, 0}
 
       {interval, last} ->
-        {interval_elapsed?(inst, now, interval, last) and referenced?(inst.instance_id, state),
-         interval}
+        {elapsed?(last, max(inst.current_backoff_ms, interval), now) and
+           referenced?(inst.instance_id, state), interval}
     end
   end
-
-  defp interval_elapsed?(_inst, _now, _interval, nil), do: true
-
-  defp interval_elapsed?(inst, now, interval, last),
-    do: now - last >= max(inst.current_backoff_ms, interval)
 
   defp referenced?(instance_id, state),
     do: ObservationPolicy.references(instance_id, state.chain_id) != []
