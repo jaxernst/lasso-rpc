@@ -921,6 +921,27 @@ The example assumes the `example` profile is configured. The callback types
 document the HTTP upgrade refusal, JSON-RPC message refusal, and delivery
 close shapes.
 
+### Upstream address pinning
+
+Set `:lasso, :custom_origin_resolver` to choose the address dialed for every
+upstream connection. It is a function of the hostname that returns
+`{:ok, [ip_address]}` or `{:error, reason}`. HTTP sends (routed requests, block
+polls, identity probes, config connectivity checks and discovery) and upstream
+WebSocket connections call it. It runs inline on the request path, so it must
+only read local state. Unset, addresses resolve as usual. A host that replaces
+`:http_client` dials whatever Lasso sends through that client. Identity probes,
+connectivity checks and discovery's limit probes always use the built-in client,
+so they call the function either way.
+
+HTTP dials the first address returned. Scheme, hostname and port stay the
+upstream admission key, the `Host` header, the TLS SNI and certificate name, and
+the pool identity, so hostnames sharing an address share none of these. HTTP
+lowercases the hostname and drops a trailing dot before calling the function.
+
+An error, an invalid answer or a raised exception refuses the send before it is
+dispatched: nothing is sent, routing tries the next candidate and no circuit
+records a failure.
+
 ### Shared provider capacity
 
 Configure `:lasso, :provider_capacity` with a `Lasso.RPC.ProviderCapacity`

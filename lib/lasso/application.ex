@@ -40,5 +40,5 @@ defmodule Lasso.Application do
   end
 
   @doc false
-  defdelegate http_pool_options(), to: Lasso.Supervisor
+  defdelegate http_pool_options(), to: Lasso.Core.Transport.HTTP.Dial, as: :pool_options
 end

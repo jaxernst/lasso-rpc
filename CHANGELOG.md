@@ -10,6 +10,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
+- `:lasso, :custom_origin_resolver` chooses the address the built-in client dials for every upstream HTTP send, as it already did for upstream WebSocket connections. The hostname keeps its `Host` header, SNI, certificate check, admission key and pool. A refusal sends nothing. See [Upstream address pinning](docs/ARCHITECTURE.md#upstream-address-pinning).
 
 ### Changed
 

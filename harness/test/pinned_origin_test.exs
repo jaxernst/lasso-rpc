@@ -1,0 +1,274 @@
+defmodule Lasso.Harness.PinnedOriginTest do
+  @moduledoc """
+  A configured origin resolver chooses the address every upstream HTTP send dials. The
+  upstreams here have `.invalid` hostnames, which no DNS answers, so anything they receive
+  went through the resolver.
+  """
+  use ExUnit.Case, async: false
+
+  alias Lasso.Config.{ChainConfig, ConfigValidator}
+  alias Lasso.Core.Transport.UpstreamAdmission
+  alias Lasso.RPC.PreparedRequest
+  alias Lasso.RPC.Transport.HTTP.Client
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant, Unique}
+
+  @moduletag :harness
+  @moduletag feature: ["core-dial-address-1"]
+  @moduletag timeout: 60_000
+
+  defmodule Upstream do
+    import Plug.Conn
+
+    def init(observer), do: observer
+
+    def call(conn, observer) do
+      {:ok, body, conn} = read_body(conn)
+
+      {method, response} =
+        case Jason.decode!(body) do
+          batch when is_list(batch) -> {:batch, Enum.map(batch, &answer/1)}
+          request -> {request["method"], answer(request)}
+        end
+
+      send(observer, {:upstream, method, conn |> get_req_header("host") |> hd()})
+      send_resp(conn, 200, Jason.encode!(response))
+    end
+
+    defp answer(request), do: %{jsonrpc: "2.0", id: request["id"], result: "0x7a69"}
+  end
+
+  setup do
+    observer = self()
+    previous = Application.fetch_env(:lasso, :custom_origin_resolver)
+
+    Application.put_env(:lasso, :custom_origin_resolver, fn
+      "refused" <> _ ->
+        {:error, :origin_not_permitted}
+
+      "raising" <> _ ->
+        raise "address cache unavailable"
+
+      "six." <> _ ->
+        {:ok, [{0, 0, 0, 0, 0, 0, 0, 1}]}
+
+      host ->
+        send(observer, {:resolved, host})
+        {:ok, [{127, 0, 0, 1}]}
+    end)
+
+    client = Application.get_env(:lasso, :http_client)
+    Application.put_env(:lasso, :http_client, Client.Finch)
+
+    on_exit(fn ->
+      Application.put_env(:lasso, :http_client, client)
+
+      case previous do
+        {:ok, resolver} -> Application.put_env(:lasso, :custom_origin_resolver, resolver)
+        :error -> Application.delete_env(:lasso, :custom_origin_resolver)
+      end
+    end)
+  end
+
+  test "routed requests and identity probes dial the resolved address" do
+    fleet = start_fleet("routed")
+    pinned = hostname(fleet, "routed.invalid")
+
+    tenant =
+      Tenant.open!([pinned],
+        chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
+        providers: %{fleet.name => %{"background_observations" => true}}
+      )
+
+    try do
+      pid = fleet.pid
+      assert_receive {:fleet, ^pid, %{request: %{"method" => "eth_chainId"}}}, 10_000
+
+      assert %{status: 200, body: %{"result" => "0x10"}} =
+               Rpc.call(Tenant.credentials(tenant), "eth_getBalance", ["0x1", "latest"])
+
+      assert_received {:resolved, "routed.invalid"}
+    after
+      Tenant.close!(tenant)
+      Fleet.stop(fleet)
+    end
+  end
+
+  test "config validation and discovery dial the resolved address" do
+    url = "http://checked.invalid:#{start_upstream()}"
+    provider = %ChainConfig.Provider{id: "checked", name: "checked", url: url}
+
+    assert :ok = ConfigValidator.validate_providers([provider], false)
+    assert_receive {:upstream, "eth_blockNumber", "checked.invalid:" <> _}
+
+    Lasso.Discovery.probe_limits(url, tests: [:batch_requests], timeout: 1_000)
+    assert_receive {:upstream, "eth_chainId", "checked.invalid:" <> _}
+    assert_receive {:upstream, :batch, "checked.invalid:" <> _}
+  end
+
+  test "a refused or failed resolution sends nothing and routes to the next upstream" do
+    [refused, raising, allowed] =
+      fleets = Enum.map(["refused", "raising", "allowed"], &start_fleet/1)
+
+    tenant =
+      Tenant.open!([
+        hostname(refused, "refused.invalid"),
+        hostname(raising, "raising.invalid"),
+        hostname(allowed, "allowed.invalid")
+      ])
+
+    terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+
+    try do
+      # Every request admits all three and sends once, so neither refusal opened a circuit.
+      for n <- 1..10 do
+        assert %{status: 200, body: %{"result" => "0x10"}} =
+                 Rpc.call(Tenant.credentials(tenant), "eth_getBalance", ["0x#{n}", "latest"])
+
+        {_, _, metadata} =
+          Settle.event(
+            terminals,
+            &(&1.profile == tenant.profile and &1.method == "eth_getBalance" and
+                &1.request_origin == :client),
+            5_000
+          )
+
+        assert {metadata.candidate_admission_count, metadata.dispatch_count} == {3, 1}
+      end
+
+      assert Fleet.drain(refused) == []
+      assert Fleet.drain(raising) == []
+    after
+      Settle.unlisten(terminals)
+      Tenant.close!(tenant)
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+
+    url = "http://refused.invalid:#{start_upstream()}"
+    message = %{"jsonrpc" => "2.0", "method" => "eth_blockNumber", "params" => [], "id" => 1}
+    {:ok, prepared} = PreparedRequest.new(message, "lasso-refused")
+    refusal = {:error, {:local_capacity_rejection, :dial_refused}}
+
+    assert Client.request(%{url: url}, "eth_blockNumber", []) == refusal
+    assert Client.request_prepared(%{url: url}, prepared) == refusal
+    assert bounded(url) == {:error, :dial_refused}
+    refute_received {:upstream, _, _}
+  end
+
+  test "hostnames sharing an address keep separate admission and pools" do
+    port = start_upstream()
+    admission = :"pinned_admission_#{Unique.integer()}"
+    start_supervised!({UpstreamAdmission, name: admission, shards: 1, upstream_limit: 1})
+
+    [first, second] = for name <- ["first", "second"], do: "http://#{name}.invalid:#{port}"
+    opts = [admission: admission]
+
+    bounded(first, opts, fn _ ->
+      assert {:ok, %{status: 200}} = bounded(second, opts)
+      assert bounded(first, opts) == {:error, :upstream_capacity}
+    end)
+
+    assert_received {:upstream, "eth_blockNumber", "first.invalid:" <> _}
+    assert_received {:upstream, "eth_blockNumber", "second.invalid:" <> _}
+  end
+
+  test "concurrent first sends to an origin all reach it" do
+    port = start_upstream()
+
+    for round <- 1..20 do
+      url = "http://burst#{round}.invalid:#{port}"
+      results = 1..32 |> Enum.map(fn _ -> Task.async(fn -> bounded(url) end) end)
+
+      for result <- Task.await_many(results), do: assert({:ok, %{status: 200}} = result)
+    end
+  end
+
+  test "an IPv6 answer is dialed" do
+    port = start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6])
+
+    assert {:ok, %{status: 200}} = bounded("http://six.invalid:#{port}")
+    assert_received {:upstream, "eth_blockNumber", "six.invalid:" <> _}
+  end
+
+  @tag :tmp_dir
+  test "TLS names and verifies the hostname, without its trailing dot", %{tmp_dir: tmp_dir} do
+    port = start_tls_upstream("pinned.invalid", tmp_dir)
+
+    assert {:ok, %{status: 200}} = bounded("https://PINNED.invalid.:#{port}")
+    assert_received {:resolved, "pinned.invalid"}
+    assert_received {:sni, ~c"pinned.invalid"}
+    assert_received {:upstream, "eth_blockNumber", "pinned.invalid:" <> _}
+
+    assert {:error, %Finch.TransportError{}} = bounded("https://other.invalid:#{port}")
+    refute_received {:upstream, _, _}
+  end
+
+  defp bounded(url, opts \\ [], consumer \\ & &1) do
+    body = Jason.encode!(%{jsonrpc: "2.0", method: "eth_blockNumber", params: [], id: 1})
+    request = Finch.build(:post, url, [{"content-type", "application/json"}], body)
+    Client.Finch.bounded_request(request, opts, consumer)
+  end
+
+  defp start_fleet(name), do: Fleet.start!(self(), "#{name}-#{Unique.integer()}")
+
+  defp hostname(fleet, host),
+    do: %{fleet | url: String.replace(fleet.url, "127.0.0.1", host)}
+
+  defp start_upstream(ip \\ {127, 0, 0, 1}, socket_opts \\ []) do
+    ref = {Upstream, make_ref()}
+
+    {:ok, _} =
+      Plug.Cowboy.http(Upstream, self(),
+        ref: ref,
+        ip: ip,
+        port: 0,
+        transport_options: [socket_opts: socket_opts]
+      )
+
+    on_exit(fn -> Plug.Cowboy.shutdown(ref) end)
+    :ranch.get_port(ref)
+  end
+
+  # Serves a certificate for `name` from a CA the test adds to the system trust store.
+  defp start_tls_upstream(name, tmp_dir) do
+    ref = {Upstream, make_ref()}
+    observer = self()
+    cert = [key: {:namedCurve, :secp256r1}, digest: :sha256]
+    san = {:Extension, {2, 5, 29, 17}, false, [dNSName: String.to_charlist(name)]}
+    chain = %{root: cert, peer: cert}
+
+    %{server_config: server, client_config: client} =
+      :public_key.pkix_test_data(%{
+        server_chain: %{chain | peer: [{:extensions, [san]} | cert]},
+        client_chain: chain
+      })
+
+    cacerts = Path.join(tmp_dir, "ca.pem")
+
+    File.write!(
+      cacerts,
+      :public_key.pem_encode(Enum.map(client[:cacerts], &{:Certificate, &1, :not_encrypted}))
+    )
+
+    :ok = :public_key.cacerts_load(cacerts)
+
+    {:ok, _} =
+      Plug.Cowboy.https(Upstream, observer,
+        ref: ref,
+        ip: {127, 0, 0, 1},
+        port: 0,
+        cert: server[:cert],
+        key: server[:key],
+        sni_fun: fn server_name ->
+          send(observer, {:sni, server_name})
+          []
+        end
+      )
+
+    on_exit(fn ->
+      Plug.Cowboy.shutdown(ref)
+      :public_key.cacerts_clear()
+    end)
+
+    :ranch.get_port(ref)
+  end
+end
