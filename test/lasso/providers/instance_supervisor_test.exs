@@ -3,7 +3,7 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
 
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceSupervisor}
+  alias Lasso.Providers.{Catalog, InstanceSupervisor, SocketSupervisor}
 
   @profile "is_test"
   @chain 99
@@ -39,10 +39,7 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       assert {:circuit, :http} in child_ids
       refute {:circuit, :ws} in child_ids
 
-      refute Enum.any?(child_ids, fn
-               {:ws_connection, _} -> true
-               _ -> false
-             end)
+      assert InstanceSupervisor.ws_socket(instance_id) == instance_id
     end
   end
 
@@ -64,22 +61,21 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       %{instance_id: instance_id}
     end
 
-    test "starts with HTTP CB, WS CB, and WS connection", %{instance_id: instance_id} do
+    test "starts both circuits and attaches to its socket", %{instance_id: instance_id} do
       pid = GenServer.whereis(InstanceSupervisor.via_name(instance_id))
       assert Process.alive?(pid)
 
-      children = Supervisor.which_children(pid)
-      child_ids = Enum.map(children, fn {id, _, _, _} -> id end)
+      child_ids = Enum.map(Supervisor.which_children(pid), fn {id, _, _, _} -> id end)
+      assert child_ids == [{:circuit, :ws}, {:circuit, :http}]
 
-      assert {:circuit, :http} in child_ids
-      assert {:circuit, :ws} in child_ids
+      socket = InstanceSupervisor.ws_socket(instance_id)
+      assert socket != instance_id
+      socket_pid = GenServer.whereis(SocketSupervisor.via_name(socket))
 
-      assert child_ids == [
-               {:ws_connection, instance_id},
-               {:subscription_manager, instance_id},
-               {:circuit, :ws},
-               {:circuit, :http}
-             ]
+      socket_children =
+        Enum.map(Supervisor.which_children(socket_pid), fn {id, _, _, _} -> id end)
+
+      assert socket_children == [:ws_connection, :subscription_manager]
 
       http_breaker = GenServer.whereis(CircuitBreaker.via_name({instance_id, :http}))
       ws_breaker = GenServer.whereis(CircuitBreaker.via_name({instance_id, :ws}))

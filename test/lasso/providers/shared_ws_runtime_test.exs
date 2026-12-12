@@ -95,8 +95,10 @@ defmodule Lasso.Providers.SharedWSRuntimeTest do
     assert_receive {:ws_connected, ^default_provider_id, _connection_id}, 2_000
     assert_receive {:ws_connected, ^secondary_provider_id, _connection_id}, 2_000
 
-    assert [{shared_ws_pid, _}] =
-             Registry.lookup(Lasso.Registry, {:ws_conn_instance, default_instance_id})
+    shared_ws_pid =
+      GenServer.whereis(
+        Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(default_instance_id)
+      )
 
     assert Process.alive?(shared_ws_pid)
     assert Process.alive?(supervisor_pid)

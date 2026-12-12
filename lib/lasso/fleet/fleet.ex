@@ -54,6 +54,7 @@ defmodule Lasso.Fleet do
       end)
 
     {collisions, rows} = Map.pop(rows, :warnings, [])
+    rows = put_ws_sockets(rows)
 
     plans =
       for {{:routing_plan, profile, chain}, plan} <- rows, into: %{}, do: {{profile, chain}, plan}
@@ -150,7 +151,7 @@ defmodule Lasso.Fleet do
 
     case Map.fetch(rows, key) do
       :error ->
-        Map.put(rows, key, instance_config(chain_id, chain, provider))
+        Map.put(rows, key, instance_config(profile, chain_id, chain, provider))
 
       {:ok, existing} ->
         if same_endpoints?(existing, provider) do
@@ -176,7 +177,7 @@ defmodule Lasso.Fleet do
     end)
   end
 
-  defp instance_config(chain_id, chain_config, provider) do
+  defp instance_config(profile, chain_id, chain_config, provider) do
     identity_config =
       Map.take(provider, [
         :url,
@@ -200,6 +201,7 @@ defmodule Lasso.Fleet do
       mock?: provider.__mock__ == true,
       identity_config: identity_config,
       request_budget_identity: InstanceId.derive(chain_id, provider),
+      ws_socket_id: ws_socket_id(profile, chain_id, provider),
       canonical_config: %{
         id: provider.id,
         name: provider.name,
@@ -208,6 +210,45 @@ defmodule Lasso.Fleet do
       }
     })
   end
+
+  defp ws_socket_id(_profile, _chain_id, %{ws_url: nil}), do: nil
+
+  defp ws_socket_id(profile, chain_id, provider),
+    do:
+      InstanceId.socket_id(chain_id, provider,
+        profile_id: profile,
+        sharing_mode: provider.sharing_mode
+      )
+
+  defp put_ws_sockets(rows) do
+    attachments =
+      for {{:instance, id}, %{ws_socket_id: socket} = instance} <- rows,
+          is_binary(socket),
+          do: {socket, id, instance}
+
+    attachments
+    |> Enum.sort()
+    |> Enum.group_by(&elem(&1, 0), &Tuple.delete_at(&1, 0))
+    |> Enum.reduce(rows, fn {socket, [{_, owner} | _] = attached}, rows ->
+      Map.put(rows, {:ws_socket, socket}, %{
+        chain_id: owner.chain_id,
+        name: owner.name,
+        ws_url: owner.ws_url,
+        headers: owner.headers,
+        instances: Enum.map(attached, &elem(&1, 0))
+      })
+    end)
+  end
+
+  @doc """
+  Returns each physical WebSocket's attached logical instances, keyed by socket ID.
+
+  Logical instances that share a chain, normalized WS URL, credentials and isolation
+  boundary attach to one socket; see `Lasso.Providers.InstanceId.socket_id/3`.
+  """
+  @spec physical_sockets(t()) :: %{String.t() => [String.t()]}
+  def physical_sockets(%__MODULE__{rows: rows}),
+    do: for({{:ws_socket, id}, socket} <- rows, into: %{}, do: {id, socket.instances})
 
   defp build_routing_plan(
          rows,

@@ -84,7 +84,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
 
@@ -113,42 +113,26 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   """
   @spec start_link(Endpoint.t()) :: GenServer.on_start()
   def start_link(%Endpoint{} = endpoint) do
-    instance_id = endpoint_instance_id(endpoint)
-
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    socket_id = endpoint_instance_id(endpoint)
+    GenServer.start_link(__MODULE__, {endpoint, [socket_id]}, name: socket_name(socket_id))
   end
 
   @doc """
-  Starts/returns the shared WebSocket connection for an instance_id.
+  Starts the physical WebSocket for a socket key, attached to the socket's prepared
+  logical instances.
   """
-  @spec start_shared_link(String.t()) :: GenServer.on_start()
-  def start_shared_link(instance_id) when is_binary(instance_id) do
-    case catalog_get_with_retry(instance_id) do
-      {:ok, instance} ->
-        start_shared_link(instance_id, instance)
-
-      {:error, reason} ->
-        Logger.warning(
-          "Cannot start shared WS connection for #{instance_id}: catalog lookup failed (#{inspect(reason)})"
-        )
-
-        {:error, reason}
-    end
-  end
-
-  @doc false
   @spec start_shared_link(String.t(), map()) :: GenServer.on_start()
-  def start_shared_link(instance_id, instance) do
+  def start_shared_link(socket_id, socket) do
     endpoint = %Endpoint{
       profile: @shared_profile,
-      id: instance_id,
-      name: get_in(instance, [:canonical_config, :name]) || "Shared WebSocket #{instance_id}",
-      ws_url: instance.ws_url,
-      headers: Map.get(instance, :headers, []),
-      chain_id: instance.chain_id
+      id: socket_id,
+      name: socket.name || "Shared WebSocket #{socket_id}",
+      ws_url: socket.ws_url,
+      headers: Map.get(socket, :headers, []),
+      chain_id: socket.chain_id
     }
 
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, socket.instances}, name: socket_name(socket_id))
   end
 
   @doc """
@@ -167,16 +151,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init(%Endpoint{} = endpoint) do
+  def init({%Endpoint{} = endpoint, prepared}) do
     Process.flag(:trap_exit, true)
 
-    instance_id = endpoint_instance_id(endpoint)
+    socket_id = endpoint_instance_id(endpoint)
 
     state = %{
       endpoint: endpoint,
       provider_capacity: :pending,
       profile: endpoint.profile,
-      instance_id: instance_id,
+      socket_id: socket_id,
+      attached: SocketSupervisor.attached(socket_id, prepared),
       connection: nil,
       connected: false,
       announced_profiles: MapSet.new(),
@@ -245,7 +230,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       ) do
     GenServer.call(
       via_instance_name(instance_id),
-      {:authorize_transport, transport_id, owner, deadline_us, encoded},
+      {:authorize_transport, instance_id, transport_id, owner, deadline_us, encoded},
       timeout_ms
     )
   catch
@@ -264,7 +249,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def register_transport(instance_id, snapshot, transport_id, owner, deadline_us, timeout_ms) do
     GenServer.call(
       via_instance_name(instance_id),
-      {:register_transport, snapshot, transport_id, owner, deadline_us},
+      {:register_transport, instance_id, snapshot, transport_id, owner, deadline_us},
       timeout_ms
     )
   end
@@ -315,7 +300,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @doc """
   Performs a unary JSON-RPC request over the WebSocket connection with response correlation.
 
-  The connection is identified by `instance_id`.
+  The connection is the physical socket serving `instance_id`; the request is
+  charged to that instance's request budget.
 
   Returns {:ok, result} | {:error, reason}.
   """
@@ -329,10 +315,29 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           {:ok, Response.Success.t()} | {:error, JError.t()}
   def request(target, method, params, timeout_ms \\ 30_000, request_id \\ nil)
 
-  def request(instance_id, method, params, timeout_ms, request_id) when is_binary(instance_id) do
+  def request(instance_id, method, params, timeout_ms, request_id) when is_binary(instance_id),
+    do:
+      call_request(
+        via_instance_name(instance_id),
+        instance_id,
+        method,
+        params,
+        timeout_ms,
+        request_id
+      )
+
+  @doc false
+  # Addresses the socket directly and charges the request to an attached instance's
+  # budget; the instance may already be detached.
+  @spec socket_request(String.t(), String.t(), String.t(), list(), non_neg_integer()) ::
+          {:ok, Response.Success.t()} | {:error, JError.t()}
+  def socket_request(socket_id, instance_id, method, params, timeout_ms),
+    do: call_request(socket_name(socket_id), instance_id, method, params, timeout_ms, nil)
+
+  defp call_request(name, instance_id, method, params, timeout_ms, request_id) do
     GenServer.call(
-      via_instance_name(instance_id),
-      {:request, method, params, timeout_ms, request_id},
+      name,
+      {:request, instance_id, method, params, timeout_ms, request_id},
       timeout_ms + 2_000
     )
   catch
@@ -366,13 +371,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   @impl true
   def handle_continue(:connect, state) do
-    breaker_id = {state.instance_id, :ws}
-
     # Check circuit state manually instead of using CircuitBreaker.call
     # This prevents successful connections from resetting the failure count,
     # allowing disconnect failures to accumulate for "accept then drop" patterns
-    case CircuitBreaker.get_state(breaker_id) do
-      %{state: :open} ->
+    case circuits_open?(state, &match?(%{state: :open}, CircuitBreaker.get_state(&1))) do
+      true ->
         Logger.debug("Circuit breaker open for #{state.endpoint.id}, skipping connect attempt")
 
         jerr =
@@ -398,11 +401,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         state = schedule_reconnect(state)
         {:noreply, state}
 
-      %{state: cb_state} when cb_state in [:closed, :half_open] ->
-        maybe_connect_with_rate_limit_check(state, breaker_id)
-
-      {:error, _reason} ->
-        maybe_connect_with_rate_limit_check(state, breaker_id)
+      false ->
+        maybe_connect_with_rate_limit_check(state)
     end
   end
 
@@ -410,9 +410,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @min_rate_limit_delay_ms 30_000
   @max_rate_limit_delay_ms 300_000
 
-  defp maybe_connect_with_rate_limit_check(state, breaker_id) do
-    case InstanceState.read_rate_limit(state.instance_id, :http) do
-      %{rate_limited: true, remaining_ms: remaining} ->
+  defp maybe_connect_with_rate_limit_check(state) do
+    case Enum.find_value(state.attached, &http_rate_limit/1) do
+      remaining when is_integer(remaining) ->
         delay = clamp_rate_limit_delay(remaining)
 
         Logger.info(
@@ -422,26 +422,38 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         state = schedule_reconnect_rate_limited(state, delay)
         {:noreply, state}
 
-      _ ->
-        do_connect(state, breaker_id)
+      nil ->
+        do_connect(state)
     end
   end
 
-  defp do_connect(%{connection: connection} = state, _breaker_id) when is_pid(connection),
+  defp http_rate_limit(instance_id) do
+    case InstanceState.read_rate_limit(instance_id, :http) do
+      %{rate_limited: true, remaining_ms: remaining} -> remaining
+      _ -> nil
+    end
+  end
+
+  defp do_connect(%{connection: connection} = state) when is_pid(connection),
     do: {:noreply, state}
 
-  defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
+  # One lease covers the physical socket, whichever attached instances use it.
+  defp do_connect(%{provider_capacity: :pending} = state) do
     facts = fn ->
-      %{target: {:instance, state.instance_id, :ws}, profile: state.profile}
+      %{
+        target: {:instance, lead_instance(state), :ws},
+        socket: state.socket_id,
+        profile: state.profile
+      }
     end
 
     case ProviderCapacity.acquire(:connection, facts) do
-      {:ok, lease} -> connect_with_lease(state, breaker_id, lease)
+      {:ok, lease} -> connect_with_lease(state, lease)
       {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
     end
   end
 
-  defp do_connect(state, breaker_id) do
+  defp do_connect(state) do
     ws_connection_pid = self()
     connection_generation = generate_connection_id()
 
@@ -458,19 +470,19 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:noreply, state}
 
       {:error, error} ->
-        connect_failed(state, breaker_id, error)
+        connect_failed(state, error)
     end
   end
 
-  defp connect_with_lease(state, breaker_id, lease) do
-    do_connect(%{state | provider_capacity: {:ok, lease}}, breaker_id)
+  defp connect_with_lease(state, lease) do
+    do_connect(%{state | provider_capacity: {:ok, lease}})
   catch
     kind, reason ->
       ProviderCapacity.release(lease)
       :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
-  defp connect_failed(state, breaker_id, error) do
+  defp connect_failed(state, error) do
     jerr = normalize_connect_error(error, state.endpoint.id)
 
     Logger.warning(
@@ -478,7 +490,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     if jerr.breaker_penalty? do
-      _ = CircuitBreaker.report_external_bounded(breaker_id, {:error, jerr})
+      _ = report_circuits(state, jerr)
     end
 
     :telemetry.execute(
@@ -505,7 +517,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   @impl true
   def handle_call(
-        {:request, method, params, timeout_ms, provided_id},
+        {:request, instance, method, params, timeout_ms, provided_id},
         from,
         %{connected: true} = state
       ) do
@@ -527,7 +539,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
         handle_authorized_request(
           dispatch_result,
-          encoded_message,
+          {instance, encoded_message},
           from,
           method,
           params,
@@ -548,7 +560,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_call(
-        {:request, _method, _params, _timeout_ms, _request_id},
+        {:request, _instance, _method, _params, _timeout_ms, _request_id},
         _from,
         %{connected: false} = state
       ) do
@@ -606,7 +618,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     do: {:reply, {:error, :not_connected}, state}
 
   def handle_call(
-        {:authorize_transport, transport_id, owner, deadline_us, encoded},
+        {:authorize_transport, instance, transport_id, owner, deadline_us, encoded},
         _from,
         %{connected: true, connection: connection, connection_id: generation} = state
       )
@@ -650,7 +662,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           deadline_us: deadline_us,
           connection: connection,
           cancel_latch: cancel_latch,
-          send_state: :queued
+          send_state: :queued,
+          instance: instance
         }
 
         next_state =
@@ -658,6 +671,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
         case cast_send(
                next_state,
+               instance,
                {:transport, transport_id, token},
                deadline_us,
                cancel_latch,
@@ -674,14 +688,15 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   def handle_call(
-        {:authorize_transport, _transport_id, _owner, _deadline, _encoded},
+        {:authorize_transport, _instance, _transport_id, _owner, _deadline, _encoded},
         _from,
         state
       ),
       do: {:reply, {:error, :not_connected}, state}
 
   def handle_call(
-        {:register_transport, {connection, generation}, transport_id, owner, deadline_us},
+        {:register_transport, instance, {connection, generation}, transport_id, owner,
+         deadline_us},
         _from,
         %{connected: true, connection: connection, connection_id: generation} = state
       ) do
@@ -722,7 +737,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           deadline_us: deadline_us,
           connection: connection,
           cancel_latch: cancel_latch,
-          send_state: :registered
+          send_state: :registered,
+          instance: instance
         }
 
         {:reply, {:ok, token},
@@ -730,8 +746,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  def handle_call({:register_transport, _snapshot, _id, _owner, _deadline}, _from, state),
-    do: {:reply, {:error, :stale_connection}, state}
+  def handle_call(
+        {:register_transport, _instance, _snapshot, _id, _owner, _deadline},
+        _from,
+        state
+      ),
+      do: {:reply, {:error, :stale_connection}, state}
 
   def handle_call(
         {:queue_transport, transport_id, generation, token, encoded},
@@ -757,6 +777,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
             case cast_send(
                    state,
+                   pending.instance,
                    {:transport, transport_id, token},
                    pending.deadline_us,
                    pending.cancel_latch,
@@ -786,7 +807,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp handle_authorized_request(
          :ok,
-         encoded_message,
+         {instance, encoded_message},
          from,
          method,
          params,
@@ -841,6 +862,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
         case cast_send(
                state,
+               instance,
                {:legacy, request_id, token},
                deadline_us,
                cancel_latch,
@@ -864,7 +886,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp handle_authorized_request(
          {:error, :cancelled},
-         _encoded_message,
+         _message,
          _from,
          _method,
          _params,
@@ -1055,10 +1077,10 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
 
-  def handle_info(:fleet_published, %{connected: true} = state),
-    do: {:noreply, announce_connected_profiles(state)}
-
-  def handle_info(:fleet_published, state), do: {:noreply, state}
+  def handle_info(:fleet_published, state) do
+    state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
+    {:noreply, if(state.connected, do: announce_connected_profiles(state), else: state)}
+  end
 
   def handle_info(
         {:ws_connected, connection, connection_generation},
@@ -1110,21 +1132,24 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           {:ws_stable, provider_id}
         end)
 
-        CircuitBreaker.signal_recovery_cast({state.instance_id, :ws})
+        signal_circuit_recovery(state)
 
         %{state | reconnect_attempts: 0, connection_stable: true}
       else
         schedule_stability_check(state)
       end
 
-    write_ws_status(state, :connected)
-
     InstanceEventBus.broadcast(
-      Lasso.Topics.ws_conn_instance(state.instance_id),
-      {:ws_connected, state.instance_id, connection_id}
+      Lasso.Topics.ws_conn_instance(state.socket_id),
+      {:ws_connected, state.socket_id, connection_id}
     )
 
-    state = state |> announce_connected_profiles() |> schedule_heartbeat()
+    state =
+      %{state | attached: []}
+      |> announce_attached(state.attached)
+      |> announce_connected_profiles()
+      |> schedule_heartbeat()
+
     {:noreply, state}
   end
 
@@ -1133,7 +1158,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         %{connection: connection, connection_id: generation, connected: false} = state
       ) do
     error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, {state.instance_id, :ws}, error)
+    connect_failed(%{state | connection: nil}, error)
   end
 
   def handle_info({:ws_connect_failed, _connection, _generation, _reason}, state) do
@@ -1354,9 +1379,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     circuit_state =
       if should_penalize do
-        breaker_id = {state.instance_id, :ws}
-
-        CircuitBreaker.report_external_bounded(breaker_id, {:error, jerr_with_penalty})
+        report_circuits(state, jerr_with_penalty)
       else
         :not_penalized
       end
@@ -1474,10 +1497,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         breaker_penalty: jerr_with_penalty.breaker_penalty?
       )
 
-      breaker_id = {state.instance_id, :ws}
-
-      circuit_state =
-        CircuitBreaker.report_external_bounded(breaker_id, {:error, jerr_with_penalty})
+      circuit_state = report_circuits(state, jerr_with_penalty)
 
       Logger.debug("Circuit breaker state after disconnect",
         provider_id: state.endpoint.id,
@@ -1655,7 +1675,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:ws_stable, provider_id}
     end)
 
-    CircuitBreaker.signal_recovery_cast({state.instance_id, :ws})
+    signal_circuit_recovery(state)
 
     {:noreply,
      %{state | reconnect_attempts: 0, stability_timer_ref: nil, connection_stable: true}}
@@ -1723,10 +1743,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     # Always penalize circuit breaker for unexpected exits
     jerr_with_penalty = %{jerr | breaker_penalty?: true}
-    breaker_id = {state.instance_id, :ws}
-
-    circuit_state =
-      CircuitBreaker.report_external_bounded(breaker_id, {:error, jerr_with_penalty})
+    circuit_state = report_circuits(state, jerr_with_penalty)
 
     Logger.debug("Circuit breaker state after WebSocket client exit",
       provider_id: state.endpoint.id,
@@ -1745,7 +1762,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Typed failures clear the client first; this exit belongs to a pending handshake.
   def handle_info({:EXIT, pid, reason}, %{connection: pid, connected: false} = state) do
     error = ErrorNormalizer.normalize(reason, provider_id: state.endpoint.id, transport: :ws)
-    connect_failed(%{state | connection: nil}, {state.instance_id, :ws}, error)
+    connect_failed(%{state | connection: nil}, error)
   end
 
   # Handle supervisor shutdown signals - propagate cleanly
@@ -1974,8 +1991,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   defp schedule_reconnect_with_circuit_check(state) do
-    case Snapshot.lookup({state.instance_id, :ws}) do
-      {:ok, %Snapshot{state: :open}} ->
+    case circuits_open?(state, &match?({:ok, %Snapshot{state: :open}}, Snapshot.lookup(&1))) do
+      true ->
         # Circuit is open - use longer delay before next reconnect attempt
         Logger.debug("Circuit breaker open for #{state.endpoint.id}, delaying reconnect")
 
@@ -2004,7 +2021,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         write_ws_status(new_state, :reconnecting)
         new_state
 
-      _ ->
+      false ->
         # Circuit closed or half-open - use normal reconnect logic
         schedule_reconnect(state)
     end
@@ -2628,9 +2645,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp cast_send(state, send_key, deadline_us, cancel_latch, frame) do
+  defp cast_send(state, instance, send_key, deadline_us, cancel_latch, frame) do
     message =
-      case current_request_budget(state.instance_id) do
+      case current_request_budget(instance) do
         nil ->
           {:send_if_live, state.connection_id, send_key, deadline_us, cancel_latch, frame}
 
@@ -2673,7 +2690,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
         state = put_in(state, [:control_sends, token], control)
 
-        case cast_send(state, {:control, token}, deadline_us, latch, frame) do
+        case cast_send(state, lead_instance(state), {:control, token}, deadline_us, latch, frame) do
           :ok -> {:ok, state}
           {:error, reason} -> {:error, reason, remove_control_send(state, token, control)}
         end
@@ -2873,10 +2890,46 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp maybe_put_reconnect_reason(metadata, _reason), do: metadata
 
-  @doc false
+  @doc """
+  Names the physical WebSocket that serves an instance. A socket ID names its own socket.
+  """
   @spec via_instance_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
-  def via_instance_name(instance_id) when is_binary(instance_id) do
-    {:via, Registry, {Lasso.Registry, {:ws_conn_instance, instance_id}}}
+  def via_instance_name(instance_id) when is_binary(instance_id),
+    do: socket_name(InstanceSupervisor.ws_socket(instance_id))
+
+  defp socket_name(socket_id),
+    do: {:via, Registry, {Lasso.Registry, {:ws_conn_instance, socket_id}}}
+
+  defp lead_instance(state), do: List.first(state.attached, state.socket_id)
+
+  defp circuits_open?(%{attached: []}, _open?), do: false
+
+  defp circuits_open?(state, open?),
+    do: Enum.all?(state.attached, &open?.({&1, :ws}))
+
+  defp report_circuits(state, jerr),
+    do:
+      Enum.map(state.attached, &CircuitBreaker.report_external_bounded({&1, :ws}, {:error, jerr}))
+
+  defp signal_circuit_recovery(state),
+    do: Enum.each(state.attached, &CircuitBreaker.signal_recovery_cast({&1, :ws}))
+
+  # Instances attached since the last announcement learn the socket's current state.
+  defp announce_attached(state, attached) do
+    status = if state.connected, do: :connected, else: :reconnecting
+
+    for instance <- attached -- state.attached do
+      put_ws_status(state, instance, status)
+
+      if state.connected and instance != state.socket_id do
+        InstanceEventBus.broadcast(
+          Lasso.Topics.ws_conn_instance(instance),
+          {:ws_connected, instance, state.connection_id}
+        )
+      end
+    end
+
+    %{state | attached: attached}
   end
 
   defp endpoint_instance_id(%Endpoint{profile: @shared_profile, id: instance_id}), do: instance_id
@@ -2908,18 +2961,17 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       )
     end
 
-    InstanceEventBus.broadcast(
-      Lasso.Topics.ws_conn_instance(state.instance_id),
-      event_builder.(state.instance_id)
-    )
+    for id <- Enum.uniq([state.socket_id | state.attached]) do
+      InstanceEventBus.broadcast(Lasso.Topics.ws_conn_instance(id), event_builder.(id))
+    end
   end
 
   defp broadcast_subscription_event(state, sub_id, payload, received_at) do
     case Map.get(state.subscription_delivery, sub_id) do
       :live ->
         case Ingress.send(
-               InstanceSubscriptionManager.via(state.instance_id),
-               {:subscription_event, state.instance_id, sub_id, payload, received_at}
+               InstanceSubscriptionManager.via(state.socket_id),
+               {:subscription_event, state.socket_id, sub_id, payload, received_at}
              ) do
           :ok -> state
           {:error, _} -> refuse_subscription(state, sub_id)
@@ -2943,7 +2995,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp send_subscription_loss(state, upstream_id) do
     GenServer.cast(
-      InstanceSubscriptionManager.via(state.instance_id),
+      InstanceSubscriptionManager.via(state.socket_id),
       {:subscription_ingress_refused, state.connection_id, upstream_id}
     )
   end
@@ -2968,22 +3020,22 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp profile_provider_refs(%{
          profile: @shared_profile,
          endpoint: %Endpoint{chain_id: chain_id},
-         instance_id: instance_id
+         attached: attached
        }) do
-    case Catalog.get_instance_refs(instance_id) do
-      refs when is_list(refs) and refs != [] ->
-        Enum.map(refs, fn profile ->
-          provider_id =
-            Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) || instance_id
+    Enum.flat_map(attached, fn instance_id ->
+      case Catalog.get_instance_refs(instance_id) do
+        [] ->
+          [{"public", instance_id}]
 
-          {profile, provider_id}
-        end)
-
-      _ ->
-        [{"public", instance_id}]
-    end
+        refs ->
+          Enum.map(refs, fn profile ->
+            {profile,
+             Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id) || instance_id}
+          end)
+      end
+    end)
   rescue
-    _ -> [{"public", instance_id}]
+    _ -> Enum.map(attached, &{"public", &1})
   end
 
   defp profile_provider_refs(%{profile: profile, endpoint: endpoint})
@@ -2991,26 +3043,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     [{profile, endpoint.id}]
   end
 
-  @catalog_retry_attempts 3
-  @catalog_retry_delay_ms 200
+  defp write_ws_status(state, status),
+    do: Enum.each(state.attached, &put_ws_status(state, &1, status))
 
-  defp catalog_get_with_retry(instance_id, attempt \\ 1) do
-    case Catalog.get_instance(instance_id) do
-      {:ok, _} = ok ->
-        ok
-
-      {:error, :not_found} when attempt < @catalog_retry_attempts ->
-        Process.sleep(@catalog_retry_delay_ms * attempt)
-        catalog_get_with_retry(instance_id, attempt + 1)
-
-      {:error, _} = err ->
-        err
-    end
-  end
-
-  defp write_ws_status(state, status) do
+  defp put_ws_status(state, instance_id, status) do
     :ets.insert(:lasso_instance_state, {
-      {:ws_status, state.instance_id},
+      {:ws_status, instance_id},
       %{
         status: status,
         reconnect_attempts: state.reconnect_attempts,

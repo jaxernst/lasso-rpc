@@ -422,8 +422,7 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp announce_websocket_routes(fleet) do
-    for {{:instance, id}, %{ws_url: url}} <- fleet.rows,
-        is_binary(url),
+    for {{:ws_socket, id}, _socket} <- fleet.rows,
         pid = GenServer.whereis(Connection.via_instance_name(id)) do
       send(pid, :fleet_published)
     end

@@ -10,9 +10,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
+- Instances that share a WebSocket URL and credentials but differ in their HTTP URL share one upstream socket and one connection lease. `Lasso.Providers.Catalog.physical_sockets/0` lists each socket with its attached instances, and connection and subscription capacity acquires carry a `socket` fact.
 
 ### Changed
 
+- WebSocket connection telemetry and the upstream subscription events identify the physical socket. Connection events carry the socket ID as `provider_id`, which Prometheus exposes as the `instance_id` label, and `[:lasso, :upstream_subscriptions, _]` events carry `socket_id` in place of `instance_id`. The two IDs differ for a provider with both an HTTP and a WebSocket URL.
 - Local JSON-RPC Outcomes report the admitted profile on HTTP and WebSocket, including notifications and invalid requests.
 - Fleet profile IDs are exact, including IDs that match a standalone slug alias. Fleet sources reject scope changes on live IDs with `:profile_scope_changed` without consuming the revision.
 - Standalone HTTP and WebSocket routes use the resolved system profile ID when it differs from the URL slug.

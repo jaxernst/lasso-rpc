@@ -350,7 +350,7 @@ defmodule Lasso.Testing.MockWSProvider do
   end
 
   @impl true
-  def handle_call({:request, method, params, _timeout_ms, provided_id}, _from, state) do
+  def handle_call({:request, _instance, method, params, _timeout_ms, provided_id}, _from, state) do
     # Support WSConnection.request/5 compatibility used by Transport.WebSocket.request/3
     request_id = provided_id || :crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower)
 

@@ -152,8 +152,10 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
 
     assert :ok =
              Supervisor.terminate_child(
-               Lasso.Providers.InstanceSupervisor.via_name(expected),
-               {:ws_connection, expected}
+               Lasso.Providers.SocketSupervisor.via_name(
+                 Lasso.Providers.InstanceSupervisor.ws_socket(expected)
+               ),
+               :ws_connection
              )
 
     assert :ok =

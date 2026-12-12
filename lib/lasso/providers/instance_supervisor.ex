@@ -1,19 +1,20 @@
 defmodule Lasso.Providers.InstanceSupervisor do
   @moduledoc """
-  Per-instance supervisor that owns shared circuit breakers and WS runtime.
+  Per-instance supervisor that owns the instance's shared circuit breakers.
 
   One InstanceSupervisor per unique `instance_id`. Children:
   - Shared CircuitBreaker for `:http` (if URL configured)
   - Shared CircuitBreaker for `:ws` (if WS URL configured)
-  - Shared WSConnection (if WS URL configured)
+
+  An instance with a WS URL attaches to the physical socket named by its
+  `ws_socket_id`, run by `Lasso.Providers.SocketSupervisor`. The registry entry
+  carries that socket ID, so WebSocket calls addressed to the instance find it.
   """
 
   use Supervisor
 
-  alias Lasso.Core.Streaming.InstanceSubscriptionManager
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
-  alias Lasso.RPC.Transport.WebSocket.Connection
 
   @spec start_link(String.t() | {String.t(), map()}) :: Supervisor.on_start()
   def start_link(instance_id) when is_binary(instance_id) do
@@ -24,8 +25,24 @@ defmodule Lasso.Providers.InstanceSupervisor do
   end
 
   def start_link({id, instance}) do
-    Supervisor.start_link(__MODULE__, {id, instance}, name: via_name(id))
+    name = {:via, Registry, {Lasso.Registry, {:instance_supervisor, id}, ws_socket_id(instance)}}
+    Supervisor.start_link(__MODULE__, {id, instance}, name: name)
   end
+
+  @doc """
+  Resolves the physical socket an instance is attached to. An identifier with no
+  running instance resolves to itself, so a socket ID addresses its own socket.
+  """
+  @spec ws_socket(String.t()) :: String.t()
+  def ws_socket(id) do
+    case Registry.lookup(Lasso.Registry, {:instance_supervisor, id}) do
+      [{_pid, socket}] when is_binary(socket) -> socket
+      _ -> id
+    end
+  end
+
+  defp ws_socket_id(%{ws_socket_id: socket}) when is_binary(socket), do: socket
+  defp ws_socket_id(_instance), do: nil
 
   @impl true
   def init({instance_id, instance}) do
@@ -51,8 +68,6 @@ defmodule Lasso.Providers.InstanceSupervisor do
       []
       |> maybe_add_circuit(:http, instance_id, instance.url, http_circuit_config)
       |> maybe_add_circuit(:ws, instance_id, instance.ws_url, ws_circuit_config)
-      |> maybe_add_subscription_manager(instance_id, instance)
-      |> maybe_add_ws_connection(instance_id, instance)
       |> Enum.reverse()
 
     Supervisor.init(children, strategy: :rest_for_one)
@@ -72,53 +87,6 @@ defmodule Lasso.Providers.InstanceSupervisor do
 
   defp maybe_add_circuit(children, _transport, _instance_id, _url, _config) do
     children
-  end
-
-  defp maybe_add_ws_connection(children, instance_id, %{ws_url: ws_url} = instance)
-       when is_binary(ws_url) do
-    child = %{
-      id: {:ws_connection, instance_id},
-      start: {Connection, :start_shared_link, [instance_id, instance]},
-      type: :worker,
-      restart: :permanent,
-      shutdown: 5_000
-    }
-
-    [child | children]
-  end
-
-  defp maybe_add_ws_connection(children, _instance_id, _ws_url) do
-    children
-  end
-
-  defp maybe_add_subscription_manager(children, instance_id, %{ws_url: ws_url} = instance)
-       when is_binary(ws_url) do
-    args = {instance.chain_id, instance_id}
-    timeout = Map.get(instance, :prepared_new_heads_timeout_ms)
-
-    child = %{
-      id: {:subscription_manager, instance_id},
-      start: {__MODULE__, :start_subscription_manager, [args, timeout]},
-      type: :worker,
-      restart: :permanent,
-      shutdown: 5_000
-    }
-
-    [child | children]
-  end
-
-  defp maybe_add_subscription_manager(children, _instance_id, _instance), do: children
-
-  # A restart of a published manager uses the active policy, including retained profile edits.
-  @doc false
-  @spec start_subscription_manager({pos_integer(), String.t()}, pos_integer() | nil) ::
-          GenServer.on_start()
-  def start_subscription_manager({chain_id, instance_id} = args, prepared_timeout) do
-    if prepared_timeout && Catalog.get_instance_refs(instance_id) == [] do
-      InstanceSubscriptionManager.start_link({chain_id, instance_id, prepared_timeout})
-    else
-      InstanceSubscriptionManager.start_link(args)
-    end
   end
 
   @spec via_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}

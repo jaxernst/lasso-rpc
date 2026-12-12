@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   @moduletag :integration
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
+  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
 
   alias Lasso.RPC.{
     Channel,
@@ -743,7 +743,10 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       # registry events before a late connection can replace a controlled channel.
       if :ws in provider.transports do
         assert :ok =
-                 Supervisor.terminate_child(InstanceSupervisor.via_name(id), {:ws_connection, id})
+                 Supervisor.terminate_child(
+                   SocketSupervisor.via_name(InstanceSupervisor.ws_socket(id)),
+                   :ws_connection
+                 )
 
         assert :ok = TransportRegistry.close_channel_sync("public", chain, provider.id, :ws)
       end

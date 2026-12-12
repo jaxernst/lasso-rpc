@@ -1,9 +1,10 @@
 defmodule Lasso.Providers.InstanceId do
   @moduledoc """
-  Deterministic identity derivation for physical upstream connections.
+  Deterministic identity derivation for upstream instances and physical sockets.
 
-  A `provider_instance_id` uniquely identifies a physical upstream connection.
-  Identity is keyed by `(chain_id, normalized_url, normalized_ws_url, auth)`.
+  A `provider_instance_id` identifies an upstream instance: the unit of routing,
+  health and accounting. Identity is keyed by
+  `(chain_id, normalized_url, normalized_ws_url, auth)`.
   The optional `:isolated` sharing mode additionally salts the identity with a
   profile ID; otherwise matching authenticated endpoints are shared across
   profiles.
@@ -12,7 +13,8 @@ defmodule Lasso.Providers.InstanceId do
 
   HTTP and WebSocket endpoint URLs are both identity-relevant, so profiles with
   the same HTTP endpoint but different WebSocket configuration do not share an
-  instance.
+  instance. Instances that share a WebSocket endpoint and credentials share one
+  physical socket, keyed by `socket_id/3`.
   """
 
   alias Lasso.Config.ChainConfig.Provider
@@ -60,6 +62,19 @@ defmodule Lasso.Providers.InstanceId do
 
     "#{chain_id}:#{host_hint}:#{hash_suffix}"
   end
+
+  @doc """
+  Derives the physical WebSocket key for a provider with a WebSocket URL.
+
+  The key covers the chain, normalized WS URL, credentials and the same isolation
+  boundary as `derive/3`, but not the HTTP URL, so logical instances that differ
+  only in their HTTP endpoint attach to one upstream socket. A WS-only provider's
+  socket key equals its instance ID.
+  """
+  @spec socket_id(pos_integer(), Provider.t(), keyword()) :: String.t()
+  def socket_id(chain_id, %{ws_url: ws_url} = provider_config, opts \\ [])
+      when is_binary(ws_url),
+      do: derive(chain_id, Map.put(provider_config, :url, nil), opts)
 
   @doc """
   Returns a stable fingerprint for credentials that affect upstream access.

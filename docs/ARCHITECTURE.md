@@ -170,11 +170,12 @@ Lasso.Application (:rest_for_one)
 │   ├── Lasso.Benchmarking.BenchmarkStore
 │   ├── Lasso.Benchmarking.Persistence
 │   ├── Lasso.Providers.InstanceDynamicSupervisor
-│   │   └── InstanceSupervisor {instance_id}
-│   │       ├── CircuitBreaker {instance_id, :http}
-│   │       ├── CircuitBreaker {instance_id, :ws}
-│   │       ├── WSConnection {instance_id}
-│   │       └── InstanceSubscriptionManager {instance_id}
+│   │   ├── InstanceSupervisor {instance_id}
+│   │   │   ├── CircuitBreaker {instance_id, :http}
+│   │   │   └── CircuitBreaker {instance_id, :ws}
+│   │   └── SocketSupervisor {socket_id}
+│   │       ├── InstanceSubscriptionManager {socket_id}
+│   │       └── WSConnection {socket_id}
 │   ├── Lasso.Providers.ProbeSupervisor
 │   │   └── ProbeCoordinator {chain}
 │   ├── Lasso.BlockSync.DynamicSupervisor
@@ -239,10 +240,24 @@ so publication depends on local worker startup.
 
 **Lasso.Providers.InstanceSupervisor**
 
-- Per-instance supervisor for shared circuit breakers, WebSocket connection, and upstream subscription manager
-- One supervisor per unique `instance_id` (derived from chain + URL + auth)
+- Per-instance supervisor for shared circuit breakers
+- One supervisor per unique `instance_id` (derived from chain + URL + WS URL + auth)
 - Started under `InstanceDynamicSupervisor`
-- Children: CircuitBreaker (HTTP), CircuitBreaker (WS), WSConnection, InstanceSubscriptionManager
+- Children: CircuitBreaker (HTTP), CircuitBreaker (WS)
+
+**Lasso.Providers.SocketSupervisor**
+
+- Owns one physical upstream WebSocket and its subscription manager
+- One supervisor per unique `socket_id` (derived from chain + WS URL + auth and the
+  same isolation boundary as the instance, but not the HTTP URL)
+- Instances that differ only in their HTTP URL attach to one socket. Routing, health,
+  circuits and accounting stay on each instance ID. The socket reports connection
+  status and circuit outcomes to every attached instance, and an instance's
+  subscriptions move with the socket on failover
+- Retiring an instance releases only its own subscription members. The socket closes
+  when its last attached instance is retired
+- `Lasso.Providers.Catalog.physical_sockets/0` returns each socket ID with its
+  attached instance IDs from the committed fleet
 
 **Lasso.Providers.ProbeCoordinator**
 
@@ -300,10 +315,11 @@ so publication depends on local worker startup.
 
 **InstanceSubscriptionManager** (`Lasso.Core.Streaming.InstanceSubscriptionManager`)
 
-- Per-instance_id GenServer managing upstream WebSocket subscriptions
+- Per-socket GenServer managing upstream WebSocket subscriptions for every attached instance
 - Handles subscription lifecycle (`eth_subscribe`, `eth_unsubscribe`) with the upstream provider
-- Receives events from WSConnection via PubSub topic `ws:subs:instance:{instance_id}`
-- Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry)
+- Opens one upstream subscription per key per socket and tracks members by instance
+- Dispatches events to consumers via `InstanceSubscriptionRegistry` (duplicate-key Registry),
+  addressing each event to the consumer's instance
 
 **UpstreamSubscriptionPool** (`Lasso.Core.Streaming.UpstreamSubscriptionPool`)
 
@@ -937,7 +953,10 @@ definitive connection loss. A timed-out subscribe keeps its lease until the
 connection is lost, since the upstream subscription ID is unknown.
 An acquire callback failure is counted and routing proceeds without a lease.
 Each acquire receives a `target` in its facts. Routed work uses
-`{:instance, instance_id, transport}`. Unresolved discovery uses
+`{:instance, instance_id, transport}`. A physical socket takes one connection
+lease however many instances attach to it. Connection and subscription
+acquires add a `socket` fact with the socket ID, and their target names an
+attached instance. Unresolved discovery uses
 `{:endpoint, url, transport}`, using the run's input URL without Basic
 credentials and the transport indicated by its scheme. Discovery acquires
 one lease before a run and holds it across all of its HTTP and WebSocket
