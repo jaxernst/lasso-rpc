@@ -209,7 +209,9 @@ A bar stays in the file while it fails. The failure is the result.
 
 ## Verdicts and qualification
 
-Every result starts with a verdict. It is built from checks: one per bar, candidate and repeat (`bar.<key>`, the bar's key in `expected.json`), and one result check per candidate and repeat (`fixture.correct`: every answer the fixture could check was right). A check is passed, failed or incomplete, and incomplete when it could not be evaluated: the run is missing or failed, the metric was not measured, or the fixture had nothing to check. `verdict.mjs` defines checks and verdicts.
+Every result starts with a verdict. It is built from checks: one per bar, candidate and repeat (`bar.<key>`, the bar's key in `expected.json`), and one result check per candidate and repeat (`fixture.correct`: every answer the fixture could check was right). A check is passed, failed or incomplete, and incomplete when it could not be evaluated: the run is missing or failed, the metric was not measured, or the fixture had nothing to check.
+
+A run counts as evidence only when its client log holds every request the runner recorded sending (`requests` in `meta.json`). A shorter log, or no recorded count, makes every check on that run incomplete rather than judging the records that survived. A missing `upstream.jsonl` makes upstream call counts and every metric derived from them unknown, not zero, so checks that need them are incomplete. `results.json` states both under `evidence` for each candidate. `verdict.mjs` defines checks and verdicts.
 
 Without a spec the verdict is **exploratory**. The tables are measurements, and the checks are reported without qualifying anything.
 
@@ -247,7 +249,7 @@ A control scenario (`control` in `scenarios.json`) makes every upstream wrong on
 
 ### Upstream calls
 
-Each candidate reports upstream calls three ways: client-triggered (calls carrying a client request's tag, exact), untagged during the run (monitoring, health checks and the untagged client methods a candidate forwards), and every call the mocks observed from startup to shutdown, by upstream and by method.
+Each candidate reports upstream calls three ways: client-triggered (calls carrying a client request's tag, exact, sends included), untagged during the run (monitoring, health checks and the untagged client methods a candidate forwards), and every call the mocks observed from startup to shutdown, by upstream and by method. Answered requests, JSON-RPC results and result checks also count every client request, sends included; the read tables still describe reads only.
 
 ## Repeats
 
@@ -311,7 +313,7 @@ The URLs are written into the configuration files under `results/<run>/`. If the
 Before a run starts, the kit checks that every port the candidate will use is free, including ports meant to stay closed, and that the mock answering its control port is the one it just started. A busy port fails the run.
 
 
-`results.json` and `tables.md` are the outputs to share. Neither records `UPSTREAMS`, `ENDPOINT_URL` or `ENDPOINT_CMD`: `analyze.mjs` replaces those values and any URL that is not on 127.0.0.1 or localhost with a placeholder, and writes the home directory as `~`. The per-run directories keep the generated configuration and logs as they were.
+`results.json` and `tables.md` are the outputs to share. `analyze.mjs` passes every string in them through one sanitizer: it replaces the values of `UPSTREAMS`, `ENDPOINT_URL` and `ENDPOINT_CMD`, any URL whose host is not 127.0.0.1, localhost or ::1, and any absolute local path with a placeholder, and strips user names and passwords from loopback URLs. A failed run's error appears as its first line only. The per-run directories keep the generated configuration, logs and full errors as they were.
 
 A downloaded archive and its unpacked release are in `release/` in the results directory. `results/<run>/<candidate>/` holds `client.jsonl` (one line per client request), `upstream.jsonl` (a `call` line when each upstream request arrives and an `outcome` line, `ok`, `error`, `429` or `hang`, when it is settled; a call with no outcome line counts as `unanswered`), `meta.json`, `proxy.log`, `mock.log`, and `resources.json` for idle scenarios. `analyze.mjs` reads `.jsonl.gz` files too.
 
