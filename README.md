@@ -295,10 +295,11 @@ Restart the node after later edits; `reload` needs the Erlang distribution that
 a standalone node leaves off.
 
 Then use `http://localhost:4000/rpc/profile/my-app/ethereum` or
-`ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. Later YAML edits apply
-with a [configuration reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials);
-a failed reload keeps the active configuration. Environment or mount changes
-need a container recreate.
+`ws://localhost:4000/ws/rpc/profile/my-app/ethereum`. In Docker, later YAML
+edits apply with a
+[configuration reload](docs/DEPLOYMENT.md#custom-profiles-and-credentials); a
+failed reload keeps the active configuration. Environment or mount changes need
+a container recreate.
 
 Profiles separate routing configuration; they are not access controls. Profile
 `rps_limit` applies to the dashboard tester, not incoming RPC traffic.
