@@ -152,10 +152,10 @@ function analyzeCandidate(dir) {
     const declared = tagged.filter((r) => {
       if (meta.scenario === "L1d") return STATE_READS.has(r.method) && r.at_block != null && r.head_at_send - r.at_block > 128;
       if (meta.scenario === "D1") return r.method === "eth_getLogs";
-      return meta.scenario === "D2" && r.method === "eth_getTransactionReceipt";
+      return ["D2", "D2a"].includes(meta.scenario) && r.method === "eth_getTransactionReceipt";
     });
     if (declared.length) {
-      const targets = meta.scenario === "L1d" ? ["up1", "up2"] : ["up1"];
+      const targets = { L1d: ["up1", "up2"], D2a: ["up1", "up2", "up3"] }[meta.scenario] ?? ["up1"];
       const wasted = declared.flatMap((r) => byTag.get(r.tag) || []).filter((u) => targets.includes(u.inst)).length;
       out.tagged.declared_refusal_sends = { requests: declared.length, sends: wasted };
     }

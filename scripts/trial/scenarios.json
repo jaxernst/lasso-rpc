@@ -41,6 +41,17 @@
     "declared_upstreams": 1,
     "method": "eth_getTransactionReceipt"
   },
+  "D2a": {
+    "description": "Receipt reads where every configured provider declares them unsupported.",
+    "up": [
+      { "latency_ms": 20, "refuse_methods": ["eth_getTransactionReceipt"] },
+      { "latency_ms": 60, "refuse_methods": ["eth_getTransactionReceipt"] },
+      { "latency_ms": 120, "refuse_methods": ["eth_getTransactionReceipt"] }
+    ],
+    "provider_template": "unsupported.yml",
+    "declared_upstreams": 3,
+    "method": "eth_getTransactionReceipt"
+  },
   "D3": {
     "description": "Batches of two forwarded balance reads requesting per-entry route evidence.",
     "up": [{ "latency_ms": 20 }, { "latency_ms": 60 }, { "latency_ms": 120 }],
