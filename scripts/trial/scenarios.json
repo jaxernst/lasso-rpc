@@ -113,5 +113,19 @@
       { "at_s": 60, "switch": { "up1": { "latency_ms": 15 } } }
     ],
     "workload": "hang-and-lag"
+  },
+  "H1": {
+    "description": "Rotating lag: 30, 40 and 50 ms. Each upstream serves a head 5 blocks behind for 20 s in turn (up1 from 15 s, up2 from 45 s, up3 from 75 s), with healthy intervals between.",
+    "up": [{ "latency_ms": 30 }, { "latency_ms": 40 }, { "latency_ms": 50 }],
+    "switch_at_s": 15,
+    "switch": { "up1": { "behind": 5 } },
+    "then": [
+      { "at_s": 35, "switch": { "up1": { "behind": 0 } } },
+      { "at_s": 45, "switch": { "up2": { "behind": 5 } } },
+      { "at_s": 65, "switch": { "up2": { "behind": 0 } } },
+      { "at_s": 75, "switch": { "up3": { "behind": 5 } } },
+      { "at_s": 95, "switch": { "up3": { "behind": 0 } } }
+    ],
+    "workload": "rotating-lag"
   }
 }

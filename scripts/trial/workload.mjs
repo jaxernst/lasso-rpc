@@ -264,7 +264,7 @@ function scoreWorkload(resDir, ws, runDirs) {
   const grid = [
     ...ws.spec.sensitivity.deadline_ms.map((d) => ({ ...primary, deadline_ms: d })),
     ...ws.spec.sensitivity.tolerance_blocks.map((t) => ({ ...primary, tolerance_blocks: t })),
-  ];
+  ].filter((p, i, all) => all.findIndex((q) => q.deadline_ms === p.deadline_ms && q.tolerance_blocks === p.tolerance_blocks) === i);
   const meanScore = (rows, scenario, arm) => mean(repeats.map((r) => find(rows, scenario, arm, r)?.score).filter((x) => x !== undefined));
   const sensitivity = grid.map((params) => {
     const rows = params.deadline_ms === primary.deadline_ms && params.tolerance_blocks === primary.tolerance_blocks ? results : at(params);
