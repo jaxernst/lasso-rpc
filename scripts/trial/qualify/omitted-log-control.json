@@ -1,0 +1,6 @@
+{
+  "description": "Negative control. Every upstream in C1 leaves one known log out of each eth_getLogs answer. The result check must report it on every candidate. Passing shows the check works; it is not a claim about any candidate.",
+  "required": [
+    { "scenario": "C1", "candidates": ["direct", "lasso"], "repeats": 1, "checks": ["control.fixture_caught"] }
+  ]
+}

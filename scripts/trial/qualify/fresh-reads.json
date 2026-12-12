@@ -1,0 +1,6 @@
+{
+  "description": "With up1 the quickest upstream but 5 blocks behind (S4), fastest and balanced-fast keep stale reads at or under 2% and every checked answer correct in each of three repeats. direct, which reads up1 only, is the comparison arm.",
+  "required": [
+    { "scenario": "S4", "candidates": ["lasso-fastest", "lasso-bf"], "arms": ["direct"], "repeats": 3, "checks": ["bar.stale_rate", "fixture.correct"] }
+  ]
+}

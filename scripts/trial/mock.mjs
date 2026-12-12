@@ -2,7 +2,7 @@
 // Usage: node mock.mjs <config.json>
 // config: { log: "path.jsonl", control_port: N, token: "run identity", instances: [{ name, port, chain_id, latency_ms, jitter,
 //           behind, stall, rate_429, refuse_methods, hang, hang_every, send_timeout, max_range, range_error,
-//           state_depth, false_error, read_error_share, seed }] }
+//           state_depth, false_error, read_error_share, omit_log, seed }] }
 // hang_every N holds every Nth client read the instance receives (a request carrying a kit tag)
 // and never answers it, so the caller waits out its own timeout.
 // state_depth N keeps state for the last N blocks only, like a pruned full node: a state read
@@ -11,6 +11,7 @@
 // JSON params contain `match`, although the instance could serve it; peers answer normally.
 // max_range caps the blocks one eth_getLogs call may span (to - from + 1). A wider range gets
 // range_error, a JSON-RPC error whose message may contain {cap}.
+// omit_log is a negative control: every eth_getLogs range answer leaves out its first log.
 // The log has one "call" line per request item when it arrives and one "outcome" line
 // (ok, error, 429 or hang) per item, both keyed by instance and call number.
 import http from "node:http";
@@ -39,6 +40,9 @@ const blockTxHash = (n) => "0x" + BigInt(n).toString(16).padStart(16, "0") + cry
 const blockTimestamp = (n) => Math.floor((START_MS + (n - BASE_BLOCK) * BLOCK_MS) / 1000);
 const ZERO32 = "0x" + "0".repeat(64);
 const ZERO20 = "0x" + "0".repeat(40);
+
+// Leaves out a log the chain holds, so a correct result check must report it missing.
+const omitKnownLog = (logs) => logs.slice(1);
 
 function mulberry32(a) {
   return () => {
@@ -90,7 +94,7 @@ function tagOf(method, params = []) {
 class Instance {
   constructor(cfg, logStream) {
     this.cfg = { chain_id: 137, latency_ms: 20, jitter: 0, behind: 0, rate_429: 0, refuse_methods: [], hang: false, hang_every: 0, send_timeout: false,
-      state_depth: 0, false_error: null,
+      state_depth: 0, false_error: null, omit_log: false,
       max_range: 0, range_error: { code: -32000, message: "query exceeds max block range {cap}" }, ...cfg };
     this.rand = mulberry32(cfg.seed ?? (cfg.port * 7919));
     this.log = logStream;
@@ -196,7 +200,7 @@ class Instance {
           logs.push({ address: f.address ?? ZERO20, topics: [ZERO32], data: word(n), blockNumber: hex(n), blockHash: blockHash(n),
             transactionHash: blockTxHash(n), transactionIndex: "0x0", logIndex: "0x0", removed: false });
         }
-        return ok(logs);
+        return ok(this.cfg.omit_log ? omitKnownLog(logs) : logs);
       }
       case "eth_getTransactionReceipt": {
         // Harness hashes encode the mined block in their first 16 hex digits.
