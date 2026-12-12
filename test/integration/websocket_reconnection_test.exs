@@ -64,9 +64,9 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
 
   defp cleanup_connection(endpoint) do
     # Clean up WebSocket connection
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}}) do
+    case GenServer.whereis(ws_name) do
       nil -> :ok
       pid when is_pid(pid) -> if Process.alive?(pid), do: GenServer.stop(pid, :normal)
     end
@@ -467,8 +467,8 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       end)
 
       # Trigger disconnect
-      ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
-      pid = GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}})
+      ws_name = Connection.via_socket(resolve_instance_id(endpoint))
+      pid = GenServer.whereis(ws_name)
       ws_state = :sys.get_state(pid)
       TestSupport.MockWSClient.disconnect(ws_state.connection, :connection_lost)
 

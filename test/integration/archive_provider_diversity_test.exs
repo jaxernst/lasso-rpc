@@ -4,7 +4,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
   @moduletag :integration
   alias Lasso.Testing.ChainHelper
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
+  alias Lasso.Providers.{Catalog, InstanceState, SocketSupervisor}
 
   alias Lasso.RPC.{
     Channel,
@@ -744,7 +744,7 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       if :ws in provider.transports do
         assert :ok =
                  Supervisor.terminate_child(
-                   SocketSupervisor.via_name(InstanceSupervisor.ws_socket(id)),
+                   SocketSupervisor.via_name(Catalog.ws_socket_id(id)),
                    :ws_connection
                  )
 

@@ -179,6 +179,15 @@ defmodule Lasso.Providers.Catalog do
   def physical_sockets(%{fleet: %Fleet{} = fleet}), do: Fleet.physical_sockets(fleet)
   def physical_sockets(_snapshot), do: %{}
 
+  @doc "Returns the physical socket ID a published instance attaches to, or nil."
+  @spec ws_socket_id(String.t()) :: String.t() | nil
+  def ws_socket_id(instance_id) do
+    case get_instance(instance_id) do
+      {:ok, %{ws_socket_id: socket_id}} -> socket_id
+      _ -> nil
+    end
+  end
+
   @doc false
   @spec get_ws_socket(String.t()) :: {:ok, map()} | {:error, :not_found}
   def get_ws_socket(socket_id) do

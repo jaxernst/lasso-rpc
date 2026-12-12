@@ -55,8 +55,8 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
       assert :ws in transports
       assert Catalog.lookup_instance_id(profile, chain, provider) == instance_id
 
-      assert [{mock_pid, _}] =
-               Elixir.Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance_id})
+      mock_pid =
+        GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance_id))
 
       assert [{{:ws_status, ^instance_id}, %{status: :connected}}] =
                :ets.lookup(:lasso_instance_state, {:ws_status, instance_id})

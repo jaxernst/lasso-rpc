@@ -49,7 +49,7 @@ defmodule Lasso.Fleet.Reconciler do
       starts
       |> Enum.sort()
       |> Enum.reduce_while({:ok, %{}, stops}, fn {key, config}, {:ok, started, stops} ->
-        case start(key, prepared_config(fleet, key, config)) do
+        case start(key, config) do
           {:ok, pid} ->
             {:cont, {:ok, Map.put(started, key, pid), stops}}
 
@@ -67,14 +67,6 @@ defmodule Lasso.Fleet.Reconciler do
   defp runtime_key({:instance_supervisor, id}), do: {:instance, id}
   defp runtime_key({:socket_supervisor, id}), do: {:ws_socket, id}
   defp runtime_key(_registered), do: nil
-
-  defp prepared_config(fleet, {:ws_socket, _id}, %{instances: [instance | _]} = socket) do
-    [profile | _] = Map.fetch!(fleet.rows, {:instance_refs, instance})
-    chain = fleet.profiles[profile][socket.chain_id]
-    Map.put(socket, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
-  end
-
-  defp prepared_config(_fleet, {:instance, _id}, instance), do: instance
 
   @spec prepare_chains(Lasso.Fleet.t()) ::
           {:ok, [profile_chain()]} | {:error, term()}
@@ -162,9 +154,11 @@ defmodule Lasso.Fleet.Reconciler do
     stop(stops)
   end
 
+  # Sockets stop first, so their final status writes precede clearing instance state.
   @spec stop(running()) :: :ok | {:error, term()}
   def stop(children) do
     children
+    |> Enum.sort_by(fn {{kind, _id}, _pid} -> kind != :ws_socket end)
     |> Enum.map(fn {key, _pid} -> stop_child(key) end)
     |> Enum.find(:ok, &match?({:error, _}, &1))
   end

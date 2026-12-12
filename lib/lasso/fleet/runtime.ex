@@ -30,7 +30,8 @@ defmodule Lasso.Fleet.Runtime do
   @pending_cleanup_table :lasso_runtime_provider_cleanup
 
   @type cleanup_key :: {String.t(), pos_integer(), String.t(), String.t()}
-  @type cleanup :: {cleanup_key(), non_neg_integer()}
+  @typedoc "A withdrawn attachment, its publication generation and the instance's socket."
+  @type cleanup :: {cleanup_key(), non_neg_integer(), String.t() | nil}
 
   @spec record_withdrawals(Catalog.snapshot() | nil, Lasso.Fleet.t()) :: [cleanup()]
   def record_withdrawals(previous, fleet) do
@@ -40,7 +41,8 @@ defmodule Lasso.Fleet.Runtime do
       for {{:provider_instance_id, profile, chain, provider} = key, instance} <-
             (previous_fleet && previous_fleet.rows) || %{},
           Map.get(fleet.rows, key) != instance do
-        {{profile, chain, provider, instance}, previous.generation}
+        socket = previous_fleet.rows[{:instance, instance}][:ws_socket_id]
+        {{profile, chain, provider, instance}, previous.generation, socket}
       end
 
     :ets.insert(@pending_cleanup_table, removals)
@@ -386,7 +388,7 @@ defmodule Lasso.Fleet.Runtime do
 
   @spec withdrawals(cleanup_key(), non_neg_integer(), non_neg_integer()) :: [cleanup()]
   def withdrawals(attachment, joined, released) do
-    for {_, generation} = record <- :ets.lookup(@pending_cleanup_table, attachment),
+    for {_, generation, _} = record <- :ets.lookup(@pending_cleanup_table, attachment),
         joined <= generation and generation < released,
         do: record
   end
@@ -394,7 +396,7 @@ defmodule Lasso.Fleet.Runtime do
   @spec close_attachments([cleanup()], integer()) :: {:ok | {:error, term()}, [cleanup()]}
   def close_attachments(records, deadline) do
     {results, closed} =
-      Enum.map_reduce(records, [], fn {{profile, chain, provider, instance}, generation} =
+      Enum.map_reduce(records, [], fn {{profile, chain, provider, instance}, generation, _} =
                                         record,
                                       closed ->
         result =
@@ -434,29 +436,31 @@ defmodule Lasso.Fleet.Runtime do
   end
 
   @spec retire_attachment(cleanup(), integer()) :: :ok | {:error, term()}
-  def retire_attachment({{profile, chain, provider, instance}, _} = record, deadline) do
+  def retire_attachment({{profile, chain, provider, instance}, _, socket} = record, deadline) do
     detach? = Catalog.lookup_instance_id(profile, chain, provider) != instance
 
     with :ok <- request_detachment(detach?, profile, chain, provider, instance, deadline),
          :ok <- SendDrain.await([record], deadline),
-         :ok <- await_subscriptions(instance, record, detach?) do
+         :ok <- await_subscriptions(socket, record, detach?) do
       :ets.delete_object(@pending_cleanup_table, record)
       :ok
     end
   end
 
-  defp await_subscriptions(instance, record, detach?) do
-    socket = GenServer.whereis(Connection.via_instance_name(instance))
+  defp await_subscriptions(nil, _record, _detach?), do: :ok
+
+  defp await_subscriptions(socket_id, record, detach?) do
+    socket = GenServer.whereis(Connection.via_socket(socket_id))
 
     try do
       GenServer.call(
-        InstanceSubscriptionManager.via(instance),
+        InstanceSubscriptionManager.via_socket(socket_id),
         {:await_retirement, record, detach?},
         :infinity
       )
     catch
       :exit, _ ->
-        # InstanceSupervisor shuts down the socket after losing its manager. Wait through
+        # SocketSupervisor shuts down the socket after losing its manager. Wait through
         # that shutdown before treating the lost manager's unsubscribe obligations as complete.
         if socket do
           monitor = Process.monitor(socket)
@@ -493,7 +497,7 @@ defmodule Lasso.Fleet.Runtime do
   @spec stop_withdrawn_chains(integer()) :: :ok | {:error, term()}
   def stop_withdrawn_chains(deadline) do
     protected =
-      MapSet.new(pending_cleanups(), fn {{profile, chain, _, _}, _} -> {profile, chain} end)
+      MapSet.new(pending_cleanups(), fn {{profile, chain, _, _}, _, _} -> {profile, chain} end)
 
     with {:ok, children} <-
            DynamicSupervisorCall.children(Lasso.ProfileChainSupervisor, remaining(deadline)) do

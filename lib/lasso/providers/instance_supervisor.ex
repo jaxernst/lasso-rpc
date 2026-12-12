@@ -7,8 +7,7 @@ defmodule Lasso.Providers.InstanceSupervisor do
   - Shared CircuitBreaker for `:ws` (if WS URL configured)
 
   An instance with a WS URL attaches to the physical socket named by its
-  `ws_socket_id`, run by `Lasso.Providers.SocketSupervisor`. The registry entry
-  carries that socket ID, so WebSocket calls addressed to the instance find it.
+  `ws_socket_id`, run by `Lasso.Providers.SocketSupervisor`.
   """
 
   use Supervisor
@@ -25,24 +24,8 @@ defmodule Lasso.Providers.InstanceSupervisor do
   end
 
   def start_link({id, instance}) do
-    name = {:via, Registry, {Lasso.Registry, {:instance_supervisor, id}, ws_socket_id(instance)}}
-    Supervisor.start_link(__MODULE__, {id, instance}, name: name)
+    Supervisor.start_link(__MODULE__, {id, instance}, name: via_name(id))
   end
-
-  @doc """
-  Resolves the physical socket an instance is attached to. An identifier with no
-  running instance resolves to itself, so a socket ID addresses its own socket.
-  """
-  @spec ws_socket(String.t()) :: String.t()
-  def ws_socket(id) do
-    case Registry.lookup(Lasso.Registry, {:instance_supervisor, id}) do
-      [{_pid, socket}] when is_binary(socket) -> socket
-      _ -> id
-    end
-  end
-
-  defp ws_socket_id(%{ws_socket_id: socket}) when is_binary(socket), do: socket
-  defp ws_socket_id(_instance), do: nil
 
   @impl true
   def init({instance_id, instance}) do

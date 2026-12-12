@@ -66,9 +66,9 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
   defp cleanup_connection(endpoint) do
     # Clean up WebSocket connection
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    stop_registered({:via, Registry, {Lasso.Registry, ws_key}})
+    stop_registered(ws_name)
 
     # Clean up circuit breaker
     cb_id = "#{resolve_instance_id(endpoint)}:ws"
@@ -109,7 +109,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       )
 
     instance = resolve_instance_id(endpoint)
-    manager = start_supervised!({InstanceSubscriptionManager, {chain, instance}})
+    manager = start_supervised!({InstanceSubscriptionManager, {chain, instance, [instance]}})
     {connection, endpoint} = start_connection_with_cb(endpoint)
     on_exit(fn -> cleanup_connection(endpoint) end)
     {:ok, _, _} = TelemetrySync.await_event(collector, timeout: 2_000)

@@ -184,9 +184,9 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
 
   defp cleanup_connection(endpoint) do
     # Clean up WebSocket connection
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}}) do
+    case GenServer.whereis(ws_name) do
       nil -> :ok
       pid when is_pid(pid) -> if Process.alive?(pid), do: GenServer.stop(pid, :normal)
     end

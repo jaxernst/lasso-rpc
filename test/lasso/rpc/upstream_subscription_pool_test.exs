@@ -20,7 +20,13 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Testing.ChainHelper
-  alias Lasso.Core.Streaming.{ClientSubscriptionRegistry, UpstreamSubscriptionPool}
+
+  alias Lasso.Core.Streaming.{
+    ClientSubscriptionRegistry,
+    InstanceSubscriptionManager,
+    UpstreamSubscriptionPool
+  }
+
   alias Lasso.Testing.MockWSProvider
 
   @default_profile "public"
@@ -184,10 +190,9 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       profile: profile,
       instance_id: instance_id
     } do
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :readiness_test}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :readiness_test}})
 
       assert TestHelper.eventually(fn ->
                Lasso.Core.Streaming.InstanceSubscriptionManager.acquire(
@@ -220,6 +225,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
         {:ws_connected, instance_id, "conn-ready-routed"}
       )
 
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.ws_conn_instance(socket(instance_id)),
+        {:ws_connected, socket(instance_id), "conn-ready-routed"}
+      )
+
       :ok = wait_for_ws_channel(profile, chain_id, provider)
       :ok = wait_until_key_active(chain_id, {:newHeads})
       assert {:ok, _subscription_id} = Task.await(subscribe_task)
@@ -244,12 +255,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
                )
 
       :ok = wait_until_key_active(chain_id, {:newHeads})
-      [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
       # Let the pool start replacement before the manager delivers its disconnect invalidation.
       :ok = :sys.suspend(manager_pid)
 
       try do
-        send(manager_pid, {:ws_disconnected, instance_id, %{reason: :recovery_test}})
+        send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :recovery_test}})
         set_ws_status(profile, chain_id, provider, :disconnected)
         :ets.delete(:transport_channel_cache, {profile, chain_id, provider, :ws})
 
@@ -285,6 +296,12 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
         Lasso.PubSub,
         Lasso.Topics.ws_conn_instance(instance_id),
         {:ws_connected, instance_id, "conn-recovered"}
+      )
+
+      Phoenix.PubSub.broadcast(
+        Lasso.PubSub,
+        Lasso.Topics.ws_conn_instance(socket(instance_id)),
+        {:ws_connected, socket(instance_id), "conn-recovered"}
       )
 
       :ok = wait_for_ws_channel(profile, chain_id, provider)
@@ -852,7 +869,7 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       {:ok, _sub} = UpstreamSubscriptionPool.subscribe_client(profile, chain_id, self(), key)
       :ok = wait_until_key_active(chain_id, key)
 
-      [{manager, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
       pool = GenServer.whereis(UpstreamSubscriptionPool.via(profile, chain_id))
       :ok = :sys.suspend(manager)
 
@@ -1008,4 +1025,6 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
       end
     end
   end
+
+  defp socket(instance_id), do: Lasso.Providers.Catalog.ws_socket_id(instance_id)
 end

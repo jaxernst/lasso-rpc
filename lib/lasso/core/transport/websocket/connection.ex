@@ -84,7 +84,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
+  alias Lasso.Providers.{Catalog, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
 
@@ -114,7 +114,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @spec start_link(Endpoint.t()) :: GenServer.on_start()
   def start_link(%Endpoint{} = endpoint) do
     socket_id = endpoint_instance_id(endpoint)
-    GenServer.start_link(__MODULE__, {endpoint, [socket_id]}, name: socket_name(socket_id))
+    GenServer.start_link(__MODULE__, {endpoint, [socket_id]}, name: via_socket(socket_id))
   end
 
   @doc """
@@ -132,7 +132,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: socket.chain_id
     }
 
-    GenServer.start_link(__MODULE__, {endpoint, socket.instances}, name: socket_name(socket_id))
+    GenServer.start_link(__MODULE__, {endpoint, socket.instances}, name: via_socket(socket_id))
   end
 
   @doc """
@@ -332,7 +332,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   @spec socket_request(String.t(), String.t(), String.t(), list(), non_neg_integer()) ::
           {:ok, Response.Success.t()} | {:error, JError.t()}
   def socket_request(socket_id, instance_id, method, params, timeout_ms),
-    do: call_request(socket_name(socket_id), instance_id, method, params, timeout_ms, nil)
+    do: call_request(via_socket(socket_id), instance_id, method, params, timeout_ms, nil)
 
   defp call_request(name, instance_id, method, params, timeout_ms, request_id) do
     GenServer.call(
@@ -402,37 +402,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:noreply, state}
 
       false ->
-        maybe_connect_with_rate_limit_check(state)
+        do_connect(state)
     end
   end
 
   @default_rate_limit_delay_ms 60_000
   @min_rate_limit_delay_ms 30_000
   @max_rate_limit_delay_ms 300_000
-
-  defp maybe_connect_with_rate_limit_check(state) do
-    case Enum.find_value(state.attached, &http_rate_limit/1) do
-      remaining when is_integer(remaining) ->
-        delay = clamp_rate_limit_delay(remaining)
-
-        Logger.info(
-          "HTTP rate-limited for #{state.endpoint.id}, delaying WS reconnect by #{delay}ms"
-        )
-
-        state = schedule_reconnect_rate_limited(state, delay)
-        {:noreply, state}
-
-      nil ->
-        do_connect(state)
-    end
-  end
-
-  defp http_rate_limit(instance_id) do
-    case InstanceState.read_rate_limit(instance_id, :http) do
-      %{rate_limited: true, remaining_ms: remaining} -> remaining
-      _ -> nil
-    end
-  end
 
   defp do_connect(%{connection: connection} = state) when is_pid(connection),
     do: {:noreply, state}
@@ -2891,13 +2867,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp maybe_put_reconnect_reason(metadata, _reason), do: metadata
 
   @doc """
-  Names the physical WebSocket that serves an instance. A socket ID names its own socket.
+  Names the physical WebSocket an instance attaches to. An instance outside the published
+  fleet, such as one whose connection `start_link/1` started, names its own socket.
   """
   @spec via_instance_name(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_instance_name(instance_id) when is_binary(instance_id),
-    do: socket_name(InstanceSupervisor.ws_socket(instance_id))
+    do: via_socket(Catalog.ws_socket_id(instance_id) || instance_id)
 
-  defp socket_name(socket_id),
+  @doc false
+  @spec via_socket(String.t()) :: {:via, Registry, {Lasso.Registry, term()}}
+  def via_socket(socket_id),
     do: {:via, Registry, {Lasso.Registry, {:ws_conn_instance, socket_id}}}
 
   defp lead_instance(state), do: List.first(state.attached, state.socket_id)
@@ -2970,7 +2949,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     case Map.get(state.subscription_delivery, sub_id) do
       :live ->
         case Ingress.send(
-               InstanceSubscriptionManager.via(state.socket_id),
+               InstanceSubscriptionManager.via_socket(state.socket_id),
                {:subscription_event, state.socket_id, sub_id, payload, received_at}
              ) do
           :ok -> state
@@ -2995,7 +2974,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp send_subscription_loss(state, upstream_id) do
     GenServer.cast(
-      InstanceSubscriptionManager.via(state.socket_id),
+      InstanceSubscriptionManager.via_socket(state.socket_id),
       {:subscription_ingress_refused, state.connection_id, upstream_id}
     )
   end

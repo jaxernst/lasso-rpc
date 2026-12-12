@@ -1813,7 +1813,8 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPool do
         is_pid(pid),
         do: Process.exit(pid, :kill)
 
-    for instance <- InstanceSubscriptionRegistry.registered_instances(entry.subscription_key) do
+    for {instance, key} <- Registry.keys(InstanceSubscriptionRegistry, self()),
+        key == entry.subscription_key do
       release_upstream(state, slot, :all, instance)
     end
   end

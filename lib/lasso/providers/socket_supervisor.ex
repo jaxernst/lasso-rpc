@@ -35,15 +35,11 @@ defmodule Lasso.Providers.SocketSupervisor do
     Supervisor.init(children, strategy: :rest_for_one)
   end
 
-  # A restart after the socket is published uses the active policy, including retained edits.
   @doc false
   @spec start_subscription_manager(String.t(), map()) :: GenServer.on_start()
   def start_subscription_manager(socket_id, socket) do
-    timeout = Map.get(socket, :prepared_new_heads_timeout_ms)
-
-    if timeout && Catalog.get_ws_socket(socket_id) == {:error, :not_found},
-      do: InstanceSubscriptionManager.start_link({socket.chain_id, socket_id, timeout}),
-      else: InstanceSubscriptionManager.start_link({socket.chain_id, socket_id})
+    attached = attached(socket_id, socket.instances)
+    InstanceSubscriptionManager.start_link({socket.chain_id, socket_id, attached})
   end
 
   @doc """

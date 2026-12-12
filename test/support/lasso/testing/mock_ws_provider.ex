@@ -73,13 +73,14 @@ defmodule Lasso.Testing.MockWSProvider do
     }
 
     instance_id = Lasso.Providers.InstanceId.derive(chain_id, provider_config)
+    socket_id = Lasso.Providers.InstanceId.socket_id(chain_id, provider_config)
 
     with :ok <- ChainHelper.ensure_chain_exists(chain_id, profile: profile),
          {:ok, mock_pid} <-
            GenServer.start_link(
              __MODULE__,
-             {chain_id, spec, instance_id},
-             name: {:via, Registry, {Lasso.Registry, ws_instance_key(instance_id)}}
+             {chain_id, spec, instance_id, socket_id},
+             name: Lasso.RPC.Transport.WebSocket.Connection.via_socket(socket_id)
            ) do
       Enum.each([:http, :ws], fn transport ->
         Snapshot.put(%Snapshot{
@@ -111,8 +112,8 @@ defmodule Lasso.Testing.MockWSProvider do
 
       case Lasso.Config.ConfigStore.register_provider_runtime(profile, chain_id, provider_config) do
         :ok ->
-          start_instance_subscription_manager(chain_id, instance_id)
-          announce_mock_connection(profile, chain_id, provider_id, instance_id)
+          start_instance_subscription_manager(chain_id, socket_id, instance_id)
+          announce_mock_connection(profile, chain_id, provider_id, instance_id, socket_id)
           setup_cleanup(profile, chain_id, provider_id)
           {:ok, provider_id}
 
@@ -127,7 +128,7 @@ defmodule Lasso.Testing.MockWSProvider do
     end
   end
 
-  defp announce_mock_connection(profile, chain_id, provider_id, instance_id) do
+  defp announce_mock_connection(profile, chain_id, provider_id, instance_id, socket_id) do
     connection_id = "conn_mock_" <> (:crypto.strong_rand_bytes(8) |> Base.encode16(case: :lower))
 
     Lasso.Core.Streaming.InstanceEventBus.broadcast(
@@ -135,10 +136,12 @@ defmodule Lasso.Testing.MockWSProvider do
       {:ws_connected, provider_id, connection_id}
     )
 
-    Lasso.Core.Streaming.InstanceEventBus.broadcast(
-      Lasso.Topics.ws_conn_instance(instance_id),
-      {:ws_connected, instance_id, connection_id}
-    )
+    for id <- [instance_id, socket_id] do
+      Lasso.Core.Streaming.InstanceEventBus.broadcast(
+        Lasso.Topics.ws_conn_instance(id),
+        {:ws_connected, id, connection_id}
+      )
+    end
   end
 
   @doc """
@@ -146,12 +149,9 @@ defmodule Lasso.Testing.MockWSProvider do
   Used internally by WSConnection.
   """
   def send_message(profile \\ @test_profile, chain_id, provider_id, message) do
-    case Registry.lookup(
-           Lasso.Registry,
-           ws_instance_key(instance_id_for(profile, chain_id, provider_id))
-         ) do
-      [{pid, _}] -> GenServer.cast(pid, {:send_message, message})
-      [] -> {:error, :not_found}
+    case mock_pid(profile, chain_id, provider_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.cast(pid, {:send_message, message})
     end
   end
 
@@ -161,12 +161,9 @@ defmodule Lasso.Testing.MockWSProvider do
   def send_block(chain_id, provider_id, block_header, opts \\ []) when is_map(block_header) do
     profile = Keyword.get(opts, :profile, @test_profile)
 
-    case Registry.lookup(
-           Lasso.Registry,
-           ws_instance_key(instance_id_for(profile, chain_id, provider_id))
-         ) do
-      [{pid, _}] -> GenServer.cast(pid, {:broadcast_block, chain_id, block_header})
-      [] -> {:error, :not_found}
+    case mock_pid(profile, chain_id, provider_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.cast(pid, {:broadcast_block, chain_id, block_header})
     end
   end
 
@@ -263,12 +260,9 @@ defmodule Lasso.Testing.MockWSProvider do
   def send_log(chain_id, provider_id, log, opts \\ []) when is_map(log) do
     profile = Keyword.get(opts, :profile, @test_profile)
 
-    case Registry.lookup(
-           Lasso.Registry,
-           ws_instance_key(instance_id_for(profile, chain_id, provider_id))
-         ) do
-      [{pid, _}] -> GenServer.cast(pid, {:broadcast_log, chain_id, log})
-      [] -> {:error, :not_found}
+    case mock_pid(profile, chain_id, provider_id) do
+      nil -> {:error, :not_found}
+      pid -> GenServer.cast(pid, {:broadcast_log, chain_id, log})
     end
   end
 
@@ -279,38 +273,22 @@ defmodule Lasso.Testing.MockWSProvider do
     profile = Keyword.get(opts, :profile, @test_profile)
     instance_id = instance_id_for(profile, chain_id, provider_id)
 
+    pids =
+      for name <- [
+            Lasso.Core.Streaming.InstanceSubscriptionManager.via(instance_id),
+            Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance_id)
+          ],
+          pid = GenServer.whereis(name),
+          do: pid
+
     Lasso.Config.ConfigStore.unregister_provider_runtime(profile, chain_id, provider_id)
 
-    # Stop the InstanceSubscriptionManager if running
-    case Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id}) do
-      [{pid, _}] ->
-        if Process.alive?(pid),
-          do:
-            (try do
-               GenServer.stop(pid)
-             catch
-               _, _ -> :ok
-             end)
-
-      [] ->
-        :ok
-    end
-
-    # Stop the mock WS GenServer
-    case Registry.lookup(Lasso.Registry, ws_instance_key(instance_id)) do
-      [{pid, _}] ->
-        if Process.alive?(pid) do
-          try do
-            GenServer.stop(pid)
-          catch
-            _, _ -> :ok
-          end
-        else
-          :ok
-        end
-
-      [] ->
-        :ok
+    for pid <- pids do
+      try do
+        GenServer.stop(pid)
+      catch
+        _, _ -> :ok
+      end
     end
 
     :ok
@@ -319,10 +297,11 @@ defmodule Lasso.Testing.MockWSProvider do
   # GenServer callbacks
 
   @impl true
-  def init({chain, spec, instance_id}) do
-    # The mock owns this instance's runtime, including its breaker snapshots.
-    # Recovery must find that owner instead of starting production breakers.
+  def init({chain, spec, instance_id, socket_id}) do
+    # The mock owns this instance's runtime, including its breaker snapshots and socket.
+    # Recovery must find that owner instead of starting production breakers or sockets.
     {:ok, _} = Registry.register(Lasso.Registry, {:instance_supervisor, instance_id}, nil)
+    {:ok, _} = Registry.register(Lasso.Registry, {:socket_supervisor, socket_id}, nil)
 
     state = %{
       chain: chain,
@@ -586,13 +565,12 @@ defmodule Lasso.Testing.MockWSProvider do
 
   defp send_subscription_event(profile, chain, provider_id, subscription_id, payload) do
     received_at = System.monotonic_time(:millisecond)
-    instance_id = instance_id_for(profile, chain, provider_id)
+    socket_id = Lasso.Providers.Catalog.ws_socket_id(instance_id_for(profile, chain, provider_id))
 
-    # Broadcast instance-scoped subscription event
     Phoenix.PubSub.broadcast(
       Lasso.PubSub,
-      "ws:subs:instance:#{instance_id}",
-      {:subscription_event, instance_id, subscription_id, payload, received_at}
+      Lasso.Topics.ws_subs_instance(socket_id),
+      {:subscription_event, socket_id, subscription_id, payload, received_at}
     )
   end
 
@@ -624,30 +602,29 @@ defmodule Lasso.Testing.MockWSProvider do
     end)
   end
 
-  defp start_instance_subscription_manager(chain_id, instance_id) do
-    case Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id}) do
-      [{_pid, _}] ->
+  defp start_instance_subscription_manager(chain_id, socket_id, instance_id) do
+    case Lasso.Core.Streaming.InstanceSubscriptionManager.start_link(
+           {chain_id, socket_id, [instance_id]}
+         ) do
+      {:ok, _pid} ->
         :ok
 
-      [] ->
-        case Lasso.Core.Streaming.InstanceSubscriptionManager.start_link({chain_id, instance_id}) do
-          {:ok, _pid} ->
-            :ok
+      {:error, {:already_started, _pid}} ->
+        :ok
 
-          {:error, {:already_started, _pid}} ->
-            :ok
+      {:error, reason} ->
+        Logger.warning(
+          "Failed to start InstanceSubscriptionManager for #{socket_id}: #{inspect(reason)}"
+        )
 
-          {:error, reason} ->
-            Logger.warning(
-              "Failed to start InstanceSubscriptionManager for #{instance_id}: #{inspect(reason)}"
-            )
-
-            :ok
-        end
+        :ok
     end
   end
 
-  defp ws_instance_key(instance_id), do: {:ws_conn_instance, instance_id}
+  defp mock_pid(profile, chain_id, provider_id) do
+    instance_id = instance_id_for(profile, chain_id, provider_id)
+    GenServer.whereis(Lasso.RPC.Transport.WebSocket.Connection.via_instance_name(instance_id))
+  end
 
   defp instance_id_for(profile, chain_id, provider_id) do
     Lasso.Providers.Catalog.lookup_instance_id(profile, chain_id, provider_id) ||

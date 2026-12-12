@@ -6,7 +6,7 @@ defmodule Lasso.SharedWebSocketTest do
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
   alias Lasso.Fleet.Source
-  alias Lasso.Providers.{Catalog, InstanceSupervisor}
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.Test.Eventually
@@ -34,6 +34,19 @@ defmodule Lasso.SharedWebSocketTest do
 
       :ok
     end
+  end
+
+  defmodule HostAdmission do
+    @behaviour LassoWeb.RPC.Admission
+
+    @impl true
+    def admit({:connect, %{params: %{"profile" => slug}}}),
+      do: {:ok, %{profile: slug, strategy: :priority}, :host}
+
+    def admit({:message, _methods, _count, scope}),
+      do: {:ok, %{profile: "socket-host", strategy: :priority}, scope}
+
+    def admit({:delivery, _profile, _scope}), do: :ok
   end
 
   setup do
@@ -85,12 +98,12 @@ defmodule Lasso.SharedWebSocketTest do
     assert one_id != two_id
     assert Catalog.lookup_instance_id(other.profile_id, @chain, "node") == one_id
 
-    shared = InstanceSupervisor.ws_socket(one_id)
-    assert InstanceSupervisor.ws_socket(two_id) == shared
+    shared = Catalog.ws_socket_id(one_id)
+    assert Catalog.ws_socket_id(two_id) == shared
     sockets = Catalog.physical_sockets()
     assert sockets[shared] == Enum.sort([one_id, two_id])
-    assert sockets[InstanceSupervisor.ws_socket(other_url_id)] == [other_url_id]
-    assert sockets[InstanceSupervisor.ws_socket(other_key_id)] == [other_key_id]
+    assert sockets[Catalog.ws_socket_id(other_url_id)] == [other_url_id]
+    assert sockets[Catalog.ws_socket_id(other_key_id)] == [other_key_id]
     assert map_size(sockets) == 3
 
     for id <- [one_id, two_id, other_url_id, other_key_id], do: await_connected(id)
@@ -156,8 +169,8 @@ defmodule Lasso.SharedWebSocketTest do
     system_id = Catalog.lookup_instance_id(system.profile_id, @chain, "node")
     host_id = Catalog.lookup_instance_id(host.profile_id, @chain, "node")
     assert system_id != host_id
-    socket = InstanceSupervisor.ws_socket(host_id)
-    assert InstanceSupervisor.ws_socket(system_id) == socket
+    socket = Catalog.ws_socket_id(host_id)
+    assert Catalog.ws_socket_id(system_id) == socket
     assert Catalog.physical_sockets() == %{socket => Enum.sort([system_id, host_id])}
 
     await_connected(system_id)
@@ -194,19 +207,163 @@ defmodule Lasso.SharedWebSocketTest do
                     %{target: {:instance, ^system_id, :ws}, socket: ^socket}},
                    5_000
 
+    Application.put_env(:lasso, :admission, HostAdmission)
+    on_exit(fn -> Application.delete_env(:lasso, :admission) end)
+    host_wire = subscribe!(host.slug)
+    refute_receive {:fleet, _, %{request: %{"method" => "eth_subscribe"}}}, 300
+
     Fleet.notify(upstream, header(20))
     assert_head!(wire, 20)
+    assert_head!(host_wire, 20)
 
     assert :ok = Source.push({source, 2, [system]})
     assert Catalog.physical_sockets() == %{socket => [system_id]}
     Fleet.notify(upstream, header(21))
     assert_head!(wire, 21)
+    refute_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 200
     refute_receive {:capacity, :release, :connection, _}, 200
 
+    Rpc.close!(host_wire)
     Rpc.close!(wire)
     assert :ok = Source.push({source, 3, []})
     assert_receive {:capacity, :release, :connection, _}, 5_000
     refute_receive {:capacity, :release, :connection, _}, 300
+  end
+
+  test "withdrawal is acknowledged only after its upstream unsubscribe, then re-adds",
+       %{source: source} do
+    [a, b] = fixtures(["withdraw-a", "withdraw-b"])
+    stays = profile("withdraw-stays", :system, [provider("node", a.url, a)])
+    leaves = profile("withdraw-leaves", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+
+    leaves_id = Catalog.lookup_instance_id(leaves.profile_id, @chain, "node")
+    await_connected(leaves_id)
+    wire = subscribe!(leaves.slug)
+    upstream = await_subscribe(a)
+    Fleet.notify(upstream, header(30))
+    assert_head!(wire, 30)
+
+    Fleet.script(a, "eth_unsubscribe", [], {:hold, :unsubscribe})
+    withdrawal = Task.async(fn -> Source.push({source, 2, [stays]}) end)
+
+    assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
+    assert Task.yield(withdrawal, 500) == nil
+
+    Fleet.release(a, :unsubscribe, {:answer, true})
+    assert :ok = Task.await(withdrawal, 10_000)
+
+    Fleet.script(a, "eth_unsubscribe", [], {:answer, true})
+    assert :ok = Source.push({source, 3, [stays, leaves]})
+    assert Catalog.lookup_instance_id(leaves.profile_id, @chain, "node") == leaves_id
+    await_connected(leaves_id)
+
+    readded = subscribe!(leaves.slug)
+    upstream = await_subscribe(a)
+    Fleet.notify(upstream, header(31))
+    assert_head!(readded, 31)
+
+    Rpc.close!(readded)
+    assert :ok = Source.push({source, 4, []})
+  end
+
+  test "a retained staleness policy edit reaches the shared socket", %{source: source} do
+    [a] = fixtures(["policy-a"])
+    node = provider("node", a.url, a)
+    assert :ok = Source.push({source, 1, [profile("policy", :system, [node])]})
+
+    id = Catalog.lookup_instance_id("policy", @chain, "node")
+    socket = Catalog.ws_socket_id(id)
+    await_connected(id)
+    connected_sockets(a)
+
+    wire = subscribe!("policy")
+    upstream = await_subscribe(a)
+    Fleet.notify(upstream, header(40))
+    assert_head!(wire, 40)
+
+    stale = Settle.listen([:lasso, :upstream_subscriptions, :staleness_detected])
+    edited = profile("policy", :system, [node], new_heads_timeout_ms: 300)
+    assert :ok = Source.push({source, 2, [edited]})
+    assert Catalog.lookup_instance_id("policy", @chain, "node") == id
+    assert connected_sockets(a) == 0
+
+    {_, %{stale_duration_ms: waited}, _} = Settle.event(stale, &(&1.socket_id == socket))
+    assert waited < 5_000
+    assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
+
+    Rpc.close!(wire)
+    assert :ok = Source.push({source, 3, []})
+  end
+
+  test "HTTP-only and isolated providers keep their own transports", %{source: source} do
+    [a, b] = fixtures(["own-a", "own-b"])
+
+    shared = profile("own-shared", :system, [provider("node", a.url, a)])
+
+    isolated =
+      profile("own-isolated", :system, [provider("node", a.url, a, sharing_mode: :isolated)])
+
+    plain = profile("own-plain", :system, [provider("plain", b.url, nil)])
+    assert :ok = Source.push({source, 1, [shared, isolated, plain]})
+
+    shared_id = Catalog.lookup_instance_id(shared.profile_id, @chain, "node")
+    isolated_id = Catalog.lookup_instance_id(isolated.profile_id, @chain, "node")
+    plain_id = Catalog.lookup_instance_id(plain.profile_id, @chain, "plain")
+    assert isolated_id != shared_id
+    assert Catalog.ws_socket_id(plain_id) == nil
+
+    assert Catalog.physical_sockets() == %{
+             Catalog.ws_socket_id(shared_id) => [shared_id],
+             Catalog.ws_socket_id(isolated_id) => [isolated_id]
+           }
+
+    for id <- [shared_id, isolated_id], do: await_connected(id)
+    assert map_size(connection_leases(2)) == 2
+    assert connected_sockets(a) == 2
+
+    assert %{status: 200, body: %{"result" => "0x3e8"}} = http(plain.slug, "eth_blockNumber")
+    assert Enum.any?(Fleet.drain(b), &(&1.transport == :http))
+    assert GenServer.whereis(Connection.via_instance_name(plain_id)) == nil
+
+    assert :ok = Source.push({source, 2, []})
+  end
+
+  test "without a capacity adapter a shared socket answers and forwards unchanged",
+       %{source: source} do
+    Application.delete_env(:lasso, :provider_capacity)
+    [a, b] = fixtures(["bare-a", "bare-b"])
+    Fleet.script(a, "eth_blockNumber", [], {:answer, "0x2a"})
+
+    one = profile("bare-one", :system, [provider("node", a.url, a)])
+    two = profile("bare-two", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [one, two]})
+
+    ids = for p <- [one, two], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+    assert [socket] = Enum.uniq(Enum.map(ids, &Catalog.ws_socket_id/1))
+    for id <- ids, do: await_connected(id)
+    assert connected_sockets(a) == 1
+
+    assert %{id: id, status: 200, body: body} = http(one.slug, "eth_blockNumber")
+    assert body == %{"jsonrpc" => "2.0", "id" => id, "result" => "0x2a"}
+
+    wire_one = subscribe!(one.slug)
+    upstream = await_subscribe(a)
+    assert upstream.request["params"] == ["newHeads"]
+    wire_two = subscribe!(two.slug)
+
+    Fleet.notify(upstream, header(50))
+
+    for wire <- [wire_one, wire_two] do
+      assert %{"params" => %{"result" => result}} = frame!(wire)
+      assert result == header(50)
+    end
+
+    refute_receive {:capacity, _, _, _, _}, 100
+    assert Catalog.physical_sockets() == %{socket => Enum.sort(ids)}
+
+    Enum.each([wire_one, wire_two], &Rpc.close!/1)
+    assert :ok = Source.push({source, 2, []})
   end
 
   test "failover of a shared socket moves every attached profile's subscriptions",
@@ -291,7 +448,7 @@ defmodule Lasso.SharedWebSocketTest do
     fleets
   end
 
-  defp profile(slug, scope, providers) do
+  defp profile(slug, scope, providers, websocket \\ []) do
     %{
       profile_id: slug,
       slug: slug,
@@ -303,7 +460,7 @@ defmodule Lasso.SharedWebSocketTest do
           name: "anvil",
           providers: providers,
           monitoring: %ChainConfig.Monitoring{},
-          websocket: %ChainConfig.Websocket{}
+          websocket: struct!(ChainConfig.Websocket, websocket)
         }
       }
     }
@@ -317,10 +474,10 @@ defmodule Lasso.SharedWebSocketTest do
           id: id,
           name: id,
           url: url,
-          ws_url: ws_fleet.ws_url,
+          ws_url: ws_fleet && ws_fleet.ws_url,
           priority: 1,
           background_observations: false,
-          subscribe_new_heads: true
+          subscribe_new_heads: ws_fleet != nil
         ],
         opts
       )

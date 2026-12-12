@@ -51,9 +51,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
   end
 
   defp cleanup_ws_connection(endpoint) do
-    ws_key = {:ws_conn_instance, resolve_instance_id(endpoint)}
+    ws_name = Connection.via_socket(resolve_instance_id(endpoint))
 
-    case GenServer.whereis({:via, Registry, {Lasso.Registry, ws_key}}) do
+    case GenServer.whereis(ws_name) do
       nil -> :ok
       pid -> catch_exit(GenServer.stop(pid, :normal))
     end
@@ -82,7 +82,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
       instance_id = resolve_instance_id(endpoint)
 
       assert GenServer.whereis(Connection.via_instance_name(instance_id)) == pid
-      assert Registry.lookup(Lasso.Registry, {:ws_conn_instance, instance_id}) != []
 
       assert Registry.lookup(
                Lasso.Registry,

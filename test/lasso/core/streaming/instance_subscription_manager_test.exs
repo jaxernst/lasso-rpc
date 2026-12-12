@@ -62,8 +62,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
     Phoenix.PubSub.broadcast(
       Lasso.PubSub,
-      "ws:conn:instance:#{instance_id}",
-      {:ws_connected, instance_id, connection_id}
+      "ws:conn:instance:#{socket(instance_id)}",
+      {:ws_connected, socket(instance_id), connection_id}
     )
 
     Lasso.Test.Eventually.assert_eventually(
@@ -260,10 +260,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       status_before = InstanceSubscriptionManager.get_status(instance_id)
       assert map_size(status_before.active_subscriptions) >= 2
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test_disconnect}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :test_disconnect}})
       Process.sleep(100)
 
       status_after = InstanceSubscriptionManager.get_status(instance_id)
@@ -368,10 +367,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     } do
       key = {:newHeads}
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test_reset}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :test_reset}})
       Process.sleep(50)
 
       conn_id_1 = establish_connection(instance_id)
@@ -397,9 +395,12 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
     test "returns error when connection state is unknown" do
       fake_instance_id = "unknown_instance_#{System.unique_integer([:positive])}"
-      {:ok, pid} = InstanceSubscriptionManager.start_link({1, fake_instance_id})
+      {:ok, pid} = InstanceSubscriptionManager.start_link({1, fake_instance_id, []})
+      member = {self(), {:newHeads}, nil}
 
-      result = InstanceSubscriptionManager.acquire(fake_instance_id, {:newHeads})
+      result =
+        GenServer.call(pid, {:acquire, fake_instance_id, {:newHeads}, member, 0, 1_000})
+
       assert result == {:error, :connection_unknown}
 
       GenServer.stop(pid)
@@ -410,10 +411,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
       {:ok, _status} = InstanceSubscriptionManager.acquire(instance_id, key)
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :test}})
       Process.sleep(50)
 
       result = InstanceSubscriptionManager.acquire(instance_id, key)
@@ -423,10 +423,9 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
     test "connection state tracks connection_id correctly through lifecycle", %{
       instance_id: instance_id
     } do
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test_reset}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :test_reset}})
       Process.sleep(50)
 
       conn_id_1 = establish_connection(instance_id)
@@ -435,7 +434,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       assert status.connection_state.connection_id == conn_id_1
       assert status.connection_state.status == :connected
 
-      send(manager_pid, {:ws_disconnected, instance_id, %{reason: :test}})
+      send(manager_pid, {:ws_disconnected, socket(instance_id), %{reason: :test}})
       Process.sleep(50)
 
       status = InstanceSubscriptionManager.get_status(instance_id)
@@ -457,12 +456,12 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       InstanceSubscriptionRegistry.register_consumer(instance_id, key)
       assert {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
-      [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
       before = :sys.get_state(manager_pid).active_subscriptions[key]
 
       send(
         manager_pid,
-        {:subscription_event, instance_id, before.upstream_id, %{"number" => "invalid"},
+        {:subscription_event, socket(instance_id), before.upstream_id, %{"number" => "invalid"},
          System.monotonic_time(:millisecond)}
       )
 
@@ -478,10 +477,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       key = {:newHeads}
       assert {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
 
-      [{manager_pid, _}] = Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
       before = :sys.get_state(manager_pid)
       old_ref = before.active_subscriptions[key].staleness_timer_ref
-      send(manager_pid, :instance_config_updated)
+      send(manager_pid, :fleet_published)
       after_update = :sys.get_state(manager_pid)
 
       assert after_update.active_subscriptions[key].staleness_timer_ref != old_ref
@@ -500,8 +499,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
       Phoenix.PubSub.broadcast(
         Lasso.PubSub,
-        "ws:subs:instance:#{instance_id}",
-        {:subscription_event, instance_id, upstream_id, %{"number" => "0x1"},
+        "ws:subs:instance:#{socket(instance_id)}",
+        {:subscription_event, socket(instance_id), upstream_id, %{"number" => "0x1"},
          System.monotonic_time(:millisecond)}
       )
 
@@ -525,8 +524,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       for i <- 1..5 do
         Phoenix.PubSub.broadcast(
           Lasso.PubSub,
-          "ws:subs:instance:#{instance_id}",
-          {:subscription_event, instance_id, upstream_id, %{"number" => "0x#{i}"},
+          "ws:subs:instance:#{socket(instance_id)}",
+          {:subscription_event, socket(instance_id), upstream_id, %{"number" => "0x#{i}"},
            System.monotonic_time(:millisecond)}
         )
 
@@ -546,8 +545,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
       state = :sys.get_state(manager_pid)
       %{staleness_timer_ref: timer_ref} = state.active_subscriptions[key]
@@ -584,8 +582,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       status = InstanceSubscriptionManager.get_status(instance_id)
       assert status.active_subscriptions[key] != nil
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
       send(manager_pid, {:staleness_check, key, make_ref()})
       Process.sleep(50)
@@ -605,8 +602,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       {:ok, _} = InstanceSubscriptionManager.acquire(instance_id, key)
       Process.sleep(50)
 
-      [{manager_pid, _}] =
-        Registry.lookup(Lasso.Registry, {:instance_sub_manager, instance_id})
+      manager_pid = GenServer.whereis(InstanceSubscriptionManager.via(instance_id))
 
       state = :sys.get_state(manager_pid)
       old_timer_ref = state.active_subscriptions[key].staleness_timer_ref
@@ -614,8 +610,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
 
       Phoenix.PubSub.broadcast(
         Lasso.PubSub,
-        "ws:subs:instance:#{instance_id}",
-        {:subscription_event, instance_id, upstream_id, %{"number" => "0x1"},
+        "ws:subs:instance:#{socket(instance_id)}",
+        {:subscription_event, socket(instance_id), upstream_id, %{"number" => "0x1"},
          System.monotonic_time(:millisecond)}
       )
 
@@ -632,4 +628,6 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManagerTest do
       assert status.active_subscriptions[key] != nil
     end
   end
+
+  defp socket(instance_id), do: Lasso.Providers.Catalog.ws_socket_id(instance_id)
 end

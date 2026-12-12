@@ -39,7 +39,7 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       assert {:circuit, :http} in child_ids
       refute {:circuit, :ws} in child_ids
 
-      assert InstanceSupervisor.ws_socket(instance_id) == instance_id
+      assert Catalog.ws_socket_id(instance_id) == nil
     end
   end
 
@@ -68,7 +68,7 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
       child_ids = Enum.map(Supervisor.which_children(pid), fn {id, _, _, _} -> id end)
       assert child_ids == [{:circuit, :ws}, {:circuit, :http}]
 
-      socket = InstanceSupervisor.ws_socket(instance_id)
+      socket = Catalog.ws_socket_id(instance_id)
       assert socket != instance_id
       socket_pid = GenServer.whereis(SocketSupervisor.via_name(socket))
 

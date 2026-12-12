@@ -290,9 +290,9 @@ so publication depends on local worker startup.
 
 **WSConnection** (`Lasso.RPC.Transport.WebSocket.Connection`)
 
-- GenServer managing persistent WebSocket connection
-- Started under InstanceSupervisor with the instance configuration supplied by the fleet
-- Shared across all profiles using the same upstream
+- GenServer managing one physical upstream WebSocket
+- Started under SocketSupervisor with the socket configuration supplied by the fleet
+- Shared across all profiles and instances attached to the same socket
 
 **BlockSync.Supervisor** (`Lasso.BlockSync.Supervisor`)
 
