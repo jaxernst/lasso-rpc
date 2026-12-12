@@ -101,6 +101,11 @@ function sendStats(sends, byTag, switchMs) {
   return out;
 }
 
+// The first line of a run's error, without the executable or file a Node error names. The full
+// diagnostic stays in the run's meta.json.
+const errorSummary = (error) => String(error).split("\n")[0]
+  .replace(/\bspawn .+? (E[A-Z0-9]+)\b/, "spawn <executable> $1").replace(/'[^']*'/g, "'<file>'").slice(0, 200);
+
 function analyzeCandidate(dir) {
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
   const all = (readJsonl(path.join(dir, "client.jsonl")) ?? []).sort((a, b) => a.seq - b.seq);
@@ -115,7 +120,7 @@ function analyzeCandidate(dir) {
   const out = { candidate: meta.candidate, kind, evidence: { client_log: clientLog, upstream_log: meta.real ? "real endpoints" : logged ? "present" : "absent" },
     meta: { start_to_healthy_ms: meta.start_to_healthy_ms ?? null, resources_during_run: meta.resources_during_run ?? null,
       load_avg_start: meta.load_avg_start ?? null, load_avg_end: meta.load_avg_end ?? null, switch_since_ready_ms: meta.switch_since_ready_ms ?? null,
-      error: meta.error ? String(meta.error).split("\n")[0].slice(0, 200) : null } };
+      error: meta.error ? errorSummary(meta.error) : null } };
 
   if (kind === "idle") {
     if (meta.error || !meta.idle_start || !logged) return out;
@@ -138,11 +143,20 @@ function analyzeCandidate(dir) {
 
   const byTag = new Map();
   for (const u of up) if (u.tag) { if (!byTag.has(u.tag)) byTag.set(u.tag, []); byTag.get(u.tag).push(u); }
+  // Routing metrics read the upstream trace of tagged requests, so it must account for them: a
+  // tagged request that got a JSON-RPC result reached an upstream, and every call made for a tagged
+  // request has a known outcome. Otherwise those metrics are unknown. Observed counts need only the log.
+  const untraced = all.filter((r) => r.tag && r.rpc_ok && !byTag.has(r.tag)).length;
+  const unsettled = all.filter((r) => r.tag).flatMap((r) => byTag.get(r.tag) ?? []).filter((u) => u.outcome === "unanswered").length;
+  out.evidence.upstream_trace = !logged ? out.evidence.upstream_log
+    : untraced ? `${untraced} tagged requests with a result have no upstream call in the log`
+    : unsettled ? `${unsettled} upstream calls for tagged requests have no outcome in the log` : "complete";
+  const traced = out.evidence.upstream_trace === "complete";
   const sends = all.filter((r) => r.method === SEND);
   const onlySends = sends.length === all.length;
   const client = onlySends ? all : all.filter((r) => r.method !== SEND);
   const switchMs = meta.switch_since_ready_ms ?? undefined;
-  if (sends.length) out.broadcast = sendStats(sends, logged ? byTag : null, switchMs);
+  if (sends.length) out.broadcast = sendStats(sends, traced ? byTag : null, switchMs);
 
   const firstSend = Math.min(...client.map((r) => r.t_send));
   const firstOk = client.filter((r) => r.ok).sort((a, b) => a.t_recv - b.t_recv)[0];
@@ -163,24 +177,24 @@ function analyzeCandidate(dir) {
   out.failures_by_method = count(client.filter((x) => !x.ok), (r) => r.method);
 
   // Upstream fan-out for tagged client requests (exact: tag appears only in client traffic).
-  // Without a mock log (real endpoints, or a log that is missing) these are unavailable.
+  // Without a complete trace (real endpoints, or a log that is missing or incomplete) these are unavailable.
   const tagged = client.filter((r) => r.tag);
   const fan = tagged.map((r) => (byTag.get(r.tag) || []).length);
   const servedBy = {};
   for (const r of tagged) for (const u of byTag.get(r.tag) || []) { const k = `${u.inst}:${u.outcome}`; servedBy[k] = (servedBy[k] || 0) + 1; }
-  out.tagged = !logged ? { requests: tagged.length, upstream_calls: null, calls_per_request: null, fanout_histogram: null, by_upstream_outcome: null }
+  out.tagged = !traced ? { requests: tagged.length, upstream_calls: null, calls_per_request: null, fanout_histogram: null, by_upstream_outcome: null }
     : { requests: tagged.length, upstream_calls: fan.reduce((a, b) => a + b, 0), calls_per_request: mean(fan), fanout_histogram: count(fan, (x) => x), by_upstream_outcome: servedBy };
   // Tagged reads after the first 30 s that were sent to an upstream which held them unanswered.
   // A candidate that also asks another upstream at once may still answer such a read quickly.
   const settled = tagged.filter((r) => r.since_ready_ms >= 30_000);
   const sent = settled.filter((r) => (byTag.get(r.tag) || []).some((u) => u.outcome === "hang"));
-  out.tagged.sent_to_hang_after_30s = !logged ? null
+  out.tagged.sent_to_hang_after_30s = !traced ? null
     : { requests: settled.length, sent: sent.length, rate: settled.length ? sent.length / settled.length : null };
   if (meta.batch_size && !meta.real) {
     const evidenced = client.filter((r) => r.route_evidence).length;
     out.batch_route_evidence = { entries: client.length, evidenced, rate: evidenced / client.length };
   }
-  if (logged) {
+  if (traced) {
     const settledCalls = settled.flatMap((r) => byTag.get(r.tag) || []);
     const refused = settledCalls.filter((u) => u.outcome === "error" || u.outcome === "429").length;
     out.tagged.refused_sends_after_30s = {
@@ -212,7 +226,7 @@ function analyzeCandidate(dir) {
       requests: stateReads.length, from_up1: fromUp1, rate: stateReads.length ? fromUp1 / stateReads.length : null,
     };
   }
-  if (switchMs !== undefined && logged) {
+  if (switchMs !== undefined && traced) {
     const t = (rs) => mean(rs.map((r) => (byTag.get(r.tag) || []).length));
     out.tagged.calls_per_request_before_switch = t(tagged.filter((r) => r.since_ready_ms < switchMs));
     out.tagged.calls_per_request_after_switch = t(tagged.filter((r) => r.since_ready_ms >= switchMs));
@@ -234,8 +248,8 @@ function analyzeCandidate(dir) {
   const allStart = Math.min(...all.map((r) => r.t_send)), allEnd = Math.max(...all.map((r) => r.t_recv));
   const duringAll = up.filter((u) => u.t >= allStart && u.t <= allEnd);
   out.upstream_calls = !logged ? null : {
-    observed: up.length, during_run: duringAll.length,
-    client_triggered: all.filter((r) => r.tag).reduce((n, r) => n + (byTag.get(r.tag)?.length ?? 0), 0),
+    observed: up.length, during_run: duringAll.length, trace: out.evidence.upstream_trace,
+    client_triggered: traced ? all.filter((r) => r.tag).reduce((n, r) => n + (byTag.get(r.tag)?.length ?? 0), 0) : null,
     untagged_during_run: duringAll.filter((u) => !u.tag).length, untagged_client_requests: all.filter((x) => !x.tag).length,
     by_upstream: count(up, (u) => u.inst), by_method: count(up, (u) => u.m),
   };
@@ -467,7 +481,7 @@ for (const [s, runSet] of Object.entries(groups)) {
         const a = candidates?.[c];
         if (!a || failed(a)) return { run: r, value: null, problem: a ? problemOf(a) : "run missing" };
         const measured = m.value(a) ?? null;
-        if (measured === null) return { run: r, value: null, problem: "not measured" };
+        if (measured === null) return { run: r, value: null, problem: (a.evidence.upstream_trace ?? "complete") === "complete" ? "not measured" : `not measured: ${a.evidence.upstream_trace}` };
         if (!bound.against) return { run: r, value: measured, problem: null };
         const reference = candidates?.[bound.against];
         if (!reference || failed(reference)) return { run: r, value: null, problem: `reference ${bound.against} missing or failed` };
@@ -607,7 +621,7 @@ function shareableUrl(raw) {
 function shareable(text) {
   let out = text;
   for (const v of configured) out = out.split(v).join("<not recorded>");
-  return out.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>)\]|]+/gi, shareableUrl)
+  return out.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>|]+/gi, shareableUrl)
     .replace(/(^|[\s"'(=:,[])(?:~(?=\/))?(\/[\w.@+-]+)+\/?/g, "$1<path>");
 }
 const shareableValue = (v) => (typeof v === "string" ? shareable(v)
