@@ -969,10 +969,11 @@ HTTP resolves per connection, not per request. The function receives the
 hostname as written in the URL, and the connection tries the answer's addresses
 in order. The hostname stays the pool key, the upstream admission key, the
 `Host` header, TLS SNI and certificate name, so hostnames sharing an address
-share none of these. A pooled connection keeps its validated address until it
-closes, and a send that reuses it calls nothing. A pool stops after 60 seconds
-without a send, and an upstream that closes idle connections bounds the rest.
-Lasso keeps no answer between calls.
+share none of these. A resolver's decision applies when a connection opens;
+pooled connections are reused without re-checking. A pooled connection keeps its
+validated address until it closes. Finch's `pool_max_idle_time` stops a pool,
+closing its connections, after 60 seconds without a checkout; otherwise the
+upstream or an error closes it. Lasso keeps no answer between calls.
 
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
 the configured provider and never carry the dialed address. Finch's
