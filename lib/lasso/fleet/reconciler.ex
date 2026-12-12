@@ -11,7 +11,6 @@ defmodule Lasso.Fleet.Reconciler do
   @type key :: {:instance | :ws_socket, String.t()}
   @type running :: %{optional(key()) => pid()}
   @type profile_chain :: {String.t(), pos_integer()}
-  @type worker_result :: {:ok, pid()} | {:existing, pid()} | {:error, term()}
 
   @spec plan(map(), running()) :: %{starts: map(), stops: running()}
   def plan(desired, running) do
@@ -22,17 +21,17 @@ defmodule Lasso.Fleet.Reconciler do
   end
 
   @doc """
-  Starts the fleet's missing instances and physical sockets and returns those to stop.
-  Instances start before sockets, so a socket finds the circuits of the instances
-  attached to it.
+  Starts the fleet's missing transport owners and returns those to stop: an
+  `InstanceSupervisor` for each instance with an HTTP URL and a `SocketSupervisor`
+  for each physical socket.
   """
   @spec prepare(Lasso.Fleet.t()) :: {:ok, running(), running()} | {:error, term()}
   def prepare(fleet) do
     desired =
-      for {{kind, _id} = key, config} <- fleet.rows,
-          kind in [:instance, :ws_socket],
+      for {{:instance, id}, instance} <- fleet.rows,
+          owner <- owners(id, instance),
           into: %{},
-          do: {key, config}
+          do: {owner, owner_config(owner, instance, fleet.rows)}
 
     with {:ok, children} <- DynamicSupervisorCall.children(@supervisor) do
       running =
@@ -108,20 +107,43 @@ defmodule Lasso.Fleet.Reconciler do
     end)
   end
 
-  @spec ensure(String.t()) :: worker_result()
+  defp owners(id, instance) do
+    http = if is_binary(instance.url), do: [{:instance, id}], else: []
+
+    ws =
+      if is_binary(instance[:ws_socket_id]), do: [{:ws_socket, instance.ws_socket_id}], else: []
+
+    http ++ ws
+  end
+
+  defp owner_config({:instance, _id}, instance, _rows), do: instance
+  defp owner_config({:ws_socket, _id} = key, _instance, rows), do: Map.fetch!(rows, key)
+
+  @doc "Starts whichever of a published instance's transport owners are not running."
+  @spec ensure(String.t()) :: :ok | {:error, term()}
   def ensure(id) do
-    with {:ok, instance} <- Catalog.get_instance(id),
-         {status, _socket} when status in [:ok, :existing] <- ensure_socket(instance) do
-      ensure_started({:instance, id}, instance)
+    with {:ok, instance} <- Catalog.get_instance(id) do
+      id
+      |> owners(instance)
+      |> Enum.find_value(:ok, fn owner ->
+        with {:ok, config} <- published_config(owner, instance),
+             {status, _pid} when status in [:ok, :existing] <- ensure_started(owner, config),
+             do: nil
+      end)
     end
   end
 
-  defp ensure_socket(%{ws_socket_id: socket_id}) when is_binary(socket_id) do
-    with {:ok, socket} <- Catalog.get_ws_socket(socket_id),
-         do: ensure_started({:ws_socket, socket_id}, socket)
+  @doc "Whether every transport owner of a published instance is running."
+  @spec running?(String.t()) :: boolean()
+  def running?(id) do
+    case Catalog.get_instance(id) do
+      {:ok, instance} -> Enum.all?(owners(id, instance), &is_pid(GenServer.whereis(via_name(&1))))
+      {:error, :not_found} -> false
+    end
   end
 
-  defp ensure_socket(_instance), do: {:ok, nil}
+  defp published_config({:instance, _id}, instance), do: {:ok, instance}
+  defp published_config({:ws_socket, id}, _instance), do: Catalog.get_ws_socket(id)
 
   defp ensure_started(key, config) do
     case GenServer.whereis(via_name(key)) do
@@ -130,20 +152,30 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
-  def retire(stops, nil), do: stop(stops)
+  @doc """
+  Stops withdrawn transport owners and clears the routing state of every instance
+  row the new fleet withdrew from `previous`.
+  """
+  @spec retire(running(), Catalog.snapshot() | nil, Lasso.Fleet.t()) :: :ok | {:error, term()}
+  def retire(stops, %{fleet: previous}, fleet) do
+    withdrawn =
+      for {{:instance, id} = key, instance} <- previous.rows,
+          not Map.has_key?(fleet.rows, key),
+          do: {id, instance}
 
-  def retire(stops, previous) do
-    for {{:instance, id}, _pid} <- stops,
-        {:ok, instance} <- [Catalog.get_instance(previous, id)] do
+    for {id, instance} <- withdrawn do
       InstanceEventBus.broadcast(
         Lasso.Topics.instance_sub_manager_restarted(instance.chain_id),
         {:instance_sub_manager_restarted, id}
       )
     end
 
-    stop(stops)
+    result = stop(stops)
+    Enum.each(withdrawn, fn {id, _instance} -> InstanceState.clear(id) end)
+    result
   end
+
+  def retire(stops, _previous, _fleet), do: stop(stops)
 
   @spec stop(running()) :: :ok | {:error, term()}
   def stop(children) do
@@ -169,7 +201,7 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  defp clear_state({:instance, id}), do: InstanceState.clear(id)
+  defp clear_state({:instance, id}), do: InstanceState.clear_breaker({id, :http})
   defp clear_state({:ws_socket, id}), do: InstanceState.clear_socket(id)
 
   defp start(key, config) do

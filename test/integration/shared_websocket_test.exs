@@ -454,6 +454,54 @@ defmodule Lasso.SharedWebSocketTest do
     assert Snapshot.lookup({socket, :ws}) == :missing
   end
 
+  test "a refused upgrade parks the shared socket with its reason for every attached instance",
+       %{source: source} do
+    [a, b] = fixtures(["refused-a", "refused-b"])
+    Fleet.script(a, "fixture_upgrade", [], {:status, 402, [], "plan does not include websockets"})
+
+    one = profile("refused-one", :system, [provider("node", a.url, a)])
+    two = profile("refused-two", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [one, two]})
+
+    ids = for p <- [one, two], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+    assert [_socket] = Enum.uniq(Enum.map(ids, &Catalog.ws_socket_id/1))
+
+    for id <- ids do
+      Eventually.assert_eventually(fn ->
+        match?(
+          %{
+            status: :disconnected,
+            reconnect_attempts: 0,
+            last_close: %{code: 402, recovery: :terminal, reconnect_scheduled?: false}
+          },
+          InstanceState.read_ws_status(id)
+        )
+      end)
+    end
+
+    assert Enum.count(Fleet.drain(a), &(&1.request["method"] == "fixture_upgrade")) == 1
+    assert :ok = Source.push({source, 2, []})
+  end
+
+  test "an upgrade answered 429 for capacity defers the socket and counts the deferral",
+       %{source: source} do
+    [a] = fixtures(["deferred"])
+    Fleet.script(a, "fixture_upgrade", [], {:status, 429, [{"retry-after", "30"}], "busy"})
+
+    node = profile("deferred", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+
+    Eventually.assert_eventually(fn ->
+      match?(
+        %{status: :reconnecting, reconnect_deferrals: 1, reconnect_attempts: 0, last_close: nil},
+        InstanceState.read_ws_status(id)
+      )
+    end)
+
+    assert :ok = Source.push({source, 2, []})
+  end
+
   test "HTTP-only and isolated providers keep their own transports", %{source: source} do
     [a, b] = fixtures(["own-a", "own-b"])
 

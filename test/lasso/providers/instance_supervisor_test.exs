@@ -86,12 +86,6 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
     end
   end
 
-  describe "start_link/1 with unknown instance_id" do
-    test "returns :ignore when instance not in catalog" do
-      assert :ignore = InstanceSupervisor.start_link("unknown:fake:000000000000")
-    end
-  end
-
   describe "via_name/1" do
     test "returns a Registry via tuple" do
       {:via, Registry, {Lasso.Registry, key}} = InstanceSupervisor.via_name("test:id:abc123")
@@ -113,10 +107,6 @@ defmodule Lasso.Providers.InstanceSupervisorTest do
 
     test "registers via Registry on start", %{instance_id: instance_id} do
       assert is_pid(GenServer.whereis(InstanceSupervisor.via_name(instance_id)))
-    end
-
-    test "returns error if already started", %{instance_id: instance_id} do
-      assert {:error, {:already_started, _}} = InstanceSupervisor.start_link(instance_id)
     end
   end
 

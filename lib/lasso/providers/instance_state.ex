@@ -459,6 +459,7 @@ defmodule Lasso.Providers.InstanceState do
   @default_ws_status %{
     status: :disconnected,
     reconnect_attempts: 0,
+    reconnect_deferrals: 0,
     last_event_ms: nil
   }
 
@@ -488,13 +489,13 @@ defmodule Lasso.Providers.InstanceState do
   def status_to_availability(_), do: :up
 
   @doc """
-  Deletes every `:lasso_instance_state` row for the given `instance_id`.
+  Deletes an instance's health, identity and rate-limit rows.
 
-  Called when the last `Catalog` reference to an instance is removed (instance
-  is being torn down). Without this, deterministic-instance-id rebinding on
-  re-activation would resurrect stale health/circuit/rate-limit verdicts —
-  e.g. a previously-`:unhealthy` instance would start life unhealthy on the
-  next activation, before any probe has run.
+  Called when a publication withdraws the instance. Without this,
+  deterministic-instance-id rebinding on re-activation would resurrect stale
+  verdicts: a previously `:unhealthy` instance would start life unhealthy on the
+  next activation, before any probe has run. Breaker rows belong to the breaker's
+  owner and are cleared by `clear_breaker/1` once that owner has stopped.
   """
   @spec clear(String.t()) :: :ok
   def clear(instance_id) when is_binary(instance_id) do
@@ -518,8 +519,6 @@ defmodule Lasso.Providers.InstanceState do
     end)
 
     clear_scoped_routing_state(instance_id)
-
-    clear_breaker({instance_id, :http})
   end
 
   @doc """
@@ -532,7 +531,9 @@ defmodule Lasso.Providers.InstanceState do
     clear_breaker({socket_id, :ws})
   end
 
-  defp clear_breaker(breaker_id) do
+  @doc "Deletes a stopped circuit breaker's snapshot, lease and control rows."
+  @spec clear_breaker(CircuitBreaker.breaker_id()) :: :ok
+  def clear_breaker(breaker_id) do
     clear_row(Storage.snapshot_table(), breaker_id)
     clear_row(Storage.lease_table(), breaker_id)
     ControlRing.delete(breaker_id)

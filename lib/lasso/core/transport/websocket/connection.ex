@@ -14,10 +14,12 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   - Independent reconnection strategies
   - Process supervision and monitoring
 
-  Remote closes retain bounded, redacted `last_close` evidence in connection and
-  instance WS status across recovery. Connection recovery is separate from RPC
-  retry eligibility: protocol/authentication refusals park; code 1013 and
-  capacity-marked codes 1003/1008 use existing rate-limit backoff. An oversized
+  Remote closes and non-retriable upgrade refusals retain bounded, redacted
+  `last_close` evidence in connection and instance WS status across recovery.
+  Connection recovery is separate from RPC retry eligibility: protocol/authentication
+  refusals park; code 1013, capacity-marked codes 1003/1008 and HTTP 429 upgrades use
+  rate-limit backoff. Rate-limit deferrals count in `reconnect_deferrals` until the
+  socket connects, apart from the `reconnect_attempts` that drive backoff. An oversized
   message does not park unrelated future requests. Generic policy refusal
   remains terminal unless the peer explicitly identifies a recoverable capacity limit.
 
@@ -167,6 +169,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       announced_profiles: MapSet.new(),
       subscription_delivery: %{},
       reconnect_attempts: 0,
+      reconnect_deferrals: 0,
       pending_requests: %{},
       transport_pending: %{},
       control_sends: %{},
@@ -572,6 +575,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_stable: state.connection_stable,
       endpoint_id: state.endpoint.id,
       reconnect_attempts: state.reconnect_attempts,
+      reconnect_deferrals: state.reconnect_deferrals,
       pending_requests: legacy_pending + transport_pending + control_sends,
       legacy_pending_requests: legacy_pending,
       transport_pending_requests: transport_pending,
@@ -1085,6 +1089,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     state = %{
       state
       | connected: true,
+        reconnect_deferrals: 0,
         announced_profiles: MapSet.new(),
         subscription_delivery: %{}
     }
@@ -2018,11 +2023,27 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
 
     ref = Process.send_after(self(), {:reconnect}, delay)
+    state = %{state | reconnect_deferrals: state.reconnect_deferrals + 1, reconnect_ref: ref}
     write_ws_status(state, :reconnecting)
-    %{state | reconnect_ref: ref}
+    state
   end
 
-  defp schedule_connect_error_recovery(state, %JError{retriable?: false}), do: state
+  # A refused upgrade parks the socket like a terminal close frame.
+  defp schedule_connect_error_recovery(state, %JError{retriable?: false} = error) do
+    state = %{
+      state
+      | last_close: %{
+          code: error.code,
+          reason: diagnostic_close_reason(error.message),
+          recovery: :terminal,
+          reconnect_scheduled?: false,
+          observed_at_ms: System.system_time(:millisecond)
+        }
+    }
+
+    write_ws_status(state, :disconnected)
+    state
+  end
 
   defp schedule_connect_error_recovery(state, %JError{category: :rate_limit} = error) do
     schedule_reconnect_rate_limited(state, rate_limit_delay(error))
@@ -3012,6 +3033,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       %{
         status: status,
         reconnect_attempts: state.reconnect_attempts,
+        reconnect_deferrals: state.reconnect_deferrals,
         grace_until_ms: nil,
         last_event_ms: System.system_time(:millisecond),
         last_close: state.last_close
