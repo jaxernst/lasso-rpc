@@ -167,6 +167,7 @@ defmodule Lasso.Core.Request.TransactionConfirmation do
           captured_selection: ctx.routing_capture,
           strategy: ctx.opts.strategy,
           transport: ctx.opts.transport || :both,
+          exclude: ctx.opts.exclude_providers,
           limit: 1,
           request_origin: :system,
           params: [hash],

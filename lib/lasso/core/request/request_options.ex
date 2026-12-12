@@ -22,6 +22,8 @@ defmodule Lasso.RPC.RequestOptions do
             account_id: nil,
             strategy: :load_balanced,
             provider_override: nil,
+            # Providers this request may not reach, through selection, failover or a pin.
+            exclude_providers: [],
             # Internal owned backfill: borrow this captured route without reselection.
             captured_channel: nil,
             transport: nil,
@@ -50,6 +52,7 @@ defmodule Lasso.RPC.RequestOptions do
           account_id: String.t() | nil,
           strategy: strategy,
           provider_override: String.t() | nil,
+          exclude_providers: [String.t()],
           captured_channel: Lasso.RPC.Channel.t() | {:unavailable, map()} | nil,
           transport: transport,
           ingress_transport: ingress_transport(),
