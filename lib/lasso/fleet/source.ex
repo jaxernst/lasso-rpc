@@ -16,6 +16,15 @@ defmodule Lasso.Fleet.Source do
   A successful reply acknowledges publication and retirement. A timeout leaves
   the caller without an acknowledgement and the Publisher may still finish.
 
+  `preflight/1` validates documents without publishing them. It returns each
+  document's result keyed by exact profile ID, so a host can keep the last
+  acknowledged version of a rejected document and push the rest. A push still
+  checks the whole fleet: duplicate profile IDs, scoped slug collisions and the
+  global publication mode. A host can also configure a `Lasso.Fleet.Projection`
+  builder to attach its own capacity facts to each prepared generation. A
+  rejection by validation or by that builder publishes nothing and leaves the
+  revision available.
+
   Withdrawal covers the attachment's consumers and any upstream subscription they alone
   held. A subscription already idle on an instance another profile still uses belongs to
   that instance for its 60-second grace period before periodic cleanup.
@@ -34,6 +43,38 @@ defmodule Lasso.Fleet.Source do
   catch
     :exit, {:timeout, _} -> {:error, :timeout}
     :exit, reason -> {:error, {:publisher_unavailable, reason}}
+  end
+
+  @doc """
+  Validates documents as a push would, without publishing them.
+
+  Returns `{:error, reason}` when the documents fail a whole-fleet check: a
+  missing or duplicate profile ID, or two documents with the same scope and slug.
+  Otherwise returns each document's validation result, including provider errors
+  and a changed scope for a live profile ID, keyed by its exact profile ID.
+  """
+  @spec preflight([map()]) :: {:ok, %{String.t() => :ok | {:error, term()}}} | {:error, term()}
+  def preflight(documents) when is_list(documents) do
+    with :ok <- Lasso.Fleet.validate_identities(documents) do
+      {:ok, Map.new(documents, &{&1.profile_id, validate_document(&1)})}
+    end
+  end
+
+  defp validate_document(document) do
+    with {:ok, _fleet} <- build([document]), do: validate_profile_scopes([document])
+  end
+
+  @doc false
+  @spec validate_profile_scopes([map()]) :: :ok | {:error, :profile_scope_changed}
+  def validate_profile_scopes(documents) do
+    if Enum.any?(documents, fn %{profile_id: id, scope: scope} ->
+         match?(
+           {:ok, %{scope: previous}} when previous != scope,
+           Lasso.Config.ConfigStore.get_profile(id)
+         )
+       end),
+       do: {:error, :profile_scope_changed},
+       else: :ok
   end
 
   @doc false

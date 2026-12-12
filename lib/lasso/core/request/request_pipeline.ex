@@ -261,14 +261,16 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # Narrow the capture to the providers the classified request may reach.
+  # Narrow the capture to the providers the classified request may reach. The first capture,
+  # or the owner's for owned work, stays the admitted capture for the request's life.
   defp capture_routing(%{routing_capture: nil} = ctx) do
     capture =
       ctx.routing_profile
       |> Selection.capture(ctx.chain_id, ctx.opts.profile_admission)
       |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
 
-    %{ctx | routing_capture: capture}
+    admitted = ctx.admitted_capture || ctx.opts.admitted_capture || capture
+    %{ctx | routing_capture: capture, admitted_capture: admitted}
   end
 
   defp capture_routing(ctx), do: ctx
@@ -873,7 +875,8 @@ defmodule Lasso.RPC.RequestPipeline do
         chain_id: ctx.chain_id,
         origin: ctx.opts.request_origin,
         deadline_us: RequestContext.deadline_us(ctx),
-        count: 1
+        count: 1,
+        projection: Selection.projection(ctx.admitted_capture)
       }
     end)
   end
@@ -1129,7 +1132,8 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
+            excluded = MapSet.union(previous.excluded_provider_ids, unadmitted_providers(ctx))
+            pop_refreshed(source, ctx, guard, held, excluded)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->
             {nil, {:capture_refused, refusal}, ctx, []}
@@ -1143,6 +1147,15 @@ defmodule Lasso.RPC.RequestPipeline do
       closed ->
         {nil, {:capture_closed, closed}, ctx, []}
     end
+  end
+
+  # Capacity facts stay with the admitted publication's projection, so a refreshed plan
+  # skips providers on instances that publication does not hold.
+  defp unadmitted_providers(%{admitted_capture: admitted, routing_capture: refreshed}) do
+    for provider <- Selection.providers(refreshed),
+        not Selection.admits?(admitted, provider.instance_id),
+        into: MapSet.new(),
+        do: provider.id
   end
 
   defp pop_refreshed(%CandidateCursor{} = cursor, ctx, guard, held, excluded) do

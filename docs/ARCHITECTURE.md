@@ -45,6 +45,44 @@ error renderer to `LassoWeb.ErrorJSON`.
 The [downstream fixture](../fixtures/downstream_host) shows the host config,
 profile and ingress setup, and exercises both transports against a local upstream.
 
+A host that loads profiles itself pushes complete snapshots through
+`Lasso.Fleet.Source.push/2`. `Lasso.Fleet.Source.preflight/1` runs the same
+validation without publishing and returns each document's result keyed by exact
+profile ID, including provider errors and scope changes on live IDs. The host can
+keep the last acknowledged version of a rejected document and push the rest. The
+push still rejects the whole fleet for duplicate IDs, scoped slug collisions or a
+global head policy without durable block publication.
+
+Set `:lasso, :fleet_projection` to a module implementing `Lasso.Fleet.Projection`
+to attach host facts to each generation. The Publisher calls its `build/1` with
+the validated fleet before the build starts any provider worker. The input lists
+each profile's scope and slug, each finalized instance ID with its chain, capacity
+targets and referencing profiles, and each profile's provider reference with its
+descriptor. `{:ok, projection}` attaches the value to that generation. An error,
+raise or invalid return rejects the build: nothing is published and the revision
+stays available. Rebuilding or recovering a committed generation reuses its
+projection without calling `build/1`. The callback runs inside the Publisher with
+no deadline, so it must do only local, non-blocking work and return immutable
+data. The provider capacity adapter receives the value as `facts.projection`. A
+routed request uses the generation it was admitted under for its whole life; when
+a failover refreshes a stale plan, it skips instances that generation does not
+hold. Work a request owns, such as a transaction confirmation or a stale-read
+hedge, keeps that request's admitted generation. Each stream backfill read is its
+own acquisition and takes the current publication; once that publication no longer
+holds the backfill's instance, the read is refused and the stream replans the
+range onto a provider the publication holds. A subscription uses the generation
+its pool captured to open it. An upstream WebSocket connection a build starts
+waits for that build's projection until the build publishes or its Publisher
+exits; any other start, including a restart after that, uses the committed
+publication's; and each later publication that keeps the instance hands its
+projection to the live connection. Core keeps no table of projections: each one
+lives in its publication, the captures of readers still serving from it and the
+connections using it, and is reclaimed with them. Supervisor start arguments never
+hold one, so a restart cannot replay an old generation. A failed or rejected build
+leaves nothing behind, whether or not its caller timed out. Connections share one
+encoded copy per generation and decode it on each acquire, so keep the projection
+compact.
+
 ---
 
 ## Geo-Distributed Proxy Design
@@ -945,7 +983,9 @@ probes. A denial returns `{:deny, retry_after_ms, reason}` before any probe
 is sent and produces no provider evidence or configuration recommendation.
 Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
-lease if that owner is killed.
+lease if that owner is killed. With a `Lasso.Fleet.Projection` builder
+configured, dispatch, connection and subscription facts also carry the
+`projection` of the caller's generation.
 
 ### Client-Visible Metadata (Opt-in)
 

@@ -10,6 +10,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Added
 
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
+- `Lasso.Fleet.Source.preflight/1` validates documents without publishing them and returns each document's result keyed by exact profile ID. Whole-fleet checks still reject duplicate IDs and scoped slug collisions.
+- `Lasso.Fleet.Projection` lets a host attach an immutable projection to each prepared fleet generation before its first socket opens. A builder error rejects the build without consuming its revision. Configure it with `:lasso, :fleet_projection`.
+- `Lasso.RPC.ProviderCapacity` dispatch, connection and subscription facts carry `projection`, the host projection of the caller's captured generation.
 
 ### Changed
 

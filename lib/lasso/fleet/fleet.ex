@@ -36,6 +36,17 @@ defmodule Lasso.Fleet do
 
   def build(_input), do: {:error, :invalid_profile_specs}
 
+  @doc "Runs the checks that span documents: unique profile IDs and unique scoped slugs."
+  @spec validate_identities([term()]) :: :ok | {:error, term()}
+  def validate_identities(documents) do
+    if Enum.all?(documents, &is_map/1) do
+      with :ok <- validate_unique_profile_ids(documents),
+           do: validate_unique_profile_slugs(documents)
+    else
+      {:error, :invalid_profile_specs}
+    end
+  end
+
   defp validate_documents(documents, global_publication?) do
     Enum.reduce_while(documents, :ok, fn spec, :ok ->
       case validate_profile_spec(spec, global_publication?) do
@@ -315,7 +326,7 @@ defmodule Lasso.Fleet do
   end
 
   defp validate_unique_profile_slugs(documents) do
-    keys = Enum.map(documents, &{&1.scope, &1.slug})
+    keys = for %{scope: scope, slug: slug} <- documents, do: {scope, slug}
 
     if length(keys) == MapSet.size(MapSet.new(keys)),
       do: :ok,

@@ -83,6 +83,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
+  alias Lasso.Fleet.Projection
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{ProviderCapacity, Response}
@@ -115,7 +116,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   def start_link(%Endpoint{} = endpoint) do
     instance_id = endpoint_instance_id(endpoint)
 
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    GenServer.start_link(__MODULE__, {endpoint, nil}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -148,7 +149,13 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       chain_id: instance.chain_id
     }
 
-    GenServer.start_link(__MODULE__, endpoint, name: via_instance_name(instance_id))
+    cause =
+      case instance do
+        %{prepared: {generation, publisher}} -> {:prepared, generation, publisher}
+        _ -> :published
+      end
+
+    GenServer.start_link(__MODULE__, {endpoint, cause}, name: via_instance_name(instance_id))
   end
 
   @doc """
@@ -167,14 +174,16 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   # Server Callbacks
 
   @impl true
-  def init(%Endpoint{} = endpoint) do
+  def init({%Endpoint{} = endpoint, cause}) do
     Process.flag(:trap_exit, true)
 
     instance_id = endpoint_instance_id(endpoint)
+    projection = starting_projection(cause)
 
     state = %{
       endpoint: endpoint,
       provider_capacity: :pending,
+      projection: projection,
       profile: endpoint.profile,
       instance_id: instance_id,
       connection: nil,
@@ -197,16 +206,44 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     write_ws_status(state, :reconnecting)
 
-    # Stagger the initial connection attempt with a random delay so we don't
-    # synchronize with sibling WS connections to the same CDN at boot. When the
-    # jitter window is 0 (e.g. in tests) we connect immediately.
+    case first_connect(state) do
+      nil -> {:ok, state}
+      continue -> {:ok, state, continue}
+    end
+  end
+
+  # A connection a build starts waits for that build's projection until the build
+  # publishes. Any other start, including a restart after publication or after the
+  # preparing Publisher died, uses the committed publication's.
+  defp starting_projection(nil), do: nil
+
+  defp starting_projection(cause) do
+    snapshot = Catalog.snapshot()
+
+    if preparing?(cause, snapshot),
+      do: :pending,
+      else: Projection.shared(snapshot[:projection])
+  end
+
+  defp preparing?({:prepared, generation, publisher}, snapshot) do
+    (snapshot == nil or snapshot.generation < generation) and Process.alive?(publisher)
+  end
+
+  defp preparing?(:published, _snapshot), do: false
+
+  defp first_connect(%{projection: :pending}), do: nil
+
+  # Stagger the initial connection attempt with a random delay so we don't
+  # synchronize with sibling WS connections to the same CDN at boot. When the
+  # jitter window is 0 (e.g. in tests) we connect immediately.
+  defp first_connect(_state) do
     case startup_jitter_ms() do
       0 ->
-        {:ok, state, {:continue, :connect}}
+        {:continue, :connect}
 
       max ->
         Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        {:ok, state}
+        nil
     end
   end
 
@@ -432,7 +469,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp do_connect(%{provider_capacity: :pending} = state, breaker_id) do
     facts = fn ->
-      %{target: {:instance, state.instance_id, :ws}, profile: state.profile}
+      %{
+        target: {:instance, state.instance_id, :ws},
+        profile: state.profile,
+        projection: Projection.decode(state.projection)
+      }
     end
 
     case ProviderCapacity.acquire(:connection, facts) do
@@ -1055,10 +1096,23 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
 
-  def handle_info(:fleet_published, %{connected: true} = state),
-    do: {:noreply, announce_connected_profiles(state)}
+  def handle_info({:fleet_published, projection}, %{connected: true} = state),
+    do: {:noreply, announce_connected_profiles(%{state | projection: projection})}
 
-  def handle_info(:fleet_published, state), do: {:noreply, state}
+  def handle_info({tag, projection}, %{projection: :pending} = state)
+      when tag in [:fleet_prepared, :fleet_published] do
+    state = %{state | projection: projection}
+
+    case first_connect(state) do
+      nil -> {:noreply, state}
+      continue -> {:noreply, state, continue}
+    end
+  end
+
+  def handle_info({:fleet_prepared, _projection}, state), do: {:noreply, state}
+
+  def handle_info({:fleet_published, projection}, state),
+    do: {:noreply, %{state | projection: projection}}
 
   def handle_info(
         {:ws_connected, connection, connection_generation},

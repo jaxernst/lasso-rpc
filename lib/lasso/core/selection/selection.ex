@@ -725,7 +725,7 @@ defmodule Lasso.RPC.Selection do
     case Catalog.get_routing_plan(snapshot, profile, chain_id) do
       {:ok, %RoutingPlan{generation: ^generation, scope: scope} = plan}
       when admission == {profile, scope} ->
-        {:ok, %{generation: generation, publication: publication}, plan}
+        {:ok, captured(snapshot, generation, publication), plan}
 
       {:ok, %RoutingPlan{generation: ^generation}} ->
         selection_unavailable(snapshot, :profile_not_found)
@@ -752,6 +752,31 @@ defmodule Lasso.RPC.Selection do
 
   defp capture_plan(nil, _profile, _chain_id, :unknown),
     do: selection_unavailable(nil, :unavailable)
+
+  defp captured(snapshot, generation, publication),
+    do: %{generation: generation, publication: publication, projection: snapshot[:projection]}
+
+  @doc "The host projection of the publication a capture holds."
+  @spec projection(tuple() | nil) :: term()
+  def projection({:ok, %{projection: projection}, _plan}),
+    do: Lasso.Fleet.Projection.value(projection)
+
+  def projection(_capture), do: nil
+
+  @doc "Whether a capture holds a host projection."
+  @spec projected?(tuple() | nil) :: boolean()
+  def projected?({:ok, %{projection: projection}, _plan}), do: projection != nil
+  def projected?(_capture), do: false
+
+  @doc """
+  Whether work admitted under `capture` may reach `instance_id` with that capture's
+  projection: always without a host projection, otherwise only when the capture holds it.
+  """
+  @spec admits?(tuple() | nil, String.t()) :: boolean()
+  def admits?({:ok, %{projection: projection}, plan}, instance_id) when projection != nil,
+    do: Enum.any?(plan.providers, &(&1.instance_id == instance_id))
+
+  def admits?(_capture, _instance_id), do: true
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()

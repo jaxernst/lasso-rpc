@@ -26,7 +26,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.{InstanceEventBus, InstanceSubscriptionRegistry}
   alias Lasso.Events.Subscription
-  alias Lasso.Fleet.Runtime
+  alias Lasso.Fleet.{Projection, Runtime}
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observations.HeadObservation
   alias Lasso.Providers.Catalog
@@ -77,14 +77,21 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:via, Registry, {Lasso.Registry, {:instance_sub_manager, instance_id}}}
   end
 
+  @doc """
+  Joins the shared upstream subscription for system work, under the host projection of
+  the current publication.
+  """
   @spec acquire(String.t(), sub_key()) :: {:ok, :new | :existing} | {:error, term()}
-  def acquire(instance, key), do: acquire(instance, key, {self(), key, nil}, 0, 15_000)
+  def acquire(instance, key) do
+    projection = Projection.value((Catalog.snapshot() || %{})[:projection])
+    acquire(instance, key, {self(), key, nil}, {0, projection}, 15_000)
+  end
 
   @doc false
-  @spec acquire(String.t(), sub_key(), tuple(), non_neg_integer(), pos_integer()) ::
+  @spec acquire(String.t(), sub_key(), tuple(), {non_neg_integer(), term()}, pos_integer()) ::
           {:ok, :new | :existing} | {:error, term()}
-  def acquire(instance, key, member, generation, timeout) do
-    GenServer.call(via(instance), {:acquire, key, member, generation, timeout}, timeout + 100)
+  def acquire(instance, key, member, {_generation, _projection} = cause, timeout) do
+    GenServer.call(via(instance), {:acquire, key, member, cause, timeout}, timeout + 100)
   catch
     :exit, {:noproc, _} -> {:error, :noproc}
     :exit, {:timeout, _} -> {:error, :timeout}
@@ -128,12 +135,12 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
 
   @impl true
   def handle_call(
-        {:acquire, key, {pool, _, attachment} = member, generation, timeout},
+        {:acquire, key, {pool, _, attachment} = member, {generation, projection}, timeout},
         {caller, _},
         state
       ) do
     if Process.alive?(caller) and Process.alive?(pool) do
-      case handle_subscription_call(state, key, attachment, timeout) do
+      case handle_subscription_call(state, key, {attachment, projection}, timeout) do
         {:reply, {:ok, _} = result, state} ->
           identity = {key, state.active_subscriptions[key].upstream_id}
           members = Map.put(state.members, member, {identity, generation})
@@ -178,7 +185,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     {:reply, status, state}
   end
 
-  defp handle_subscription_call(state, sub_key, attachment, timeout_ms) do
+  defp handle_subscription_call(state, sub_key, cause, timeout_ms) do
     case state.connection_state do
       nil ->
         {:reply, {:error, :connection_unknown}, state}
@@ -187,7 +194,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         {:reply, {:error, :not_connected}, state}
 
       %{connection_id: current_conn_id} ->
-        handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms)
+        handle_subscription_request(state, sub_key, current_conn_id, cause, timeout_ms)
     end
   end
 
@@ -485,10 +492,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     :ok
   end
 
-  defp handle_subscription_request(state, sub_key, current_conn_id, attachment, timeout_ms) do
+  defp handle_subscription_request(state, sub_key, current_conn_id, cause, timeout_ms) do
     case Map.get(state.active_subscriptions, sub_key) do
       nil ->
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, cause, timeout_ms)
 
       %{marked_for_teardown_at: nil, connection_id: ^current_conn_id} ->
         {:reply, {:ok, :existing}, state}
@@ -502,7 +509,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
         emit_telemetry(:stale_subscription_detected, state, sub_key)
         ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, sub_info.upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, cause, timeout_ms)
 
       %{connection_id: ^current_conn_id} = sub_info ->
         Logger.debug("Cancelling teardown for subscription",
@@ -517,7 +524,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       %{upstream_id: upstream_id} = sub_info ->
         ProviderCapacity.release(sub_info[:capacity_lease])
         state = remove_subscription(state, sub_key, upstream_id)
-        create_new_subscription(state, sub_key, current_conn_id, attachment, timeout_ms)
+        create_new_subscription(state, sub_key, current_conn_id, cause, timeout_ms)
     end
   end
 
@@ -532,11 +539,11 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     %{state | active_subscriptions: new_subs, upstream_index: new_index}
   end
 
-  defp create_new_subscription(state, sub_key, connection_id, attachment, timeout_ms) do
+  defp create_new_subscription(state, sub_key, connection_id, cause, timeout_ms) do
     decision =
       with {:ok, lease} <-
              ProviderCapacity.acquire(:subscription, fn ->
-               subscription_facts(state, sub_key, attachment)
+               subscription_facts(state, sub_key, cause)
              end) do
         subscribe_with_lease(state.instance_id, sub_key, timeout_ms, lease)
       end
@@ -592,7 +599,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  defp subscription_facts(state, key, attachment) do
+  defp subscription_facts(state, key, {attachment, projection}) do
     {profile, provider} =
       case attachment do
         {profile, _, provider, _} -> {profile, provider}
@@ -604,7 +611,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       chain_id: state.chain_id,
       profile: profile,
       provider_id: provider,
-      subscription_kind: elem(key, 0)
+      subscription_kind: elem(key, 0),
+      projection: projection
     }
   end
 

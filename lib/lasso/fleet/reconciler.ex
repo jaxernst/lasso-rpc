@@ -3,8 +3,10 @@ defmodule Lasso.Fleet.Reconciler do
 
   alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
+  alias Lasso.Fleet.Projection
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor}
   alias Lasso.RPC.ChainSupervisor
+  alias Lasso.RPC.Transport.WebSocket.Connection
 
   @supervisor Lasso.Providers.InstanceDynamicSupervisor
 
@@ -20,8 +22,9 @@ defmodule Lasso.Fleet.Reconciler do
     }
   end
 
-  @spec prepare(Lasso.Fleet.t()) :: {:ok, running(), running()} | {:error, term()}
-  def prepare(fleet) do
+  @spec prepare(Lasso.Fleet.t(), non_neg_integer(), Projection.t()) ::
+          {:ok, running(), running()} | {:error, term()}
+  def prepare(fleet, generation, projection) do
     instances = Map.new(for {{:instance, id}, instance} <- fleet.rows, do: {id, instance})
 
     with {:ok, children} <- DynamicSupervisorCall.children(@supervisor) do
@@ -39,10 +42,13 @@ defmodule Lasso.Fleet.Reconciler do
         chain = fleet.profiles[profile][instance.chain_id]
 
         instance =
-          Map.put(instance, :prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          instance
+          |> Map.put(:prepared_new_heads_timeout_ms, chain.websocket.new_heads_timeout_ms)
+          |> mark_prepared(generation, projection)
 
         case start(id, instance) do
           {:ok, pid} ->
+            hand_projection(id, instance, projection)
             {:cont, {:ok, Map.put(started, id, pid), stops}}
 
           {:existing, _pid} ->
@@ -105,6 +111,22 @@ defmodule Lasso.Fleet.Reconciler do
       end
     end
   end
+
+  # A connection this build starts waits for the build's projection while the preparing
+  # Publisher lives and the generation is uncommitted. Its start arguments name only the
+  # generation and the Publisher, since a supervisor retains them for every later restart.
+  defp mark_prepared(%{ws_url: url} = instance, generation, {_value, _encoded})
+       when is_binary(url),
+       do: Map.put(instance, :prepared, {generation, self()})
+
+  defp mark_prepared(instance, _generation, _projection), do: instance
+
+  defp hand_projection(id, %{prepared: _}, {_value, encoded}) do
+    if pid = GenServer.whereis(Connection.via_instance_name(id)),
+      do: send(pid, {:fleet_prepared, encoded})
+  end
+
+  defp hand_projection(_id, _instance, _projection), do: :ok
 
   @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
   def retire(stops, nil), do: stop(stops)

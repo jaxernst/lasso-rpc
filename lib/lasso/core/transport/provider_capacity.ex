@@ -5,7 +5,9 @@ defmodule Lasso.RPC.ProviderCapacity do
   leases monitor the supplied owner PID for cleanup after an untrappable kill.
   Each acquire supplies `facts.target` as `{:instance, instance_id, transport}`
   for a known provider instance or `{:endpoint, url, transport}` for an
-  unresolved discovery endpoint.
+  unresolved discovery endpoint. Dispatch, connection and subscription facts
+  also carry `facts.projection`, the `Lasso.Fleet.Projection` value of the
+  caller's generation, or `nil` without a builder.
   """
   alias Lasso.RPC.HostHook
 
@@ -13,6 +15,7 @@ defmodule Lasso.RPC.ProviderCapacity do
   @type facts :: %{
           required(:target) => target(),
           required(:owner_pid) => pid(),
+          optional(:projection) => term(),
           optional(atom()) => term()
         }
 
