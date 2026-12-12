@@ -222,10 +222,8 @@ defmodule Lasso.Supervisor do
       conn_opts: [
         idle_timeout: 60_000,
         transport_opts:
-          [
-            timeout: 5_000,
-            reuse_sessions: true
-          ] ++ dial_options()
+          [timeout: 5_000, reuse_sessions: true] ++
+            Lasso.Core.Transport.TrustedRoots.transport_opts() ++ dial_options()
       ]
     ]
   end
