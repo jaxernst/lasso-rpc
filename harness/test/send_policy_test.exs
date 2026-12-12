@@ -736,7 +736,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
       assert_head(wire, subscription, 1000)
       completed = Settle.listen([:lasso, :subs, :failover, :completed])
       instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31337, read.name)
-      breaker = {instance, :ws}
+      breaker = Lasso.Core.Support.CircuitBreaker.owner({instance, :ws})
       Lasso.Core.Support.CircuitBreaker.open(breaker)
 
       Settle.await("read circuit open", fn ->

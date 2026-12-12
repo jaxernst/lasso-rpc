@@ -170,6 +170,34 @@ defmodule Lasso.Providers.Catalog do
   end
 
   @doc """
+  Returns the committed publication's physical WebSockets and the logical instances
+  attached to each, keyed by socket ID. A host reads this to see which routing
+  instances share one upstream connection.
+  """
+  @spec physical_sockets(snapshot() | nil) :: %{String.t() => [String.t()]}
+  def physical_sockets(snapshot \\ snapshot())
+  def physical_sockets(%{fleet: %Fleet{} = fleet}), do: Fleet.physical_sockets(fleet)
+  def physical_sockets(_snapshot), do: %{}
+
+  @doc "Returns the physical socket ID a published instance attaches to, or nil."
+  @spec ws_socket_id(String.t()) :: String.t() | nil
+  def ws_socket_id(instance_id) do
+    case get_instance(instance_id) do
+      {:ok, %{ws_socket_id: socket_id}} -> socket_id
+      _ -> nil
+    end
+  end
+
+  @doc false
+  @spec get_ws_socket(String.t()) :: {:ok, map()} | {:error, :not_found}
+  def get_ws_socket(socket_id) do
+    case lookup({:ws_socket, socket_id}, nil) do
+      nil -> {:error, :not_found}
+      socket -> {:ok, socket}
+    end
+  end
+
+  @doc """
   Gets the provider list for a profile+chain with instance_id cross-references.
   """
   @spec get_profile_providers(String.t(), pos_integer()) :: [map()]

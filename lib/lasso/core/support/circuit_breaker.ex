@@ -8,9 +8,15 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   ## Key Scheme
 
-  Circuit breakers are keyed by `{instance_id, transport}` where instance_id
-  is a deterministic hash derived from the provider's chain + URL. This enables
+  HTTP breakers are keyed by `{instance_id, :http}`, where instance_id is a
+  deterministic hash derived from the provider's chain + URL. This enables
   shared circuit breakers across profiles that use the same upstream provider.
+
+  WS breakers are keyed by `{socket_id, :ws}`: one breaker per physical socket,
+  owned by `Lasso.Providers.SocketSupervisor`, judges the socket for every
+  instance attached to it. Readers holding an instance ID resolve its breaker
+  with `owner/1`. Transition telemetry and circuit events name each attached
+  instance, so metric labels and dashboards keep their per-instance identity.
 
   ## Recovery Mechanics
 
@@ -26,10 +32,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   Backoff schedule: base_recovery_timeout × 2^min(consecutive_reopens, 4),
   capped at `max_recovery_timeout` (default 10 minutes).
 
-  ## ETS Write-Through
+  ## Snapshot Write-Through
 
-  On every state transition, writes to `:lasso_instance_state` at key
-  `{:circuit, instance_id, transport}` with fields: state, error, recovery_deadline_ms.
+  On every state transition, writes the breaker's `Snapshot`, which every
+  reader of circuit state uses.
 
   ## PubSub Fan-Out
 
@@ -485,15 +491,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   @doc """
-  Fire-and-forget compatibility form of `signal_recovery/1`.
-  """
-  @spec signal_recovery_cast(breaker_id()) :: :ok
-  def signal_recovery_cast(cb_id) do
-    _ = safe_whereis(via_name(cb_id))
-    :ok
-  end
-
-  @doc """
   Record a failed operation for the circuit breaker (async).
   """
   @spec record_failure(breaker_id(), term()) :: :ok | {:error, :not_found}
@@ -813,7 +810,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
     write_ets_state(new_state)
 
-    :telemetry.execute([:lasso, :circuit_breaker, :open], %{count: 1}, %{
+    emit(state, [:lasso, :circuit_breaker, :open], %{count: 1}, %{
       instance_id: state.instance_id,
       transport: state.transport,
       from_state: state.state,
@@ -849,7 +846,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
     write_ets_state(new_state)
 
-    :telemetry.execute([:lasso, :circuit_breaker, :close], %{count: 1}, %{
+    emit(state, [:lasso, :circuit_breaker, :close], %{count: 1}, %{
       instance_id: state.instance_id,
       transport: state.transport,
       from_state: state.state,
@@ -888,7 +885,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   @impl true
   def handle_info({:emit_breaker_transition, event, metadata}, state)
       when is_list(event) and is_map(metadata) do
-    :telemetry.execute(event, %{count: 1}, metadata)
+    emit(state, event, %{count: 1}, metadata)
     {:noreply, state}
   end
 
@@ -908,7 +905,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
         write_ets_state(new_state)
 
-        :telemetry.execute([:lasso, :circuit_breaker, :proactive_recovery], %{count: 1}, %{
+        emit(state, [:lasso, :circuit_breaker, :proactive_recovery], %{count: 1}, %{
           instance_id: state.instance_id,
           transport: state.transport,
           from_state: :open,
@@ -1564,7 +1561,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   defp announce_recovery_attempt(state) do
     cancel_recovery_timer(state.recovery_timer_ref)
 
-    :telemetry.execute([:lasso, :circuit_breaker, :half_open], %{count: 1}, %{
+    emit(state, [:lasso, :circuit_breaker, :half_open], %{count: 1}, %{
       instance_id: state.instance_id,
       transport: state.transport,
       from_state: :open,
@@ -1596,7 +1593,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
     write_ets_state(new_state)
 
-    :telemetry.execute([:lasso, :circuit_breaker, :close], %{count: 1}, %{
+    emit(state, [:lasso, :circuit_breaker, :close], %{count: 1}, %{
       instance_id: state.instance_id,
       transport: state.transport,
       from_state: from_state,
@@ -1651,7 +1648,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         write_ets_state(new_state)
         emit_failure_event(state, error_category)
 
-        :telemetry.execute([:lasso, :circuit_breaker, :open], %{count: 1}, %{
+        emit(state, [:lasso, :circuit_breaker, :open], %{count: 1}, %{
           instance_id: state.instance_id,
           transport: state.transport,
           from_state: :closed,
@@ -1703,7 +1700,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         write_ets_state(new_state)
         emit_failure_event(state, error_category)
 
-        :telemetry.execute([:lasso, :circuit_breaker, :open], %{count: 1}, %{
+        emit(state, [:lasso, :circuit_breaker, :open], %{count: 1}, %{
           instance_id: state.instance_id,
           transport: state.transport,
           from_state: :half_open,
@@ -1725,7 +1722,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   defp emit_failure_event(state, error_category) do
-    :telemetry.execute(
+    emit(
+      state,
       [:lasso, :circuit_breaker, :failure],
       %{count: 1},
       %{
@@ -1756,15 +1754,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     breaker_id = {state.instance_id, state.transport}
 
     control_health = if failure_drop_pending?(state), do: :degraded, else: state.control_health
-
-    :ets.insert(:lasso_instance_state, {
-      {:circuit, state.instance_id, state.transport},
-      %{
-        state: state.state,
-        error: state.last_open_error,
-        recovery_deadline_ms: state.recovery_deadline_ms
-      }
-    })
 
     snapshot = %Snapshot{
       breaker_id: breaker_id,
@@ -1869,28 +1858,30 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           nil
       end
 
+    Enum.each(subjects(state), &publish_instance_event(state, &1, from, to, reason, error_info))
+  end
+
+  defp publish_instance_event(state, instance_id, from, to, reason, error_info) do
     {chain_id, refs} =
       try do
         chain_id =
-          case Catalog.get_instance(state.instance_id) do
+          case Catalog.get_instance(instance_id) do
             {:ok, %{chain_id: id}} when is_integer(id) and id > 0 -> id
             _ -> nil
           end
 
-        refs = Catalog.get_instance_refs(state.instance_id)
+        refs = Catalog.get_instance_refs(instance_id)
         {chain_id, refs}
       rescue
         ArgumentError ->
-          Logger.debug(
-            "Catalog unavailable for circuit event fan-out (instance: #{state.instance_id})"
-          )
+          Logger.debug("Catalog unavailable for circuit event fan-out (instance: #{instance_id})")
 
           {nil, []}
       end
 
     if is_integer(chain_id) and chain_id > 0 do
       Enum.each(refs, fn profile ->
-        provider_id = Catalog.reverse_lookup_provider_id(profile, chain_id, state.instance_id)
+        provider_id = Catalog.reverse_lookup_provider_id(profile, chain_id, instance_id)
 
         event =
           {:circuit_breaker_event,
@@ -1899,8 +1890,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
              profile: profile,
              chain: chain_id,
              chain_id: chain_id,
-             provider_id: provider_id || state.instance_id,
-             instance_id: state.instance_id,
+             provider_id: provider_id || instance_id,
+             instance_id: instance_id,
              transport: state.transport,
              from: from,
              to: to,
@@ -1918,6 +1909,24 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       end)
     end
   end
+
+  defp emit(state, event, measurements, metadata) do
+    for instance_id <- subjects(state),
+        do: :telemetry.execute(event, measurements, %{metadata | instance_id: instance_id})
+  end
+
+  # A socket's WS breaker speaks for every instance attached to the socket, so metrics and
+  # dashboard events keep their per-instance identity.
+  defp subjects(%{transport: :ws, instance_id: socket_id}) do
+    case Catalog.get_ws_socket(socket_id) do
+      {:ok, %{instances: instances}} -> instances
+      {:error, :not_found} -> []
+    end
+  rescue
+    ArgumentError -> []
+  end
+
+  defp subjects(state), do: [state.instance_id]
 
   defp truncate_error_message(msg) when is_binary(msg) do
     if String.length(msg) > 100 do
@@ -1952,9 +1961,23 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   defp extract_error_info(_), do: nil
 
-  @doc """
-  Returns the registry name for a provider transport circuit breaker.
-  """
+  @doc "Names the breaker that judges an instance's transport: its own for HTTP, its socket's for WS."
+  @spec owner({String.t(), transport()}) :: {String.t() | nil, transport()}
+  def owner({instance_id, :ws}), do: {Catalog.ws_socket_id(instance_id), :ws}
+  def owner({_instance_id, :http} = id), do: id
+
+  @doc "Breaker configuration for a transport, with the application's overrides applied."
+  @spec transport_config(transport()) :: map()
+  def transport_config(transport) do
+    base = %{failure_threshold: 5, recovery_timeout: 60_000, success_threshold: 2}
+    base = if transport == :ws, do: %{base | success_threshold: 1}, else: base
+
+    base
+    |> Map.merge(Map.new(Application.get_env(:lasso, :circuit_breaker, [])))
+    |> Map.put(:shared_mode, true)
+  end
+
+  @doc "Returns the registry name for a circuit breaker."
   @spec via_name({String.t(), atom()}) :: {:via, Registry, {Lasso.Registry, term()}}
   def via_name({instance_id, transport}) when is_binary(instance_id) do
     {:via, Registry, {Lasso.Registry, {:circuit_breaker, "#{instance_id}:#{transport}"}}}
