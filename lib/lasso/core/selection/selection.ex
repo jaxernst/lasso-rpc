@@ -696,7 +696,10 @@ defmodule Lasso.RPC.Selection do
     |> transports_to_check()
     |> Enum.filter(&(&1 in available_transports))
     |> Enum.flat_map(fn t ->
-      fetch_channel(plan, candidate, t, method, deadline_us)
+      fetch_channel(plan, candidate, t, method,
+        deadline_us: deadline_us,
+        await_connect: transport == :ws
+      )
     end)
   end
 
@@ -704,8 +707,8 @@ defmodule Lasso.RPC.Selection do
   defp transports_to_check(:ws), do: [:ws]
   defp transports_to_check(_), do: [:http, :ws]
 
-  defp fetch_channel(plan, candidate, transport, method, deadline_us) do
-    case TransportRegistry.get_channel_from_plan(plan, candidate, transport, method, deadline_us) do
+  defp fetch_channel(plan, candidate, transport, method, opts) do
+    case TransportRegistry.get_channel_from_plan(plan, candidate, transport, method, opts) do
       {:ok, channel} -> [channel]
       _ -> []
     end
@@ -803,7 +806,8 @@ defmodule Lasso.RPC.Selection do
 
   @doc """
   The channel a captured provider serves over `transport`, bound to the capture's provider
-  config, instance and generation. `opts` may carry a `:deadline_us`.
+  config, instance and generation. `opts` may carry a `:deadline_us`, and `await_connect: true`
+  when the caller can use no other transport.
   """
   @spec channel(tuple(), String.t(), :http | :ws, keyword()) ::
           {:ok, Channel.t()} | {:error, term()}
@@ -817,7 +821,7 @@ defmodule Lasso.RPC.Selection do
         plan.chain_id,
         provider_id,
         transport,
-        Keyword.take(opts, [:deadline_us]) ++
+        Keyword.take(opts, [:deadline_us, :await_connect]) ++
           [
             provider_config: provider.config,
             instance_id: provider.instance_id,

@@ -161,7 +161,7 @@ defmodule Lasso.RPC.TransportRegistry do
   end
 
   @doc false
-  @spec get_channel_from_plan(RoutingPlan.t(), map(), transport(), binary(), integer() | nil) ::
+  @spec get_channel_from_plan(RoutingPlan.t(), map(), transport(), binary(), keyword()) ::
           {:ok, Channel.t()} | {:error, term()}
   def get_channel_from_plan(
         %RoutingPlan{} = plan,
@@ -173,16 +173,22 @@ defmodule Lasso.RPC.TransportRegistry do
         },
         transport,
         method,
-        deadline_us \\ nil
+        opts \\ []
       )
       when is_binary(provider_id) and is_binary(instance_id) and is_map(provider_config) and
              generation == plan.generation and transport in [:http, :ws] and is_binary(method) do
-    get_canonical_channel(plan.profile, plan.chain_id, provider_id, transport,
-      method: method,
-      deadline_us: deadline_us,
-      provider_config: provider_config,
-      instance_id: instance_id,
-      route_generation: generation
+    get_canonical_channel(
+      plan.profile,
+      plan.chain_id,
+      provider_id,
+      transport,
+      Keyword.take(opts, [:deadline_us, :await_connect]) ++
+        [
+          method: method,
+          provider_config: provider_config,
+          instance_id: instance_id,
+          route_generation: generation
+        ]
     )
   end
 
@@ -240,7 +246,8 @@ defmodule Lasso.RPC.TransportRegistry do
   defp do_get_channel(profile, chain_id, provider_id, transport, opts) do
     deadline_us = opts[:deadline_us] || System.monotonic_time(:microsecond) + @registry_call_us
 
-    if transport == :ws, do: await_first_connect(opts[:instance_id], deadline_us)
+    if transport == :ws and opts[:await_connect],
+      do: await_first_connect(opts[:instance_id], deadline_us)
 
     case remaining_ms(deadline_us) do
       0 ->
@@ -261,9 +268,10 @@ defmodule Lasso.RPC.TransportRegistry do
   defp remaining_ms(deadline_us),
     do: max(div(deadline_us - System.monotonic_time(:microsecond) + 999, 1_000), 0)
 
-  # A socket still on its first connect is about to become usable, so the caller waits for
-  # it within its own deadline rather than being refused as having no channel. A socket that
-  # has failed or dropped since is refused at once so routing can move on.
+  # A socket still on its first connect is about to become usable, so a caller that can use
+  # no other transport (`await_connect: true`) waits for it within its own deadline rather
+  # than being refused as having no channel. Other callers are refused at once and use HTTP.
+  # A socket that has failed or dropped since is refused at once so routing can move on.
   defp await_first_connect(instance_id, deadline_us) when is_binary(instance_id) do
     with %{status: :connecting} <- InstanceState.read_ws_status(instance_id),
          wait when wait > 0 <- min(remaining_ms(deadline_us), @first_connect_poll_ms) do

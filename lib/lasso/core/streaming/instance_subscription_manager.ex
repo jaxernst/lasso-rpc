@@ -537,9 +537,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
          {instance, sub_key, connection_id, attachment, timeout_ms}
        ) do
     decision =
-      with {:ok, lease} <-
+      with {:ok, projection} <- committed_attachment(state, instance),
+           {:ok, lease} <-
              ProviderCapacity.acquire(:subscription, fn ->
-               subscription_facts(state, instance, sub_key, attachment)
+               subscription_facts(state, instance, sub_key, attachment, projection)
              end) do
         subscribe_with_lease(state.socket_id, instance, sub_key, timeout_ms, lease)
       end
@@ -596,7 +597,24 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  defp subscription_facts(state, instance, key, attachment) do
+  # One committed snapshot decides a new acquisition: the instance must still be attached to
+  # this socket there, and the capacity facts carry that snapshot's projection. A withdrawn
+  # instance is refused as if its manager were gone, so the pool selects a current one. A
+  # socket with no committed row answers from the instances it was prepared with.
+  defp committed_attachment(%{socket_id: socket_id} = state, instance) do
+    {attached, projection} =
+      case Catalog.snapshot() do
+        %{fleet: %{rows: %{{:ws_socket, ^socket_id} => socket}}} = snapshot ->
+          {socket.instances, snapshot[:projection]}
+
+        snapshot ->
+          {state.attached, (snapshot || %{})[:projection]}
+      end
+
+    if instance in attached, do: {:ok, projection}, else: {:error, :noproc}
+  end
+
+  defp subscription_facts(state, instance, key, attachment, projection) do
     {profile, provider} =
       case attachment do
         {profile, _, provider, _} -> {profile, provider}
@@ -610,7 +628,7 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       profile: profile,
       provider_id: provider,
       subscription_kind: elem(key, 0),
-      projection: (Catalog.snapshot() || %{})[:projection]
+      projection: projection
     }
   end
 

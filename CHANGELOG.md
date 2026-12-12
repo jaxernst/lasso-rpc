@@ -17,8 +17,9 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A physical socket connects only once the committed publication holds it, and a WebSocket request that finds a committed socket on its first connect waits for it within its deadline instead of being refused.
-- A stream backfill whose instance a publication withdraws or replaces keeps that provider ID selectable and waits for a current source within the recovery deadline; only an instance that actually failed is excluded.
+- A physical socket connects only once the committed publication holds it. A request that can use only WebSocket and finds a committed socket on its first connect waits for it within its deadline instead of being refused; a request that can also use HTTP goes over HTTP.
+- A stream backfill excludes a failed source only while its provider ID still names the instance that failed, so a replacement under that ID is selectable, and a source withdrawn mid-run leaves the range waiting for a current source within the recovery deadline.
+- A new upstream subscription for an instance the committed publication no longer attaches to its socket is refused before any capacity call or `eth_subscribe`, and the stream subscribes on a current instance.
 - Each physical socket owns one WS circuit breaker, keyed `{socket_id, :ws}` and supervised with the socket. `Lasso.Core.Support.CircuitBreaker.owner/1` resolves the breaker that judges an instance's transport. WS circuit metrics and events keep their per-instance labels, and withdrawing one attached instance leaves the shared breaker as it was.
 - A physical socket stores its connection status once, under its socket ID. `Lasso.Providers.InstanceState.read_ws_status/1` resolves an attached instance to its socket, `InstanceState.read_socket_status/1` reads a socket by ID, and the status clears when the socket retires.
 - Circuit breakers no longer mirror their state into `{:circuit, id, transport}` rows of `:lasso_instance_state`; read the breaker snapshot instead. `Lasso.Core.Support.CircuitBreaker.signal_recovery_cast/1`, which had no effect, is removed.

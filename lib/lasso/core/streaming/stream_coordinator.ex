@@ -1645,18 +1645,18 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
         state.profile_admission
       )
 
-    # A failure counts against the instance that failed. Once a later publication withdraws
-    # or replaces that instance, its provider ID stays selectable and the range waits for a
-    # current source within the recovery deadline.
+    # A failure counts against the instance that failed. When a later publication has withdrawn
+    # it and no source remains, the range waits for a current one within the recovery deadline.
     withdrawn? = withdrawn?(capture, previous.plan.channel)
+    failed = {previous.plan.channel.provider_id, previous.plan.channel.instance_id}
 
     retries = Enum.reject(previous.admission_retries, &(&1 == context.http_provider_id))
     retries = if retryable?, do: retries ++ [context.http_provider_id], else: retries
 
     excluded =
-      if retryable? or withdrawn?,
+      if retryable?,
         do: previous.excluded_providers,
-        else: Enum.uniq([context.http_provider_id | previous.excluded_providers])
+        else: Enum.uniq([failed | previous.excluded_providers])
 
     queued = Enum.uniq(excluded ++ retries)
     selection = backfill_source(capture, context.new_provider_id, queued, queued)
@@ -1954,6 +1954,9 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
   # The ranked choice, then the preferred provider. A nil ranking exclusion takes the
   # preferred provider alone.
   defp backfill_source(capture, preferred, excluded, ranked_exclusion) do
+    excluded = current_exclusions(capture, excluded)
+    ranked_exclusion = ranked_exclusion && current_exclusions(capture, ranked_exclusion)
+
     with :none <- ranked_backfill_source(capture, ranked_exclusion),
          false <- preferred in excluded,
          {:ok, %Channel{}} = selected <- Selection.channel(capture, preferred, :http) do
@@ -1962,6 +1965,22 @@ defmodule Lasso.Core.Streaming.StreamCoordinator do
       {:ok, %Channel{}} = selected -> selected
       _ -> {:error, :no_http_provider}
     end
+  end
+
+  # A provider ID stays excluded for the whole recovery. A failed source, kept as its provider
+  # ID and instance, stays excluded only while the capture still resolves that provider to the
+  # instance that failed, so a replacement under the same ID is selectable.
+  defp current_exclusions(capture, excluded) do
+    Enum.flat_map(excluded, fn
+      {provider_id, instance} ->
+        case Selection.provider(capture, provider_id) do
+          {:ok, _, %{instance_id: ^instance}, _} -> [provider_id]
+          _ -> []
+        end
+
+      provider_id ->
+        [provider_id]
+    end)
   end
 
   defp ranked_backfill_source({:ok, _snapshot, plan} = capture, excluded)

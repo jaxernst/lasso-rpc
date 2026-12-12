@@ -2,8 +2,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.{ChainConfig, ConfigStore}
+  alias Lasso.Config.ChainConfig.Routing
+  alias Lasso.Core.Streaming.{InstanceSubscriptionManager, UpstreamSubscriptionPool}
   alias Lasso.Fleet.Source
-  alias Lasso.Providers.{Catalog, InstanceId, InstanceSupervisor, SocketSupervisor}
+  alias Lasso.Providers.{Catalog, InstanceId, InstanceState, InstanceSupervisor, SocketSupervisor}
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
   @moduletag :harness
@@ -75,6 +77,10 @@ defmodule Lasso.Harness.FleetProjectionTest do
             send(owner, {:capacity, :connection, target, build(projection), :denied})
             {:deny, 100, :protected_socket}
         end
+
+      :subscription, %{target: target, projection: projection} ->
+        send(owner, {:capacity, :subscription, target, build(projection)})
+        {:ok, nil}
 
       _kind, _facts ->
         {:ok, nil}
@@ -296,7 +302,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
   test "a live subscription keeps every event across a publication that retains its socket",
        %{original: original, source: source} do
-    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: nil} end)
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
     upstream = Fleet.start!(self(), "projection-retained")
     script_chain(upstream, chain)
     document = gap_document("retained", [upstream])
@@ -317,7 +323,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
       a = built_for(document)
       assert_receive {:capacity, :connection, ^ws, ^a}, 5_000
       wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/retained/priority/31337")
-      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], c: nil, late: nil}
+      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], held: nil, late: nil}
       Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
       w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
       w = emit(w, chain, w.subs[upstream.name], 101..103)
@@ -337,13 +343,74 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  # The stream's pool is held too, so the manager answers the queued acquisition before the
+  # pool learns of the withdrawal.
+  test "a queued subscription for an instance a commit withdrew subscribes on the current one",
+       %{original: original, source: source} do
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
+    upstream = Fleet.start!(self(), "projection-queued")
+    script_chain(upstream, chain)
+    document = gap_document("queued", [upstream])
+    [provider] = chain(document).providers
+    moved = %{provider | url: upstream.url <> "/moved"}
+    replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: [moved]})
+    withdrawn = {:instance, InstanceId.derive(31_337, provider), :ws}
+    current = {:instance, InstanceId.derive(31_337, moved), :ws}
+    manager = InstanceSubscriptionManager.via_socket(InstanceId.socket_id(31_337, provider))
+    pool = UpstreamSubscriptionPool.via("queued", 31_337)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      built_for(document)
+      Rpc.await_upstream_websocket(rpc(document), upstream)
+      :ok = :sys.suspend(manager)
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/queued/priority/31337")
+      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], held: nil, late: nil}
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+
+      Settle.await("an acquisition queued on the socket's manager", fn ->
+        {:messages, messages} = Process.info(GenServer.whereis(manager), :messages)
+
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:acquire, _, _, _, _, _}}, &1)),
+          do: {:ok, :queued}
+      end)
+
+      :ok = :sys.suspend(pool)
+
+      publication =
+        Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
+
+      b = built_for(replaced)
+
+      Settle.await("the replacement committed", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      :ok = :sys.resume(manager)
+      :sys.get_state(manager)
+      :ok = :sys.resume(pool)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
+      assert_receive {:capacity, :subscription, ^current, ^b}, 5_000
+      refute_received {:capacity, :subscription, ^withdrawn, _}
+      w = emit(w, chain, w.subs[upstream.name], 101..102)
+      assert [_] = w.subs[upstream.name]
+      assert :ok = Task.await(publication, 20_000)
+      Rpc.close!(wire)
+    after
+      for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
+      Fleet.stop(upstream)
+      Agent.stop(chain)
+    end
+  end
+
   # A serves the stream and B replaces it over WebSocket. C, which has no socket, is the
   # backfill's first source until a publication replaces it with D under C's provider ID
   # while B's block reads fail.
   @tag timeout: 60_000
   test "a backfill whose source is replaced mid-run fills the gap from the replacement",
        %{original: original, source: source} do
-    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: nil} end)
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
     [a, b, c, d] = for name <- ~w(a b c d), do: Fleet.start!(self(), "projection-gap-#{name}")
     Enum.each([a, b, c, d], &script_chain(&1, chain))
     document = gap_document("gap", [a, b, c])
@@ -351,7 +418,16 @@ defmodule Lasso.Harness.FleetProjectionTest do
     built_for(document)
     port = LassoWeb.Endpoint.config(:http)[:port]
     wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/gap/priority/31337")
-    w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], c: c.name, late: nil}
+
+    w = %{
+      ref: wire.reference,
+      sub: nil,
+      events: [],
+      subs: %{},
+      holds: [],
+      held: c.name,
+      late: nil
+    }
 
     try do
       Rpc.await_upstream_websocket(rpc(document), a)
@@ -367,7 +443,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
       [_, _, provider] = chain(document).providers
       providers = List.replace_at(chain(document).providers, 2, %{provider | url: d.url})
       replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: providers})
-      Agent.update(chain, &%{&1 | failing: b.name})
+      Agent.update(chain, &%{&1 | failing: [b.name]})
 
       # C retires once its held read finishes, so the push acknowledges after the release.
       replacement =
@@ -408,14 +484,102 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  test "a transaction confirmation acquires under the publication current when it runs",
+  # A serves the stream and B replaces it over WebSocket while B's block reads fail. Of C and
+  # D, which have no socket, the backfill's first choice fails and the second holds its read
+  # until a publication replaces the failed one under its provider ID and withdraws the other.
+  @tag timeout: 60_000
+  test "a backfill source that failed is selectable again once replaced under its ID",
        %{original: original, source: source} do
-    upstream = Fleet.start!(self(), "projection-confirmation")
+    {:ok, chain} =
+      Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: [], racing: []} end)
+
+    fleets = for name <- ~w(a b c d e), do: Fleet.start!(self(), "projection-exclusion-#{name}")
+    [a, b, c, d, e] = fleets
+    Enum.each(fleets, &script_chain(&1, chain))
+    document = gap_document("exclusion", [a, b, c, d])
+    assert :ok = Source.push({source, 1, original ++ [document]})
+    built_for(document)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/exclusion/priority/31337")
+    w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], held: nil, late: nil}
+
+    try do
+      Rpc.await_upstream_websocket(rpc(document), a)
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[a.name] != nil), "subscriptions on A")
+      w = emit(w, chain, w.subs[a.name], 101..105)
+
+      Agent.update(
+        chain,
+        &%{&1 | head: 108, dead: a.name, failing: [b.name], racing: [c.name, d.name]}
+      )
+
+      :ok = Fleet.suspend_listener(a)
+      for report <- w.subs[a.name], do: send(report.connection, :fixture_disconnect)
+      w = gap_until(w, &(&1.holds != []), "a backfill read held after another source failed")
+      %{hold: held, failing: [failed | _]} = Agent.get(chain, & &1)
+
+      providers =
+        for provider <- chain(document).providers, provider.id != held do
+          if provider.id == failed, do: %{provider | url: e.url}, else: provider
+        end
+
+      replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: providers})
+      replacement_http = {:instance, InstanceId.derive(31_337, List.last(providers)), :http}
+
+      # The held source retires once its read finishes, so the push acknowledges after the
+      # release.
+      replacement =
+        Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
+
+      current = built_for(replaced)
+
+      Settle.await("the replacement committed", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      Agent.update(chain, &%{&1 | hold: nil})
+      held_fleet = Enum.find(fleets, &(&1.name == held))
+
+      for token <- w.holds do
+        :ok = Fleet.release(held_fleet, token, {:answer, gap_block(105)})
+      end
+
+      w =
+        gap_until(
+          %{w | holds: []},
+          &(length(&1.events) == 8),
+          "the gap from the replacement",
+          20_000
+        )
+
+      Agent.update(chain, &%{&1 | head: 109})
+      for report <- w.subs[b.name], do: Fleet.notify(report, gap_block(109))
+      w = gap_until(w, &(length(&1.events) == 9), "head 109 from B")
+
+      assert Enum.map(w.events, &hex(&1["number"])) == Enum.to_list(101..109)
+      assert Enum.map(w.events, & &1["hash"]) == Enum.map(101..109, &gap_block(&1)["hash"])
+      assert_received {:capacity, :system_dispatch, ^replacement_http, ^current}
+      assert :ok = Task.await(replacement, 20_000)
+      assert {c.name, d.name} in [{failed, held}, {held, failed}]
+    after
+      if Process.alive?(wire.pid), do: Rpc.close!(wire)
+      Fleet.resume_listener(a)
+      Enum.each(fleets, &Fleet.stop/1)
+      Agent.stop(chain)
+    end
+  end
+
+  test "a transaction confirmation asks its reserved relay under the publication current when it runs",
+       %{original: original, source: source} do
+    relay = Fleet.start!(self(), "projection-confirmation-relay")
+    reader = Fleet.start!(self(), "projection-confirmation-reader")
     held = make_ref()
-    Fleet.script(upstream, "eth_sendRawTransaction", [{:hold, held}], {:answer, "0x0"})
-    Fleet.script(upstream, "eth_getTransactionByHash", [], {:answer, nil})
-    document = http_only(document("confirmation", upstream, ""))
-    [target] = http_targets(document)
+    Fleet.script(relay, "eth_sendRawTransaction", [{:hold, held}], {:answer, "0x0"})
+    Fleet.script(relay, "eth_getTransactionByHash", [], {:answer, nil})
+    Fleet.script(reader, "eth_getTransactionByHash", [], {:answer, nil})
+    document = relay_document("confirmation", relay, reader)
+    [target, reader_target] = http_targets(document)
 
     try do
       assert :ok = Source.push({source, 1, original ++ [document]})
@@ -428,12 +592,20 @@ defmodule Lasso.Harness.FleetProjectionTest do
       b = built_for(document)
 
       rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
-      assert :ok = Fleet.release(upstream, held, rejection)
+      assert :ok = Fleet.release(relay, held, rejection)
       assert_receive {:capacity, :system_dispatch, ^target, confirmed}, 5_000
       assert confirmed == b
+
+      assert_receive {:fleet, _,
+                      %{fleet: relay_name, request: %{"method" => "eth_getTransactionByHash"}}},
+                     5_000
+
+      assert relay_name == relay.name
       assert %{body: %{"error" => _}} = Task.await(send)
+      refute_received {:capacity, _, ^reader_target, _}
     after
-      Fleet.stop(upstream)
+      Fleet.stop(relay)
+      Fleet.stop(reader)
     end
   end
 
@@ -530,6 +702,47 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  test "a pinned request free to use HTTP answers over HTTP while its socket first connects",
+       %{original: original, source: source} do
+    capacity = Application.fetch_env!(:lasso, :projection_capacity)
+
+    owner = self()
+
+    Application.put_env(:lasso, :projection_capacity, fn
+      :connection, facts ->
+        send(owner, {:connecting, self()})
+
+        receive do
+          :open -> :ok
+        after
+          5_000 -> :ok
+        end
+
+        capacity.(:connection, facts)
+
+      kind, facts ->
+        capacity.(kind, facts)
+    end)
+
+    upstream = Fleet.start!(self(), "projection-either")
+    document = document("either", upstream, "/either")
+    query = URI.encode_query(provider_override: "node")
+    pinned = %{rpc_url: rpc(document).rpc_url <> "?" <> query}
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      started = System.monotonic_time(:millisecond)
+      assert %{status: 200, body: %{"result" => _}} = Rpc.call(pinned, @method)
+      assert System.monotonic_time(:millisecond) - started < 1_000
+      assert_receive {:fleet, _, %{transport: :http, request: %{"method" => @method}}}
+      assert %{status: :connecting} = InstanceState.read_ws_status(instance_id(document))
+      assert_receive {:connecting, connection}, 5_000
+      send(connection, :open)
+    after
+      Fleet.stop(upstream)
+    end
+  end
+
   test "preflight keys document results by profile ID and keeps whole-fleet checks",
        %{original: original, source: source} do
     upstream = Fleet.start!(self(), "projection-preflight")
@@ -606,12 +819,16 @@ defmodule Lasso.Harness.FleetProjectionTest do
     put_in(doc, [:chains, "anvil"], %{chain(doc) | providers: providers})
   end
 
-  defp chain(document), do: document.chains["anvil"]
-
-  defp http_only(document) do
-    providers = for provider <- chain(document).providers, do: %{provider | ws_url: nil}
-    put_in(document, [:chains, "anvil"], %{chain(document) | providers: providers})
+  # Sends go only to the reserved relay; every other request uses the reader.
+  defp relay_document(id, relay, reader) do
+    doc = reader_document(id, relay, reader)
+    [relay_provider, reader_provider] = chain(doc).providers
+    providers = [relay_provider, %{reader_provider | id: "reader", name: "Reader", priority: 1}]
+    routing = %Routing{reserved: ["node"], routes: %{"sends" => {:only, ["node"]}}}
+    put_in(doc, [:chains, "anvil"], %{chain(doc) | providers: providers, routing: routing})
   end
+
+  defp chain(document), do: document.chains["anvil"]
 
   defp bad_url(document), do: %{hd(chain(document).providers) | url: "ftp://127.0.0.1/bad"}
 
@@ -651,7 +868,8 @@ defmodule Lasso.Harness.FleetProjectionTest do
   end
 
   # Every upstream serves one chain at `head`. The dead one drops each request, the failing
-  # one refuses HTTP, and numbered block reads over HTTP on the held one wait for release.
+  # ones refuse HTTP, and numbered block reads over HTTP on the held one wait for release.
+  # Of the racing upstreams, the first asked over HTTP fails from then on and the other holds.
   defp script_chain(fleet, chain) do
     respond = fn answer ->
       {:respond,
@@ -660,8 +878,8 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
          cond do
            state.dead == fleet.name -> {:disconnect, 1011}
-           state.failing == fleet.name and transport == :http -> {:status, 503, [], "down"}
-           true -> answer.(request, transport, state)
+           transport == :http and failing?(chain, fleet.name) -> {:status, 503, [], "down"}
+           true -> answer.(request, transport, Agent.get(chain, & &1))
          end
        end}
     end
@@ -690,6 +908,18 @@ defmodule Lasso.Harness.FleetProjectionTest do
       [],
       respond.(fn _, _, _ -> {:answer, hex(System.unique_integer([:positive]))} end)
     )
+  end
+
+  defp failing?(chain, name) do
+    Agent.get_and_update(chain, fn
+      %{racing: [_ | _] = racing} = s ->
+        if name in racing,
+          do: {true, %{s | racing: [], failing: [name | s.failing], hold: hd(racing -- [name])}},
+          else: {name in s.failing, s}
+
+      s ->
+        {name in s.failing, s}
+    end)
   end
 
   defp gap_block(n) do
@@ -749,11 +979,11 @@ defmodule Lasso.Harness.FleetProjectionTest do
   defp gap_track(w, %{transport: :ws, request: %{"method" => "eth_subscribe"}} = report),
     do: update_in(w.subs, &Map.update(&1, report.fleet, [report], fn r -> r ++ [report] end))
 
-  defp gap_track(%{c: c} = w, %{fleet: c, transport: :http, action: {:hold, token}}),
+  defp gap_track(w, %{transport: :http, action: {:hold, token}}),
     do: %{w | holds: w.holds ++ [token]}
 
-  defp gap_track(%{c: c, late: late} = w, %{
-         fleet: c,
+  defp gap_track(%{held: held, late: late} = w, %{
+         fleet: held,
          transport: :http,
          request: %{"method" => "eth_getBlockByNumber", "params" => ["0x" <> _ | _]}
        })

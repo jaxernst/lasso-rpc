@@ -263,12 +263,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
   # Narrow the capture to the providers the classified request may reach.
   defp capture_routing(%{routing_capture: nil} = ctx) do
-    capture =
-      ctx.routing_profile
-      |> Selection.capture(ctx.chain_id, ctx.opts.profile_admission)
-      |> Selection.route(ctx.method, RequestContext.execution_safety(ctx))
-
-    %{ctx | routing_capture: capture}
+    capture = Selection.capture(ctx.routing_profile, ctx.chain_id, ctx.opts.profile_admission)
+    routed = Selection.route(capture, ctx.method, RequestContext.execution_safety(ctx))
+    owned = owned_channel(ctx.opts.captured_channel, capture, RequestContext.deadline_us(ctx))
+    %{ctx | routing_capture: routed, opts: %{ctx.opts | captured_channel: owned}}
   end
 
   defp capture_routing(ctx), do: ctx
@@ -394,14 +392,11 @@ defmodule Lasso.RPC.RequestPipeline do
     |> channel_source(opts)
   end
 
-  defp channel_source(:captured, %RequestOptions{captured_channel: channel}) do
-    fn ctx ->
-      case channel do
-        %Channel{} -> owned_channel(channel, ctx.routing_capture, RequestContext.deadline_us(ctx))
-        {:unavailable, _} = unavailable -> unavailable
-      end
-    end
-  end
+  defp channel_source(:captured, %RequestOptions{captured_channel: %Channel{} = channel}),
+    do: fn _ctx -> [channel] end
+
+  defp channel_source(:captured, %RequestOptions{captured_channel: {:unavailable, _} = refused}),
+    do: fn _ctx -> refused end
 
   defp channel_source(:selection, %RequestOptions{profile: profile} = opts) do
     fn %RequestContext{chain_id: chain_id} = ctx ->
@@ -497,21 +492,27 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # Owned work borrows its owner's channel. Under a host projection it acquires over its own
-  # capture instead, which must still hold that instance.
-  defp owned_channel(channel, {:ok, %{projection: projection}, _} = capture, deadline_us)
+  # Owned work borrows its owner's channel. Under a host projection it takes that instance's
+  # channel from the request's unrouted capture, the one its dispatch facts come from, and the
+  # instance must still be a member there; the method's route does not matter.
+  defp owned_channel(
+         %Channel{} = channel,
+         {:ok, %{projection: projection}, _} = capture,
+         deadline_us
+       )
        when projection != nil do
     instance = channel.instance_id
 
     case Selection.channel(capture, channel.provider_id, channel.transport,
-           deadline_us: deadline_us
+           deadline_us: deadline_us,
+           await_connect: true
          ) do
-      {:ok, %Channel{instance_id: ^instance} = current} -> [current]
+      {:ok, %Channel{instance_id: ^instance} = current} -> current
       _ -> {:unavailable, %{catalog_status: :instance_withdrawn}}
     end
   end
 
-  defp owned_channel(channel, _capture, _deadline_us), do: [channel]
+  defp owned_channel(channel, _capture, _deadline_us), do: channel
 
   defp strict_pin_serves_history?(declaration, _ctx) when map_size(declaration) == 0, do: true
 
@@ -2471,17 +2472,27 @@ defmodule Lasso.RPC.RequestPipeline do
     )
   end
 
+  # A request free to use either transport waits on its socket's first connect only when the
+  # provider gives it no HTTP channel.
   @spec get_provider_channels(String.t(), atom() | nil, integer(), term()) :: [Channel.t()]
-  defp get_provider_channels(provider_id, transport_override, deadline_us, captured) do
-    for transport <- if(transport_override, do: [transport_override], else: [:http, :ws]),
-        {:ok, channel} <- [captured_channel(captured, provider_id, transport, deadline_us)],
-        do: channel
+  defp get_provider_channels(provider_id, nil, deadline_us, captured) do
+    http = captured_channel(captured, provider_id, :http, deadline_us, false)
+    http ++ captured_channel(captured, provider_id, :ws, deadline_us, http == [])
   end
 
-  defp captured_channel(captured, provider_id, transport, deadline_us) do
-    Selection.channel(captured, provider_id, transport, deadline_us: deadline_us)
+  defp get_provider_channels(provider_id, transport, deadline_us, captured),
+    do: captured_channel(captured, provider_id, transport, deadline_us, true)
+
+  defp captured_channel(captured, provider_id, transport, deadline_us, await?) do
+    case Selection.channel(captured, provider_id, transport,
+           deadline_us: deadline_us,
+           await_connect: await?
+         ) do
+      {:ok, channel} -> [channel]
+      {:error, _} -> []
+    end
   catch
-    :exit, reason -> {:error, reason}
+    :exit, _reason -> []
   end
 
   @spec min_recovery_time(atom() | nil, RequestContext.t()) :: non_neg_integer() | nil

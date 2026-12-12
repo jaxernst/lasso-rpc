@@ -69,15 +69,19 @@ capture of the committed publication, and a failover that refreshes a stale plan
 takes both from the fresh capture. Work a request starts, such as a transaction
 confirmation, a stale-read hedge or a stream backfill read, makes its own
 acquisition under the publication current when it runs and is refused if that
-publication no longer holds its instance. A stream then replans the remaining
-range onto a current instance; with no current source the range waits until the
-stream's recovery deadline, after which the stream ends continuity as it does for
-any unrecoverable gap. A lease already held keeps the facts it was acquired with.
-A build may start a physical socket's workers before it commits, but the socket
-connects only once the committed publication holds it, and every connect,
-including a restart, acquires under that publication's projection. A WebSocket
-request that finds a committed socket still on its first connect waits for it
-within its deadline. Core keeps no table of projections: each one lives in its
+publication no longer holds its instance. A new upstream subscription is likewise
+refused for an instance the committed publication no longer attaches to its
+socket, and the stream subscribes on a current one. A stream backfill then
+replans the remaining range onto a current instance, still skipping a source that
+failed while its provider ID names the instance that failed; with no current
+source the range waits until the stream's recovery deadline, after which the
+stream ends continuity as it does for any unrecoverable gap. A lease already held
+keeps the facts it was acquired with. A build may start a physical socket's
+workers before it commits, but the socket connects only once the committed
+publication holds it, and every connect, including a restart, acquires under that
+publication's projection. A request that can use only WebSocket and finds a
+committed socket still on its first connect waits for it within its deadline; a
+request that can also use HTTP goes over HTTP. Core keeps no table of projections: each one lives in its
 publication and the captures of work still running under it, and is reclaimed with
 them. A failed or rejected build leaves nothing behind, whether or not its caller
 timed out.
