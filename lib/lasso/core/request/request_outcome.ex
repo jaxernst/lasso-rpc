@@ -21,6 +21,19 @@ defmodule Lasso.RPC.RequestOutcome do
     Map.merge(facts, Outcome.request(terminal, facts))
   end
 
+  @doc """
+  Records the error a client received in place of a settled answer. The upstream facts stay,
+  and the ending, error code and category, and so billing, follow what was delivered.
+  """
+  @spec delivered(Outcome.t(), JError.t()) :: Outcome.t()
+  def delivered(outcome, %JError{code: code, category: category}) do
+    terminal =
+      {ending(:local_error, code, category), outcome.upstream_kind, outcome.served_provider, code,
+       category, outcome.capability_exhaustion}
+
+    Map.merge(outcome, Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
+  end
+
   @doc false
   @spec put_admitted_profile(map(), String.t() | nil) :: map()
   def put_admitted_profile(facts, nil), do: facts

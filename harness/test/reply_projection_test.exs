@@ -68,7 +68,7 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     with_fleet(&charges_batches/1)
   end
 
-  test "a projected batch refused byte capacity keeps its facts and projects once" do
+  test "a projected batch refused byte capacity keeps its upstream facts, bills nothing and projects once" do
     with_fleet(fn ctx -> with_response_budget(16_384, fn -> refused_batch(ctx) end) end)
   end
 
@@ -325,7 +325,13 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     assert ctx.wire |> ws(batch) |> Enum.map(&reply/1) ==
              [{"ws-balance", {:result, "0x1234"}}, {"ws-call", {:error, @reverted}}]
 
-    plain = {outcomes(), sends(ctx.fleet)}
+    plain_outcomes = outcomes()
+    plain_sends = sends(ctx.fleet)
+
+    assert [%{billable?: true, served_provider: provider}, %{error_code: 3}] =
+             Enum.sort_by(plain_outcomes, & &1.method, :desc)
+
+    assert is_binary(provider)
 
     project(fn {kind, _} = reply, context ->
       send(owner, {:hook, context.request_id})
@@ -340,7 +346,16 @@ defmodule Lasso.Harness.ReplyProjectionTest do
     assert ctx.wire |> ws(batch) |> Enum.map(&reply/1) ==
              [{"ws-balance", {:error, unavailable}}, {"ws-call", {:error, unavailable}}]
 
-    assert {outcomes(), sends(ctx.fleet)} == plain
+    refused = outcomes()
+    assert sends(ctx.fleet) == plain_sends
+    assert length(refused) == 2
+
+    for outcome <- refused do
+      assert %{ending: :local_error, error_code: -32_000, error_category: :server_error} = outcome
+      refute outcome.billable?
+    end
+
+    assert upstream_facts(refused) == upstream_facts(plain_outcomes)
     assert_received {:hook, "ws-balance"}
     assert_received {:hook, "ws-call"}
     refute_received {:hook, _}
@@ -351,6 +366,12 @@ defmodule Lasso.Harness.ReplyProjectionTest do
         stats -> stats
       end
     end)
+  end
+
+  defp upstream_facts(outcomes) do
+    outcomes
+    |> Enum.map(&Map.take(&1, [:method, :served_provider, :attempts, :upstream_kind]))
+    |> Enum.sort()
   end
 
   defp with_response_budget(bytes, fun) do

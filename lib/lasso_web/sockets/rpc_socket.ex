@@ -826,15 +826,22 @@ defmodule LassoWeb.RPCSocket do
     Capacity.release(frame, :websocket_sent)
   end
 
-  # The batch settled but its payload found no byte capacity: its facts stand and the
-  # client gets the bounded handoff failure without a second projection.
+  # The batch settled but its payload found no byte capacity. Each answered item keeps its
+  # upstream facts and records the owner error it receives instead, without a second projection.
   defp handle_forwarded_result(
-         {:error, :response_handoff_failed, %{batch_outcomes: outcomes}},
-         %{pending: items},
+         {:error, :response_handoff_failed, %{refused_items: items}},
+         _item,
          state
        ) do
-    Enum.each(outcomes, fn {outcome, _meta} -> RequestOutcome.publish(outcome) end)
-    entries = for %{respond?: true, request_id: id} <- items, do: encode(owner_error(), id)
+    error = owner_error()
+
+    Enum.each(items, fn %{outcome: outcome, respond?: respond?} ->
+      RequestOutcome.publish(
+        if respond?, do: RequestOutcome.delivered(outcome, error), else: outcome
+      )
+    end)
+
+    entries = for %{respond?: true, request_id: id} <- items, do: encode(error, id)
     batch_frame(entries, state)
   end
 

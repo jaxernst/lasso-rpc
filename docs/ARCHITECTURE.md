@@ -941,9 +941,10 @@ terminal answer and its Outcome are fixed, so it cannot change routing,
 attempts, billing facts or the Outcome. It runs inline under the same limits as
 the Outcome hook. A projected reply keeps the original reply's response-byte
 lease until it is handed off, so a batch of projected replies is charged and
-refused like one without projection. A refused WebSocket batch keeps the
-Outcomes its items reached and answers each item with the `-32000` owner error,
-without calling the callback again. If it raises, returns any other shape or returns a value
+refused like one without projection. A refused WebSocket batch answers each
+item with the `-32000` owner error without calling the callback again; each
+Outcome keeps its upstream facts and records that error, so the read is not
+billable. If it raises, returns any other shape or returns a value
 that fails to encode, an error reply is
 delivered as `Internal error` with its original code and no data, a result is
 delivered unchanged, and Core emits `[:lasso, :rpc, :reply, :hook, :failure]`.
