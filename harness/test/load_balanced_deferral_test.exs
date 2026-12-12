@@ -69,7 +69,8 @@ defmodule Lasso.Harness.LoadBalancedDeferralTest do
       pinned_read(tenant, dual, 300, "ws")
 
       instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, dual.name)
-      Settle.event(disconnected, &(&1.provider_id == instance), 10_000)
+      socket = Lasso.Providers.Catalog.ws_socket_id(instance)
+      Settle.event(disconnected, &(&1.provider_id == socket), 10_000)
       Settle.unlisten(disconnected)
 
       # Only the dual upstream's HTTP route can serve now. Weighed on its own evidence it falls

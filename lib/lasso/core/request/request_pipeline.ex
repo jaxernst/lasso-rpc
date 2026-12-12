@@ -832,7 +832,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp admit_breaker(%{channel: %Channel{instance_id: instance_id} = channel, ctx: ctx} = walk)
        when is_binary(instance_id) do
-    case CircuitBreaker.admit({instance_id, channel.transport}, RequestContext.deadline_us(ctx)) do
+    case CircuitBreaker.admit(breaker_id(channel), RequestContext.deadline_us(ctx)) do
       {:ok, receipt} ->
         {:ok, %{walk | receipt: receipt}}
 
@@ -850,6 +850,12 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {:error, :unidentified}
   end
+
+  defp breaker_id(%Channel{transport: :ws, raw_channel: %{socket_id: socket_id}}),
+    do: {socket_id, :ws}
+
+  defp breaker_id(%Channel{instance_id: instance_id, transport: transport}),
+    do: CircuitBreaker.owner({instance_id, transport})
 
   @doc "The admitted channel's dispatch inputs, once its chain identity holds."
   def reservation(%{channel: channel, ctx: ctx, rest: rest}) do

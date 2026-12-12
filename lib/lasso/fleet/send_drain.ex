@@ -28,7 +28,7 @@ defmodule Lasso.Fleet.SendDrain do
           :ok | {:error, :timeout}
   def await(records, deadline) do
     monitors =
-      for {key, retired} <- records,
+      for {key, retired, _socket} <- records,
           {pid, generation} <- Registry.lookup(__MODULE__, key),
           generation <= retired,
           uniq: true do

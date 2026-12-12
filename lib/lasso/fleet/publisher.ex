@@ -5,6 +5,7 @@ defmodule Lasso.Fleet.Publisher do
   require Logger
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.Streaming.InstanceSubscriptionManager
   alias Lasso.Fleet.{ConfigView, Reconciler, Runtime, Source, Tables}
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptProjection, RequestAggregate}
@@ -422,9 +423,9 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp announce_websocket_routes(fleet) do
-    for {{:instance, id}, %{ws_url: url}} <- fleet.rows,
-        is_binary(url),
-        pid = GenServer.whereis(Connection.via_instance_name(id)) do
+    for {{:ws_socket, id}, _socket} <- fleet.rows,
+        name <- [Connection.via_socket(id), InstanceSubscriptionManager.via_socket(id)],
+        pid = GenServer.whereis(name) do
       send(pid, :fleet_published)
     end
   end

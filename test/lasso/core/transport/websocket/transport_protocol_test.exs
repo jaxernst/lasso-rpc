@@ -58,12 +58,13 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     {:ok, connection_pid} = Connection.start_link(endpoint)
 
     assert_receive {:protocol_ws_connected, ws_pid, generation}
-    assert eventually(fn -> Connection.status(instance_id).connected end)
+    assert eventually(fn -> socket_status(instance_id).connected end)
 
     on_exit(fn ->
       stop_if_alive(connection_pid)
       stop_if_alive(breaker_pid)
       InstanceState.clear(instance_id)
+      InstanceState.clear_socket(instance_id)
 
       Enum.each(saved_config, fn
         {key, {:ok, value}} -> Application.put_env(:lasso, key, value)
@@ -71,7 +72,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       end)
     end)
 
-    channel = %{instance_id: instance_id, provider_id: endpoint.id}
+    channel = %{instance_id: instance_id, socket_id: instance_id, provider_id: endpoint.id}
 
     %{
       channel: channel,
@@ -99,7 +100,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:ok, %Response.Success{id: "duplicate-client-id"}, _io_ms} = Task.await(second)
 
     assert %{pending_requests: 0, transport_pending_requests: 0} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
   end
 
   @tag send_mode: :auto_success
@@ -131,13 +132,13 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert_receive {:protocol_ws_send, ws_pid, transport_id, _payload}
 
     assert %{connected: true, transport_pending_requests: 1, transport_pending_limit: 1} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
 
     assert {:error, %JError{category: :local_capacity_rejection, data: %{reason: :capacity}},
             _io_ms} = WebSocket.request(context.channel, rpc_request(2), 1_000)
 
     refute_receive {:protocol_ws_send, ^ws_pid, _id, _payload}, 0
-    assert Connection.status(context.instance_id).connected
+    assert socket_status(context.instance_id).connected
 
     :ok =
       TestSupport.ProtocolWSClient.acknowledge(
@@ -147,7 +148,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       )
 
     assert {:ok, %Response.Success{id: 1}, _io_ms} = Task.await(first)
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
   end
 
   test "post-write acknowledgement proves dispatch before the response", context do
@@ -226,7 +227,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
   test "does not register or send at or after the absolute deadline", context do
     {:ok, snapshot = {_ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     deadline = System.monotonic_time(:microsecond)
 
@@ -237,6 +238,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       assert {:error, :deadline} =
                Connection.register_transport(
                  context.instance_id,
+                 context.instance_id,
                  snapshot,
                  transport_id(generation, suffix),
                  self(),
@@ -245,7 +247,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                )
     end
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
     refute_receive {:protocol_ws_send, _ws_pid, _id, _payload}, 0
   end
 
@@ -275,7 +277,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:error, %JError{category: :timeout}, _io_ms} = Task.await(task)
 
     assert %{transport_pending_requests: 1, transport_tombstones: 1} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
 
     send(
       context.connection_pid,
@@ -283,7 +285,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     )
 
     assert %{connected: true, transport_tombstones: 1} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
 
     assert {:error, %JError{category: :local_capacity_rejection}, _io_ms} =
              WebSocket.request(context.channel, rpc_request("capacity"), 100)
@@ -292,7 +294,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     refute_receive {:protocol_ws_send, _ws_pid, _id, _payload}, 0
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
   end
 
@@ -313,14 +315,14 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:error, %JError{category: :timeout}, _io_ms} = Task.await(task, 1_000)
 
     assert %{transport_pending_requests: 1, transport_tombstones: 1} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
 
     refute_receive {:protocol_ws_send, ^ws_pid, ^transport_id, _payload}, 0
     send(ws_pid, :resume_protocol_ws_write)
     assert_receive {:protocol_ws_send, ^ws_pid, ^transport_id, _payload}
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
 
     refute_confirmed(attempt_ref)
@@ -349,7 +351,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                %{transport_pending_requests: 1, transport_tombstones: 1},
-               Connection.status(context.instance_id)
+               socket_status(context.instance_id)
              )
            end)
 
@@ -370,7 +372,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert new_generation != context.generation
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
   end
 
@@ -399,19 +401,20 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     refute_receive {:protocol_ws_send, _ws_pid, _id, _payload}, 0
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
   end
 
   test "uses tokenized timers and preserves a response stamped before the deadline", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     before_deadline_id = transport_id(generation, "d-minus-one")
     initial_deadline = System.monotonic_time(:microsecond) + 5_000_000
 
     assert {:ok, before_token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                before_deadline_id,
@@ -425,7 +428,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       {:transport_timeout, before_deadline_id, generation, before_token}
     )
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 1
+    assert socket_status(context.instance_id).transport_pending_requests == 1
 
     before_deadline = replace_deadline(context.connection_pid, before_deadline_id)
     raw = success_response(before_deadline_id, "0x1")
@@ -453,12 +456,13 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
     assert received_at == before_deadline - 1
     assert validated_at == before_deadline - 1
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
 
     at_deadline_id = transport_id(generation, "at-deadline")
 
     assert {:ok, at_token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                at_deadline_id,
@@ -491,7 +495,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                     _received, _validated},
                    0
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 0
     assert status.transport_diagnostics.late_or_uncorrelated_response == 1
 
@@ -499,6 +503,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
     assert {:ok, after_token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                after_deadline_id,
@@ -534,14 +539,14 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                     _received, _validated},
                    0
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 0
     assert status.transport_diagnostics.late_or_uncorrelated_response == 2
   end
 
   test "deadline drain accepts only an already-observed D-1 frame", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     for iteration <- 1..10,
         {label, offset, expected} <- [
@@ -554,6 +559,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
       assert {:ok, token} =
                Connection.register_transport(
+                 context.instance_id,
                  context.instance_id,
                  snapshot,
                  id,
@@ -601,19 +607,20 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                          0
       end
 
-      assert Connection.status(context.instance_id).transport_pending_requests == 0
+      assert socket_status(context.instance_id).transport_pending_requests == 0
     end
   end
 
   test "a D-1 frame delivered after deadline closure remains late", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     id = transport_id(generation, "late-d-minus-one")
     initial_deadline = System.monotonic_time(:microsecond) + 5_000_000
 
     assert {:ok, token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                id,
@@ -643,20 +650,21 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                    0
 
     assert eventually(fn ->
-             diagnostics = Connection.status(context.instance_id).transport_diagnostics
+             diagnostics = socket_status(context.instance_id).transport_diagnostics
              Map.get(diagnostics, :late_or_uncorrelated_response, 0) == 1
            end)
   end
 
   test "ABA-safe cancellation ignores stale timers and late responses", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     id = transport_id(generation, "cancelled")
     deadline = System.monotonic_time(:microsecond) + 5_000_000
 
     assert {:ok, token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                id,
@@ -666,14 +674,14 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
              )
 
     Connection.cancel_transport(context.instance_id, id, generation, token)
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
 
     send(context.connection_pid, {:transport_timeout, id, generation, token})
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
 
     :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, success_response(id, "late"))
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 0
     assert status.transport_diagnostics.late_or_uncorrelated_response == 1
 
@@ -684,13 +692,14 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
   test "rejects duplicate registrations and snapshots from an old generation", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     id = transport_id(generation, "duplicate-registration")
     deadline = System.monotonic_time(:microsecond) + 5_000_000
 
     assert {:ok, token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                id,
@@ -702,6 +711,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:error, :duplicate_transport_id} =
              Connection.register_transport(
                context.instance_id,
+               context.instance_id,
                snapshot,
                id,
                self(),
@@ -710,7 +720,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
              )
 
     Connection.cancel_transport(context.instance_id, id, generation, token)
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
 
     :ok = TestSupport.ProtocolWSClient.disconnect(ws_pid, :closed)
     assert_receive {:protocol_ws_connected, new_ws_pid, new_generation}
@@ -720,12 +730,17 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                {:ok, {^new_ws_pid, ^new_generation}},
-               Connection.transport_snapshot(context.instance_id, 1_000)
+               GenServer.call(
+                 Connection.via_socket(context.instance_id),
+                 :transport_snapshot,
+                 1_000
+               )
              )
            end)
 
     assert {:error, :stale_connection} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                transport_id(generation, "stale-snapshot"),
@@ -737,7 +752,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
   test "owner death removes pending registration without waiting for its deadline", context do
     {:ok, snapshot = {_ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     owner = spawn(fn -> receive do: (:stop -> :ok) end)
     id = transport_id(generation, "owner-death")
@@ -746,6 +761,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:ok, _token} =
              Connection.register_transport(
                context.instance_id,
+               context.instance_id,
                snapshot,
                id,
                owner,
@@ -753,23 +769,24 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                1_000
              )
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 1
+    assert socket_status(context.instance_id).transport_pending_requests == 1
     Process.exit(owner, :kill)
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
   end
 
   test "stale connection generations cannot complete a new pending attempt", context do
     {:ok, snapshot = {ws_pid, generation}} =
-      Connection.transport_snapshot(context.instance_id, 1_000)
+      GenServer.call(Connection.via_socket(context.instance_id), :transport_snapshot, 1_000)
 
     id = transport_id(generation, "stale-generation")
     deadline = System.monotonic_time(:microsecond) + 5_000_000
 
     assert {:ok, token} =
              Connection.register_transport(
+               context.instance_id,
                context.instance_id,
                snapshot,
                id,
@@ -789,7 +806,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       System.monotonic_time(:microsecond)
     )
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 1
     assert status.transport_diagnostics.stale_generation == 1
 
@@ -815,7 +832,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
         success_response(transport_id(context.generation, "unrelated"), "wrong-id")
       )
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 1
     assert status.transport_diagnostics.unattributable_frame == 1
     assert status.transport_diagnostics.late_or_uncorrelated_response == 1
@@ -825,7 +842,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       Jason.encode!([%{"jsonrpc" => "2.0", "id" => transport_id, "result" => "0x1"}])
 
     :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, invalid_batch)
-    assert Connection.status(context.instance_id).transport_pending_requests == 1
+    assert socket_status(context.instance_id).transport_pending_requests == 1
     refute Task.yield(task, 0)
 
     nested_id =
@@ -836,7 +853,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
     :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, nested_id)
     :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, duplicate_id)
-    assert Connection.status(context.instance_id).transport_pending_requests == 1
+    assert socket_status(context.instance_id).transport_pending_requests == 1
 
     attributable_invalid =
       Jason.encode!(%{"jsonrpc" => "1.0", "id" => transport_id, "result" => "0x1"})
@@ -844,7 +861,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     :ok = TestSupport.ProtocolWSClient.acknowledge(ws_pid, transport_id, attributable_invalid)
 
     assert {:error, %JError{data: %{reason: :unsupported_version}}, _io_ms} = Task.await(task)
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
 
     trailing_task = request_task(context.channel, "client-id", 1_000)
     assert_receive {:protocol_ws_send, ^ws_pid, trailing_id, _payload}
@@ -915,7 +932,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert classified_error.retriable? == expected_classification.retriable?
     assert classified_error.breaker_penalty? == expected_classification.breaker_penalty?
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
   end
 
   test "classifies upstream errors with the selected provider capability snapshot", context do
@@ -978,7 +995,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       System.monotonic_time(:microsecond)
     )
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
     :ok = TestSupport.ProtocolWSClient.acknowledge(ws_pid, transport_id)
 
     assert_observation(attempt_ref, :send_started)
@@ -1023,9 +1040,9 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
   test "uses one bounded Connection authorization call on the unary hot path", context do
     traced_mfas = [
-      {Connection, :authorize_transport, 6},
+      {Connection, :authorize_transport, 7},
       {Connection, :transport_snapshot, 2},
-      {Connection, :register_transport, 6},
+      {Connection, :register_transport, 7},
       {Connection, :queue_transport, 6}
     ]
 
@@ -1088,7 +1105,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       deadline_us - 1
     )
 
-    assert Connection.status(context.instance_id).transport_pending_requests == 0
+    assert socket_status(context.instance_id).transport_pending_requests == 0
     wait_for_monotonic_deadline(deadline_us)
     true = :erlang.resume_process(task.pid)
 
@@ -1148,7 +1165,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
   test "task death during a blocked send releases the pending slot", context do
     task = request_task(context.channel, "caller-died", 5_000)
     assert_receive {:protocol_ws_send, ws_pid, transport_id, _payload}
-    assert Connection.status(context.instance_id).transport_pending_requests == 1
+    assert socket_status(context.instance_id).transport_pending_requests == 1
 
     Process.unlink(task.pid)
     task_monitor = Process.monitor(task.pid)
@@ -1156,7 +1173,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert_receive {:DOWN, ^task_monitor, :process, _pid, :killed}
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
 
     :ok = TestSupport.ProtocolWSClient.acknowledge(ws_pid, transport_id)
@@ -1188,7 +1205,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                %{transport_pending_requests: 1, transport_tombstones: 1},
-               Connection.status(context.instance_id)
+               socket_status(context.instance_id)
              )
            end)
 
@@ -1201,7 +1218,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     send(context.connection_pid, {:heartbeat})
 
     assert %{pending_requests: 1, queued_control_sends: 0} =
-             Connection.status(context.instance_id)
+             socket_status(context.instance_id)
 
     {transport_id, pending} = only_transport_pending(context.connection_pid)
     cleanup_expiry_us = expire_send_cleanup(context.connection_pid, transport_id, pending)
@@ -1223,7 +1240,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                %{transport_pending_requests: 0, pending_requests: 0},
-               Connection.status(context.instance_id)
+               socket_status(context.instance_id)
              )
            end)
   end
@@ -1237,6 +1254,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       Task.async(fn ->
         Connection.request(
           context.instance_id,
+          context.instance_id,
           "eth_subscribe",
           ["newHeads"],
           5_000,
@@ -1245,7 +1263,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       end)
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).legacy_pending_requests == 1
+             socket_status(context.instance_id).legacy_pending_requests == 1
            end)
 
     unary = request_task(context.channel, "unary-client", 5_000)
@@ -1253,7 +1271,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                %{legacy_pending_requests: 1, transport_pending_requests: 1},
-               Connection.status(context.instance_id)
+               socket_status(context.instance_id)
              )
            end)
 
@@ -1292,7 +1310,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:error, %JError{}, _io_ms} = Task.await(task)
 
     assert eventually(fn ->
-             Connection.status(context.instance_id).transport_pending_requests == 0
+             socket_status(context.instance_id).transport_pending_requests == 0
            end)
 
     assert_receive {:protocol_ws_connected, new_ws_pid, new_generation}
@@ -1327,7 +1345,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert eventually(fn ->
              match?(
                %{transport_pending_requests: 0, transport_tombstones: 0},
-               Connection.status(context.instance_id)
+               socket_status(context.instance_id)
              )
            end)
 
@@ -1355,7 +1373,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
 
     :ok = TestSupport.ProtocolWSClient.emit_raw(ws_pid, success_response(transport_id, "late"))
 
-    status = Connection.status(context.instance_id)
+    status = socket_status(context.instance_id)
     assert status.transport_pending_requests == 0
     assert status.transport_diagnostics.stale_generation == 1
   end
@@ -1386,7 +1404,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     disconnect = Task.async(fn -> TestSupport.ProtocolWSClient.disconnect(context.ws_pid) end)
     assert :ok = Task.await(disconnect, 1_000)
 
-    assert %{connected: false} = Connection.status(context.instance_id)
+    assert %{connected: false} = socket_status(context.instance_id)
 
     {:messages, queued_messages} = Process.info(context.breaker_pid, :messages)
 
@@ -1663,4 +1681,6 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
   catch
     :exit, _reason -> :ok
   end
+
+  defp socket_status(socket_id), do: GenServer.call(Connection.via_socket(socket_id), :status)
 end

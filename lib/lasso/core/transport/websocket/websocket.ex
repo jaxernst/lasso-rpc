@@ -30,6 +30,8 @@ defmodule Lasso.RPC.Transports.WebSocket do
           chain: String.t(),
           ws_url: String.t(),
           provider_id: String.t(),
+          instance_id: String.t(),
+          socket_id: String.t(),
           connection_pid: pid(),
           config: map()
         }
@@ -56,8 +58,8 @@ defmodule Lasso.RPC.Transports.WebSocket do
             resolve_instance_id(profile, chain_id, provider_id)
           end)
 
-        connection_pid =
-          GenServer.whereis(WSConnection.via_instance_name(instance_id))
+        socket_id = Catalog.ws_socket_id(instance_id)
+        connection_pid = GenServer.whereis(WSConnection.via_socket(socket_id))
 
         case connection_pid do
           nil ->
@@ -70,7 +72,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
           connection_pid when is_pid(connection_pid) ->
             open_connected_channel(
               connection_pid,
-              instance_id,
+              {instance_id, socket_id},
               profile,
               chain_id,
               ws_url,
@@ -91,7 +93,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   defp open_connected_channel(
          connection_pid,
-         instance_id,
+         {instance_id, socket_id},
          profile,
          chain_id,
          ws_url,
@@ -106,6 +108,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
          ws_url: ws_url,
          provider_id: provider_id,
          instance_id: instance_id,
+         socket_id: socket_id,
          connection_pid: connection_pid,
          config: provider_config
        }}
@@ -134,8 +137,6 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   @impl true
   def request(channel, rpc_request, timeout \\ 30_000) do
-    %{instance_id: instance_id, provider_id: provider_id} = channel
-
     method = Map.get(rpc_request, "method")
     params = Map.get(rpc_request, "params", [])
     request_id = Map.get(rpc_request, "id")
@@ -148,8 +149,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
     result =
       transport_request(
-        instance_id,
-        provider_id,
+        channel,
         method,
         params,
         request_id,
@@ -168,7 +168,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   @impl true
   def request_prepared(channel, %PreparedRequest{} = prepared, timeout) do
-    %{instance_id: instance_id, provider_id: provider_id} = channel
+    %{instance_id: instance_id, socket_id: socket_id, provider_id: provider_id} = channel
     io_start_us = System.monotonic_time(:microsecond)
     context = AttemptProtocol.context()
     deadline_us = request_deadline_us(io_start_us, timeout)
@@ -176,6 +176,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
     result =
       authorize_transport_request(%{
         instance_id: instance_id,
+        socket_id: socket_id,
         provider_id: provider_id,
         transport_id: prepared.transport_id,
         method: prepared.method,
@@ -195,8 +196,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
   end
 
   defp transport_request(
-         instance_id,
-         provider_id,
+         %{instance_id: instance_id, socket_id: socket_id, provider_id: provider_id},
          method,
          params,
          client_id,
@@ -215,6 +215,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
       {:ok, encoded} ->
         authorize_transport_request(%{
           instance_id: instance_id,
+          socket_id: socket_id,
           provider_id: provider_id,
           transport_id: transport_id,
           method: method,
@@ -278,6 +279,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   defp do_authorize_transport_request(%{
          instance_id: instance_id,
+         socket_id: socket_id,
          provider_id: provider_id,
          method: _method,
          transport_id: transport_id,
@@ -293,6 +295,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
          :in_time <- Reply.before_cutoff(send_started_us, deadline_us),
          {:ok, {connection, generation, token}} <-
            WSConnection.authorize_transport(
+             socket_id,
              instance_id,
              transport_id,
              self(),
@@ -612,7 +615,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   @impl true
   def subscribe(channel, rpc_request, handler_pid) when is_pid(handler_pid) do
-    %{instance_id: instance_id, provider_id: provider_id} = channel
+    %{instance_id: instance_id, socket_id: socket_id, provider_id: provider_id} = channel
 
     method = Map.get(rpc_request, "method")
     params = Map.get(rpc_request, "params", [])
@@ -620,6 +623,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
     case method do
       "eth_subscribe" ->
         case WSConnection.request(
+               socket_id,
                instance_id,
                method,
                params,

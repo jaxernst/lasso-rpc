@@ -26,7 +26,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   require Logger
 
   alias Lasso.Core.Request.ExecutionScope
-  alias Lasso.Core.Support.{CircuitBreaker, ErrorClassification}
+  alias Lasso.Core.Support.ErrorClassification
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
@@ -369,7 +369,6 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
         send(state.parent, {:head_observation, observation})
         write_health_success(state.instance_id)
-        CircuitBreaker.signal_recovery_cast({state.instance_id, :http})
 
         new_state = %{
           state
