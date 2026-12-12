@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The trial kit gives every result a verdict. Runs without a spec are labeled exploratory. A qualification spec in `scripts/trial/qualify/` (`QUALIFY=<name>`) declares its required scenarios, candidates, comparison arms, repeats and checks, and the run passes, fails or reports incomplete with a list of the missing evidence. Results record the kit commit, Lasso build, scenario definition, seed and settings. They report answered requests, JSON-RPC results and wrong results separately, and count all observed upstream calls, including monitoring. Endpoint URLs and commands are left out of `results.json` and `tables.md`. The new C1 scenario is a negative control that omits one known log.
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
 - Instances that share a WebSocket URL and credentials but differ in their HTTP URL share one upstream socket and one connection lease. `Lasso.Providers.Catalog.physical_sockets/0` lists each socket with its attached instances, `Lasso.Providers.Catalog.ws_socket_id/1` names an instance's socket, and connection and subscription capacity acquires carry a `socket` fact.
 

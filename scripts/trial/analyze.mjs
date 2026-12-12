@@ -1,12 +1,15 @@
 // Reads <results>/<run>/<candidate>/ and writes results.json plus tables.md into <results>.
 // Runs named <scenario>-r<N> are repeats of one scenario; the Repeats section reports their spread.
 // Rates and means keep full precision in results.json; only the tables round.
-// Exits 2 when a bar in expected.json fails.
-// Usage: node analyze.mjs [results dir]
+// Every bar and result check becomes a verdict check. With a qualification spec (QUALIFY, or the one
+// run.sh recorded in plan.json) the verdict is passed, failed or incomplete; without one it is exploratory.
+// Exits 2 when a bar fails in an exploratory run or when a qualification fails, and 3 when it is incomplete.
+// Usage: [QUALIFY=<name or path>] node analyze.mjs [results dir]
 import fs from "node:fs";
 import path from "node:path";
 import zlib from "node:zlib";
 import { fileURLToPath } from "node:url";
+import { check, qualify, STATUS } from "./verdict.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const RES = path.resolve(process.argv[2] || process.env.RESULTS_DIR || path.join(KIT, "results", "runs"));
@@ -17,11 +20,12 @@ const ORDER = ["direct", "race2", "endpoint", "lasso", "lasso-fastest", "lasso-b
 // Repeats agree when every metric's spread (max minus min) is within these bounds. README.md explains them.
 const TOLERANCE = { success_pp: 1, stale_pp: 1, latency_ms: 5, latency_frac: 0.2, calls_per_request: 0.1 };
 
+// null when the log is absent, which is not the same as a log with no lines.
 function readJsonl(f) {
   let text = null;
   if (fs.existsSync(f)) text = fs.readFileSync(f, "utf8");
   else if (fs.existsSync(f + ".gz")) text = zlib.gunzipSync(fs.readFileSync(f + ".gz")).toString("utf8");
-  return text ? text.split("\n").filter(Boolean).map((l) => JSON.parse(l)) : [];
+  return text === null ? null : text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
 }
 const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]; };
 const r1 = (x) => (x === null || x === undefined || Number.isNaN(x) ? null : Math.round(x * 10) / 10);
@@ -38,7 +42,27 @@ function upstreamCalls(lines) {
 // A client failure is either an error from the endpoint or a result that failed validation.
 const errorKey = (r) => (r.rpc_ok ? `invalid result: ${r.data_problem}`
   : typeof r.error === "object" && r.error ? `${r.error.code} ${String(r.error.message).slice(0, 70)}` : `${r.status} ${r.error}`);
+const readJson = (f) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null);
 const count = (xs, key) => xs.reduce((a, x) => { const k = key(x); a[k] = (a[k] || 0) + 1; return a; }, {});
+// Results the runner checks against the mock chain: logs, receipts, chain id, send hashes and
+// reads at a fixed block. Real endpoints have no mock chain, so only the first three apply there.
+const ALWAYS_CHECKED = new Set(["eth_chainId", "eth_getTransactionReceipt", "eth_sendRawTransaction"]);
+const fixtureChecked = (r, real) => r.rpc_ok && !("batch" in r) &&
+  (ALWAYS_CHECKED.has(r.method) || (!real && (r.method === "eth_getLogs" || r.at_block != null)));
+// Answered: any HTTP response. RPC success: a JSON-RPC result. Fixture: of the results the runner
+// could check, how many were wrong. A wrong result still counts as an RPC success here.
+function outcomes(client, real) {
+  const checked = client.filter((r) => fixtureChecked(r, real) || r.data_problem);
+  const wrong = checked.filter((r) => r.data_problem);
+  const answered = client.filter((r) => r.status !== 0).length, results = client.filter((r) => r.rpc_ok).length;
+  return {
+    requests: client.length,
+    availability: { answered, rate: client.length ? answered / client.length : null },
+    rpc_success: { results, rate: client.length ? results / client.length : null },
+    fixture: { checked: checked.length, wrong: wrong.length, wrong_rate: checked.length ? wrong.length / checked.length : null,
+      by_problem: count(wrong, (r) => r.data_problem.replace(/_\d+_of_\d+/, "_mismatch")) },
+  };
+}
 
 function latencyStats(recs) {
   const l = recs.map((r) => r.latency_ms);
@@ -55,14 +79,16 @@ function series(recs, stepMs, endMs) {
   return out;
 }
 
+// byTag is null when the upstream log is absent; the upstream fields are then unknown.
 function sendStats(sends, byTag, switchMs) {
-  const reach = sends.map((r) => new Set((byTag.get(r.tag) || []).map((u) => u.inst)).size);
-  const total = sends.map((r) => (byTag.get(r.tag) || []).length);
-  const firstInst = count(sends, (r) => ((byTag.get(r.tag) || []).sort((a, b) => a.t - b.t)[0] || {}).inst || "none");
+  const reach = byTag && sends.map((r) => new Set((byTag.get(r.tag) || []).map((u) => u.inst)).size);
+  const total = byTag && sends.map((r) => (byTag.get(r.tag) || []).length);
   const out = {
-    txs: sends.length, client_success: sends.filter((r) => r.ok).length, upstreams_reached_histogram: count(reach, (x) => x),
-    max_upstreams_reached: reach.length ? Math.max(...reach) : 0, mean_upstreams_reached: mean(reach),
-    total_upstream_sends: total.reduce((a, b) => a + b, 0), max_sends_one_tx: total.length ? Math.max(...total) : 0, first_upstream: firstInst,
+    txs: sends.length, client_success: sends.filter((r) => r.ok).length,
+    upstreams_reached_histogram: reach && count(reach, (x) => x), max_upstreams_reached: reach && (reach.length ? Math.max(...reach) : 0),
+    mean_upstreams_reached: reach && mean(reach), total_upstream_sends: total && total.reduce((a, b) => a + b, 0),
+    max_sends_one_tx: total && (total.length ? Math.max(...total) : 0),
+    first_upstream: byTag && count(sends, (r) => ((byTag.get(r.tag) || []).sort((a, b) => a.t - b.t)[0] || {}).inst || "none"),
     latency_all: latencyStats(sends), errors: count(sends.filter((r) => !r.ok), errorKey),
     per_30s: series(sends, 30_000, Math.max(...sends.map((r) => r.since_ready_ms)) + 1),
   };
@@ -75,16 +101,29 @@ function sendStats(sends, byTag, switchMs) {
   return out;
 }
 
+// The first line of a run's error, without the executable or file a Node error names. The full
+// diagnostic stays in the run's meta.json.
+const errorSummary = (error) => String(error).split("\n")[0]
+  .replace(/\bspawn .+? (E[A-Z0-9]+)\b/, "spawn <executable> $1").replace(/'[^']*'/g, "'<file>'").slice(0, 200);
+
 function analyzeCandidate(dir) {
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
-  const all = readJsonl(path.join(dir, "client.jsonl")).sort((a, b) => a.seq - b.seq);
-  const up = upstreamCalls(readJsonl(path.join(dir, "upstream.jsonl")));
+  const all = (readJsonl(path.join(dir, "client.jsonl")) ?? []).sort((a, b) => a.seq - b.seq);
+  const upLines = meta.real ? null : readJsonl(path.join(dir, "upstream.jsonl"));
+  const logged = upLines !== null;
+  const up = upstreamCalls(upLines ?? []);
   const kind = meta.idle_s ? "idle" : meta.backfill ? "backfill" : "workload";
-  const out = { candidate: meta.candidate, kind, meta: { start_to_healthy_ms: meta.start_to_healthy_ms ?? null, resources_during_run: meta.resources_during_run ?? null,
-    load_avg_start: meta.load_avg_start ?? null, load_avg_end: meta.load_avg_end ?? null, switch_since_ready_ms: meta.switch_since_ready_ms ?? null, error: meta.error ?? null } };
+  // The runner records how many requests it sent; a client log with fewer lines lost records,
+  // and its surviving lines are not the whole run. The full error stays in meta.json.
+  const clientLog = kind === "idle" ? "not used" : meta.requests === undefined ? "no request count in meta.json"
+    : all.length === meta.requests ? "complete" : `client log has ${all.length} of ${meta.requests} requests`;
+  const out = { candidate: meta.candidate, kind, evidence: { client_log: clientLog, upstream_log: meta.real ? "real endpoints" : logged ? "present" : "absent" },
+    meta: { start_to_healthy_ms: meta.start_to_healthy_ms ?? null, resources_during_run: meta.resources_during_run ?? null,
+      load_avg_start: meta.load_avg_start ?? null, load_avg_end: meta.load_avg_end ?? null, switch_since_ready_ms: meta.switch_since_ready_ms ?? null,
+      error: meta.error ? errorSummary(meta.error) : null } };
 
   if (kind === "idle") {
-    if (meta.error || !meta.idle_start) return out;
+    if (meta.error || !meta.idle_start || !logged) return out;
     const res = JSON.parse(fs.readFileSync(path.join(dir, "resources.json"), "utf8"));
     const idle = up.filter((u) => u.t >= meta.idle_start && u.t <= meta.idle_end);
     const mins = (meta.idle_end - meta.idle_start) / 60000;
@@ -104,11 +143,20 @@ function analyzeCandidate(dir) {
 
   const byTag = new Map();
   for (const u of up) if (u.tag) { if (!byTag.has(u.tag)) byTag.set(u.tag, []); byTag.get(u.tag).push(u); }
+  // Routing metrics read the upstream trace of tagged requests, so it must account for them: a
+  // tagged request that got a JSON-RPC result reached an upstream, and every call made for a tagged
+  // request has a known outcome. Otherwise those metrics are unknown. Observed counts need only the log.
+  const untraced = all.filter((r) => r.tag && r.rpc_ok && !byTag.has(r.tag)).length;
+  const unsettled = all.filter((r) => r.tag).flatMap((r) => byTag.get(r.tag) ?? []).filter((u) => u.outcome === "unanswered").length;
+  out.evidence.upstream_trace = !logged ? out.evidence.upstream_log
+    : untraced ? `${untraced} tagged requests with a result have no upstream call in the log`
+    : unsettled ? `${unsettled} upstream calls for tagged requests have no outcome in the log` : "complete";
+  const traced = out.evidence.upstream_trace === "complete";
   const sends = all.filter((r) => r.method === SEND);
   const onlySends = sends.length === all.length;
   const client = onlySends ? all : all.filter((r) => r.method !== SEND);
   const switchMs = meta.switch_since_ready_ms ?? undefined;
-  if (sends.length) out.broadcast = sendStats(sends, byTag, switchMs);
+  if (sends.length) out.broadcast = sendStats(sends, traced ? byTag : null, switchMs);
 
   const firstSend = Math.min(...client.map((r) => r.t_send));
   const firstOk = client.filter((r) => r.ok).sort((a, b) => a.t_recv - b.t_recv)[0];
@@ -124,24 +172,29 @@ function analyzeCandidate(dir) {
       last_60s: windowStats(client.filter((r) => r.since_ready_ms >= switchMs + 60_000)),
     };
   }
+  out.outcomes = outcomes(all, meta.real);
   out.errors = count(client.filter((x) => !x.ok), errorKey);
   out.failures_by_method = count(client.filter((x) => !x.ok), (r) => r.method);
 
   // Upstream fan-out for tagged client requests (exact: tag appears only in client traffic).
-  // Real endpoints have no mock logs, so these are unavailable there.
+  // Without a complete trace (real endpoints, or a log that is missing or incomplete) these are unavailable.
   const tagged = client.filter((r) => r.tag);
   const fan = tagged.map((r) => (byTag.get(r.tag) || []).length);
   const servedBy = {};
   for (const r of tagged) for (const u of byTag.get(r.tag) || []) { const k = `${u.inst}:${u.outcome}`; servedBy[k] = (servedBy[k] || 0) + 1; }
-  out.tagged = meta.real ? { requests: tagged.length, upstream_calls: null, calls_per_request: null, fanout_histogram: null, by_upstream_outcome: null }
+  out.tagged = !traced ? { requests: tagged.length, upstream_calls: null, calls_per_request: null, fanout_histogram: null, by_upstream_outcome: null }
     : { requests: tagged.length, upstream_calls: fan.reduce((a, b) => a + b, 0), calls_per_request: mean(fan), fanout_histogram: count(fan, (x) => x), by_upstream_outcome: servedBy };
   // Tagged reads after the first 30 s that were sent to an upstream which held them unanswered.
   // A candidate that also asks another upstream at once may still answer such a read quickly.
   const settled = tagged.filter((r) => r.since_ready_ms >= 30_000);
   const sent = settled.filter((r) => (byTag.get(r.tag) || []).some((u) => u.outcome === "hang"));
-  out.tagged.sent_to_hang_after_30s = meta.real ? null
+  out.tagged.sent_to_hang_after_30s = !traced ? null
     : { requests: settled.length, sent: sent.length, rate: settled.length ? sent.length / settled.length : null };
-  if (!meta.real) {
+  if (meta.batch_size && !meta.real) {
+    const evidenced = client.filter((r) => r.route_evidence).length;
+    out.batch_route_evidence = { entries: client.length, evidenced, rate: evidenced / client.length };
+  }
+  if (traced) {
     const settledCalls = settled.flatMap((r) => byTag.get(r.tag) || []);
     const refused = settledCalls.filter((u) => u.outcome === "error" || u.outcome === "429").length;
     out.tagged.refused_sends_after_30s = {
@@ -159,10 +212,6 @@ function analyzeCandidate(dir) {
       const wasted = declared.flatMap((r) => byTag.get(r.tag) || []).filter((u) => targets.includes(u.inst)).length;
       out.tagged.declared_refusal_sends = { requests: declared.length, sends: wasted };
     }
-    if (meta.batch_size) {
-      const evidenced = client.filter((r) => r.route_evidence).length;
-      out.batch_route_evidence = { entries: client.length, evidenced, rate: evidenced / client.length };
-    }
     const stateReads = settled.filter((r) => STATE_READS.has(r.method));
     const fromUp1 = stateReads.filter((r) => {
       if (!r.ok) return false;
@@ -177,7 +226,7 @@ function analyzeCandidate(dir) {
       requests: stateReads.length, from_up1: fromUp1, rate: stateReads.length ? fromUp1 / stateReads.length : null,
     };
   }
-  if (switchMs !== undefined && !meta.real) {
+  if (switchMs !== undefined && traced) {
     const t = (rs) => mean(rs.map((r) => (byTag.get(r.tag) || []).length));
     out.tagged.calls_per_request_before_switch = t(tagged.filter((r) => r.since_ready_ms < switchMs));
     out.tagged.calls_per_request_after_switch = t(tagged.filter((r) => r.since_ready_ms >= switchMs));
@@ -191,8 +240,19 @@ function analyzeCandidate(dir) {
 
   const runStart = firstSend, runEnd = Math.max(...client.map((r) => r.t_recv));
   const inRun = up.filter((u) => !u.tag && u.t >= runStart && u.t <= runEnd);
-  out.untagged = { upstream_by_method: count(inRun, (u) => u.m), client_by_method: count(client.filter((x) => !x.tag), (r) => r.method),
+  out.untagged = !logged ? null : { upstream_by_method: count(inRun, (u) => u.m), client_by_method: count(client.filter((x) => !x.tag), (r) => r.method),
     background_only_methods: Object.fromEntries(Object.entries(count(inRun, (u) => u.m)).filter(([m]) => !UNTAGGED_CLIENT.includes(m))) };
+  // Every call the mocks logged, from startup to shutdown, including health checks and monitoring,
+  // counted over every client record, sends included. Untagged calls mix monitoring with the
+  // untagged client methods a candidate forwards.
+  const allStart = Math.min(...all.map((r) => r.t_send)), allEnd = Math.max(...all.map((r) => r.t_recv));
+  const duringAll = up.filter((u) => u.t >= allStart && u.t <= allEnd);
+  out.upstream_calls = !logged ? null : {
+    observed: up.length, during_run: duringAll.length, trace: out.evidence.upstream_trace,
+    client_triggered: traced ? all.filter((r) => r.tag).reduce((n, r) => n + (byTag.get(r.tag)?.length ?? 0), 0) : null,
+    untagged_during_run: duringAll.filter((u) => !u.tag).length, untagged_client_requests: all.filter((x) => !x.tag).length,
+    by_upstream: count(up, (u) => u.inst), by_method: count(up, (u) => u.m),
+  };
 
   // Freshness. Real endpoints have no mock clock, so it is unavailable there.
   const withBlock = client.filter((r) => r.ok && r.served_block !== null && r.served_block !== undefined);
@@ -209,7 +269,6 @@ function analyzeCandidate(dir) {
     out.freshness.before_switch = rate(withBlock.filter((r) => r.since_ready_ms < switchMs));
     out.freshness.after_switch_10s = Array.from({ length: 12 }, (_, i) => rate(inWindow(withBlock, switchMs + i * 10_000, switchMs + (i + 1) * 10_000)));
   }
-  out.data_problems = count(client.filter((x) => x.data_problem), (r) => r.data_problem.replace(/_\d+_of_\d+/, "_mismatch"));
 
   if (meta.backfill) {
     const passes = Object.values(client.reduce((a, r) => { (a[r.pass] ||= []).push(r); return a; }, {}));
@@ -234,12 +293,20 @@ for (const run of runNames) {
 const f = (x, d = "") => (x === null || x === undefined ? "n/a" : `${x}${d}`);
 const f3 = (x) => (x === null || x === undefined ? "n/a" : String(Math.round(x * 1000) / 1000));
 const pc = (x) => (x === null || x === undefined ? "n/a" : `${(x * 100).toFixed(1)}%`);
-const hist = (h) => Object.entries(h).map(([k, v]) => `${k}: ${v}`).join(", ");
+const hist = (h) => (h ? Object.entries(h).map(([k, v]) => `${k}: ${v}`).join(", ") : "n/a");
 const READ_HEAD = "| candidate | success | success 0-30 s | success after 30 s | first success ms | p50 | p95 | p99 | max | upstream calls per tagged request | sent to a hung upstream after 30 s | stale reads | backwards (>1 block) |\n|---|---|---|---|---|---|---|---|---|---|---|---|---|\n";
-const failed = (a) => Boolean(a.meta.error) || (a.kind === "idle" ? !a.idle : !a.overall);
-const failedRow = (c, a) => `| ${c} | failed: ${(a.meta.error ?? "no client records").split("\n")[0].slice(0, 100)} |\n`;
+// Why a candidate's run cannot count as evidence, or null when it can. Bars, result checks,
+// repeats and tables all use this one judgment.
+const problemOf = (a) => {
+  if (a.meta.error) return `run failed: ${a.meta.error}`;
+  if (a.kind === "idle") return a.idle ? null : a.evidence.upstream_log === "absent" ? "upstream log absent" : "no idle measurement";
+  if (a.evidence.client_log !== "complete") return a.evidence.client_log;
+  return a.overall ? null : "no client records";
+};
+const failed = (a) => problemOf(a) !== null;
+const failedRow = (c, a) => `| ${c} | ${problemOf(a)} |\n`;
 const readRow = (c, a) => {
-  if (!a.overall || a.meta.error) return failedRow(c, a);
+  if (failed(a)) return failedRow(c, a);
   const l = a.overall.latency_success, fr = a.freshness;
   return `| ${c} | ${pc(a.overall.success_rate)} | ${pc(a.first_30s.success_rate)} | ${pc(a.after_30s.success_rate)} | ${f(a.first_success_ms)} | ${f(l.p50)} | ${f(l.p95)} | ${f(l.p99)} | ${f(l.max)} | ${f3(a.tagged.calls_per_request)} | ${sentCell(a.tagged.sent_to_hang_after_30s)} | ${fr.stale_reads === null ? "n/a" : `${fr.stale_reads} (${pc(fr.stale_rate)})`} | ${fr.backwards_any === null ? "n/a" : `${fr.backwards_any} (${fr.backwards_gt1})`} |\n`;
 };
@@ -248,18 +315,27 @@ const switchedCell = (w) => (w ? `${w.to_switched}/${w.calls} (${pc(w.rate)})` :
 const BACKFILL_HEAD = "| candidate | windows ok | complete passes | upstream calls per window | window p50 / p95 ms | pass wall time p50 / max s | upstream calls by upstream and outcome | client errors |\n|---|---|---|---|---|---|---|---|\n";
 const secs = (ms) => (ms === null || ms === undefined ? "n/a" : (ms / 1000).toFixed(1));
 const backfillRow = (c, a) => {
-  if (!a.backfill || a.meta.error) return failedRow(c, a);
+  if (failed(a) || !a.backfill) return failedRow(c, a);
   const b = a.backfill, l = a.overall.latency_success;
   const outcomes = Object.entries(a.tagged.by_upstream_outcome ?? {}).sort().map(([k, v]) => `${k} ${v}`).join(", ");
   const errs = Object.entries(a.errors).map(([k, v]) => `${k}: ${v}`).join("; ") || "none";
   return `| ${c} | ${b.windows_ok}/${b.windows} (${pc(b.windows_ok / b.windows)}) | ${b.complete_passes}/${b.passes} | ${f3(a.tagged.calls_per_request)} | ${f(l.p50)} / ${f(l.p95)} | ${secs(b.pass_wall_ms.p50)} / ${secs(b.pass_wall_ms.max)} | ${outcomes} | ${errs} |\n`;
 };
 const SEND_HEAD = "| candidate | client success | upstreams reached per tx (histogram) | max reached | total upstream sends | first upstream per tx | p50 / max latency ms |\n|---|---|---|---|---|---|---|\n";
-const sendRow = (c, b) => `| ${c} | ${b.client_success}/${b.txs} | ${hist(b.upstreams_reached_histogram)} | ${b.max_upstreams_reached} | ${b.total_upstream_sends} | ${hist(b.first_upstream)} | ${f(b.latency_all.p50)} / ${f(b.latency_all.max)} |\n`;
+const OUTCOME_HEAD = "| candidate | answered | JSON-RPC results | checked results wrong | upstream calls: client-triggered / untagged in run / all observed |\n|---|---|---|---|---|\n";
+const outcomeRow = (c, a) => {
+  if (failed(a)) return "";
+  const o = a.outcomes, u = a.upstream_calls;
+  const wrong = o.fixture.checked ? `${o.fixture.wrong}/${o.fixture.checked}${o.fixture.wrong ? ` (${hist(o.fixture.by_problem)})` : ""}` : "none checked";
+  return `| ${c} | ${o.availability.answered}/${o.requests} | ${o.rpc_success.results}/${o.requests} | ${wrong} | ${u ? `${f(u.client_triggered)} / ${u.untagged_during_run} / ${u.observed}` : "n/a"} |\n`;
+};
+const outcomeTable = (entries) => `\nAnswers, result checks and upstream calls:\n\n${OUTCOME_HEAD}${entries.map(([c, a]) => outcomeRow(c, a)).join("")}`;
+const controlOf = (run) => readJson(path.join(RES, run, "run.json"))?.identity?.scenario?.control ?? null;
+const sendRow = (c, b) => `| ${c} | ${b.client_success}/${b.txs} | ${hist(b.upstreams_reached_histogram)} | ${f(b.max_upstreams_reached)} | ${f(b.total_upstream_sends)} | ${hist(b.first_upstream)} | ${f(b.latency_all.p50)} / ${f(b.latency_all.max)} |\n`;
 
 let md = "";
 for (const [run, cands] of Object.entries(results.scenarios)) {
-  md += `\n### ${run}\n\n`;
+  md += `\n### ${run}${controlOf(run) ? ` (intentional bad control: ${controlOf(run)})` : ""}\n\n`;
   const entries = Object.entries(cands);
   const kind = entries[0]?.[1].kind;
   if (kind === "idle") {
@@ -274,6 +350,7 @@ for (const [run, cands] of Object.entries(results.scenarios)) {
   if (kind === "backfill") {
     md += BACKFILL_HEAD;
     for (const [c, a] of entries) md += backfillRow(c, a);
+    md += outcomeTable(entries);
     continue;
   }
   const good = entries.filter(([, a]) => !failed(a)).map(([, a]) => a);
@@ -306,13 +383,13 @@ for (const [run, cands] of Object.entries(results.scenarios)) {
       md += `| ${c} | ${pc(s.before.success_rate)} | ${pc(s.after.success_rate)} | ${pc(s.plus30_10s.success_rate)} | ${pc(s.plus90_10s.success_rate)} | ${pc(s.last_60s.success_rate)} | ${f3(a.tagged.calls_per_request_before_switch)} / ${f3(a.tagged.calls_per_request_after_switch)} | ${switchedCell(a.tagged.switched_share_last_120s)} |\n`;
     }
   }
+  md += outcomeTable(entries);
 }
 
 // Repeats: runs group by scenario, from a <scenario>-r<N> name or the run's run.json. run.sh
 // writes plan.json with the scenarios, candidates and repeat count, and the runner writes
 // run.json with the candidates it was asked for, so a missing or failed run marks its group
 // incomplete instead of dropping out of the comparison.
-const readJson = (f) => (fs.existsSync(f) ? JSON.parse(fs.readFileSync(f, "utf8")) : null);
 const plan = readJson(path.join(RES, "plan.json"));
 const groups = {};
 for (const run of runNames) {
@@ -341,7 +418,7 @@ if (repeatGroups.length) {
     for (const c of cands) {
       const status = runs.map((r) => {
         const a = results.scenarios[r]?.[c];
-        return { run: r, a, problem: !a ? "missing" : a.meta.error || !a.overall ? "failed" : null };
+        return { run: r, a, problem: !a ? "missing" : problemOf(a) };
       });
       const rs = status.filter((x) => !x.problem).map((x) => x.a);
       const spread = {
@@ -364,7 +441,8 @@ if (repeatGroups.length) {
   }
 }
 // Expected outcomes: expected.json holds bars per scenario and candidate, each a metric with a min
-// or max. A bar passes when every repeat meets it; a missing or failed repeat fails it.
+// or max. Each repeat is its own check: met, missed, or incomplete when the run is missing or failed
+// or the metric was not measured. A bar fails when any repeat misses it.
 const METRICS = {
   stale_rate: { label: "stale reads", value: (a) => a.freshness?.stale_rate },
   sent_to_hang_after_30s: { label: "sent to a hung upstream after 30 s", value: (a) => a.tagged?.sent_to_hang_after_30s?.rate },
@@ -382,10 +460,13 @@ const METRICS = {
 const pp = (x) => (x === null || x === undefined ? "n/a" : `${(x * 100).toFixed(1)} pp`);
 const metricFormat = (metric, against) => metric.format ?? (against ? pp : pc);
 const EXPECTED = readJson(path.join(KIT, "expected.json")) ?? {};
+const repeatOf = (run) => Number(run.match(/-r(\d+)$/)?.[1] ?? 1);
+const sortedRuns = (runSet) => [...runSet].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+const checks = [];
 results.expected = [];
 for (const [s, runSet] of Object.entries(groups)) {
   if (!EXPECTED[s]) continue;
-  const runs = [...runSet].sort((a, b) => a.localeCompare(b, "en", { numeric: true }));
+  const runs = sortedRuns(runSet);
   const cands = candidatesFor(s, runs);
   for (const [c, bars] of Object.entries(EXPECTED[s])) {
     if (!cands.includes(c)) continue;
@@ -394,36 +475,176 @@ for (const [s, runSet] of Object.entries(groups)) {
       const m = METRICS[metric];
       if (!m) throw new Error(`expected.json: unknown metric ${metric} for ${s} ${c}`);
       const format = metricFormat(m, bound.against);
+      const meets = (v) => (bound.min === undefined || v >= bound.min) && (bound.max === undefined || v <= bound.max);
       const repeats = runs.map((r) => {
         const candidates = results.scenarios[r];
         const a = candidates?.[c];
-        if (!a || failed(a)) return { run: r, value: null, problem: a ? "failed" : "missing" };
+        if (!a || failed(a)) return { run: r, value: null, problem: a ? problemOf(a) : "run missing" };
         const measured = m.value(a) ?? null;
-        if (measured === null) return { run: r, value: null, problem: "not measured" };
+        if (measured === null) return { run: r, value: null, problem: (a.evidence.upstream_trace ?? "complete") === "complete" ? "not measured" : `not measured: ${a.evidence.upstream_trace}` };
         if (!bound.against) return { run: r, value: measured, problem: null };
         const reference = candidates?.[bound.against];
-        if (!reference || failed(reference)) return { run: r, value: null, problem: "reference missing or failed" };
+        if (!reference || failed(reference)) return { run: r, value: null, problem: `reference ${bound.against} missing or failed` };
         const baseline = m.value(reference) ?? null;
-        return baseline === null ? { run: r, value: null, problem: "reference not measured" }
+        return baseline === null ? { run: r, value: null, problem: `reference ${bound.against} not measured` }
           : { run: r, value: measured - baseline, problem: null };
-      });
-      const meets = (v) => (bound.min === undefined || v >= bound.min) && (bound.max === undefined || v <= bound.max);
+      }).map((x) => ({ ...x, status: x.problem ? STATUS.incomplete : meets(x.value) ? STATUS.passed : STATUS.failed }));
       const bar = [m.label, bound.against && `minus ${bound.against}`, bound.min !== undefined && `at least ${format(bound.min)}`, bound.max !== undefined && `at most ${format(bound.max)}`].filter(Boolean).join(" ");
-      results.expected.push({ scenario: s, candidate: c, metric, ...bound, bar, repeats, pass: repeats.every((x) => !x.problem && meets(x.value)) });
+      const status = repeats.some((x) => x.status === STATUS.failed) ? STATUS.failed : repeats.some((x) => x.problem) ? STATUS.incomplete : STATUS.passed;
+      results.expected.push({ scenario: s, candidate: c, key, metric, ...bound, bar, repeats, status });
+      for (const x of repeats) {
+        checks.push(check({ id: `bar.${key}`, claim: bar, scenario: s, candidate: c, repeat: repeatOf(x.run), applicable: !x.problem,
+          status: x.status, observed: x.value, bar: { metric, ...bound }, detail: x.problem }));
+      }
     }
   }
 }
 if (results.expected.length) {
-  md += "\n## Expected outcomes\n\nBars from `expected.json`. A bar passes when every repeat meets it.\n\n| scenario | candidate | bar | measured across repeats | result |\n|---|---|---|---|---|\n";
+  md += "\n## Expected outcomes\n\nBars from `expected.json`. A bar passes when every repeat meets it, fails when any repeat misses it, and is incomplete otherwise.\n\n| scenario | candidate | bar | measured across repeats | result |\n|---|---|---|---|---|\n";
   for (const e of results.expected) {
     const problems = e.repeats.filter((x) => x.problem).map((x) => `${x.run.replace(`${e.scenario}-`, "")} ${x.problem}`);
     const measured = [show(range(e.repeats.map((x) => x.value)), metricFormat(METRICS[e.metric], e.against)), ...problems].join("; ");
-    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.pass ? "pass" : "fail"} |\n`;
+    md += `| ${e.scenario} | ${e.candidate} | ${e.bar} | ${measured} | ${e.status} |\n`;
   }
 }
-fs.writeFileSync(path.join(RES, "results.json"), JSON.stringify(results, null, 2));
-fs.writeFileSync(path.join(RES, "tables.md"), md);
-console.log(md);
-const missed = results.expected.filter((e) => !e.pass);
-for (const e of missed) console.error(`expected outcome failed: ${e.scenario} ${e.candidate}: ${e.bar}`);
-if (missed.length) process.exitCode = 2;
+
+// Result checks, one per candidate and repeat. In a control scenario every upstream is wrong on
+// purpose, so the check passes when the fixture reports wrong results and says nothing about the candidate.
+for (const [s, runs] of repeatGroups) {
+  const control = runs.map(controlOf).find(Boolean);
+  for (const c of candidatesFor(s, runs)) {
+    for (const run of runs) {
+      const a = results.scenarios[run]?.[c];
+      const fx = a && !failed(a) ? a.outcomes.fixture : null;
+      const problem = !a ? "run missing" : failed(a) ? problemOf(a)
+        : !fx.checked ? "no result the fixture could check" : null;
+      const base = { scenario: s, candidate: c, repeat: repeatOf(run), applicable: !problem, detail: problem,
+        observed: fx && { checked: fx.checked, wrong: fx.wrong, by_problem: fx.by_problem } };
+      const caught = Boolean(fx?.wrong);
+      checks.push(check(control
+        ? { ...base, id: "control.fixture_caught", claim: `intentional bad control: ${control}`, bar: "at least one wrong result reported",
+          status: problem ? STATUS.incomplete : caught ? STATUS.passed : STATUS.failed }
+        : { ...base, id: "fixture.correct", claim: "every result the fixture checked matches the mock chain", bar: "no wrong results",
+          status: problem ? STATUS.incomplete : caught ? STATUS.failed : STATUS.passed }));
+    }
+  }
+}
+
+// Qualification. QUALIFY names a spec in qualify/ or a path, and overrides the spec run.sh recorded.
+function loadSpec(arg) {
+  const file = fs.existsSync(arg) ? arg : path.join(KIT, "qualify", `${arg}.json`);
+  return { name: path.basename(file, ".json"), ...JSON.parse(fs.readFileSync(file, "utf8")) };
+}
+const spec = process.env.QUALIFY ? loadSpec(process.env.QUALIFY) : plan?.qualify ?? null;
+const verdict = qualify(spec, checks);
+const isArm = (c) => Boolean(spec?.required.some((r) => r.scenario === c.scenario && (r.arms ?? []).includes(c.candidate)));
+const roleOf = (c) => (c.id.startsWith("control.") ? "control" : isArm(c) ? "arm" : "candidate");
+const barsNotRun = Object.entries(groups).flatMap(([s, runSet]) => {
+  const ran = candidatesFor(s, sortedRuns(runSet));
+  return Object.keys(EXPECTED[s] ?? {}).filter((c) => !ran.includes(c)).map((c) => `${s} ${c}`);
+});
+results.verdict = { mode: spec ? "qualification" : "exploratory", spec, ...verdict, bars_not_run: barsNotRun };
+
+// Identity: the plan run.sh wrote, and each run's identity from the runner.
+results.identity = { plan, runs: Object.fromEntries(runNames.map((r) => [r, readJson(path.join(RES, r, "run.json"))?.identity ?? null])) };
+
+const observedCell = (c) => {
+  if (c.observed === null || c.observed === undefined) return "n/a";
+  if (c.id.startsWith("bar.")) return metricFormat(METRICS[c.bar.metric], c.bar.against)(c.observed);
+  if (typeof c.observed === "object" && "checked" in c.observed) {
+    return `${c.observed.wrong}/${c.observed.checked} wrong${c.observed.wrong ? ` (${hist(c.observed.by_problem)})` : ""}`;
+  }
+  return typeof c.observed === "number" ? f3(c.observed) : JSON.stringify(c.observed);
+};
+const barCell = (c) => (typeof c.bar === "string" ? c.bar : c.claim);
+const required = (c) => Boolean(spec?.required.some((r) => r.scenario === c.scenario && r.candidates.includes(c.candidate) && r.checks.includes(c.id) && c.repeat <= r.repeats));
+const tallyOf = (cs) => {
+  const decided = cs.filter((c) => c.applicable && c.status !== STATUS.incomplete);
+  return `${decided.filter((c) => c.status === STATUS.passed).length} passed, ${decided.filter((c) => c.status === STATUS.failed).length} failed, ${cs.length - decided.length} incomplete`;
+};
+const others = verdict.checks.filter((c) => !required(c));
+const tally = spec
+  ? `Required checks: ${tallyOf(verdict.checks.filter(required))}, ${verdict.missing.length} missing. Other checks (arms, and checks the spec does not require): ${tallyOf(others)}; they are reported and do not decide the verdict.`
+  : `Checks: ${tallyOf(verdict.checks)}.`;
+const SUMMARY = {
+  exploratory: "Exploratory: measurements only. No qualification spec was given, so these results do not qualify any claim. Set `QUALIFY` to a spec in `qualify/` to qualify one.",
+  passed: "Passed: every required check ran on every required candidate, arm and repeat, and none failed.",
+  failed: "Failed: a required check failed. Any missing evidence is listed too.",
+  incomplete: "Incomplete: required evidence is missing, so the claim neither passed nor failed.",
+};
+let head = `## Verdict: ${verdict.status}${spec ? ` (qualification \`${spec.name}\`)` : ""}\n\n${SUMMARY[verdict.status]}\n\n${tally}\n`;
+if (spec?.description) head += `\nClaim: ${spec.description}\n`;
+if (!spec && barsNotRun.length) head += `\nBars in \`expected.json\` not checked because their candidate did not run: ${barsNotRun.join(", ")}.\n`;
+if (verdict.missing.length) {
+  head += "\nMissing evidence:\n\n| scenario | candidate | repeat | check | reason |\n|---|---|---|---|---|\n";
+  for (const x of verdict.missing) head += `| ${x.scenario ?? "any"} | ${x.candidate ?? "any"}${x.arm ? " (arm)" : ""} | ${x.repeat ?? "any"} | ${x.check ?? (x.arm ? "any applicable check" : "any")} | ${x.reason} |\n`;
+}
+if (verdict.checks.length) {
+  head += "\nChecks. A control row uses an upstream that is wrong on purpose: it passes when the result check catches the fault, and says nothing about the candidate.\n\n" +
+    "| scenario | repeat | candidate | role | check | measured | bar | result |\n|---|---|---|---|---|---|---|---|\n";
+  for (const c of verdict.checks) head += `| ${c.scenario} | ${c.repeat} | ${c.candidate} | ${roleOf(c)}${spec && !required(c) ? ", not required" : ""} | ${c.id} | ${observedCell(c)} | ${barCell(c)} | ${c.status}${c.detail ? `: ${c.detail}` : ""} |\n`;
+}
+const ids = Object.values(results.identity.runs).filter(Boolean);
+const distinct = (fn) => [...new Set(ids.map(fn).map((v) => JSON.stringify(v ?? null)))].map((v) => JSON.parse(v));
+const listed = (fn, fmt = String) => distinct(fn).map((v) => (v === null ? "unknown" : fmt(v))).join(", ");
+const kitCell = (k) => (k?.commit ? `${k.commit.slice(0, 12)}${k.modified?.length ? ` with local changes to ${k.modified.join(", ")}` : " (clean)"}` : "unknown");
+const lasso = plan?.lasso;
+head += "\nRun identity (full detail per run in `results.json`):\n\n" +
+  `- kit: ${listed((i) => i.kit, kitCell)}\n` +
+  `- Lasso: ${listed((i) => i.lasso_version)}${lasso?.archive ? `, archive ${lasso.archive} sha256 ${lasso.sha256}` : lasso?.source ? `, from ${lasso.source}` : ""}\n` +
+  `- scenarios: ${distinct((i) => i.scenario?.name).join(", ") || "none"}; candidates: ${plan?.candidates?.join(", ") ?? "see runs"}; repeats: ${plan?.repeats ?? "see runs"}\n` +
+  `- seed ${listed((i) => i.seed)}, ${listed((i) => i.rate_per_s)} requests/s, ${listed((i) => i.duration_s)} s, jitter ${listed((i) => i.jitter)}, ` +
+  `client timeout ${listed((i) => i.client_timeout_ms)} ms, blocks ${listed((i) => i.block_pattern)} at ${listed((i) => i.block_time_ms)} ms\n` +
+  `- settings: ${listed((i) => i.settings, (v) => (Object.keys(v).length ? JSON.stringify(v) : "defaults"))}\n` +
+  `- node ${listed((i) => i.node)} on ${listed((i) => i.platform)}\n`;
+md = head + md;
+
+// results.json and tables.md are the shareable outputs, and every string in them, keys included,
+// passes through shareable() before it is written. Configured endpoint values, together with any
+// path or query that follows them, and URLs whose host is not loopback are replaced, credentials
+// are stripped from loopback URLs, and absolute local paths are replaced. The per-run directories keep the configuration, logs and full errors.
+const configured = [...(process.env.UPSTREAMS ?? "").split(","), process.env.ENDPOINT_URL, process.env.ENDPOINT_CMD]
+  .map((v) => v?.trim()).filter((v) => v && v.length > 3);
+const LOOPBACK = new Set(["127.0.0.1", "localhost", "[::1]"]);
+function shareableUrl(raw) {
+  try {
+    const u = new URL(raw);
+    if (u.protocol === "file:") return "<path>";
+    if (!LOOPBACK.has(u.hostname)) return "<endpoint not recorded>";
+    u.username = "";
+    u.password = "";
+    return u.href;
+  } catch {
+    return "<endpoint not recorded>";
+  }
+}
+// A dotted host or IP with a port and no scheme, as in "dial tcp rpc.example:8545", with any
+// credentials before it and path or query after it. It gets the same loopback rule as a URL.
+// Single-label names are left alone so mock keys such as "up2:429" survive.
+const HOST_PORT = /(?<![\w.:\/@%~+-])(?:[\w.%~+-]+(?::[^\s"'`<>|@\/]*)?@)?(?:\[[0-9a-f:.]+\]|(?:[a-z0-9-]+\.)+[a-z][a-z0-9-]*|\d{1,3}(?:\.\d{1,3}){3}):\d{1,5}(?![\w.])[^\s"'`<>|]*/gi;
+function shareable(text) {
+  let out = text;
+  for (const v of configured) out = out.replace(new RegExp(v.replace(/[.*+?^${}()|[\]\\]/g, "\\$&") + "[^\\s\"'`<>|]*", "g"), "<not recorded>");
+  return out.replace(/\b[a-z][a-z0-9+.-]*:\/\/[^\s"'`<>|]+/gi, shareableUrl)
+    .replace(HOST_PORT, (token) => {
+      const kept = shareableUrl(`http://${token}`);
+      return kept.startsWith("<") ? kept : token.includes("@") ? kept.slice("http://".length) : token;
+    })
+    .replace(/(^|[\s"'(=:,[])(?:~(?=\/))?(\/[\w.@+-]+)+\/?/g, "$1<path>");
+}
+const shareableValue = (v) => (typeof v === "string" ? shareable(v)
+  : Array.isArray(v) ? v.map(shareableValue)
+  : v && typeof v === "object" ? Object.fromEntries(Object.entries(v).map(([k, x]) => [shareable(k), shareableValue(x)]))
+  : v);
+fs.writeFileSync(path.join(RES, "results.json"), JSON.stringify(shareableValue(results), null, 2));
+fs.writeFileSync(path.join(RES, "tables.md"), shareable(md));
+console.log(shareable(md));
+const missedBars = results.expected.filter((e) => e.status === STATUS.failed);
+if (spec) {
+  for (const c of verdict.failed) console.error(`qualification failed: ${c.scenario}-r${c.repeat} ${c.candidate}: ${c.id}`);
+  for (const x of verdict.missing) console.error(`qualification missing: ${[x.scenario && `${x.scenario}-r${x.repeat}`, x.candidate, x.check].filter(Boolean).join(" ")}: ${shareable(x.reason)}`);
+  process.exitCode = { passed: 0, failed: 2, incomplete: 3 }[verdict.status];
+} else {
+  for (const e of missedBars) console.error(`expected outcome failed: ${e.scenario} ${e.candidate}: ${e.bar}`);
+  if (missedBars.length) process.exitCode = 2;
+}
