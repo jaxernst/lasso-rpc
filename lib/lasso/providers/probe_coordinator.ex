@@ -29,7 +29,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   - `{:health_probe, id}` — ProbeCoordinator (this module)
   - `{:health_block_sync, id}` — HttpStrategy (block sync polling)
   - `{:health_routing, id}` — Observability (real request outcomes)
-  - `{:ws_status, socket_id}` — the socket's WebSocket Connection
+  - `{:ws_status, id}` — WebSocket Connection
   - `{:rate_limit, id, transport}` — Observability + ProbeCoordinator (write-if-earlier)
   """
 
