@@ -1107,8 +1107,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
           {:ws_stable, provider_id}
         end)
 
-        CircuitBreaker.signal_recovery_cast(circuit(state))
-
         %{state | reconnect_attempts: 0, connection_stable: true}
       else
         schedule_stability_check(state)
@@ -1118,6 +1116,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       Lasso.Topics.ws_conn_instance(state.socket_id),
       {:ws_connected, state.socket_id, connection_id}
     )
+
+    write_ws_status(state, :connected)
 
     state =
       %{state | attached: []}
@@ -1650,8 +1650,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     broadcast_conn_event(state, fn provider_id ->
       {:ws_stable, provider_id}
     end)
-
-    CircuitBreaker.signal_recovery_cast(circuit(state))
 
     {:noreply,
      %{state | reconnect_attempts: 0, stability_timer_ref: nil, connection_stable: true}}
@@ -2882,19 +2880,14 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   defp circuit(state), do: {state.socket_id, :ws}
 
-  # Instances attached since the last announcement learn the socket's current state.
+  # Instances attached to a connected socket since the last announcement learn it is up.
   defp announce_attached(state, attached) do
-    status = if state.connected, do: :connected, else: :reconnecting
-
-    for instance <- attached -- state.attached do
-      put_ws_status(state, instance, status)
-
-      if state.connected and instance != state.socket_id do
-        InstanceEventBus.broadcast(
-          Lasso.Topics.ws_conn_instance(instance),
-          {:ws_connected, instance, state.connection_id}
-        )
-      end
+    for instance <- attached -- state.attached,
+        state.connected and instance != state.socket_id do
+      InstanceEventBus.broadcast(
+        Lasso.Topics.ws_conn_instance(instance),
+        {:ws_connected, instance, state.connection_id}
+      )
     end
 
     %{state | attached: attached}
@@ -3011,12 +3004,11 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     [{profile, endpoint.id}]
   end
 
-  defp write_ws_status(state, status),
-    do: Enum.each(state.attached, &put_ws_status(state, &1, status))
-
-  defp put_ws_status(state, instance_id, status) do
+  # Stored once under the socket ID; `InstanceState.read_ws_status/1` resolves an
+  # attached instance to its socket.
+  defp write_ws_status(state, status) do
     :ets.insert(:lasso_instance_state, {
-      {:ws_status, instance_id},
+      {:ws_status, state.socket_id},
       %{
         status: status,
         reconnect_attempts: state.reconnect_attempts,

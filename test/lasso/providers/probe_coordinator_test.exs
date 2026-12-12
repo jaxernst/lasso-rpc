@@ -528,7 +528,10 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       })
     end
 
-    :ets.insert(@instance_table, {{:ws_status, instance_id}, %{status: :connected}})
+    :ets.insert(
+      @instance_table,
+      {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: :connected}}
+    )
 
     on_exit(fn ->
       Plug.Cowboy.shutdown(ref)
@@ -537,7 +540,12 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
           do: :ets.delete(Storage.snapshot_table(), {instance_id, transport})
 
       :ets.delete(@instance_table, {:health_probe, instance_id})
-      :ets.delete(@instance_table, {:ws_status, instance_id})
+
+      :ets.delete(
+        @instance_table,
+        {:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}
+      )
+
       :ets.delete(@instance_table, {:chain_identity, instance_id, :http})
     end)
 
@@ -621,8 +629,6 @@ defmodule Lasso.Providers.ProbeCoordinatorTest do
       :ets.delete(@instance_table, {:health_probe, id})
       :ets.delete(@instance_table, {:health_block_sync, id})
       :ets.delete(@instance_table, {:health_routing, id})
-      :ets.delete(@instance_table, {:circuit, id, :http})
-      :ets.delete(@instance_table, {:circuit, id, :ws})
     end)
   rescue
     ArgumentError -> :ok

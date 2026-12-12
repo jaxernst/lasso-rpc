@@ -6,7 +6,7 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Config.ConfigStore
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.Selection
   alias Lasso.RPC.Selection.CandidateCursor
 
@@ -60,8 +60,7 @@ defmodule Lasso.RPC.HeadBranchRoutingTest do
 
       socket_id = Catalog.ws_socket_id(instance_id)
 
-      assert [{{:ws_status, ^instance_id}, %{status: :connected}}] =
-               :ets.lookup(:lasso_instance_state, {:ws_status, instance_id})
+      assert %{status: :connected} = InstanceState.read_ws_status(instance_id)
 
       assert {:ok,
               %Snapshot{

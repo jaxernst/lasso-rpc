@@ -108,7 +108,7 @@ defmodule Lasso.Testing.MockWSProvider do
         }
       })
 
-      :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
+      :ets.insert(:lasso_instance_state, {{:ws_status, socket_id}, %{status: :connected}})
 
       case Lasso.Config.ConfigStore.register_provider_runtime(profile, chain_id, provider_config) do
         :ok ->
@@ -580,21 +580,22 @@ defmodule Lasso.Testing.MockWSProvider do
 
   defp setup_cleanup(profile, chain_id, provider_id) do
     instance_id = instance_id_for(profile, chain_id, provider_id)
+    socket_id = instance_id && Lasso.Providers.Catalog.ws_socket_id(instance_id)
 
     ExUnit.Callbacks.on_exit({:cleanup_mock_ws, provider_id}, fn ->
       Logger.debug("Test cleanup: stopping mock WS provider #{provider_id}")
       stop_mock(chain_id, provider_id, profile: profile)
 
       if instance_id do
-        for transport <- [:http, :ws] do
+        for breaker <- [{instance_id, :http}, {socket_id, :ws}], is_binary(elem(breaker, 0)) do
           try do
-            Lasso.Core.Support.CircuitBreaker.close({instance_id, transport})
+            Lasso.Core.Support.CircuitBreaker.close(breaker)
           catch
             :exit, _ -> :ok
           end
         end
 
-        :ets.delete(:lasso_instance_state, {:ws_status, instance_id})
+        :ets.delete(:lasso_instance_state, {:ws_status, socket_id})
         :ets.delete(:lasso_instance_state, {:health_probe, instance_id})
         :ets.delete(:lasso_instance_state, {:health_block_sync, instance_id})
         :ets.delete(:lasso_instance_state, {:health_routing, instance_id})

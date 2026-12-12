@@ -64,7 +64,7 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
       stop_if_alive(connection_pid)
       stop_if_alive(breaker_pid)
       InstanceState.clear(instance_id)
-      InstanceState.clear_breaker(breaker_id)
+      InstanceState.clear_socket(instance_id)
 
       Enum.each(saved_config, fn
         {key, {:ok, value}} -> Application.put_env(:lasso, key, value)

@@ -447,7 +447,13 @@ defmodule Lasso.Providers.CandidateListingTest do
 
       :ok = TransportRegistry.close_channel_sync(@profile, @chain, "p2", :ws)
       assert :ets.lookup(:transport_channel_cache, {@profile, @chain, "p2", :ws}) == []
-      :ets.insert(@instance_table, {{:ws_status, provider.instance_id}, %{status: :connected}})
+
+      :ets.insert(
+        @instance_table,
+        {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(provider.instance_id)},
+         %{status: :connected}}
+      )
+
       {:ok, plan} = Catalog.get_routing_plan(Catalog.snapshot(), @profile, @chain)
 
       assert [%{id: "p2", transports: [:ws]}] =
@@ -515,8 +521,6 @@ defmodule Lasso.Providers.CandidateListingTest do
     providers = Catalog.get_profile_providers(@profile, @chain)
 
     Enum.each(providers, fn pp ->
-      :ets.delete(@instance_table, {:circuit, pp.instance_id, :http})
-      :ets.delete(@instance_table, {:circuit, pp.instance_id, :ws})
       :ets.delete(Storage.snapshot_table(), {pp.instance_id, :http})
 
       :ets.delete(
@@ -526,7 +530,12 @@ defmodule Lasso.Providers.CandidateListingTest do
 
       :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :http})
       :ets.delete(@instance_table, {:rate_limit, pp.instance_id, :ws})
-      :ets.delete(@instance_table, {:ws_status, pp.instance_id})
+
+      :ets.delete(
+        @instance_table,
+        {:ws_status, Lasso.Providers.Catalog.ws_socket_id(pp.instance_id)}
+      )
+
       :ets.delete(@instance_table, {:health_probe, pp.instance_id})
       :ets.delete(@instance_table, {:health_block_sync, pp.instance_id})
       :ets.delete(@instance_table, {:health_routing, pp.instance_id})

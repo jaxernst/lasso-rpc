@@ -957,7 +957,11 @@ defmodule Lasso.Core.Streaming.UpstreamSubscriptionPoolTest do
 
   defp set_ws_status(profile, chain_id, provider, status) do
     instance_id = Lasso.Providers.Catalog.lookup_instance_id(profile, chain_id, provider)
-    :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: status}})
+
+    :ets.insert(
+      :lasso_instance_state,
+      {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: status}}
+    )
   end
 
   defp get_pool_state(chain_id, profile \\ @default_profile) do

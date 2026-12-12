@@ -32,10 +32,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   Backoff schedule: base_recovery_timeout × 2^min(consecutive_reopens, 4),
   capped at `max_recovery_timeout` (default 10 minutes).
 
-  ## ETS Write-Through
+  ## Snapshot Write-Through
 
-  On every state transition, writes to `:lasso_instance_state` at key
-  `{:circuit, id, transport}` with fields: state, error, recovery_deadline_ms.
+  On every state transition, writes the breaker's `Snapshot`, which every
+  reader of circuit state uses.
 
   ## PubSub Fan-Out
 
@@ -488,15 +488,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       nil -> {:error, :not_found}
       _pid -> :ok
     end
-  end
-
-  @doc """
-  Fire-and-forget compatibility form of `signal_recovery/1`.
-  """
-  @spec signal_recovery_cast(breaker_id()) :: :ok
-  def signal_recovery_cast(cb_id) do
-    _ = safe_whereis(via_name(cb_id))
-    :ok
   end
 
   @doc """
@@ -1763,15 +1754,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     breaker_id = {state.instance_id, state.transport}
 
     control_health = if failure_drop_pending?(state), do: :degraded, else: state.control_health
-
-    :ets.insert(:lasso_instance_state, {
-      {:circuit, state.instance_id, state.transport},
-      %{
-        state: state.state,
-        error: state.last_open_error,
-        recovery_deadline_ms: state.recovery_deadline_ms
-      }
-    })
 
     snapshot = %Snapshot{
       breaker_id: breaker_id,

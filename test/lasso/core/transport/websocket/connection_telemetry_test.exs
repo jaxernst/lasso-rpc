@@ -39,7 +39,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection.TelemetryTest do
     on_exit(fn ->
       cleanup_ws_connection(endpoint)
       InstanceState.clear(instance_id)
-      InstanceState.clear_breaker({instance_id, :ws})
+      InstanceState.clear_socket(instance_id)
       # Clean up application config
       Application.put_env(:lasso, :ws_client_module, original_ws_client)
       Application.delete_env(:lasso, :ws_client_opts)

@@ -252,15 +252,17 @@ so publication depends on local worker startup.
 - One supervisor per unique `socket_id` (derived from chain + WS URL + auth and the
   same isolation boundary as the instance, but not the HTTP URL)
 - Instances that differ only in their HTTP URL attach to one socket. Routing, health,
-  HTTP circuits and accounting stay on each instance ID. The socket reports
-  connection status to every attached instance, and an instance's subscriptions move
-  with the socket on failover
+  HTTP circuits and accounting stay on each instance ID. The socket stores its
+  connection status once under its socket ID; `InstanceState.read_ws_status/1`
+  resolves an attached instance to it. An instance's subscriptions move with the
+  socket on failover
 - The socket's WS breaker judges the one connection for every attached instance.
   Readers holding an instance ID (selection and failover, reconnect admission,
   Prometheus circuit gauges, diagnostics and the dashboard) resolve it with
   `CircuitBreaker.owner/1`, and its transition telemetry and circuit events name each
   attached instance, so metric labels stay per instance. Withdrawing one attachment
-  leaves the breaker as it was; it retires with the socket
+  leaves the breaker and the connection status as they were; both clear when the
+  socket retires
 - Retiring an instance releases only its own subscription members. The socket closes
   when its last attached instance is retired
 - `Lasso.Providers.Catalog.physical_sockets/0` returns each socket ID with its
@@ -292,7 +294,7 @@ so publication depends on local worker startup.
 
 - GenServer tracking failures per `{instance_id, :http}` or per `{socket_id, :ws}`
 - Implements open/half-open/closed state machine
-- Writes state to `:lasso_instance_state` ETS on every transition
+- Writes its snapshot on every transition; circuit readers use the snapshot
 - Shared across all profiles using the same upstream
 
 **WSConnection** (`Lasso.RPC.Transport.WebSocket.Connection`)

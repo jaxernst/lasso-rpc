@@ -378,7 +378,12 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
       ])
 
     id = Catalog.lookup_instance_id("public", chain, "capable")
-    :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :disconnected}})
+
+    :ets.insert(
+      :lasso_instance_state,
+      {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(id)}, %{status: :disconnected}}
+    )
+
     params = ["0x0000000000000000000000000000000000000001", "0x1"]
 
     order = [
@@ -758,7 +763,10 @@ defmodule Lasso.RPC.ArchiveProviderDiversityTest do
         {{:health_probe, id}, %{status: :healthy, http_status: :healthy, consecutive_failures: 0}}
       )
 
-      :ets.insert(:lasso_instance_state, {{:ws_status, id}, %{status: :connected}})
+      :ets.insert(
+        :lasso_instance_state,
+        {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(id)}, %{status: :connected}}
+      )
 
       for transport <- provider.transports do
         breaker_id = CircuitBreaker.owner({id, transport})

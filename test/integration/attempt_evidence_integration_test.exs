@@ -20,7 +20,11 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
 
     @impl true
     def init(instance_id) do
-      :ets.insert(:lasso_instance_state, {{:ws_status, instance_id}, %{status: :connected}})
+      :ets.insert(
+        :lasso_instance_state,
+        {{:ws_status, Lasso.Providers.Catalog.ws_socket_id(instance_id)}, %{status: :connected}}
+      )
+
       {:ok, instance_id}
     end
   end
@@ -179,7 +183,11 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
       )
 
       if Process.alive?(ws_pid), do: GenServer.stop(ws_pid)
-      :ets.delete(:lasso_instance_state, {:ws_status, expected})
+
+      :ets.delete(
+        :lasso_instance_state,
+        {:ws_status, Lasso.Providers.Catalog.ws_socket_id(expected)}
+      )
 
       Lasso.Config.ConfigStore.unregister_provider_runtime("public", chain, provider_id)
       Lasso.Providers.Catalog.build_from_config()

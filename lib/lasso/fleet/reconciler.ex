@@ -145,11 +145,9 @@ defmodule Lasso.Fleet.Reconciler do
     stop(stops)
   end
 
-  # Sockets stop first, so their final status writes precede clearing instance state.
   @spec stop(running()) :: :ok | {:error, term()}
   def stop(children) do
     children
-    |> Enum.sort_by(fn {{kind, _id}, _pid} -> kind != :ws_socket end)
     |> Enum.map(fn {key, _pid} -> stop_child(key) end)
     |> Enum.find(:ok, &match?({:error, _}, &1))
   end
@@ -172,7 +170,7 @@ defmodule Lasso.Fleet.Reconciler do
   end
 
   defp clear_state({:instance, id}), do: InstanceState.clear(id)
-  defp clear_state({:ws_socket, id}), do: InstanceState.clear_breaker({id, :ws})
+  defp clear_state({:ws_socket, id}), do: InstanceState.clear_socket(id)
 
   defp start(key, config) do
     case start_child(@supervisor, child_spec(key, config)) do

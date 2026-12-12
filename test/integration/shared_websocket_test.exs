@@ -121,6 +121,10 @@ defmodule Lasso.SharedWebSocketTest do
     assert connected_sockets(a) == 2
     assert connected_sockets(c) == 1
 
+    status = InstanceState.read_ws_status(one_id)
+    assert %{status: :connected} = status
+    assert InstanceState.read_ws_status(two_id) == status
+
     for slug <- [one.slug, two.slug] do
       assert %{status: 200, body: %{"result" => "0x3e8"}} = http(slug, "eth_blockNumber")
     end
@@ -140,6 +144,8 @@ defmodule Lasso.SharedWebSocketTest do
     assert :ok = Source.push({source, 2, [one, other]})
     assert Catalog.physical_sockets()[shared] == [one_id]
     assert Connection.status(one_id).connected
+    assert InstanceState.read_ws_status(one_id) == status
+    assert InstanceState.read_ws_status(two_id).status == :disconnected
 
     Fleet.notify(upstream, header(11))
     assert_head!(wire_one, 11)
@@ -149,6 +155,7 @@ defmodule Lasso.SharedWebSocketTest do
     Rpc.close!(wire_one)
     assert :ok = Source.push({source, 3, []})
     assert Catalog.physical_sockets() == %{}
+    assert %{status: :disconnected, last_event_ms: nil} = InstanceState.read_socket_status(shared)
 
     released =
       for _ <- 1..3 do

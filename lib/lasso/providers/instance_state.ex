@@ -8,6 +8,7 @@ defmodule Lasso.Providers.InstanceState do
   """
 
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.Catalog
   alias Lasso.Core.Support.CircuitBreaker.{ControlRing, Snapshot, Storage}
 
   @default_probe %{
@@ -461,9 +462,17 @@ defmodule Lasso.Providers.InstanceState do
     last_event_ms: nil
   }
 
+  @doc "Reads the connection status of the physical socket a published instance attaches to."
   @spec read_ws_status(String.t()) :: map()
-  def read_ws_status(instance_id) when is_binary(instance_id) do
-    case safe_lookup({:ws_status, instance_id}) do
+  def read_ws_status(instance_id) when is_binary(instance_id),
+    do: read_socket_status(Catalog.ws_socket_id(instance_id))
+
+  @doc "Reads a physical socket's connection status by its socket ID."
+  @spec read_socket_status(String.t() | nil) :: map()
+  def read_socket_status(nil), do: @default_ws_status
+
+  def read_socket_status(socket_id) do
+    case safe_lookup({:ws_status, socket_id}) do
       [{_, data}] -> Map.merge(@default_ws_status, data)
       [] -> @default_ws_status
     end
@@ -497,8 +506,7 @@ defmodule Lasso.Providers.InstanceState do
       {:rate_limit, instance_id, :http},
       {:rate_limit, instance_id, :ws},
       {:rate_limit_routing, instance_id, :http},
-      {:rate_limit_routing, instance_id, :ws},
-      {:ws_status, instance_id}
+      {:rate_limit_routing, instance_id, :ws}
     ]
 
     Enum.each(keys, fn key ->
@@ -515,21 +523,24 @@ defmodule Lasso.Providers.InstanceState do
   end
 
   @doc """
-  Deletes a retired breaker's snapshot, lease and control ring. A socket's WS breaker
-  is cleared only when the socket retires, so withdrawing one attached instance leaves
-  it as it was.
+  Deletes a retired socket's connection status and WS breaker state. Withdrawing one
+  attached instance leaves both as they were; they clear only when the socket retires.
   """
-  @spec clear_breaker(CircuitBreaker.breaker_id()) :: :ok
-  def clear_breaker({id, transport} = breaker_id) do
-    clear_breaker_table(:lasso_instance_state, {:circuit, id, transport})
-    clear_breaker_table(Storage.snapshot_table(), breaker_id)
-    clear_breaker_table(Storage.lease_table(), breaker_id)
+  @spec clear_socket(String.t()) :: :ok
+  def clear_socket(socket_id) when is_binary(socket_id) do
+    clear_row(:lasso_instance_state, {:ws_status, socket_id})
+    clear_breaker({socket_id, :ws})
+  end
+
+  defp clear_breaker(breaker_id) do
+    clear_row(Storage.snapshot_table(), breaker_id)
+    clear_row(Storage.lease_table(), breaker_id)
     ControlRing.delete(breaker_id)
     :ok
   end
 
-  defp clear_breaker_table(table, breaker_id) do
-    :ets.delete(table, breaker_id)
+  defp clear_row(table, key) do
+    :ets.delete(table, key)
   rescue
     ArgumentError -> :ok
   end

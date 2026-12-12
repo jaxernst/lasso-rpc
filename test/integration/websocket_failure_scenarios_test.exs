@@ -74,12 +74,12 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
           Lasso.Test.Eventually.assert_eventually(fn ->
             match?(
               %{last_close: %{code: ^code}},
-              Lasso.Providers.InstanceState.read_ws_status(instance)
+              Lasso.Providers.InstanceState.read_socket_status(instance)
             )
           end)
         end)
 
-      status = Lasso.Providers.InstanceState.read_ws_status(instance)
+      status = Lasso.Providers.InstanceState.read_socket_status(instance)
       assert status.last_close.recovery == recovery
       assert status.last_close.reconnect_scheduled? == (recovery != :terminal)
       assert byte_size(status.last_close.reason) <= 123
@@ -112,7 +112,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         )
 
         assert %{status: :connected, last_close: last_close} =
-                 Lasso.Providers.InstanceState.read_ws_status(instance)
+                 Lasso.Providers.InstanceState.read_socket_status(instance)
 
         assert last_close == status.last_close
 
@@ -123,7 +123,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
         )
 
         :sys.get_state(connection)
-        assert Lasso.Providers.InstanceState.read_ws_status(instance).last_close == last_close
+        assert Lasso.Providers.InstanceState.read_socket_status(instance).last_close == last_close
       end
 
       assert_rpc_and_health(c.chain)
