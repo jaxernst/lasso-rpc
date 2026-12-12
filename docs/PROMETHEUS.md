@@ -56,7 +56,7 @@ or subscription keys.
 | `lasso_upstream_attempts_total` | Non-success dispatched attempt diagnostics only | profile, chain, provider, transport, origin, outcome, category |
 | `lasso_rpc_failovers_total` | Sum of failovers recorded at final completion | route labels without outcome |
 | `lasso_circuit_state` | Existing one-hot local HTTP/WS circuit state | profile, chain, provider, transport, state |
-| `lasso_circuit_ready` / `lasso_circuit_failures` | Owner admission readiness and consecutive failures | profile, chain, provider, transport |
+| `lasso_circuit_ready` / `lasso_circuit_failures` | 1 once the circuit's owner process is running, whatever the circuit's state (use `lasso_circuit_state` to see whether it admits requests); the breaker's consecutive failure count | profile, chain, provider, transport |
 | `lasso_circuit_half_open_capacity` / `lasso_circuit_half_open_inflight` | Recovery probe slots and occupancy | profile, chain, provider, transport |
 | `lasso_circuit_recovery_delay_seconds` | Remaining local monotonic recovery delay | profile, chain, provider, transport |
 | `lasso_circuit_transitions_total` / `lasso_circuit_failures_total` | Physical-instance transition/failure evidence | instance_id, transport, state, reason/category |

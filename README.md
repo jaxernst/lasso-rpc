@@ -84,8 +84,9 @@ and you scale by adding providers instead of replatforming.
   upstream. When it fails, Lasso moves to another provider and backfills missed
   blocks and logs over HTTP.
 - **Block height going backwards.** With
-  [block regression protection](docs/BLOCK_CONTINUITY.md), latest-block
-  responses stay at or above the live floor. After the block-age window
+  [block regression protection](docs/BLOCK_CONTINUITY.md) turned on per chain
+  (`head_policy: local`; it is off by default), latest-block responses stay at
+  or above the live floor. After the block-age window
   of one agreement window plus one block time, a lower head can be served
   if it is younger than that window or has a strictly newer timestamp than
   the floor. A floor that was future-dated at installation requires a
