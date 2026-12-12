@@ -10,9 +10,13 @@ WebSocket batch. Check each reply keeps its id and carries the projected value
 and code. Check the callback context names the request id, method, chain,
 origin, ingress transport and the three profiles, and gives the producing
 provider and whether the reply was relayed, for a success, a relayed error, an
-error Lasso normalized from an upstream failure and a local refusal. Repeat
-with callbacks that raise, return an unknown shape, a changed upstream result,
-an unencodable value or an error with an invalid field: results arrive
+error Lasso normalized from an upstream failure and a local refusal. Check the
+requested profile is the profile the path named, and nil on a path that names
+none, for a routed reply, a refusal and a subscription reply. Return a value
+whose nested encoder fails on its second call and check it arrives intact.
+Repeat with callbacks that raise, return an unknown shape, a changed upstream
+result, an unencodable value, a nested encoder that raises, a top-level
+fragment or an error with an invalid field: results arrive
 unchanged, errors arrive as `Internal error` with their code and no data, one
 failure event fires per reply, and the WebSocket stays open. Send non-object
 bodies and notifications with the callback set and check it is never called.

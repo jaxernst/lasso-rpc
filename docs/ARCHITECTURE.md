@@ -925,18 +925,24 @@ batches, unknown chains or profiles) are not projected. The callback receives
 `{:ok, result}` or `{:error, %Lasso.JSONRPC.Error{}}`, where an upstream result
 arrives undecoded as a `Lasso.RPC.Response.Success`, and a body-free context:
 the JSON-RPC request id, method, chain ID, the Outcome's origin, ingress
-transport, batch position, the requested profile (nil when the request named
-none), the service and effective profiles, `provider_id` for the provider that
-produced the reply, and `relayed?`, true when the reply is the upstream's own
-answer and false when Lasso built it.
+transport, batch position, the profile the request path named (nil when it
+named none), the service and effective profiles, `provider_id` for the provider
+that produced the reply, and `relayed?`, true when the reply is the upstream's
+own answer and false when Lasso built it.
 
 The callback returns one of three shapes: the reply it received, unchanged;
 `{:ok, value}` with a JSON-encodable value that is not a struct, delivered as
 the result under the request's id; or `{:error, %Lasso.JSONRPC.Error{}}` with
-an integer code, a binary message and encodable data. It runs after the
+an integer code, a binary message and data that is not a struct. A returned
+value or error data is encoded once, inside the callback's protection, and
+those bytes are delivered. Values must be plain JSON terms: a nested
+`Jason.Fragment` or custom encoder is emitted as it encodes. It runs after the
 terminal answer and its Outcome are fixed, so it cannot change routing,
 attempts, billing facts or the Outcome. It runs inline under the same limits as
-the Outcome hook. If it raises or returns any other shape, an error reply is
+the Outcome hook. A projected reply keeps the original reply's response-byte
+lease until it is handed off, so a batch of projected replies is charged and
+refused like one without projection. If it raises, returns any other shape or returns a value
+that fails to encode, an error reply is
 delivered as `Internal error` with its original code and no data, a result is
 delivered unchanged, and Core emits `[:lasso, :rpc, :reply, :hook, :failure]`.
 Every call emits its duration on `[:lasso, :rpc, :reply, :hook]`. When the key

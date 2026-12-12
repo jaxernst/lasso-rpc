@@ -4,7 +4,7 @@ defmodule Lasso.Harness.ReplyProjectionTest do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.Response
   alias Lasso.RPC.Transport.WebSocket.Client
-  alias Lasso.Test.Harness.{Fleet, Rpc, Tenant}
+  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
 
   @moduletag :harness
   @moduletag feature: ["core-outcome-2"]
@@ -53,6 +53,18 @@ defmodule Lasso.Harness.ReplyProjectionTest do
 
   test "a failing or malformed callback delivers results unchanged and errors as a generic error" do
     with_fleet(&fails_closed/1)
+  end
+
+  test "the requested profile is the profile the path named, or nil" do
+    with_fleet(&names_requested_profile/1)
+  end
+
+  test "a returned value is encoded once and those bytes are delivered" do
+    with_fleet(&encodes_once/1)
+  end
+
+  test "a projected batch keeps its upstream bytes charged through handoff" do
+    with_fleet(&charges_batches/1)
   end
 
   test "rejected envelopes and notifications never reach the callback" do
@@ -157,6 +169,14 @@ defmodule Lasso.Harness.ReplyProjectionTest do
       fn
         {:ok, _}, _ -> {:ok, %JError{code: 1, message: "not a result"}}
         {:error, error}, _ -> {:error, %{error | data: self()}}
+      end,
+      fn
+        {:ok, _}, _ -> {:ok, %{"nested" => [failing_encoder()]}}
+        {:error, error}, _ -> {:error, %{error | data: %{"nested" => failing_encoder()}}}
+      end,
+      fn
+        {:ok, _}, _ -> {:ok, Jason.Fragment.new("{")}
+        {:error, error}, _ -> {:error, %{error | data: Jason.Fragment.new("{")}}
       end
     ]
 
@@ -170,6 +190,126 @@ defmodule Lasso.Harness.ReplyProjectionTest do
 
     Application.delete_env(:lasso, :reply_callback)
     assert exchange(ctx) == expected({:result, "0x1234"}, {:error, @reverted})
+  end
+
+  defp names_requested_profile(ctx) do
+    owner = self()
+
+    Application.put_env(:lasso, :reply_callback, fn reply, context ->
+      send(owner, {:requested, context.request_id, context.requested_profile})
+      reply
+    end)
+
+    with_default_profile(ctx.tenant, fn default ->
+      default_wire = default |> ws_url() |> Rpc.wire!()
+
+      try do
+        for {tenant, wire, path} <- [
+              {ctx.tenant, ctx.wire, "named"},
+              {default, default_wire, "absent"}
+            ] do
+          http(tenant, request(@balance, path <> "-routed"))
+
+          http(
+            tenant,
+            request(%{method: "eth_sendTransaction", params: [%{}]}, path <> "-refused")
+          )
+
+          ws(
+            wire,
+            request(%{method: "eth_unsubscribe", params: ["0xabc"]}, path <> "-subscription")
+          )
+        end
+      after
+        Rpc.close!(default_wire)
+      end
+    end)
+
+    for {path, requested} <- [{"named", ctx.tenant.profile}, {"absent", nil}],
+        surface <- ["routed", "refused", "subscription"] do
+      id = path <> "-" <> surface
+      assert_received {:requested, ^id, ^requested}
+    end
+  end
+
+  defp encodes_once(ctx) do
+    project(fn
+      {:ok, _}, _ -> {:ok, %{"once" => once_encoder()}}
+      {:error, error}, _ -> {:error, %{error | data: [once_encoder()]}}
+    end)
+
+    assert exchange(ctx) ==
+             expected(
+               {:result, %{"once" => "first"}},
+               {:error, %{@reverted | "data" => ["first"]}}
+             )
+
+    refute_received :projection_failed
+  end
+
+  defp once_encoder do
+    calls = :counters.new(1, [])
+
+    Jason.Fragment.new(fn _opts ->
+      :ok = :counters.add(calls, 1, 1)
+      if :counters.get(calls, 1) == 1, do: ~s("first"), else: raise("encoded twice")
+    end)
+  end
+
+  defp failing_encoder, do: Jason.Fragment.new(fn _opts -> raise "encoder failure" end)
+
+  defp charges_batches(ctx) do
+    owner = self()
+    handler = "reply-projection-released-#{inspect(owner)}"
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :upstream_admission, :released],
+      fn
+        _, _, %{reason: reason, retained?: true}, _
+        when reason in [:projected, :batch_serialized, :batch_sent, :websocket_sent] ->
+          send(owner, {:released, reason})
+
+        _, _, _, _ ->
+          :ok
+      end,
+      nil
+    )
+
+    batch = [request(@balance, "balance"), request(@call, "call")]
+
+    masking = fn
+      {:ok, _}, _ -> {:ok, "0xbeef"}
+      {:error, error}, _ -> {:error, %{error | message: "masked"}}
+    end
+
+    try do
+      [plain, projected] =
+        for callback <- [nil, masking] do
+          if callback,
+            do: project(callback),
+            else: Application.delete_env(:lasso, :reply_callback)
+
+          http(ctx.tenant, prefix(batch, "http-"))
+          ws(ctx.wire, prefix(batch, "ws-"))
+          released()
+        end
+
+      assert :websocket_sent in plain
+      assert projected == plain
+    after
+      :telemetry.detach(handler)
+    end
+  end
+
+  defp released, do: collect_released() |> Enum.sort()
+
+  defp collect_released do
+    receive do
+      {:released, reason} -> [reason | collect_released()]
+    after
+      200 -> []
+    end
   end
 
   defp skips_envelopes(ctx) do
@@ -247,6 +387,37 @@ defmodule Lasso.Harness.ReplyProjectionTest do
       Rpc.close!(wire)
       Tenant.close!(tenant)
       Fleet.stop(fleet)
+    end
+  end
+
+  defp with_default_profile(tenant, fun) do
+    file = Path.join(System.fetch_env!("LASSO_PROFILES_DIR"), "public.yml")
+    original = File.read!(file)
+
+    serving =
+      tenant.file |> File.read!() |> String.replace("slug: #{tenant.profile}", "slug: public")
+
+    default = %{
+      tenant
+      | rpc_url: String.replace(tenant.rpc_url, "/profile/#{tenant.profile}", "")
+    }
+
+    File.write!(file, serving)
+
+    try do
+      assert :ok = Lasso.Diagnostics.reload_profiles()
+
+      Settle.await("default profile route", fn ->
+        case Rpc.call(default, "eth_chainId") do
+          %{body: %{"result" => "0x7a69"}} -> {:ok, :routed}
+          other -> other
+        end
+      end)
+
+      fun.(default)
+    after
+      File.write!(file, original)
+      assert :ok = Lasso.Diagnostics.reload_profiles()
     end
   end
 

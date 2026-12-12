@@ -93,6 +93,7 @@ defmodule LassoWeb.RPCSocket do
         admission: admission,
         admission_notify: route[:notify],
         profile_slug: profile_slug,
+        requested_profile: params["profile"],
         chain_id: chain_id,
         strategy: strategy || StrategyRegistry.default_strategy(),
         requested_strategy: strategy || StrategyRegistry.default_strategy(),
@@ -438,9 +439,14 @@ defmodule LassoWeb.RPCSocket do
             outcome = note_local_outcome(state, method_of(decoded), :local_error, error)
 
             cond do
-              RequestValidator.notification?(decoded) -> {:ok, state}
-              is_map(decoded) -> {:reply, :ok, reply_frame(error, outcome, response_id), state}
-              true -> {:reply, :ok, frame(error, response_id), state}
+              RequestValidator.notification?(decoded) ->
+                {:ok, state}
+
+              is_map(decoded) ->
+                {:reply, :ok, reply_frame(error, outcome, response_id, state), state}
+
+              true ->
+                {:reply, :ok, frame(error, response_id), state}
             end
         end
 
@@ -549,7 +555,7 @@ defmodule LassoWeb.RPCSocket do
 
         start_forwarded_item(
           state,
-          {:batch, items, settlement},
+          {:batch, items, settlement, state.requested_profile},
           %{pending: pending, settlement: settlement},
           reservation
         )
@@ -575,7 +581,7 @@ defmodule LassoWeb.RPCSocket do
     outcome = note_local_outcome(state, method_of(request), :local_error, error, route)
 
     if Map.has_key?(request, "id"),
-      do: {:reply, :ok, reply_frame(error, outcome, request["id"]), state},
+      do: {:reply, :ok, reply_frame(error, outcome, request["id"], state), state},
       else: {:ok, state}
   end
 
@@ -825,7 +831,7 @@ defmodule LassoWeb.RPCSocket do
     outcome = note_context_outcome(:local_success, nil, updated_ctx, item[:profile])
 
     if item.respond? do
-      frame = reply_frame(result, outcome, item.id)
+      frame = reply_frame(result, outcome, item.id, state)
       maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
@@ -839,7 +845,7 @@ defmodule LassoWeb.RPCSocket do
     outcome = note_context_outcome(:local_error, reason, updated_ctx, item[:profile])
 
     if item.respond? do
-      frame = reason |> JError.from() |> reply_frame(outcome, item.id)
+      frame = reason |> JError.from() |> reply_frame(outcome, item.id, state)
       maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
       {:push, frame, state}
     else
@@ -854,8 +860,8 @@ defmodule LassoWeb.RPCSocket do
     owner_down_response(item, state, :result_unavailable)
   end
 
-  defp reply_frame(reply, outcome, id),
-    do: reply |> ReplyProjection.project(outcome, id) |> frame(id)
+  defp reply_frame(reply, outcome, id, state),
+    do: reply |> ReplyProjection.project(outcome, id, state.requested_profile) |> frame(id)
 
   defp frame(reply, id), do: {:text, encode(reply, id)}
 
@@ -906,7 +912,7 @@ defmodule LassoWeb.RPCSocket do
     entries =
       for {%{respond?: true, request_id: id}, outcome} <-
             Enum.zip(items, publish_pending(item, state, ending, error, attempts)),
-          do: error |> ReplyProjection.project(outcome, id) |> encode(id)
+          do: error |> ReplyProjection.project(outcome, id, state.requested_profile) |> encode(id)
 
     if entries == [],
       do: {:ok, state},
@@ -916,7 +922,10 @@ defmodule LassoWeb.RPCSocket do
 
   defp item_error(item, state, ending, error, attempts) do
     outcome = publish_pending(item, state, ending, error, attempts)
-    if item.respond?, do: {:push, reply_frame(error, outcome, item.id), state}, else: {:ok, state}
+
+    if item.respond?,
+      do: {:push, reply_frame(error, outcome, item.id, state), state},
+      else: {:ok, state}
   end
 
   defp note_context_outcome(ending, value, %{outcome: existing} = ctx, profile) do

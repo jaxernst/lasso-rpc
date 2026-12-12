@@ -7,13 +7,19 @@ defmodule Lasso.RPC.ReplyProjection do
   undecoded `Lasso.RPC.Response.Success`. The callback returns one of:
 
     * the reply it received, unchanged;
-    * `{:ok, value}` with a JSON value, which Lasso encodes under the request's id;
-    * `{:error, error}` with an integer code, a binary message and encodable data.
+    * `{:ok, value}` with a JSON value that is not a struct, delivered under the request's id;
+    * `{:error, error}` with an integer code, a binary message and JSON data that is not a
+      struct.
+
+  A returned value or error data is encoded once, inside the protected call, and those
+  bytes are delivered. Values must be plain JSON terms: a nested `Jason.Fragment` or custom
+  encoder is emitted as it encodes, without validation.
 
   The context is body-free: the JSON-RPC request id, method, chain, origin, ingress
-  transport, batch position, the requested, service and effective profiles, the provider
-  that produced the reply, and `relayed?`, which is true when the reply is an upstream's
-  own answer and false when Lasso built or normalized it.
+  transport, batch position, the profile the request path named (nil when it named none),
+  the service and effective profiles, the provider that produced the reply, and `relayed?`,
+  which is true when the reply is an upstream's own answer and false when Lasso built or
+  normalized it.
 
   Projection runs after the terminal answer and its Outcome are fixed, so it never changes
   routing, attempts or billing facts. When the callback raises or returns anything else,
@@ -33,19 +39,21 @@ defmodule Lasso.RPC.ReplyProjection do
   @doc """
   Returns the reply to serialize. A `JError` is an error reply; any other value is a result.
   """
-  @spec project(reply(), map() | nil, term()) :: reply()
-  def project(reply, outcome, request_id) do
+  @spec project(reply(), map() | nil, term(), String.t() | nil) :: reply()
+  def project(reply, outcome, request_id, requested_profile) do
     case callback() do
-      callback when is_function(callback, 2) -> run(callback, reply, outcome, request_id)
-      _unset -> reply
+      callback when is_function(callback, 2) ->
+        run(callback, reply, context(reply, outcome, request_id, requested_profile))
+
+      _unset ->
+        reply
     end
   end
 
   defp callback, do: Application.get_env(:lasso, :reply_callback)
 
-  defp run(callback, reply, outcome, request_id) do
+  defp run(callback, reply, context) do
     tagged = tag(reply)
-    context = context(reply, outcome, request_id)
 
     HostHook.run(
       fn -> {:projected, accept(callback.(tagged, context), tagged, reply)} end,
@@ -65,23 +73,23 @@ defmodule Lasso.RPC.ReplyProjection do
 
   defp accept(tagged, tagged, reply), do: reply
 
-  defp accept({:ok, value}, _tagged, _reply) when not is_struct(value) do
-    _ = Jason.encode_to_iodata!(value)
-    value
+  defp accept({:ok, value}, _tagged, _reply) when not is_struct(value), do: encoded(value)
+
+  defp accept({:error, %JError{code: code, message: message, data: data} = error}, _, _)
+       when is_integer(code) and is_binary(message) and not is_struct(data) do
+    _ = Jason.encode_to_iodata!(message)
+    %{error | data: encoded(data), capacity_lease: nil}
   end
 
-  defp accept({:error, %JError{code: code, message: message} = error}, _tagged, _reply)
-       when is_integer(code) and is_binary(message) do
-    _ = Jason.encode_to_iodata!(JError.to_response(error, nil))
-    %{error | capacity_lease: nil}
-  end
+  defp encoded(nil), do: nil
+  defp encoded(value), do: value |> Jason.encode_to_iodata!() |> Jason.Fragment.new()
 
   defp fail_closed(%JError{code: code}),
     do: %JError{code: if(is_integer(code), do: code, else: -32_603), message: "Internal error"}
 
   defp fail_closed(result), do: result
 
-  defp context(reply, outcome, request_id) do
+  defp context(reply, outcome, request_id, requested_profile) do
     %{
       request_id: request_id,
       method: outcome[:method],
@@ -89,7 +97,7 @@ defmodule Lasso.RPC.ReplyProjection do
       origin: outcome[:origin],
       ingress_transport: outcome[:ingress_transport],
       batch_position: outcome[:batch_position],
-      requested_profile: outcome[:requested_profile],
+      requested_profile: requested_profile,
       service_profile: outcome[:service_profile],
       effective_profile: outcome[:effective_profile],
       provider_id: provider(reply, outcome),

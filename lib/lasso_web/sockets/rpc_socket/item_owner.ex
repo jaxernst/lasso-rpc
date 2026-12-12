@@ -55,7 +55,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
           }
   end
 
-  @spec start(pid(), reference(), Work.t() | {:batch, [map()], map()}) ::
+  @spec start(pid(), reference(), Work.t() | {:batch, [map()], map(), String.t() | nil}) ::
           {:ok, pid()} | {:error, term()}
   def start(socket_pid, item_ref, work)
       when is_pid(socket_pid) and is_reference(item_ref) do
@@ -78,7 +78,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
     :exit, _reason -> {:error, :supervisor_unavailable}
   end
 
-  defp execute_item({:batch, items, settlement}, socket) do
+  defp execute_item({:batch, items, settlement, requested_profile}, socket) do
     {ready, pending} = Enum.split_with(items, &Map.has_key?(&1, :result))
     ready = Enum.map(ready, &{&1, finish_notification(&1, &1.result, settlement)})
 
@@ -88,7 +88,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         max_active: 1
       )
 
-    batch_reply(Enum.sort_by(results ++ ready, fn {item, _} -> item.index end), settlement)
+    results
+    |> Enum.concat(ready)
+    |> Enum.sort_by(fn {item, _} -> item.index end)
+    |> batch_reply(settlement, requested_profile)
   end
 
   defp execute_item(work, socket) do
@@ -137,7 +140,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   def claim_outcome(_item), do: true
 
   defp finish_notification(%{notification_settlement: _} = item, result, settlement) do
-    completion = BatchResult.finish(item, result, settlement)
+    completion = BatchResult.finish(item, result, settlement, nil)
     if claim_outcome(item), do: RequestOutcome.publish(completion.outcome)
 
     Capacity.release(result, :batch_serialized)
@@ -149,10 +152,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
   defp settled?(%{notification_settlement: claim}), do: :atomics.get(claim, 1) == 1
   defp settled?(_item), do: false
 
-  defp batch_reply(results, settlement) do
+  defp batch_reply(results, settlement, requested_profile) do
     items =
       for {item, result} <- results, not settled?(item) do
-        BatchResult.finish(item, result, settlement)
+        BatchResult.finish(item, result, settlement, requested_profile)
       end
 
     frames =

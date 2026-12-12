@@ -169,7 +169,7 @@ defmodule LassoWeb.RPCController do
     else
       result
       |> reply_value()
-      |> ReplyProjection.project(outcome, id)
+      |> ReplyProjection.project(outcome, id, conn.path_params["profile"])
       |> send_single(conn, id, ctx)
     end
   after
@@ -268,12 +268,15 @@ defmodule LassoWeb.RPCController do
       end
 
     settlement = Helpers.http_outcome_context(conn, chain)
+    requested_profile = conn.path_params["profile"]
 
     {responses, discarded} =
       immediate
       |> Enum.concat(executed)
       |> Enum.sort_by(fn {item, _} -> item.index end)
-      |> Enum.map(fn {item, result} -> BatchResult.finish(item, result, settlement) end)
+      |> Enum.map(fn {item, result} ->
+        BatchResult.finish(item, result, settlement, requested_profile)
+      end)
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))

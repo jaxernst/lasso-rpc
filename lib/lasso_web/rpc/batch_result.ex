@@ -5,7 +5,7 @@ defmodule LassoWeb.RPC.BatchResult do
   alias Lasso.RPC.{ReplyProjection, RequestOutcome, Response}
   alias Lasso.RPC.Response.Capacity
 
-  def finish(item, result, settlement) do
+  def finish(item, result, settlement, requested_profile) do
     {response, context} = normalize(result, item.request_id)
     outcome = outcome(context, response, item, settlement)
 
@@ -15,16 +15,19 @@ defmodule LassoWeb.RPC.BatchResult do
       respond?: item.respond?,
       meta: item[:meta],
       response:
-        if(item.respond?, do: project(response, outcome, item.request_id), else: response),
+        if(item.respond?,
+          do: project(response, outcome, item.request_id, requested_profile),
+          else: response
+        ),
       context: context,
       outcome: outcome
     }
   end
 
-  defp project(response, outcome, id) do
+  defp project(response, outcome, id, requested_profile) do
     reply = reply(response)
 
-    case ReplyProjection.project(reply, outcome, id) do
+    case ReplyProjection.project(reply, outcome, id, requested_profile) do
       ^reply -> response
       projected -> replace(response, projected, id)
     end
@@ -33,12 +36,13 @@ defmodule LassoWeb.RPC.BatchResult do
   defp reply(%Response.Error{error: error}), do: error
   defp reply(response), do: response
 
+  # The projected reply carries the original's lease, so its bytes stay charged until handoff.
   defp replace(response, projected, id) do
-    Capacity.release(response, :projected)
+    lease = Capacity.lease(response)
 
     case projected do
-      %JError{} = error -> error_response(error, id)
-      value -> success(value, id)
+      %JError{} = error -> error_response(%{error | capacity_lease: lease}, id)
+      value -> %{success(value, id) | capacity_lease: lease}
     end
   end
 
