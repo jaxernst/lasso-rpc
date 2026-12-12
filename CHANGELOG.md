@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The trial kit scores synthetic workloads: `node scripts/trial/workload.mjs run <spec>` reports the share of scheduled latest-state reads answered fresh, correct and within the spec's deadline, with every upstream call, client and background, counted against one allowance and checked against a receipt the mock upstreams write. Three pinned specs ship: `latest-reads` (healthy, lagging, bursty-block, stalled, outage and intermittent-hang cases, plus a read-rate sweep), `hang-and-lag` and `rotating-lag`. The kit gains sticky `fallback-last` clients with a chosen first upstream and attempt timeout, and scenarios can set their own block pattern.
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
 - Instances that share a WebSocket URL and credentials but differ in their HTTP URL share one upstream socket and one connection lease. `Lasso.Providers.Catalog.physical_sockets/0` lists each socket with its attached instances, `Lasso.Providers.Catalog.ws_socket_id/1` names an instance's socket, and connection and subscription capacity acquires carry a `socket` fact.
 
