@@ -246,15 +246,7 @@ defmodule Lasso.Harness.LearningDefaultsTest do
   end
 
   defp settle do
-    Settle.await("learned feedback applied", fn ->
-      case Lasso.Core.ProjectionDispatcher.stats(
-             Lasso.ExecutionProjectionDispatcher,
-             :learned_feedback
-           ) do
-        %{retained_items: 0} -> {:ok, :drained}
-        stats -> stats
-      end
-    end)
+    assert :ok = Lasso.Diagnostics.drain_projections()
   end
 
   defp observe_heads(tenant, fleets) do

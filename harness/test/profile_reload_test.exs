@@ -109,6 +109,17 @@ defmodule Lasso.Harness.ProfileReloadTest do
                  ConfigStore.get_provider(tenant.profile, @chain, secondary.id)
 
         assert url == secondary.ws_url
+
+        assert {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, @chain)
+        assert Enum.sort(Enum.map(providers, & &1.id)) == Enum.sort([primary.name, secondary.id])
+
+        for provider <- providers do
+          assert provider.instance_id ==
+                   Catalog.lookup_instance_id(tenant.profile, @chain, provider.id)
+
+          assert is_atom(provider.status)
+        end
+
         assert_result(tenant, "0x1")
       after
         Tenant.close!(tenant)

@@ -179,15 +179,7 @@ defmodule Lasso.Harness.DeferralBudgetTest do
     for _ <- 1..4 do
       call(tenant, fleets, method, params(method), fleet.name)
 
-      Settle.await("learned feedback applied", fn ->
-        case Lasso.Core.ProjectionDispatcher.stats(
-               Lasso.ExecutionProjectionDispatcher,
-               :learned_feedback
-             ) do
-          %{retained_items: 0} -> {:ok, :drained}
-          stats -> stats
-        end
-      end)
+      assert :ok = Lasso.Diagnostics.drain_projections()
     end
 
     Settle.await("#{kind} learned for #{fleet.name}", fn ->

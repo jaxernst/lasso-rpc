@@ -2,11 +2,15 @@ defmodule Lasso.Diagnostics do
   @moduledoc "Operator-facing snapshots of local runtime health."
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CredentialHealth
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.StaleHedge
 
-  @doc "Reloads configured profiles and synchronously reconciles their runtime."
+  @doc """
+  Reloads configured profiles and synchronously reconciles their runtime. A reply of `:ok`
+  means the committed fleet already carries the reloaded configuration.
+  """
   @spec reload_profiles() :: :ok | {:error, term()}
   def reload_profiles, do: ConfigStore.reload()
 
@@ -30,6 +34,37 @@ defmodule Lasso.Diagnostics do
     else
       {:ok, _profile} -> {:error, :profile_still_present}
       {:error, reason} -> {:error, reason}
+    end
+  end
+
+  @doc """
+  Waits until every execution projection lane on this node has applied the work queued in it,
+  such as attempt diagnostics, learned provider feedback and client-served heads, so facts
+  projected from requests that already returned can be read. Work enqueued while it waits is
+  waited for too. After `timeout_ms` it returns the lanes still holding work and their item counts.
+  """
+  @spec drain_projections(non_neg_integer()) :: :ok | {:error, {:timeout, map()}}
+  def drain_projections(timeout_ms \\ 5_000) do
+    await_projections(System.monotonic_time(:millisecond) + timeout_ms)
+  end
+
+  defp await_projections(deadline) do
+    retained =
+      for {class, lane} <- ProjectionDispatcher.lanes(Lasso.ExecutionProjectionDispatcher),
+          %{retained_items: items} when items > 0 <- [ProjectionLane.stats(lane)],
+          into: %{},
+          do: {class, items}
+
+    cond do
+      retained == %{} ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        {:error, {:timeout, retained}}
+
+      true ->
+        Process.sleep(10)
+        await_projections(deadline)
     end
   end
 
