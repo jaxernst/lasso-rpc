@@ -1,8 +1,9 @@
-// Deterministic EVM JSON-RPC mock upstreams (chain id 137 unless set per instance, one block every 2 s).
+// Deterministic EVM JSON-RPC mock upstreams (chain id 137 unless set per instance, a block every 2 s unless a pattern says otherwise).
 // Usage: node mock.mjs <config.json>
-// config: { log: "path.jsonl", control_port: N, token: "run identity", instances: [{ name, port, chain_id, latency_ms, jitter,
+// config: { log: "path.jsonl", control_port: N, token: "run identity", instances: [{ name, port, chain_id, blocks, latency_ms, jitter,
 //           behind, stall, rate_429, refuse_methods, hang, hang_every, send_timeout, max_range, range_error,
 //           state_depth, false_error, read_error_share, seed }] }
+// blocks names the block production pattern (steady or burst; default BLOCK_PATTERN, else steady).
 // hang_every N holds every Nth client read the instance receives (a request carrying a kit tag)
 // and never answers it, so the caller waits out its own timeout.
 // state_depth N keeps state for the last N blocks only, like a pruned full node: a state read
@@ -12,7 +13,9 @@
 // max_range caps the blocks one eth_getLogs call may span (to - from + 1). A wider range gets
 // range_error, a JSON-RPC error whose message may contain {cap}.
 // The log has one "call" line per request item when it arrives and one "outcome" line
-// (ok, error, 429 or hang) per item, both keyed by instance and call number.
+// (ok, error, 429 or hang) per item, both keyed by instance and call number. On stop the mock writes
+// `receipt`: the run token and, per instance, the calls it counted, tagged and untagged, kept apart
+// from the log so a reader can tell a complete log from a truncated one.
 import http from "node:http";
 import fs from "node:fs";
 import crypto from "node:crypto";
@@ -22,13 +25,23 @@ import { txHash } from "./tx.mjs";
 export const START_MS = Date.parse("2026-11-20T00:00:00Z");
 export const BLOCK_MS = 2000;
 export const BASE_BLOCK = 70_000_000;
-// BLOCK_PATTERN=burst: 20 s cycles of 10 s at 250 ms blocks, then 10 s at 2 s blocks (45 blocks a cycle).
-const BURST = process.env.BLOCK_PATTERN === "burst";
-const burstHead = (ms) => {
-  const within = ms % 20_000;
-  return Math.floor(ms / 20_000) * 45 + (within < 10_000 ? Math.floor(within / 250) : 40 + Math.floor((within - 10_000) / 2000));
+// Block production patterns. steady: one block every 2 s. burst: 20 s cycles of 10 s at 250 ms
+// blocks, then 10 s at 2 s blocks (45 blocks a cycle). Every mock instance and the kit's
+// reference read the head from the same pattern, so the reference never depends on an upstream.
+const PATTERNS = {
+  steady: (ms) => Math.floor(ms / BLOCK_MS),
+  burst: (ms) => {
+    const within = ms % 20_000;
+    return Math.floor(ms / 20_000) * 45 + (within < 10_000 ? Math.floor(within / 250) : 40 + Math.floor((within - 10_000) / 2000));
+  },
 };
-export const trueHead = (now = Date.now()) => BASE_BLOCK + (BURST ? burstHead(now - START_MS) : Math.floor((now - START_MS) / BLOCK_MS));
+// The reference chain's head at `now` for a pattern; BLOCK_PATTERN sets the default pattern.
+export function headAt(pattern, now = Date.now()) {
+  const blocks = PATTERNS[pattern ?? process.env.BLOCK_PATTERN ?? "steady"];
+  if (!blocks) throw new Error(`unknown block pattern ${pattern ?? process.env.BLOCK_PATTERN}`);
+  return BASE_BLOCK + blocks(now - START_MS);
+}
+export const trueHead = (now = Date.now()) => headAt(undefined, now);
 
 const hex = (n) => "0x" + BigInt(n).toString(16);
 const word = (n) => "0x" + BigInt(n).toString(16).padStart(64, "0");
@@ -40,7 +53,7 @@ const blockTimestamp = (n) => Math.floor((START_MS + (n - BASE_BLOCK) * BLOCK_MS
 const ZERO32 = "0x" + "0".repeat(64);
 const ZERO20 = "0x" + "0".repeat(40);
 
-function mulberry32(a) {
+export function mulberry32(a) {
   return () => {
     a |= 0; a = (a + 0x6d2b79f5) | 0;
     let t = Math.imul(a ^ (a >>> 15), 1 | a);
@@ -95,10 +108,11 @@ class Instance {
     this.rand = mulberry32(cfg.seed ?? (cfg.port * 7919));
     this.log = logStream;
     this.sent = new Set();
+    this.counted = { calls: 0, tagged: 0, untagged: 0 };
   }
   // `stall` freezes the head where it stood when the flag was set; clearing it returns to the chain.
   head() {
-    const h = trueHead() - this.cfg.behind;
+    const h = headAt(this.cfg.blocks) - this.cfg.behind;
     if (!this.cfg.stall) { this.stalledAt = undefined; return h; }
     return (this.stalledAt ??= h);
   }
@@ -233,6 +247,8 @@ class Instance {
     const hang = this.cfg.hang || held || (this.cfg.send_timeout && isSend);
     const calls = items.map((r) => {
       const call = (this.calls = (this.calls ?? 0) + 1);
+      this.counted.calls++;
+      this.counted[tagOf(r?.method, r?.params) ? "tagged" : "untagged"]++;
       this.log.write(JSON.stringify({ kind: "call", t, inst: this.cfg.name, call, m: r?.method, tag: tagOf(r?.method, r?.params), id: r?.id ?? null,
         batch: Array.isArray(parsed) ? items.length : 0, ua: httpReq.headers["user-agent"], p: JSON.stringify(r?.params ?? []).slice(0, 240) }) + "\n");
       return call;
@@ -300,7 +316,13 @@ if (process.argv[1] && import.meta.url === pathToFileURL(process.argv[1]).href) 
     });
   });
   await listenOn(control, cfg.control_port);
-  const stop = () => log.end(() => process.exit(0));
+  const stop = () => {
+    if (cfg.receipt) {
+      const counted = Object.fromEntries(Object.entries(instances).map(([name, i]) => [name, i.counted]));
+      fs.writeFileSync(cfg.receipt, JSON.stringify({ token: cfg.token ?? null, instances: counted }, null, 2));
+    }
+    log.end(() => process.exit(0));
+  };
   process.on("SIGTERM", stop);
   process.on("SIGINT", stop);
 }

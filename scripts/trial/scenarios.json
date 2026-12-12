@@ -46,5 +46,72 @@
     "up": [{ "latency_ms": 20 }, { "latency_ms": 60 }, { "latency_ms": 120 }],
     "method": "eth_getBalance",
     "batch_size": 2
+  },
+  "W1": {
+    "description": "Healthy upstreams at 20, 60 and 120 ms, read by the latest-reads workload.",
+    "base": "S6",
+    "workload": "latest-reads"
+  },
+  "W2": {
+    "description": "Provider lag: up1 answers in 10 ms but its head is 5 blocks behind; up2 and up3 answer in 60 ms. Steady 2 s blocks.",
+    "base": "S4",
+    "workload": "latest-reads"
+  },
+  "W3": {
+    "description": "W2 with bursty block production: 10 s of 250 ms blocks, then 10 s of 2 s blocks, repeating.",
+    "base": "S4",
+    "blocks": "burst",
+    "workload": "latest-reads"
+  },
+  "W4": {
+    "description": "W1 with bursty block production.",
+    "base": "S6",
+    "blocks": "burst",
+    "workload": "latest-reads"
+  },
+  "W5": {
+    "description": "Head stall and recovery: up1 answers in 10 ms, up2 and up3 in 60 ms. up1's head stops at 60 s and rejoins the chain at 120 s.",
+    "base": "S4r",
+    "workload": "latest-reads"
+  },
+  "W6": {
+    "description": "Partial outage and recovery: 20, 60 and 120 ms. up1 accepts requests and never answers them from 60 s, then answers again from 120 s.",
+    "up": [{ "latency_ms": 20 }, { "latency_ms": 60 }, { "latency_ms": 120 }],
+    "switch_at_s": 60,
+    "switch": { "up1": { "hang": true } },
+    "then": [{ "at_s": 120, "switch": { "up1": { "hang": false } } }],
+    "workload": "latest-reads"
+  },
+  "W7": {
+    "description": "Intermittent hangs: up1 answers in 20 ms but holds every tenth read it receives and never answers it; up2 60 ms, up3 120 ms.",
+    "base": "S12",
+    "workload": "latest-reads"
+  },
+  "W2-rate2": {
+    "description": "W2 with the latest-reads arrivals at 2 reads per second.",
+    "base": "W2",
+    "arrival_rate_per_s": 2
+  },
+  "W2-rate4": {
+    "description": "W2 with the latest-reads arrivals at 4 reads per second.",
+    "base": "W2",
+    "arrival_rate_per_s": 4
+  },
+  "W2-rate16": {
+    "description": "W2 with the latest-reads arrivals at 16 reads per second.",
+    "base": "W2",
+    "arrival_rate_per_s": 16
+  },
+  "HL1": {
+    "description": "Lag, then a slow upstream: 15, 60 and 100 ms. up1 serves a head 5 blocks behind from 20 s to 36 s, then answers in 2.5 s from 50 s to 60 s.",
+    "up": [{ "latency_ms": 15 }, { "latency_ms": 60 }, { "latency_ms": 100 }],
+    "switch_at_s": 20,
+    "switch": { "up1": { "behind": 5 } },
+    "then": [
+      { "at_s": 36, "switch": { "up1": { "behind": 0 } } },
+      { "at_s": 50, "switch": { "up1": { "latency_ms": 2500 } } },
+      { "at_s": 60, "switch": { "up1": { "latency_ms": 15 } } }
+    ],
+    "workload": "hang-and-lag"
   }
 }
