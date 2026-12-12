@@ -97,6 +97,9 @@
   "D2": {
     "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
   },
+  "D2a": {
+    "lasso-learned": { "declared_refusal_sends": { "max": 0 } }
+  },
   "D3": {
     "lasso-learned": { "batch_route_evidence": { "min": 1 } }
   }

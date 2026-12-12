@@ -119,11 +119,12 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | L1d | as L1, with the first two providers declaring a 128-block state limit | same as L1 |
 | D1 | up1 is the sole configured provider and declares a 10-block log span limit | 100-block log reads |
 | D2 | only up1 reachable, declaring receipt reads unsupported | receipt reads |
+| D2a | 20, 60, 120 ms, all three declaring receipt reads unsupported | receipt reads |
 | D3 | 20, 60, 120 ms | batches of two balance reads with body metadata requested |
 | B1 | see below | wide `eth_getLogs` backfill |
 | R | real endpoints from `UPSTREAMS` | reads |
 
-L1 through L3, L1d and D1 through D3 are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
+L1 through L3, L1d, D1 through D3 and D2a are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
 
 In S5, each Lasso candidate starts with one state read pinned to up2 before the timed workload. This gives up2 a latency sample while up1 is still unmeasured for state reads. The timed reads use the candidate's usual strategy, so discovering up1 doesn't depend on the first read picking it by chance.
 
@@ -158,7 +159,7 @@ A request succeeds when a JSON-RPC result arrives and passes the kit's checks: a
 | `refused_sends_after_30s` | upstream JSON-RPC errors and HTTP 429 responses per tagged read after the first 30 s, including refusals on requests that ultimately succeed |
 | `up1_send_share_after_30s` | fraction of tagged upstream sends after the first 30 s that went to up1 |
 | `p95_after_30s` | p95 latency in ms for successful reads after the first 30 s |
-| `declared_refusal_sends` | count of tagged sends to up1 or up2 for an older-than-128-block state read in L1d, or to up1 for an over-span log read in D1 or receipt read in D2. In D1 each such send represents one mock quota token |
+| `declared_refusal_sends` | count of tagged sends to up1 or up2 for an older-than-128-block state read in L1d, to up1 for an over-span log read in D1 or receipt read in D2, or to any upstream for a receipt read in D2a. In D1 each such send represents one mock quota token |
 | `batch_route_evidence` | share of scheduled batch entries that returned their own executed channel in `lasso_meta` |
 | `success_after_30s` | share of reads that succeed after the first 30 s |
 | `success_after_switch_60s` | share of reads that succeed starting 60 s after the fault switch |
@@ -194,6 +195,7 @@ The current bars:
 | L1d | `lasso-unlearned` | zero sends to either provider on state reads older than its declared 128-block limit |
 | D1 | `lasso-learned` | zero sends to the declared span-capped provider on over-span reads |
 | D2 | `lasso-learned` | zero sends to the provider declaring the requested method unsupported |
+| D2a | `lasso-learned` | zero upstream sends when every provider declares the requested method unsupported |
 | D3 | `lasso-learned` | each batch entry has route evidence |
 
 The paired L2 and S3 runs measure the false-error and 429 cases without a learning threshold. Neither case showed a repeatable learning gain.
