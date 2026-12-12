@@ -49,7 +49,7 @@ To run one scenario by hand: `node scripts/trial/runner.mjs <scenario> [candidat
 | name | what runs |
 |---|---|
 | `direct` | the client calls up1 only |
-| `fallback-last` | a client that tries up1, up2 and up3 one after another, starting each request at the upstream that last returned a result, with 250 ms per attempt and 10 s in all |
+| `fallback-last` | a client that tries up1, up2 and up3 one after another, starting each request at the upstream that last returned a result, with 250 ms per attempt and 10 s in all. 250 ms is half the 500 ms workload deadline, so when the first attempt fails a second one still fits inside it. |
 | `fallback-last-up2`, `fallback-last-up3` | the same client, starting on up2 or up3 |
 | `fallback-last-150ms` | the same client with 150 ms per attempt |
 | `fallback-last-default` | the same client with 10 s per attempt |
@@ -276,7 +276,7 @@ The scenarios are built so the differences they show are larger than these bound
 
 ## Workloads
 
-A workload asks one question of a scenario set: how many of the reads an application schedules come back fresh, correct and within the application's deadline, for the same upstream budget? Everything here is synthetic, on mock upstreams; it is not adoption or production evidence. A spec in `workloads/` pins everything the answer depends on, and each spec was committed before any run of it: the request mix, the arrival trace and its seed, the deadline, the freshness tolerance and its reference time, the correctness oracle, the budget unit, window and allowance, the repeat count and what counts as a material win. Each field carries the reason for its value. The runner refuses a spec whose arrival trace no longer hashes to its pinned `trace_sha256`.
+A workload asks one question of a scenario set: how many of the reads an application schedules come back fresh, correct and within the application's deadline, for the same allowance of upstream calls? The allowance counts JSON-RPC calls to the mock upstreams, not money; the kit prices nothing. Everything here is synthetic, on mock upstreams; it is not adoption or production evidence. A spec in `workloads/` pins everything the answer depends on, and each spec was committed before any run of it: the request mix, the arrival trace and its seed, the deadline, the freshness tolerance and its reference time, the correctness oracle, the budget unit, window and allowance, the repeat count and what counts as a material win. Each field carries the reason for its value. The runner refuses a spec whose arrival trace no longer hashes to its pinned `trace_sha256`.
 
 ```sh
 PORT_BASE=62510 node scripts/trial/workload.mjs run latest-reads
@@ -298,9 +298,9 @@ A keeper or trading bot on a chain with 2 s blocks reads the latest state, decid
 - Arrivals: open loop, Poisson at 8 per second, plus a 2 s client burst at 40 per second every 30 s from 15 s, seed 9151, 180 s, 1,851 reads. Client bursts are fixed in the trace; bursts of blocks are a separate case condition.
 - Deadline: 500 ms from the read's scheduled arrival, a quarter of the block interval. Time spent queued, retrying or hedging counts.
 - Freshness: the answer's block may be at most 1 below the reference head at the read's scheduled arrival.
-- Budget: 1.25 upstream calls per scheduled read.
+- Allowance: 1.25 upstream calls per scheduled read.
 - Win: at least 2 percentage points above a baseline in every one of three paired repeats, inside the allowance in each. `fallback-last` is the baseline to beat.
-- Load sweep: W2 again at 2, 4 and 16 reads per second, with client bursts scaled to match, because health checks cost the same per minute at any read rate while the allowance scales with reads.
+- Load sweep: W2 again at 2, 4 and 16 reads per second, with client bursts scaled to match, because health checks add the same number of calls per minute at any read rate while the allowance scales with reads.
 
 | case | condition | upstreams |
 |---|---|---|
