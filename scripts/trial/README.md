@@ -340,16 +340,18 @@ The reference head comes from the mock chain, a function of time that every mock
 
 Every upstream JSON-RPC call the mocks log counts against the allowance, from the mocks' start to their stop: client reads, failed attempts, retries, hedges, and the proxy's own health checks, head polls and probes. Calls that carry a scheduled read's tag are client calls; the rest are background calls. When a mock stops it writes `upstream-receipt.json`, its own count of calls per upstream, tagged and untagged, kept apart from the log. A run is inconclusive when:
 
-- a scenario, arm and repeat in the run's `plan.json` has no run;
-- the upstream log or its receipt is missing, or they disagree on any upstream's calls;
-- a read answered with a result has no upstream call in the log;
+- a scenario, arm and repeat in the run's `plan.json` has no run, including every run of a planned workload;
+- the upstream log or its receipt is missing, they disagree on any upstream's calls, or a log entry has no time;
+- a read answered with a result has no successful upstream answer logged by the time the client received it;
 - a scheduled read has no record, or the run used another spec or trace;
-- a client record does not match its read's frozen arrival (scheduled time, method, client burst and tag), has missing or out-of-order times, or repeats a read;
+- a client record does not match its read's frozen arrival (scheduled time, method, client burst and tag), has missing or out-of-order times, a recorded latency or start offset that disagrees with them, or repeats a read;
 - the run's metadata or its mock's identity token names another scenario, arm, repeat or arrival rate than where the run sits;
 - the reference chain is missing;
 - the runner started any read more than 100 ms after its scheduled arrival.
 
-An inconclusive run is unmeasured: it gets no score, and every worst repeat, sum, mean, difference and verdict that needs it shows `unmeasured` or `inconclusive` instead. A comparison with an inconclusive repeat is inconclusive. To check that a damaged log is caught, copy a scored results directory, cut one arm's `upstream.jsonl` to 20 lines, empty it, or delete it or its `upstream-receipt.json`, and score the copy: that arm's checks all come back `incomplete`.
+These checks catch a single edited field or a run moved to another place; they do not authenticate edits made consistently across the client and upstream files.
+
+An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and every worst repeat, sum, mean, difference and verdict that needs it shows `unmeasured` or `inconclusive` instead. A comparison with an inconclusive repeat is inconclusive. To check that a damaged log is caught, copy a scored results directory, cut one arm's `upstream.jsonl` to 20 lines, empty it, or delete it or its `upstream-receipt.json`, and score the copy: that arm's checks all come back `incomplete`.
 
 `workload.md` reports, per scenario:
 
@@ -357,10 +359,9 @@ An inconclusive run is unmeasured: it gets no score, and every worst repeat, sum
 - reads by phase, when the spec names phases.
 - verdicts for each Lasso arm against each baseline: win, loss, tie (under 2 points in every repeat), mixed, or inconclusive, with the reads lost and won in each repeat. A win by an arm over the allowance is reported as such and does not count.
 - for a load sweep, each arm's score and calls per read at every level and where a verdict changes.
-- what each arm pays in upstream calls per 1,000 reads for its change in latency, against the baseline to beat.
 - the score with the deadline and the tolerance moved one at a time, and which verdicts change.
 
-`workload.json` holds the same numbers per run with the 10 s series, the split between reads inside and outside client bursts, a few example reads for each outcome that earned no credit, and one check per scenario, arm and repeat: `workload.complete_trace`, `workload.within_budget`, and `workload.fresh_within_deadline` for the Lasso arms against the baseline to beat. `losses.jsonl` holds every read a Lasso arm did not credit where a baseline did, with both arms' client rows and upstream calls.
+`workload.json` holds the same numbers per run and one check per scenario, arm and repeat: `workload.complete_trace`, `workload.within_budget`, and `workload.fresh_within_deadline` for the Lasso arms against the baseline to beat. `losses.jsonl` holds every read a Lasso arm did not credit where a baseline did, with both arms' client rows and upstream calls.
 
 ### Limitations
 

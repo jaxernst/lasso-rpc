@@ -19,7 +19,6 @@ const OUTCOMES = ["fresh", "late", "stale", "wrong", "refused", "timeout", "miss
 const MAX_DISPATCH_LAG_MS = 100;
 // Node timers can fire a millisecond before their scheduled time.
 const MIN_DISPATCH_LAG_MS = -1;
-const EXAMPLES_PER_OUTCOME = 3;
 
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 
@@ -108,8 +107,8 @@ function accountingGaps(calls, receipt, token, answered, callsByTag) {
     if ((logged[inst] ?? 0) !== counted.calls || (loggedTagged[inst] ?? 0) !== counted.tagged)
       gaps.push(`the upstream log holds ${logged[inst] ?? 0} calls (${loggedTagged[inst] ?? 0} tagged) to ${inst}, where its receipt counts ${counted.calls} (${counted.tagged})`);
   }
-  const unlogged = answered.filter((r) => !callsByTag.get(r.tag)?.length).length;
-  if (unlogged) gaps.push(`${unlogged} reads answered with a result have no upstream call in the log`);
+  const unlogged = answered.filter((r) => !callsByTag.get(r.tag)?.some((c) => c.outcome === "ok" && c.answered_at <= r.t_recv)).length;
+  if (unlogged) gaps.push(`${unlogged} reads answered with a result have no successful upstream answer logged by the time the client received it`);
   return gaps;
 }
 
@@ -121,8 +120,10 @@ function tagOf(method, seq) {
 
 // Reads one candidate's run: its trace, records by scheduled sequence and upstream calls, and the
 // reasons, if any, that its comparison is inconclusive whatever the scoring parameters. The trace
-// comes from where the run sits in the results (scenario, arm, repeat), and each record must match
-// its frozen arrival there, so editing a record's times or swapping runs cannot change a score.
+// comes from where the run sits in the results (scenario, arm, repeat). Each record must match its
+// frozen arrival there, its recorded intervals must agree with its times, and each answer must follow
+// a successful upstream answer, so a single edited field or a swapped run makes the run inconclusive.
+// Coordinated edits across the client and upstream files are not detected.
 function loadRun(dir, ws, { scenario, arm, runId }) {
   const meta = JSON.parse(fs.readFileSync(path.join(dir, "meta.json"), "utf8"));
   const inconclusive = [];
@@ -137,14 +138,15 @@ function loadRun(dir, ws, { scenario, arm, runId }) {
   const lines = readJsonl(path.join(dir, "upstream.jsonl"));
   const bySeq = new Map();
   let unbound = 0;
-  for (const r of records.filter((r) => r.t_sched !== undefined)) {
+  for (const r of records) {
     const a = Number.isInteger(r.seq) ? trace[r.seq] : undefined;
     const bound = a && !bySeq.has(r.seq) && r.t_sched === meta.run_start + a.at && r.method === a.method && r.burst === a.burst && r.tag === tagOf(a.method, r.seq)
-      && Number.isFinite(r.t_send) && Number.isFinite(r.t_recv) && r.t_send - r.t_sched >= MIN_DISPATCH_LAG_MS && r.t_recv >= r.t_send;
+      && Number.isFinite(r.t_send) && Number.isFinite(r.t_recv) && r.t_send - r.t_sched >= MIN_DISPATCH_LAG_MS && r.t_recv >= r.t_send
+      && r.latency_ms === r.t_recv - r.t_send && r.since_ready_ms === r.t_send - meta.run_start;
     if (bound) bySeq.set(r.seq, r);
     else unbound++;
   }
-  if (unbound) inconclusive.push(`${unbound} client records do not match their scheduled arrival, or carry missing or out-of-order times`);
+  if (unbound) inconclusive.push(`${unbound} client records do not match their scheduled arrival, or carry missing, out-of-order or inconsistent times`);
   if (meta.error) inconclusive.push(`run error: ${String(meta.error).split("\n")[0]}`);
   if (meta.real || !meta.blocks) inconclusive.push("no independent reference chain");
   if (meta.workload?.spec_sha256 !== ws.sha256) inconclusive.push("the run used a different workload spec");
@@ -154,9 +156,13 @@ function loadRun(dir, ws, { scenario, arm, runId }) {
   const lagged = [...bySeq.values()].filter((r) => r.t_send - r.t_sched > MAX_DISPATCH_LAG_MS).length;
   if (lagged) inconclusive.push(`the runner started ${lagged} reads more than ${MAX_DISPATCH_LAG_MS} ms late`);
 
-  const outcomes = new Map((lines ?? []).filter((l) => l.kind === "outcome").map((l) => [`${l.inst}:${l.call}`, l.outcome]));
-  const calls = (lines ?? []).filter((l) => l.kind === "call")
-    .map((l) => ({ t: l.t, inst: l.inst, call: l.call, m: l.m, tag: l.tag, outcome: outcomes.get(`${l.inst}:${l.call}`) ?? "unanswered" }));
+  const outcomes = new Map((lines ?? []).filter((l) => l.kind === "outcome").map((l) => [`${l.inst}:${l.call}`, l]));
+  const calls = (lines ?? []).filter((l) => l.kind === "call").map((l) => {
+    const o = outcomes.get(`${l.inst}:${l.call}`);
+    return { t: l.t, inst: l.inst, call: l.call, m: l.m, tag: l.tag, outcome: o?.outcome ?? "unanswered", answered_at: o?.t ?? null };
+  });
+  const untimed = (lines ?? []).filter((l) => !Number.isFinite(l.t)).length;
+  if (untimed) inconclusive.push(`${untimed} upstream log entries have no time`);
   const callsByTag = new Map();
   for (const c of calls) if (c.tag) callsByTag.set(c.tag, [...(callsByTag.get(c.tag) ?? []), c]);
   if (!lines) inconclusive.push("no upstream log");
@@ -203,8 +209,6 @@ function evaluate(run, params, phases, withDetail = false) {
   const byPhase = (phases ?? []).map((p) => ({ ...p, scheduled: 0, outcomes: Object.fromEntries(OUTCOMES.map((o) => [o, 0])) }));
   const counts = Object.fromEntries(OUTCOMES.map((o) => [o, 0]));
   const usable = [], answered = [], rows = [];
-  const arrival = { burst: { scheduled: 0, credited: 0 }, base: { scheduled: 0, credited: 0 } };
-  const series = [];
   run.trace.forEach((a, seq) => {
     const r = run.bySeq.get(seq);
     const outcome = r ? classify(r, run, params) : "missed";
@@ -212,25 +216,16 @@ function evaluate(run, params, phases, withDetail = false) {
     counts[outcome]++;
     usable.push(outcome === "fresh" || outcome === "late" ? elapsed : Infinity);
     if (r && r.status !== 0) answered.push(elapsed);
-    const side = arrival[a.burst ? "burst" : "base"];
-    side.scheduled++;
-    const bucket = (series[Math.floor(a.at / 10_000)] ??= { from_s: Math.floor(a.at / 10_000) * 10, scheduled: 0, credited: 0 });
-    bucket.scheduled++;
-    if (outcome === "fresh") { side.credited++; bucket.credited++; }
     const phase = byPhase.find((p) => a.at >= p.from_s * 1000 && a.at < p.to_s * 1000);
     if (phase) { phase.scheduled++; phase.outcomes[outcome]++; }
     if (withDetail) rows.push(readRow(run, a, seq, outcome));
   });
   const metrics = {
     scheduled, credited: counts.fresh, score: scheduled ? counts.fresh / scheduled : null, outcomes: counts,
-    p50_usable_ms: finite(pct(usable, 50)), p99_usable_ms: finite(pct(usable, 99)), usable_share: scheduled ? usable.filter(Number.isFinite).length / scheduled : null,
-    p50_answer_ms: pct(answered, 50), p99_answer_ms: pct(answered, 99), by_arrival: arrival, series_10s: series.filter(Boolean),
+    p99_usable_ms: finite(pct(usable, 99)), p99_answer_ms: pct(answered, 99),
     ...(phases ? { by_phase: byPhase } : {}),
   };
-  if (!withDetail) return metrics;
-  const examples = {};
-  for (const row of rows) if (row.outcome !== "fresh" && (examples[row.outcome] ??= []).length < EXAMPLES_PER_OUTCOME) examples[row.outcome].push(row);
-  return { ...metrics, examples, rows };
+  return withDetail ? { ...metrics, rows } : metrics;
 }
 
 // Paired repeats of arm against baseline in one case. A win needs the margin in every repeat and
@@ -321,19 +316,7 @@ function scoreWorkload(resDir, ws, runDirs) {
     verdicts: Object.fromEntries(ws.spec.win.arms.map((a) => [a, compare(results, l.scenario, a, baseline).verdict])),
   }));
 
-  // What each arm pays in upstream calls for its latency, against the primary baseline.
-  const latencyCost = scenarios.flatMap((scenario) => ws.spec.arms.filter((a) => a !== baseline).map((arm) => {
-    const pairs = repeats.map((r) => [find(results, scenario, arm, r), find(results, scenario, baseline, r)]);
-    if (!pairs.every(([a, b]) => measured(a) && measured(b))) return { scenario, arm, baseline, unmeasured: true };
-    const d = (f) => mean(pairs.map(([a, b]) => f(a) - f(b)));
-    const both = (f) => pairs.every(([a, b]) => f(a) !== null && f(b) !== null);
-    return { scenario, arm, baseline, extra_calls_per_1000_reads: d((x) => x.budget.calls_per_read * 1000),
-      p50_usable_ms_change: both((x) => x.p50_usable_ms) ? d((x) => x.p50_usable_ms) : null,
-      p99_usable_ms_change: both((x) => x.p99_usable_ms) ? d((x) => x.p99_usable_ms) : null,
-      p99_answer_ms_change: d((x) => x.p99_answer_ms), score_pp_change: d((x) => x.score * 100) };
-  }));
-
-  const completeClaim = "Every planned run exists, every scheduled read has a record, the upstream log matches the mock's receipt, every answered read reached an upstream, the reference chain is present, and the runner kept its schedule.";
+  const completeClaim = "Every planned run exists, every scheduled read has a record, the upstream log matches the mock's receipt, every answered read followed a successful upstream answer, the recorded times agree, the reference chain is present, and the runner kept its schedule.";
   const checks = results.flatMap((x) => {
     const common = { scenario: x.scenario, candidate: x.arm, repeat: x.repeat, applicable: true };
     const complete = !x.inconclusive.length;
@@ -355,7 +338,7 @@ function scoreWorkload(resDir, ws, runDirs) {
     status: "incomplete", observed: { scheduled: null, reasons: ["no run recorded"] }, bar: { max_dispatch_lag_ms: MAX_DISPATCH_LAG_MS }, detail: null })));
   const missingScenarios = specScenarios(ws.spec).filter((s) => !scenarios.includes(s));
   return { spec: ws.spec, spec_file: path.relative(KIT, ws.file), spec_sha256: ws.sha256, primary, scenarios, missing_scenarios: missingScenarios,
-    absent, results, comparisons, sensitivity, load_sweep: loadSweep ?? null, latency_cost: latencyCost, checks, losses };
+    absent, results, comparisons, sensitivity, load_sweep: loadSweep ?? null, checks, losses };
 }
 
 // ---------- tables ----------
@@ -427,9 +410,6 @@ function markdown(w, kit) {
     }
     lines.push("", ...flips);
   }
-  lines.push("", "## Upstream calls against latency", "", `Mean over repeats, against ${baseline}.`, "",
-    "| case | arm | extra calls per 1,000 reads | p50 usable change ms | p99 usable change ms | p99 answer change ms | score change pp |", "|---|---|---:|---:|---:|---:|---:|");
-  for (const x of w.latency_cost) lines.push(x.unmeasured ? `| ${x.scenario} | ${x.arm} |${` ${UNMEASURED} |`.repeat(5)}` : `| ${x.scenario} | ${x.arm} | ${signed(x.extra_calls_per_1000_reads, 0)} | ${signed(x.p50_usable_ms_change, 0)} | ${signed(x.p99_usable_ms_change, 0)} | ${signed(x.p99_answer_ms_change, 0)} | ${signed(x.score_pp_change)} |`);
   lines.push("", "## Sensitivity", "", `Mean score over repeats with one scoring parameter moved. Verdicts are against ${baseline}; a starred verdict differs from the primary one.`, "");
   const primaryVerdict = (s, a) => w.sensitivity.find((p) => p.deadline_ms === w.primary.deadline_ms && p.tolerance_blocks === w.primary.tolerance_blocks).verdicts[s][a];
   for (const scenario of w.scenarios) {
@@ -469,10 +449,23 @@ export function score(resDir) {
     const name = metaFile && JSON.parse(fs.readFileSync(metaFile, "utf8")).workload?.name;
     if (name) byWorkload.set(name, [...(byWorkload.get(name) ?? []), d]);
   }
+  // A planned workload with no surviving run still has its missing runs counted.
+  const planned = readJson(path.join(resDir, "plan.json"))?.scenarios ?? [];
+  for (const file of fs.readdirSync(path.join(KIT, "workloads"))) {
+    const name = path.basename(file, ".json");
+    if (!byWorkload.has(name) && specScenarios(readJson(path.join(KIT, "workloads", file))).some((s) => planned.includes(s))) byWorkload.set(name, []);
+  }
   if (!byWorkload.size) throw new Error(`no workload runs in ${resDir}`);
   const kit = readJson(path.join(resDir, "kit.json"));
   const workloads = [...byWorkload].map(([name, dirs]) => scoreWorkload(resDir, loadSpec(name), dirs.sort()));
-  for (const w of workloads) for (const x of w.results) if (x.rows) writeJsonl(path.join(x.dir, "reads.jsonl"), x.rows);
+  // An unmeasured or missing run keeps no per-read export from an earlier scoring.
+  for (const w of workloads) {
+    for (const x of w.results) {
+      if (x.rows) writeJsonl(path.join(x.dir, "reads.jsonl"), x.rows);
+      else fs.rmSync(path.join(x.dir, "reads.jsonl"), { force: true });
+    }
+    for (const a of w.absent) fs.rmSync(path.join(resDir, `${a.scenario}-r${a.repeat}`, a.arm, "reads.jsonl"), { force: true });
+  }
   writeJsonl(path.join(resDir, "losses.jsonl"), workloads.flatMap((w) => w.losses));
   const summary = workloads.map(({ checks: _, losses: __, results, ...w }) =>
     ({ ...w, results: results.map(({ rows: _r, dir: _d, ...x }) => x) }));
