@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- The trial kit gives every result a verdict. Runs without a spec are labeled exploratory. A qualification spec in `scripts/trial/qualify/` (`QUALIFY=<name>`) declares its required scenarios, candidates, comparison arms, repeats and checks, and the run passes, fails or reports incomplete with a list of the missing evidence. Results record the kit commit, Lasso build, scenario definition, seed and settings. They report answered requests, JSON-RPC results and wrong results separately, and count all observed upstream calls, including monitoring. Endpoint URLs and commands are left out of `results.json` and `tables.md`. The new C1 scenario is a negative control that omits one known log.
 - The trial kit scores synthetic workloads: `node scripts/trial/workload.mjs run <spec>` reports the share of scheduled latest-state reads answered fresh, correct and within the spec's deadline, with every upstream call, client and background, counted against one allowance and checked against a receipt the mock upstreams write. Three pinned specs ship: `latest-reads` (healthy, lagging, bursty-block, stalled, outage and intermittent-hang cases, plus a read-rate sweep), `hang-and-lag` and `rotating-lag`. The kit gains sticky `fallback-last` clients with a chosen first upstream and attempt timeout, and scenarios can set their own block pattern.
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
 - Instances that share a WebSocket URL and credentials but differ in their HTTP URL share one upstream socket and one connection lease. `Lasso.Providers.Catalog.physical_sockets/0` lists each socket with its attached instances, `Lasso.Providers.Catalog.ws_socket_id/1` names an instance's socket, and connection and subscription capacity acquires carry a `socket` fact.
@@ -28,6 +29,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - An open dashboard follows the system fleet when its selected profile is withdrawn and when system profiles return.
 - Hosts on Telemetry.Metrics 1.x can depend on Lasso.
 - After a successful probe triggered by a request timeout, the upstream's next timeout-triggered identity probe waits its chain-identity interval, at least 2 s and at most 60 s. An upstream that answers probes while its reads keep timing out now gets about one such probe per interval instead of one every 2 s, so it receives fewer identity probes. Scheduled probes and probes after a failed probe keep their current timing.
+
+### Security
+
+- mint is 1.12.0, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
+
+### Fixed
+
+- Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream.
 
 ## [0.14.0] - 2026-12-11
 

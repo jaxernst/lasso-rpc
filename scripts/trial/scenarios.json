@@ -1,4 +1,10 @@
 {
+  "C1": {
+    "description": "Negative control. Every upstream leaves the first log out of each eth_getLogs range answer, so every candidate returns a result that misses one log.",
+    "control": "every upstream omits one known log; the result check must catch it on every candidate",
+    "up": [{ "latency_ms": 20, "omit_log": true }, { "latency_ms": 60, "omit_log": true }, { "latency_ms": 120, "omit_log": true }],
+    "method": "eth_getLogs"
+  },
   "L1": {
     "description": "Pruned history. up1 (20 ms) and up2 (60 ms) keep state for the last 128 blocks and answer older state reads with missing trie node; up3 (120 ms) keeps all state. 30% of balance and call reads ask for the block 1,000 below the head.",
     "up": [
@@ -39,6 +45,17 @@
     "up": [{ "latency_ms": 20, "refuse_methods": ["eth_getTransactionReceipt"] }, { "closed": true }, { "closed": true }],
     "provider_template": "unsupported.yml",
     "declared_upstreams": 1,
+    "method": "eth_getTransactionReceipt"
+  },
+  "D2a": {
+    "description": "Receipt reads where every configured provider declares them unsupported.",
+    "up": [
+      { "latency_ms": 20, "refuse_methods": ["eth_getTransactionReceipt"] },
+      { "latency_ms": 60, "refuse_methods": ["eth_getTransactionReceipt"] },
+      { "latency_ms": 120, "refuse_methods": ["eth_getTransactionReceipt"] }
+    ],
+    "provider_template": "unsupported.yml",
+    "declared_upstreams": 3,
     "method": "eth_getTransactionReceipt"
   },
   "D3": {

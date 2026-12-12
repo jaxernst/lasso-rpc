@@ -720,7 +720,29 @@ async function finish({ name, dir, meta, mock, proxy }) {
   console.log(`${RUN_ID} ${name} done${meta.error ? " ERROR " + meta.error : ""}`);
 }
 
-fs.writeFileSync(path.join(OUT, "run.json"), JSON.stringify({ scenario: scenarioName, candidates: candNames, duration_s: DURATION_S }, null, 2));
+// What a rerun needs to reproduce this run. Endpoint URLs and commands can carry keys, so they
+// are never recorded.
+function runIdentity() {
+  const git = (...args) => {
+    try { return execFileSync("git", ["-C", KIT, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }); } catch { return null; }
+  };
+  const lassoVersion = () => {
+    try { return fs.readFileSync(path.join(process.env.LASSO_REL, "releases", "start_erl.data"), "utf8").trim().split(/\s+/)[1] ?? null; } catch { return null; }
+  };
+  const status = git("status", "--porcelain", "--", ".");
+  return {
+    kit: { commit: git("rev-parse", "HEAD")?.trim() ?? null, modified: status === null ? null : status.split("\n").filter(Boolean).map((l) => l.slice(3)) },
+    lasso_version: candNames.some((n) => CANDIDATES[n].proxy === "lasso") ? lassoVersion() : null,
+    node: process.version, platform: `${os.platform()}-${os.arch()}`,
+    scenario: { name: scenarioName, ...scenario, up: REAL ? `${REAL.length} real endpoints, not recorded` : scenario.up },
+    seed: SEED, rate_per_s: RATE, duration_s: DURATION_S, jitter: JITTER, client_timeout_ms: CLIENT_TIMEOUT_MS, chains: CHAINS,
+    block_time_ms: BLOCK_TIME_MS, block_pattern: BLOCKS,
+    settings: Object.fromEntries(["LASSO_PROBE_MS", "LASSO_MONITORING", "TRIAL_LEARNING_OFF", "IDLE_S", ...LEARNED_EFFECT_MODES]
+      .filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])),
+    endpoint: candNames.includes("endpoint") ? { url: "not recorded", started_by_kit: Boolean(process.env.ENDPOINT_CMD) } : null,
+  };
+}
+fs.writeFileSync(path.join(OUT, "run.json"), JSON.stringify({ scenario: scenarioName, candidates: candNames, duration_s: DURATION_S, identity: runIdentity() }, null, 2));
 const realPoller = REAL ? await pollRealHead() : null;
 const ctxs = await Promise.all(candNames.map(prepare));
 const startAt = now() + 250;
