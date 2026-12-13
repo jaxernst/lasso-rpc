@@ -17,14 +17,16 @@ defmodule LassoWeb.RPC.Admission do
 
   @doc """
   Authorizes an upgrade, one message, or one delivery. The message's scope and
-  route apply to that message. Delivery receives the connection scope.
+  route apply to that message. Delivery receives the connection scope, and a delivery
+  close takes the options of `LassoWeb.RPCSocket.close/3`.
   """
   @callback admit({:connect, map()}) ::
               {:ok, route(), term()}
               | {:error, Error.t() | {400..599, Plug.Conn.headers(), Error.t()}}
   @callback admit({:message, [String.t()], pos_integer(), term()}) ::
               {:ok, route(), term()} | {:error, Error.t()}
-  @callback admit({:delivery, String.t(), term()}) :: :ok | {:close, String.t()}
+  @callback admit({:delivery, String.t(), term()}) ::
+              :ok | {:close, String.t()} | {:close, String.t(), keyword()}
 
   @doc false
   def configured, do: Application.get_env(:lasso, :admission)
@@ -60,6 +62,7 @@ defmodule LassoWeb.RPC.Admission do
   defp valid?(phase, {:error, %Error{}}), do: phase in [:message, :connect]
   defp valid?(:delivery, :ok), do: true
   defp valid?(:delivery, {:close, _}), do: true
+  defp valid?(:delivery, {:close, _, opts}), do: LassoWeb.RPCSocket.valid_close_opts?(opts)
   defp valid?(_, _), do: false
 
   defp valid_route?(%{profile: profile, strategy: strategy}),
