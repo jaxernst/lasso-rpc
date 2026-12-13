@@ -13,6 +13,25 @@ defmodule Lasso.ApplicationTest do
     assert options[:protocols] == [:http1]
   end
 
+  test "upstream pools dial through the origin resolver only when one is set" do
+    previous = Application.fetch_env(:lasso, :custom_origin_resolver)
+
+    on_exit(fn ->
+      case previous do
+        {:ok, resolver} -> Application.put_env(:lasso, :custom_origin_resolver, resolver)
+        :error -> Application.delete_env(:lasso, :custom_origin_resolver)
+      end
+    end)
+
+    Application.delete_env(:lasso, :custom_origin_resolver)
+    refute Lasso.Application.http_pool_options()[:conn_opts][:transport_opts][:tcp_module]
+
+    Application.put_env(:lasso, :custom_origin_resolver, fn _host -> {:ok, [{127, 0, 0, 1}]} end)
+
+    assert Lasso.Application.http_pool_options()[:conn_opts][:transport_opts][:tcp_module] ==
+             Lasso.Core.Transport.HTTP.Dial
+  end
+
   test "rejects invalid HTTP pool bounds" do
     previous = Application.fetch_env!(:lasso, :http_pool)
     on_exit(fn -> Application.put_env(:lasso, :http_pool, previous) end)

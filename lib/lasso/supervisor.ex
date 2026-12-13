@@ -131,7 +131,6 @@ defmodule Lasso.Supervisor do
       # - size: max connections per pool (per unique host)
       # - count: number of independent pools
       # - pool_max_idle_time: keep pools alive longer to reduce TLS handshake overhead
-      # - idle_timeout: individual connection idle timeout
       # - transport_opts: TLS session reuse to reduce handshake CPU cost
       {Finch,
        name: Lasso.Finch,
@@ -220,12 +219,29 @@ defmodule Lasso.Supervisor do
       count: count,
       pool_max_idle_time: :timer.seconds(60),
       conn_opts: [
-        idle_timeout: 60_000,
         transport_opts:
           [timeout: 5_000, reuse_sessions: true] ++
-            Lasso.Core.Transport.TrustedRoots.transport_opts()
+            Lasso.Core.Transport.TrustedRoots.transport_opts() ++ dial_options()
       ]
     ]
+  end
+
+  # With a resolver, every new upstream connection dials an address it returns. Only OTP's
+  # `inet` backend accepts a `tcp_module`.
+  defp dial_options do
+    cond do
+      is_nil(Application.get_env(:lasso, :custom_origin_resolver)) ->
+        []
+
+      :inet.inet_backend() == :inet ->
+        [tcp_module: Lasso.Core.Transport.HTTP.Dial]
+
+      true ->
+        raise ArgumentError,
+              ":lasso, :custom_origin_resolver requires the kernel's inet_backend to be inet, " <>
+                "but it is #{:inet.inet_backend()}. Remove the inet_backend setting from the " <>
+                "VM arguments, or unset the resolver."
+    end
   end
 
   defp positive_pool_value!(config, key) do

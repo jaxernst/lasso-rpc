@@ -53,7 +53,13 @@ defmodule LassoCore.Attempt.Report do
   @doc "The attempt's reason for a failure the transport saw before dispatch."
   @spec predispatch_reason(atom()) :: atom()
   def predispatch_reason(reason)
-      when reason in [:connect_failure, :pool_unavailable, :not_connected, :invalid_frame],
+      when reason in [
+             :connect_failure,
+             :pool_unavailable,
+             :not_connected,
+             :invalid_frame,
+             :dial_refused
+           ],
       do: reason
 
   def predispatch_reason(:encode_error), do: :encode

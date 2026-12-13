@@ -71,4 +71,10 @@ config :lasso, Lasso.Core.Support.ProcessRegistry, partitions: 1
 
 if System.get_env("LASSO_TEST_HARNESS") == "1" do
   config :lasso, :method_timeouts, %{"eth_sendRawTransaction" => 500}
+
+  # Upstream HTTP pools dial through the resolver only when one is set at boot, and
+  # address-pinning tests replace it per test.
+  config :lasso,
+         :custom_origin_resolver,
+         &Lasso.Core.Transport.OriginResolver.resolve_addresses/1
 end

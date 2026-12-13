@@ -26,6 +26,10 @@ defmodule Lasso.Core.Transport.OriginResolver do
       _other ->
         {:error, :invalid_resolver_result}
     end
+  rescue
+    _error -> {:error, :resolver_failed}
+  catch
+    _kind, _reason -> {:error, :resolver_failed}
   end
 
   @spec resolve_addresses(String.t()) :: {:ok, [address()]} | {:error, term()}

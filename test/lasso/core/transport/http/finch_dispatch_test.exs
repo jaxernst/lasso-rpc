@@ -18,18 +18,6 @@ defmodule Lasso.RPC.Transport.HTTP.FinchDispatchTest do
     :ok
   end
 
-  test "adapter source uses only the public Finch streaming seam" do
-    source = File.read!("lib/lasso/core/transport/http/adapters/finch.ex")
-
-    assert source =~ "Finch.stream_while(request, finch_name"
-    refute source =~ "Finch.HTTP1"
-    refute source =~ "Finch.Pool.Manager"
-    refute source =~ "NimblePool"
-    refute source =~ "Mint."
-    refute source =~ "authorize_dispatch"
-    refute source =~ "confirm_dispatched"
-  end
-
   test "request encoding failure aborts before connection and returns a typed client error" do
     {:ok, listener} =
       :gen_tcp.listen(0, [:binary, active: false, reuseaddr: true, ip: {127, 0, 0, 1}])

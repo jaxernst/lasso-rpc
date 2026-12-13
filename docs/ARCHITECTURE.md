@@ -988,6 +988,55 @@ The example assumes the `example` profile is configured. The callback types
 document the HTTP upgrade refusal, JSON-RPC message refusal, and delivery
 close shapes.
 
+### Upstream address pinning
+
+Set `:lasso, :custom_origin_resolver` to choose the address dialed for every
+upstream connection. It is a function of the hostname that returns
+`{:ok, [ip_address]}` or `{:error, reason}`. Every new upstream HTTP connection
+calls it, whatever the send (routed requests, block polls, identity probes,
+config connectivity checks and discovery), and so does every upstream WebSocket
+connection. It runs on the send path, while a send waits for its connection, so
+it must only read local state and return promptly. A send that times out
+waiting for the resolver is charged as an upstream timeout, for a hostname and
+an IP literal alike. Set it before Lasso starts: HTTP pools
+take it up at boot. It requires OTP's default `inet` socket backend, and Lasso
+refuses to start with a resolver set under the `socket` backend. Unset,
+addresses resolve as usual. A host that replaces `:http_client` dials whatever
+Lasso sends through that client. Identity probes, connectivity checks and
+discovery's limit probes always use the built-in client, so they call the
+function either way.
+
+For a hostname, HTTP resolves per connection, not per request. The function
+receives the hostname as written in the URL, and the connection tries the answer's addresses
+in order. The hostname stays the pool key, the upstream admission key, the
+`Host` header, TLS SNI and certificate name, so hostnames sharing an address
+share none of these. A resolver's decision applies when a connection opens;
+pooled connections are reused without re-checking. A pooled connection keeps its
+validated address until it closes. Finch's `pool_max_idle_time` stops a pool,
+closing its connections, after 60 seconds without a checkout; otherwise the
+upstream or an error closes it. Lasso keeps no answer between calls.
+
+OTP connects to an IP-literal origin, such as `http://192.0.2.1`, without asking
+the resolver, so Lasso asks it before every send to one, within that send's
+deadline, even when a pooled connection is idle. The literal is dialed only when
+the current answer contains its address; otherwise that send is refused as below.
+
+Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
+the configured provider and never carry the dialed address. Finch's
+`[:finch, :request, :start]` and `[:finch, :connect, :start]` telemetry report
+the configured host: the hostname, or a literal origin's own address. No
+separately resolved address appears.
+
+On HTTP, an error, an invalid answer or a raised exception fails the new
+connection with `:dial_refused`, before anything is sent: routing tries the next
+candidate and no circuit records a failure. A send that finds an idle pooled
+connection uses it, so a refusal takes effect for a hostname as its connections
+are replaced, and for a literal origin on its next send. Identity probes and
+head polls count a refusal as local, so it leaves provider health and readiness
+unchanged; a failed connect or TLS handshake still counts against the upstream.
+A WebSocket connection treats the same result as a failed connection and follows
+its reconnect handling.
+
 ### Shared provider capacity
 
 Configure `:lasso, :provider_capacity` with a `Lasso.RPC.ProviderCapacity`
