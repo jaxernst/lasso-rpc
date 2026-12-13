@@ -287,6 +287,7 @@ This runs every scenario of the spec with every arm, repeats them, and writes `w
 | spec | scenarios | arms | about |
 |---|---|---|---|
 | `latest-reads` | W1 to W7, and W2 at 2, 4 and 16 reads per second | `direct`, `fallback-last`, `fallback-last-default`, `race2`, `lasso`, `lasso-fastest`, `lasso-bf` | 100 minutes |
+| `latest-reads-v2` | W1-v2 to W7-v2, and W2-v2 at 2, 4 and 16 reads per second | as `latest-reads` | 100 minutes |
 | `hang-and-lag` | HL1 | `fallback-last-150ms`, `fallback-last`, `fallback-last-default`, `lasso`, `lasso-fastest`, `lasso-bf`, `lasso-fastest-probe1s` | 6 minutes |
 | `rotating-lag` | H1 | `fallback-last`, `fallback-last-up2`, `fallback-last-up3`, `lasso`, `lasso-fastest`, `lasso-bf` | 8 minutes |
 
@@ -314,6 +315,10 @@ A keeper or trading bot on a chain with 2 s blocks reads the latest state, decid
 
 Every planned fault in W2 to W7 lands on up1 while up2 stays healthy, and `fallback-last` tries up1 first. Any advantage over `fallback-last` there depends on which provider the fallback tries first; started on up2, it meets none of these faults. `rotating-lag` controls for that.
 
+### latest-reads-v2
+
+`latest-reads` with answers bound to their read's input. Cases W1-v2 to W7-v2 are W1 to W7, on the same arrival trace, with every other setting unchanged. The mocks answer each balance, nonce and call read with its block above a 32-bit fingerprint of the method and the read's input (its address, or its call's target and data), still a quantity for balance and nonce and a 32-byte word for eth_call. The scorer derives each read's input from the schedule alone and credits only the exact answer for that input, so an answer meant for another read at the same block is `wrong`. Identical inputs at one block still get identical answers. The spec refuses a trace in which two reads of one method share a fingerprint, and a run whose mocks answered with the block alone is inconclusive under it. `latest-reads` and its results are unchanged.
+
 ### hang-and-lag
 
 A page or bot on a chain with 2 s blocks loads 20 latest-state reads per second and uses a read only when it arrives within 400 ms and no more than 2 blocks behind. HL1 runs 90 s at 15, 60 and 100 ms: healthy, then up1 5 blocks behind from 20 s to 36 s, recovery, then up1 answering in 2.5 s from 50 s to 60 s, then healthy. Its baseline to beat is `fallback-last-150ms`, and `lasso-fastest-probe1s` is Lasso tuned to probe its upstreams every second. The tables break each arm's reads down by phase.
@@ -331,7 +336,7 @@ Each scheduled read counts once and gets one outcome, checked in this order:
 | `missed` | no answer or an error, and no upstream ever received the read ("never dispatched" in the tables) |
 | `timeout` | the client gave up with no answer |
 | `refused` | an error answer, HTTP or JSON-RPC |
-| `wrong` | a result that is not a value the chain holds, a block above the reference head when it arrived, a mismatched id or a failed kit check |
+| `wrong` | a result that is not a value the chain holds (in `latest-reads-v2`, for the read's own input), a block above the reference head when it arrived, a mismatched id or a failed kit check |
 | `stale` | a correct result for a block more than the tolerance below the reference head at arrival |
 | `late` | fresh and correct, after the deadline |
 | `fresh` | fresh and correct within the deadline: the only outcome that earns credit |
@@ -341,12 +346,13 @@ The reference head comes from the mock chain, a function of time that every mock
 Every upstream JSON-RPC call the mocks log counts against the allowance, from the mocks' start to their stop: client reads, failed attempts, retries, hedges, and the proxy's own health checks, head polls and probes. Calls that carry a scheduled read's tag are client calls; the rest are background calls. When a mock stops it writes `upstream-receipt.json`, its own count of calls per upstream, tagged and untagged, kept apart from the log. A run is inconclusive when:
 
 - a scenario, arm and repeat in the run's `plan.json` has no run, including every run of a planned workload;
-- the upstream log or its receipt is missing, they disagree on any upstream's calls, or a log entry has no time;
+- the upstream log or its receipt is missing, they disagree on any upstream's calls, or a log entry has no time or cannot be parsed;
 - a read answered with a result has no successful upstream answer logged by the time the client received it;
 - a scheduled read has no record, or the run used another spec or trace;
 - a client record does not match its read's frozen arrival (scheduled time, method, client burst and tag), has missing or out-of-order times, a recorded latency or start offset that disagrees with them, or repeats a read;
 - the run's metadata or its mock's identity token names another scenario, arm, repeat or arrival rate than where the run sits;
 - the reference chain is missing;
+- the run's mocks answered in another format than the spec names, such as block-only answers under `latest-reads-v2`;
 - the runner started any read more than 100 ms after its scheduled arrival.
 
 These checks catch a single edited field or a run moved to another place; they do not authenticate edits made consistently across the client and upstream files.
@@ -368,7 +374,7 @@ An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and ev
 - The workloads and their thresholds are synthetic. They come from assumed applications, not recorded traces, and say nothing about adoption or production behavior.
 - In `latest-reads` and `hang-and-lag` every fault lands on up1, the quickest upstream, which the fallback tries first. A result against the fallback there holds only for that order; `rotating-lag` varies it.
 - The mocks have no propagation delay, so an honest upstream always serves the current head.
-- Answers encode only their block, so the oracle catches wrong blocks, future blocks, malformed values and mismatched ids, not an answer swapped between two reads at the same block.
+- In `latest-reads`, `hang-and-lag` and `rotating-lag`, answers encode only their block, so the oracle catches wrong blocks, future blocks, malformed values and mismatched ids, not an answer swapped between two reads at the same block. `latest-reads-v2` catches that swap too.
 - Every arm runs on one machine at the same time, each with its own mocks. A busy host slows them all and can make a run inconclusive. macOS hands out ports from 49152 up to any process, so another program can take a port the kit needs; the run then fails before it starts and scores as inconclusive.
 
 ## Environment
