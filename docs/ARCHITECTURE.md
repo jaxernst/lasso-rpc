@@ -45,6 +45,50 @@ error renderer to `LassoWeb.ErrorJSON`.
 The [downstream fixture](../fixtures/downstream_host) shows the host config,
 profile and ingress setup, and exercises both transports against a local upstream.
 
+A host that loads profiles itself pushes complete snapshots through
+`Lasso.Fleet.Source.push/2`. `Lasso.Fleet.Source.preflight/1` runs the same
+validation without publishing and returns each document's result keyed by exact
+profile ID, including provider errors and scope changes on live IDs. The host can
+keep the last acknowledged version of a rejected document and push the rest. The
+push still rejects the whole fleet for duplicate IDs, scoped slug collisions or a
+global head policy without durable block publication.
+
+Set `:lasso, :fleet_projection` to a module implementing `Lasso.Fleet.Projection`
+to attach host facts to each generation. The Publisher calls its `build/1` with
+the validated fleet before the build starts any provider worker. The input lists
+each profile's scope and slug, each finalized instance ID with its chain, capacity
+targets, physical socket and referencing profiles, and each profile's provider
+reference with its descriptor. `{:ok, projection}` attaches the value to that
+generation. An error, raise or invalid return, including `{:ok, nil}` since nil
+means no builder, rejects the build: nothing is published and the revision stays
+available. Rebuilding or recovering a committed
+generation reuses its projection without calling `build/1`. The callback runs
+inside the Publisher with no deadline, so it must do only local, non-blocking work
+and return immutable data. The provider capacity adapter receives the value as
+`facts.projection`. Each acquisition takes its channel and projection from one
+capture of the committed publication, and a failover that refreshes a stale plan
+takes both from the fresh capture. Work a request starts, such as a transaction
+confirmation, a stale-read hedge or a stream backfill read, makes its own
+acquisition under the publication current when it runs and is refused if that
+publication no longer holds its instance. A new upstream subscription is likewise
+refused for an instance the committed publication no longer attaches to its
+socket, and the stream subscribes on a current one. A stream backfill then
+replans the remaining range onto a current instance, still skipping a source that
+failed while its provider ID names the instance that failed; with no current
+source the range waits until the stream's recovery deadline, after which the
+stream ends continuity as it does for any unrecoverable gap. A lease already held
+keeps the facts it was acquired with. A build may start a physical socket's
+workers before it commits, but the socket connects only once the committed
+publication holds it, and every connect, including a restart, acquires under that
+publication's projection. A request pinned to one provider that can use only
+WebSocket waits within its deadline for a committed socket's first connect, and a
+new upstream subscription retries until the socket is ready; a pinned request that
+can also use HTTP goes over HTTP, and unpinned selection considers only connected
+sockets. Core keeps no table of projections: each one lives in its
+publication and the captures of work still running under it, and is reclaimed with
+them. A failed or rejected build leaves nothing behind, whether or not its caller
+timed out.
+
 ---
 
 ## Geo-Distributed Proxy Design
@@ -1064,7 +1108,9 @@ probes. A denial returns `{:deny, retry_after_ms, reason}` before any probe
 is sent and produces no provider evidence or configuration recommendation.
 Owners release acquired leases when the work ends if they are alive to do
 so. The host monitors the owner PID received at acquire and reclaims the
-lease if that owner is killed.
+lease if that owner is killed. With a `Lasso.Fleet.Projection` builder
+configured, dispatch, connection and subscription facts also carry the
+`projection` of the publication the acquisition captured.
 
 ### Client-Visible Metadata (Opt-in)
 

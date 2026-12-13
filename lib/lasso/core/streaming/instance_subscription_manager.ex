@@ -537,9 +537,10 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
          {instance, sub_key, connection_id, attachment, timeout_ms}
        ) do
     decision =
-      with {:ok, lease} <-
+      with {:ok, projection} <- committed_attachment(state, instance, attachment),
+           {:ok, lease} <-
              ProviderCapacity.acquire(:subscription, fn ->
-               subscription_facts(state, instance, sub_key, attachment)
+               subscription_facts(state, instance, sub_key, attachment, projection)
              end) do
         subscribe_with_lease(state.socket_id, instance, sub_key, timeout_ms, lease)
       end
@@ -596,7 +597,28 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
     end
   end
 
-  defp subscription_facts(state, instance, key, attachment) do
+  # One committed snapshot decides a new acquisition: a subscriber's provider must still name
+  # the instance there, and a background subscription's instance must still be attached to this
+  # socket. An instance ID and its socket ID hash the same WebSocket URL, credentials and
+  # isolation, so a provider that names the instance names one on this socket. The capacity
+  # facts carry that snapshot's projection. A withdrawn instance is refused as if its manager
+  # were gone, so the pool selects a current one.
+  defp committed_attachment(state, instance, attachment) do
+    with %{fleet: %{rows: rows}} = snapshot <- Catalog.snapshot(),
+         true <- attached?(rows, state.socket_id, attachment, instance) do
+      {:ok, snapshot[:projection]}
+    else
+      _ -> {:error, :noproc}
+    end
+  end
+
+  defp attached?(rows, socket_id, nil, instance),
+    do: instance in Map.get(rows, {:ws_socket, socket_id}, %{instances: []}).instances
+
+  defp attached?(rows, _socket_id, {profile, chain, provider, _}, instance),
+    do: Map.get(rows, {:provider_instance_id, profile, chain, provider}) == instance
+
+  defp subscription_facts(state, instance, key, attachment, projection) do
     {profile, provider} =
       case attachment do
         {profile, _, provider, _} -> {profile, provider}
@@ -609,7 +631,8 @@ defmodule Lasso.Core.Streaming.InstanceSubscriptionManager do
       chain_id: state.chain_id,
       profile: profile,
       provider_id: provider,
-      subscription_kind: elem(key, 0)
+      subscription_kind: elem(key, 0),
+      projection: projection
     }
   end
 

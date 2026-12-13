@@ -527,6 +527,21 @@ defmodule Lasso.Fleet.Runtime do
     end
   end
 
+  @spec physical_retirement_barrier() :: :ok
+  def physical_retirement_barrier do
+    case Application.get_env(:lasso, :physical_retirement_barrier) do
+      {observer, ref} when is_pid(observer) and is_reference(ref) ->
+        send(observer, {:physical_retirement_pending, self(), ref})
+
+        receive do
+          {:physical_retirement_continue, ^ref} -> :ok
+        end
+
+      _ ->
+        :ok
+    end
+  end
+
   @spec runtime_provider_removal_barrier() :: :ok
   def runtime_provider_removal_barrier do
     case Application.get_env(:lasso, :runtime_provider_removal_barrier) do

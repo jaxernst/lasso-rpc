@@ -38,7 +38,7 @@ defmodule Lasso.Core.Streaming.Backfill do
             minimum_head: non_neg_integer() | nil,
             coverage_start: non_neg_integer() | nil,
             boundary: {:socket, String.t()} | :fixed | :http_head | :no_socket_head,
-            excluded_providers: [String.t()],
+            excluded_providers: [String.t() | {String.t(), String.t()}],
             admission_retries: [String.t()],
             plan: GapFiller.Plan.t()
           }

@@ -867,7 +867,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         candidate,
         transport,
         cursor.method,
-        cursor.deadline_us
+        deadline_us: cursor.deadline_us,
+        await_connect: cursor.filters.protocol == :ws
       )
     end
   end

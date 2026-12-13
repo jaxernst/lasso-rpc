@@ -180,19 +180,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       connection_id: nil
     }
 
-    write_ws_status(state, :reconnecting)
-
-    # Stagger the initial connection attempt with a random delay so we don't
-    # synchronize with sibling WS connections to the same CDN at boot. When the
-    # jitter window is 0 (e.g. in tests) we connect immediately.
-    case startup_jitter_ms() do
-      0 ->
-        {:ok, state, {:continue, :connect}}
-
-      max ->
-        Process.send_after(self(), :initial_connect, :rand.uniform(max))
-        {:ok, state}
-    end
+    write_ws_status(state, :connecting)
+    {:ok, state, {:continue, :start}}
   end
 
   @doc false
@@ -300,6 +289,20 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     )
   end
 
+  # Stagger a socket's first connect with a random delay so it does not synchronize with
+  # sibling sockets to the same CDN. When the jitter window is 0 (e.g. in tests) it
+  # connects immediately.
+  defp start_connecting(state) do
+    case startup_jitter_ms() do
+      0 ->
+        {:noreply, state, {:continue, :connect}}
+
+      max ->
+        timer = Process.send_after(self(), :initial_connect, :rand.uniform(max))
+        {:noreply, %{state | reconnect_ref: timer}}
+    end
+  end
+
   defp startup_jitter_ms do
     Application.get_env(:lasso, :ws_startup_jitter_ms, @default_startup_jitter_ms)
   end
@@ -369,6 +372,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   end
 
   @impl true
+  def handle_continue(:start, state), do: start_connecting(state)
+
   def handle_continue(:connect, state) do
     # Check circuit state manually instead of using CircuitBreaker.call
     # This prevents successful connections from resetting the failure count,
@@ -412,19 +417,31 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   defp do_connect(%{connection: connection} = state) when is_pid(connection),
     do: {:noreply, state}
 
-  # One lease covers the physical socket, whichever attached instances use it.
+  # One lease covers the physical socket, whichever attached instances use it. A shared
+  # socket opens only while the committed publication holds it, with that publication's
+  # attached instances and projection. Until then it stays idle, and the next
+  # publication's notification connects it.
   defp do_connect(%{provider_capacity: :pending} = state) do
-    facts = fn ->
-      %{
-        target: {:instance, lead_instance(state), :ws},
-        socket: state.socket_id,
-        profile: state.profile
-      }
-    end
+    case committed(state) do
+      {:ok, attached, projection} ->
+        state = %{state | attached: attached}
 
-    case ProviderCapacity.acquire(:connection, facts) do
-      {:ok, lease} -> connect_with_lease(state, lease)
-      {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+        facts = fn ->
+          %{
+            target: {:instance, lead_instance(state), :ws},
+            socket: state.socket_id,
+            profile: state.profile,
+            projection: projection
+          }
+        end
+
+        case ProviderCapacity.acquire(:connection, facts) do
+          {:ok, lease} -> connect_with_lease(state, lease)
+          {:deny, retry, _reason} -> {:noreply, schedule_reconnect_rate_limited(state, retry)}
+        end
+
+      :unpublished ->
+        {:noreply, state}
     end
   end
 
@@ -448,6 +465,18 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         connect_failed(state, error)
     end
   end
+
+  defp committed(%{profile: @shared_profile, socket_id: socket_id}) do
+    case Catalog.snapshot() do
+      %{fleet: %{rows: %{{:ws_socket, ^socket_id} => socket}}} = snapshot ->
+        {:ok, socket.instances, snapshot[:projection]}
+
+      _ ->
+        :unpublished
+    end
+  end
+
+  defp committed(state), do: {:ok, state.attached, nil}
 
   defp connect_with_lease(state, lease) do
     do_connect(%{state | provider_capacity: {:ok, lease}})
@@ -1050,11 +1079,22 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     {:noreply, increment_transport_diagnostic(state, :stale_send_confirmation)}
   end
 
-  def handle_info(:initial_connect, state), do: handle_continue(:connect, state)
+  def handle_info(:initial_connect, state),
+    do: handle_continue(:connect, %{state | reconnect_ref: nil})
 
   def handle_info(:fleet_published, state) do
     state = announce_attached(state, SocketSupervisor.attached(state.socket_id, state.attached))
-    {:noreply, if(state.connected, do: announce_connected_profiles(state), else: state)}
+
+    cond do
+      state.connected ->
+        {:noreply, announce_connected_profiles(state)}
+
+      state.connection == nil and state.reconnect_ref == nil ->
+        start_connecting(state)
+
+      true ->
+        {:noreply, state}
+    end
   end
 
   def handle_info(

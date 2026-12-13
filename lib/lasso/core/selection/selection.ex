@@ -696,7 +696,10 @@ defmodule Lasso.RPC.Selection do
     |> transports_to_check()
     |> Enum.filter(&(&1 in available_transports))
     |> Enum.flat_map(fn t ->
-      fetch_channel(plan, candidate, t, method, deadline_us)
+      fetch_channel(plan, candidate, t, method,
+        deadline_us: deadline_us,
+        await_connect: transport == :ws
+      )
     end)
   end
 
@@ -704,8 +707,8 @@ defmodule Lasso.RPC.Selection do
   defp transports_to_check(:ws), do: [:ws]
   defp transports_to_check(_), do: [:http, :ws]
 
-  defp fetch_channel(plan, candidate, transport, method, deadline_us) do
-    case TransportRegistry.get_channel_from_plan(plan, candidate, transport, method, deadline_us) do
+  defp fetch_channel(plan, candidate, transport, method, opts) do
+    case TransportRegistry.get_channel_from_plan(plan, candidate, transport, method, opts) do
       {:ok, channel} -> [channel]
       _ -> []
     end
@@ -725,7 +728,7 @@ defmodule Lasso.RPC.Selection do
     case Catalog.get_routing_plan(snapshot, profile, chain_id) do
       {:ok, %RoutingPlan{generation: ^generation, scope: scope} = plan}
       when admission == {profile, scope} ->
-        {:ok, %{generation: generation, publication: publication}, plan}
+        {:ok, captured(snapshot, generation, publication), plan}
 
       {:ok, %RoutingPlan{generation: ^generation}} ->
         selection_unavailable(snapshot, :profile_not_found)
@@ -752,6 +755,14 @@ defmodule Lasso.RPC.Selection do
 
   defp capture_plan(nil, _profile, _chain_id, :unknown),
     do: selection_unavailable(nil, :unavailable)
+
+  defp captured(snapshot, generation, publication),
+    do: %{generation: generation, publication: publication, projection: snapshot[:projection]}
+
+  @doc "The host projection of the publication a capture holds."
+  @spec projection(tuple() | nil) :: term()
+  def projection({:ok, %{projection: projection}, _plan}), do: projection
+  def projection(_capture), do: nil
 
   @doc "Narrows a capture to the providers one request for `method` of `class` may reach."
   @spec route(tuple(), String.t(), atom() | nil) :: tuple()
@@ -795,7 +806,8 @@ defmodule Lasso.RPC.Selection do
 
   @doc """
   The channel a captured provider serves over `transport`, bound to the capture's provider
-  config, instance and generation. `opts` may carry a `:deadline_us`.
+  config, instance and generation. `opts` may carry a `:deadline_us`, and `await_connect: true`
+  when the caller can use no other transport.
   """
   @spec channel(tuple(), String.t(), :http | :ws, keyword()) ::
           {:ok, Channel.t()} | {:error, term()}
@@ -809,7 +821,7 @@ defmodule Lasso.RPC.Selection do
         plan.chain_id,
         provider_id,
         transport,
-        Keyword.take(opts, [:deadline_us]) ++
+        Keyword.take(opts, [:deadline_us, :await_connect]) ++
           [
             provider_config: provider.config,
             instance_id: provider.instance_id,
