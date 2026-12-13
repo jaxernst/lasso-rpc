@@ -79,9 +79,11 @@ stream ends continuity as it does for any unrecoverable gap. A lease already hel
 keeps the facts it was acquired with. A build may start a physical socket's
 workers before it commits, but the socket connects only once the committed
 publication holds it, and every connect, including a restart, acquires under that
-publication's projection. A request that can use only WebSocket and finds a
-committed socket still on its first connect waits for it within its deadline; a
-request that can also use HTTP goes over HTTP. Core keeps no table of projections: each one lives in its
+publication's projection. A request pinned to one provider that can use only
+WebSocket waits within its deadline for a committed socket's first connect, and a
+new upstream subscription retries until the socket is ready; a pinned request that
+can also use HTTP goes over HTTP, and unpinned selection considers only connected
+sockets. Core keeps no table of projections: each one lives in its
 publication and the captures of work still running under it, and is reclaimed with
 them. A failed or rejected build leaves nothing behind, whether or not its caller
 timed out.

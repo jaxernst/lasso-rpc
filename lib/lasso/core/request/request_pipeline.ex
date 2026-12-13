@@ -265,8 +265,7 @@ defmodule Lasso.RPC.RequestPipeline do
   defp capture_routing(%{routing_capture: nil} = ctx) do
     capture = Selection.capture(ctx.routing_profile, ctx.chain_id, ctx.opts.profile_admission)
     routed = Selection.route(capture, ctx.method, RequestContext.execution_safety(ctx))
-    owned = owned_channel(ctx.opts.captured_channel, capture, RequestContext.deadline_us(ctx))
-    %{ctx | routing_capture: routed, opts: %{ctx.opts | captured_channel: owned}}
+    own(%{ctx | routing_capture: routed}, ctx.opts.captured_channel, capture)
   end
 
   defp capture_routing(ctx), do: ctx
@@ -492,27 +491,40 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  # Owned work borrows its owner's channel. Under a host projection it takes that instance's
-  # channel from the request's unrouted capture, the one its dispatch facts come from, and the
-  # instance must still be a member there; the method's route does not matter.
-  defp owned_channel(
-         %Channel{} = channel,
-         {:ok, %{projection: projection}, _} = capture,
-         deadline_us
-       )
-       when projection != nil do
-    instance = channel.instance_id
+  # Owned work borrows its owner's channel while the request's unrouted capture holds. Under a
+  # host projection it takes that instance's channel from the capture, the one its dispatch facts
+  # come from, and the provider must still name that instance there; the method's route does not
+  # matter. An unavailable capture refuses owned work.
+  defp own(ctx, nil, _capture), do: ctx
+  defp own(ctx, %Channel{}, {:ok, %{projection: nil}, _}), do: ctx
 
-    case Selection.channel(capture, channel.provider_id, channel.transport,
-           deadline_us: deadline_us,
-           await_connect: true
-         ) do
-      {:ok, %Channel{instance_id: ^instance} = current} -> current
-      _ -> {:unavailable, %{catalog_status: :instance_withdrawn}}
-    end
+  defp own(ctx, %Channel{} = channel, {:ok, _, _} = capture) do
+    rebound = rebind(channel, capture, RequestContext.deadline_us(ctx))
+    put_in(ctx.opts.captured_channel, rebound)
   end
 
-  defp owned_channel(channel, _capture, _deadline_us), do: channel
+  defp own(ctx, %Channel{}, {:unavailable, _} = refused),
+    do: put_in(ctx.opts.captured_channel, refused)
+
+  defp rebind(
+         %Channel{provider_id: provider_id, instance_id: instance} = channel,
+         capture,
+         deadline
+       ) do
+    case Selection.provider(capture, provider_id) do
+      {:ok, _, %{instance_id: ^instance}, _} ->
+        case Selection.channel(capture, provider_id, channel.transport,
+               deadline_us: deadline,
+               await_connect: true
+             ) do
+          {:ok, current} -> current
+          {:error, reason} -> {:unavailable, %{catalog_status: reason}}
+        end
+
+      _ ->
+        {:unavailable, %{catalog_status: :instance_withdrawn}}
+    end
+  end
 
   defp strict_pin_serves_history?(declaration, _ctx) when map_size(declaration) == 0, do: true
 

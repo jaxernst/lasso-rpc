@@ -20,9 +20,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- A physical socket connects only once the committed publication holds it. A request that can use only WebSocket and finds a committed socket on its first connect waits for it within its deadline instead of being refused; a request that can also use HTTP goes over HTTP.
+- A physical socket connects only once the committed publication holds it. A request pinned to one provider that can use only WebSocket waits within its deadline for a committed socket's first connect instead of being refused, and a pinned request that can also use HTTP goes over HTTP. Unpinned selection still considers only connected sockets.
 - A stream backfill excludes a failed source only while its provider ID still names the instance that failed, so a replacement under that ID is selectable, and a source withdrawn mid-run leaves the range waiting for a current source within the recovery deadline.
-- A new upstream subscription for an instance the committed publication no longer attaches to its socket is refused before any capacity call or `eth_subscribe`, and the stream subscribes on a current instance.
+- A new upstream subscription for an instance the committed publication no longer attaches to its socket, or that the subscriber's provider no longer names, is refused before any capacity call or `eth_subscribe`, and the stream subscribes on a current instance.
+- Owned work (a transaction confirmation, a stale hedge or a backfill read) whose profile no longer routes its chain is refused instead of borrowing its owner's channel.
 - The Outcome of a WebSocket `eth_subscribe` or `eth_unsubscribe` request carries its admitted service and effective profiles, so its `lasso_meta` names the profile like other replies.
 - When a WebSocket batch's serialized reply finds no response-byte capacity, each answered item's Outcome keeps its original upstream facts (`served_provider`, `attempts`, `upstream_kind`) and records the `-32000` error the client received as its `error_code`, `error_category` and `ending`. Such a read is never billable.
 - Each physical socket owns one WS circuit breaker, keyed `{socket_id, :ws}` and supervised with the socket. `Lasso.Core.Support.CircuitBreaker.owner/1` resolves the breaker that judges an instance's transport. WS circuit metrics and events keep their per-instance labels, and withdrawing one attached instance leaves the shared breaker as it was.

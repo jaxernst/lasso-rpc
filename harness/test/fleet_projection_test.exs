@@ -400,6 +400,142 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
+  # The commit retires the old socket while its manager still holds the queued acquisition,
+  # so the manager answers from a committed fleet that no longer has that socket's row.
+  test "a queued subscription on a socket a commit removed subscribes on the current one",
+       %{original: original, source: source} do
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
+    upstream = Fleet.start!(self(), "projection-removed")
+    script_chain(upstream, chain)
+    document = gap_document("removed", [upstream])
+    [provider] = chain(document).providers
+    moved = %{provider | url: upstream.url <> "/moved", ws_url: upstream.ws_url <> "/moved"}
+    replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: [moved]})
+    withdrawn = {:instance, InstanceId.derive(31_337, provider), :ws}
+    current = {:instance, InstanceId.derive(31_337, moved), :ws}
+    manager = InstanceSubscriptionManager.via_socket(InstanceId.socket_id(31_337, provider))
+    pool = UpstreamSubscriptionPool.via("removed", 31_337)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document]})
+      built_for(document)
+      Rpc.await_upstream_websocket(rpc(document), upstream)
+      manager_pid = GenServer.whereis(manager)
+      monitor = Process.monitor(manager_pid)
+      :ok = :sys.suspend(manager_pid)
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/removed/priority/31337")
+      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], held: nil, late: nil}
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+
+      Settle.await("an acquisition queued on the socket's manager", fn ->
+        {:messages, messages} = Process.info(manager_pid, :messages)
+
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:acquire, _, _, _, _, _}}, &1)),
+          do: {:ok, :queued}
+      end)
+
+      :ok = :sys.suspend(pool)
+
+      publication =
+        Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
+
+      b = built_for(replaced)
+
+      Settle.await("the replacement committed", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      refute Map.has_key?(
+               Catalog.snapshot().fleet.rows,
+               {:ws_socket, InstanceId.socket_id(31_337, provider)}
+             )
+
+      :ok = :sys.resume(manager_pid)
+      assert_receive {:DOWN, ^monitor, :process, ^manager_pid, _}, 10_000
+      :ok = :sys.resume(pool)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
+      assert_receive {:capacity, :subscription, ^current, ^b}, 5_000
+      refute_received {:capacity, :subscription, ^withdrawn, ^b}
+      w = emit(w, chain, w.subs[upstream.name], 101..102)
+      assert [_] = w.subs[upstream.name]
+      assert :ok = Task.await(publication, 20_000)
+      Rpc.close!(wire)
+    after
+      for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
+      Fleet.stop(upstream)
+      Agent.stop(chain)
+    end
+  end
+
+  # Two profiles share one instance. The commit moves the first profile's provider to a new
+  # instance on the same socket while the second profile keeps the old one attached.
+  test "a queued subscription whose provider a commit moved subscribes on the current instance",
+       %{original: original, source: source} do
+    {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
+    upstream = Fleet.start!(self(), "projection-remapped")
+    script_chain(upstream, chain)
+    document = gap_document("remapped", [upstream])
+    keeper = gap_document("remapped-keeper", [upstream])
+    [provider] = chain(document).providers
+    moved = %{provider | url: upstream.url <> "/moved"}
+    replaced = put_in(document, [:chains, "anvil"], %{chain(document) | providers: [moved]})
+    withdrawn = {:instance, InstanceId.derive(31_337, provider), :ws}
+    current = {:instance, InstanceId.derive(31_337, moved), :ws}
+    manager = InstanceSubscriptionManager.via_socket(InstanceId.socket_id(31_337, provider))
+    pool = UpstreamSubscriptionPool.via("remapped", 31_337)
+    port = LassoWeb.Endpoint.config(:http)[:port]
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document, keeper]})
+      built_for(document)
+      Rpc.await_upstream_websocket(rpc(document), upstream)
+      :ok = :sys.suspend(manager)
+      wire = Rpc.wire!("ws://127.0.0.1:#{port}/ws/rpc/profile/remapped/priority/31337")
+      w = %{ref: wire.reference, sub: nil, events: [], subs: %{}, holds: [], held: nil, late: nil}
+      Rpc.send!(wire, "eth_subscribe", ["newHeads"], 1)
+
+      Settle.await("an acquisition queued on the socket's manager", fn ->
+        {:messages, messages} = Process.info(GenServer.whereis(manager), :messages)
+
+        if Enum.any?(messages, &match?({:"$gen_call", _, {:acquire, _, _, _, _, _}}, &1)),
+          do: {:ok, :queued}
+      end)
+
+      :ok = :sys.suspend(pool)
+
+      publication =
+        Task.async(fn -> Source.push({source, 2, original ++ [replaced, keeper]}, 20_000) end)
+
+      b = built_for(replaced)
+
+      Settle.await("the replacement committed", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      {_, withdrawn_id, _} = withdrawn
+
+      assert withdrawn_id in Catalog.snapshot().fleet.rows[
+               {:ws_socket, InstanceId.socket_id(31_337, provider)}
+             ].instances
+
+      :ok = :sys.resume(manager)
+      :sys.get_state(manager)
+      :ok = :sys.resume(pool)
+      w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
+      assert_receive {:capacity, :subscription, ^current, ^b}, 5_000
+      refute_received {:capacity, :subscription, ^withdrawn, ^b}
+      w = emit(w, chain, w.subs[upstream.name], 101..102)
+      assert [_] = w.subs[upstream.name]
+      assert :ok = Task.await(publication, 20_000)
+      Rpc.close!(wire)
+    after
+      for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
+      Fleet.stop(upstream)
+      Agent.stop(chain)
+    end
+  end
+
   # A serves the stream and B replaces it over WebSocket. C, which has no socket, is the
   # backfill's first source until a publication replaces it with D under C's provider ID
   # while B's block reads fail.
@@ -599,6 +735,44 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert relay_name == relay.name
       assert %{body: %{"error" => _}} = Task.await(send)
       refute_received {:capacity, _, ^reader_target, _}
+    after
+      Fleet.stop(relay)
+      Fleet.stop(reader)
+    end
+  end
+
+  # A second profile keeps the relay's instance alive after the sender's profile drops the chain.
+  test "a transaction confirmation whose profile dropped the chain asks no upstream",
+       %{original: original, source: source} do
+    relay = Fleet.start!(self(), "projection-dropped-relay")
+    reader = Fleet.start!(self(), "projection-dropped-reader")
+    held = make_ref()
+    Fleet.script(relay, "eth_sendRawTransaction", [{:hold, held}], {:answer, "0x0"})
+    Fleet.script(relay, "eth_getTransactionByHash", [], {:answer, nil})
+    document = relay_document("dropped", relay, reader)
+    [node | _] = chain(document).providers
+    base = document("dropped-keeper", relay, "")
+    keeper = put_in(base, [:chains, "anvil"], %{chain(base) | providers: [node]})
+    [target | _] = http_targets(document)
+    relay_name = relay.name
+
+    try do
+      assert :ok = Source.push({source, 1, original ++ [document, keeper]})
+      a = built_for(document)
+      send = Task.async(fn -> Rpc.call(rpc(document), "eth_sendRawTransaction", [@raw]) end)
+      assert_receive {:capacity, :dispatch, ^target, ^a}, 5_000
+      assert_receive {:fleet, _, %{action: {:hold, ^held}}}, 5_000
+
+      assert :ok = Source.push({source, 2, original ++ [%{document | chains: %{}}, keeper]})
+      built_for(keeper)
+
+      rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
+      assert :ok = Fleet.release(relay, held, rejection)
+      assert %{body: %{"error" => _}} = Task.await(send)
+      refute_received {:capacity, :system_dispatch, ^target, _}
+
+      refute_received {:fleet, _,
+                       %{fleet: ^relay_name, request: %{"method" => "eth_getTransactionByHash"}}}
     after
       Fleet.stop(relay)
       Fleet.stop(reader)
