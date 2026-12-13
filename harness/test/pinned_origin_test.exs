@@ -60,9 +60,6 @@ defmodule Lasso.Harness.PinnedOriginTest do
       "raising" <> _ ->
         raise "address cache unavailable"
 
-      "six." <> _ ->
-        {:ok, [{0, 0, 0, 0, 0, 0, 0, 1}]}
-
       host ->
         send(observer, {:resolved, host})
         {:ok, [{127, 0, 0, 1}]}
@@ -210,8 +207,87 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
     assert Client.request(%{url: url}, "eth_blockNumber", []) == refusal
     assert Client.request_prepared(%{url: url}, prepared) == refusal
-    assert {:error, %Finch.TransportError{reason: :dial_refused}} = bounded(url)
+    assert bounded(url) == {:error, :dial_refused}
     refute_received {:peer, _}
+  end
+
+  test "an IP-literal origin is dialed only when the resolver's answer contains it" do
+    {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
+
+    answer_with(fn
+      "127.0.0.1" -> {:ok, [{127, 0, 0, 2}]}
+      "::1" -> {:error, :origin_not_permitted}
+      _hostname -> {:ok, [v4]}
+    end)
+
+    [literal, allowed] = fleets = Enum.map(["literal", "allowed"], &start_fleet/1)
+    tenant = Tenant.open!([literal, hostname(allowed, "allowed.invalid")])
+
+    try do
+      for n <- 1..5 do
+        assert %{status: 200, body: %{"result" => "0x10"}} =
+                 Rpc.call(Tenant.credentials(tenant), "eth_getBalance", ["0x#{n}", "latest"])
+      end
+
+      assert Fleet.drain(literal) == []
+    after
+      Tenant.close!(tenant)
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+
+    refusal = {:error, {:local_capacity_rejection, :dial_refused}}
+
+    urls = [
+      "http://127.0.0.1:#{start_upstream()}",
+      "http://[::1]:#{start_upstream(v6, [:inet6])}"
+    ]
+
+    for url <- urls do
+      assert Client.request(%{url: url}, "eth_blockNumber", []) == refusal
+
+      assert Client.request(Client.prepare_provider(%{url: url}), "eth_blockNumber", []) ==
+               refusal
+
+      assert bounded(url) == {:error, :dial_refused}
+    end
+
+    refute_received {:peer, _}
+  end
+
+  test "refused identity probes leave provider health and readiness alone" do
+    answer_with(fn
+      "refused" <> _ -> {:error, :origin_not_permitted}
+      _hostname -> {:ok, [{127, 0, 0, 1}]}
+    end)
+
+    [refused, allowed] = fleets = Enum.map(["probe-refused", "probe-allowed"], &start_fleet/1)
+
+    tenant =
+      Tenant.open!([hostname(refused, "refused.invalid"), hostname(allowed, "allowed.invalid")],
+        chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
+        providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+      )
+
+    try do
+      # Each upstream is probed every second, and three failed probes would take one out.
+      pid = allowed.pid
+
+      for _ <- 1..5,
+          do: assert_receive({:fleet, ^pid, %{request: %{"method" => "eth_chainId"}}}, 5_000)
+
+      assert_received {:resolved, "refused.invalid"}
+
+      {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, 31_337)
+      provider = Enum.find(providers, &(&1.id == refused.name))
+
+      # Readiness counts an HTTP route with a closed circuit whose availability is up or limited.
+      assert provider.http_availability in [:up, :limited]
+      assert provider.http_cb_state == :closed
+      assert Fleet.drain(refused) == []
+    after
+      Tenant.close!(tenant)
+      Enum.each(fleets, &Fleet.stop/1)
+    end
   end
 
   test "hostnames sharing an address keep separate admission and pools" do
@@ -271,16 +347,23 @@ defmodule Lasso.Harness.PinnedOriginTest do
   end
 
   test "an answer is dialed in order over IPv4 or IPv6" do
-    port = start_upstream({0, 0, 0, 0, 0, 0, 0, 1}, [:inet6])
+    {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
+    both = start_upstream()
+    start_upstream(v6, [:inet6], both)
 
-    assert {:ok, %{status: 200}} = bounded("http://six.invalid:#{port}")
-    assert_received {:upstream, "eth_blockNumber", "six.invalid:" <> _}
-    assert [{0, 0, 0, 0, 0, 0, 0, 1}] = peers()
+    for {name, [first | _] = answer} <- [forward: [v4, v6], reverse: [v6, v4]] do
+      answer_with(fn _ -> {:ok, answer} end)
+      assert {:ok, %{status: 200}} = bounded("http://#{name}.invalid:#{both}")
+      assert [^first] = peers()
+    end
 
     # Nothing listens on the IPv4 loopback at this port, so the second address serves.
-    answer_with(fn _ -> {:ok, [{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}]} end)
-    assert {:ok, %{status: 200}} = bounded("http://either.invalid:#{port}")
-    assert [{0, 0, 0, 0, 0, 0, 0, 1}] = peers()
+    answer_with(fn _ -> {:ok, [v4, v6]} end)
+
+    assert {:ok, %{status: 200}} =
+             bounded("http://either.invalid:#{start_upstream(v6, [:inet6])}")
+
+    assert [^v6] = peers()
   end
 
   @tag :tmp_dir
@@ -299,9 +382,10 @@ defmodule Lasso.Harness.PinnedOriginTest do
     assert_received {:sni, ~c"pinned.invalid"}
     assert_received {:upstream, "eth_blockNumber", "pinned.invalid:" <> _}
 
-    assert {:error, %Finch.TransportError{}} =
+    assert {:error, %Finch.TransportError{reason: {:tls_alert, {:bad_certificate, alert}}}} =
              bounded("https://other.invalid:#{port}", finch_name: finch)
 
+    assert to_string(alert) =~ "hostname_check_failed"
     refute_received {:upstream, _, _}
   end
 

@@ -975,6 +975,12 @@ validated address until it closes. Finch's `pool_max_idle_time` stops a pool,
 closing its connections, after 60 seconds without a checkout; otherwise the
 upstream or an error closes it. Lasso keeps no answer between calls.
 
+OTP connects to an IP-literal origin, such as `http://192.0.2.1`, without asking
+the resolver, so Lasso asks it before the send instead: once when the provider's
+HTTP channel opens, and on each send made without a channel, such as identity
+probes and discovery. The literal is dialed only when the answer contains its
+address; otherwise every send to it is refused as below.
+
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
 the configured provider and never carry the dialed address. Finch's
 `[:finch, :request, :start]` and `[:finch, :connect, :start]` telemetry report
@@ -984,8 +990,9 @@ On HTTP, an error, an invalid answer or a raised exception fails the new
 connection with `:dial_refused`, before anything is sent: routing tries the next
 candidate and no circuit records a failure. A send that finds an idle pooled
 connection uses it, so a refusal takes effect for an origin as its connections
-are replaced. A WebSocket connection treats the same result as a failed
-connection and follows its reconnect handling.
+are replaced. Identity probes count a refusal as local, so it leaves provider
+health and readiness unchanged. A WebSocket connection treats the same result as
+a failed connection and follows its reconnect handling.
 
 ### Shared provider capacity
 

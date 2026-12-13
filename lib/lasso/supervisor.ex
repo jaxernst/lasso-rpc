@@ -220,17 +220,19 @@ defmodule Lasso.Supervisor do
       pool_max_idle_time: :timer.seconds(60),
       conn_opts: [
         transport_opts:
-          [timeout: 5_000, reuse_sessions: true] ++
-            Lasso.Core.Transport.TrustedRoots.transport_opts() ++ dial_options()
+          dial_options() ++
+            [timeout: 5_000, reuse_sessions: true] ++
+            Lasso.Core.Transport.TrustedRoots.transport_opts()
       ]
     ]
   end
 
-  # With a resolver, every new upstream connection dials an address it returns.
+  # With a resolver, every new upstream connection dials an address it returns. Only OTP's
+  # `inet` backend accepts a `tcp_module`, and `gen_tcp` reads the backend from the first option.
   defp dial_options do
     case Application.get_env(:lasso, :custom_origin_resolver) do
       nil -> []
-      _resolver -> [tcp_module: Lasso.Core.Transport.HTTP.Dial]
+      _resolver -> [inet_backend: :inet, tcp_module: Lasso.Core.Transport.HTTP.Dial]
     end
   end
 

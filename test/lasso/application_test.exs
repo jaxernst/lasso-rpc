@@ -28,8 +28,8 @@ defmodule Lasso.ApplicationTest do
 
     Application.put_env(:lasso, :custom_origin_resolver, fn _host -> {:ok, [{127, 0, 0, 1}]} end)
 
-    assert Lasso.Application.http_pool_options()[:conn_opts][:transport_opts][:tcp_module] ==
-             Lasso.Core.Transport.HTTP.Dial
+    assert [{:inet_backend, :inet}, {:tcp_module, Lasso.Core.Transport.HTTP.Dial} | _] =
+             Lasso.Application.http_pool_options()[:conn_opts][:transport_opts]
   end
 
   test "rejects invalid HTTP pool bounds" do
