@@ -49,11 +49,16 @@ To run one scenario by hand: `node scripts/trial/runner.mjs <scenario> [candidat
 | name | what runs |
 |---|---|
 | `direct` | the client calls up1 only |
+| `fallback-last` | a client that tries up1, up2 and up3 one after another, starting each request at the upstream that last returned a result, with 250 ms per attempt and 10 s in all. 250 ms is half the 500 ms workload deadline, so when the first attempt fails a second one still fits inside it. |
+| `fallback-last-up2`, `fallback-last-up3` | the same client, starting on up2 or up3 |
+| `fallback-last-150ms` | the same client with 150 ms per attempt |
+| `fallback-last-default` | the same client with 10 s per attempt |
 | `race2` | a client that races two endpoints on every call: up1 and up2 get every request, the first JSON-RPC result wins, up3 is never called |
 | `endpoint` | a JSON-RPC endpoint you run yourself, at `ENDPOINT_URL` (see below) |
 | `lasso` | Lasso, `/rpc/profile/trial/<chain>`, the default strategy |
 | `lasso-fastest` | Lasso, `/rpc/profile/trial/fastest/<chain>` |
 | `lasso-bf` | Lasso, `/rpc/profile/trial/balanced-fast/<chain>` |
+| `lasso-fastest-probe1s` | Lasso, the fastest route, with `monitoring.probe_interval_ms: 1000` |
 | `lasso-lb` | Lasso, `/rpc/profile/trial/load-balanced/<chain>` |
 | `lasso-learned` | Lasso, `/rpc/profile/trial/load-balanced/<chain>`, with every learned routing effect on (the default) |
 | `lasso-unlearned` | the same route, with every learned routing effect off |
@@ -128,8 +133,9 @@ Upstreams are up1, up2 and up3. Latencies have 20% uniform jitter. Read scenario
 | D3 | 20, 60, 120 ms | batches of two balance reads with body metadata requested |
 | B1 | see below | wide `eth_getLogs` backfill |
 | R | real endpoints from `UPSTREAMS` | reads |
+| W1 to W7, HL1, H1 | see [Workloads](#workloads) | the workload specs |
 
-C1, L1 through L3, L1d, D1 through D3 and D2a are defined in `scenarios.json`. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
+C1, L1 through L3, L1d, D1 through D3, D2a and the workload scenarios (W1 through W7, the W2 rate variants, HL1 and H1) are defined in `scenarios.json`. An entry with `base` starts from that scenario's definition and overrides what it sets. L1d waits for the scoped readiness endpoint before starting the workload because the legacy state age limit needs a head reference to evaluate an absolute block number. A read at a fixed block must be answered at that block, or it counts as an `invalid result` (`wrong_block`); it is left out of the stale-read counts.
 
 In S5, each Lasso candidate starts with one state read pinned to up2 before the timed workload. This gives up2 a latency sample while up1 is still unmeasured for state reads. The timed reads use the candidate's usual strategy, so discovering up1 doesn't depend on the first read picking it by chance.
 
@@ -153,7 +159,7 @@ Sends are real EIP-1559 transfers: 0 value to a fixed address, signed with a fix
 
 ### Success
 
-A request succeeds when a JSON-RPC result arrives and passes the kit's result checks (the fixture): a receipt is not null, `eth_getLogs` returns exactly one log for every tenth block in the range, each from the requested address, with no duplicates, gaps or blocks outside the range, `eth_chainId` names the scenario's chain, and a send returns the transaction's hash. A result that fails a check counts as a failure, listed as `invalid result` in the errors. `client.jsonl` keeps both: `rpc_ok` for any result, `ok` for a checked one. Success rates, latencies and repeat spreads use `ok`.
+A request succeeds when a JSON-RPC result arrives and passes the kit's result checks (the fixture): a receipt is not null, `eth_getLogs` returns exactly one log for every tenth block in the range, each from the requested address, with no duplicates, gaps or blocks outside the range, `eth_chainId` names the scenario's chain, a send returns the transaction's hash, and the response id matches the request's. A result that fails a check counts as a failure, listed as `invalid result` in the errors. `client.jsonl` keeps both: `rpc_ok` for any result, `ok` for a checked one. Success rates, latencies and repeat spreads use `ok`.
 
 The tables also keep three outcomes apart for each candidate: answered (any HTTP response), JSON-RPC results (`rpc_ok`, right or wrong), and checked results that were wrong, by problem. A wrong answer is an RPC success and a fixture failure at once, and the kit reports it as both.
 
@@ -268,6 +274,103 @@ Repeats agree when every spread (highest minus lowest) stays within:
 
 The scenarios are built so the differences they show are larger than these bounds. Upstream latencies differ 2x to 3x (20, 60, 120 ms) and the mocks add 20% jitter, so a 20% band cannot change which upstream a candidate mostly uses. A fault a candidate handles or misses moves success by tens of points, while 1 point is 9 of the 900 reads in a 180 s run. A row that misses names the metrics that moved. When `direct` misses on latency, the host was busy, since `direct` adds nothing but the client to a mock; rerun on a quiet machine.
 
+## Workloads
+
+A workload asks one question of a scenario set: how many of the reads an application schedules come back fresh, correct and within the application's deadline, for the same allowance of upstream calls? The allowance counts JSON-RPC calls to the mock upstreams, not money; the kit prices nothing. Everything here is synthetic, on mock upstreams; it is not adoption or production evidence. A spec in `workloads/` pins everything the answer depends on, and each spec was committed before any run of it: the request mix, the arrival trace and its seed, the deadline, the freshness tolerance and its reference time, the correctness oracle, the budget unit, window and allowance, the repeat count and what counts as a material win. Each field carries the reason for its value. The runner refuses a spec whose arrival trace no longer hashes to its pinned `trace_sha256`.
+
+```sh
+PORT_BASE=62510 node scripts/trial/workload.mjs run latest-reads
+```
+
+This runs every scenario of the spec with every arm, repeats them, and writes `workload.md`, `workload.json` and `losses.jsonl` into `scripts/trial/results/<spec>-<UTC time>/`, next to the usual `tables.md`. Each arm's run directory also gets `reads.jsonl`, one scored row per scheduled read. It goes through `run.sh`, so Lasso comes from this checkout's release unless `LASSO_REL` is set, and `OUT` names another results directory. `kit.json` records the kit commit, any local changes to the kit, the Lasso version and the Node.js version. `run` takes the name of a spec in `workloads/`, the only place the runner and the scorer read specs from. `node scripts/trial/workload.mjs <results dir>` scores existing runs again. Both exit 1 when a run is inconclusive or a planned run is missing; a tie or a loss is a result and exits 0.
+
+| spec | scenarios | arms | about |
+|---|---|---|---|
+| `latest-reads` | W1 to W7, and W2 at 2, 4 and 16 reads per second | `direct`, `fallback-last`, `fallback-last-default`, `race2`, `lasso`, `lasso-fastest`, `lasso-bf` | 100 minutes |
+| `hang-and-lag` | HL1 | `fallback-last-150ms`, `fallback-last`, `fallback-last-default`, `lasso`, `lasso-fastest`, `lasso-bf`, `lasso-fastest-probe1s` | 6 minutes |
+| `rotating-lag` | H1 | `fallback-last`, `fallback-last-up2`, `fallback-last-up3`, `lasso`, `lasso-fastest`, `lasso-bf` | 8 minutes |
+
+### latest-reads
+
+A keeper or trading bot on a chain with 2 s blocks reads the latest state, decides, and submits within the same block interval.
+
+- Reads: `eth_call` 50%, `eth_getBalance` 30%, `eth_getTransactionCount` 20%, all at `latest`. Each answer encodes the block it was served at, and each read carries a unique tag that every upstream call it causes logs.
+- Arrivals: open loop, Poisson at 8 per second, plus a 2 s client burst at 40 per second every 30 s from 15 s, seed 9151, 180 s, 1,851 reads. Client bursts are fixed in the trace; bursts of blocks are a separate case condition.
+- Deadline: 500 ms from the read's scheduled arrival, a quarter of the block interval. Time spent queued, retrying or hedging counts.
+- Freshness: the answer's block may be at most 1 below the reference head at the read's scheduled arrival.
+- Allowance: 1.25 upstream calls per scheduled read.
+- Win: at least 2 percentage points above a baseline in every one of three paired repeats, inside the allowance in each. `fallback-last` is the baseline to beat.
+- Load sweep: W2 again at 2, 4 and 16 reads per second, with client bursts scaled to match, because health checks add the same number of calls per minute at any read rate while the allowance scales with reads.
+
+| case | condition | upstreams |
+|---|---|---|
+| W1 | healthy | 20, 60, 120 ms (S6) |
+| W2 | provider lag, steady blocks | up1 10 ms but 5 blocks behind; up2, up3 60 ms (S4) |
+| W3 | provider lag, bursty blocks | W2 with 10 s of 250 ms blocks, then 10 s of 2 s blocks, repeating |
+| W4 | bursty blocks | W1 with the burst block pattern |
+| W5 | head stall and recovery | 10, 60, 60 ms; up1's head stops at 60 s and rejoins at 120 s (S4r) |
+| W6 | partial outage and recovery | 20, 60, 120 ms; up1 accepts requests and never answers from 60 s to 120 s |
+| W7 | intermittent hangs | up1 20 ms holds every tenth read; up2 60 ms, up3 120 ms (S12) |
+
+Every planned fault in W2 to W7 lands on up1 while up2 stays healthy, and `fallback-last` tries up1 first. Any advantage over `fallback-last` there depends on which provider the fallback tries first; started on up2, it meets none of these faults. `rotating-lag` controls for that.
+
+### hang-and-lag
+
+A page or bot on a chain with 2 s blocks loads 20 latest-state reads per second and uses a read only when it arrives within 400 ms and no more than 2 blocks behind. HL1 runs 90 s at 15, 60 and 100 ms: healthy, then up1 5 blocks behind from 20 s to 36 s, recovery, then up1 answering in 2.5 s from 50 s to 60 s, then healthy. Its baseline to beat is `fallback-last-150ms`, and `lasso-fastest-probe1s` is Lasso tuned to probe its upstreams every second. The tables break each arm's reads down by phase.
+
+### rotating-lag
+
+A counterbalanced holdout for provider order. H1 runs 120 s at 30, 40 and 50 ms. Each upstream is 5 blocks behind for 20 s in turn (up1 from 15 s, up2 from 45 s, up3 from 75 s), with healthy intervals between, so no provider stays healthy throughout. The sticky fallback runs from each starting provider in every trial, beside the Lasso arms on the same trace, and is compared from each start separately. Other settings follow `latest-reads`.
+
+### Scoring
+
+Each scheduled read counts once and gets one outcome, checked in this order:
+
+| outcome | meaning |
+|---|---|
+| `missed` | no answer or an error, and no upstream ever received the read ("never dispatched" in the tables) |
+| `timeout` | the client gave up with no answer |
+| `refused` | an error answer, HTTP or JSON-RPC |
+| `wrong` | a result that is not a value the chain holds, a block above the reference head when it arrived, a mismatched id or a failed kit check |
+| `stale` | a correct result for a block more than the tolerance below the reference head at arrival |
+| `late` | fresh and correct, after the deadline |
+| `fresh` | fresh and correct within the deadline: the only outcome that earns credit |
+
+The reference head comes from the mock chain, a function of time that every mock instance and the scorer share; no arm's answer or route choice feeds it. The score is fresh reads divided by scheduled reads.
+
+Every upstream JSON-RPC call the mocks log counts against the allowance, from the mocks' start to their stop: client reads, failed attempts, retries, hedges, and the proxy's own health checks, head polls and probes. Calls that carry a scheduled read's tag are client calls; the rest are background calls. When a mock stops it writes `upstream-receipt.json`, its own count of calls per upstream, tagged and untagged, kept apart from the log. A run is inconclusive when:
+
+- a scenario, arm and repeat in the run's `plan.json` has no run, including every run of a planned workload;
+- the upstream log or its receipt is missing, they disagree on any upstream's calls, or a log entry has no time;
+- a read answered with a result has no successful upstream answer logged by the time the client received it;
+- a scheduled read has no record, or the run used another spec or trace;
+- a client record does not match its read's frozen arrival (scheduled time, method, client burst and tag), has missing or out-of-order times, a recorded latency or start offset that disagrees with them, or repeats a read;
+- the run's metadata or its mock's identity token names another scenario, arm, repeat or arrival rate than where the run sits;
+- the reference chain is missing;
+- the runner started any read more than 100 ms after its scheduled arrival.
+
+These checks catch a single edited field or a run moved to another place; they do not authenticate edits made consistently across the client and upstream files.
+
+An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and every worst repeat, sum, mean, difference and verdict that needs it shows `unmeasured` or `inconclusive` instead. A comparison with an inconclusive repeat is inconclusive. To check that a damaged log is caught, copy a scored results directory, cut one arm's `upstream.jsonl` to 20 lines, empty it, or delete it or its `upstream-receipt.json`, and score the copy: that arm's checks all come back `incomplete`.
+
+`workload.md` reports, per scenario:
+
+- the score per repeat and the worst repeat, each reason a read earned nothing, client calls per read, background calls, and two p99s. p99 usable is over every scheduled read, from scheduled arrival to a fresh, correct answer, late or not, and is unbounded when more than 1% of reads never got one. p99 answer is over every read that got any answer, result or error.
+- reads by phase, when the spec names phases.
+- verdicts for each Lasso arm against each baseline: win, loss, tie (under 2 points in every repeat), mixed, or inconclusive, with the reads lost and won in each repeat. A win by an arm over the allowance is reported as such and does not count.
+- for a load sweep, each arm's score and calls per read at every level and where a verdict changes.
+- the score with the deadline and the tolerance moved one at a time, and which verdicts change.
+
+`workload.json` holds the same numbers per run and one check per scenario, arm and repeat: `workload.complete_trace`, `workload.within_budget`, and `workload.fresh_within_deadline` for the Lasso arms against the baseline to beat. `losses.jsonl` holds every read a Lasso arm did not credit where a baseline did, with both arms' client rows and upstream calls.
+
+### Limitations
+
+- The workloads and their thresholds are synthetic. They come from assumed applications, not recorded traces, and say nothing about adoption or production behavior.
+- In `latest-reads` and `hang-and-lag` every fault lands on up1, the quickest upstream, which the fallback tries first. A result against the fallback there holds only for that order; `rotating-lag` varies it.
+- The mocks have no propagation delay, so an honest upstream always serves the current head.
+- Answers encode only their block, so the oracle catches wrong blocks, future blocks, malformed values and mismatched ids, not an answer swapped between two reads at the same block.
+- Every arm runs on one machine at the same time, each with its own mocks. A busy host slows them all and can make a run inconclusive. macOS hands out ports from 49152 up to any process, so another program can take a port the kit needs; the run then fails before it starts and scores as inconclusive.
+
 ## Environment
 
 | variable | meaning |
@@ -281,16 +384,16 @@ The scenarios are built so the differences they show are larger than these bound
 | `TRIAL_LEARNING_OFF` | set to `1` to run `lasso-learned` with all four learned effects off and keep its bars active. |
 | `REPEATS`, `DURATION` | `run.sh` repeats (default 3, or the spec's) and seconds per scenario (default 180). |
 | `OUT` | `run.sh` results directory (default `scripts/trial/results/<UTC time>`). It must not exist yet; `run.sh` refuses an existing one. |
-| `PORT_BASE` | first port the kit uses (default 43000). It uses 60 ports per candidate, 360 in all. |
+| `PORT_BASE` | first port the kit uses (default 43000). Each candidate in a run uses 60 ports, see [Changing faults by hand](#changing-faults-by-hand). |
 | `RUN_ID`, `RESULTS_DIR` | `runner.mjs` run name (default: the scenario and the UTC time) and parent directory (default `scripts/trial/results/runs`). The runner refuses a run directory that already exists. |
 | `IDLE_S` | overrides the 600 s idle length of S8 and S10. |
-| `BLOCK_PATTERN` | `burst` makes the mock chain alternate 10 s of 250 ms blocks with 10 s of 2 s blocks. |
+| `BLOCK_PATTERN` | `burst` makes the mock chain alternate 10 s of 250 ms blocks with 10 s of 2 s blocks, in scenarios that don't set `blocks` themselves. |
 | `LASSO_PROBE_MS`, `LASSO_MONITORING` | Lasso `monitoring` settings for the trial chain; the second takes JSON. Unset leaves Lasso's defaults. |
 | `UPSTREAMS`, `CHAIN_ID`, `BLOCK_TIME_MS` | real-endpoint mode, see below. |
 
 ## Changing faults by hand
 
-Each candidate's mock process has a control port at `PORT_BASE + 60 * i + 49`, where `i` is the candidate's place in this list, from 0: `endpoint`, `direct`, `race2`, `lasso`, `lasso-fastest`, `lasso-bf`, `lasso-lb`, `lasso-learned`, `lasso-unlearned`. `GET /` returns the run's identity token and every instance's settings; `POST /config/<instance>` merges JSON into one instance. With the default `PORT_BASE`, the `lasso` candidate's control port is 43229:
+Each candidate's mock process has a control port at `PORT_BASE + 60 * i + 49`. `endpoint` has `i` 0; every other candidate has its place in the run's candidate list, counting from 1. `GET /` returns the run's identity token and every instance's settings; `POST /config/<instance>` merges JSON into one instance. With the default `PORT_BASE` and candidates, the `lasso` candidate is third and its control port is 43229:
 
 ```sh
 curl -X POST localhost:43229/config/up1 -d '{"hang": true}'

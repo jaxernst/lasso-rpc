@@ -10,16 +10,15 @@ import os from "node:os";
 import net from "node:net";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { trueHead } from "./mock.mjs";
+import { headAt, mulberry32 } from "./mock.mjs";
 import { signedTransfer, txHash } from "./tx.mjs";
+import { loadSpec, traceSha } from "./workload.mjs";
 
 const exec = promisify(execFile);
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const PORT_BASE = Number(process.env.PORT_BASE || 43000);
 const BLOCK = 60;
 
-// The endpoint candidate comes first so its mock upstreams sit at PORT_BASE+1, +2 and +3.
-const NAMES = ["endpoint", "direct", "race2", "lasso", "lasso-fastest", "lasso-bf", "lasso-lb", "lasso-learned", "lasso-unlearned"];
 // Every routing effect Lasso learns from traffic, by the setting that turns it off. The unlearned
 // arm sets each to off; a newly ported effect adds its setting here.
 const LEARNED_EFFECT_MODES = [
@@ -32,10 +31,21 @@ const learningOff = Object.fromEntries(LEARNED_EFFECT_MODES.map((name) => [name,
 const DEFS = {
   endpoint: { proxy: "endpoint" },
   direct: {},
+  // Serial fallback over up1, up2, up3 that starts each request at the upstream that last returned
+  // a result, beginning with `first`. Every attempt ends at its own timeout or at the client's
+  // 10 s give-up, whichever comes first. `fallback-last` gives an attempt 250 ms, half the
+  // latest-reads deadline, so a second attempt still fits; the default waits out the whole 10 s.
+  "fallback-last": { fallback: { attempt_timeout_ms: 250, first: 0 } },
+  "fallback-last-up2": { fallback: { attempt_timeout_ms: 250, first: 1 } },
+  "fallback-last-up3": { fallback: { attempt_timeout_ms: 250, first: 2 } },
+  "fallback-last-150ms": { fallback: { attempt_timeout_ms: 150, first: 0 } },
+  "fallback-last-default": { fallback: { attempt_timeout_ms: 10_000, first: 0 } },
   race2: {},
   lasso: { proxy: "lasso", route: "/rpc/profile/trial/{chain}" },
   "lasso-fastest": { proxy: "lasso", route: "/rpc/profile/trial/fastest/{chain}" },
   "lasso-bf": { proxy: "lasso", route: "/rpc/profile/trial/balanced-fast/{chain}" },
+  // A tuned configuration: the fastest route with upstream heads polled every second.
+  "lasso-fastest-probe1s": { proxy: "lasso", route: "/rpc/profile/trial/fastest/{chain}", monitoring: { probe_interval_ms: 1000 } },
   "lasso-lb": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}" },
   // Learning arms: the same load-balanced route, with learned effects on (the default) or off.
   "lasso-learned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
@@ -43,12 +53,6 @@ const DEFS = {
   "lasso-unlearned": { proxy: "lasso", route: "/rpc/profile/trial/load-balanced/{chain}",
     env: learningOff },
 };
-// Port block per candidate: upstreams base+1..base+39, distribution base+48, mock control base+49,
-// proxy base+50. base+59 stays closed (Lasso's placeholder public provider).
-const CANDIDATES = Object.fromEntries(NAMES.map((n, i) => {
-  const base = PORT_BASE + BLOCK * i;
-  return [n, { ...DEFS[n], base, port: base + 50, control: base + 49, dist: base + 48, closed: base + 59 }];
-}));
 
 const S6_UP = [{ latency_ms: 20 }, { latency_ms: 60 }, { latency_ms: 120 }];
 const S9B_UP = [{ latency_ms: 20, send_timeout: true }, { latency_ms: 60 }, { latency_ms: 120 }];
@@ -102,9 +106,10 @@ const SCENARIOS = {
   R: { up: [], real: true },
 };
 // Scenarios defined as data, with a description each (the learning scenarios).
+// An entry with `base` starts from that scenario's definition.
 for (const [name, def] of Object.entries(JSON.parse(fs.readFileSync(path.join(KIT, "scenarios.json"), "utf8")))) {
   if (SCENARIOS[name]) throw new Error(`scenarios.json redefines ${name}`);
-  SCENARIOS[name] = def;
+  SCENARIOS[name] = def.base ? { ...SCENARIOS[def.base], ...def } : def;
 }
 const JITTER = 0.2;
 const RATE = 5;
@@ -115,11 +120,23 @@ const [scenarioName, candArg, durArg] = process.argv.slice(2);
 const scenario = SCENARIOS[scenarioName];
 if (!scenario) throw new Error("unknown scenario " + scenarioName);
 const requested = (candArg || "direct,race2,lasso,lasso-fastest,lasso-bf").split(",");
-for (const n of requested) if (!CANDIDATES[n]) throw new Error("unknown candidate " + n);
+for (const n of requested) if (!DEFS[n]) throw new Error("unknown candidate " + n);
+// Port block per candidate: `endpoint` takes block 0, so its mock upstreams sit at PORT_BASE+1, +2
+// and +3; every other candidate takes the block at its place in the candidate list, from 1. In a
+// block: upstreams base+1..base+39, distribution base+48, mock control base+49, proxy base+50.
+// base+59 stays closed (Lasso's placeholder public provider).
+const others = requested.filter((n) => n !== "endpoint");
+const CANDIDATES = Object.fromEntries(requested.map((n) => {
+  const base = PORT_BASE + BLOCK * (n === "endpoint" ? 0 : others.indexOf(n) + 1);
+  return [n, { ...DEFS[n], base, port: base + 50, control: base + 49, dist: base + 48, closed: base + 59 }];
+}));
 // Idle scenarios measure a proxy process the kit starts, so they run the Lasso candidates only.
 const candNames = (scenario.idle_s || scenario.pinned) ? requested.filter((n) => CANDIDATES[n].proxy === "lasso") : requested;
 if (candNames.length < requested.length) console.log(`${scenarioName} uses Lasso alone; skipping ${requested.filter((n) => !candNames.includes(n)).join(", ")}`);
-const DURATION_S = Number(scenario.duration_s || durArg || 180);
+// A workload scenario takes its request side (duration, mix, arrivals) from its pinned spec in workloads/.
+const WORKLOAD = scenario.workload ? loadSpec(scenario.workload) : null;
+const TRACE = WORKLOAD?.trace(scenario.arrival_rate_per_s);
+const DURATION_S = Number(scenario.duration_s || WORKLOAD?.spec.duration_s || durArg || 180);
 const RUN_ID = process.env.RUN_ID || `${scenarioName}-${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}`;
 const OUT = path.resolve(process.env.RESULTS_DIR || path.join(KIT, "results", "runs"), RUN_ID);
 // Claim the run directory before anything else, so a repeated RUN_ID never touches the earlier run.
@@ -134,10 +151,12 @@ if (REAL) console.error("warning: R mode writes the UPSTREAMS URLs into configur
 if (candNames.includes("endpoint") && !process.env.ENDPOINT_URL) throw new Error("the endpoint candidate needs ENDPOINT_URL");
 const CHAINS = REAL ? [Number(requireEnv("CHAIN_ID"))] : scenario.chains ?? [137];
 const BLOCK_TIME_MS = Number(process.env.BLOCK_TIME_MS || 2000);
+const BLOCKS = scenario.blocks ?? process.env.BLOCK_PATTERN ?? "steady";
 // With real endpoints the head comes from polling the first upstream; with mocks it is the mock clock.
 let realHead = null;
 // Transaction hashes mined a few blocks below the real head, for the receipt reads in R.
 let realTxs = [];
+const trueHead = (t = Date.now()) => headAt(BLOCKS, t);
 const headNow = () => (REAL ? realHead : trueHead());
 
 function requireEnv(name) {
@@ -150,15 +169,6 @@ const sleep = (ms) => new Promise((r) => setTimeout(r, ms));
 const hex = (n) => "0x" + BigInt(n).toString(16);
 const pad = (n, w) => BigInt(n).toString(16).padStart(w, "0");
 const now = () => Date.now();
-
-function mulberry32(a) {
-  return () => {
-    a |= 0; a = (a + 0x6d2b79f5) | 0;
-    let t = Math.imul(a ^ (a >>> 15), 1 | a);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 const MIX = [
   ["eth_chainId", 5], ["eth_blockNumber", 15], ["eth_getBalance", 25], ["eth_call", 35],
@@ -309,10 +319,10 @@ async function startMocks(name, c, dir) {
   if (REAL) return null;
   const instances = CHAINS.flatMap((chainId, k) => {
     const ports = upstreamPorts(c, k);
-    return scenario.up.map((u, i) => ({ name: instName(k, i), port: ports[i], chain_id: chainId, jitter: JITTER, seed: SEED * 31 + k * 3 + i, ...u }));
+    return scenario.up.map((u, i) => ({ name: instName(k, i), port: ports[i], chain_id: chainId, blocks: BLOCKS, jitter: JITTER, seed: SEED * 31 + k * 3 + i, ...u }));
   }).filter((u) => !u.closed);
   const token = `${RUN_ID}/${name}/${crypto.randomBytes(8).toString("hex")}`;
-  const cfg = { log: path.join(dir, "upstream.jsonl"), control_port: c.control, token, instances };
+  const cfg = { log: path.join(dir, "upstream.jsonl"), receipt: path.join(dir, "upstream-receipt.json"), control_port: c.control, token, instances };
   fs.writeFileSync(path.join(dir, "mock-config.json"), JSON.stringify(cfg, null, 2));
   const child = start(process.execPath, [path.join(KIT, "mock.mjs"), path.join(dir, "mock-config.json")], {}, path.join(dir, "mock.log"));
   for (const deadline = now() + 10_000; now() < deadline;) {
@@ -338,7 +348,7 @@ function lassoProfile(c) {
     const providers = upstreamUrls(c, k).map((u, i) => `      - id: "${CHAINS.length > 1 ? `c${chainId}_` : ""}up${i + 1}"\n        url: "${u}"${i < scenario.declared_upstreams ? `\n${declaration}` : ""}`).join("\n");
     const key = `chain_${chainId}`;
     // LASSO_PROBE_MS sets monitoring.probe_interval_ms; LASSO_MONITORING adds other monitoring keys as JSON, e.g. {"http_heads_interval_ms":5000}.
-    const monitoringKeys = { ...(process.env.LASSO_PROBE_MS ? { probe_interval_ms: Number(process.env.LASSO_PROBE_MS) } : {}), ...JSON.parse(process.env.LASSO_MONITORING || "{}") };
+    const monitoringKeys = { ...(process.env.LASSO_PROBE_MS ? { probe_interval_ms: Number(process.env.LASSO_PROBE_MS) } : {}), ...JSON.parse(process.env.LASSO_MONITORING || "{}"), ...c.monitoring };
     const monitoring = Object.keys(monitoringKeys).length ? `    monitoring:\n${Object.entries(monitoringKeys).map(([k, v]) => `      ${k}: ${v}\n`).join("")}` : "";
     return `  ${key}:\n    chain_id: ${chainId}\n    block_time_ms: ${BLOCK_TIME_MS}\n${monitoring}    providers:\n${providers}`;
   }).join("\n");
@@ -419,6 +429,23 @@ async function postJson(url, body, timeoutMs = CLIENT_TIMEOUT_MS) {
 function makeSender(name, c) {
   const urls = upstreamUrls(c);
   if (name === "direct") return (body) => postJson(urls[0], body);
+  if (c.fallback) {
+    let last = c.fallback.first;
+    return async (body) => {
+      const giveUp = now() + CLIENT_TIMEOUT_MS;
+      let failure = { error: Object.assign(new Error("client deadline"), { name: "TimeoutError" }) };
+      for (const i of [last, ...urls.keys()].filter((i, k, order) => order.indexOf(i) === k)) {
+        if (giveUp <= now()) break;
+        try {
+          const r = await postJson(urls[i], body, Math.min(c.fallback.attempt_timeout_ms, giveUp - now()));
+          if (r.status === 200 && r.json?.result !== undefined && !r.json.error) { last = i; return { ...r, winner: `up${i + 1}` }; }
+          failure = { response: r };
+        } catch (e) { failure = { error: e }; }
+      }
+      if (failure.response) return failure.response;
+      throw failure.error;
+    };
+  }
   if (name === "race2") {
     // A client that races two endpoints on every call; the first JSON-RPC result wins.
     return async (body) => {
@@ -440,6 +467,7 @@ function makeSender(name, c) {
 // Builds the schedule: [{ at_ms, seq, method }]. Reads at RATE per second, sends either as a
 // burst of `broadcast` at RATE per second or every `sends_every_ms` alongside the reads.
 function schedule() {
+  if (WORKLOAD) return TRACE.map(({ at, method, burst }, seq) => ({ at, seq, method, burst }));
   if (scenario.broadcast) return Array.from({ length: scenario.broadcast }, (_, i) => ({ at: (i * 1000) / RATE, seq: i, method: "eth_sendRawTransaction", nonce: i }));
   const n = DURATION_S * RATE;
   const methods = scenario.pinned ? Array(n).fill("eth_getBalance") : methodSequence(n);
@@ -516,6 +544,7 @@ async function runWorkload(name, c, dir, meta, startAt, proxy) {
       if (!REAL && rpcOk && method === "eth_getLogs" && req.expectLogs) dataProblem = checkLogs(result, req);
       if (rpcOk && method === "eth_chainId" && result !== hex(CHAINS[0])) dataProblem = "wrong_chain";
       if (rpcOk && method === "eth_sendRawTransaction" && result !== txHash(req.params[0])) dataProblem = "wrong_tx_hash";
+      if (rpcOk && r.json.id !== req.id) dataProblem = "wrong_id";
       // A read at a fixed block must be answered at that block; it is not a freshness sample.
       if (!REAL && rpcOk && atBlock !== null && servedBlock(method, result) !== atBlock) dataProblem = "wrong_block";
       const ok = rpcOk && !dataProblem;
@@ -523,7 +552,7 @@ async function runWorkload(name, c, dir, meta, startAt, proxy) {
       rec.write(JSON.stringify({ seq, method, tag, ...extra, ...(atBlock !== null ? { at_block: atBlock } : {}), t_send: tSend, t_recv: tRecv,
         latency_ms: tRecv - tSend, since_ready_ms: tSend - runStart, status: r.status, rpc_ok: rpcOk, ok, error: error ? { code: error.code, message: String(error.message).slice(0, 160) } : (ok ? undefined : (r.text ?? "non-jsonrpc")),
         served_block: served, head_at_send: headAtSend, head_at_recv: headAtRecv, lag_blocks: served !== null ? headAtRecv - served : null,
-        data_problem: dataProblem, winner: r.winner, result: method === "eth_sendRawTransaction" ? result : undefined }) + "\n");
+        data_problem: dataProblem, winner: r.winner, result: method === "eth_sendRawTransaction" || WORKLOAD ? result : undefined }) + "\n");
       return ok;
     }).catch((e) => {
       const tRecv = now();
@@ -580,10 +609,10 @@ async function runWorkload(name, c, dir, meta, startAt, proxy) {
   } else {
     const plan = schedule();
     const pending = [];
-    for (const { at, seq, method, nonce } of plan) {
+    for (const { at, seq, method, nonce, burst } of plan) {
       const wait = runStart + at - now();
       if (wait > 0) await sleep(wait);
-      pending.push(sendOne(buildRequest(seq, method, nonce)));
+      pending.push(sendOne(buildRequest(seq, method, nonce), WORKLOAD ? { t_sched: runStart + at, burst } : {}));
     }
     await Promise.all(pending);
     if (plan.some((p) => p.method === "eth_sendRawTransaction")) await sleep(5000);
@@ -633,7 +662,9 @@ async function prepare(name) {
   fs.mkdirSync(dir);
   const meta = { scenario: scenarioName, candidate: name, run_id: RUN_ID, rate: RATE, duration_s: DURATION_S, jitter: JITTER, seed: SEED, real: Boolean(REAL), idle_s: scenario.idle_s ?? null,
     upstreams: scenario.up, chains: CHAINS, switch_at_s: scenario.switch_at_s ?? null, switch: scenario.switch ?? null, then: scenario.then ?? null,
-    block_pattern: process.env.BLOCK_PATTERN ?? null, sends_every_ms: scenario.sends_every_ms ?? null, backfill: scenario.backfill ?? null, batch_size: scenario.batch_size ?? null };
+    blocks: BLOCKS, client: c.fallback ?? null, monitoring: c.monitoring ?? null,
+    workload: WORKLOAD && { name: scenario.workload, spec_sha256: WORKLOAD.sha256, arrival_rate_per_s: scenario.arrival_rate_per_s ?? null, trace_sha256: traceSha(TRACE) },
+    sends_every_ms: scenario.sends_every_ms ?? null, backfill: scenario.backfill ?? null, batch_size: scenario.batch_size ?? null };
   if (c.proxy === "lasso") {
     meta.learned_effect_modes = Object.fromEntries(LEARNED_EFFECT_MODES.map((key) =>
       [key, c.env?.[key] ?? process.env[key] ?? "on"]));
@@ -705,7 +736,7 @@ function runIdentity() {
     node: process.version, platform: `${os.platform()}-${os.arch()}`,
     scenario: { name: scenarioName, ...scenario, up: REAL ? `${REAL.length} real endpoints, not recorded` : scenario.up },
     seed: SEED, rate_per_s: RATE, duration_s: DURATION_S, jitter: JITTER, client_timeout_ms: CLIENT_TIMEOUT_MS, chains: CHAINS,
-    block_time_ms: BLOCK_TIME_MS, block_pattern: process.env.BLOCK_PATTERN ?? "steady",
+    block_time_ms: BLOCK_TIME_MS, block_pattern: BLOCKS,
     settings: Object.fromEntries(["LASSO_PROBE_MS", "LASSO_MONITORING", "TRIAL_LEARNING_OFF", "IDLE_S", ...LEARNED_EFFECT_MODES]
       .filter((k) => process.env[k] !== undefined).map((k) => [k, process.env[k]])),
     endpoint: candNames.includes("endpoint") ? { url: "not recorded", started_by_kit: Boolean(process.env.ENDPOINT_CMD) } : null,

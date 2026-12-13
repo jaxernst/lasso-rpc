@@ -1,0 +1,57 @@
+{
+  "name": "rotating-lag",
+  "synthetic": true,
+  "label": "Synthetic holdout on mock upstreams. It is not adoption or production evidence.",
+  "application": "The latest-reads application (a bot on a chain with 2 s blocks that gives each latest-state read 500 ms) on a fleet where every provider falls behind for a while. It counterbalances provider order: each provider is the stale one for one interval, recovery intervals separate the faults, and the sticky fallback runs once from each starting provider in every trial.",
+  "duration_s": 120,
+  "seed": 6311,
+  "mix": [["eth_call", 50], ["eth_getBalance", 30], ["eth_getTransactionCount", 20]],
+  "mix_reason": "The latest-reads mix: state reads at latest, each with a block-specific answer and a unique tag.",
+  "arrivals": { "rate_per_s": 8 },
+  "arrivals_reason": "Open-loop Poisson arrivals at the latest-reads base rate, with no client bursts, so the rotating lag is the only thing that changes.",
+  "trace_sha256": "e826fc9364b1103fdd6ab74306e2e6a5802a782f2cf634d1b4321c7780fac902",
+  "deadline_ms": 500,
+  "deadline_reason": "The latest-reads deadline: a quarter of the 2 s block interval from the read's scheduled arrival.",
+  "freshness": {
+    "tolerance_blocks": 1,
+    "reference": "the reference chain's head at the read's scheduled arrival",
+    "reason": "The latest-reads tolerance: one block below the head at arrival."
+  },
+  "oracle": "The mock chain is a function of time that every mock instance and the scorer share; no arm's answer or routing decision feeds it. An answer is correct when it is the value the chain holds for some block n, n is not above the reference head when the answer arrived, the response id matches the request, and no kit check failed.",
+  "budget": {
+    "unit": "one upstream JSON-RPC call, as the mock upstream logs it and its receipt counts it",
+    "window": "from the arm's mock upstreams starting until they stop",
+    "allowance_per_scheduled_read": 1.25,
+    "reason": "The latest-reads allowance."
+  },
+  "p99": {
+    "usable": "Over every scheduled read: the time from scheduled arrival to a fresh, correct answer, late or not; unbounded when more than 1% never got one.",
+    "answer": "Over every read that got any answer, result or error: the time from scheduled arrival to that answer."
+  },
+  "repeats": 3,
+  "arms": ["fallback-last", "fallback-last-up2", "fallback-last-up3", "lasso", "lasso-fastest", "lasso-bf"],
+  "arms_reason": "The sticky fallback with a 250 ms attempt timeout, starting on up1, up2 and up3 in the same trial, so each provider starts once per trial and three times in all. The Lasso arms read the same trace against the same upstream conditions.",
+  "win": {
+    "arms": ["lasso", "lasso-fastest", "lasso-bf"],
+    "baselines": ["fallback-last", "fallback-last-up2", "fallback-last-up3"],
+    "min_pp": 2,
+    "reason": "The latest-reads win criterion, against each starting provider separately."
+  },
+  "order_note": "Each provider is stale for 20 s and every fallback start meets exactly one stale interval on its first provider, so no starting order avoids every fault.",
+  "cases": [
+    {
+      "scenario": "H1",
+      "condition": "each provider 5 blocks behind in turn, with recovery between",
+      "phases": [
+        { "name": "healthy", "from_s": 0, "to_s": 15 },
+        { "name": "up1 behind", "from_s": 15, "to_s": 35 },
+        { "name": "recovery", "from_s": 35, "to_s": 45 },
+        { "name": "up2 behind", "from_s": 45, "to_s": 65 },
+        { "name": "recovery", "from_s": 65, "to_s": 75 },
+        { "name": "up3 behind", "from_s": 75, "to_s": 95 },
+        { "name": "recovery", "from_s": 95, "to_s": 120 }
+      ]
+    }
+  ],
+  "sensitivity": { "deadline_ms": [250, 500, 1000], "tolerance_blocks": [0, 1, 2, 5] }
+}
