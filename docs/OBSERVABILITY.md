@@ -137,19 +137,22 @@ and there is no request-log sampling configuration.
 ## Operator diagnostics
 
 `Lasso.Diagnostics` holds the node-local calls an operator or a test harness
-uses to act on, or read, a running engine. Each reads or waits on existing
-runtime state; none starts a process or sends an upstream request.
+uses to act on, or read, a running engine. `reload_profiles/0` and
+`retire_tenant/1` change the runtime: a reload can start provider processes
+and open upstream connections. The other calls read or wait on existing state.
 
 - `reload_profiles/0` reloads the configured profiles and publishes them. An
   `:ok` reply means the committed fleet already carries the new configuration,
   so there is no separate publication to wait for. A host fleet source gets the
   same acknowledgement from `Lasso.Fleet.Source.push/2`.
 - `drain_projections/1` waits, up to a timeout that defaults to five seconds,
-  until every execution projection lane on the node has applied its queued
-  work: attempt diagnostics, learned provider feedback and client-served heads.
-  Facts projected from requests that have already returned can then be read
-  without polling. On timeout it returns `{:error, {:timeout, lanes}}` with the
-  item count each unfinished lane still holds.
+  until no execution projection lane on the node holds queued work: attempt
+  diagnostics, learned provider feedback and client-served heads. A lane empties
+  by applying a fact or by dropping it (on expiry, sink failure or worker
+  restart, as projection delivery is lossy), so `:ok` means the queues are
+  empty, not that every fact was applied. On timeout it returns
+  `{:error, {:timeout, lanes}}` with the item count each unfinished lane still
+  holds, or `:unavailable` for one that did not answer within the timeout.
 - `retire_tenant/1`, `credential_health/0`, `credential_health_stats/0`,
   `hedges/2` and `provider_knowledge/3` are described with the features they
   report on.

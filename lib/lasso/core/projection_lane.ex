@@ -208,8 +208,8 @@ defmodule Lasso.Core.ProjectionLane do
   def workers(lane), do: GenServer.call(lane, :workers)
 
   @doc false
-  @spec stats(GenServer.server()) :: map()
-  def stats(lane), do: GenServer.call(lane, :stats)
+  @spec stats(GenServer.server(), timeout()) :: map()
+  def stats(lane, timeout \\ 5_000), do: GenServer.call(lane, :stats, timeout)
 
   @doc false
   @spec audit(GenServer.server()) :: :ok

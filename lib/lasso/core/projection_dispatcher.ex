@@ -98,8 +98,8 @@ defmodule Lasso.Core.ProjectionDispatcher do
   def lane(dispatcher, sink_class), do: GenServer.call(dispatcher, {:lane, sink_class})
 
   @doc "Returns the lane process registered for each configured sink class."
-  @spec lanes(GenServer.server()) :: %{sink_class() => pid()}
-  def lanes(dispatcher), do: GenServer.call(dispatcher, :lanes)
+  @spec lanes(GenServer.server(), timeout()) :: %{sink_class() => pid()}
+  def lanes(dispatcher, timeout \\ 5_000), do: GenServer.call(dispatcher, :lanes, timeout)
 
   @doc "Returns bounded delivery counters for a registered projection lane."
   @spec stats(GenServer.server(), sink_class()) :: map() | {:error, :unknown_sink_class}
