@@ -262,20 +262,20 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
     [refused, allowed] = fleets = Enum.map(["probe-refused", "probe-allowed"], &start_fleet/1)
 
+    # Identity probes run every second and head polls almost never, so nearly every resolver
+    # call for the refused host is a probe.
+    monitoring = %{"chain_identity_interval_ms" => 1_000, "http_heads_interval_ms" => 600_000}
+
     tenant =
       Tenant.open!([hostname(refused, "refused.invalid"), hostname(allowed, "allowed.invalid")],
-        chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
+        chain: %{"monitoring" => monitoring},
         providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
       )
 
     try do
-      # Each upstream is probed every second, and three failed probes would take one out.
-      pid = allowed.pid
-
-      for _ <- 1..5,
-          do: assert_receive({:fleet, ^pid, %{request: %{"method" => "eth_chainId"}}}, 5_000)
-
-      assert_received {:resolved, "refused.invalid"}
+      # A probe refused locally stays due and is retried within seconds. Counted as failures,
+      # three would take the upstream out and back its probes off for longer than this waits.
+      for _ <- 1..6, do: assert_receive({:resolved, "refused.invalid"}, 10_000)
 
       {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, 31_337)
       provider = Enum.find(providers, &(&1.id == refused.name))
