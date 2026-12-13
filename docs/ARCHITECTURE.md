@@ -59,8 +59,9 @@ the validated fleet before the build starts any provider worker. The input lists
 each profile's scope and slug, each finalized instance ID with its chain, capacity
 targets, physical socket and referencing profiles, and each profile's provider
 reference with its descriptor. `{:ok, projection}` attaches the value to that
-generation. An error, raise or invalid return rejects the build: nothing is
-published and the revision stays available. Rebuilding or recovering a committed
+generation. An error, raise or invalid return, including `{:ok, nil}` since nil
+means no builder, rejects the build: nothing is published and the revision stays
+available. Rebuilding or recovering a committed
 generation reuses its projection without calling `build/1`. The callback runs
 inside the Publisher with no deadline, so it must do only local, non-blocking work
 and return immutable data. The provider capacity adapter receives the value as

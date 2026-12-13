@@ -6,7 +6,6 @@ defmodule Lasso.Harness.FleetProjectionTest do
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, UpstreamSubscriptionPool}
   alias Lasso.Fleet.Source
   alias Lasso.Providers.{Catalog, InstanceId, InstanceState, InstanceSupervisor, SocketSupervisor}
-  alias Lasso.RPC.Selection
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
   @moduletag :harness
@@ -173,7 +172,9 @@ defmodule Lasso.Harness.FleetProjectionTest do
         {fn -> refuse_projection(fn _ -> {:error, :over_quota} end) end,
          {source, 3, original ++ [visible]}, {:projection_rejected, :over_quota}},
         {fn -> refuse_projection(fn _ -> raise "projection failed" end) end,
-         {source, 3, original ++ [visible]}, :projection_failed}
+         {source, 3, original ++ [visible]}, :projection_failed},
+        {fn -> refuse_projection(fn _ -> {:ok, nil} end) end, {source, 3, original ++ [visible]},
+         :projection_failed}
       ]
 
       for {arrange, snapshot, reason} <- rejections do
@@ -467,16 +468,16 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
       :ok = :sys.resume(manager_pid)
       :sys.get_state(manager_pid)
-      refute_received {:capacity, :subscription, ^withdrawn, ^b}
       :ok = :sys.resume(Lasso.Providers.InstanceDynamicSupervisor)
+      refute_received {:capacity, :subscription, ^withdrawn, _}
       assert_receive {:DOWN, ^monitor, :process, ^manager_pid, _}, 10_000
       :ok = :sys.resume(pool)
       w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
       assert_receive {:capacity, :subscription, ^current, ^b}, 5_000
-      refute_received {:capacity, :subscription, ^withdrawn, ^b}
+      refute_received {:capacity, :subscription, ^withdrawn, _}
       w = emit(w, chain, w.subs[upstream.name], 101..102)
       assert [_] = w.subs[upstream.name]
-      Task.await(publication, 20_000)
+      assert :ok = Task.await(publication, 20_000)
       Rpc.close!(wire)
     after
       Application.delete_env(:lasso, :catalog_publication_barrier)
@@ -547,7 +548,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
       :ok = :sys.resume(pool)
       w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
       assert_receive {:capacity, :subscription, ^current, ^b}, 5_000
-      refute_received {:capacity, :subscription, ^withdrawn, ^b}
+      refute_received {:capacity, :subscription, ^withdrawn, _}
       w = emit(w, chain, w.subs[upstream.name], 101..102)
       assert [_] = w.subs[upstream.name]
       assert :ok = Task.await(publication, 20_000)
@@ -764,8 +765,9 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  # A second profile keeps the relay's instance alive after the sender's profile drops the chain,
-  # and the dropped chain's workers are held, so the lookup still finds the relay's channel.
+  # A second profile keeps the relay's instance alive after the sender's profile drops the chain.
+  # The Publisher is held after the commit, before it stops the dropped chain's workers, so the
+  # lookup still finds the relay's channel while the profile's capture is unavailable.
   test "a transaction confirmation whose profile dropped the chain asks no upstream",
        %{original: original, source: source} do
     relay = Fleet.start!(self(), "projection-dropped-relay")
@@ -773,12 +775,24 @@ defmodule Lasso.Harness.FleetProjectionTest do
     held = make_ref()
     Fleet.script(relay, "eth_sendRawTransaction", [{:hold, held}], {:answer, "0x0"})
     Fleet.script(relay, "eth_getTransactionByHash", [], {:answer, nil})
+    Fleet.script(reader, "eth_getTransactionByHash", [], {:answer, nil})
     document = relay_document("dropped", relay, reader)
     [node | _] = chain(document).providers
     base = document("dropped-keeper", relay, "")
     keeper = put_in(base, [:chains, "anvil"], %{chain(base) | providers: [node]})
-    [target | _] = http_targets(document)
-    relay_name = relay.name
+    [target, reader_target] = http_targets(document)
+    observer = self()
+    handler = {__MODULE__, make_ref()}
+    barrier = make_ref()
+
+    :telemetry.attach(
+      handler,
+      [:lasso, :routing, :selection_exhausted],
+      fn _, _, %{method: method} = evidence, _ ->
+        if method == "eth_getTransactionByHash", do: send(observer, {:exhausted, evidence})
+      end,
+      nil
+    )
 
     try do
       assert :ok = Source.push({source, 1, original ++ [document, keeper]})
@@ -787,33 +801,35 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert_receive {:capacity, :dispatch, ^target, ^a}, 5_000
       assert_receive {:fleet, _, %{action: {:hold, ^held}}}, 5_000
 
-      :ok = :sys.suspend(Lasso.ProfileChainSupervisor)
+      Application.put_env(:lasso, :runtime_provider_removal_barrier, {self(), barrier})
       dropped = %{document | chains: %{}}
 
       publication =
         Task.async(fn -> Source.push({source, 2, original ++ [dropped, keeper]}, 20_000) end)
 
-      built_for(keeper)
-
-      Settle.await("the chain left the profile", fn ->
-        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
-      end)
-
-      assert {:unavailable, %{catalog_status: :plan_unavailable}} =
-               Selection.capture("dropped", 31_337, ConfigStore.profile_admission("dropped"))
+      assert_receive {:runtime_provider_removal_published, publisher, ^barrier}, 5_000
+      Application.delete_env(:lasso, :runtime_provider_removal_barrier)
 
       rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
       assert :ok = Fleet.release(relay, held, rejection)
       assert %{body: %{"error" => _}} = Task.await(send)
+
+      assert_receive {:exhausted,
+                      %{profile: "dropped", capture_failure: %{catalog_status: :plan_unavailable}}},
+                     5_000
+
       refute_received {:capacity, :system_dispatch, ^target, _}
-
-      refute_received {:fleet, _,
-                       %{fleet: ^relay_name, request: %{"method" => "eth_getTransactionByHash"}}}
-
-      :ok = :sys.resume(Lasso.ProfileChainSupervisor)
-      Task.await(publication, 20_000)
+      refute_received {:capacity, :system_dispatch, ^reader_target, _}
+      refute_received {:fleet, _, %{request: %{"method" => "eth_getTransactionByHash"}}}
+      send(publisher, {:runtime_provider_removal_continue, barrier})
+      assert :ok = Task.await(publication, 20_000)
     after
-      if pid = Process.whereis(Lasso.ProfileChainSupervisor), do: :sys.resume(pid)
+      :telemetry.detach(handler)
+      Application.delete_env(:lasso, :runtime_provider_removal_barrier)
+
+      if pid = Process.whereis(Catalog.Owner),
+        do: send(pid, {:runtime_provider_removal_continue, barrier})
+
       Fleet.stop(relay)
       Fleet.stop(reader)
     end

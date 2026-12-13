@@ -17,7 +17,8 @@ defmodule Lasso.Fleet.Projection do
 
   `{:ok, projection}` attaches the immutable projection to that generation, and
   `{:error, reason}` rejects the build before any worker starts. A raise or an
-  invalid return rejects it too. Rebuilding or recovering a committed generation
+  invalid return rejects it too, and `{:ok, nil}` is invalid: a nil projection
+  means no builder is configured. Rebuilding or recovering a committed generation
   reuses its projection without calling `build/1`.
 
   The callback runs inside the Publisher with no deadline, so it must do only
@@ -81,7 +82,7 @@ defmodule Lasso.Fleet.Projection do
     HostHook.run(
       fn ->
         case builder.build(input(fleet, generation)) do
-          {:ok, value} -> {:ok, value}
+          {:ok, value} when not is_nil(value) -> {:ok, value}
           {:error, reason} -> {:error, {:projection_rejected, reason}}
         end
       end,
