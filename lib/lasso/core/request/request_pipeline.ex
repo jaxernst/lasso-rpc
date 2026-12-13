@@ -112,6 +112,9 @@ defmodule Lasso.RPC.RequestPipeline do
   - `provider_override` - Force specific provider (optional)
   - `transport` - Transport preference (:http, :ws, :both)
   - `failover_on_override` - Retry on other providers if override fails
+  - `exclude_providers` - Provider IDs the request may not reach, default `[]`. Selection,
+    failover and declared refusals skip them, a pin with failover moves on to its peers, and
+    a strict pin to one is refused before dispatch
   - `timeout_ms` - Total request-envelope timeout in milliseconds
   - `request_id` - Request tracing ID (optional)
   - `request_context` - Pre-created RequestContext (optional)
@@ -288,6 +291,9 @@ defmodule Lasso.RPC.RequestPipeline do
       :missing ->
         refusal = pin_refusal(ctx.routing_capture, ctx.opts.provider_override)
         {:capture_refused, {:refuse_pin, refusal}, ctx}
+
+      :excluded ->
+        {:capture_refused, {:refuse_pin, :excluded}, ctx}
     end
   end
 
@@ -316,6 +322,10 @@ defmodule Lasso.RPC.RequestPipeline do
           {"Provider '#{provider_id}' is reserved for the routes that name it on chain #{chain_id}",
            Map.put(data, :reason, "provider_reserved")}
 
+        :excluded ->
+          {"Provider '#{provider_id}' is both pinned and excluded",
+           Map.put(data, :reason, "provider_excluded")}
+
         :not_found ->
           {"Provider '#{provider_id}' not found", data}
       end
@@ -342,12 +352,20 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp provider_override(%RequestOptions{provider_override: nil}, _ctx), do: :ok
 
-  defp provider_override(%RequestOptions{provider_override: provider_id}, ctx) do
+  defp provider_override(%RequestOptions{provider_override: provider_id} = opts, ctx) do
     case Selection.provider(ctx.routing_capture, provider_id) do
-      {:ok, _snapshot, _provider, _instance} -> :ok
-      {:error, _} -> :missing
+      {:ok, _snapshot, _provider, _instance} ->
+        if strictly_excluded?(opts), do: :excluded, else: :ok
+
+      {:error, _} ->
+        :missing
     end
   end
+
+  defp strictly_excluded?(%RequestOptions{failover_on_override: false} = opts),
+    do: opts.provider_override in opts.exclude_providers
+
+  defp strictly_excluded?(_opts), do: false
 
   @doc "Selects the request's candidates and pops the first; the observation says what it found."
   def select_channels(%{ctx: ctx, guard: caller_guard} = walk) do
@@ -411,6 +429,7 @@ defmodule Lasso.RPC.RequestPipeline do
           [
             strategy: opts.strategy,
             transport: opts.transport || :both,
+            exclude: opts.exclude_providers,
             limit: @max_channel_candidates,
             attempted_instances:
               Enum.map(Map.keys(RequestContext.attempted_instance_transports(ctx)), &elem(&1, 0)),
@@ -452,7 +471,7 @@ defmodule Lasso.RPC.RequestPipeline do
           [
             strategy: opts.strategy,
             transport: :both,
-            exclude: [provider_id],
+            exclude: [provider_id | opts.exclude_providers],
             request_origin: opts.request_origin,
             limit: @max_channel_candidates,
             attempted_instances:
@@ -467,7 +486,8 @@ defmodule Lasso.RPC.RequestPipeline do
           {_transport, _workload, filters, _snapshot} = phase
 
           primary_channels =
-            if HistoryFrom.serves?(provider.history_from, filters.history) do
+            if provider_id not in opts.exclude_providers and
+                 HistoryFrom.serves?(provider.history_from, filters.history) do
               get_provider_channels(provider_id, opts.transport, deadline_us, capture)
             else
               []
@@ -1325,7 +1345,11 @@ defmodule Lasso.RPC.RequestPipeline do
        when is_binary(id),
        do: ctx.routing_capture |> Selection.providers() |> Enum.filter(&(&1.id == id))
 
-  defp declared_refusal_providers(ctx, _opts), do: Selection.providers(ctx.routing_capture)
+  defp declared_refusal_providers(ctx, opts),
+    do:
+      ctx.routing_capture
+      |> Selection.providers()
+      |> Enum.reject(&(&1.id in opts.exclude_providers))
 
   defp provider_ctx(ctx, opts, provider),
     do: %{provider_id: provider.id, profile: opts.profile, chain_id: ctx.chain_id}
