@@ -2,7 +2,7 @@
 // Usage: node mock.mjs <config.json>
 // config: { log: "path.jsonl", control_port: N, token: "run identity", instances: [{ name, port, chain_id, blocks, latency_ms, jitter,
 //           behind, stall, rate_429, refuse_methods, hang, hang_every, send_timeout, max_range, range_error,
-//           state_depth, false_error, read_error_share, omit_log, seed }] }
+//           state_depth, false_error, read_error_share, omit_log, answers, seed }] }
 // blocks names the block production pattern (steady or burst; default BLOCK_PATTERN, else steady).
 // hang_every N holds every Nth client read the instance receives (a request carrying a kit tag)
 // and never answers it, so the caller waits out its own timeout.
@@ -13,6 +13,8 @@
 // max_range caps the blocks one eth_getLogs call may span (to - from + 1). A wider range gets
 // range_error, a JSON-RPC error whose message may contain {cap}.
 // omit_log is a negative control: every eth_getLogs range answer leaves out its first log.
+// answers "input-bound" makes balance, nonce and call answers carry the read's input as well as
+// its block (see stateAnswer); unset, they carry the block alone.
 // The log has one "call" line per request item when it arrives and one "outcome" line
 // (ok, error, 429 or hang) per item, both keyed by instance and call number. On stop the mock writes
 // `receipt`: the run token and, per instance, the calls it counted, tagged and untagged, kept apart
@@ -53,6 +55,26 @@ const blockTxHash = (n) => "0x" + BigInt(n).toString(16).padStart(16, "0") + cry
 const blockTimestamp = (n) => Math.floor((START_MS + (n - BASE_BLOCK) * BLOCK_MS) / 1000);
 const ZERO32 = "0x" + "0".repeat(64);
 const ZERO20 = "0x" + "0".repeat(40);
+
+const fingerprint = (method, params) => {
+  const input = method === "eth_call" ? `${params[0]?.to}:${params[0]?.data ?? params[0]?.input}` : params[0];
+  return BigInt("0x" + crypto.createHash("sha256").update(`${method}:${String(input).toLowerCase()}`).digest("hex").slice(0, 8));
+};
+// The state a balance, nonce or call read finds at block n: a quantity for balance and nonce, a
+// 32-byte word for eth_call. Block-only answers hold n. Input-bound answers hold n above a 32-bit
+// fingerprint of the method and its input (the address, or the call's target and data), so two reads
+// of one method at one block get different answers unless their inputs are equal. A nonce stays
+// under 2^64 and grows with the block.
+export function stateAnswer(method, params, n, answers) {
+  const v = answers === "input-bound" ? (BigInt(n) << 32n) | fingerprint(method, params) : BigInt(n);
+  return method === "eth_call" ? word(v) : hex(v);
+}
+// The block n whose answer to these params is exactly `result`, or null when no block's is.
+export function answerBlock(method, params, result, answers) {
+  if (typeof result !== "string" || !(method === "eth_call" ? /^0x[0-9a-f]{64}$/ : /^0x[0-9a-f]+$/).test(result)) return null;
+  const n = answers === "input-bound" ? BigInt(result) >> 32n : BigInt(result);
+  return stateAnswer(method, params, n, answers) === result ? Number(n) : null;
+}
 
 // Leaves out a log the chain holds, so a correct result check must report it missing.
 const omitKnownLog = (logs) => logs.slice(1);
@@ -177,13 +199,10 @@ class Instance {
         return ok(null);
       }
       case "eth_getBalance":
-      case "eth_getTransactionCount": {
-        const r = atBlock(params[1]); if (r.error) return r.error;
-        return ok(hex(r.n));
-      }
+      case "eth_getTransactionCount":
       case "eth_call": {
         const r = atBlock(params[1]); if (r.error) return r.error;
-        return ok(word(r.n));
+        return ok(stateAnswer(method, params, r.n, this.cfg.answers));
       }
       case "eth_estimateGas": return ok(hex(21000));
       case "eth_getCode": return ok("0x");

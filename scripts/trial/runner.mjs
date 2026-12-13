@@ -10,9 +10,9 @@ import os from "node:os";
 import net from "node:net";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { headAt, mulberry32 } from "./mock.mjs";
+import { headAt, mulberry32, answerBlock } from "./mock.mjs";
 import { signedTransfer, txHash } from "./tx.mjs";
-import { loadSpec, traceSha } from "./workload.mjs";
+import { loadSpec, traceSha, readParams } from "./workload.mjs";
 
 const exec = promisify(execFile);
 const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -136,6 +136,7 @@ if (candNames.length < requested.length) console.log(`${scenarioName} uses Lasso
 // A workload scenario takes its request side (duration, mix, arrivals) from its pinned spec in workloads/.
 const WORKLOAD = scenario.workload ? loadSpec(scenario.workload) : null;
 const TRACE = WORKLOAD?.trace(scenario.arrival_rate_per_s);
+const ANSWERS = WORKLOAD?.spec.answers;
 const DURATION_S = Number(scenario.duration_s || WORKLOAD?.spec.duration_s || durArg || 180);
 const RUN_ID = process.env.RUN_ID || `${scenarioName}-${new Date().toISOString().replace(/[-:]|\.\d+/g, "")}`;
 const OUT = path.resolve(process.env.RESULTS_DIR || path.join(KIT, "results", "runs"), RUN_ID);
@@ -195,9 +196,8 @@ function buildRequest(seq, method, nonce) {
   const at = historical(seq) && (method === "eth_getBalance" || method === "eth_call") ? H - scenario.history.depth : null;
   const tag = at === null ? "latest" : hex(at);
   switch (method) {
-    case "eth_getBalance": return { id, method, params: ["0xb1" + s.padStart(38, "0"), tag], atBlock: at };
-    case "eth_getTransactionCount": return { id, method, params: ["0xa1" + s.padStart(38, "0"), "latest"] };
-    case "eth_call": return { id, method, params: [{ to: "0x00000000000000000000000000000000c0ffee01", data: "0x70a08231" + s.padStart(64, "0") }, tag], atBlock: at };
+    case "eth_getBalance": case "eth_call": return { id, method, params: readParams(seq, method, tag), atBlock: at };
+    case "eth_getTransactionCount": return { id, method, params: readParams(seq, method) };
     case "eth_getLogs": return getLogs(seq, H - 100, H - 1);
     case "eth_getTransactionReceipt": return { id, method, params: [REAL ? realTxs[seq % realTxs.length] : "0x" + pad(H - 3, 16) + s.padStart(48, "0")] };
     case "eth_sendRawTransaction": return { id, method, params: [signedTransfer({ chainId: CHAINS[0], nonce }).raw] };
@@ -233,9 +233,10 @@ const tagOfReq = (r) => {
   }
 };
 
-function servedBlock(method, result) {
+function servedBlock({ method, params }, result) {
   if (REAL || typeof result !== "string") return null;
-  if (["eth_blockNumber", "eth_getBalance", "eth_getTransactionCount", "eth_call"].includes(method)) return Number(BigInt(result));
+  if (method === "eth_blockNumber") return Number(BigInt(result));
+  if (["eth_getBalance", "eth_getTransactionCount", "eth_call"].includes(method)) return answerBlock(method, params, result, ANSWERS);
   return null;
 }
 
@@ -319,7 +320,7 @@ async function startMocks(name, c, dir) {
   if (REAL) return null;
   const instances = CHAINS.flatMap((chainId, k) => {
     const ports = upstreamPorts(c, k);
-    return scenario.up.map((u, i) => ({ name: instName(k, i), port: ports[i], chain_id: chainId, blocks: BLOCKS, jitter: JITTER, seed: SEED * 31 + k * 3 + i, ...u }));
+    return scenario.up.map((u, i) => ({ name: instName(k, i), port: ports[i], chain_id: chainId, blocks: BLOCKS, jitter: JITTER, seed: SEED * 31 + k * 3 + i, ...u, answers: ANSWERS }));
   }).filter((u) => !u.closed);
   const token = `${RUN_ID}/${name}/${crypto.randomBytes(8).toString("hex")}`;
   const cfg = { log: path.join(dir, "upstream.jsonl"), receipt: path.join(dir, "upstream-receipt.json"), control_port: c.control, token, instances };
@@ -546,9 +547,9 @@ async function runWorkload(name, c, dir, meta, startAt, proxy) {
       if (rpcOk && method === "eth_sendRawTransaction" && result !== txHash(req.params[0])) dataProblem = "wrong_tx_hash";
       if (rpcOk && r.json.id !== req.id) dataProblem = "wrong_id";
       // A read at a fixed block must be answered at that block; it is not a freshness sample.
-      if (!REAL && rpcOk && atBlock !== null && servedBlock(method, result) !== atBlock) dataProblem = "wrong_block";
+      if (!REAL && rpcOk && atBlock !== null && servedBlock(req, result) !== atBlock) dataProblem = "wrong_block";
       const ok = rpcOk && !dataProblem;
-      const served = ok && atBlock === null ? servedBlock(method, result) : null;
+      const served = ok && atBlock === null ? servedBlock(req, result) : null;
       rec.write(JSON.stringify({ seq, method, tag, ...extra, ...(atBlock !== null ? { at_block: atBlock } : {}), t_send: tSend, t_recv: tRecv,
         latency_ms: tRecv - tSend, since_ready_ms: tSend - runStart, status: r.status, rpc_ok: rpcOk, ok, error: error ? { code: error.code, message: String(error.message).slice(0, 160) } : (ok ? undefined : (r.text ?? "non-jsonrpc")),
         served_block: served, head_at_send: headAtSend, head_at_recv: headAtRecv, lag_blocks: served !== null ? headAtRecv - served : null,
