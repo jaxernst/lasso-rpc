@@ -519,9 +519,9 @@ defmodule Lasso.Harness.PinnedOriginTest do
     tracker = Process.whereis(DispatchTracker)
     Process.exit(tracker, :kill)
 
-    wait_until(
-      &(Process.whereis(DispatchTracker) not in [nil, tracker] and DispatchTracker.ready?())
-    )
+    wait_until(fn ->
+      Process.whereis(DispatchTracker) not in [nil, tracker] and DispatchTracker.ready?()
+    end)
   end
 
   defp wait_until(ready?) do
