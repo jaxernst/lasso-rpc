@@ -217,10 +217,6 @@ defmodule Lasso.Harness.FleetProjectionTest do
         end
       end)
 
-      Settle.await("commit serializer restarted", fn ->
-        if Process.whereis(Lasso.Fleet.Tables), do: {:ok, :running}
-      end)
-
       assert Catalog.snapshot().source_revisions[source] == 1
       assert served_under(acknowledged) == acknowledged_build
     after
@@ -996,16 +992,12 @@ defmodule Lasso.Harness.FleetProjectionTest do
   defp hex(n) when is_integer(n), do: "0x" <> Integer.to_string(n, 16)
 
   defp without_commit_storage(fun) do
-    serializer = Process.whereis(Lasso.Fleet.Tables)
-    monitor = Process.monitor(serializer)
-    :ok = :sys.suspend(Lasso.Supervisor)
+    :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.Fleet.Tables)
 
     try do
-      Process.exit(serializer, :kill)
-      assert_receive {:DOWN, ^monitor, :process, ^serializer, :killed}, 3_000
       fun.()
     after
-      :sys.resume(Lasso.Supervisor)
+      {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.Fleet.Tables)
     end
   end
 
