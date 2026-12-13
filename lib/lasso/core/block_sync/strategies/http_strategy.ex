@@ -32,8 +32,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
   alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
-  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.AttemptTerminal.PredispatchFailure
+  alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
