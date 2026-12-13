@@ -492,7 +492,8 @@ defmodule Lasso.Harness.PinnedOriginTest do
     assert_received {:sni, ~c"pinned.invalid"}
     assert_received {:upstream, "eth_blockNumber", "pinned.invalid:" <> _}
 
-    assert {:error, %Finch.TransportError{reason: {:tls_alert, {:bad_certificate, alert}}}} =
+    # The alert name varies across OTP releases; the hostname check is the contract.
+    assert {:error, %Finch.TransportError{reason: {:tls_alert, {_name, alert}}}} =
              bounded("https://other.invalid:#{port}", finch_name: finch)
 
     assert to_string(alert) =~ "hostname_check_failed"
