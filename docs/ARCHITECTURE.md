@@ -240,10 +240,17 @@ so publication depends on local worker startup.
 
 **Lasso.Providers.InstanceSupervisor**
 
-- Per-instance supervisor for the instance's shared HTTP circuit breaker
+- Owns the HTTP circuit breaker of an instance with an HTTP URL; a WS-only instance
+  has none
 - One supervisor per unique `instance_id` (derived from chain + URL + WS URL + auth)
-- Started under `InstanceDynamicSupervisor`
-- Children: CircuitBreaker (HTTP), when the instance has an HTTP URL
+- Started under `InstanceDynamicSupervisor`, which keeps the default restart
+  intensity and also holds every socket. The wrapper keeps a crashing breaker's
+  restarts within its instance instead of counting them against every socket
+- Readiness checks an instance's actual transport owners. A publication clears the
+  routing state of each instance it activates before commit exposes it, so a returning
+  endpoint starts clean whatever happened to its earlier withdrawal. When a withdrawal's
+  retirement finishes, the Publisher deletes those rows unless the committed fleet
+  publishes the instance again
 
 **Lasso.Providers.SocketSupervisor**
 

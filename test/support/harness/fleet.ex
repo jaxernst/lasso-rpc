@@ -240,10 +240,13 @@ defmodule Lasso.Test.Harness.Fleet do
     def init(req, fleet) do
       if String.ends_with?(:cowboy_req.path(req), "/ws") or
            :cowboy_req.header("upgrade", req) == "websocket" do
-        Lasso.Test.Harness.Fleet.connection_event(fleet, "fixture_upgrade")
-        |> released()
+        case Lasso.Test.Harness.Fleet.connection_event(fleet, "fixture_upgrade") |> released() do
+          {:status, status, headers, body} ->
+            {:ok, :cowboy_req.reply(status, Map.new(headers), body, req), fleet}
 
-        {:cowboy_websocket, req, fleet}
+          _upgrade ->
+            {:cowboy_websocket, req, fleet}
+        end
       else
         {:ok, body, req} = read_body(req, [])
         request = Jason.decode!(body)

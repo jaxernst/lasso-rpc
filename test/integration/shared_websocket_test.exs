@@ -8,9 +8,9 @@ defmodule Lasso.SharedWebSocketTest do
   alias Lasso.Core.Streaming.{Ingress, InstanceSubscriptionManager, InstanceSubscriptionRegistry}
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
-  alias Lasso.Fleet.Source
+  alias Lasso.Fleet.{Source, Tables}
   alias Lasso.Observability.Prometheus
-  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Providers.{Catalog, ChainIdentity, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
   alias Lasso.RPC.Transport.WebSocket.Connection
   alias Lasso.Test.Eventually
@@ -452,6 +452,180 @@ defmodule Lasso.SharedWebSocketTest do
 
     assert :ok = Source.push({source, 3, []})
     assert Snapshot.lookup({socket, :ws}) == :missing
+  end
+
+  test "a refused upgrade parks the shared socket with its reason for every attached instance",
+       %{source: source} do
+    [a, b] = fixtures(["refused-a", "refused-b"])
+    Fleet.script(a, "fixture_upgrade", [], {:status, 402, [], "plan does not include websockets"})
+
+    one = profile("refused-one", :system, [provider("node", a.url, a)])
+    two = profile("refused-two", :system, [provider("node", b.url, a)])
+    assert :ok = Source.push({source, 1, [one, two]})
+
+    ids = for p <- [one, two], do: Catalog.lookup_instance_id(p.profile_id, @chain, "node")
+    assert [_socket] = Enum.uniq(Enum.map(ids, &Catalog.ws_socket_id/1))
+
+    for id <- ids do
+      Eventually.assert_eventually(fn ->
+        match?(
+          %{
+            status: :disconnected,
+            reconnect_attempts: 0,
+            last_close: %{code: 402, recovery: :terminal, reconnect_scheduled?: false}
+          },
+          InstanceState.read_ws_status(id)
+        )
+      end)
+    end
+
+    assert Enum.count(Fleet.drain(a), &(&1.request["method"] == "fixture_upgrade")) == 1
+    assert :ok = Source.push({source, 2, []})
+  end
+
+  test "an upgrade answered 429 for capacity defers the socket and counts the deferral",
+       %{source: source} do
+    [a] = fixtures(["deferred"])
+    Fleet.script(a, "fixture_upgrade", [], {:status, 429, [{"retry-after", "30"}], "busy"})
+
+    node = profile("deferred", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+
+    Eventually.assert_eventually(fn ->
+      match?(
+        %{status: :reconnecting, reconnect_deferrals: 1, reconnect_attempts: 0, last_close: nil},
+        InstanceState.read_ws_status(id)
+      )
+    end)
+
+    assert :ok = Source.push({source, 2, []})
+  end
+
+  test "a withdrawn instance's verdicts are deleted once its retirement finishes",
+       %{source: source} do
+    [a] = fixtures(["retired"])
+    node = profile("retired", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    assert :ok = Source.push({source, 2, []})
+    assert ChainIdentity.check(id, :http) == :ok
+  end
+
+  test "an endpoint re-added after its publisher exited mid-withdrawal starts with clean verdicts",
+       %{source: source} do
+    [a] = fixtures(["interrupted"])
+    node = profile("interrupted", :system, [provider("node", a.url, a)])
+    assert :ok = Source.push({source, 1, [node]})
+    id = Catalog.lookup_instance_id(node.profile_id, @chain, "node")
+    await_connected(id)
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    InstanceState.record_rate_limit(id, :http, 60_000)
+    assert ChainIdentity.check(id, :http) == {:error, :chain_identity_rejected}
+
+    publisher = Process.whereis(Catalog.Owner)
+    :ok = :meck.new(Tables, [:passthrough])
+
+    :ok =
+      :meck.expect(Tables, :commit, fn snapshot ->
+        committed = :meck.passthrough([snapshot])
+        if self() == publisher, do: Process.exit(self(), :kill)
+        committed
+      end)
+
+    try do
+      assert {:error, {:publisher_unavailable, _}} = Source.push({source, 2, []})
+    after
+      :meck.unload(Tables)
+    end
+
+    assert Catalog.get_instance(id) == {:error, :not_found}
+
+    Eventually.assert_eventually(fn ->
+      successor = Process.whereis(Catalog.Owner)
+      is_pid(successor) and successor != publisher
+    end)
+
+    assert :ok = Source.push({source, 3, [node]})
+    assert Catalog.lookup_instance_id(node.profile_id, @chain, "node") == id
+    assert ChainIdentity.check(id, :http) == :ok
+    assert %{status: 200, body: %{"result" => "0x3e8"}} = http(node.slug, "eth_blockNumber")
+
+    assert :ok = Source.push({source, 4, []})
+  end
+
+  test "an endpoint republished while its withdrawal awaits an unsubscribe serves with clean verdicts",
+       %{source: source} do
+    [a, b, backup] = fixtures(["pending-a", "pending-b", "pending-backup"])
+
+    for fleet <- [a, b, backup] do
+      Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(102)})
+
+      Fleet.script(
+        fleet,
+        "eth_getBlockByNumber",
+        [],
+        {:respond,
+         fn %{"params" => [number | _]} ->
+           height = if number == "latest", do: 102, else: decode_hex(number)
+           {:answer, header(height)}
+         end}
+      )
+    end
+
+    Fleet.script(b, "eth_gasPrice", [], {:answer, "0xb"})
+    stays = profile("pending-stays", :system, [provider("node", a.url, a)])
+    spare = provider("backup", backup.url, backup, priority: 2)
+    leaves = profile("pending-leaves", :system, [provider("node", b.url, a), spare])
+    assert :ok = Source.push({source, 1, [stays, leaves]})
+
+    id = Catalog.lookup_instance_id(leaves.profile_id, @chain, "node")
+    await_connected(id)
+    wire = subscribe!(leaves.slug)
+    upstream = await_subscribe(a)
+    Fleet.notify(upstream, header(100))
+    assert_head!(wire, 100)
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    InstanceState.record_rate_limit(id, :http, 60_000)
+
+    Fleet.script(a, "eth_unsubscribe", [], {:hold, :unsubscribe})
+    withdrawn = profile(leaves.slug, :system, [spare])
+    withdrawal = Task.async(fn -> Source.push({source, 2, [stays, withdrawn]}) end)
+
+    backup_pid = backup.pid
+
+    assert_receive {:fleet, ^backup_pid,
+                    %{transport: :ws, request: %{"method" => "eth_subscribe"}} = replacement},
+                   10_000
+
+    assert_head!(wire, 101)
+    assert_head!(wire, 102)
+    Fleet.notify(replacement, header(103))
+    assert_head!(wire, 103)
+
+    assert_receive {:fleet, _, %{request: %{"method" => "eth_unsubscribe"}}}, 5_000
+    republish = Task.async(fn -> Source.push({source, 3, [stays, leaves]}) end)
+
+    Eventually.assert_eventually(fn ->
+      Catalog.lookup_instance_id(leaves.profile_id, @chain, "node") == id
+    end)
+
+    assert Task.yield(withdrawal, 0) == nil
+    assert ChainIdentity.check(id, :http) == :ok
+    assert %{status: 200, body: %{"result" => "0xb"}} = http(leaves.slug, "eth_gasPrice")
+
+    ChainIdentity.record(ChainIdentity.capture(id, Catalog.snapshot()), :rejected)
+    Fleet.release(a, :unsubscribe, {:answer, true})
+    assert :ok = Task.await(withdrawal, 10_000)
+    assert :ok = Task.await(republish, 10_000)
+    assert ChainIdentity.check(id, :http) == {:error, :chain_identity_rejected}
+
+    Rpc.close!(wire)
+    assert :ok = Source.push({source, 4, []})
   end
 
   test "HTTP-only and isolated providers keep their own transports", %{source: source} do

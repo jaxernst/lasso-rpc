@@ -7,7 +7,7 @@ defmodule Lasso.Fleet.Publisher do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Streaming.InstanceSubscriptionManager
   alias Lasso.Fleet.{ConfigView, Reconciler, Runtime, Source, Tables}
-  alias Lasso.Providers.Catalog
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{AttemptProjection, RequestAggregate}
   alias Lasso.RPC.Transport.WebSocket.Connection
 
@@ -281,12 +281,23 @@ defmodule Lasso.Fleet.Publisher do
   end
 
   defp finish_retirement(state, ref, attachment_result) do
-    state = update_in(state.retirements, &Map.delete(&1, ref))
+    {{{_profile, _chain, _provider, instance}, _, _}, retirements} =
+      Map.pop!(state.retirements, ref)
 
-    state
+    if attachment_result == :ok, do: clear_retired(instance)
+
+    %{state | retirements: retirements}
     |> settle_waiters(pending_records())
     |> schedule_recovery(attachment_result)
     |> schedule_recovery(Runtime.stop_withdrawn_chains(deadline(@compat_timeout_ms)))
+  end
+
+  # Runs between commits, so an instance a later publication reactivated keeps its rows.
+  defp clear_retired(instance) do
+    case Catalog.get_instance(instance) do
+      {:error, :not_found} -> InstanceState.clear(instance)
+      {:ok, _published} -> :ok
+    end
   end
 
   defp settle_waiters(state, pending) do
@@ -369,7 +380,7 @@ defmodule Lasso.Fleet.Publisher do
       with {:ok, _, stopped} <- Reconciler.prepare(fleet),
            {:ok, _} <- Reconciler.prepare_chains(fleet) do
         Runtime.runtime_reconcile_status([
-          Reconciler.retire(stopped, snapshot),
+          Reconciler.stop(stopped),
           Runtime.reconcile(snapshot, fleet, false)
         ])
       end
@@ -418,7 +429,7 @@ defmodule Lasso.Fleet.Publisher do
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       announce_websocket_routes(fleet)
 
-      {:ok, Reconciler.retire(stopped, previous), removed}
+      {:ok, Reconciler.stop(stopped), removed}
     end
   end
 

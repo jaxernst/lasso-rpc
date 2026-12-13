@@ -1,7 +1,6 @@
 defmodule Lasso.Fleet.Reconciler do
   @moduledoc false
 
-  alias Lasso.Core.Streaming.InstanceEventBus
   alias Lasso.Core.Support.DynamicSupervisorCall
   alias Lasso.Providers.{Catalog, InstanceState, InstanceSupervisor, SocketSupervisor}
   alias Lasso.RPC.ChainSupervisor
@@ -11,7 +10,6 @@ defmodule Lasso.Fleet.Reconciler do
   @type key :: {:instance | :ws_socket, String.t()}
   @type running :: %{optional(key()) => pid()}
   @type profile_chain :: {String.t(), pos_integer()}
-  @type worker_result :: {:ok, pid()} | {:existing, pid()} | {:error, term()}
 
   @spec plan(map(), running()) :: %{starts: map(), stops: running()}
   def plan(desired, running) do
@@ -22,17 +20,30 @@ defmodule Lasso.Fleet.Reconciler do
   end
 
   @doc """
-  Starts the fleet's missing instances and physical sockets and returns those to stop.
-  Instances start before sockets, so a socket finds the circuits of the instances
-  attached to it.
+  Starts the fleet's missing transport owners and returns those to stop: an
+  `InstanceSupervisor` for each instance with an HTTP URL and a `SocketSupervisor`
+  for each physical socket.
+
+  Instances the committed fleet does not publish start from clean routing state, so a
+  returning endpoint never inherits verdicts from an earlier lifecycle.
   """
   @spec prepare(Lasso.Fleet.t()) :: {:ok, running(), running()} | {:error, term()}
   def prepare(fleet) do
+    committed =
+      case Catalog.snapshot() do
+        %{fleet: committed} -> committed.rows
+        _unpublished -> %{}
+      end
+
+    for {{:instance, id} = key, _instance} <- fleet.rows,
+        not Map.has_key?(committed, key),
+        do: InstanceState.clear(id)
+
     desired =
-      for {{kind, _id} = key, config} <- fleet.rows,
-          kind in [:instance, :ws_socket],
+      for {{:instance, id}, instance} <- fleet.rows,
+          owner <- owners(id, instance),
           into: %{},
-          do: {key, config}
+          do: {owner, owner_config(owner, instance, fleet.rows)}
 
     with {:ok, children} <- DynamicSupervisorCall.children(@supervisor) do
       running =
@@ -108,41 +119,49 @@ defmodule Lasso.Fleet.Reconciler do
     end)
   end
 
-  @spec ensure(String.t()) :: worker_result()
+  defp owners(id, instance) do
+    http = if is_binary(instance.url), do: [{:instance, id}], else: []
+
+    ws =
+      if is_binary(instance[:ws_socket_id]), do: [{:ws_socket, instance.ws_socket_id}], else: []
+
+    http ++ ws
+  end
+
+  defp owner_config({:instance, _id}, instance, _rows), do: instance
+  defp owner_config({:ws_socket, _id} = key, _instance, rows), do: Map.fetch!(rows, key)
+
+  @doc "Starts whichever of a published instance's transport owners are not running."
+  @spec ensure(String.t()) :: :ok | {:error, term()}
   def ensure(id) do
-    with {:ok, instance} <- Catalog.get_instance(id),
-         {status, _socket} when status in [:ok, :existing] <- ensure_socket(instance) do
-      ensure_started({:instance, id}, instance)
+    with {:ok, instance} <- Catalog.get_instance(id) do
+      id
+      |> owners(instance)
+      |> Enum.find_value(:ok, fn owner ->
+        with {:ok, config} <- published_config(owner, instance),
+             {status, _pid} when status in [:ok, :existing] <- ensure_started(owner, config),
+             do: nil
+      end)
     end
   end
 
-  defp ensure_socket(%{ws_socket_id: socket_id}) when is_binary(socket_id) do
-    with {:ok, socket} <- Catalog.get_ws_socket(socket_id),
-         do: ensure_started({:ws_socket, socket_id}, socket)
+  @doc "Whether every transport owner of a published instance is running."
+  @spec running?(String.t()) :: boolean()
+  def running?(id) do
+    case Catalog.get_instance(id) do
+      {:ok, instance} -> Enum.all?(owners(id, instance), &is_pid(GenServer.whereis(via_name(&1))))
+      {:error, :not_found} -> false
+    end
   end
 
-  defp ensure_socket(_instance), do: {:ok, nil}
+  defp published_config({:instance, _id}, instance), do: {:ok, instance}
+  defp published_config({:ws_socket, id}, _instance), do: Catalog.get_ws_socket(id)
 
   defp ensure_started(key, config) do
     case GenServer.whereis(via_name(key)) do
       nil -> start(key, config)
       pid -> {:ok, pid}
     end
-  end
-
-  @spec retire(running(), Catalog.snapshot() | nil) :: :ok | {:error, term()}
-  def retire(stops, nil), do: stop(stops)
-
-  def retire(stops, previous) do
-    for {{:instance, id}, _pid} <- stops,
-        {:ok, instance} <- [Catalog.get_instance(previous, id)] do
-      InstanceEventBus.broadcast(
-        Lasso.Topics.instance_sub_manager_restarted(instance.chain_id),
-        {:instance_sub_manager_restarted, id}
-      )
-    end
-
-    stop(stops)
   end
 
   @spec stop(running()) :: :ok | {:error, term()}
@@ -169,7 +188,7 @@ defmodule Lasso.Fleet.Reconciler do
     end
   end
 
-  defp clear_state({:instance, id}), do: InstanceState.clear(id)
+  defp clear_state({:instance, id}), do: InstanceState.clear_breaker({id, :http})
   defp clear_state({:ws_socket, id}), do: InstanceState.clear_socket(id)
 
   defp start(key, config) do

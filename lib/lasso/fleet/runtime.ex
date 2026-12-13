@@ -167,9 +167,7 @@ defmodule Lasso.Fleet.Runtime do
       Enum.all?(runtime.chain_ids, fn chain ->
         is_pid(GenServer.whereis(Lasso.Providers.ProbeCoordinator.via_name(chain)))
       end) and
-      Enum.all?(runtime.instances, fn {_chain, instance} ->
-        is_pid(GenServer.whereis(Lasso.Providers.InstanceSupervisor.via_name(instance)))
-      end)
+      Enum.all?(runtime.instances, fn {_chain, instance} -> Reconciler.running?(instance) end)
   end
 
   # Runtime-only recovery never retires instances or republishes persistent_term.

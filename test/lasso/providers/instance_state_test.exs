@@ -303,13 +303,13 @@ defmodule Lasso.Providers.InstanceStateTest do
     end
   end
 
-  test "clear removes every application-owned breaker row for the instance" do
+  test "clear_breaker removes every application-owned breaker row" do
     id = {@instance_id, :http}
     {:ok, pid} = CircuitBreaker.start_link({id, %{control_ring_capacity: 4}})
     :ets.insert(Storage.lease_table(), {id, %{token: "stale"}})
     :ok = GenServer.stop(pid)
 
-    assert :ok = InstanceState.clear(@instance_id)
+    assert :ok = InstanceState.clear_breaker(id)
     assert [] = :ets.lookup(Storage.snapshot_table(), id)
     assert [] = :ets.lookup(Storage.lease_table(), id)
     assert {:error, :not_found} = ControlRing.stats(id)

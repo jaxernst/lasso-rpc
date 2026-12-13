@@ -23,6 +23,27 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     end)
   end
 
+  test "a probe answered 429 after its route was withdrawn and republished holds nothing" do
+    journey(fn tenant, [primary, backup] = fleets ->
+      assert_read(tenant, fleets, primary.name)
+
+      token = make_ref()
+      pid = primary.pid
+      Fleet.script(primary, "eth_chainId", [{:hold, token}])
+      assert_receive {:fleet, ^pid, %{action: {:hold, ^token}}}, 5_000
+
+      Tenant.replace!(tenant, [backup], options(fleets))
+      Tenant.replace!(tenant, fleets, options(fleets))
+      :ok = Fleet.release(primary, token, {:status, 429, [{"retry-after", "120"}], @limited})
+
+      Settle.await(
+        "the republished route serves reads",
+        fn -> if read(tenant, fleets) == [primary.name], do: {:ok, :served} end,
+        20_000
+      )
+    end)
+  end
+
   defp journey(fun) do
     unique = Lasso.Test.Harness.Unique.integer()
 
@@ -33,11 +54,7 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     Fleet.pace(List.last(fleets), 20)
 
     try do
-      tenant =
-        Tenant.open!(fleets,
-          chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
-          providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
-        )
+      tenant = Tenant.open!(fleets, options(fleets))
 
       try do
         fun.(tenant, fleets)
@@ -47,6 +64,13 @@ defmodule Lasso.Harness.ProbeRateLimitTest do
     after
       Enum.each(fleets, &Fleet.stop/1)
     end
+  end
+
+  defp options(fleets) do
+    [
+      chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}},
+      providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+    ]
   end
 
   # The probe's 429 is held and timed from just before its release, so a late
