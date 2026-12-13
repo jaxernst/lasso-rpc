@@ -250,6 +250,7 @@ defmodule Lasso.Fleet.Publisher do
   def handle_info({:catalog_publication_continue, _ref, _phase}, state), do: {:noreply, state}
 
   def handle_info({:runtime_provider_removal_continue, _ref}, state), do: {:noreply, state}
+  def handle_info({:physical_retirement_continue, _ref}, state), do: {:noreply, state}
 
   defp close_available(state, records, deadline) do
     active = MapSet.new(state.retirements, &elem(&1, 1))
@@ -409,6 +410,7 @@ defmodule Lasso.Fleet.Publisher do
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       announce_websocket_routes(fleet)
+      if stopped != [], do: Runtime.physical_retirement_barrier()
 
       {:ok, Reconciler.retire(stopped, previous), removed}
     end

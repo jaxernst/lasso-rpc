@@ -402,9 +402,9 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  # Retirement is held at the instance supervisor from just before the commit, so the old
-  # socket's manager answers the queued acquisition from a committed fleet without its row,
-  # then stops with its socket.
+  # The Publisher is held after the commit, before it retires the old socket, so that socket's
+  # manager answers the queued acquisition from a committed fleet without its row, then stops
+  # with its socket.
   test "a queued subscription on a socket a commit removed subscribes on the current one",
        %{original: original, source: source} do
     {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
@@ -419,6 +419,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
     manager = InstanceSubscriptionManager.via_socket(InstanceId.socket_id(31_337, provider))
     pool = UpstreamSubscriptionPool.via("removed", 31_337)
     port = LassoWeb.Endpoint.config(:http)[:port]
+    barrier = make_ref()
 
     try do
       assert :ok = Source.push({source, 1, original ++ [document]})
@@ -439,27 +440,15 @@ defmodule Lasso.Harness.FleetProjectionTest do
       end)
 
       :ok = :sys.suspend(pool)
-      publisher = hold_publication()
+      Application.put_env(:lasso, :physical_retirement_barrier, {self(), barrier})
 
       publication =
         Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
 
       b = built_for(replaced)
-
-      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap] do
-        assert_receive {:catalog_publication_phase, ^publisher, ref, ^phase, _}, 5_000
-
-        if phase == :before_pointer_swap do
-          Application.delete_env(:lasso, :catalog_publication_barrier)
-          :ok = :sys.suspend(Lasso.Providers.InstanceDynamicSupervisor)
-        end
-
-        send(publisher, {:catalog_publication_continue, ref, phase})
-      end
-
-      Settle.await("the replacement committed", fn ->
-        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
-      end)
+      assert_receive {:physical_retirement_pending, publisher, ^barrier}, 5_000
+      Application.delete_env(:lasso, :physical_retirement_barrier)
+      assert Catalog.snapshot().source_revisions[source] == 2
 
       refute Map.has_key?(
                Catalog.snapshot().fleet.rows,
@@ -468,7 +457,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
       :ok = :sys.resume(manager_pid)
       :sys.get_state(manager_pid)
-      :ok = :sys.resume(Lasso.Providers.InstanceDynamicSupervisor)
+      send(publisher, {:physical_retirement_continue, barrier})
       refute_received {:capacity, :subscription, ^withdrawn, _}
       assert_receive {:DOWN, ^monitor, :process, ^manager_pid, _}, 10_000
       :ok = :sys.resume(pool)
@@ -480,13 +469,12 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert :ok = Task.await(publication, 20_000)
       Rpc.close!(wire)
     after
-      Application.delete_env(:lasso, :catalog_publication_barrier)
+      Application.delete_env(:lasso, :physical_retirement_barrier)
 
-      for server <- [manager, pool, Lasso.Providers.InstanceDynamicSupervisor],
-          pid <- [GenServer.whereis(server)],
-          pid,
-          do: :sys.resume(pid)
+      if pid = Process.whereis(Catalog.Owner),
+        do: send(pid, {:physical_retirement_continue, barrier})
 
+      for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
       Fleet.stop(upstream)
       Agent.stop(chain)
     end
@@ -781,18 +769,8 @@ defmodule Lasso.Harness.FleetProjectionTest do
     base = document("dropped-keeper", relay, "")
     keeper = put_in(base, [:chains, "anvil"], %{chain(base) | providers: [node]})
     [target, reader_target] = http_targets(document)
-    observer = self()
-    handler = {__MODULE__, make_ref()}
     barrier = make_ref()
-
-    :telemetry.attach(
-      handler,
-      [:lasso, :routing, :selection_exhausted],
-      fn _, _, %{method: method} = evidence, _ ->
-        if method == "eth_getTransactionByHash", do: send(observer, {:exhausted, evidence})
-      end,
-      nil
-    )
+    %{id: exhausted} = Settle.listen([:lasso, :routing, :selection_exhausted])
 
     try do
       assert :ok = Source.push({source, 1, original ++ [document, keeper]})
@@ -814,8 +792,12 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert :ok = Fleet.release(relay, held, rejection)
       assert %{body: %{"error" => _}} = Task.await(send)
 
-      assert_receive {:exhausted,
-                      %{profile: "dropped", capture_failure: %{catalog_status: :plan_unavailable}}},
+      assert_receive {:surface, ^exhausted, _, _,
+                      %{
+                        method: "eth_getTransactionByHash",
+                        profile: "dropped",
+                        capture_failure: %{catalog_status: :plan_unavailable}
+                      }},
                      5_000
 
       refute_received {:capacity, :system_dispatch, ^target, _}
@@ -824,7 +806,6 @@ defmodule Lasso.Harness.FleetProjectionTest do
       send(publisher, {:runtime_provider_removal_continue, barrier})
       assert :ok = Task.await(publication, 20_000)
     after
-      :telemetry.detach(handler)
       Application.delete_env(:lasso, :runtime_provider_removal_barrier)
 
       if pid = Process.whereis(Catalog.Owner),
