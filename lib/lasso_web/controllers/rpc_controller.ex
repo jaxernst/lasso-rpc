@@ -33,7 +33,7 @@ defmodule LassoWeb.RPCController do
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.JSONRPC.RequestValidator
   alias Lasso.RPC.RequestOptions.Builder, as: RequestOptionsBuilder
-  alias Lasso.RPC.{RequestOutcome, RequestPipeline}
+  alias Lasso.RPC.{ReplyProjection, RequestOutcome, RequestPipeline}
   alias Lasso.RPC.Response
   alias Lasso.RPC.Strategies.Registry, as: StrategyRegistry
   alias LassoWeb.Plugs.ObservabilityPlug
@@ -148,77 +148,47 @@ defmodule LassoWeb.RPCController do
   end
 
   defp handle_json_rpc(conn, params, chain) do
-    with {:ok, request} <- validate_json_rpc_request(params),
-         {:ok, result, ctx} <-
-           request |> process_json_rpc_request(chain, conn) |> note_single(conn, request, chain) do
-      # Inject observability metadata to headers if requested
-      conn = maybe_inject_observability_metadata(conn, ctx)
-
-      if Map.has_key?(request, "id") do
-        send_single_success(conn, request, result, ctx)
-      else
-        release_response_capacity(result, :notification)
-        send_resp(conn, 204, "")
-      end
-    else
-      {:error, error, ctx} ->
-        # Inject observability metadata for errors with context
-        conn = maybe_inject_observability_metadata(conn, ctx)
-
-        try do
-          if notification_request?(params) do
-            send_resp(conn, 204, "")
-          else
-            error_response =
-              error
-              |> JError.from()
-              |> JError.to_response(Map.get(params, "id"))
-
-            error_response =
-              case conn.assigns[:include_meta] do
-                :body -> ObservabilityPlug.enrich_response_body(error_response, ctx)
-                _ -> error_response
-              end
-
-            json(conn, error_response)
-          end
-        after
-          release_response_capacity(error, :error_sent)
-        end
+    case validate_json_rpc_request(params) do
+      {:ok, request} ->
+        request
+        |> process_json_rpc_request(chain, conn)
+        |> reply_single(conn, request, chain, Map.get(request, "id"))
 
       {:invalid, error, response_id} ->
-        note_single({:error, error}, conn, params, chain)
-        # Inject observability metadata even for errors (no context available)
-        conn = maybe_inject_observability_metadata(conn, nil)
-
-        if notification_request?(params) do
-          send_resp(conn, 204, "")
-        else
-          json(
-            conn,
-            error
-            |> JError.from()
-            |> JError.to_response(response_id)
-          )
-        end
-
-      {:error, error} ->
-        conn = maybe_inject_observability_metadata(conn, nil)
-
-        if notification_request?(params) do
-          send_resp(conn, 204, "")
-        else
-          json(
-            conn,
-            error
-            |> JError.from()
-            |> JError.to_response(Map.get(params, "id"))
-          )
-        end
+        reply_single({:error, error}, conn, params, chain, response_id)
     end
   end
 
-  defp send_single_success(conn, _request, %Response.Success{raw_bytes: bytes} = response, ctx) do
+  defp reply_single(result, conn, request, chain, id) do
+    outcome = note_single(result, conn, request, chain)
+    ctx = result_context(result)
+    conn = maybe_inject_observability_metadata(conn, ctx)
+
+    if notification_request?(request) do
+      send_resp(conn, 204, "")
+    else
+      result
+      |> reply_value()
+      |> ReplyProjection.project(outcome, id, conn.path_params["profile"])
+      |> send_single(conn, id, ctx)
+    end
+  after
+    release_response_capacity(result, release_reason(result, request))
+  end
+
+  defp result_context({_status, _value, ctx}), do: ctx
+  defp result_context(_result), do: nil
+
+  defp reply_value({:ok, value, _ctx}), do: value
+  defp reply_value({:error, error, _ctx}), do: JError.from(error)
+  defp reply_value({:error, error}), do: JError.from(error)
+
+  defp release_reason({:ok, _value, _ctx}, request),
+    do: if(notification_request?(request), do: :notification, else: :sent)
+
+  defp release_reason(_error, _request), do: :error_sent
+
+  defp send_single(%Response.Success{raw_bytes: bytes} = response, conn, _id, ctx) do
     bytes =
       case conn.assigns[:include_meta] do
         :body -> ObservabilityPlug.enrich_success(response, ctx)
@@ -228,24 +198,19 @@ defmodule LassoWeb.RPCController do
     conn
     |> put_resp_content_type("application/json")
     |> send_resp(200, bytes)
-  after
-    release_response_capacity(response, :sent)
   end
 
-  defp send_single_success(conn, request, result, ctx) do
-    response = %{
-      jsonrpc: @jsonrpc_version,
-      result: result,
-      id: request["id"]
-    }
+  defp send_single(%JError{} = error, conn, id, ctx),
+    do: send_json(conn, JError.to_response(error, id), ctx)
 
-    response =
-      case conn.assigns[:include_meta] do
-        :body -> ObservabilityPlug.enrich_response_body(response, ctx)
-        _ -> response
-      end
+  defp send_single(result, conn, id, ctx),
+    do: send_json(conn, %{jsonrpc: @jsonrpc_version, result: result, id: id}, ctx)
 
-    json(conn, response)
+  defp send_json(conn, body, ctx) do
+    case conn.assigns[:include_meta] do
+      :body -> json(conn, ObservabilityPlug.enrich_response_body(body, ctx))
+      _mode -> json(conn, body)
+    end
   end
 
   defp notification_request?(request) when is_map(request) do
@@ -303,12 +268,15 @@ defmodule LassoWeb.RPCController do
       end
 
     settlement = Helpers.http_outcome_context(conn, chain)
+    requested_profile = conn.path_params["profile"]
 
     {responses, discarded} =
       immediate
       |> Enum.concat(executed)
       |> Enum.sort_by(fn {item, _} -> item.index end)
-      |> Enum.map(fn {item, result} -> BatchResult.finish(item, result, settlement) end)
+      |> Enum.map(fn {item, result} ->
+        BatchResult.finish(item, result, settlement, requested_profile)
+      end)
       |> Enum.split_with(& &1.respond?)
 
     Enum.each(discarded, &release_response_capacity(&1.response, :notification))
@@ -457,15 +425,13 @@ defmodule LassoWeb.RPCController do
     {:ok, %Response.Success{id: request_id, jsonrpc: "2.0", raw_bytes: raw_bytes}, ctx}
   end
 
-  defp note_single({_, _, %{outcome: outcome}} = result, conn, _request, _chain) do
+  defp note_single({_, _, %{outcome: outcome}}, conn, _request, _chain) do
+    outcome = RequestOutcome.put_admitted_profile(outcome, conn.assigns[:profile_id])
+    RequestOutcome.publish(outcome)
     outcome
-    |> RequestOutcome.put_admitted_profile(conn.assigns[:profile_id])
-    |> RequestOutcome.publish()
-
-    result
   end
 
-  defp note_single({:error, error} = result, conn, request, chain) do
+  defp note_single({:error, error}, conn, request, chain) do
     if RequestOutcome.configured?() do
       error = JError.from(error)
       {ending, attempts} = BatchResult.local_terminal(error)
@@ -475,10 +441,10 @@ defmodule LassoWeb.RPCController do
         |> Helpers.http_outcome_context(chain)
         |> Map.merge(%{method: request_method(request), attempts: attempts})
 
-      RequestOutcome.publish(RequestOutcome.local(ending, error, facts))
+      outcome = RequestOutcome.local(ending, error, facts)
+      RequestOutcome.publish(outcome)
+      outcome
     end
-
-    result
   end
 
   defp request_method(%{"method" => method}) when is_binary(method), do: method
