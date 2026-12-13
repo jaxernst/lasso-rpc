@@ -2,11 +2,15 @@ defmodule Lasso.Diagnostics do
   @moduledoc "Operator-facing snapshots of local runtime health."
 
   alias Lasso.Config.ConfigStore
+  alias Lasso.Core.{ProjectionDispatcher, ProjectionLane}
   alias Lasso.Core.Support.CredentialHealth
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.StaleHedge
 
-  @doc "Reloads configured profiles and synchronously reconciles their runtime."
+  @doc """
+  Reloads configured profiles and synchronously reconciles their runtime. A reply of `:ok`
+  means the committed fleet already carries the reloaded configuration.
+  """
   @spec reload_profiles() :: :ok | {:error, term()}
   def reload_profiles, do: ConfigStore.reload()
 
@@ -32,6 +36,56 @@ defmodule Lasso.Diagnostics do
       {:error, reason} -> {:error, reason}
     end
   end
+
+  @doc """
+  Waits until no execution projection lane on this node holds queued work, such as attempt
+  diagnostics, learned provider feedback and client-served heads. Work enqueued while it waits
+  is waited for too. A lane leaves the queue by applying a fact or by dropping it on expiry, sink
+  failure or worker restart, so `:ok` means the queues are empty, not that every fact was
+  applied. Its reads share the `timeout_ms` budget. On timeout it returns each lane still holding
+  work with its item count, or `:unavailable` for a dispatcher or lane that did not answer.
+  """
+  @spec drain_projections(non_neg_integer()) :: :ok | {:error, {:timeout, map()}}
+  def drain_projections(timeout_ms \\ 5_000) do
+    await_projections(System.monotonic_time(:millisecond) + timeout_ms)
+  end
+
+  defp await_projections(deadline) do
+    retained = retained_projections(deadline)
+
+    cond do
+      retained == %{} ->
+        :ok
+
+      System.monotonic_time(:millisecond) >= deadline ->
+        {:error, {:timeout, retained}}
+
+      true ->
+        Process.sleep(10)
+        await_projections(deadline)
+    end
+  end
+
+  defp retained_projections(deadline) do
+    Lasso.ExecutionProjectionDispatcher
+    |> ProjectionDispatcher.lanes(remaining(deadline))
+    |> Enum.reduce(%{}, fn {class, lane}, retained ->
+      case lane_items(lane, deadline) do
+        0 -> retained
+        items -> Map.put(retained, class, items)
+      end
+    end)
+  catch
+    :exit, _reason -> %{dispatcher: :unavailable}
+  end
+
+  defp lane_items(lane, deadline) do
+    ProjectionLane.stats(lane, remaining(deadline)).retained_items
+  catch
+    :exit, _reason -> :unavailable
+  end
+
+  defp remaining(deadline), do: max(deadline - System.monotonic_time(:millisecond), 1)
 
   @doc "Returns active managed upstream credential failures across connected nodes."
   @spec credential_health() :: [map()]

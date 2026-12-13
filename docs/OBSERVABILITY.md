@@ -134,6 +134,33 @@ not put secrets in arbitrary freeform log messages or provider identifiers.
 The proxy does not emit a JSON `rpc.request.completed` log for every request,
 and there is no request-log sampling configuration.
 
+## Operator diagnostics
+
+`Lasso.Diagnostics` holds the node-local calls an operator or a test harness
+uses to act on, or read, a running engine. `reload_profiles/0` and
+`retire_tenant/1` change the runtime: a reload can start provider processes
+and open upstream connections. The other calls read or wait on existing state.
+
+- `reload_profiles/0` reloads the configured profiles and publishes them. An
+  `:ok` reply means the committed fleet already carries the new configuration,
+  so there is no separate publication to wait for. A host fleet source gets the
+  same acknowledgement from `Lasso.Fleet.Source.push/2`.
+- `drain_projections/1` waits, up to a timeout that defaults to five seconds,
+  until no execution projection lane on the node holds queued work: attempt
+  diagnostics, learned provider feedback and client-served heads. A lane empties
+  by applying a fact or by dropping it (on expiry, sink failure or worker
+  restart, as projection delivery is lossy), so `:ok` means the queues are
+  empty, not that every fact was applied. On timeout it returns
+  `{:error, {:timeout, lanes}}` with the item count each unfinished lane still
+  holds, or `:unavailable` for one that did not answer within the timeout.
+- `retire_tenant/1`, `credential_health/0`, `credential_health_stats/0`,
+  `hedges/2` and `provider_knowledge/3` are described with the features they
+  report on.
+
+`Lasso.Providers.list_providers(profile, chain)` lists the providers the
+committed fleet publishes for a profile's chain, each with its `instance_id`,
+health `status` and per-transport circuit states.
+
 ## Upstream credential health
 
 Three dispatched authentication failures from the same configured upstream

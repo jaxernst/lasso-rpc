@@ -36,15 +36,7 @@ defmodule Lasso.Test.Harness.SendPolicyTest do
                  "error"
                ]["code"] == -32601
 
-        Settle.await("refusal feedback applied", fn ->
-          case Lasso.Core.ProjectionDispatcher.stats(
-                 Lasso.ExecutionProjectionDispatcher,
-                 :learned_feedback
-               ) do
-            %{retained_items: 0} -> {:ok, :drained}
-            stats -> stats
-          end
-        end)
+        assert :ok = Lasso.Diagnostics.drain_projections()
       end
 
       Settle.await("backup refusal learned", fn ->

@@ -18,6 +18,7 @@ defmodule Lasso.Providers do
 
   @type provider_summary :: %{
           id: String.t(),
+          instance_id: String.t(),
           name: String.t(),
           status: atom(),
           availability: atom(),
@@ -175,6 +176,10 @@ defmodule Lasso.Providers do
     list_providers(@default_profile, chain_name)
   end
 
+  @doc """
+  Lists the providers the committed fleet publishes for a profile's chain, each with the
+  upstream instance it routes to and that instance's local health and circuit states.
+  """
   @spec list_providers(String.t(), chain_identifier()) ::
           {:ok, [provider_summary()]} | {:error, term()}
   def list_providers(profile, chain_identifier) do
@@ -201,6 +206,7 @@ defmodule Lasso.Providers do
 
           %{
             id: pp.provider_id,
+            instance_id: instance_id,
             name: pp[:name] || pp.provider_id,
             status: health.status,
             availability: InstanceState.status_to_availability(health.status),
