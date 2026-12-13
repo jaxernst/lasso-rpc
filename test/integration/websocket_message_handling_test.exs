@@ -95,30 +95,53 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
   test "subscription ingress refusal preserves an in-flight RPC and its shared socket", %{
     chain: chain
   } do
+    alias Lasso.Config.{ChainConfig, ConfigStore}
+
     alias Lasso.Core.Streaming.{
       Ingress,
       InstanceSubscriptionManager,
       InstanceSubscriptionRegistry
     }
 
-    endpoint = build_endpoint(chain, "ingress")
+    alias Lasso.Fleet.Source
+    alias Lasso.Providers.Catalog
 
-    {:ok, collector} =
-      TelemetrySync.attach_collector([:lasso, :websocket, :connected],
-        match: [provider_id: endpoint.id]
+    source = make_ref()
+    slug = "ingress-#{chain}"
+    on_exit(fn -> assert :ok = ConfigStore.reload() end)
+
+    provider =
+      struct!(ChainConfig.Provider,
+        id: "ingress",
+        name: "ingress",
+        url: "http://test.local/rpc",
+        ws_url: "ws://test.local/ws",
+        priority: 1,
+        background_observations: false,
+        subscribe_new_heads: false
       )
 
-    instance = resolve_instance_id(endpoint)
+    document = %{
+      profile_id: slug,
+      slug: slug,
+      scope: :system,
+      name: slug,
+      chains: %{
+        Integer.to_string(chain) => %ChainConfig{
+          chain_id: chain,
+          name: Integer.to_string(chain),
+          providers: [provider],
+          monitoring: %ChainConfig.Monitoring{},
+          websocket: %ChainConfig.Websocket{}
+        }
+      }
+    }
 
-    manager =
-      start_supervised!(
-        {InstanceSubscriptionManager,
-         {instance, %{chain_id: chain, instances: [instance], new_heads_timeout_ms: 42_000}}}
-      )
-
-    {connection, endpoint} = start_connection_with_cb(endpoint)
-    on_exit(fn -> cleanup_connection(endpoint) end)
-    {:ok, _, _} = TelemetrySync.await_event(collector, timeout: 2_000)
+    assert :ok = Source.push({source, 1, [document]})
+    instance = Catalog.lookup_instance_id(slug, chain, "ingress")
+    socket_id = Catalog.ws_socket_id(instance)
+    manager = GenServer.whereis(InstanceSubscriptionManager.via_socket(socket_id))
+    connection = GenServer.whereis(Connection.via_socket(socket_id))
 
     Lasso.Test.Eventually.assert_eventually(fn ->
       match?(
@@ -141,11 +164,11 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
 
     rpc =
       Task.async(fn ->
-        Connection.request(instance, instance, "eth_blockNumber", [], 5_000, "held-rpc")
+        Connection.request(socket_id, instance, "eth_blockNumber", [], 5_000, "held-rpc")
       end)
 
     Lasso.Test.Eventually.assert_eventually(fn ->
-      socket_status(instance).pending_requests == 1
+      socket_status(socket_id).pending_requests == 1
     end)
 
     :ok = :sys.suspend(manager)
@@ -159,7 +182,7 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
       })
 
       :sys.get_state(socket)
-      socket_status(instance)
+      socket_status(socket_id)
     end
 
     assert Ingress.stats().messages == before + 128
@@ -174,13 +197,15 @@ defmodule Lasso.Integration.WebSocketMessageHandlingTest do
     assert {:ok, "0x64"} = Lasso.RPC.Response.Success.decode_result(response)
     assert :sys.get_state(connection).connection == socket
     assert :sys.get_state(connection).connection_id == generation
-    assert socket_status(instance).connected
+    assert socket_status(socket_id).connected
     TestSupport.MockWSClient.set_response_delay(socket, 0)
     :sys.get_state(socket)
     :ok = :sys.resume(manager)
 
     assert_receive {:instance_subscription_invalidated, ^instance, {:newHeads}, :ingress_refused},
                    2_000
+
+    assert :ok = Source.push({source, 2, []})
   end
 
   describe "request correlation" do
