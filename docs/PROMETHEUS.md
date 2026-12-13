@@ -150,6 +150,19 @@ Lasso is containing an upstream failure. Inspect bounded failure categories and
 recovery delay; do not repeatedly reset the circuit or restart healthy nodes.
 A still-open circuit is reduced redundancy even when client service is healthy.
 
+### One upstream falls behind the head
+
+`lasso_provider_head_lag_blocks` reports how many blocks behind each provider is, per
+transport, as routing assesses it. `lasso_provider_head_observed` is 0 while routing
+has no head evidence for a provider. A provider whose lag stays above its peers is
+falling behind. Routing prefers fresh alternatives, so client success can stay
+healthy and the lagging provider can receive little or no traffic while it lags.
+That is containment, not recovery: recovery is its lag returning to its peers'.
+
+```promql
+max by (profile, chain, provider) (lasso_provider_head_lag_blocks)
+```
+
 ### Latency climbs under load
 
 Inspect sampled final p95/p99, non-success attempt diagnostics, failovers,
