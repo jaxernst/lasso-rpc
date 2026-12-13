@@ -10,7 +10,7 @@ import os from "node:os";
 import net from "node:net";
 import { promisify } from "node:util";
 import { fileURLToPath } from "node:url";
-import { headAt, mulberry32, answerBlock } from "./mock.mjs";
+import { headAt, mulberry32, chainLogs, answerBlock } from "./mock.mjs";
 import { signedTransfer, txHash } from "./tx.mjs";
 import { loadSpec, traceSha, readParams } from "./workload.mjs";
 
@@ -204,21 +204,24 @@ function buildRequest(seq, method, nonce) {
     default: return { id, method, params: [] };
   }
 }
-// The mock chain has exactly one log at every tenth block. A result must hold one log for each
-// such block in the range, from the requested address, and nothing else.
+// A result must hold exactly the logs the mock chain holds for the request, each once: the same
+// block and log index, and the same address, topics, data, hashes, transaction index and removed
+// flag, compared without regard to hex case. Fields beyond these are ignored.
+const LOG_FIELDS = ["address", "topics", "data", "blockNumber", "blockHash", "transactionHash", "transactionIndex", "logIndex", "removed"];
+const logSlot = (log) => `${log?.blockNumber}:${log?.logIndex}`.toLowerCase();
+const logContents = (log) => JSON.stringify(LOG_FIELDS.map((k) => log?.[k] ?? null)).toLowerCase();
 function checkLogs(result, req) {
   if (!Array.isArray(result)) return "logs_not_array";
-  const { from, to } = req.expectLogs;
-  const address = req.params[0].address.toLowerCase();
+  const want = new Map(chainLogs(req.params[0].address, req.expectLogs.from, req.expectLogs.to).map((log) => [logSlot(log), logContents(log)]));
   const seen = new Set();
   for (const log of result) {
-    const n = typeof log?.blockNumber === "string" ? Number(BigInt(log.blockNumber)) : NaN;
-    if (!(n >= from && n <= to) || n % 10 !== 0) return "logs_wrong_block";
-    if (String(log.address).toLowerCase() !== address) return "logs_wrong_address";
-    if (seen.has(n)) return "logs_duplicate";
-    seen.add(n);
+    const slot = logSlot(log);
+    if (!want.has(slot)) return "logs_wrong_block";
+    if (seen.has(slot)) return "logs_duplicate";
+    if (logContents(log) !== want.get(slot)) return "logs_wrong_content";
+    seen.add(slot);
   }
-  return seen.size === Math.floor(to / 10) - Math.floor((from - 1) / 10) ? null : "logs_missing";
+  return seen.size === want.size ? null : "logs_missing";
 }
 function getLogs(seq, from, to) {
   return { id: seq + 1, method: "eth_getLogs", params: [{ address: "0x10" + pad(seq, 10).padStart(38, "0"), fromBlock: hex(from), toBlock: hex(to) }], expectLogs: { from, to } };
