@@ -233,8 +233,11 @@ defmodule Lasso.Harness.WebSocketAdmissionTest do
     Application.put_env(:lasso, :admission, Adapter)
 
     Application.put_env(:lasso, :admission_fixture, fn
-      {:connect, %{params: %{"case" => kase}}} -> {:ok, route, kase}
-      {:message, _methods, 1, kase} -> {:ok, route, kase}
+      {:connect, %{params: %{"case" => kase}}} ->
+        {:ok, route, kase}
+
+      {:message, _methods, 1, kase} ->
+        {:ok, route, kase}
 
       {:delivery, _subscription, "delivery"} ->
         {:close, "Profile replaced; reconnect", code: 1012, frame: notice}
