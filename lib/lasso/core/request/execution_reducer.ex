@@ -254,6 +254,7 @@ defmodule Lasso.RPC.ExecutionReducer do
               :pool_unavailable,
               :not_connected,
               :invalid_frame,
+              :dial_refused,
               :local
             ],
        do: event

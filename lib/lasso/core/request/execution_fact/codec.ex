@@ -491,6 +491,7 @@ defmodule Lasso.RPC.ExecutionFact.Codec do
           :pool_unavailable,
           :not_connected,
           :invalid_frame,
+          :dial_refused,
           :local
         ],
         response_kind: [:success, :application_error],

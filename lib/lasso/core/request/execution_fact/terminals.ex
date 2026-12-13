@@ -84,6 +84,7 @@ defmodule Lasso.RPC.AttemptTerminal.PredispatchFailure do
     :pool_unavailable,
     :not_connected,
     :invalid_frame,
+    :dial_refused,
     :local
   ]
   @enforce_keys [:identity, :reason, :elapsed_us]

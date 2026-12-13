@@ -232,7 +232,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end)
 
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @signed_send, 2_000))
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @signed_send, 10_000))
     [restarting, allowed] = fleets = Enum.map(["restarting", "allowed"], &start_fleet/1)
 
     tenant =
@@ -247,13 +247,18 @@ defmodule Lasso.Harness.PinnedOriginTest do
       # With background observations off, only this send dials the refused upstream, so the
       # tracker restarts after the send took its tracker token and before its outcome. Reported
       # as a possible send, the refusal would end the request indeterminate.
+      {:ok, token} = DispatchTracker.ready_token()
       :atomics.put(armed, 1, 1)
 
       assert %{status: 200, body: body} =
-               Rpc.call(Tenant.credentials(tenant), @signed_send, [@signed])
+               Rpc.call(Tenant.credentials(tenant), @signed_send, [@signed],
+                 receive_timeout: 15_000
+               )
 
       assert body["result"] == signed_hash(), inspect(body)
       assert :atomics.get(armed, 1) == 0
+      assert {:ok, restarted} = DispatchTracker.ready_token()
+      assert restarted != token
       assert Fleet.drain(restarting) == []
     after
       Application.put_env(:lasso, :method_timeouts, timeouts)
@@ -336,6 +341,23 @@ defmodule Lasso.Harness.PinnedOriginTest do
     assert length(peers()) == 4
   end
 
+  test "a literal send whose deadline ends while the resolver holds its answer is refused" do
+    answer_with(fn "127.0.0.1" ->
+      Process.sleep(5_000)
+      {:ok, [{127, 0, 0, 1}]}
+    end)
+
+    url = "http://127.0.0.1:#{start_upstream()}"
+
+    assert Client.request(%{url: url}, "eth_blockNumber", [], timeout: 200) ==
+             {:error, {:local_capacity_rejection, :dial_refused}}
+
+    assert bounded(url, timeout: 200) == {:error, :dial_refused}
+    assert_received {:resolved, "127.0.0.1"}
+    assert_received {:resolved, "127.0.0.1"}
+    refute_received {:peer, _}
+  end
+
   test "refused identity probes leave provider health and readiness alone" do
     answer_with(fn
       "refused" <> _ -> {:error, :origin_not_permitted}
@@ -372,42 +394,49 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
-  test "refused head polls leave provider health and readiness alone" do
+  @tag :tmp_dir
+  test "refused head polls leave provider health alone and failed TLS handshakes do not",
+       %{tmp_dir: tmp_dir} do
     answer_with(fn
       "refused" <> _ -> {:error, :origin_not_permitted}
       _hostname -> {:ok, [{127, 0, 0, 1}]}
     end)
 
     [refused, allowed] = fleets = Enum.map(["poll-refused", "poll-allowed"], &start_fleet/1)
-    monitoring = %{"http_heads_interval_ms" => 1_000, "chain_identity_interval_ms" => 600_000}
+
+    # Lasso's pool does not trust the test CA and the certificate names another host, so every
+    # handshake fails.
+    tls = %{
+      name: "poll-tls-#{Unique.integer()}",
+      url: "https://tls-other.invalid:#{start_tls_upstream("tls.invalid", tmp_dir)}"
+    }
+
+    # Identity probes are off, so only head polls reach these upstreams.
+    monitoring = %{"http_heads_interval_ms" => 1_000, "chain_identity_interval_ms" => 0}
     terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
+    routes = [hostname(refused, "refused.invalid"), tls, hostname(allowed, "allowed.invalid")]
 
     tenant =
-      Tenant.open!([hostname(refused, "refused.invalid"), hostname(allowed, "allowed.invalid")],
+      Tenant.open!(routes,
         chain: %{"monitoring" => monitoring},
-        providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+        providers: Map.new(routes, &{&1.name, %{"background_observations" => true}})
       )
 
     try do
-      # A head poll starts only once the previous poll's result is applied, so when the third
-      # ends, two have been applied. Counted as failures, two would mark the upstream degraded.
-      # A poll that sent nothing names no provider, so the refused upstream's polls are the
-      # ones that do not name the allowed one.
-      for _ <- 1..3 do
-        Settle.event(
-          terminals,
-          &(&1.profile == tenant.profile and &1.method == "eth_blockNumber" and
-              &1.request_origin == :system and &1.provider_id != allowed.name),
-          10_000
-        )
-      end
+      # A head poll starts only once the previous poll's result is applied, so when an
+      # upstream's third poll ends, two have been applied. Counted as failures, two mark it
+      # degraded.
+      await_head_polls(terminals, tenant, [refused, tls], 3)
+      for _ <- 1..3, do: assert_received({:resolved, "refused.invalid"})
 
       {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, 31_337)
-      provider = Enum.find(providers, &(&1.id == refused.name))
 
-      assert provider.http_availability == :up
-      assert provider.http_cb_state == :closed
+      [refused_now, tls_now] =
+        for %{name: name} <- [refused, tls], do: Enum.find(providers, &(&1.id == name))
+
+      assert {refused_now.http_availability, refused_now.http_cb_state} == {:up, :closed}
       assert Fleet.drain(refused) == []
+      assert tls_now.http_availability in [:limited, :down]
     after
       Settle.unlisten(terminals)
       Tenant.close!(tenant)
@@ -529,6 +558,44 @@ defmodule Lasso.Harness.PinnedOriginTest do
       resolver.(host)
     end)
   end
+
+  # Waits until each provider's head polls, named by their request ID, have ended `count` times.
+  defp await_head_polls(terminals, tenant, providers, count) do
+    pending =
+      Map.new(providers, fn provider ->
+        instance =
+          Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, provider.name)
+
+        {"block-sync:#{instance}:", count}
+      end)
+
+    await_polls(terminals, pending)
+  end
+
+  defp await_polls(_terminals, pending) when map_size(pending) == 0, do: :ok
+
+  defp await_polls(terminals, pending) do
+    {_, _, %{request_id: id}} =
+      Settle.event(
+        terminals,
+        &(&1.request_origin == :system and poll_of(pending, &1.request_id)),
+        10_000
+      )
+
+    prefix = poll_of(pending, id)
+
+    pending =
+      if pending[prefix] == 1,
+        do: Map.delete(pending, prefix),
+        else: Map.update!(pending, prefix, &(&1 - 1))
+
+    await_polls(terminals, pending)
+  end
+
+  defp poll_of(pending, id) when is_binary(id),
+    do: Enum.find(Map.keys(pending), &String.starts_with?(id, &1))
+
+  defp poll_of(_pending, _id), do: nil
 
   defp restart_dispatch_tracker do
     tracker = Process.whereis(DispatchTracker)

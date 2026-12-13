@@ -12,7 +12,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   Each successful poll writes `http_status: :healthy` to `{:health_block_sync, instance_id}`
   in ETS and signals circuit breaker recovery. Failed polls write `http_status` as
-  `:degraded` (2+) or `:unhealthy` (5+). A poll refused locally before anything was sent
+  `:degraded` (2+) or `:unhealthy` (5+). A poll whose dial the origin resolver refused
   writes nothing and counts as no failure. This key is exclusively owned by HttpStrategy;
   ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
@@ -529,9 +529,9 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
         {:ok, response, _ctx} ->
           decode_poll_response(response)
 
-        # A poll refused locally before anything was sent says nothing about the upstream.
+        # A poll whose dial the resolver refused sent nothing and says nothing about the upstream.
         {:error, reason,
-         %{terminal_attempt_fact: %{__struct__: PredispatchFailure, reason: :local}}} ->
+         %{terminal_attempt_fact: %{__struct__: PredispatchFailure, reason: :dial_refused}}} ->
           consume_poll_error(reason)
           {:error, :local_refusal}
 

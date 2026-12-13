@@ -78,6 +78,7 @@
              {ok,#{id => -12,reason => invalid_json,kind => invalid_response,
                    event_us => 5,io_duration_us => 3}}}.
 {predispatch_reason,[connect_failure],{ok,connect_failure}}.
+{predispatch_reason,[dial_refused],{ok,dial_refused}}.
 {predispatch_reason,[encode_error],{ok,encode}}.
 {predispatch_reason,[local],{ok,local}}.
 {predispatch_reason,[stale_connection],{ok,not_connected}}.

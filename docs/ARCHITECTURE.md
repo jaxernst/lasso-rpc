@@ -980,7 +980,8 @@ upstream or an error closes it. Lasso keeps no answer between calls.
 OTP connects to an IP-literal origin, such as `http://192.0.2.1`, without asking
 the resolver, so Lasso asks it before every send to one, within that send's
 deadline, even when a pooled connection is idle. The literal is dialed only when
-the current answer contains its address; otherwise that send is refused as below.
+the current answer contains its address; otherwise that send is refused as below,
+as is a send whose deadline ends before the resolver answers.
 
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
 the configured provider and never carry the dialed address. Finch's
@@ -994,7 +995,7 @@ candidate and no circuit records a failure. A send that finds an idle pooled
 connection uses it, so a refusal takes effect for a hostname as its connections
 are replaced, and for a literal origin on its next send. Identity probes and
 head polls count a refusal as local, so it leaves provider health and readiness
-unchanged. A WebSocket connection treats the same result as
+unchanged; a failed connect or TLS handshake still counts against the upstream. A WebSocket connection treats the same result as
 a failed connection and follows its reconnect handling.
 
 ### Shared provider capacity

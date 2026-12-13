@@ -61,7 +61,7 @@ defmodule Lasso.RPC.ExecutionFact.WireTest do
        ~w(deadline candidate_budget_exhausted dispatch_budget_exhausted duplicate_dispatch circuit_open admission_unavailable local_capacity policy unsupported_transport invalid_request caller_abandoned),
        &AdmissionTerminal.new(Keyword.put(admission_attrs(), :reason, &1))},
       {["reason"],
-       ~w(encode request_build connect_failure pool_unavailable not_connected invalid_frame local),
+       ~w(encode request_build connect_failure pool_unavailable not_connected invalid_frame dial_refused local),
        &AttemptTerminal.PredispatchFailure.new(a(), &1, 2)},
       {["kind"], ~w(success application_error),
        fn
