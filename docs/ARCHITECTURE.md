@@ -960,14 +960,15 @@ calls it, whatever the send (routed requests, block polls, identity probes,
 config connectivity checks and discovery), and so does every upstream WebSocket
 connection. It runs while a send waits for its connection, so it must only read
 local state. Set it before Lasso starts: HTTP pools take it up at boot. It
-requires OTP's default `inet` socket backend. Unset,
+requires OTP's default `inet` socket backend, and Lasso refuses to start with a
+resolver set under the `socket` backend. Unset,
 addresses resolve as usual. A host that replaces `:http_client` dials whatever
 Lasso sends through that client. Identity probes, connectivity checks and
 discovery's limit probes always use the built-in client, so they call the
 function either way.
 
-HTTP resolves per connection, not per request. The function receives the
-hostname as written in the URL, and the connection tries the answer's addresses
+For a hostname, HTTP resolves per connection, not per request. The function
+receives the hostname as written in the URL, and the connection tries the answer's addresses
 in order. The hostname stays the pool key, the upstream admission key, the
 `Host` header, TLS SNI and certificate name, so hostnames sharing an address
 share none of these. A resolver's decision applies when a connection opens;
@@ -977,22 +978,23 @@ closing its connections, after 60 seconds without a checkout; otherwise the
 upstream or an error closes it. Lasso keeps no answer between calls.
 
 OTP connects to an IP-literal origin, such as `http://192.0.2.1`, without asking
-the resolver, so Lasso asks it before the send instead: once when the provider's
-HTTP channel opens, and on each send made without a channel, such as identity
-probes and discovery. The literal is dialed only when the answer contains its
-address; otherwise every send to it is refused as below.
+the resolver, so Lasso asks it before every send to one, within that send's
+deadline, even when a pooled connection is idle. The literal is dialed only when
+the current answer contains its address; otherwise that send is refused as below.
 
 Lasso's Prometheus labels, attempt evidence, `lasso_meta` and dashboard identify
 the configured provider and never carry the dialed address. Finch's
 `[:finch, :request, :start]` and `[:finch, :connect, :start]` telemetry report
-the hostname, not the address.
+the configured host: the hostname, or a literal origin's own address. No
+separately resolved address appears.
 
 On HTTP, an error, an invalid answer or a raised exception fails the new
 connection with `:dial_refused`, before anything is sent: routing tries the next
 candidate and no circuit records a failure. A send that finds an idle pooled
-connection uses it, so a refusal takes effect for an origin as its connections
-are replaced. Identity probes count a refusal as local, so it leaves provider
-health and readiness unchanged. A WebSocket connection treats the same result as
+connection uses it, so a refusal takes effect for a hostname as its connections
+are replaced, and for a literal origin on its next send. Identity probes and
+head polls count a refusal as local, so it leaves provider health and readiness
+unchanged. A WebSocket connection treats the same result as
 a failed connection and follows its reconnect handling.
 
 ### Shared provider capacity

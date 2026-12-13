@@ -25,10 +25,9 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     timeout_ms = Keyword.get(opts, :timeout, Keyword.get(opts, :receive_timeout, 30_000))
     deadline_us = Keyword.get(opts, :deadline_us) || deadline_from_timeout(timeout_ms)
     finch_name = Keyword.get(opts, :finch_name, Lasso.Finch)
-    request = %{request | headers: put_identity_encoding(request.headers)}
+    request = mark_literal(%{request | headers: put_identity_encoding(request.headers)})
 
-    with :ok <- permit_dial(request.host),
-         {:ok, request_options} <- request_options(deadline_us, nil, opts),
+    with {:ok, request_options} <- request_options(deadline_us, nil, opts),
          {:ok, lease} <- acquire_admission(request, nil, opts) do
       try do
         case UpstreamAdmission.admit_budget(Keyword.get(opts, :request_budget), :http) do
@@ -56,12 +55,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   @spec prepare_provider(map()) :: map()
   def prepare_provider(%{url: url} = provider) do
     {url, _auth} = ProviderHeaders.split_url(url)
-    template = Finch.build(:post, url, bounded_headers(provider), nil)
-
-    case permit_dial(template.host) do
-      :ok -> Map.put(provider, :lasso_finch_template, template)
-      {:error, :dial_refused} -> Map.put(provider, :lasso_finch_template, :dial_refused)
-    end
+    template = :post |> Finch.build(url, bounded_headers(provider), nil) |> mark_literal()
+    Map.put(provider, :lasso_finch_template, template)
   rescue
     _error -> provider
   end
@@ -128,9 +123,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     {:ok, request}
   end
 
-  defp build_request(%{lasso_finch_template: :dial_refused}, _url, _json, context),
-    do: refuse_dial(context)
-
   defp build_request(provider, url, json, context) do
     {url, _auth} = ProviderHeaders.split_url(url)
 
@@ -138,25 +130,21 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
       :post
       |> Finch.build(url, bounded_headers(provider), json)
       |> Finch.Request.put_private(:lasso_attempt, context)
+      |> mark_literal()
 
-    case permit_dial(request.host) do
-      :ok -> {:ok, request}
-      {:error, :dial_refused} -> refuse_dial(context)
-    end
+    {:ok, request}
   rescue
     error ->
       AttemptProtocol.predispatch_failure(context, :request_build_error)
       {:error, {:request_build_error, Exception.message(error)}}
   end
 
-  # A prepared provider is checked once; other sends are checked as they are built.
-  defp permit_dial(host) do
-    if Dial.literal_refused?(host), do: {:error, :dial_refused}, else: :ok
-  end
-
-  defp refuse_dial(context) do
-    AttemptProtocol.predispatch_failure(context, :local)
-    {:error, {:local_capacity_rejection, :dial_refused}}
+  # OTP dials an IP-literal host without the dial module, so with a resolver set its send
+  # task asks the resolver first, on every send.
+  defp mark_literal(%Finch.Request{host: host} = request) do
+    if Dial.literal?(host),
+      do: Finch.Request.put_private(request, :lasso_dial_literal, true),
+      else: request
   end
 
   defp tracker_token(nil), do: {:ok, nil}
@@ -438,7 +426,13 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           outcome =
             try do
               {:returned,
-               Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)}
+               case request do
+                 %Finch.Request{private: %{lasso_dial_literal: true}} ->
+                   stream_literal(request, finch_name, initial, stream_fun, finch_options)
+
+                 _private ->
+                   Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)
+               end}
             rescue
               error -> {:raised, error, __STACKTRACE__}
             catch
@@ -468,6 +462,13 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
         _ = Task.shutdown(task, :brutal_kill)
         DispatchTracker.merge_attempt(context, AttemptProtocol.dispatch_state(context))
         {:error, Finch.TransportError.exception(reason: :timeout), initial}
+    end
+  end
+
+  defp stream_literal(request, finch_name, initial, stream_fun, finch_options) do
+    case Dial.permit_literal(request.host) do
+      :ok -> Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)
+      {:error, :dial_refused} -> {:error, %Finch.TransportError{reason: :dial_refused}, initial}
     end
   end
 
@@ -599,6 +600,19 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
        ) do
     report(context, Reply.limit_report(io_duration_us))
     {:error, {:response_limit, reason}}
+  end
+
+  # A refused dial opened no connection, whatever the dispatch tracker reports.
+  defp handle_request_outcome(
+         {{:returned, {:error, %Finch.TransportError{reason: :dial_refused} = error}}, _state,
+          _healthy?},
+         context,
+         _lease,
+         _io_duration_us,
+         _method_class
+       ) do
+    AttemptProtocol.predispatch_failure(context, :local)
+    normalize_finch_error(error)
   end
 
   defp handle_request_outcome(

@@ -1,6 +1,6 @@
 # core-dial-address-1
 
-- `core-dial-address-1` With `:lasso, :custom_origin_resolver` set when Lasso starts, every new upstream HTTP connection dials an address it returns, whatever the send: routed requests, identity probes, config connectivity checks and discovery. The hostname stays the `Host` header, the TLS SNI and certificate name, the pool key and the admission key, and shares no pool with another hostname. A send that reuses a pooled connection calls nothing, and that connection keeps the address it was dialed with. An IP-literal origin is dialed only when the resolver's answer contains its address. A refused or failed resolution fails the connection before anything is sent, routing tries the next candidate, no circuit records a failure and a refused identity probe leaves provider health unchanged. Lasso's evidence, `lasso_meta`, metric labels and Finch telemetry never carry the dialed address.
+- `core-dial-address-1` With `:lasso, :custom_origin_resolver` set when Lasso starts, every new upstream HTTP connection dials an address it returns, whatever the send: routed requests, identity probes, config connectivity checks and discovery. The hostname stays the `Host` header, the TLS SNI and certificate name, the pool key and the admission key, and shares no pool with another hostname. A send that reuses a pooled connection calls nothing, and that connection keeps the address it was dialed with. An IP-literal origin is checked on every send and dialed only when the resolver's current answer contains its address. A refused or failed resolution fails the connection before anything is sent, routing tries the next candidate even if the dispatch tracker restarts during the refusal, no circuit records a failure, and refused identity probes and head polls leave provider health unchanged. Lasso's evidence, `lasso_meta` and metric labels never carry the dialed address, and Finch telemetry carries only the configured host.
 
 [Area and shared preconditions](README.md).
 
@@ -12,7 +12,9 @@ Run Lasso with a resolver that returns a loopback address for chosen `.invalid` 
 
 - Read through a profile whose first two upstreams are refused and whose third is allowed. Every read is served by the third after one send, and the refused fixtures receive nothing.
 - Read through a profile whose first upstream is an IPv4 literal the resolver answers with another address, then send to it and to an IPv6 literal the resolver refuses. Reads are served by the allowed upstream, the other sends are refused, and neither literal fixture receives anything.
-- Probe a refused upstream for several probe intervals. Its HTTP availability and circuit are unchanged.
+- Send to an IP literal while its answer flips between refused and allowed. Each send follows the answer current when it is made.
+- Probe a refused upstream for several probe intervals, then poll its head several times at a short interval. Its fixture receives nothing, and its HTTP availability and circuit are unchanged.
+- Send a raw transaction through a refused upstream whose resolver restarts the dispatch tracker before refusing. The next upstream serves it.
 - Send twice to one hostname. The resolver is called once and both requests arrive from one address.
 - Hold a request on that connection, change the answer and send again. The new request arrives at the new address. Then refuse the hostname: sends still succeed on the pooled connections.
 - Answer with two live addresses, in each order. The first address in the answer takes the connection.

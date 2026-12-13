@@ -226,11 +226,21 @@ defmodule Lasso.Supervisor do
     ]
   end
 
-  # With a resolver, every new upstream connection dials an address it returns.
+  # With a resolver, every new upstream connection dials an address it returns. Only OTP's
+  # `inet` backend accepts a `tcp_module`.
   defp dial_options do
-    case Application.get_env(:lasso, :custom_origin_resolver) do
-      nil -> []
-      _resolver -> [tcp_module: Lasso.Core.Transport.HTTP.Dial]
+    cond do
+      is_nil(Application.get_env(:lasso, :custom_origin_resolver)) ->
+        []
+
+      :inet.inet_backend() == :inet ->
+        [tcp_module: Lasso.Core.Transport.HTTP.Dial]
+
+      true ->
+        raise ArgumentError,
+              ":lasso, :custom_origin_resolver requires the kernel's inet_backend to be inet, " <>
+                "but it is #{:inet.inet_backend()}. Remove the inet_backend setting from the " <>
+                "VM arguments, or unset the resolver."
     end
   end
 

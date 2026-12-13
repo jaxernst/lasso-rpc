@@ -7,6 +7,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Config.{ChainConfig, ConfigValidator}
+  alias Lasso.Core.Transport.HTTP.DispatchTracker
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.PreparedRequest
   alias Lasso.RPC.Transport.HTTP.Client
@@ -15,6 +16,9 @@ defmodule Lasso.Harness.PinnedOriginTest do
   @moduletag :harness
   @moduletag feature: ["core-dial-address-1"]
   @moduletag timeout: 60_000
+
+  @send "eth_sendRawTransaction"
+  @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
 
   defmodule Upstream do
     import Plug.Conn
@@ -211,6 +215,47 @@ defmodule Lasso.Harness.PinnedOriginTest do
     refute_received {:peer, _}
   end
 
+  test "a refused dial reaches the next upstream even if the dispatch tracker restarts" do
+    armed = :atomics.new(1, [])
+    :atomics.put(armed, 1, 1)
+
+    answer_with(fn
+      "restarting" <> _ ->
+        if :atomics.exchange(armed, 1, 0) == 1, do: restart_dispatch_tracker()
+        {:error, :origin_not_permitted}
+
+      _hostname ->
+        {:ok, [{127, 0, 0, 1}]}
+    end)
+
+    timeouts = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @send, 2_000))
+    [restarting, allowed] = fleets = Enum.map(["restarting", "allowed"], &start_fleet/1)
+
+    tenant =
+      Tenant.open!([
+        hostname(restarting, "restarting.invalid"),
+        hostname(allowed, "allowed.invalid")
+      ])
+
+    try do
+      Fleet.script(allowed, @send, [], {:answer, raw_hash()})
+      Fleet.script(allowed, "eth_getTransactionByHash", [], {:answer, nil})
+
+      # An unsent transaction may go to the next upstream; one that may have been sent may not.
+      assert %{status: 200, body: %{"result" => result}} =
+               Rpc.call(Tenant.credentials(tenant), @send, [@raw])
+
+      assert result == raw_hash()
+      assert :atomics.get(armed, 1) == 0
+      assert Fleet.drain(restarting) == []
+    after
+      Application.put_env(:lasso, :method_timeouts, timeouts)
+      Tenant.close!(tenant)
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
   test "an IP-literal origin is dialed only when the resolver's answer contains it" do
     {v4, v6} = {{127, 0, 0, 1}, {0, 0, 0, 0, 0, 0, 0, 1}}
 
@@ -254,6 +299,37 @@ defmodule Lasso.Harness.PinnedOriginTest do
     refute_received {:peer, _}
   end
 
+  test "an IP-literal origin is checked against the resolver's current answer on every send" do
+    allowed = :atomics.new(1, [])
+
+    answer_with(fn "127.0.0.1" ->
+      if :atomics.get(allowed, 1) == 1,
+        do: {:ok, [{127, 0, 0, 1}]},
+        else: {:error, :origin_not_permitted}
+    end)
+
+    url = "http://127.0.0.1:#{start_upstream()}"
+    provider = Client.prepare_provider(%{url: url})
+    refusal = {:error, {:local_capacity_rejection, :dial_refused}}
+
+    # After an allowed send the pool holds an idle connection, which a refusal must not reuse.
+    for answer <- [:refused, :allowed, :refused, :allowed, :refused] do
+      :atomics.put(allowed, 1, if(answer == :allowed, do: 1, else: 0))
+
+      case answer do
+        :allowed ->
+          assert {:ok, _response} = Client.request(provider, "eth_blockNumber", [])
+          assert {:ok, %Finch.Response{status: 200}} = bounded(url)
+
+        :refused ->
+          assert Client.request(provider, "eth_blockNumber", []) == refusal
+          assert bounded(url) == {:error, :dial_refused}
+      end
+    end
+
+    assert length(peers()) == 4
+  end
+
   test "refused identity probes leave provider health and readiness alone" do
     answer_with(fn
       "refused" <> _ -> {:error, :origin_not_permitted}
@@ -281,6 +357,40 @@ defmodule Lasso.Harness.PinnedOriginTest do
       provider = Enum.find(providers, &(&1.id == refused.name))
 
       # Readiness counts an HTTP route with a closed circuit whose availability is up or limited.
+      assert provider.http_availability in [:up, :limited]
+      assert provider.http_cb_state == :closed
+      assert Fleet.drain(refused) == []
+    after
+      Tenant.close!(tenant)
+      Enum.each(fleets, &Fleet.stop/1)
+    end
+  end
+
+  test "refused head polls leave provider health and readiness alone" do
+    answer_with(fn
+      "refused" <> _ -> {:error, :origin_not_permitted}
+      _hostname -> {:ok, [{127, 0, 0, 1}]}
+    end)
+
+    [refused, allowed] = fleets = Enum.map(["poll-refused", "poll-allowed"], &start_fleet/1)
+
+    # Head polls run every second and identity probes almost never, so nearly every resolver
+    # call for the refused host is a head poll.
+    monitoring = %{"http_heads_interval_ms" => 1_000, "chain_identity_interval_ms" => 600_000}
+
+    tenant =
+      Tenant.open!([hostname(refused, "refused.invalid"), hostname(allowed, "allowed.invalid")],
+        chain: %{"monitoring" => monitoring},
+        providers: Map.new(fleets, &{&1.name, %{"background_observations" => true}})
+      )
+
+    try do
+      # Counted as failures, five polls would mark the upstream down.
+      for _ <- 1..8, do: assert_receive({:resolved, "refused.invalid"}, 10_000)
+
+      {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, 31_337)
+      provider = Enum.find(providers, &(&1.id == refused.name))
+
       assert provider.http_availability in [:up, :limited]
       assert provider.http_cb_state == :closed
       assert Fleet.drain(refused) == []
@@ -402,6 +512,27 @@ defmodule Lasso.Harness.PinnedOriginTest do
       send(observer, {:resolved, host})
       resolver.(host)
     end)
+  end
+
+  defp restart_dispatch_tracker do
+    tracker = Process.whereis(DispatchTracker)
+    Process.exit(tracker, :kill)
+
+    wait_until(
+      &(Process.whereis(DispatchTracker) not in [nil, tracker] and DispatchTracker.ready?())
+    )
+  end
+
+  defp wait_until(ready?) do
+    unless ready?.() do
+      Process.sleep(5)
+      wait_until(ready?)
+    end
+  end
+
+  defp raw_hash do
+    "0x" <> raw = @raw
+    "0x" <> Base.encode16(ExKeccak.hash_256(Base.decode16!(raw, case: :mixed)), case: :lower)
   end
 
   defp peers do

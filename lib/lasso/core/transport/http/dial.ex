@@ -8,8 +8,9 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
   certificate name and pool key. A refused or failed resolution fails the connect with
   `:dial_refused` before anything is sent.
 
-  OTP dials an IP-literal host without this module, so `literal_refused?/1` checks it before
-  a send: the literal is dialed only when the resolver's answer contains its address.
+  OTP dials an IP-literal host without this module, so the adapter's send task calls
+  `permit_literal/1` before every send to one: the literal is dialed only when the
+  resolver's current answer contains its address.
   """
 
   alias Lasso.Core.Transport.OriginResolver
@@ -27,17 +28,20 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
   end
 
   @doc false
-  @spec literal_refused?(String.t()) :: boolean()
-  def literal_refused?(host) when is_binary(host) do
-    with resolver when resolver != nil <-
-           Application.get_env(:lasso, :custom_origin_resolver),
-         {:ok, address} <- :inet.parse_strict_address(String.to_charlist(host)) do
-      case OriginResolver.resolve(host, resolver) do
-        {:ok, addresses} -> address not in addresses
-        {:error, _reason} -> true
-      end
-    else
-      _unchecked -> false
+  @spec literal?(String.t()) :: boolean()
+  def literal?(host) when is_binary(host) do
+    Application.get_env(:lasso, :custom_origin_resolver) != nil and
+      match?({:ok, _address}, :inet.parse_strict_address(String.to_charlist(host)))
+  end
+
+  @doc false
+  @spec permit_literal(String.t()) :: :ok | {:error, :dial_refused}
+  def permit_literal(host) when is_binary(host) do
+    {:ok, address} = :inet.parse_strict_address(String.to_charlist(host))
+
+    case getaddrs(String.to_charlist(host), nil) do
+      {:ok, addresses} -> if address in addresses, do: :ok, else: {:error, :dial_refused}
+      {:error, :dial_refused} = refused -> refused
     end
   end
 

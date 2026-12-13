@@ -12,7 +12,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
 
   Each successful poll writes `http_status: :healthy` to `{:health_block_sync, instance_id}`
   in ETS and signals circuit breaker recovery. Failed polls write `http_status` as
-  `:degraded` (2+) or `:unhealthy` (5+). This key is exclusively owned by HttpStrategy;
+  `:degraded` (2+) or `:unhealthy` (5+). A poll refused locally before anything was sent
+  writes nothing and counts as no failure. This key is exclusively owned by HttpStrategy;
   ProbeCoordinator writes to `{:health_probe, instance_id}` separately.
 
   ## Circuit Breaker Integration
@@ -32,6 +33,7 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   alias Lasso.Observations.{HeadObservation, HeadReference, HeadSnapshot}
   alias Lasso.Providers.{Catalog, HeadEvidence, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline, Response}
+  alias Lasso.RPC.AttemptTerminal.PredispatchFailure
 
   @default_poll_interval_ms 15_000
   @default_timeout_ms 3_000
@@ -415,6 +417,8 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
   defp apply_poll_error(state, %JError{data: %{reason: :upstream_request_budget_exhausted}}),
     do: state
 
+  defp apply_poll_error(state, :local_refusal), do: state
+
   defp apply_poll_error(state, %JError{category: category} = reason) do
     if ErrorClassification.provider_health_failure?(category) do
       apply_health_failure(state, reason)
@@ -524,6 +528,12 @@ defmodule Lasso.BlockSync.Strategies.HttpStrategy do
       case RequestPipeline.execute_owned(scope, plan.chain_id, "eth_blockNumber", [], opts) do
         {:ok, response, _ctx} ->
           decode_poll_response(response)
+
+        # A poll refused locally before anything was sent says nothing about the upstream.
+        {:error, reason,
+         %{terminal_attempt_fact: %{__struct__: PredispatchFailure, reason: :local}}} ->
+          consume_poll_error(reason)
+          {:error, :local_refusal}
 
         {:error, reason, _ctx} ->
           {:error, consume_poll_error(reason)}
