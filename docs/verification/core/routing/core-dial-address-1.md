@@ -13,8 +13,8 @@ Run Lasso with a resolver that returns a loopback address for chosen `.invalid` 
 - Read through a profile whose first two upstreams are refused and whose third is allowed. Every read is served by the third after one send, and the refused fixtures receive nothing.
 - Read through a profile whose first upstream is an IPv4 literal the resolver answers with another address, then send to it and to an IPv6 literal the resolver refuses. Reads are served by the allowed upstream, the other sends are refused, and neither literal fixture receives anything.
 - Send to an IP literal while its answer flips between refused and allowed. Each send follows the answer current when it is made.
-- Probe a refused upstream for several probe intervals, then poll its head several times at a short interval. Its fixture receives nothing, and its HTTP availability and circuit are unchanged.
-- Send a raw transaction through a refused upstream whose resolver restarts the dispatch tracker before refusing. The next upstream serves it.
+- Probe a refused upstream for several probe intervals. Separately, poll its head three times at a one-second interval. Its fixture receives nothing, its HTTP availability stays up and its circuit stays closed.
+- Send a signed transaction under an unlisted method through a refused upstream whose resolver restarts the dispatch tracker before refusing. The next upstream serves it rather than the request ending indeterminate.
 - Send twice to one hostname. The resolver is called once and both requests arrive from one address.
 - Hold a request on that connection, change the answer and send again. The new request arrives at the new address. Then refuse the hostname: sends still succeed on the pooled connections.
 - Answer with two live addresses, in each order. The first address in the answer takes the connection.

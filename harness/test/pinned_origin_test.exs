@@ -17,8 +17,12 @@ defmodule Lasso.Harness.PinnedOriginTest do
   @moduletag feature: ["core-dial-address-1"]
   @moduletag timeout: 60_000
 
-  @send "eth_sendRawTransaction"
-  @raw "0x02f86c0180843b9aca0082520894111111111111111111111111111111111111111180c0"
+  # An unlisted method whose parameter is a complete signed transaction is a signed send, which
+  # ends indeterminate instead of moving on once it may have left.
+  @signed_send "lasso_fixtureSubmit"
+  @signed "0x02f86d827a6980843b9aca00850df84758008252089400000000000000000000000000000000c0ffee0280" <>
+            "80c080a077259c0963d9a3010b42e879b2c00396770ed3cbf653234834de51402a135ef5a029d91af834" <>
+            "d580356ada8394390e09bf60bfa665fc4ddcf916f2aad4696c5f29"
 
   defmodule Upstream do
     import Plug.Conn
@@ -217,7 +221,6 @@ defmodule Lasso.Harness.PinnedOriginTest do
 
   test "a refused dial reaches the next upstream even if the dispatch tracker restarts" do
     armed = :atomics.new(1, [])
-    :atomics.put(armed, 1, 1)
 
     answer_with(fn
       "restarting" <> _ ->
@@ -229,7 +232,7 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end)
 
     timeouts = Application.get_env(:lasso, :method_timeouts, %{})
-    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @send, 2_000))
+    Application.put_env(:lasso, :method_timeouts, Map.put(timeouts, @signed_send, 2_000))
     [restarting, allowed] = fleets = Enum.map(["restarting", "allowed"], &start_fleet/1)
 
     tenant =
@@ -239,14 +242,17 @@ defmodule Lasso.Harness.PinnedOriginTest do
       ])
 
     try do
-      Fleet.script(allowed, @send, [], {:answer, raw_hash()})
-      Fleet.script(allowed, "eth_getTransactionByHash", [], {:answer, nil})
+      Fleet.script(allowed, @signed_send, [], {:answer, signed_hash()})
 
-      # An unsent transaction may go to the next upstream; one that may have been sent may not.
-      assert %{status: 200, body: %{"result" => result}} =
-               Rpc.call(Tenant.credentials(tenant), @send, [@raw])
+      # With background observations off, only this send dials the refused upstream, so the
+      # tracker restarts after the send took its tracker token and before its outcome. Reported
+      # as a possible send, the refusal would end the request indeterminate.
+      :atomics.put(armed, 1, 1)
 
-      assert result == raw_hash()
+      assert %{status: 200, body: body} =
+               Rpc.call(Tenant.credentials(tenant), @signed_send, [@signed])
+
+      assert body["result"] == signed_hash(), inspect(body)
       assert :atomics.get(armed, 1) == 0
       assert Fleet.drain(restarting) == []
     after
@@ -373,10 +379,8 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end)
 
     [refused, allowed] = fleets = Enum.map(["poll-refused", "poll-allowed"], &start_fleet/1)
-
-    # Head polls run every second and identity probes almost never, so nearly every resolver
-    # call for the refused host is a head poll.
     monitoring = %{"http_heads_interval_ms" => 1_000, "chain_identity_interval_ms" => 600_000}
+    terminals = Settle.listen([:lasso, :rpc, :request, :terminal])
 
     tenant =
       Tenant.open!([hostname(refused, "refused.invalid"), hostname(allowed, "allowed.invalid")],
@@ -385,16 +389,27 @@ defmodule Lasso.Harness.PinnedOriginTest do
       )
 
     try do
-      # Counted as failures, five polls would mark the upstream down.
-      for _ <- 1..8, do: assert_receive({:resolved, "refused.invalid"}, 10_000)
+      # A head poll starts only once the previous poll's result is applied, so when the third
+      # ends, two have been applied. Counted as failures, two would mark the upstream degraded.
+      # A poll that sent nothing names no provider, so the refused upstream's polls are the
+      # ones that do not name the allowed one.
+      for _ <- 1..3 do
+        Settle.event(
+          terminals,
+          &(&1.profile == tenant.profile and &1.method == "eth_blockNumber" and
+              &1.request_origin == :system and &1.provider_id != allowed.name),
+          10_000
+        )
+      end
 
       {:ok, providers} = Lasso.Providers.list_providers(tenant.profile, 31_337)
       provider = Enum.find(providers, &(&1.id == refused.name))
 
-      assert provider.http_availability in [:up, :limited]
+      assert provider.http_availability == :up
       assert provider.http_cb_state == :closed
       assert Fleet.drain(refused) == []
     after
+      Settle.unlisten(terminals)
       Tenant.close!(tenant)
       Enum.each(fleets, &Fleet.stop/1)
     end
@@ -531,8 +546,8 @@ defmodule Lasso.Harness.PinnedOriginTest do
     end
   end
 
-  defp raw_hash do
-    "0x" <> raw = @raw
+  defp signed_hash do
+    "0x" <> raw = @signed
     "0x" <> Base.encode16(ExKeccak.hash_256(Base.decode16!(raw, case: :mixed)), case: :lower)
   end
 
