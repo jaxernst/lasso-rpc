@@ -1013,9 +1013,11 @@ Core selects the admission module at upgrade. Configuration changes apply
 to new connections. A catchable callback failure refuses admission.
 A connect route can include a `:notify` PID. Core
 sends it `{:lasso_socket_connected, socket_pid, actor_scope}` after upgrade so
-the host can revoke access via `LassoWeb.RPCSocket.close/2`. The callback runs
-inline and must limit itself to local, non-blocking work without linking,
-trapping exits, or sending exit signals.
+the host can revoke access via `LassoWeb.RPCSocket.close/3`. A host close, or a
+delivery refusal `{:close, reason, opts}`, closes with 1008 unless `code:` names
+another close code, and `frame:` sends one text frame to the client before CLOSE.
+The callback runs inline and must limit itself to local, non-blocking work
+without linking, trapping exits, or sending exit signals.
 
 ```elixir
 defmodule LocalAdmission do

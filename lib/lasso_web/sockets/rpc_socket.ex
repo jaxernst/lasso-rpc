@@ -169,16 +169,34 @@ defmodule LassoWeb.RPCSocket do
     |> Phoenix.Controller.json(JError.to_response(error, nil))
   end
 
-  @doc "Closes a connected socket for a host authorization decision."
-  def close(pid, reason), do: send(pid, {:rpc_host_close, reason})
+  @doc """
+  Closes a connected socket for a host decision.
 
-  defp host_close(reason, state) do
+  The socket closes with code 1008 and `reason`, or "Access revoked" when `reason` is not a
+  UTF-8 binary of at most 123 bytes. `code:` sets another sendable close code (1000, 1001,
+  1008, 1011 to 1013, or 3000 to 4999), and `frame:` delivers one UTF-8 text frame, such as a
+  JSON-RPC error, to the client before the CLOSE frame. Invalid options raise `ArgumentError`
+  before anything is sent.
+  """
+  @spec close(pid(), String.t(), keyword()) :: :ok
+  def close(pid, reason, opts \\ []) do
+    unless Admission.valid_close_opts?(opts), do: raise(ArgumentError, "invalid close options")
+    send(pid, {:rpc_host_close, reason, opts})
+    :ok
+  end
+
+  defp host_close(reason, opts, state) do
     message =
       if is_binary(reason) and byte_size(reason) <= 123 and String.valid?(reason),
         do: reason,
         else: "Access revoked"
 
-    {:stop, :host_closed, {1008, message}, state}
+    close = {Keyword.get(opts, :code, 1008), message}
+
+    case Keyword.fetch(opts, :frame) do
+      {:ok, frame} -> {:stop, :host_closed, close, [{:text, frame}], state}
+      :error -> {:stop, :host_closed, close, state}
+    end
   end
 
   defp validate_profile(profile_param, connection_id) do
@@ -269,7 +287,7 @@ defmodule LassoWeb.RPCSocket do
   end
 
   @impl true
-  def handle_info({:rpc_host_close, reason}, state), do: host_close(reason, state)
+  def handle_info({:rpc_host_close, reason, opts}, state), do: host_close(reason, opts, state)
 
   @impl true
   def handle_info(
@@ -702,8 +720,9 @@ defmodule LassoWeb.RPCSocket do
 
       case adapter && Admission.invoke(adapter, {:delivery, subscription_id, state.actor_scope}) do
         allowed when allowed in [nil, :ok] -> push_subscription_event(payload, state)
-        {:close, reason} -> host_close(reason, state)
-        _ -> host_close("Subscription admission unavailable", state)
+        {:close, reason} -> host_close(reason, [], state)
+        {:close, reason, opts} -> host_close(reason, opts, state)
+        _ -> host_close("Subscription admission unavailable", [], state)
       end
     else
       {:ok, count_item_owner(state, :stale_subscription_event)}
