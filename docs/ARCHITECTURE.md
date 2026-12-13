@@ -959,7 +959,8 @@ upstream connection. It is a function of the hostname that returns
 calls it, whatever the send (routed requests, block polls, identity probes,
 config connectivity checks and discovery), and so does every upstream WebSocket
 connection. It runs while a send waits for its connection, so it must only read
-local state. Set it before Lasso starts: HTTP pools take it up at boot. Unset,
+local state. Set it before Lasso starts: HTTP pools take it up at boot. It
+requires OTP's default `inet` socket backend. Unset,
 addresses resolve as usual. A host that replaces `:http_client` dials whatever
 Lasso sends through that client. Identity probes, connectivity checks and
 discovery's limit probes always use the built-in client, so they call the
