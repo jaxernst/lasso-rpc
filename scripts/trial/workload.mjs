@@ -10,7 +10,7 @@ import crypto from "node:crypto";
 import zlib from "node:zlib";
 import { spawnSync, execFileSync } from "node:child_process";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { headAt, mulberry32 } from "./mock.mjs";
+import { headAt, mulberry32, stateAnswer, answerBlock } from "./mock.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const OUTCOMES = ["fresh", "late", "stale", "wrong", "refused", "timeout", "missed"];
@@ -48,9 +48,23 @@ export function arrivals(spec, rate = spec.arrivals.rate_per_s) {
 }
 export const traceSha = (trace) => sha256(JSON.stringify(trace));
 
+// The params of read `seq`: an address or call data unique to the read, which is also the tag every
+// upstream call it causes carries. The runner sends them and the scorer expects answers for them.
+export function readParams(seq, method, tag = "latest") {
+  const s = BigInt(seq).toString(16).padStart(10, "0");
+  switch (method) {
+    case "eth_getBalance": return ["0xb1" + s.padStart(38, "0"), tag];
+    case "eth_getTransactionCount": return ["0xa1" + s.padStart(38, "0"), tag];
+    case "eth_call": return [{ to: "0x00000000000000000000000000000000c0ffee01", data: "0x70a08231" + s.padStart(64, "0") }, tag];
+    default: throw new Error(`no read params for ${method}`);
+  }
+}
+const tagOf = (method, seq) => { const [p] = readParams(seq, method); return p.data ?? p; };
+
 // A spec in workloads/, by name, and its arrival traces. The runner and the scorer read specs only
 // from there, so a run and its score cannot use different files. `trace(rate)` returns the trace at a
-// load-sweep level, or the primary trace, and refuses one that no longer hashes to its pinned value.
+// load-sweep level, or the primary trace, and refuses one that no longer hashes to its pinned value or,
+// with input-bound answers, holds two reads of one method whose inputs share a fingerprint.
 export function loadSpec(name) {
   if (!/^[\w-]+$/.test(name)) throw new Error(`${name}: give the name of a spec in ${path.join(KIT, "workloads")}`);
   const file = path.join(KIT, "workloads", `${name}.json`);
@@ -64,6 +78,8 @@ export function loadSpec(name) {
       const t = arrivals(spec, r);
       if (!pinned(r)) throw new Error(`${file} pins no arrival trace at ${r} reads per second`);
       if (traceSha(t) !== pinned(r)) throw new Error(`${file}: the trace at ${r} reads per second hashes to ${traceSha(t)}, not the pinned ${pinned(r)}`);
+      if (spec.answers && new Set(t.map((a, seq) => a.method + stateAnswer(a.method, readParams(seq, a.method), 0, spec.answers))).size < t.length)
+        throw new Error(`${file}: two reads of one method in the trace at ${r} reads per second share an answer fingerprint`);
       traces.set(r, t);
     }
     return traces.get(r);
@@ -78,7 +94,8 @@ function readJsonl(f) {
   let text = null;
   if (fs.existsSync(f)) text = fs.readFileSync(f, "utf8");
   else if (fs.existsSync(f + ".gz")) text = zlib.gunzipSync(fs.readFileSync(f + ".gz")).toString("utf8");
-  return text === null ? null : text.split("\n").filter(Boolean).map((l) => JSON.parse(l));
+  // A line cut mid-write becomes an empty entry, which leaves the run inconclusive.
+  return text === null ? null : text.split("\n").filter(Boolean).map((l) => { try { return JSON.parse(l); } catch { return {}; } });
 }
 const readJson = (f) => { try { return JSON.parse(fs.readFileSync(f, "utf8")); } catch { return null; } };
 const pct = (xs, p) => { if (!xs.length) return null; const s = [...xs].sort((a, b) => a - b); return s[Math.min(s.length - 1, Math.ceil((p / 100) * s.length) - 1)]; };
@@ -86,13 +103,9 @@ const mean = (xs) => (xs.length ? xs.reduce((a, b) => a + b, 0) / xs.length : nu
 const finite = (x) => (Number.isFinite(x) ? x : null);
 const countBy = (xs, key) => xs.reduce((a, x) => { const k = key(x); a[k] = (a[k] ?? 0) + 1; return a; }, {});
 
-// The block an answer encodes: the mocks answer balance and nonce reads with the block number as a
-// quantity, and eth_call with it as a 32-byte word. Anything else is not a value the chain holds.
-function blockOf(method, result) {
-  if (typeof result !== "string") return null;
-  const re = method === "eth_call" ? /^0x[0-9a-f]{64}$/ : /^0x(0|[1-9a-f][0-9a-f]*)$/;
-  return re.test(result) ? Number(BigInt(result)) : null;
-}
+// The block at which the chain holds `result` for scheduled read `seq`, in the spec's answer format,
+// or null when it holds it at none. The expected input comes from the schedule, never the record.
+const blockOf = (run, seq, method, result) => answerBlock(method, readParams(seq, method), result, run.answers);
 
 // The upstream log must match the mock's receipt instance by instance, and every read answered
 // with a result must appear in the log. Returns the reasons it does not.
@@ -112,12 +125,6 @@ function accountingGaps(calls, receipt, token, answered, callsByTag) {
   return gaps;
 }
 
-// The tag the runner gives the read at `seq`, which every upstream call it causes carries.
-function tagOf(method, seq) {
-  const s = BigInt(seq).toString(16).padStart(10, "0");
-  return method === "eth_call" ? "0x70a08231" + s.padStart(64, "0") : (method === "eth_getBalance" ? "0xb1" : "0xa1") + s.padStart(38, "0");
-}
-
 // Reads one candidate's run: its trace, records by scheduled sequence and upstream calls, and the
 // reasons, if any, that its comparison is inconclusive whatever the scoring parameters. The trace
 // comes from where the run sits in the results (scenario, arm, repeat). Each record must match its
@@ -130,7 +137,8 @@ function loadRun(dir, ws, { scenario, arm, runId }) {
   const rate = ws.spec.load_sweep?.levels.find((l) => l.scenario === scenario && l.rate_per_s !== ws.spec.arrivals.rate_per_s)?.rate_per_s ?? null;
   let trace = [];
   try { trace = ws.trace(rate ?? undefined); } catch (e) { inconclusive.push(e.message); }
-  const token = readJson(path.join(dir, "mock-config.json"))?.token;
+  const mock = readJson(path.join(dir, "mock-config.json"));
+  const token = mock?.token;
   if (meta.scenario !== scenario || meta.candidate !== arm || meta.run_id !== runId || (meta.workload?.arrival_rate_per_s ?? null) !== rate || !String(token).startsWith(`${runId}/${arm}/`))
     inconclusive.push(`the run's metadata or mock token is not for ${runId} ${arm} at ${rate ?? ws.spec.arrivals.rate_per_s} reads per second`);
   if (!Number.isFinite(meta.run_start) || !Number.isFinite(meta.run_end)) inconclusive.push("the run has no finite start and end times");
@@ -149,6 +157,7 @@ function loadRun(dir, ws, { scenario, arm, runId }) {
   if (unbound) inconclusive.push(`${unbound} client records do not match their scheduled arrival, or carry missing, out-of-order or inconsistent times`);
   if (meta.error) inconclusive.push(`run error: ${String(meta.error).split("\n")[0]}`);
   if (meta.real || !meta.blocks) inconclusive.push("no independent reference chain");
+  if (mock?.instances?.some((i) => i.answers !== ws.spec.answers)) inconclusive.push("the run's mock answers are not in the spec's answer format");
   if (meta.workload?.spec_sha256 !== ws.sha256) inconclusive.push("the run used a different workload spec");
   if (meta.workload?.trace_sha256 !== traceSha(trace)) inconclusive.push("the run used a different arrival trace");
   const missing = trace.length - trace.filter((_, seq) => bySeq.has(seq)).length;
@@ -179,16 +188,16 @@ function loadRun(dir, ws, { scenario, arm, runId }) {
     background_by_method: countBy(calls.filter((c) => !clientTags.has(c.tag)), (c) => c.m),
     before_workload: calls.filter((c) => c.t < meta.run_start).length, after_workload: calls.filter((c) => c.t > meta.run_end).length,
   };
-  return { meta, trace, bySeq, callsByTag, budget, inconclusive };
+  return { meta, trace, bySeq, callsByTag, budget, inconclusive, answers: ws.spec.answers };
 }
 
-function classify(r, run, { deadline_ms, tolerance_blocks }) {
+function classify(a, seq, r, run, { deadline_ms, tolerance_blocks }) {
   const blocks = run.meta.blocks;
   if (r.status === 0 || !r.rpc_ok) {
     if (!run.callsByTag.get(r.tag)?.length) return "missed";
     return r.status === 0 && r.error === "TimeoutError" ? "timeout" : "refused";
   }
-  const n = blockOf(r.method, r.result);
+  const n = blockOf(run, seq, a.method, r.result);
   if (n === null || r.data_problem || n > headAt(blocks, r.t_recv)) return "wrong";
   if (n < headAt(blocks, r.t_sched) - tolerance_blocks) return "stale";
   return r.t_recv - r.t_sched > deadline_ms ? "late" : "fresh";
@@ -199,7 +208,7 @@ function readRow(run, a, seq, outcome) {
   const r = run.bySeq.get(seq);
   if (!r) return { seq, method: a.method, burst: a.burst, scheduled_ms: a.at, outcome, record: null };
   return { seq, method: r.method, burst: a.burst, scheduled_ms: a.at, outcome, elapsed_ms: r.t_recv - r.t_sched, dispatch_lag_ms: r.t_send - r.t_sched,
-    answer_block: r.rpc_ok ? blockOf(r.method, r.result) : null, reference_head_at_arrival: headAt(run.meta.blocks, r.t_sched),
+    answer_block: r.rpc_ok ? blockOf(run, seq, a.method, r.result) : null, reference_head_at_arrival: headAt(run.meta.blocks, r.t_sched),
     reference_head_at_answer: headAt(run.meta.blocks, r.t_recv), upstream_calls: run.callsByTag.get(r.tag)?.length ?? 0,
     served_by: r.winner ?? null, status: r.status, error: r.rpc_ok ? r.data_problem ?? null : r.error ?? null };
 }
@@ -211,7 +220,7 @@ function evaluate(run, params, phases, withDetail = false) {
   const usable = [], answered = [], rows = [];
   run.trace.forEach((a, seq) => {
     const r = run.bySeq.get(seq);
-    const outcome = r ? classify(r, run, params) : "missed";
+    const outcome = r ? classify(a, seq, r, run, params) : "missed";
     const elapsed = r ? r.t_recv - r.t_sched : Infinity;
     counts[outcome]++;
     usable.push(outcome === "fresh" || outcome === "late" ? elapsed : Infinity);

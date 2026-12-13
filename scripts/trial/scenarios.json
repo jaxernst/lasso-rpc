@@ -119,6 +119,56 @@
     "base": "W2",
     "arrival_rate_per_s": 16
   },
+  "W1-v2": {
+    "description": "W1 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W1",
+    "workload": "latest-reads-v2"
+  },
+  "W2-v2": {
+    "description": "W2 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W2",
+    "workload": "latest-reads-v2"
+  },
+  "W3-v2": {
+    "description": "W3 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W3",
+    "workload": "latest-reads-v2"
+  },
+  "W4-v2": {
+    "description": "W4 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W4",
+    "workload": "latest-reads-v2"
+  },
+  "W5-v2": {
+    "description": "W5 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W5",
+    "workload": "latest-reads-v2"
+  },
+  "W6-v2": {
+    "description": "W6 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W6",
+    "workload": "latest-reads-v2"
+  },
+  "W7-v2": {
+    "description": "W7 read by the latest-reads-v2 workload, whose answers carry each read's input as well as its block.",
+    "base": "W7",
+    "workload": "latest-reads-v2"
+  },
+  "W2-v2-rate2": {
+    "description": "W2-v2 with the latest-reads-v2 arrivals at 2 reads per second.",
+    "base": "W2-v2",
+    "arrival_rate_per_s": 2
+  },
+  "W2-v2-rate4": {
+    "description": "W2-v2 with the latest-reads-v2 arrivals at 4 reads per second.",
+    "base": "W2-v2",
+    "arrival_rate_per_s": 4
+  },
+  "W2-v2-rate16": {
+    "description": "W2-v2 with the latest-reads-v2 arrivals at 16 reads per second.",
+    "base": "W2-v2",
+    "arrival_rate_per_s": 16
+  },
   "HL1": {
     "description": "Lag, then a slow upstream: 15, 60 and 100 ms. up1 serves a head 5 blocks behind from 20 s to 36 s, then answers in 2.5 s from 50 s to 60 s.",
     "up": [{ "latency_ms": 15 }, { "latency_ms": 60 }, { "latency_ms": 100 }],

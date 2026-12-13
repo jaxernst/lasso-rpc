@@ -16,7 +16,9 @@ defmodule LassoWeb.StrategyAliasContractTest do
     "scripts/trial/qualify/fresh-reads.json" => "qualification spec names the canonical route",
     "scripts/trial/runner.mjs" => "trial kit sends the canonical route",
     "scripts/trial/workloads/hang-and-lag.json" => "frozen trial spec names the canonical route",
-    "scripts/trial/workloads/latest-reads.json" => "frozen trial spec names the canonical route"
+    "scripts/trial/workloads/latest-reads.json" => "frozen trial spec names the canonical route",
+    "scripts/trial/workloads/latest-reads-v2.json" =>
+      "frozen trial spec names the canonical route"
   }
 
   test "HTTP routes and socket paths accept the alias wherever they accept balanced-fast" do
