@@ -57,6 +57,16 @@ const ZERO20 = "0x" + "0".repeat(40);
 // Leaves out a log the chain holds, so a correct result check must report it missing.
 const omitKnownLog = (logs) => logs.slice(1);
 
+// The logs the chain holds for an address over blocks `from` to `to`: one at every tenth block.
+export function chainLogs(address, from, to) {
+  const logs = [];
+  for (let n = Math.ceil(from / 10) * 10; n <= to; n += 10) {
+    logs.push({ address, topics: [ZERO32], data: word(n), blockNumber: hex(n), blockHash: blockHash(n),
+      transactionHash: blockTxHash(n), transactionIndex: "0x0", logIndex: "0x0", removed: false });
+  }
+  return logs;
+}
+
 export function mulberry32(a) {
   return () => {
     a |= 0; a = (a + 0x6d2b79f5) | 0;
@@ -208,12 +218,7 @@ class Instance {
         if (from > to) return err(-32602, "invalid block range params");
         const cap = this.cfg.max_range;
         if (cap > 0 && to - from + 1 > cap) return err(this.cfg.range_error.code, this.cfg.range_error.message.replace("{cap}", String(cap)));
-        const logs = [];
-        for (let n = from; n <= to; n++) {
-          if (n % 10 !== 0) continue;
-          logs.push({ address: f.address ?? ZERO20, topics: [ZERO32], data: word(n), blockNumber: hex(n), blockHash: blockHash(n),
-            transactionHash: blockTxHash(n), transactionIndex: "0x0", logIndex: "0x0", removed: false });
-        }
+        const logs = chainLogs(f.address ?? ZERO20, from, to);
         return ok(this.cfg.omit_log ? omitKnownLog(logs) : logs);
       }
       case "eth_getTransactionReceipt": {
