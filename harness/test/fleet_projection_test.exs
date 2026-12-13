@@ -440,6 +440,14 @@ defmodule Lasso.Harness.FleetProjectionTest do
       end)
 
       :ok = :sys.suspend(pool)
+
+      on_exit(fn ->
+        Application.delete_env(:lasso, :physical_retirement_barrier)
+
+        if pid = Process.whereis(Catalog.Owner),
+          do: send(pid, {:physical_retirement_continue, barrier})
+      end)
+
       Application.put_env(:lasso, :physical_retirement_barrier, {self(), barrier})
 
       publication =
@@ -469,11 +477,6 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert :ok = Task.await(publication, 20_000)
       Rpc.close!(wire)
     after
-      Application.delete_env(:lasso, :physical_retirement_barrier)
-
-      if pid = Process.whereis(Catalog.Owner),
-        do: send(pid, {:physical_retirement_continue, barrier})
-
       for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
       Fleet.stop(upstream)
       Agent.stop(chain)
