@@ -47,8 +47,9 @@ const count = (xs, key) => xs.reduce((a, x) => { const k = key(x); a[k] = (a[k] 
 // Results the runner checks against the mock chain: logs, receipts, chain id, send hashes and
 // reads at a fixed block. Real endpoints have no mock chain, so only the first three apply there.
 const ALWAYS_CHECKED = new Set(["eth_chainId", "eth_getTransactionReceipt", "eth_sendRawTransaction"]);
-const fixtureChecked = (r, real) => r.rpc_ok && !("batch" in r) &&
+const fixtureKind = (r, real) => !("batch" in r) &&
   (ALWAYS_CHECKED.has(r.method) || (!real && (r.method === "eth_getLogs" || r.at_block != null)));
+const fixtureChecked = (r, real) => r.rpc_ok && fixtureKind(r, real);
 // Answered: any HTTP response. RPC success: a JSON-RPC result. Fixture: of the results the runner
 // could check, how many were wrong. A wrong result still counts as an RPC success here.
 function outcomes(client, real) {
@@ -59,7 +60,7 @@ function outcomes(client, real) {
     requests: client.length,
     availability: { answered, rate: client.length ? answered / client.length : null },
     rpc_success: { results, rate: client.length ? results / client.length : null },
-    fixture: { checked: checked.length, wrong: wrong.length, wrong_rate: checked.length ? wrong.length / checked.length : null,
+    fixture: { sent: client.filter((r) => fixtureKind(r, real)).length, checked: checked.length, wrong: wrong.length, wrong_rate: checked.length ? wrong.length / checked.length : null,
       by_problem: count(wrong, (r) => r.data_problem.replace(/_\d+_of_\d+/, "_mismatch")) },
   };
 }
@@ -516,6 +517,9 @@ for (const [s, runs] of repeatGroups) {
     for (const run of runs) {
       const a = results.scenarios[run]?.[c];
       const fx = a && !failed(a) ? a.outcomes.fixture : null;
+      // A complete run that sent no request of a kind the fixture checks, such as a workload of
+      // latest reads, has no result check to report. One that sent some and got none back is incomplete.
+      if (!control && fx && !fx.sent && !fx.checked) continue;
       const problem = !a ? "run missing" : failed(a) ? problemOf(a)
         : !fx.checked ? "no result the fixture could check" : null;
       const base = { scenario: s, candidate: c, repeat: repeatOf(run), applicable: !problem, detail: problem,
