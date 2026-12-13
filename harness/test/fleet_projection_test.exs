@@ -6,6 +6,7 @@ defmodule Lasso.Harness.FleetProjectionTest do
   alias Lasso.Core.Streaming.{InstanceSubscriptionManager, UpstreamSubscriptionPool}
   alias Lasso.Fleet.Source
   alias Lasso.Providers.{Catalog, InstanceId, InstanceState, InstanceSupervisor, SocketSupervisor}
+  alias Lasso.RPC.Selection
   alias Lasso.Test.Harness.{Fleet, Rpc, Settle}
 
   @moduletag :harness
@@ -400,8 +401,9 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  # The commit retires the old socket while its manager still holds the queued acquisition,
-  # so the manager answers from a committed fleet that no longer has that socket's row.
+  # Retirement is held at the instance supervisor from just before the commit, so the old
+  # socket's manager answers the queued acquisition from a committed fleet without its row,
+  # then stops with its socket.
   test "a queued subscription on a socket a commit removed subscribes on the current one",
        %{original: original, source: source} do
     {:ok, chain} = Agent.start_link(fn -> %{head: 100, dead: nil, hold: nil, failing: []} end)
@@ -436,11 +438,23 @@ defmodule Lasso.Harness.FleetProjectionTest do
       end)
 
       :ok = :sys.suspend(pool)
+      publisher = hold_publication()
 
       publication =
         Task.async(fn -> Source.push({source, 2, original ++ [replaced]}, 20_000) end)
 
       b = built_for(replaced)
+
+      for phase <- [:after_catalog_populate, :after_control_populate, :before_pointer_swap] do
+        assert_receive {:catalog_publication_phase, ^publisher, ref, ^phase, _}, 5_000
+
+        if phase == :before_pointer_swap do
+          Application.delete_env(:lasso, :catalog_publication_barrier)
+          :ok = :sys.suspend(Lasso.Providers.InstanceDynamicSupervisor)
+        end
+
+        send(publisher, {:catalog_publication_continue, ref, phase})
+      end
 
       Settle.await("the replacement committed", fn ->
         if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
@@ -452,6 +466,9 @@ defmodule Lasso.Harness.FleetProjectionTest do
              )
 
       :ok = :sys.resume(manager_pid)
+      :sys.get_state(manager_pid)
+      refute_received {:capacity, :subscription, ^withdrawn, ^b}
+      :ok = :sys.resume(Lasso.Providers.InstanceDynamicSupervisor)
       assert_receive {:DOWN, ^monitor, :process, ^manager_pid, _}, 10_000
       :ok = :sys.resume(pool)
       w = gap_until(w, &(&1.sub != nil and &1.subs[upstream.name] != nil), "the subscription")
@@ -459,10 +476,16 @@ defmodule Lasso.Harness.FleetProjectionTest do
       refute_received {:capacity, :subscription, ^withdrawn, ^b}
       w = emit(w, chain, w.subs[upstream.name], 101..102)
       assert [_] = w.subs[upstream.name]
-      assert :ok = Task.await(publication, 20_000)
+      Task.await(publication, 20_000)
       Rpc.close!(wire)
     after
-      for server <- [manager, pool], pid <- [GenServer.whereis(server)], pid, do: :sys.resume(pid)
+      Application.delete_env(:lasso, :catalog_publication_barrier)
+
+      for server <- [manager, pool, Lasso.Providers.InstanceDynamicSupervisor],
+          pid <- [GenServer.whereis(server)],
+          pid,
+          do: :sys.resume(pid)
+
       Fleet.stop(upstream)
       Agent.stop(chain)
     end
@@ -741,7 +764,8 @@ defmodule Lasso.Harness.FleetProjectionTest do
     end
   end
 
-  # A second profile keeps the relay's instance alive after the sender's profile drops the chain.
+  # A second profile keeps the relay's instance alive after the sender's profile drops the chain,
+  # and the dropped chain's workers are held, so the lookup still finds the relay's channel.
   test "a transaction confirmation whose profile dropped the chain asks no upstream",
        %{original: original, source: source} do
     relay = Fleet.start!(self(), "projection-dropped-relay")
@@ -763,8 +787,20 @@ defmodule Lasso.Harness.FleetProjectionTest do
       assert_receive {:capacity, :dispatch, ^target, ^a}, 5_000
       assert_receive {:fleet, _, %{action: {:hold, ^held}}}, 5_000
 
-      assert :ok = Source.push({source, 2, original ++ [%{document | chains: %{}}, keeper]})
+      :ok = :sys.suspend(Lasso.ProfileChainSupervisor)
+      dropped = %{document | chains: %{}}
+
+      publication =
+        Task.async(fn -> Source.push({source, 2, original ++ [dropped, keeper]}, 20_000) end)
+
       built_for(keeper)
+
+      Settle.await("the chain left the profile", fn ->
+        if Catalog.snapshot().source_revisions[source] == 2, do: {:ok, :committed}
+      end)
+
+      assert {:unavailable, %{catalog_status: :plan_unavailable}} =
+               Selection.capture("dropped", 31_337, ConfigStore.profile_admission("dropped"))
 
       rejection = {:status, 500, [], "insufficient funds for gas * price + value"}
       assert :ok = Fleet.release(relay, held, rejection)
@@ -773,7 +809,11 @@ defmodule Lasso.Harness.FleetProjectionTest do
 
       refute_received {:fleet, _,
                        %{fleet: ^relay_name, request: %{"method" => "eth_getTransactionByHash"}}}
+
+      :ok = :sys.resume(Lasso.ProfileChainSupervisor)
+      Task.await(publication, 20_000)
     after
+      if pid = Process.whereis(Lasso.ProfileChainSupervisor), do: :sys.resume(pid)
       Fleet.stop(relay)
       Fleet.stop(reader)
     end
