@@ -120,7 +120,7 @@ A pure failover and reorg-replay machine that reuses the Engine for backfill rea
 A host embeds `lasso_engine` through three extension points. The engine needs none of them to run standalone.
 
 1. **`FleetSource`**: the host publishes revisioned profile and catalog snapshots and receives acknowledgements, including withdrawal and WebSocket teardown.
-2. **`Hooks`**: request input and pre-dispatch admission (a typed invocation with an opaque caller scope, and upstream capacity leases the host may grant, defer or deny), plus the terminal `Outcome` and per-attempt telemetry for the host's own reporting.
+2. **`Hooks`**: request input and pre-dispatch admission (a typed invocation with an opaque caller scope, and upstream capacity leases the host may grant, defer or deny), plus the terminal `Outcome` and per-attempt telemetry for the host's own reporting, and a reply projection that can rewrite each client reply after its `Outcome` is fixed.
 3. **`ExternalSync`**: optional off-path callbacks for durable state, such as shared learner persistence, head publication and stream storage.
 
 No host extension point runs a durable store on the request path.

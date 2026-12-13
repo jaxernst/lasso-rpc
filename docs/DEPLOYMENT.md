@@ -313,10 +313,25 @@ lasso/bin/lasso start
 ```
 
 The node serves the bundled profiles on port 4000 with no environment variables,
-as described in [Launching a Native Release](#launching-a-native-release). Set
-`LASSO_PROFILES_DIR` to serve your own profiles, and see
+as described in [Launching a Native Release](#launching-a-native-release). See
 [Running Beside Another Application](#running-beside-another-application) when
 another program starts it.
+
+To serve your own profiles, keep them in a directory outside the unpacked
+`lasso/` so an upgrade doesn't replace them, and set `LASSO_PROFILES_DIR` to it.
+Start from the bundled files, which include the required `public.yml`:
+
+```bash
+mkdir -p ~/lasso-profiles
+cp lasso/config/profiles/*.yml ~/lasso-profiles/
+export LASSO_PROFILES_DIR="$HOME/lasso-profiles"
+lasso/bin/lasso check-config
+lasso/bin/lasso start
+```
+
+`check-config` reads every file without starting the node and exits nonzero on
+an invalid one. A standalone node runs without Erlang distribution, so apply
+later edits by restarting it (SIGTERM, then `start`) rather than with `reload`.
 
 The node writes benchmark snapshots under the unpacked directory's `tmp`. When
 that directory is read-only the node still starts and serves requests, and logs

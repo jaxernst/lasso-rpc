@@ -1,12 +1,32 @@
 #!/usr/bin/env bash
 # Runs a scenario set REPEATS times, then analyze.mjs. See README.md.
-# Usage: scripts/trial/run.sh [default|backfill|midrun|degraded|learning|idle|all|S2,S4,...]
-# Without LASSO_REL it downloads and checks this checkout's release archive from GitHub.
-# Exits nonzero when any run failed or any expected outcome failed; the remaining runs still go ahead.
+# Usage: [QUALIFY=<spec>] scripts/trial/run.sh [default|backfill|midrun|degraded|learning|idle|all|S2,S4,...]
+# QUALIFY names a spec in qualify/ (or a path); its scenarios, candidates, arms and repeats become the
+# defaults, and the run ends with its verdict. Without LASSO_REL it downloads and checks this
+# checkout's release archive from GitHub.
+# Exits nonzero when any run failed, when an expected outcome failed in an exploratory run, or when a
+# qualification failed or is incomplete; the remaining runs still go ahead.
 set -eu
 
 KIT="$(cd "$(dirname "$0")" && pwd)"
-SET="${1:-default}"
+SPEC=""
+if [ -n "${QUALIFY:-}" ]; then
+  if [ -f "$QUALIFY" ]; then SPEC="$QUALIFY"; else SPEC="$KIT/qualify/$QUALIFY.json"; fi
+  if [ ! -f "$SPEC" ]; then echo "no qualification spec $QUALIFY in $KIT/qualify" >&2; exit 1; fi
+fi
+spec_value() {
+  node -e 'const r = JSON.parse(require("fs").readFileSync(process.argv[1], "utf8")).required;
+    const u = (xs) => [...new Set(xs)].join(",");
+    console.log({ scenarios: u(r.map((x) => x.scenario)), candidates: u(r.flatMap((x) => [...x.candidates, ...(x.arms ?? [])])),
+      repeats: Math.max(...r.map((x) => x.repeats)) }[process.argv[2]]);' "$SPEC" "$1"
+}
+if [ -n "$SPEC" ]; then
+  SET="${1:-$(spec_value scenarios)}"
+  CANDIDATES="${CANDIDATES:-$(spec_value candidates)}"
+  REPEATS="${REPEATS:-$(spec_value repeats)}"
+else
+  SET="${1:-default}"
+fi
 case "$SET" in
   default) SCENARIOS="S1 S2 S2m S3 S4 S5 S6 S9b S9s S9m" ;;
   backfill) SCENARIOS="B1" ;;
@@ -14,7 +34,7 @@ case "$SET" in
   degraded) SCENARIOS="S12" ;;
   learning) SCENARIOS="L1 L2 S5 S12 B1 S3 L3 L1d" ;;
   idle) SCENARIOS="S8 S10" ;;
-  all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D3 S9a S8 S10 P1" ;;
+  all) SCENARIOS="S1 S2 S2m S2r S3 S4 S5 S6 S9b S9s S9m B1 S4m S4r S4n S11 S12 L1 L2 L3 L1d D1 D2 D2a D3 S9a S8 S10 P1" ;;
   *) SCENARIOS="$(printf '%s' "$SET" | tr ',' ' ')" ;;
 esac
 
@@ -57,15 +77,25 @@ case "$CANDIDATES" in
       fi
       tar -xzf "$OUT/release/$NAME.tar.gz" -C "$OUT/release"
       LASSO_REL="$OUT/release/lasso"
+      LASSO_ARCHIVE="$NAME.tar.gz"
+      LASSO_SHA256="${sum%% *}"
       export LASSO_REL
     fi
     echo "lasso: $LASSO_REL"
     ;;
 esac
-json_list() { printf '%s' "$1" | tr ', ' '\n\n' | sed '/^$/d; s/.*/"&"/' | paste -sd, -; }
-printf '{"scenarios": [%s], "candidates": [%s], "repeats": %s, "duration_s": %s}\n' \
-  "$(json_list "$SCENARIOS")" "$(json_list "$CANDIDATES")" "$REPEATS" "$DURATION" > "$OUT/plan.json"
+SCENARIOS="$SCENARIOS" CANDIDATES="$CANDIDATES" REPEATS="$REPEATS" DURATION="$DURATION" SPEC="$SPEC" \
+  LASSO_ARCHIVE="${LASSO_ARCHIVE:-}" LASSO_SHA256="${LASSO_SHA256:-}" node -e '
+    const fs = require("fs"), path = require("path"), e = process.env;
+    const list = (s) => s.split(/[ ,]+/).filter(Boolean);
+    const candidates = list(e.CANDIDATES);
+    const lasso = e.LASSO_ARCHIVE ? { archive: e.LASSO_ARCHIVE, sha256: e.LASSO_SHA256 }
+      : candidates.some((c) => c.startsWith("lasso")) ? { source: "LASSO_REL" } : null;
+    const qualify = e.SPEC ? { name: path.basename(e.SPEC, ".json"), ...JSON.parse(fs.readFileSync(e.SPEC, "utf8")) } : null;
+    console.log(JSON.stringify({ scenarios: list(e.SCENARIOS), candidates, repeats: Number(e.REPEATS), duration_s: Number(e.DURATION), lasso, qualify }, null, 2));
+  ' > "$OUT/plan.json"
 
+if [ -n "$SPEC" ]; then echo "qualification: $SPEC"; else echo "exploratory run: no qualification spec"; fi
 echo "scenarios: $SCENARIOS"
 echo "candidates: $CANDIDATES"
 echo "repeats: $REPEATS, duration: ${DURATION} s, results: $OUT"
@@ -82,8 +112,10 @@ done
 
 status=0
 node "$KIT/analyze.mjs" "$OUT" > /dev/null || status=$?
-case "$status" in 0 | 2) ;; *) exit "$status" ;; esac
+case "$status" in 0 | 2 | 3) ;; *) exit "$status" ;; esac
 echo "$(date +%H:%M:%S) done. Tables: $OUT/tables.md"
+head -n 5 "$OUT/tables.md"
 if [ -n "$failed" ]; then echo "failed runs:$failed" >&2; fi
-if [ "$status" -eq 2 ]; then echo "expected outcomes failed; see Expected outcomes in $OUT/tables.md" >&2; fi
-if [ -n "$failed" ] || [ "$status" -eq 2 ]; then exit 1; fi
+if [ -z "$SPEC" ] && [ "$status" -eq 2 ]; then echo "expected outcomes failed; see Expected outcomes in $OUT/tables.md" >&2; fi
+if [ -n "$SPEC" ] && [ "$status" -ne 0 ]; then echo "qualification did not pass; see Verdict in $OUT/tables.md" >&2; fi
+if [ -n "$failed" ] || [ "$status" -ne 0 ]; then exit 1; fi

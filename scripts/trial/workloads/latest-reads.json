@@ -1,0 +1,148 @@
+{
+  "name": "latest-reads",
+  "synthetic": true,
+  "label": "Synthetic workload on mock upstreams. It is not adoption or production evidence.",
+  "application": "A keeper or trading bot on a chain with 2 s blocks. It reads the latest state, decides, and submits a transaction within the same block interval, so it gives each read a quarter of that interval. No recorded application trace backs these numbers; every value below is an assumption, and the sensitivity tables show how the result moves when the deadline or the freshness tolerance moves.",
+  "duration_s": 180,
+  "seed": 9151,
+  "mix": [
+    [
+      "eth_call",
+      50
+    ],
+    [
+      "eth_getBalance",
+      30
+    ],
+    [
+      "eth_getTransactionCount",
+      20
+    ]
+  ],
+  "mix_reason": "State reads at latest, each with a block-specific answer and a unique tag, so every read can be scored against the reference chain and traced to each upstream call it caused.",
+  "arrivals": {
+    "rate_per_s": 8,
+    "bursts": {
+      "first_at_s": 15,
+      "every_s": 30,
+      "length_s": 2,
+      "extra_rate_per_s": 32
+    }
+  },
+  "arrivals_reason": "Open-loop Poisson arrivals at 8 per second, with a 2 s client burst at 40 per second every 30 s, because a bot reacting to events reads in clusters. Client bursts are independent of block production; the burst block pattern is a separate case condition.",
+  "trace_sha256": "fa349cd79ee1544ad44a12f5045f3229e3d324bceff61a75bc236451297cb194",
+  "deadline_ms": 500,
+  "deadline_reason": "A quarter of the 2 s block interval, measured from the read's scheduled arrival, so the remaining time is left for deciding, signing and submitting.",
+  "freshness": {
+    "tolerance_blocks": 1,
+    "reference": "the reference chain's head at the read's scheduled arrival",
+    "reason": "Real nodes take a moment to import a block, so state one block below the head at arrival is normal. State two or more blocks old means acting on a superseded block."
+  },
+  "oracle": "The mock chain is a function of time that every mock instance and the scorer share; no arm's answer or routing decision feeds it. An answer is correct when it is the value the chain holds for some block n (n as a quantity for eth_getBalance and eth_getTransactionCount, n as a 32-byte word for eth_call), n is not above the reference head when the answer arrived, the response id matches the request, and no kit check failed.",
+  "budget": {
+    "unit": "one upstream JSON-RPC call, as the mock upstream logs it",
+    "window": "from the arm's mock upstreams starting until they stop: start-up checks, the workload, and the drain after it",
+    "allowance_per_scheduled_read": 1.25,
+    "reason": "The application pays per upstream call and provisions a quarter on top of one call per read for retries, failover and health checks."
+  },
+  "p99": {
+    "usable": "Over every scheduled read: the time from scheduled arrival to a fresh, correct answer, late or not. A read that never got one counts as infinite, so the p99 is unbounded when more than 1% of reads never did.",
+    "answer": "Over every read that got any answer, result or error: the time from scheduled arrival to that answer."
+  },
+  "repeats": 3,
+  "arms": [
+    "direct",
+    "fallback-last",
+    "fallback-last-default",
+    "race2",
+    "lasso",
+    "lasso-fastest",
+    "lasso-bf"
+  ],
+  "win": {
+    "arms": [
+      "lasso",
+      "lasso-fastest",
+      "lasso-bf"
+    ],
+    "baselines": [
+      "fallback-last",
+      "fallback-last-default",
+      "direct"
+    ],
+    "min_pp": 2,
+    "reason": "An arm wins over a baseline when its score is at least 2 percentage points higher in every paired repeat and it stays inside the allowance in each. 2 points is about 36 of the 1,800 or so scheduled reads, twice the spread the kit accepts between repeats. A tie or a loss is a valid result."
+  },
+  "cases": [
+    {
+      "scenario": "W1",
+      "condition": "healthy"
+    },
+    {
+      "scenario": "W2",
+      "condition": "provider lag, steady blocks"
+    },
+    {
+      "scenario": "W3",
+      "condition": "provider lag, bursty blocks"
+    },
+    {
+      "scenario": "W4",
+      "condition": "bursty blocks, healthy upstreams"
+    },
+    {
+      "scenario": "W5",
+      "condition": "head stall and recovery"
+    },
+    {
+      "scenario": "W6",
+      "condition": "partial outage and recovery"
+    },
+    {
+      "scenario": "W7",
+      "condition": "intermittent hangs"
+    }
+  ],
+  "arms_reason": "fallback-last is the baseline to beat: serial fallback that starts each read at the upstream that last returned a result, gives an attempt 250 ms (half the deadline, so a second attempt still fits) and gives up at 10 s like every other arm. fallback-last-default is the same client with a 10 s attempt timeout. direct calls up1 alone. race2 sends every read to up1 and up2 and takes the first result. lasso uses Lasso's default route; lasso-fastest and lasso-bf choose the fastest and balanced-fast routes in the URL.",
+  "order_note": "Every planned fault in W2 to W7 lands on up1 while up2 stays healthy, and fallback-last tries up1 first. Any advantage over fallback-last depends on which provider the fallback tries first; started on up2, it would meet none of these faults.",
+  "load_sweep": {
+    "parameter": "arrival rate per second, with client bursts scaled in proportion",
+    "case": "W2",
+    "reason": "Health checks cost the same per minute whatever the read rate, while the allowance scales with reads, so the arrival rate is the load assumption most likely to change a verdict.",
+    "levels": [
+      {
+        "rate_per_s": 2,
+        "scenario": "W2-rate2",
+        "trace_sha256": "0c54c0af5e06ecbf90689273510dc238ec61b9530f44c5039a029bc9c25f670f"
+      },
+      {
+        "rate_per_s": 4,
+        "scenario": "W2-rate4",
+        "trace_sha256": "81903c7c42bb5e6d44a2b338f53f5b4d540824c1ee7708b39007e98464870700"
+      },
+      {
+        "rate_per_s": 8,
+        "scenario": "W2"
+      },
+      {
+        "rate_per_s": 16,
+        "scenario": "W2-rate16",
+        "trace_sha256": "d35b0a7fe67ffc79376c0298e3ec5f797cc1ae047336bec92d1613924f9afbb9"
+      }
+    ]
+  },
+  "sensitivity": {
+    "deadline_ms": [
+      250,
+      500,
+      1000,
+      2000
+    ],
+    "tolerance_blocks": [
+      0,
+      1,
+      2,
+      5
+    ]
+  }
+}

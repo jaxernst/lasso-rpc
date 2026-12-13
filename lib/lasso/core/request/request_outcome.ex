@@ -13,12 +13,25 @@ defmodule Lasso.RPC.RequestOutcome do
   """
 
   alias Lasso.JSONRPC.Error, as: JError
-  alias Lasso.RPC.{HeadPolicy, HostHook, RequestContext, RequestProjection}
+  alias Lasso.RPC.{HeadPolicy, HostHook, ReplyProjection, RequestContext, RequestProjection}
   alias LassoCore.Outcome
 
   def finish(ctx, terminal, elapsed_us \\ nil) do
     facts = facts(ctx, elapsed_us)
     Map.merge(facts, Outcome.request(terminal, facts))
+  end
+
+  @doc """
+  Records the error a client received in place of a settled answer. The upstream facts stay,
+  and the ending, error code and category, and so billing, follow what was delivered.
+  """
+  @spec delivered(Outcome.t(), JError.t()) :: Outcome.t()
+  def delivered(outcome, %JError{code: code, category: category}) do
+    terminal =
+      {ending(:local_error, code, category), outcome.upstream_kind, outcome.served_provider, code,
+       category, outcome.capability_exhaustion}
+
+    Map.merge(outcome, Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
   end
 
   @doc false
@@ -172,8 +185,9 @@ defmodule Lasso.RPC.RequestOutcome do
   def actor_scope(nil), do: nil
   def actor_scope(scope), do: if(:erlang.external_size(scope) <= 128, do: scope)
 
+  @doc "Whether a host hook consumes terminal facts, so local endings need an Outcome built."
   @spec configured?() :: boolean()
-  def configured?, do: is_function(callback(), 1)
+  def configured?, do: is_function(callback(), 1) or ReplyProjection.configured?()
 
   defp callback, do: Application.get_env(:lasso, :outcome_callback)
 

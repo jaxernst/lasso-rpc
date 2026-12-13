@@ -1,0 +1,55 @@
+{
+  "name": "hang-and-lag",
+  "synthetic": true,
+  "label": "Synthetic workload on mock upstreams. It is not adoption or production evidence.",
+  "application": "A page or bot on a chain with 2 s blocks that loads 20 latest-state reads per second and uses a read only when it arrives within 400 ms of its schedule and no more than 2 blocks behind. No recorded application trace backs these numbers; the sensitivity tables show how the result moves with the deadline and the tolerance.",
+  "duration_s": 90,
+  "seed": 2207,
+  "mix": [["eth_call", 50], ["eth_getBalance", 30], ["eth_getTransactionCount", 20]],
+  "mix_reason": "State reads at latest, each with a block-specific answer and a unique tag, so every read can be scored against the reference chain and traced to each upstream call it caused.",
+  "arrivals": { "rate_per_s": 20 },
+  "arrivals_reason": "Open-loop Poisson arrivals at 20 per second with no client bursts, so the phases of upstream behavior are the only thing that changes during the run.",
+  "trace_sha256": "91b2dea7cedeec727d1754a6e780d5ce0e07a0a6da4eae5babfdcfad7559c6bb",
+  "deadline_ms": 400,
+  "deadline_reason": "A fifth of the 2 s block interval, measured from the read's scheduled arrival: the time a page or bot waits before it stops using a read.",
+  "freshness": {
+    "tolerance_blocks": 2,
+    "reference": "the reference chain's head at the read's scheduled arrival",
+    "reason": "The application accepts state up to two blocks old, which allows for block import delay and one missed block."
+  },
+  "oracle": "The mock chain is a function of time that every mock instance and the scorer share; no arm's answer or routing decision feeds it. An answer is correct when it is the value the chain holds for some block n (n as a quantity for eth_getBalance and eth_getTransactionCount, n as a 32-byte word for eth_call), n is not above the reference head when the answer arrived, the response id matches the request, and no kit check failed.",
+  "budget": {
+    "unit": "one upstream JSON-RPC call, as the mock upstream logs it and its receipt counts it",
+    "window": "from the arm's mock upstreams starting until they stop: start-up checks, the workload, and the drain after it",
+    "allowance_per_scheduled_read": 1.25,
+    "reason": "The application pays per upstream call and provisions a quarter on top of one call per read for retries, failover and health checks."
+  },
+  "p99": {
+    "usable": "Over every scheduled read: the time from scheduled arrival to a fresh, correct answer, late or not. A read that never got one counts as infinite, so the p99 is unbounded when more than 1% of reads never did.",
+    "answer": "Over every read that got any answer, result or error: the time from scheduled arrival to that answer."
+  },
+  "repeats": 3,
+  "arms": ["fallback-last-150ms", "fallback-last", "fallback-last-default", "lasso", "lasso-fastest", "lasso-bf", "lasso-fastest-probe1s"],
+  "arms_reason": "fallback-last-150ms is the baseline to beat: serial fallback that starts each read at the upstream that last returned a result and gives an attempt 150 ms, more than the slowest healthy upstream takes. fallback-last gives an attempt 250 ms and fallback-last-default 10 s; all three give up at 10 s. lasso uses Lasso's default route, lasso-fastest and lasso-bf the fastest and balanced-fast routes, all with default settings. lasso-fastest-probe1s is the tuned configuration: the fastest route with upstreams probed every second.",
+  "win": {
+    "arms": ["lasso", "lasso-fastest", "lasso-bf", "lasso-fastest-probe1s"],
+    "baselines": ["fallback-last-150ms", "fallback-last", "fallback-last-default"],
+    "min_pp": 2,
+    "reason": "An arm wins over a baseline when its score is at least 2 percentage points higher in every paired repeat and it stays inside the allowance in each. A tie or a loss is a valid result."
+  },
+  "order_note": "Both faults land on up1, the quickest upstream, which every fallback arm tries first. A fallback that started on up2 would meet neither fault.",
+  "cases": [
+    {
+      "scenario": "HL1",
+      "condition": "lag, then a slow upstream, on the quickest provider",
+      "phases": [
+        { "name": "healthy", "from_s": 0, "to_s": 20 },
+        { "name": "up1 5 blocks behind", "from_s": 20, "to_s": 36 },
+        { "name": "recovery", "from_s": 36, "to_s": 50 },
+        { "name": "up1 answers in 2.5 s", "from_s": 50, "to_s": 60 },
+        { "name": "healthy again", "from_s": 60, "to_s": 90 }
+      ]
+    }
+  ],
+  "sensitivity": { "deadline_ms": [200, 400, 800, 2000], "tolerance_blocks": [0, 1, 2, 5] }
+}
