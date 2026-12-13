@@ -11,6 +11,10 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
   OTP dials an IP-literal host without this module, so the adapter's send task calls
   `permit_literal/1` before every send to one: the literal is dialed only when the
   resolver's current answer contains its address.
+
+  The resolver runs on the send path, so it must return promptly. One still answering
+  when the request's deadline ends is charged as an upstream timeout, for a hostname and
+  a literal alike.
   """
 
   alias Lasso.Core.Transport.OriginResolver

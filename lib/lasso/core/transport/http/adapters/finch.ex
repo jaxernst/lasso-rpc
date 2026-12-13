@@ -139,8 +139,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
       {:error, {:request_build_error, Exception.message(error)}}
   end
 
-  # OTP dials an IP-literal host without the dial module, so with a resolver set each send
-  # to one asks the resolver first, within the send's deadline.
+  # OTP dials an IP-literal host without the dial module, so with a resolver set its send
+  # task asks the resolver first, on every send.
   defp mark_literal(%Finch.Request{host: host} = request) do
     if Dial.literal?(host),
       do: Finch.Request.put_private(request, :lasso_dial_literal, true),
@@ -395,36 +395,6 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  # A resolver can stall. A literal send whose deadline ends before the resolver answers
-  # dialed nothing, so it is refused rather than timed out against the upstream.
-  defp stream_with_deadline(
-         %Finch.Request{private: %{lasso_dial_literal: true} = private} = request,
-         finch_name,
-         initial,
-         stream_fun,
-         request_options,
-         deadline_us,
-         context,
-         tracker_token
-       ) do
-    case authorize_literal(request.host, deadline_us) do
-      :ok ->
-        stream_with_deadline(
-          %{request | private: Map.delete(private, :lasso_dial_literal)},
-          finch_name,
-          initial,
-          stream_fun,
-          request_options,
-          deadline_us,
-          context,
-          tracker_token
-        )
-
-      {:error, reason} ->
-        {:error, %Finch.TransportError{reason: reason}, initial}
-    end
-  end
-
   # Finch 0.23 can check a still-open HTTP/1 connection back into its pool after
   # Mint 1.11 reports a receive timeout. Its unfinished response can then be
   # mistaken for the next request's response. Kill the checkout owner at our
@@ -456,7 +426,13 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
           outcome =
             try do
               {:returned,
-               Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)}
+               case request do
+                 %Finch.Request{private: %{lasso_dial_literal: true}} ->
+                   stream_literal(request, finch_name, initial, stream_fun, finch_options)
+
+                 _private ->
+                   Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)
+               end}
             rescue
               error -> {:raised, error, __STACKTRACE__}
             catch
@@ -489,13 +465,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
     end
   end
 
-  defp authorize_literal(host, deadline_us) do
-    task = Task.async(Dial, :permit_literal, [host])
-    wait_ms = max(-Integer.floor_div(System.monotonic_time(:microsecond) - deadline_us, 1_000), 0)
-
-    case Task.yield(task, wait_ms) || Task.shutdown(task, :brutal_kill) do
-      {:ok, decision} -> decision
-      _expired -> {:error, :dial_refused}
+  defp stream_literal(request, finch_name, initial, stream_fun, finch_options) do
+    case Dial.permit_literal(request.host) do
+      :ok -> Finch.stream_while(request, finch_name, initial, stream_fun, finch_options)
+      {:error, :dial_refused} -> {:error, %Finch.TransportError{reason: :dial_refused}, initial}
     end
   end
 

@@ -341,23 +341,6 @@ defmodule Lasso.Harness.PinnedOriginTest do
     assert length(peers()) == 4
   end
 
-  test "a literal send whose deadline ends while the resolver holds its answer is refused" do
-    answer_with(fn "127.0.0.1" ->
-      Process.sleep(5_000)
-      {:ok, [{127, 0, 0, 1}]}
-    end)
-
-    url = "http://127.0.0.1:#{start_upstream()}"
-
-    assert Client.request(%{url: url}, "eth_blockNumber", [], timeout: 200) ==
-             {:error, {:local_capacity_rejection, :dial_refused}}
-
-    assert bounded(url, timeout: 200) == {:error, :dial_refused}
-    assert_received {:resolved, "127.0.0.1"}
-    assert_received {:resolved, "127.0.0.1"}
-    refute_received {:peer, _}
-  end
-
   test "refused identity probes leave provider health and readiness alone" do
     answer_with(fn
       "refused" <> _ -> {:error, :origin_not_permitted}
