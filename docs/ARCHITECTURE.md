@@ -959,9 +959,9 @@ upstream connection. It is a function of the hostname that returns
 calls it, whatever the send (routed requests, block polls, identity probes,
 config connectivity checks and discovery), and so does every upstream WebSocket
 connection. It runs on the send path, while a send waits for its connection, so
-it must only read local state and return promptly. A resolver that is still
-answering when the request's deadline ends is charged as an upstream timeout,
-for a hostname and an IP literal alike. Set it before Lasso starts: HTTP pools
+it must only read local state and return promptly. A send that times out
+waiting for the resolver is charged as an upstream timeout, for a hostname and
+an IP literal alike. Set it before Lasso starts: HTTP pools
 take it up at boot. It requires OTP's default `inet` socket backend, and Lasso
 refuses to start with a resolver set under the `socket` backend. Unset,
 addresses resolve as usual. A host that replaces `:http_client` dials whatever
