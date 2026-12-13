@@ -410,7 +410,7 @@ defmodule Lasso.Fleet.Publisher do
       Lasso.BlockSync.Registry.clear_scoped_head_snapshots()
       Lasso.BlockSync.Registry.publish_head_lags(snapshot.routing_plans)
       announce_websocket_routes(fleet)
-      if stopped != [], do: Runtime.physical_retirement_barrier()
+      if map_size(stopped) > 0, do: Runtime.physical_retirement_barrier()
 
       {:ok, Reconciler.retire(stopped, previous), removed}
     end
