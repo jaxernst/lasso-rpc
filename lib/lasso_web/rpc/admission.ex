@@ -9,6 +9,8 @@ defmodule LassoWeb.RPC.Admission do
   alias Lasso.JSONRPC.Error
   alias Lasso.RPC.HostHook
 
+  @close_codes [1000, 1001, 1008, 1011, 1012, 1013]
+
   @type route :: %{
           required(:profile) => String.t(),
           required(:strategy) => atom(),
@@ -62,11 +64,22 @@ defmodule LassoWeb.RPC.Admission do
   defp valid?(phase, {:error, %Error{}}), do: phase in [:message, :connect]
   defp valid?(:delivery, :ok), do: true
   defp valid?(:delivery, {:close, _}), do: true
-  defp valid?(:delivery, {:close, _, opts}), do: LassoWeb.RPCSocket.valid_close_opts?(opts)
+  defp valid?(:delivery, {:close, _, opts}), do: valid_close_opts?(opts)
   defp valid?(_, _), do: false
 
   defp valid_route?(%{profile: profile, strategy: strategy}),
     do: is_binary(profile) and is_atom(strategy)
 
   defp valid_route?(_), do: false
+
+  @doc false
+  def valid_close_opts?(opts) when is_list(opts) do
+    Enum.all?(opts, fn
+      {:code, code} -> code in @close_codes or code in 3000..4999
+      {:frame, frame} -> is_binary(frame) and String.valid?(frame)
+      _ -> false
+    end)
+  end
+
+  def valid_close_opts?(_opts), do: false
 end

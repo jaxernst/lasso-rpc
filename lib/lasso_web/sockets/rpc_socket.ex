@@ -38,7 +38,6 @@ defmodule LassoWeb.RPCSocket do
   @max_missed_heartbeats 2
   @max_forwarded_items 32
   @max_subscriptions 128
-  @close_codes [1000, 1001, 1008, 1011, 1012, 1013]
   @default_forwarded_byte_limit 32 * 1_024 * 1_024
   @max_item_owner_count 9_223_372_036_854_775_807
   @item_owner_counts %{
@@ -181,21 +180,10 @@ defmodule LassoWeb.RPCSocket do
   """
   @spec close(pid(), String.t(), keyword()) :: :ok
   def close(pid, reason, opts \\ []) do
-    unless valid_close_opts?(opts), do: raise(ArgumentError, "invalid close options")
+    unless Admission.valid_close_opts?(opts), do: raise(ArgumentError, "invalid close options")
     send(pid, {:rpc_host_close, reason, opts})
     :ok
   end
-
-  @doc false
-  def valid_close_opts?(opts) when is_list(opts) do
-    Enum.all?(opts, fn
-      {:code, code} -> code in @close_codes or code in 3000..4999
-      {:frame, frame} -> is_binary(frame) and String.valid?(frame)
-      _ -> false
-    end)
-  end
-
-  def valid_close_opts?(_opts), do: false
 
   defp host_close(reason, opts, state) do
     message =
