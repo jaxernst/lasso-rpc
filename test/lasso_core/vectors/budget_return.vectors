@@ -1,0 +1,33 @@
+%% LassoCore.Budget returned dispatches: each term after the first is {Function, Args, Result}.
+%% A replay-safe read may send once more to one channel it sent to once, counted against the
+%% dispatch limit. A second repeat, a repeat of another channel after one, a channel never sent
+%% to and any repeat outside a replay-safe read stay duplicate dispatches.
+{module,'Elixir.LassoCore.Budget'}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 2,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}]},
+                 <<"a">>,http,600000,no_fallback],
+ {ok,{ok,#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http},{<<"b">>,http},{<<"a">>,http}]},
+         400}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http},{<<"b">>,http},{<<"a">>,http}]},
+                 <<"a">>,http,700000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http},{<<"b">>,http},{<<"a">>,http}]},
+                 <<"b">>,http,700000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 2,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}]},
+                 <<"c">>,http,600000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 2,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}]},
+                 <<"a">>,ws,600000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"c">>,http},{<<"b">>,http},{<<"a">>,http}]},
+                 <<"a">>,http,600000,no_fallback],
+ {ok,{error,dispatch_budget_exhausted}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => raw_transaction_broadcast,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"a">>,http}]},
+                 <<"a">>,http,600000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_return,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => unknown,classified_by => default,execution_nonce => <<"n">>,dispatch_limit => 1,dispatch_count => 0,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
+                 <<"a">>,http,600000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.
+{reserve_dispatch,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 4,dispatch_count => 2,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => [{<<"b">>,http},{<<"a">>,http}]},
+                 <<"a">>,http,600000,no_fallback],
+ {ok,{error,duplicate_dispatch}}}.

@@ -111,9 +111,37 @@ defmodule LassoCore.Budget do
           {:ok, t(), pos_integer()}
           | {:error, dispatch_refusal()}
   def reserve_dispatch(budget, instance_id, transport, now_us, fallback) do
+    channel_key = {instance_id, transport}
+    reserve(budget, channel_key, now_us, fallback, dispatched?(budget, channel_key))
+  end
+
+  @doc """
+  Reserve a second dispatch to a channel a replay-safe read sent to once, for a hedge that found
+  its block missing before the block reached that upstream. A request returns one channel at
+  most; every other repeat, and any repeat outside a replay-safe read, is a duplicate dispatch.
+  The repeat counts against the dispatch limit like any other.
+  """
+  @spec reserve_return(t(), String.t(), transport(), integer(), fallback()) ::
+          {:ok, t(), pos_integer()} | {:error, dispatch_refusal()}
+  def reserve_return(
+        %{execution_safety: :replay_safe, dispatched_channels: channels} = budget,
+        instance_id,
+        transport,
+        now_us,
+        fallback
+      ) do
+    channel_key = {instance_id, transport}
+    repeated? = :lists.uniq(channels) != channels
+    duplicate? = repeated? or not :lists.member(channel_key, channels)
+    reserve(budget, channel_key, now_us, fallback, duplicate?)
+  end
+
+  def reserve_return(budget, instance_id, transport, now_us, fallback),
+    do: reserve(budget, {instance_id, transport}, now_us, fallback, true)
+
+  defp reserve(budget, channel_key, now_us, fallback, duplicate?) do
     %{dispatch_count: count, dispatch_limit: limit, dispatched_channels: channels} = budget
     remaining_ms = remaining_ms(budget, now_us)
-    channel_key = {instance_id, transport}
 
     cond do
       remaining_ms < @minimum_attempt_ms ->
@@ -122,7 +150,7 @@ defmodule LassoCore.Budget do
       count >= limit ->
         {:error, :dispatch_budget_exhausted}
 
-      dispatched?(budget, channel_key) ->
+      duplicate? ->
         {:error, :duplicate_dispatch}
 
       true ->

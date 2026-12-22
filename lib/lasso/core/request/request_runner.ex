@@ -60,6 +60,7 @@ defmodule Lasso.RPC.RequestRunner do
       runs: %{},
       set_aside: [],
       returned: [],
+      return: nil,
       kept: [],
       last_completed: nil,
       trap: nil
@@ -271,7 +272,9 @@ defmodule Lasso.RPC.RequestRunner do
         case returning(state) do
           {:ready, channel, set_aside} ->
             walk = %{walk | source: {channel, rest}}
-            candidate(%{state | walk: walk, set_aside: set_aside}, id, role, binding)
+            return = {channel.instance_id, channel.transport}
+            state = %{state | walk: walk, set_aside: set_aside, return: return}
+            candidate(state, id, role, binding)
 
           :waiting ->
             refuse(%{state | walk: walk}, id, binding, {:route, :hedge_returning})
@@ -285,7 +288,8 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A hedge that finds the block missing may have raced a block still reaching its upstream, so
   # its candidate goes back once, after the rest of the walk, when every attempt it raced has
-  # ended. Until then a walk with nothing else to send waits rather than end.
+  # ended and none is in flight on its instance. Until then a walk with nothing else to send
+  # waits rather than end. The budget admits that one repeat send to the candidate's channel.
   defp set_aside(%{returned: returned} = state, :hedge, channel, %{head_window: _}) do
     route = {channel.instance_id, channel.transport}
 
@@ -299,10 +303,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp set_aside(state, _role, _channel, _steer), do: state
 
-  defp returning(%{set_aside: set_aside, runs: runs, returned: returned}) do
+  defp returning(%{set_aside: set_aside, runs: runs, returned: returned} = state) do
     ready =
-      Enum.find_index(set_aside, fn {_channel, raced} ->
-        not Enum.any?(raced, &is_map_key(runs, &1))
+      Enum.find_index(set_aside, fn {channel, raced} ->
+        not Enum.any?(raced, &is_map_key(runs, &1)) and not racing?(state, channel)
       end)
 
     cond do
@@ -381,10 +385,9 @@ defmodule Lasso.RPC.RequestRunner do
   defp breaker_reason(:unidentified), do: nil
   defp breaker_reason(reason), do: reason
 
-  defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, role, binding) do
-    with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
-         {:ok, budget, timeout} <-
-           Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
+  defp reserve(%{walk: %{ctx: ctx} = walk, return: return} = state, id, role, binding) do
+    with {:ok, route, now, fallback} <- Shell.reservation(walk),
+         {:ok, budget, timeout} <- reserve_send(ctx.request.budget, route, now, fallback, return),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
       state = request(state, %{ctx.request | budget: budget})
       hedge_at = hedge_at(state, budget, timeout, fallback, now)
@@ -411,6 +414,12 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(state, id, binding, scope)
     end
   end
+
+  defp reserve_send(budget, {instance, transport} = route, now, fallback, route),
+    do: Budget.reserve_return(budget, instance, transport, now, fallback)
+
+  defp reserve_send(budget, {instance, transport}, now, fallback, _return),
+    do: Budget.reserve_dispatch(budget, instance, transport, now, fallback)
 
   defp hedge_at(%{engine: %{hedge: :budgeted}, walk: walk}, budget, timeout, fallback, now) do
     case Budget.hedge_after_ms(budget, timeout, fallback, Shell.route_latency(walk)) do

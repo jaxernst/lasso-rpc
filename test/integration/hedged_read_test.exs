@@ -112,6 +112,24 @@ defmodule Lasso.Integration.HedgedReadTest do
     end
   end
 
+  # The block can reach the hedge's provider while the first attempt is still in flight, so the
+  # serial walk, asking that provider later, would get the answer.
+  test "a hedge that found the block missing is asked once more when the walk runs out",
+       %{chain: chain} do
+    setup_providers([
+      %{id: "late-first", priority: 10, behavior: lacks_block_after("late-first", 400)},
+      %{id: "late-hedge", priority: 20, behavior: lacks_block_once("late-hedge")}
+    ])
+
+    response =
+      rpc(chain, "eth_getBalance", ["0x0000000000000000000000000000000000000001", "0x1"])
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "late-hedge"
+    assert calls("late-first") == 1
+    assert calls("late-hedge") == 2
+  end
+
   test "a block read at a block number waits on its provider without a hedge", %{chain: chain} do
     setup_providers([
       %{id: "block-slow", priority: 10, behavior: answers_after("block-slow", 400)},
@@ -219,6 +237,25 @@ defmodule Lasso.Integration.HedgedReadTest do
          send(observer, {:upstream_call, provider_id})
          Process.sleep(delay_ms)
          {:error, %{code: -32_000, message: "header not found"}}
+     end}
+  end
+
+  defp lacks_block_once(provider_id) do
+    observer = self()
+    asked = :counters.new(1, [])
+
+    {:conditional,
+     fn
+       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         send(observer, {:upstream_call, provider_id})
+         :counters.add(asked, 1, 1)
+
+         if :counters.get(asked, 1) == 1,
+           do: {:error, %{code: -32_000, message: "header not found"}},
+           else: {:ok, "0x1"}
      end}
   end
 
