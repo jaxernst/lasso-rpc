@@ -718,8 +718,8 @@ once in five minutes. Until its time expires, blocks that need only a header are
 too, and when no other instance is quick they read the answering route's own evidence, which
 judges its answer `same_source` and a later candidate's answer independently.
 
-The fetch skips a route that refuses
-`eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by declaration or as
+The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
+`eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, by the same rule (`UpstreamAdmission.declared?/1`) that keeps stale
 hedges off it. With no route left the answer is served unverified with `no_evidence_route`. It

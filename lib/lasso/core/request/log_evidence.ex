@@ -690,9 +690,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # The usable routes among the request's next candidates, one per upstream instance, opening a
-  # channel no request has used yet by `until_us`. Other instances are listed before the attempt's own
-  # route, until `by_speed/3` orders them, and that route may also appear in the candidates on another transport. Candidates all come from
-  # the request's one routing profile.
+  # channel no request has used yet by `until_us`. The attempt's own route comes last here, and
+  # may also appear in the candidates on another transport; `by_speed/3` decides the order they
+  # are read in. Candidates all come from the request's one routing profile.
   defp routes(channel, rest, until_us) do
     rest
     |> peek(until_us, @lookahead, [])
