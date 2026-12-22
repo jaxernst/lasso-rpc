@@ -360,8 +360,9 @@ defmodule Lasso.LogsPrunedRefusalTest do
            inspect(response)
   end
 
-  for nodes <- [6, 10] do
-    test "with #{nodes} pruned nodes and no archive an old logs read asks each node once", %{
+  # Learned cutoffs defer full nodes without removing them, so repeated reads still ask each.
+  for nodes <- [3, 6, 10] do
+    test "with #{nodes} pruned nodes and no archive every old logs read asks each node once", %{
       chain: chain
     } do
       nodes = unquote(nodes)
@@ -373,11 +374,11 @@ defmodule Lasso.LogsPrunedRefusalTest do
       await_reference_head(chain)
       {_status, %{message: message}} = @pruned
 
-      for read <- 1..3 do
+      for read <- 1..4 do
         assert %{"error" => %{"message" => ^message}} = rpc(chain, "eth_getLogs", @old_logs)
         sends = length(drain_calls())
         IO.puts("#{nodes} pruned nodes, no archive, read #{read}: #{sends} sends")
-        assert sends <= nodes
+        assert sends == nodes
       end
     end
   end

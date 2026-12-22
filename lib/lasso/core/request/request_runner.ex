@@ -212,6 +212,7 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(skipped(state), id, binding, {:route, :declared})
 
       {:error, reason} ->
+        state = if reason == :admission_timeout, do: mixed(state), else: state
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
     end
   end
@@ -360,7 +361,7 @@ defmodule Lasso.RPC.RequestRunner do
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
-            {release(state), %{budget_effect: :release}}
+            {release(mixed(state)), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
             state = note_history(state, refused?, attempt.error, observed)
@@ -480,6 +481,8 @@ defmodule Lasso.RPC.RequestRunner do
 
     %{state | walk: %{walk | ctx: %{ctx | history_refusal: marker}}}
   end
+
+  defp mixed(state), do: note_history(state, false, nil, %{})
 
   defp deadline_cut?(%{attempt_deadline_us: cutoff} = walk, %{ending: Ending.deadline()})
        when is_integer(cutoff),

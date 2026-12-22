@@ -560,9 +560,12 @@ three shallow upstreams used to fail at the send cap even when an archive upstre
 Block and receipt reads stay out until a case shows they need it. A logs read counts only an exact
 client refusal (`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also
 appears in range and plan limits that an archive would not lift. A history refusal also removes
-that provider's other channels from the walk, so an old read asks each provider at most once; one
-provider reachable over HTTP and WebSocket would otherwise refuse twice and use two of the cursor's
-channels. When the deadline ends a read whose every failure was a history refusal, the read answers
+that provider's other channels from the walk, so while the head reference is qualified an old read
+asks each provider at most once; one provider reachable over HTTP and WebSocket would otherwise
+refuse twice and use two of the cursor's channels. The exclusion is by provider id, while upstream
+identity is per instance, so every instance configured under that provider id is skipped. With the
+head reference lapsed, `before_reference?` is false, nothing is excluded and the read stops at three
+sends, as before. When the deadline ends a read whose every failure was a history refusal, the read answers
 with the last refusal instead of `deadline_exhausted`, so a caller sees why the read failed; any
 other failure in the read keeps the deadline error.
 
