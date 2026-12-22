@@ -108,7 +108,7 @@ defmodule LassoCore.LogEvidence do
     %{
       verdict: verdict,
       basis: basis(Map.values(sources), answering),
-      blocks: :lists.filtermap(&checked(Map.get(evidence, &1)), selectors)
+      blocks: :lists.flatmap(&checked(Map.get(evidence, &1)), selectors)
     }
   end
 
@@ -119,8 +119,8 @@ defmodule LassoCore.LogEvidence do
 
   defp checked(evidence) do
     case evidence_hash(evidence) do
-      nil -> false
-      hash -> {true, hash}
+      nil -> []
+      hash -> [hash]
     end
   end
 
