@@ -453,9 +453,15 @@ defmodule Lasso.RPC.RequestRunner do
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ),
-       do: Classify.constraint_kind(details) == :archival and Shell.prunable_history_read?(ctx)
+       do: Shell.prunable_history_read?(ctx) and history_wording?(ctx.method, details)
 
   defp history_refusal?(_ctx, _observed, _details), do: false
+
+  # Logs reads accept only exact client refusals; broad wording would free range limits.
+  defp history_wording?(method, details) when method in ["eth_getLogs", "eth_getFilterLogs"],
+    do: Classify.logs_history_refusal?(details)
+
+  defp history_wording?(_method, details), do: Classify.constraint_kind(details) == :archival
 
   defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
   defp fallback_source(walk, false), do: Shell.fallback_source(walk)

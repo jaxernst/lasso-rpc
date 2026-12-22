@@ -8,7 +8,25 @@ defmodule Lasso.LogsPrunedRefusalTest do
 
   @old_logs [%{fromBlock: "0x7b", toBlock: "0x7c"}]
 
-  @pruned {200, %{code: -32_000, message: "history pruned for the requested block"}}
+  # go-ethereum's refusal of logs below its pruned history.
+  @pruned {200, %{code: 4444, message: "pruned history unavailable"}}
+
+  @other_clients [
+    {"reth",
+     {200,
+      %{
+        code: 4444,
+        message: "pruned history unavailable: requested 123, earliest available 500"
+      }}},
+    {"Erigon",
+     {200,
+      %{
+        code: -32_000,
+        message:
+          "old data not available due to pruning: requested block 123, " <>
+            "history is available from block 500"
+      }}}
+  ]
 
   defmodule Upstream do
     import Plug.Conn
@@ -124,6 +142,25 @@ defmodule Lasso.LogsPrunedRefusalTest do
            inspect(response["lasso_meta"])
   end
 
+  for {client, reply} <- @other_clients do
+    test "an old logs read passes three #{client} pruned refusals to reach the archive", %{
+      chain: chain
+    } do
+      reply = unquote(Macro.escape(reply))
+
+      refusers =
+        for priority <- 1..3 do
+          add_upstream(chain, "full-#{priority}", priority, reply)
+        end
+
+      archive = add_upstream(chain, "archive", 4, :serve)
+      await_reference_head(chain)
+
+      assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
+      assert drain_calls() == refusers ++ [archive]
+    end
+  end
+
   # None of these wordings matches the pruned or archival patterns: the first two
   # are not capability refusals, and the third is one without history-loss wording.
   @unrecognised [
@@ -142,10 +179,56 @@ defmodule Lasso.LogsPrunedRefusalTest do
       }}}
   ]
 
+  # Near the exact client refusals, but not one: other 4444 texts, Nethermind's capitalised
+  # form, Erigon's state-read form, and wording no client sends.
+  @inexact_pruned [
+    {"4444 with another text", {200, %{code: 4444, message: "missing trie node"}}},
+    {"capitalised 4444", {200, %{code: 4444, message: "Pruned history unavailable"}}},
+    {"Erigon's state-read refusal",
+     {200,
+      %{
+        code: -32_000,
+        message:
+          "Pruned history unavailable: old data not available due to pruning: " <>
+            "requested block 123, history is available from block 500"
+      }}},
+    {"an unsent pruned wording",
+     {200, %{code: -32_000, message: "history pruned for the requested block"}}}
+  ]
+
+  # Range wording that also names archive access: a broad match would free each one.
+  @range_with_archive [
+    {"range wording with archive text 1",
+     {200,
+      %{
+        code: -32_000,
+        message:
+          "eth_getLogs is limited to 10000 blocks on the free tier; upgrade for archive access"
+      }}},
+    {"range wording with archive text 2",
+     {200,
+      %{
+        code: -32_000,
+        message: "requested range is too large: archive queries are not served on this plan"
+      }}},
+    {"range wording with archive text 3",
+     {200,
+      %{
+        code: -32_000,
+        message: "invalid block range; historical logs not indexed beyond 10000 blocks"
+      }}},
+    {"range wording with archive text 4",
+     {200,
+      %{
+        code: -32_000,
+        message: "exceeds limit of 10000 blocks; archive node required for older ranges"
+      }}}
+  ]
+
   @counted [
     {"a logs range limit", {200, %{code: -32_000, message: "block range too large"}}},
     {"a rate limit", {200, %{code: -32_005, message: "rate limit exceeded"}}}
-    | @unrecognised
+    | @unrecognised ++ @inexact_pruned ++ @range_with_archive
   ]
 
   for {label, reply} <- @counted do
@@ -254,9 +337,9 @@ defmodule Lasso.LogsPrunedRefusalTest do
     add_upstream(chain, "archive", 7, :serve)
     await_reference_head(chain)
 
-    {_status, %{message: message}} = @pruned
+    {_status, %{code: code, message: message}} = @pruned
     response = rpc(chain, "eth_getLogs", @old_logs)
-    assert %{"error" => %{"code" => -32_000, "message" => ^message}} = response, inspect(response)
+    assert %{"error" => %{"code" => ^code, "message" => ^message}} = response, inspect(response)
   end
 
   test "a read the deadline ends after a timeout and history refusals keeps the deadline error",
