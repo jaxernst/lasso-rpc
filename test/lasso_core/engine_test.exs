@@ -58,6 +58,7 @@ defmodule LassoCore.EngineTest do
   test "execution laws hold for hedged walks" do
     for seed <- 1..@law_seeds do
       :rand.seed(:exsss, {seed, seed * 7, seed * 11})
+
       policy = %{
         settle: :first_accepted,
         max_sends: pick([1, 2, 3]),

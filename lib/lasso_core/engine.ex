@@ -99,7 +99,7 @@ defmodule LassoCore.Engine do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
-      hedge_send: hedge_send(policy),
+      hedge_send: hedge_send(Map.get(policy, :hedge_send, :within_cap)),
       deadline_us: deadline_us,
       max_sends: max_sends,
       hedge: hedge,
@@ -117,8 +117,7 @@ defmodule LassoCore.Engine do
     }
   end
 
-  defp hedge_send(%{hedge_send: send}) when send in [:within_cap, :spare], do: send
-  defp hedge_send(policy) when not is_map_key(policy, :hedge_send), do: :within_cap
+  defp hedge_send(send) when send in [:within_cap, :spare], do: send
 
   @doc "Processes one event using the runner's clocks and returns commands in execution order."
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
