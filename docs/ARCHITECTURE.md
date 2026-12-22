@@ -651,25 +651,31 @@ filter out for its block without receipts; a positive bloom proves nothing.
 
 ### Log evidence check
 
-`Lasso.RPC.LogEvidence` checks an `eth_getLogs` answer against block evidence before the
-runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
+`Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
+the runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
 the verdict. A request is covered when its filter names one `blockHash`, or numeric
 `fromBlock` and `toBlock` at most two blocks apart, and `LogProof` can read its criteria. Any
-other filter is served as before and reported unverified.
+other filter is served as before and reported unverified. System reads (gap filling, probes,
+host reads) are not checked. Setting `:lasso, :log_evidence` to `false` turns the check off;
+it is read per request, so it takes effect on a running node.
 
 When the request sends its first logs attempt, each covered block missing from the cache gets
-one fetch process, claimed per chain and block in ETS, which every request wanting that block
+one fetch process, claimed per chain, profile and block in ETS, which every request wanting that block
 joins while it runs. A claim whose process died is taken over by the next request that finds
 it. The fetch picks the first of the request's next three candidates from another upstream
 instance, or the attempt's own route when none remains, skipping a route with a declared
 request budget or one that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`. It reads the header first, as a system request pinned to that route,
-outside the request's send budget. A verified header counts only for the block the request
+outside the request's send budget, with the `:log_evidence` observation activity, which reports
+to the route's breaker as neutral and asks for no probe. A verified header counts only for the block the request
 names, by hash or number, and only then is its bloom read. Receipts are read as soon as the
 header shows that any waiting filter's bloom admits the block, or when an answer has rows
 while the header is still out. A node runs at most 32 fetches. Verified headers and blocks
-are cached by hash, with a number-to-hash hint that a later verified header replaces, and
-evicted oldest first past 64 MB for the node.
+are cached by hash, shared by the chain's profiles, and evicted oldest first past 64 MB for
+the node. A header proves only its own hash, so the hint from a block number to its hash
+belongs to the profile whose route read it, and a later verified header at that number
+replaces it. A request uses a cached block only when it names the hash or its own profile's
+hint does.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer

@@ -66,13 +66,22 @@ defmodule Lasso.RPC.LogEvidence do
   @spec delivery_reserve_us() :: pos_integer()
   def delivery_reserve_us, do: @delivery_reserve_us
 
+  @doc """
+  Whether client `eth_getLogs` answers are checked. On unless the `:lasso, :log_evidence`
+  application setting is `false`, read per request, so an operator can stop the evidence reads
+  on a running node with `Application.put_env(:lasso, :log_evidence, false)`.
+  """
+  @spec enabled?() :: boolean()
+  def enabled?, do: Application.get_env(:lasso, :log_evidence, true) != false
+
   @doc "The most the node's cache of verified headers and blocks holds, in bytes."
   @spec cache_bytes() :: pos_integer()
   def cache_bytes, do: @cache_bytes
 
   @doc """
-  Starts the evidence for a client's logs request as it sends its first attempt. Any other
-  request, a system read among them, or one already started, keeps its plan.
+  Starts the evidence for a client's logs request as it sends its first attempt, unless the
+  operator has turned the check off. Any other request, a system read among them, or one
+  already started, keeps its plan.
   """
   @spec start(plan(), map()) :: plan()
   def start(
@@ -82,12 +91,15 @@ defmodule Lasso.RPC.LogEvidence do
           channel: %Channel{} = channel
         } = walk
       ) do
-    case LogEvidence.coverage(ctx.params) do
+    case enabled?() && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         begin({ctx.chain_id, channel.profile}, selectors, filter, channel, walk.rest)
 
       {:uncovered, _reason} = uncovered ->
         uncovered
+
+      false ->
+        nil
     end
   rescue
     error ->

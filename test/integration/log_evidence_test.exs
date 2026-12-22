@@ -453,6 +453,22 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
+  test "the operator setting turns the check off without a restart", %{chain: chain} do
+    add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+    Application.put_env(:lasso, :log_evidence, false)
+    on_exit(fn -> Application.delete_env(:lasso, :log_evidence) end)
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:omitted)
+    refute_receive {:verdict, _measurements, _metadata}, 200
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+
+    Application.delete_env(:lasso, :log_evidence)
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :missing}, :independent)
+  end
+
   test "a wide range is served unchanged as unverified", %{chain: chain} do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
 
