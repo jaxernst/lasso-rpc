@@ -130,6 +130,20 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("late-hedge") == 2
   end
 
+  test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do
+    setup_providers([
+      %{id: "answers-late", priority: 10, behavior: answers_after("answers-late", 400)},
+      %{id: "rejects-fast", priority: 20, behavior: rejects_params("rejects-fast")}
+    ])
+
+    response = rpc(chain, "eth_getBalance", @balance)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "answers-late"
+    assert calls("answers-late") == 1
+    assert calls("rejects-fast") == 1
+  end
+
   test "a block read at a block number waits on its provider without a hedge", %{chain: chain} do
     setup_providers([
       %{id: "block-slow", priority: 10, behavior: answers_after("block-slow", 400)},
@@ -256,6 +270,20 @@ defmodule Lasso.Integration.HedgedReadTest do
          if :counters.get(asked, 1) == 1,
            do: {:error, %{code: -32_000, message: "header not found"}},
            else: {:ok, "0x1"}
+     end}
+  end
+
+  defp rejects_params(provider_id) do
+    observer = self()
+
+    {:conditional,
+     fn
+       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         send(observer, {:upstream_call, provider_id})
+         {:error, %{code: -32_602, message: "invalid argument 0: hex string has length 0"}}
      end}
   end
 
