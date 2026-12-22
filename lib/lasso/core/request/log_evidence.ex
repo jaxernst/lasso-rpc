@@ -682,8 +682,9 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Evidence the profile's hint led to, at a height where a header read now names another hash,
   # is read again once per request and block within the same wait, and the answer judged again
-  # against it, through `prove_rows/4` and `confirm/5`. Without proven evidence in time the old
-  # evidence and verdict stay.
+  # against it, through `prove_rows/4` and `confirm/5`. The answering route is asked last, and its
+  # own block never judges its answer here: it already named that block, so it would only repeat
+  # itself. Without another source's proven evidence in time the old evidence and verdict stay.
   defp reread(verdict, plan, [], _rows, _channel, _until_us), do: {verdict, plan}
 
   defp reread(verdict, plan, stale, rows, channel, until_us) do
@@ -692,6 +693,7 @@ defmodule Lasso.RPC.LogEvidence do
     if until_us > now_us() do
       kept = {Map.take(plan.results, stale), Map.take(plan.sources, stale)}
       head = head(elem(plan.scope, 0))
+      {first, rest} = plan.candidates
 
       plan =
         stale
@@ -699,14 +701,15 @@ defmodule Lasso.RPC.LogEvidence do
           %{
             plan
             | results: Map.drop(plan.results, stale),
-              sources: Map.drop(plan.sources, stale)
+              sources: Map.drop(plan.sources, stale),
+              candidates: {channel, rest}
           },
           &fetch(&2, &1, plan.filter, head)
         )
         |> await(until_us)
 
-      fresh = Enum.filter(stale, &proven?(Map.get(plan.results, &1)))
-      plan = restore(plan, stale -- fresh, kept)
+      fresh = Enum.filter(stale, &proven_by_another?(plan, &1, channel.instance_id))
+      plan = restore(%{plan | candidates: {first, rest}}, stale -- fresh, kept)
 
       if fresh == [] do
         {verdict, plan}
@@ -720,9 +723,15 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp proven?({:verified, _block}), do: true
-  defp proven?({:ruled_out, _header}), do: true
-  defp proven?(_evidence), do: false
+  defp proven_by_another?(plan, selector, answering) do
+    case Map.get(plan.results, selector) do
+      {kind, _proof} when kind in [:verified, :ruled_out] ->
+        Map.get(plan.sources, selector) != answering
+
+      _unproven ->
+        false
+    end
+  end
 
   defp restore(plan, selectors, {results, sources}) do
     %{
@@ -747,7 +756,8 @@ defmodule Lasso.RPC.LogEvidence do
           if match?({:verified, _block}, found), do: found, else: bloom
         end)
 
-      plan = %{plan | results: results, proving: %{}}
+      fetched = for {s, {:verified, _}} <- plan.results, is_map_key(proving, s), do: s
+      plan = %{plan | results: results, proving: %{}, hinted: plan.hinted -- fetched}
       {LogEvidence.judge(plan.selectors, results, plan.filter, rows), plan}
     else
       {verdict, plan}

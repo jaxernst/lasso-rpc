@@ -119,6 +119,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp hash({:no_receipts, block}), do: hash(block)
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
 
+    defp reply(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
+
     defp reply(conn, request, {:raw, result}) do
       id = Jason.encode!(request["id"])
       send_resp(conn, 200, ~s({"jsonrpc":"2.0","id":#{id},"result":#{result}}))
@@ -252,9 +254,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
 
     # a's header names another block than the hint x left, so the block is read again, from a
-    # alone as the pin allows, and its bloom proves the empty answer.
+    # alone as the pin allows, which cannot settle a's own answer but leaves a fresh hint.
     assert %{"result" => []} = read.("a")
-    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :sources_disagree}, :independent)
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 2}
 
     assert %{"result" => []} = read.("a")
@@ -311,6 +313,28 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
            }
+  end
+
+  test "a liar that answers second never supplies the block its answer is judged against", %{
+    chain: chain
+  } do
+    key = moved_key(chain)
+    before = invented(:empty_bloom)
+    honest = {:switch, key, before, block()}
+
+    add_upstreams(chain, [
+      {"a", {:switch, key, [], :server_error}, honest},
+      {"x", {:switch, key, [], forged_rows()}, {:switch, key, before, invented(:absent_log)}},
+      {"b", [], honest},
+      {"c", [], honest}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, :independent)
+
+    :persistent_term.put(key, true)
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict({:unverified, :sources_disagree}, :independent)
   end
 
   test "a hinted block that cannot be read again keeps the answer held", %{chain: chain} do
