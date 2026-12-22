@@ -12,6 +12,10 @@ on:
   pull_request:
     branches: [main]
 
+concurrency:
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: true
+
 jobs:
   prometheus-dashboard:
     if: github.event_name != 'workflow_dispatch'
@@ -26,11 +30,38 @@ jobs:
           docker rm "$container_id"
           python3 scripts/check_prometheus_dashboard.py /tmp/lasso-promtool
 
-  test:
+  static:
     if: github.event_name != 'workflow_dispatch'
-    name: Test
+    name: Static checks
     runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: check
+      - run: scripts/check --part static
+
+  suite:
+    if: github.event_name != 'workflow_dispatch'
+    name: Suite
+    runs-on: ubuntu-26.04
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - run: scripts/check --part suite
+
+  tagged:
+    if: github.event_name != 'workflow_dispatch'
+    name: Integration, database and Anvil (${{ matrix.partition }}/3)
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3]
     env:
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
       LASSO_TEST_PUBLICATION_DATABASE_URL: postgresql://postgres:postgres@127.0.0.1:5432/lasso_publication_test
     services:
       postgres:
@@ -45,30 +76,29 @@ jobs:
           --health-interval 10s
           --health-timeout 5s
           --health-retries 5
-
     steps:
       - uses: actions/checkout@v4
-      - uses: erlef/setup-beam@v1
+      - uses: ./.github/actions/setup
         with:
-          elixir-version: "1.18.4"
-          otp-version: "28.0.4"
-          version-type: strict
-      - uses: actions/cache@v4
+          cache: test
+      - run: scripts/check --part tagged --partitions 3 --slowest-modules 10
+
+  harness:
+    if: github.event_name != 'workflow_dispatch'
+    name: Harness (${{ matrix.partition }}/6)
+    runs-on: ubuntu-26.04
+    strategy:
+      fail-fast: false
+      matrix:
+        partition: [1, 2, 3, 4, 5, 6]
+    env:
+      MIX_TEST_PARTITION: ${{ matrix.partition }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
         with:
-          path: |
-            deps
-            _build
-            priv/plts
-          key: ${{ runner.os }}-check-28.0.4-1.18.4-${{ hashFiles('mix.lock') }}
-      - uses: actions/setup-node@v4
-        with:
-          node-version: "22"
-      - uses: foundry-rs/foundry-toolchain@v1
-        with:
-          version: v1.4.4
-      - run: mix deps.get
-      - run: mix hex.audit
-      - run: scripts/check --full
+          cache: test-harness
+      - run: scripts/check --part harness --partitions 6 --slowest-modules 10
 
   docker:
     if: github.event_name != 'workflow_dispatch'

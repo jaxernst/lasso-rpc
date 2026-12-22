@@ -133,6 +133,21 @@ defmodule Lasso.Integration.LogFilterTest do
     refute_received {:get_logs, "b", _}
   end
 
+  # The breaker opens after five consecutive failures and is shared by every method and
+  # caller, while a mismatch depends on one caller's filter.
+  test "repeated foreign logs never block the provider for other requests", %{chain: chain} do
+    add_upstreams(chain, [{"a", 1, [log(@foreign, 0, "21")]}])
+
+    for _ <- 1..8 do
+      response = get_logs(chain, %{"address" => @wanted})
+      assert %{"error" => %{"message" => "Invalid upstream response"}} = response
+      assert_receive {:get_logs, "a", _}
+    end
+
+    {response, _} = rpc(chain, balance_request(1), nil)
+    assert response["result"] == "0x100"
+  end
+
   test "addresses compare as bytes, whatever their hex case", %{chain: chain} do
     logs = [log(String.upcase(@wanted) |> String.replace_prefix("0X", "0x"), 0, "11")]
     add_upstreams(chain, [{"a", 1, logs}])

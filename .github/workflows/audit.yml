@@ -1,0 +1,52 @@
+name: Dependency audit
+
+on:
+  schedule:
+    - cron: "17 6 * * *"
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths: [mix.lock]
+
+permissions:
+  contents: read
+  issues: write
+
+jobs:
+  audit:
+    name: Dependency audit
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: erlef/setup-beam@v1
+        with:
+          elixir-version: "1.18.4"
+          otp-version: "28.0.4"
+          version-type: strict
+      - run: mix deps.get
+      - name: Audit Hex dependencies
+        run: mix hex.audit 2>&1 | tee "$RUNNER_TEMP/audit.txt"
+      - name: Report a failing scheduled audit in an issue
+        if: failure() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          title="Dependency audit is failing"
+          body="$(printf '[Audit run](%s) on %s found:\n\n```\n%s\n```\n' "$RUN_URL" "$GITHUB_SHA" "$(cat "$RUNNER_TEMP/audit.txt" 2>/dev/null || echo 'no audit output; see the run')")"
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search "\"$title\" in:title" --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
+          else
+            gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label bug --body "$body"
+          fi
+      - name: Close the failing-audit issue once the audit passes
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search '"Dependency audit is failing" in:title' --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "[Audit run]($RUN_URL) passed."
+          fi

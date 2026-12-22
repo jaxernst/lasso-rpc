@@ -5,7 +5,7 @@ defmodule Lasso.RPC.ExecutionProjector do
   `Lasso.RPC.ExecutionEnding`.
   """
 
-  alias Lasso.RPC.ExecutionEnding
+  alias Lasso.RPC.{AttemptTerminal, ExecutionEnding}
   alias LassoCore.Projection
 
   @spec project(struct(), 1) :: Projection.t()
@@ -20,7 +20,7 @@ defmodule Lasso.RPC.ExecutionProjector do
 
     case Projection.project(ending, 1) do
       :unsupported -> unsupported(1)
-      projection -> projection
+      projection -> breaker_effect(projection, fact)
     end
   end
 
@@ -32,6 +32,13 @@ defmodule Lasso.RPC.ExecutionProjector do
 
   def qualify(%{diagnostic: :upstream_success} = projection, :policy_rejected),
     do: Projection.qualify(projection, :policy_rejected)
+
+  # Whether a reply fits the filter depends on what one caller asked, and the breaker is
+  # shared by every caller and method, so a mismatch fails over without touching it.
+  defp breaker_effect(projection, %AttemptTerminal.InvalidResponse{reason: :log_filter_mismatch}),
+    do: %{projection | breaker_effect: :none}
+
+  defp breaker_effect(projection, _fact), do: projection
 
   defp unsupported(version),
     do: raise(ArgumentError, "unsupported projector version: #{inspect(version)}")

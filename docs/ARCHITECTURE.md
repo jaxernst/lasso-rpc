@@ -614,9 +614,11 @@ judged like any other: the flag says the block was reorganized away, not that th
 belongs to a different filter, and exempting it would let a wrong row through. One broken
 constraint disqualifies the whole reply, whatever else was left unchecked. The attempt
 releases its capacity, reports `log_filter_mismatch` as an invalid upstream response and
-counts as a reliability failure. Failover stays within the request's existing candidates,
-pins and send budget, and costs no extra provider call. If every attempt breaks the filter,
-the client receives an error. Lasso never trims the result or substitutes an empty array.
+counts as a reliability failure, which ranks the route lower for `eth_getLogs` in the caller's
+profile. It never touches the route's circuit breaker, which every method and caller shares,
+because a mismatch depends on one caller's filter. Failover stays within the request's
+existing candidates, pins and send budget, and costs no extra provider call. If every attempt
+breaks the filter, the client receives an error. Lasso never trims the result or substitutes an empty array.
 
 A constraint that mainstream clients could read differently is left unchecked and never
 penalizes a provider:
@@ -1535,11 +1537,13 @@ refuses it.
 
 ### scripts/check
 
-`scripts/check` is the local and CI gate; CI runs `scripts/check --full`. It runs the
+`scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
 cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
-suites, the harness and the distribution tests.
+suites, the harness and the distribution tests. CI runs each part of `--full`
+(`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the
+harness across runners with `mix test --partitions`.
 
 `scripts/request-cost` serves read, failover, batch and WebSocket request shapes through the
 harness on one scheduler and counts reductions and allocated words per request. `--check` compares each

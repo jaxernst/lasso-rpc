@@ -2,39 +2,54 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 
-usage="Usage: scripts/check [--full]
+usage="Usage: scripts/check [--full | --part static | --part suite|tagged|harness [mix test args]]
   Runs format, test compile, the lasso_core cycle check, credo, the feature map, the lasso_core
-  tests, the closed-loop learning gate and the request-cost check. --full adds
-  the dev compile, Dialyzer, the full suite, the tagged suites, the harness, the downstream host and
-  the distribution tests."
+  tests, the closed-loop learning gate and the request-cost check. --full runs every part:
+    static   the checks above, the dev compile, Dialyzer, the downstream host and the
+             distribution tests
+    suite    the full suite
+    tagged   the integration, database and Anvil suites
+    harness  the harness
+  CI runs each part as its own job; extra arguments such as --partitions 3 reach mix test."
 
-full=false
-case "${1:-}" in
-  "") ;;
-  --full) full=true; shift ;;
-  *) echo "$usage" >&2; exit 2 ;;
-esac
-if (($#)); then echo "$usage" >&2; exit 2; fi
+quick() {
+  mix format --check-formatted
+  MIX_ENV=test mix compile --force --warnings-as-errors
+  cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
+  if [[ "$cycles" == *lib/lasso_core/* ]]; then
+    printf '%s\n' "$cycles" >&2
+    exit 1
+  fi
+  mix credo --strict
+  node scripts/feature-map.mjs
+  mix test test/lasso_core test/lasso/core/provider_knowledge
+  scripts/request-cost --check
+}
 
-mix format --check-formatted
-MIX_ENV=test mix compile --force --warnings-as-errors
-cycles="$(MIX_ENV=test mix xref graph --format cycles --label compile-connected)"
-if [[ "$cycles" == *lib/lasso_core/* ]]; then
-  printf '%s\n' "$cycles" >&2
-  exit 1
-fi
-mix credo --strict
-node scripts/feature-map.mjs
-mix test test/lasso_core test/lasso/core/provider_knowledge
-scripts/request-cost --check
-
-if "$full"; then
+static() {
+  quick
   mix compile --force --warnings-as-errors
   mkdir -p priv/plts
   mix dialyzer --format github
-  mix test
-  mix test --only integration --only publication_db --only anvil
-  scripts/verify-harness
   (cd fixtures/downstream_host && MIX_ENV=test mix compile --warnings-as-errors && MIX_ENV=test mix test --warnings-as-errors)
   python3 -m unittest discover -s scripts/distribution -p 'test_*.py'
-fi
+}
+
+suite() { mix test "$@"; }
+tagged() { mix test --only integration --only publication_db --only anvil "$@"; }
+harness() { scripts/verify-harness "$@"; }
+
+fail_usage() { echo "$usage" >&2; exit 2; }
+
+case "${1:-}" in
+  "") (($# == 0)) || fail_usage; quick ;;
+  --full) (($# == 1)) || fail_usage; static; suite; tagged; harness ;;
+  --part)
+    case "${2:-}" in
+      static) (($# == 2)) || fail_usage; static ;;
+      suite | tagged | harness) part="$2"; shift 2; "$part" "$@" ;;
+      *) fail_usage ;;
+    esac
+    ;;
+  *) fail_usage ;;
+esac
