@@ -250,6 +250,8 @@ defmodule Lasso.LimitsComparison.Mock do
   @moduledoc false
   # A synthetic upstream. Its kind sets how it answers old reads:
   #   deep   serves every block
+  #   deep_2500k serves blocks younger than 2,500,000 and refuses older ones with the
+  #          -32602 state-window wording, so it passes every probe yet stops short of the oldest reads
   #   w1k    refuses reads 1,000 blocks old or older with geth's pruned-state wording
   #   w10k   the same with a 10,000-block window
   #   e      refuses old state like w1k but answers old logs with []
@@ -340,6 +342,11 @@ defmodule Lasso.LimitsComparison.Mock do
   @doc "How a mock of `kind` answers a read `age` blocks old; `coin` is R's draw for this call."
   def action(_kind, _method, nil, _coin), do: :serve
   def action(:deep, _method, _age, _coin), do: :serve
+
+  def action(:deep_2500k, _method, age, _coin) when age >= 2_500_000,
+    do: {:refuse, :state_window}
+
+  def action(:deep_2500k, _method, _age, _coin), do: :serve
 
   def action(:r, _method, age, coin) when coin < @r_refusal_rate and age >= 1_000,
     do: {:refuse, :state_window}
@@ -468,9 +475,10 @@ defmodule Lasso.LimitsComparison.Client do
 
   def child_spec, do: {Finch, name: @finch, pools: %{default: [size: 200]}}
 
-  def rpc(chain, method, params) do
+  def rpc(strategy, chain, method, params) do
     port = LassoWeb.Endpoint.config(:http)[:port]
-    post("http://127.0.0.1:#{port}/rpc/#{chain}?include_meta=body", method, params, [])
+    path = if strategy == :priority, do: "priority/#{chain}", else: "#{chain}"
+    post("http://127.0.0.1:#{port}/rpc/#{path}?include_meta=body", method, params, [])
   end
 
   def post(url, method, params, headers) do
@@ -642,24 +650,38 @@ defmodule Lasso.LimitsComparison.Run do
 
   @profile "public"
   @topologies %{
-    t_many: [d1: :deep, d2: :deep, r: :r, w1k: :w1k, w10k: :w10k, e: :e, ua: :u_a, ub: :u_b],
+    t_many: [
+      d1: :deep,
+      d2: :deep_2500k,
+      r: :r,
+      w1k: :w1k,
+      w10k: :w10k,
+      e: :e,
+      ua: :u_a,
+      ub: :u_b
+    ],
     t_few: [d1: :deep, w1ka: :w1k, w1kb: :w1k, w10k: :w10k, r: :r, e: :e, ua: :u_a, ub: :u_b]
   }
   @today %{age: 128}
   @probe_ages [100, 1_000, 10_000, 100_000, 2_000_000]
+  @probe_repeats 5
 
   def setup(spec, out) do
     chain = 740_000_000 + System.unique_integer([:positive, :monotonic])
 
     run_id =
-      Enum.join([spec.arm, spec.topology, spec.mode, "s#{spec.seed}"], "-") <>
-        if(spec.rerun, do: "-rerun", else: "")
+      [spec.arm, spec.topology, spec.mode, "s#{spec.seed}"]
+      |> Kernel.++(if spec.strategy == :priority, do: [], else: [spec.strategy])
+      |> Kernel.++(if spec.replica == 0, do: [], else: ["x#{spec.replica}"])
+      |> Kernel.++(if spec.rerun, do: ["rerun"], else: [])
+      |> Enum.join("-")
+
+    topology = Map.fetch!(@topologies, spec.topology)
+    order = route_order(spec.seed, Keyword.keys(topology))
 
     providers =
-      @topologies
-      |> Map.fetch!(spec.topology)
-      |> Enum.with_index(1)
-      |> Enum.map(fn {{name, kind}, priority} ->
+      Enum.map(topology, fn {name, kind} ->
+        priority = Enum.find_index(order, &(&1 == name)) + 1
         mock(run_id, chain, spec.seed, name, kind, priority, out)
       end)
       |> Enum.map(&Map.put(&1, :declaration, declaration(spec, &1, out, run_id)))
@@ -677,6 +699,9 @@ defmodule Lasso.LimitsComparison.Run do
       topology: spec.topology,
       mode: spec.mode,
       seed: spec.seed,
+      strategy: spec.strategy,
+      replica: spec.replica,
+      route_order: order,
       chain: chain,
       interval_ms: spec.interval_ms,
       request_count: length(spec.requests),
@@ -685,6 +710,19 @@ defmodule Lasso.LimitsComparison.Run do
     })
 
     run
+  end
+
+  @doc "The route order a seed fixes for `/rpc/priority`, identical for every arm."
+  def route_order(seed, names) do
+    state = :rand.seed_s(:exsss, {seed, 15_485_863, 32_452_843})
+
+    {keyed, _state} =
+      Enum.map_reduce(names, state, fn name, state ->
+        {key, state} = :rand.uniform_s(state)
+        {{key, name}, state}
+      end)
+
+    keyed |> Enum.sort() |> Enum.map(&elem(&1, 1))
   end
 
   defp mock(run_id, chain, seed, name, kind, priority, out) do
@@ -710,7 +748,7 @@ defmodule Lasso.LimitsComparison.Run do
   end
 
   # A: today's declarations. B: none. B′: today's declaration kept only on the provider that
-  # answers old logs with []. C: the deepest probe age each resource proved.
+  # answers old logs with []. C: a limit only where the probes observed an edge.
   defp declaration(%{arm: :a, topology: :t_few}, %{kind: :deep}, _out, _run_id), do: nil
   defp declaration(%{arm: :a}, _provider, _out, _run_id), do: @today
   defp declaration(%{arm: :b}, _provider, _out, _run_id), do: nil
@@ -718,24 +756,49 @@ defmodule Lasso.LimitsComparison.Run do
   defp declaration(%{arm: :b_prime}, _provider, _out, _run_id), do: nil
 
   defp declaration(%{arm: :c}, provider, out, run_id) do
-    depths = probe(provider)
+    results =
+      Map.new(Chain.methods(), fn method ->
+        {Chain.resource(method),
+         for age <- @probe_ages do
+           {age, for(_ <- 1..@probe_repeats, do: proves?(provider, method, age))}
+         end}
+      end)
+
+    limits = Map.new(results, fn {resource, by_age} -> {resource, limit(by_age)} end)
 
     Out.write(out, :events, %{
       type: "probe",
       run_id: run_id,
       provider: provider.id,
       kind: provider.kind,
-      depths: depths
+      repeats: @probe_repeats,
+      calls: length(Chain.methods()) * length(@probe_ages) * @probe_repeats,
+      served: Map.new(results, fn {resource, by_age} -> {resource, Map.new(by_age, fn {age, rs} -> {age, Enum.count(rs, & &1)} end)} end),
+      limits: limits
     })
 
-    %{logs: %{age: depths.logs}, state: %{age: depths.state}}
+    case for {resource, age} <- limits, is_integer(age), into: %{}, do: {resource, %{age: age}} do
+      declared when map_size(declared) == 0 -> nil
+      declared -> declared
+    end
   end
 
-  defp probe(provider) do
-    Map.new(Chain.methods(), fn method ->
-      proven = for age <- @probe_ages, proves?(provider, method, age), do: age
-      {Chain.resource(method), Enum.max(proven, fn -> 0 end)}
-    end)
+  @doc """
+  The limit probes support for one resource: none when any age gave mixed results or the deepest
+  probe was served, else the deepest age served before the first refusal.
+  """
+  def limit(by_age) do
+    {deepest, deepest_results} = List.last(by_age)
+
+    cond do
+      Enum.any?(by_age, fn {_age, results} -> length(Enum.uniq(results)) > 1 end) -> nil
+      deepest == 2_000_000 and Enum.all?(deepest_results) -> nil
+      true ->
+        by_age
+        |> Enum.take_while(fn {_age, results} -> Enum.all?(results) end)
+        |> Enum.map(&elem(&1, 0))
+        |> Enum.max(fn -> 0 end)
+    end
   end
 
   defp proves?(provider, method, age) do
@@ -780,7 +843,10 @@ defmodule Lasso.LimitsComparison.Run do
 
   defp declared(nil), do: %{logs: nil, state: nil}
   defp declared(%{age: age}), do: %{logs: age, state: age}
-  defp declared(%{logs: %{age: logs}, state: %{age: state}}), do: %{logs: logs, state: state}
+  defp declared(declaration), do: %{logs: age(declaration[:logs]), state: age(declaration[:state])}
+
+  defp age(%{age: age}), do: age
+  defp age(nil), do: nil
 
   def await_head(run), do: await_head(run.chain, now() + 180_000)
 
@@ -821,7 +887,7 @@ defmodule Lasso.LimitsComparison.Run do
     else
       spec =
         run
-        |> Map.take([:arm, :topology, :mode, :seed, :interval_ms, :requests])
+        |> Map.take([:arm, :topology, :mode, :seed, :strategy, :replica, :interval_ms, :requests])
         |> Map.put(:rerun, true)
 
       fresh = :global.trans({{__MODULE__, :setup}, self()}, fn -> setup(spec, out) end)
@@ -849,7 +915,7 @@ defmodule Lasso.LimitsComparison.Run do
     block = Chain.head() - age
     address = Chain.marker(index)
     started = now()
-    response = Client.rpc(run.chain, method, Chain.params(method, block, address))
+    response = Client.rpc(run.strategy, run.chain, method, Chain.params(method, block, address))
     finished = now()
 
     calls =
@@ -903,12 +969,12 @@ defmodule Lasso.LimitsComparison.SelfTest do
   # Known answers for the verdict function, the mocks' windows and R's coin, and proof that
   # every refusal wording teaches archival depth.
 
-  alias Lasso.LimitsComparison.{Chain, Mock, Out}
+  alias Lasso.LimitsComparison.{Chain, Mock, Out, Run}
   alias LassoCore.Classify
 
   def run(out) do
     results =
-      for {name, actual, expected} <- verdicts() ++ windows() ++ refusals() ++ seeds() do
+      for {name, actual, expected} <- verdicts() ++ windows() ++ refusals() ++ limits() ++ seeds() do
         %{
           name: name,
           ok: actual == expected,
@@ -963,6 +1029,8 @@ defmodule Lasso.LimitsComparison.SelfTest do
   defp windows do
     [
       {:deep, "eth_call", 3_000_000, nil, :serve},
+      {:deep_2500k, "eth_getLogs", 2_000_000, nil, :serve},
+      {:deep_2500k, "eth_call", 3_000_000, nil, {:refuse, :state_window}},
       {:w1k, "eth_call", 950, nil, :serve},
       {:w1k, "eth_call", 1_000, nil, {:refuse, :missing_trie_node}},
       {:w1k, "eth_getLogs", 1_050, nil, {:refuse, :history_pruned}},
@@ -1013,6 +1081,30 @@ defmodule Lasso.LimitsComparison.SelfTest do
     end
   end
 
+  defp limits do
+    ages = [100, 1_000, 10_000, 100_000, 2_000_000]
+    probe = fn served -> Enum.zip(ages, served) end
+    all = List.duplicate(true, 5)
+    none = List.duplicate(false, 5)
+
+    [
+      {"a route serving the deepest probe is undeclared", Run.limit(probe.([all, all, all, all, all])),
+       nil},
+      {"a clear edge declares the deepest age served before it",
+       Run.limit(probe.([all, all, none, none, none])), 1_000},
+      {"mixed results at one age leave the route undeclared",
+       Run.limit(probe.([all, all, [true, false, true, true, true], all, all])), nil},
+      {"the first refusal sets the edge even if deeper ages are served",
+       Run.limit(probe.([all, none, all, none, none])), 100},
+      {"a route refusing every probe is declared at age 0",
+       Run.limit(probe.([none, none, none, none, none])), 0},
+      {"the priority order is fixed by the seed",
+       Run.route_order(7, [:a, :b, :c, :d]) == Run.route_order(7, [:a, :b, :c, :d]), true},
+      {"the priority order is a permutation",
+       Enum.sort(Run.route_order(7, [:a, :b, :c, :d])), [:a, :b, :c, :d]}
+    ]
+  end
+
   defp seeds do
     refusals = Enum.count(1..10_000, &(Chain.coin(1, "serve", &1) < 0.3))
     pairs = for method <- Chain.methods(), age <- Chain.ages(), do: {method, age}
@@ -1034,7 +1126,8 @@ defmodule Lasso.LimitsComparison.Harness do
 
   @arms [:a, :b, :b_prime, :c]
   @scored_cells [{:t_many, :burst}, {:t_many, :steady}, {:t_few, :burst}, {:t_few, :steady}]
-  @practice_seed 101
+  @side_arms [:b_prime, :c]
+  @practice_seed 102
   @paces %{burst: {500, 2_400}, steady: {180, 60_000}, practice: {60, 2_400}}
   @tables [
     limits_comparison_calls: [:bag, :public, :named_table, write_concurrency: true],
@@ -1046,11 +1139,25 @@ defmodule Lasso.LimitsComparison.Harness do
     limits_comparison_leaks: [:bag, :public, :named_table]
   ]
 
-  def specs("practice"), do: specs([@practice_seed], [{:t_many, :practice}, {:t_few, :practice}])
-  def specs("scored"), do: specs(1..5, @scored_cells)
+  @doc """
+  Every arm under `/rpc/priority` is scored. With `side?`, B′ and C also run under the default
+  balanced_fast strategy, unscored. Practice `replicas` repeat the practice cells to load the
+  runner at least as hard as the scored run.
+  """
+  def specs("practice", side?, replicas),
+    do: specs([@practice_seed], [{:t_many, :practice}, {:t_few, :practice}], side?, replicas)
 
-  defp specs(seeds, cells) do
-    for seed <- seeds, {topology, mode} <- cells, arm <- @arms do
+  def specs("scored", side?, _replicas), do: specs(1..5, @scored_cells, side?, 1)
+
+  defp specs(seeds, cells, side?, replicas) do
+    strategies =
+      [{:priority, @arms}] ++ if(side?, do: [{:balanced_fast, @side_arms}], else: [])
+
+    for replica <- 0..(replicas - 1),
+        seed <- seeds,
+        {topology, mode} <- cells,
+        {strategy, arms} <- strategies,
+        arm <- arms do
       {count, interval} = Map.fetch!(@paces, mode)
 
       %{
@@ -1058,6 +1165,8 @@ defmodule Lasso.LimitsComparison.Harness do
         topology: topology,
         mode: mode,
         seed: seed,
+        strategy: strategy,
+        replica: replica,
         interval_ms: interval,
         requests: Chain.requests(seed, count),
         rerun: false
@@ -1066,7 +1175,7 @@ defmodule Lasso.LimitsComparison.Harness do
   end
 
   @doc "Runs every arm of every cell at once in this node and returns the isolation violations."
-  def run(mode, dir) do
+  def run(mode, side?, replicas, dir) do
     for {name, opts} <- @tables, do: :ets.new(name, opts)
     out = Out.open(dir)
     failures = SelfTest.run(out)
@@ -1074,7 +1183,7 @@ defmodule Lasso.LimitsComparison.Harness do
     :ok = Watch.start(out)
 
     runs =
-      for spec <- specs(mode) do
+      for spec <- specs(mode, side?, replicas) do
         run = :global.trans({{Run, :setup}, self()}, fn -> Run.setup(spec, out) end)
         Watch.add(run)
         run

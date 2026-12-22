@@ -16,6 +16,8 @@ jobs:
     env:
       LIMITS_MODE: practice
       LIMITS_OUT: ${{ github.workspace }}/limits_out
+      LIMITS_SIDE: "1"
+      LIMITS_REPLICAS: "10"
     steps:
       - uses: actions/checkout@v4
       - uses: ./.github/actions/setup
@@ -32,7 +34,11 @@ jobs:
             exit 1
           }
       - name: Run the arms
-        run: MIX_ENV=test mix test --only limits_comparison test/limits_comparison
+        run: |
+          python3 test/limits_comparison/cpu.py "$LIMITS_OUT" &
+          sampler=$!
+          trap 'kill $sampler' EXIT
+          MIX_ENV=test mix test --only limits_comparison test/limits_comparison
       - name: Score
         if: always()
         run: |
