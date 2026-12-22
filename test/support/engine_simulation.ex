@@ -425,7 +425,7 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp arrived(_sim, upstream), do: upstream
 
-  defp refused(sim, upstream), do: note(sim, {:refused, upstream.route, sim.in_flight != []})
+  defp refused(sim, upstream), do: note(sim, {:refused, upstream.route})
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}
