@@ -83,17 +83,28 @@ defmodule Lasso.RPC.RequestRunner do
       outcome = Shell.ended_candidate(run.span, RequestOwner.stop(run.owned, :superseded))
       ProviderCapacity.release(run.lease)
       Capacity.release(outcome.result, :hedge_lost)
+      Shell.effect(:release_receipt, run.fields)
     end)
 
     Process.flag(:trap_exit, trap)
   end
 
-  # Reads whose answer the runner holds or rewrites (head policy, missing-block recovery)
-  # stay serial.
-  defp hedge_policy(%{request: %{budget: %{execution_safety: :replay_safe}}} = ctx) do
-    if is_nil(ctx.head_policy) and is_nil(MissingBlock.height(ctx)),
-      do: :budgeted,
-      else: :none
+  # Only client reads race. Reads whose answer the runner holds or rewrites (head policy,
+  # missing-block recovery) stay serial. A state read at a block number reports a missing block
+  # as an error, which steers the next send instead of holding an answer, so it can race.
+  @pinned_state_reads ~w(eth_call eth_getBalance eth_getTransactionCount eth_getCode
+                         eth_getStorageAt)
+
+  defp hedge_policy(
+         %{
+           opts: %{request_origin: :client},
+           request: %{budget: %{execution_safety: :replay_safe}}
+         } = ctx
+       ) do
+    if is_nil(ctx.head_policy) and
+         (is_nil(MissingBlock.height(ctx)) or ctx.method in @pinned_state_reads),
+       do: :budgeted,
+       else: :none
   end
 
   defp hedge_policy(_ctx), do: :none
@@ -355,6 +366,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp send_attempt(%{walk: walk} = state, id, binding, lease, hedge_at) do
     state = trap(state)
+    state = runs(state, state.runs)
 
     run = %{
       lease: lease,
@@ -364,7 +376,7 @@ defmodule Lasso.RPC.RequestRunner do
       context: Map.take(walk.ctx, @attempt_context)
     }
 
-    case Shell.start_candidate(walk) do
+    case start_candidate(walk, lease) do
       {:running, owned, span} ->
         run = Map.merge(run, %{owned: owned, span: span})
         await(runs(state, Map.put(state.runs, id, run)))
@@ -372,6 +384,14 @@ defmodule Lasso.RPC.RequestRunner do
       {:ended, outcome} ->
         completed(state, id, run, outcome)
     end
+  end
+
+  defp start_candidate(walk, lease) do
+    Shell.start_candidate(walk)
+  catch
+    kind, reason ->
+      ProviderCapacity.release(lease)
+      :erlang.raise(kind, reason, __STACKTRACE__)
   end
 
   # One attempt in flight hedges at its hedge point; every racing attempt reports when it ends.
@@ -410,41 +430,48 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # An attempt sent before the one that settled the request was overtaken and records a
-  # deadline at this moment, censored so its breaker counts nothing; a later one, or any at the
-  # caller's exit, is cancelled. Its response bytes are released, since the request is served by
-  # another attempt or by no one.
+  # deadline at this moment; a later one, or any at the caller's exit, is cancelled. One whose
+  # completion was already queued keeps it. Its response bytes are released, since the request
+  # is served by another attempt or by no one.
   defp cancel_run(state, id, reason) do
     case Map.pop(state.runs, id) do
       {nil, _runs} ->
         state
 
       {run, runs} ->
+        state = runs(state, runs)
         stop = stop_reason(reason, id, state.last_completed)
-        outcome = run.owned |> RequestOwner.stop(stop) |> censored(reason)
-        outcome = Shell.ended_candidate(run.span, outcome)
-        ProviderCapacity.release(run.lease)
+        outcome = stop_run(run, stop)
         Capacity.release(outcome.result, :hedge_lost)
 
         {observed, _report, _walk} =
           Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
 
-        entry = Map.merge(%{outcome: stop, category: nil, code: nil}, role(state, id))
+        entry = Map.merge(raced_entry(observed, stop), role(state, id))
         position = if reason == :winner, do: :before_last, else: :last
         ctx = RequestContext.runner_raced(state.walk.ctx, observed, entry, position)
-        untrap(runs(%{state | walk: %{state.walk | ctx: ctx}}, runs))
+        untrap(%{state | walk: %{state.walk | ctx: ctx}})
     end
   end
 
+  defp stop_run(run, stop) do
+    Shell.ended_candidate(run.span, RequestOwner.stop(run.owned, stop))
+  after
+    ProviderCapacity.release(run.lease)
+  end
+
+  defp raced_entry(%{ending: Ending.response(kind: :success)}, _stop),
+    do: %{outcome: :success, category: nil, code: nil}
+
+  defp raced_entry(%{ending: Ending.response()} = observed, _stop) do
+    {category, code} = Request.attempt_error_summary(observed.error)
+    %{outcome: :error, category: category, code: code}
+  end
+
+  defp raced_entry(_observed, stop), do: %{outcome: stop, category: nil, code: nil}
+
   defp stop_runs(%{runs: runs} = state),
     do: Enum.reduce(Map.keys(runs), state, &cancel_run(&2, &1, :revoked))
-
-  defp censored(
-         %{result: {:error, :deadline_expired}, projection: projection} = outcome,
-         :winner
-       ),
-       do: %{outcome | projection: %{projection | breaker_effect: :none}}
-
-  defp censored(outcome, _reason), do: outcome
 
   defp stop_reason(:caller, _id, _settled) do
     if RequestOwner.shutdown_requested?(), do: :owner_shutdown, else: :caller_abandoned

@@ -62,6 +62,10 @@ defmodule Lasso.Test.EngineSimulation do
   defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
   defp hedge_point(_sim), do: nil
 
+  # Like the runner, a missing block's head window is read from the cursor as the report lands.
+  defp deliver(sim, {:report, id, upstream}),
+    do: deliver(sim, {:result, id, evidence(upstream.result, upstream, sim)})
+
   defp deliver(sim, {:result, id, _} = event),
     do: step(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}, event)
 
@@ -224,7 +228,7 @@ defmodule Lasso.Test.EngineSimulation do
          gate: :open,
          result: {:failure, _, _, _, %{budget_effect: :release}} = result
        }),
-       do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim)})
+       do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim.current, sim)})
 
   defp check_gate(sim, id, _binding, %{gate: :open} = upstream) do
     hedge_at = if sim.hedge_after, do: sim.now + sim.hedge_after, else: :spent
@@ -246,12 +250,13 @@ defmodule Lasso.Test.EngineSimulation do
     sim =
       if length(sim.sends) == sim.gone_at, do: enqueue(sim, at, {:abort, :caller_gone}), else: sim
 
-    enqueue(sim, at, {:result, id, evidence(upstream.result, sim)})
+    enqueue(sim, at, {:report, id, upstream})
   end
 
   defp evidence(
          {:failure, route, :block_not_available, :fallback, _},
-         %{current: %{steer: {method, height}}} = sim
+         %{steer: {method, height}},
+         sim
        ) do
     [:head_window | _] = Engine.result_evidence().block_not_available
 
@@ -272,7 +277,7 @@ defmodule Lasso.Test.EngineSimulation do
     {:failure, route, :block_not_available, :fallback, %{head_window: {method, heads}}}
   end
 
-  defp evidence(result, _sim), do: result
+  defp evidence(result, _upstream, _sim), do: result
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}

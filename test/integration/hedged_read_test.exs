@@ -6,6 +6,7 @@ defmodule Lasso.Integration.HedgedReadTest do
   import Phoenix.ConnTest
   import Plug.Conn
 
+  alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.Testing.MockProviderBehavior
 
   @endpoint LassoWeb.Endpoint
@@ -68,6 +69,63 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert [%{"outcome" => "success", "role" => nil}] = attempts(response)
     assert elapsed_ms >= 500
     assert calls("only") == 1
+  end
+
+  test "a state read at a block number stuck on its first provider is answered by a hedge",
+       %{chain: chain} do
+    setup_providers([
+      %{id: "pinned-stuck", priority: 10, behavior: answers_after("pinned-stuck", 3_000)},
+      %{id: "pinned-next", priority: 20, behavior: answers_after("pinned-next", 0)}
+    ])
+
+    {elapsed_ms, response} =
+      timed(fn ->
+        rpc(chain, "eth_getBalance", ["0x0000000000000000000000000000000000000001", "0x1"])
+      end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "pinned-next"
+    assert elapsed_ms < 1_000
+    assert calls("pinned-stuck") == 1
+    assert calls("pinned-next") == 1
+  end
+
+  test "a block read at a block number waits on its provider without a hedge", %{chain: chain} do
+    setup_providers([
+      %{id: "block-slow", priority: 10, behavior: answers_after("block-slow", 400)},
+      %{id: "block-next", priority: 20, behavior: answers_after("block-next", 0)}
+    ])
+
+    response = rpc(chain, "eth_getBlockTransactionCountByNumber", ["0x1"])
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "block-slow"
+    assert calls("block-slow") == 1
+    assert calls("block-next") == 0
+  end
+
+  test "a system read waits on its provider without a hedge", %{chain: chain} do
+    setup_providers([
+      %{id: "system-slow", priority: 10, behavior: answers_after("system-slow", 400)},
+      %{id: "system-next", priority: 20, behavior: answers_after("system-next", 0)}
+    ])
+
+    options = %RequestOptions{
+      profile: "public",
+      strategy: :priority,
+      timeout_ms: 2_000,
+      request_origin: :system
+    }
+
+    assert {:ok, _response, ctx} =
+             RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, options)
+
+    assert [%{channel: %{provider_id: "system-slow"}, outcome: :success} = attempt] =
+             ctx.request.attempted_channels
+
+    refute Map.has_key?(attempt, :role)
+    assert calls("system-slow") == 1
+    assert calls("system-next") == 0
   end
 
   test "a log read waits on its provider without a hedge", %{chain: chain} do

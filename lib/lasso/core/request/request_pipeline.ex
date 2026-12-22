@@ -612,6 +612,13 @@ defmodule Lasso.RPC.RequestPipeline do
     walk
   end
 
+  def effect(:release_receipt, %{receipt: %AdmissionReceipt{kind: :half_open} = receipt} = walk) do
+    CircuitBreaker.release_half_open(receipt)
+    walk
+  end
+
+  def effect(:release_receipt, walk), do: walk
+
   def effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
     Logger.warning("HTTP provider chain identity rejected, skipping",
       instance_id: channel.instance_id,

@@ -6,8 +6,10 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Core.Support.CircuitBreaker.ControlRing
   alias Lasso.Providers.{Catalog, InstanceState, ProbeCoordinator}
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
+  alias Lasso.Test.Eventually
   alias Lasso.Testing.ChainHelper
 
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
@@ -97,11 +99,12 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     refute_receive _late_completion_or_exit, 3_500
   end
 
-  test "an overtaken first attempt asks for no probe of its provider", c do
+  test "an overtaken first attempt records a timeout that its breaker does not count", c do
     chain = chain(c.port, "public")
     [first | _] = Enum.map(Catalog.get_profile_providers("public", chain), & &1.instance_id)
     :ok = :meck.new(ProbeCoordinator, [:passthrough, :no_link])
     on_exit(fn -> :meck.unload(ProbeCoordinator) end)
+    attach_attempt_terminals()
 
     for _ <- 1..6 do
       assert {:ok, _response, ctx} =
@@ -112,11 +115,20 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
                  opts("public")
                )
 
-      assert [:overtaken, :success] = Enum.map(ctx.request.attempted_channels, & &1.outcome)
+      assert [
+               %{channel: %{provider_id: "first"}, outcome: :overtaken},
+               %{channel: %{provider_id: "second"}, outcome: :success, role: :hedge}
+             ] = ctx.request.attempted_channels
+
+      request_id = ctx.request_id
+
+      assert_receive {:attempt_terminal,
+                      %{request_id: ^request_id, provider_id: "first", outcome: :timeout}},
+                     1_000
     end
 
     refute :meck.called(ProbeCoordinator, :probe_soon, [chain, first])
-    assert %{state: :closed, failure_count: 0} = CircuitBreaker.get_state({first, :http})
+    assert %{state: :closed, failure_count: 0} = applied_breaker({first, :http})
   end
 
   test "a monitored caller that exits while a read races its hedge stops both attempts", c do
@@ -144,11 +156,34 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
 
     assert error.category == :cancelled
 
-    assert [:caller_abandoned, :caller_abandoned] =
-             Enum.map(ctx.request.attempted_channels, & &1.outcome)
+    assert [
+             %{channel: %{provider_id: "first"}, outcome: :caller_abandoned},
+             %{channel: %{provider_id: "second"}, outcome: :caller_abandoned, role: :hedge}
+           ] = ctx.request.attempted_channels
 
     assert Process.info(self(), :trap_exit) == {:trap_exit, false}
     refute_receive _late_completion_or_exit, 500
+  end
+
+  defp attach_attempt_terminals do
+    handler = {__MODULE__, make_ref()}
+    test = self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :rpc, :attempt, :terminal],
+        fn _event, _measurements, metadata, _config -> send(test, {:attempt_terminal, metadata}) end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
+  end
+
+  # The breaker applies reported signals from its control ring after the request returns.
+  defp applied_breaker(id) do
+    Eventually.assert_eventually(fn -> match?(%{occupied: 0}, ControlRing.stats(id)) end)
+    CircuitBreaker.get_state(id)
   end
 
   defp chain(port, profile) do
