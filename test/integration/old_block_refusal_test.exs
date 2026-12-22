@@ -82,7 +82,8 @@ defmodule Lasso.OldBlockRefusalTest do
             {age, {status, error}} when age != :recent ->
               reply(conn, status, request, %{error: error})
 
-            _served -> reply(conn, 200, request, %{result: result(method, opts[:name])})
+            _served ->
+              reply(conn, 200, request, %{result: result(method, opts[:name])})
           end
 
         true ->
