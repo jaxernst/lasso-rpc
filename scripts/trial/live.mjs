@@ -18,7 +18,7 @@ import { mockChain } from "./live/mock-chain.mjs";
 import { CHAINS, upstreamInfo, lassoProvider, lassoChainSettings, defaultCeiling } from "./live/chains.mjs";
 import { probeChain } from "./live/eligibility.mjs";
 import { referenceBuilder, TIERS } from "./live/reference.mjs";
-import { fieldWorkloads, prepareRound, scenario as fieldScenario, fieldDetail, markFirstBurst, validateSchedule, plannedRounds } from "./live/field.mjs";
+import { fieldWorkloads, prepareRound, scenario as fieldScenario, fieldDetail, markFirstBurst, validateSchedule, scheduleRunnable, plannedRounds } from "./live/field.mjs";
 import { canonical } from "./live/verify.mjs";
 import { activeHold, holdFiles, holdMessage, HOLD_EXIT, ProviderHolds } from "./live/guard.mjs";
 
@@ -54,8 +54,9 @@ Options:
                           upstreams to use, reference-only witnesses, rate ceilings, workloads, log
                           range, depths, rounds and dispatch cap, plus deadlines, caps and the series
                           schedule. Plan runs never write ROUTING_PROOF_OUTPUT or ROUTING_PROOF_DIR.
-  --window N              Run the plan's scheduled window N: its chains in its frozen order, recorded
-                          with its UTC slot. It may start up to 5 minutes before the slot and not
+  --window N              Run window N of the plan's frozen schedule: its chains in their frozen order,
+                          recorded with its UTC slot. Real-provider runs never overlap: one at a time
+                          on a host, whatever the mode. It may start up to 5 minutes before the slot and not
                           after it closes (exit 2); sending stops when it closes. Excludes --chain.
   --workloads LIST        Comma list of workload ids to run (default: all the plan lists for the chain).
   --rounds N              Scored rounds (default 8, or the plan's per chain; 3 with --pilot).
@@ -148,6 +149,7 @@ function parseArgs(argv) {
   if (o.windowId !== undefined) {
     if (!o.plan) usage("--window needs --plan");
     if (o.chains) usage("--window sets the chains; leave out --chain");
+    if (!scheduleRunnable(o.plan)) usage(`plan ${o.plan.id} has no frozen schedule; its windows are set at approval with live/freeze-schedule.mjs`);
     o.window = o.plan.schedule?.windows?.find((w) => w.id === o.windowId);
     if (!o.window) usage(`plan ${o.plan.id} has no window ${o.windowId}`);
     o.chains = o.window.chains;

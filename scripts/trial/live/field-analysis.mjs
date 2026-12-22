@@ -19,7 +19,7 @@ import { fileURLToPath, pathToFileURL } from "node:url";
 import { SCORING, VERIFIED, pairedComparison, signTest, holm } from "./score.mjs";
 import { loadRun, scoreRun } from "./evidence.mjs";
 import { APPS } from "./apps.mjs";
-import { fieldWorkloads, validateSchedule, plannedRounds } from "./field.mjs";
+import { fieldWorkloads, validateSchedule, scheduleRunnable, plannedRounds } from "./field.mjs";
 
 export const ANALYSIS_VERSION = 1;
 const sign = (x) => (x > 0 ? 1 : x < 0 ? -1 : 0);
@@ -204,7 +204,7 @@ async function cli(argv) {
   const planText = fs.readFileSync(planFile, "utf8");
   const plan = JSON.parse(planText);
   const bad = validateSchedule(plan);
-  if (bad.length || !plan.schedule) { console.error(`plan ${plan.id}: ${[...bad, ...(plan.schedule ? [] : ["no schedule"])].join("; ")}`); return 2; }
+  if (bad.length || !scheduleRunnable(plan)) { console.error(`plan ${plan.id}: ${[...bad, ...(scheduleRunnable(plan) ? [] : ["no frozen schedule"])].join("; ")}`); return 2; }
   const { runs, notes } = loadSeries(plan, seriesDir);
   const self = fs.readFileSync(fileURLToPath(import.meta.url));
   const out = {

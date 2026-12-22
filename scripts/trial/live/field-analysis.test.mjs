@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { analyzeSeries, planCandidates } from "./field-analysis.mjs";
-import { validateSchedule } from "./field.mjs";
+import { validateSchedule, freezeSchedule, scheduleRunnable, UNFROZEN } from "./field.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
 const LIVE = path.join(HERE, "../live.mjs");
@@ -60,6 +60,28 @@ test("the series schedule is validated before anything runs", () => {
   const local = structuredClone(plan);
   local.schedule.windows[0].startUtc = "2027-01-04T01:30:00-07:00";
   assert.ok(validateSchedule(local).some((e) => /UTC/.test(e)));
+});
+
+test("the schedule is set at approval from a start, and no window meets the daily run", () => {
+  const plan = structuredClone(PLAN);
+  assert.equal(plan.schedule.status, UNFROZEN);
+  assert.deepEqual(validateSchedule(plan), []);
+  assert.equal(scheduleRunnable(plan), false, "an unfrozen schedule has no windows to run");
+  const frozen = freezeSchedule(plan, { start: "2027-01-02", approvedAt: "2026-12-31T12:00:00.000Z" });
+  const w = frozen.schedule.windows;
+  assert.equal(w.length, 28);
+  assert.deepEqual(w.slice(0, 8).map((x) => x.startUtc), ["2027-01-02T03:00:00Z", "2027-01-02T15:00:00Z", "2027-01-03T06:00:00Z", "2027-01-03T18:00:00Z", "2027-01-04T09:00:00Z", "2027-01-04T21:00:00Z", "2027-01-05T12:00:00Z", "2027-01-06T00:00:00Z"]);
+  assert.equal(new Set(w.slice(0, 6).map((x) => x.chains.join())).size, 6, "the first six windows run every chain order");
+  assert.deepEqual(w[6].chains, w[0].chains);
+  assert.deepEqual(validateSchedule(frozen), []);
+  assert.equal(scheduleRunnable(frozen), true);
+  assert.throws(() => freezeSchedule(plan, { start: "2027-01-02", approvedAt: "2027-01-01T12:00:00.000Z" }), /at least 24 h after approval/);
+  const moved = structuredClone(frozen);
+  moved.schedule.windows[3].startUtc = "2027-01-03T18:05:00Z";
+  assert.ok(validateSchedule(moved).some((e) => /windowsSha256/.test(e)));
+  const daily = structuredClone(plan);
+  daily.schedule.pattern.offsetsHours = [[1.5, 13.5]];
+  assert.ok(validateSchedule(daily).some((e) => /overlaps the daily run at 02:20 UTC/.test(e)));
 });
 
 test("a 28-window mock series: signs per window, Holm over rivals, gaps kept, losses listed, day clusters checked", () => {
