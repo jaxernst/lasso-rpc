@@ -568,8 +568,11 @@ walk would, so it may reach the other transport of an instance an attempt is sti
 `/priority` ranks an upstream's HTTP and WebSocket routes next to each other, and the default
 `balanced_fast` order can, since only `load_balanced` puts distinct instances first; when the
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
-ends. A hedge that the candidate's breaker or upstream request budget refuses also waits and
-leaves the candidate next, since the refusal may clear before the serial walk's send reaches it.
+ends. A hedge, or any send beside an attempt in flight, that the candidate's breaker or upstream
+request budget refuses also waits and leaves the candidate next, since the refusal may clear
+before the serial walk's send reaches it; a send with nothing else in flight walks past the
+refusal as the serial walk does. So no hedge goes past a refused candidate: with the first
+provider hanging and the second's circuit open, the read waits for the first attempt.
 Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
