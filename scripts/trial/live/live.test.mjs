@@ -580,6 +580,7 @@ test("a pilot is marked and never writes to ROUTING_PROOF_OUTPUT", () => {
   const r = run(["--mock", "--pilot", "--rounds", "1", "--gap-ms", "5", "--out", out]);
   assert.equal(r.status, 0, r.stderr);
   assert.ok(r.stdout.includes(`run directory ${path.relative(REPO, out)}\n`), "a run directory inside the repository is shown relative to its root");
+  assert.ok(r.stdout.includes(`summary ${path.relative(REPO, path.join(out, "summary.json"))}\n`), "the summary path inside the repository is shown relative to its root");
   const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
   assert.equal(summary.scope, "pilot");
   assert.equal(summary.pilot, true);

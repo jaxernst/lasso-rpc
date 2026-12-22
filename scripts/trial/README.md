@@ -425,7 +425,7 @@ The URLs are written into the configuration files under `results/<run>/`. If the
 scripts/trial/live.sh --out scripts/trial/results/live-<name>
 ```
 
-`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. A default run takes about 6 minutes: 30 s of settling, then a warm-up round and 8 scored rounds of about 35 s each. `--help` lists every option and environment variable.
+`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. A default run takes about 6 minutes: 30 s of settling, then a short warm-up round and 8 scored rounds of about 35 s each, plus downloads on the first run. `--help` lists every option and environment variable.
 
 It needs:
 

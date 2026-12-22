@@ -837,7 +837,8 @@ async function main() {
     if (target) { fs.mkdirSync(path.dirname(target), { recursive: true }); fs.writeFileSync(target, text); }
     await cleanup();
     for (const w of scored.workloads) say(`${w.id}: ${w.verdict}. ${w.reason}`);
-    say(`summary ${sanitize(target ?? path.join(runDir, "summary.json"))}`);
+    const summaryPath = target ?? path.join(runDir, "summary.json");
+    say(`summary ${repoRelative(summaryPath) ?? sanitize(summaryPath)}`);
     if (holdFile) { say(`stopped early: ${stopReason}`); return 3; }
     return 0;
   } catch (e) {
