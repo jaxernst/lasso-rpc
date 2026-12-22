@@ -881,7 +881,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
           1
 
         _ ->
-          2
+          1
       end
     end
   end
