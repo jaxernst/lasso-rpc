@@ -40,7 +40,7 @@ defmodule Lasso.Integration.HedgedReadTransportTest do
     dual = upstream(chain, "dual", 1, true)
     other = upstream(chain, "other", 2, false)
     await_socket(chain, "dual")
-    Fleet.script(dual, "eth_getBalance", [{:after, 600, @server_error}], {:answer, "0x1"})
+    Fleet.script(dual, "eth_getBalance", [{:after, 1_200, @server_error}], {:answer, "0x1"})
     Fleet.script(other, "eth_getBalance", [], {:hold, :unanswered})
 
     {elapsed_ms, response} = timed(fn -> balance(chain) end)
