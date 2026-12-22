@@ -15,10 +15,11 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   A case fails when the serial read answers and the hedged read does not. With three or more
   providers a loss must repeat to fail, and the one excuse needs a change during the read on
   the serial read's path: denials that clear or a block that arrives at a provider the serial
-  read reached. Each such change is replayed removed both ways, and the loss is excused, and
-  printed with the replay, when one replay makes the serial read lose its answer or gives the
-  hedged read one. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of cases
-  per cooldown and the first seed.
+  read reached. Each such change is replayed removed, one at a time, both ways: the change
+  never happening, or the provider fine from the start. The loss is excused, and printed with
+  the replay, only when one replay leaves the serial read without an answer.
+  `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of cases per cooldown and
+  the first seed.
   """
   use Lasso.Test.LassoIntegrationCase
 
@@ -200,7 +201,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp answer(:error), do: nil
 
   # The first replay, as the provider and the replay's name, of a change on the serial read's
-  # path that leaves the serial read without an answer or gives the hedged read one.
+  # path that leaves the serial read without an answer.
   defp excuse(seed, fleet, serial) when length(fleet) >= 3 do
     path = Enum.map(serial.calls ++ serial.denied, &elem(&1, 0))
 
@@ -208,16 +209,13 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       if upstream.route in path do
         Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
           fleet = List.replace_at(fleet, upstream.route, unchanged)
-          if excuses?(seed, fleet), do: {upstream.route, name}
+          if read(seed, fleet, :system).answered == nil, do: {upstream.route, name}
         end)
       end
     end)
   end
 
   defp excuse(_seed, _fleet, _serial), do: nil
-
-  defp excuses?(seed, fleet),
-    do: read(seed, fleet, :system).answered == nil or read(seed, fleet, :client).answered != nil
 
   defp read(seed, fleet, origin) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
