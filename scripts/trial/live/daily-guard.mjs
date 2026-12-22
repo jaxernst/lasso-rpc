@@ -39,3 +39,10 @@ export function untilDailyGuard(nowMs, runs = DAILY_RUNS) {
   }
   return next;
 }
+
+// Whether the guard stops a run at `nowMs`. Only an injected run against real upstreams is stopped,
+// whoever started it. A run in live mode, which is what both daily runs are, is never stopped, so a
+// daily job that starts late still runs inside its own window; mock runs reach no provider.
+export function dailyGuardStops({ mode, mock }, nowMs, runs = DAILY_RUNS) {
+  return mode === "injected" && !mock && untilDailyGuard(nowMs, runs) === 0;
+}

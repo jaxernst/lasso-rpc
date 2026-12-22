@@ -15,7 +15,7 @@ import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
 import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, isHeadRead, parseSpec, roundPlan, stallMethod } from "./live/faults.mjs";
 import { scoreInjected } from "./live/injected-report.mjs";
-import { DAILY_RUNS, describeDailyGuards, untilDailyGuard } from "./live/daily-guard.mjs";
+import { DAILY_RUNS, dailyGuardStops, describeDailyGuards } from "./live/daily-guard.mjs";
 import { DEFAULT_UPSTREAMS, LEFT_OUT, UPSTREAMS, VIEM_CONFIG, configString, frozenConfigs, runConfigs } from "./live/candidates.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -368,7 +368,7 @@ async function main() {
   const injected = o.mode === "injected";
   // An injected run against real upstreams stays out of every daily run's guarded slot: it does not
   // start inside one and stops sending when one begins, which counts as a time overrun.
-  const stopBy = () => heldBy() ?? (injected && !o.mock && untilDailyGuard(Date.now()) === 0 ? DAILY_GUARD : null);
+  const stopBy = () => heldBy() ?? (dailyGuardStops(o, Date.now()) ? DAILY_GUARD : null);
   const holdText = (h) => (h === DAILY_GUARD ? `a daily run's guarded slot began (${DAILY_SPAN}), a time overrun` : `hold file ${sanitize(h)} appeared`);
   const holdAtStart = o.planOnly ? null : stopBy();
   if (holdAtStart) {

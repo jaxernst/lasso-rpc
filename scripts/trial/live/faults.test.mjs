@@ -12,7 +12,7 @@ import { startMockUpstream } from "./mock-upstream.mjs";
 import { SCORING, actionOutcome, validateSummary } from "./score.mjs";
 import { exposureReport, scoreInjected, splitsOf } from "./injected-report.mjs";
 import { loadRun } from "./evidence.mjs";
-import { describeDailyGuards, untilDailyGuard } from "./daily-guard.mjs";
+import { dailyGuardStops, describeDailyGuards, untilDailyGuard } from "./daily-guard.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-faults-"));
@@ -762,6 +762,30 @@ test("both daily runs and their guards are off limits, every day", () => {
   assert.equal(untilDailyGuard(at("03:05:00")), 122 * 60_000);
   assert.equal(untilDailyGuard(at("04:50:00")), 17 * 60_000);
   assert.equal(describeDailyGuards(), "01:50 to 02:56 UTC (laptop daily run at 02:20) and 05:07 to 07:07 UTC (actions daily run at 05:37)");
+});
+
+test("the guard never stops a daily run, and stops a real-provider injected run, in either window", () => {
+  const at = (iso) => Date.parse(`2026-12-21T${iso}Z`);
+  // The options live.mjs parses. Both daily runs pass no --mode: the laptop through daily.mjs, the
+  // workflow through daily/run.sh with --chain ethereum.
+  const daily = { chain: "ethereum", pilot: false, mock: false, mode: "live" };
+  const injected = { ...daily, mode: "injected" };
+  const windows = {
+    laptop: ["01:50:00", "02:20:00", "02:23:00", "02:55:59.999"],
+    actions: ["05:07:00", "05:37:00", "06:22:00", "07:06:59.999"],
+  };
+  for (const [slot, times] of Object.entries(windows)) {
+    for (const t of times) {
+      assert.equal(dailyGuardStops(daily, at(t)), false, `daily run at ${t} (${slot})`);
+      assert.equal(dailyGuardStops({ ...daily, pilot: true }, at(t)), false, `pilot at ${t} (${slot})`);
+      assert.equal(dailyGuardStops(injected, at(t)), true, `injected run at ${t} (${slot})`);
+      assert.equal(dailyGuardStops({ ...injected, mock: true }, at(t)), false, `injected mock at ${t} (${slot})`);
+    }
+  }
+  // A daily job that starts late, near the end of its own window, still runs to the end of it.
+  for (const t of ["02:50:00", "07:00:00"]) assert.equal(dailyGuardStops(daily, at(t)), false);
+  // Outside both windows an injected run is free to send.
+  for (const t of ["01:49:59.999", "02:56:00", "03:05:00", "05:06:59.999", "07:07:00"]) assert.equal(dailyGuardStops(injected, at(t)), false, t);
 });
 
 const SUMMARY = () => ({

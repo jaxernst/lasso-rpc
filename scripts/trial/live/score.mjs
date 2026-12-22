@@ -252,8 +252,7 @@ const VOLATILE = [[/127\.0\.0\.1|localhost/, "a local address"], [/(^|[\s"'])(\/
 const DETERMINISTIC_CONFIG = /^([a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})(, [a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})*$/;
 
 // An injected run is one scenario: what was held fixed, and which candidates are the controls, so
-// runs of different Lasso versions are shown side by side, never as a paired comparison, only when
-// their conditions, controls and config strings are identical.
+// runs of different Lasso versions pair on identical conditions, controls and config strings.
 export function validateScenario(s) {
   const errors = [];
   const need = (ok, msg) => { if (!ok) errors.push(msg); };
