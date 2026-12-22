@@ -367,8 +367,8 @@ Current limits:
 
 - Lasso prefers a current provider only once it has observed each provider's
   head, from background polling, `newHeads` or head reads routed through it.
-- Head comparison assumes 12-second blocks unless `block_time_ms` is set, so
-  set it on faster chains.
+- Head comparison assumes 12-second blocks on a chain Lasso does not ship
+  unless `block_time_ms` is set, so set it on faster chains.
 - Methods Lasso does not recognize, such as vendor extensions, get one attempt
   on whichever provider the strategy picks. List them in `unsupported_methods`
   on providers that lack them, or send them to

@@ -83,9 +83,25 @@ defmodule Lasso.Fleet do
   defp chain_warnings(profiles) do
     for {profile, chains} <- profiles,
         {chain_id, chain} <- chains,
-        reason = chain_warning(chain.providers),
-        not is_nil(reason),
-        do: %{kind: :chain_config, profile: profile, chain: chain_id, reason: reason}
+        warning <- [config_warning(chain.providers), block_time_warning(chain_id, chain)],
+        warning,
+        do: Map.merge(warning, %{profile: profile, chain: chain_id})
+  end
+
+  defp config_warning(providers) do
+    case chain_warning(providers) do
+      nil -> nil
+      reason -> %{kind: :chain_config, reason: reason}
+    end
+  end
+
+  # Head comparison assumes 12 s blocks for a chain that sets no block time and that Lasso
+  # ships no block time for.
+  defp block_time_warning(chain_id, chain) do
+    case HeadEvidence.block_time_ms(chain_id, chain.block_time_ms) do
+      {:default, _block_time_ms} -> %{kind: :block_time_unset}
+      _known -> nil
+    end
   end
 
   defp chain_warning([]), do: :no_providers
@@ -314,7 +330,7 @@ defmodule Lasso.Fleet do
         chain_id,
         Enum.map(providers, & &1.instance_id),
         for(provider <- providers, provider.observes_heads?, do: provider.instance_id),
-        HeadEvidence.policy(chain_config.block_time_ms)
+        HeadEvidence.policy(chain_id, chain_config.block_time_ms)
       )
 
     %RoutingPlan{

@@ -6,7 +6,8 @@ defmodule Lasso.Test.Harness.Tenant do
 
   @doc """
   Publishes an owned file profile for `providers`. A `nil` field in `opts[:providers]` leaves
-  that field out of the provider entry, as if the operator never wrote it.
+  that field out of the provider entry, as if the operator never wrote it. The chain is 31337
+  unless `opts[:chain]` sets another `chain_id`, which the upstreams must then answer.
   """
   def open!(providers, opts \\ []) do
     slug = "harness-#{Lasso.Test.Harness.Unique.integer()}"
@@ -14,6 +15,7 @@ defmodule Lasso.Test.Harness.Tenant do
     file = Path.join(System.fetch_env!("LASSO_PROFILES_DIR"), slug <> ".yml")
 
     config = configuration(providers, opts)
+    chain_id = get_in(config, ["chains", "anvil", "chain_id"])
 
     File.write!(
       file,
@@ -27,7 +29,8 @@ defmodule Lasso.Test.Harness.Tenant do
       tenant = %{
         file: file,
         profile: slug,
-        rpc_url: "#{origin}/rpc/profile/#{slug}/priority/31337",
+        chain_id: chain_id,
+        rpc_url: "#{origin}/rpc/profile/#{slug}/priority/#{chain_id}",
         soon_probes: soon_probes()
       }
 
@@ -38,9 +41,11 @@ defmodule Lasso.Test.Harness.Tenant do
         end
       end)
 
+      chain_hex = "0x" <> String.downcase(Integer.to_string(chain_id, 16))
+
       Settle.await("Core tenant credential HTTP route", fn ->
         case Rpc.call(tenant, "eth_chainId") do
-          %{body: %{"result" => "0x7a69"}} -> {:ok, :routed}
+          %{body: %{"result" => ^chain_hex}} -> {:ok, :routed}
           other -> other
         end
       end)
@@ -73,7 +78,8 @@ defmodule Lasso.Test.Harness.Tenant do
 
   @doc "Returns the owned provider's operator knowledge report in the shared report shape."
   def knowledge!(tenant, fleet) do
-    {:ok, hints} = Lasso.Diagnostics.provider_knowledge(tenant.profile, 31_337, fleet.name)
+    {:ok, hints} =
+      Lasso.Diagnostics.provider_knowledge(tenant.profile, tenant.chain_id, fleet.name)
 
     for hint <- Map.get(hints, :http, []) do
       %{
@@ -185,7 +191,8 @@ defmodule Lasso.Test.Harness.Tenant do
   request to decide which configuration a channel carries.
   """
   def connected!(tenant, fleet, tries \\ 100) do
-    instance = Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, 31_337, fleet.name)
+    instance =
+      Lasso.Providers.Catalog.lookup_instance_id(tenant.profile, tenant.chain_id, fleet.name)
 
     connected? =
       is_pid(
@@ -197,7 +204,12 @@ defmodule Lasso.Test.Harness.Tenant do
       connected? ->
         for transport <- [:http, :ws] do
           {:ok, _channel} =
-            Lasso.RPC.TransportRegistry.get_channel(tenant.profile, 31_337, fleet.name, transport)
+            Lasso.RPC.TransportRegistry.get_channel(
+              tenant.profile,
+              tenant.chain_id,
+              fleet.name,
+              transport
+            )
         end
 
         :ok

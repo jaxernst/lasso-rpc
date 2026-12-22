@@ -483,6 +483,14 @@ defmodule Lasso.Fleet.Publisher do
             "Chain #{chain} validation failed for profile #{profile}: #{inspect(reason)}"
           )
 
+        %{kind: :block_time_unset, profile: profile, chain: chain} ->
+          Logger.warning(
+            "Chain #{chain} in profile #{profile} sets no block_time_ms and Lasso ships none " <>
+              "for it, so head comparison assumes 12 s blocks. On a faster chain that defers " <>
+              "upstreams for blocks they already have. Set block_time_ms to the chain's " <>
+              "block time."
+          )
+
         %{reason: :instance_identity_collision} ->
           metadata = %{
             instance_id: warning.instance_id,

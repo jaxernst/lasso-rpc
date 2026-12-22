@@ -764,8 +764,8 @@ Per-provider GenServer managing block height tracking:
   each profile with at least two of its head-observing upstreams in the round,
   recording their lags for that profile; other profiles keep the lags they have
 - Measures each lag against the round's mark, crediting an upstream that
-  answered before the mark with the whole blocks its configured
-  `block_time_ms` fits in between; measured cadence is not consulted
+  answered before the mark with the whole blocks its head-comparison block
+  time fits in between; measured cadence is not consulted
 - Starts a round at once when an upstream's head feed switches or its
   `newHeads` head moves backward
 - Sends no requests itself; each poll runs in its Worker's disposable owner
@@ -793,9 +793,11 @@ upstream observation, never from a projected block.
 At least two agreeing upstreams and a strict majority of current voters are
 required for a **qualified** reference. A single voter is uncorroborated;
 conflicting heads are ambiguous, and no voters means unavailable. The
-reference freshness window is bounded from the configured `block_time_ms`
-(30–60 seconds), with a
-2-second agreement window. These are local observations, not fork finality or
+reference freshness window is bounded from the head-comparison block time
+(30–60 seconds): the profile's `block_time_ms`, else the value
+`config/profiles/public.yml` ships for the chain ID, read when Lasso is built,
+else 12 s. Head polling reads only the profile's own value. The agreement
+window is 2 seconds. These are local observations, not fork finality or
 fleet-wide consensus.
 
 When recent WebSocket facts report different concrete hashes at the same

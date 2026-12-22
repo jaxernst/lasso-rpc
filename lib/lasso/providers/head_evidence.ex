@@ -17,6 +17,24 @@ defmodule Lasso.Providers.HeadEvidence do
   @max_freshness_ms 60_000
   @agreement_window_ms 2_000
 
+  # The block time of each chain Lasso ships, read from the shipped profile when Lasso is built,
+  # so that profile stays the one place those values are kept.
+  @shipped_profile Path.expand("../../../config/profiles/public.yml", __DIR__)
+  @external_resource @shipped_profile
+
+  shipped_chains =
+    @shipped_profile
+    |> File.read!()
+    |> String.split(~r/\r?\n---\r?\n/, parts: 2)
+    |> List.last()
+    |> YamlElixir.read_from_string!()
+    |> Map.fetch!("chains")
+
+  @shipped_block_times for {_name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
+                           is_integer(ms) and ms > 0,
+                           into: %{},
+                           do: {id, ms}
+
   @doc "Captures head evidence for the exact routing-plan generation."
   @spec snapshot_for_plan(RoutingPlan.t()) :: HeadSnapshot.t() | :unavailable
   def snapshot_for_plan(%RoutingPlan{} = plan) do
@@ -80,13 +98,27 @@ defmodule Lasso.Providers.HeadEvidence do
     end
   end
 
+  @doc """
+  The block time head comparison uses for a chain, and where it came from: the profile's
+  `block_time_ms` when it sets one, else the value Lasso ships for the chain, else 12 s. Head
+  polling reads only the profile's own value.
+  """
+  @spec block_time_ms(pos_integer(), integer() | nil) ::
+          {:configured | :shipped | :default, pos_integer()}
+  def block_time_ms(_chain_id, configured) when is_integer(configured) and configured > 0,
+    do: {:configured, configured}
+
+  def block_time_ms(chain_id, _configured) do
+    case Map.fetch(@shipped_block_times, chain_id) do
+      {:ok, shipped} -> {:shipped, shipped}
+      :error -> {:default, @default_block_time_ms}
+    end
+  end
+
   @doc false
-  @spec policy(integer() | nil) :: HeadComparison.Policy.t()
-  def policy(block_time_ms) do
-    block_time_ms =
-      if is_integer(block_time_ms) and block_time_ms > 0,
-        do: block_time_ms,
-        else: @default_block_time_ms
+  @spec policy(pos_integer(), integer() | nil) :: HeadComparison.Policy.t()
+  def policy(chain_id, configured) do
+    {_source, block_time_ms} = block_time_ms(chain_id, configured)
 
     %HeadComparison.Policy{
       block_time_ms: block_time_ms,
