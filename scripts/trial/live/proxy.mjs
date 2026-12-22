@@ -302,7 +302,9 @@ export class Recorder {
         this.#throttled(tag, slug, r, text);
       }
       this.#write(entry);
-      if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
+      // Retry-After passes through, so a router sees a real 429 as it sees an injected one.
+      const retryAfter = r.headers.get("retry-after");
+      if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json", ...(retryAfter === null ? {} : { "retry-after": retryAfter }) }).end(text);
     } catch (e) {
       entry.ms = this.clock() - startMs;
       entry.cancelled = cancelled;

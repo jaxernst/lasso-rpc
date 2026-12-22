@@ -9,7 +9,7 @@ import { APPS, materialize, requestKey } from "./apps.mjs";
 import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256, stallMethod } from "./faults.mjs";
 import { Recorder, forwarded } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
-import { actionOutcome, validateSummary } from "./score.mjs";
+import { SCORING, actionOutcome, validateSummary } from "./score.mjs";
 import { exposureReport, scoreInjected, splitsOf } from "./injected-report.mjs";
 import { loadRun } from "./evidence.mjs";
 import { untilDailyGuard } from "./daily-guard.mjs";
@@ -138,6 +138,8 @@ test("a read several actions share is held only when every one of them is stalle
     all: [stall()],
     mixed: [stall([lending[0], lending[0] + 1])],
     split: [stall([0, lending[1]]), stall([lending[1], 1000])],
+    // Owned reads meet the first fault in their cell, here the delay, so the shared read is not held.
+    delayFirst: [{ kind: "delay", ms: 5 }, stall()],
   };
   const decide = (faults, tag, slug, keys) => {
     const { injector } = injectorFor({ ...SPEC, phases: [{ name: "stall", rounds: 1, faults }] });
@@ -153,6 +155,7 @@ test("a read several actions share is held only when every one of them is stalle
     assert.deepEqual(decide(specs.all, tag, "blockpi", shared).d, { unattributed: "shared-key" });
     assert.deepEqual(decide(specs.mixed, tag, "publicnode", shared).d, { unattributed: "shared-key" });
     assert.deepEqual(decide(specs.split, tag, "publicnode", shared).d, { unattributed: "shared-key" });
+    assert.deepEqual(decide(specs.delayFirst, tag, "publicnode", shared).d, { unattributed: "shared-key" });
     // The stalled action's own read is still stalled under the mixed stall.
     const own = (plan) => [plan.find((p) => p.seq === lending[0]).reads.find((r) => r.key !== sharedKeyOf(plan).key).key];
     assert.equal(decide(specs.mixed, tag, "publicnode", own).d.log.kind, "stall");
@@ -175,18 +178,38 @@ const WINDOWS = [
   { ...WINDOW, id: "throttle-429", phases: phases3([{ kind: "429", actions: [0, 6], retryAfterS: 5 }]) },
 ];
 
-test("the shared-read hold changes no decision in any of the eight real-provider windows", () => {
+// sha256 of each window's expanded schedule (compact JSON), computed with the fault code as it was
+// before reads several actions share could be held. Expansion must keep giving these.
+const WINDOW_SCHEDULES = {
+  "delay-isolated/publicnode": "9af2480b5f799455f5bc3b25636d959cbb981b72f4a3a826862b575bdb041c7b",
+  "delay-isolated/blockpi": "f7e8b4530d64cf3763f3fe84dfc4ac2536df63a8a2456346e86e2bf26b839489",
+  "stale-head/publicnode": "636d59895b16811489d908b8eae9a652f8b71fb988b0dd93ac0773f843b7b98b",
+  "stale-head/blockpi": "57a0331d30679e617b6a98c632579bc6e7ee4c0bc9a180fc3af44426b025a9a4",
+  "stall-first-burst/publicnode": "0a7c37eed3f8ca34401f26131b4910cb8937ea7b139ba90af3516f53915e6431",
+  "stall-first-burst/blockpi": "2c1eaf5f636ffa24f598d8eccfa6032d6f1bfdd0ed533c5c5eb9d0013ff1f8ab",
+  "throttle-429/publicnode": "005e497019742806d99ae1f4e735d3ce8c7b04750096cab3d56d7682daaec0c1",
+  "throttle-429/blockpi": "2577afc404bbc161264716222125b07914d47222f75db31e1bcefb0f8f9e126f",
+};
+
+test("the eight real-provider windows keep their pinned schedules, and the shared-read hold changes no decision in them", () => {
   class SharedNeverHeld extends FaultInjector { sharedStall() { return null; } }
   let shared = 0;
   for (const raw of WINDOWS) for (const faulted of UPS) {
+    const name = `${raw.id}/${faulted}`;
     const spec = parseSpec(raw, { upstreams: UPS, faulted });
     const apps = spec.headPoll ? [...APPS, HEAD_POLL] : APPS;
     const schedule = expandSchedule(spec, apps, UPS);
+    assert.equal(sha256(JSON.stringify(schedule)), WINDOW_SCHEDULES[name], name);
     const decisions = (injector) => {
       const out = [];
       for (let round = 1; round <= schedule.rounds; round++) {
         const plan = begin(injector, apps, round);
         const reads = [...new Map(plan.flatMap((p) => p.reads).map((r) => [r.key, r])).values()];
+        // Each upstream answers this round's head reads 10 blocks above the last round, so a lag
+        // fault has a real earlier head to replay.
+        for (const slug of UPS) for (const r of reads.filter((x) => isHeadRead(x.method, x.params) && answerHead(x.method, x.params, "0x1") !== undefined)) {
+          injector.observe({ slug, parsed: r, json: { jsonrpc: "2.0", id: 1, result: "0x" + (1000 + 10 * round).toString(16).padStart(64, "0") }, t: round });
+        }
         for (const tag of TAGS) for (const slug of UPS) for (const r of reads) {
           out.push(injector.decide({ tag, slug, parsed: { jsonrpc: "2.0", id: 1, method: r.method, params: r.params }, items: [{ key: r.key }], t: round }));
         }
@@ -195,8 +218,13 @@ test("the shared-read hold changes no decision in any of the eight real-provider
     };
     const now = decisions(new FaultInjector({ spec, schedule }));
     const before = decisions(new SharedNeverHeld({ spec, schedule }));
-    assert.deepEqual(now, before, `${raw.id} with ${faulted} faulted`);
-    assert.ok(now.every((d) => d?.at?.via !== "shared"), `${raw.id} with ${faulted} faulted`);
+    assert.deepEqual(now, before, name);
+    assert.ok(now.every((d) => d?.at?.via !== "shared"), name);
+    if (raw.id === "stale-head") {
+      const lags = now.filter((d) => d?.log?.kind === "lag");
+      assert.ok(lags.some((d) => d.log.applied && d.log.replayHead <= d.log.currentHead - 4), name);
+      assert.ok(lags.every((d) => d.log.applied || d.log.skip === "pinned"), name);
+    }
     shared += now.filter((d) => d?.unattributed === "shared-key").length;
   }
   assert.ok(shared > 0, "every window still sends the lending workload's shared read");
@@ -238,6 +266,15 @@ test("delay jitter is seeded by action and dispatch order, and 429 answers carry
   };
   assert.deepEqual(holds(), holds());
   assert.ok(holds().every((ms) => ms >= 100 && ms <= 150));
+  // Retries of one read never shift the hold another read of the same action meets.
+  const twoReads = (retriesOfOther) => {
+    const { injector } = injectorFor(raw);
+    injector.beginRound(1, [{ seq: 0, keys: ["a", "a2"] }], 0);
+    const ask = (key) => injector.decide({ tag: "erpc", slug: "publicnode", parsed: { id: 1 }, items: [{ key }], t: 0 }).holdMs;
+    for (let i = 0; i < retriesOfOther; i++) ask("a2");
+    return [ask("a"), ask("a")];
+  };
+  assert.deepEqual(twoReads(3), twoReads(0));
   const { injector } = injectorFor(raw);
   injector.beginRound(1, [{ seq: 1, keys: ["b"] }], 0);
   const d = injector.decide({ tag: "viem", slug: "publicnode", parsed: { id: 7 }, items: [{ key: "b" }], t: 0 });
@@ -274,7 +311,10 @@ test("a lagged head read replays a real earlier reply from the same upstream, an
   const realHeads = [[10, 100], [20, 101], [30, 102], [40, 103], [50, 104], [60, 200]].map(([t, head]) => ({ t, head }));
   assert.equal(headOutcome({ head: 101, doneAt: 95 }, realHeads, 2), "wrong");
   assert.equal(headOutcome({ head: 198, doneAt: 95 }, realHeads, 2), "correct");
-  assert.equal(headOutcome({ head: 101, doneAt: 59.9 }, realHeads, 2), "correct");
+  // Before blockpi's 200 arrives the best real head is 104: 101 is 3 behind it, more than the 2
+  // allowed, and 102 is within it.
+  assert.equal(headOutcome({ head: 101, doneAt: 59.9 }, realHeads, 2), "wrong");
+  assert.equal(headOutcome({ head: 102, doneAt: 59.9 }, realHeads, 2), "correct");
   assert.equal(headOutcome({ head: 1, doneAt: 5 }, realHeads, 2), "unverifiable");
   assert.equal(headOutcome({ error: "x", doneAt: 95 }, realHeads, 2), null);
 });
@@ -292,15 +332,24 @@ const recorder = (dir, faults, perSecond = 1000) => new Recorder({
   logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 1000, clock: () => performance.now(),
   ceilings: { publicnode: { perSecond }, blockpi: { perSecond } }, faults,
 });
+// Closes the recorder and mock once, when the test asks or when it ends, failing or not, so no
+// listener outlives its test.
+const closer = (t, ...servers) => {
+  let closing;
+  const close = () => (closing ??= (async () => { for (const x of servers) await x.close(); })());
+  t.after(close);
+  return close;
+};
 const post = (url, body, signal) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
 const lines = (f) => fs.readFileSync(f, "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
 
-test("a stalled dispatch never reaches the upstream, a delayed one reaches it once, and both layers are counted", async () => {
+test("a stalled dispatch never reaches the upstream, a delayed one reaches it once, and both layers are counted", async (t) => {
   const dir = scratch();
   const mock = await startMockUpstream({ latencyMs: 1 });
   const raw = { ...SPEC, stallCapMs: 200, phases: [{ name: "fault", rounds: 1, faults: [{ kind: "stall", actions: [0, 1] }, { kind: "delay", ms: 50, actions: [1, 2] }] }] };
   const { injector } = injectorFor(raw);
   const rec = recorder(dir, injector);
+  const close = closer(t, rec, mock);
   const url = await rec.listen("erpc", "publicnode", mock.url);
   const call = (n) => ({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0x" + String(n).repeat(40), "0x10"] });
   const key = (n) => `eth_getBalance|0x${String(n).repeat(40)}|0x10`;
@@ -313,8 +362,7 @@ test("a stalled dispatch never reaches the upstream, a delayed one reaches it on
   assert.ok(delayed.result);
   const mixed = await post(url, [call(1), { jsonrpc: "2.0", id: 2, method: "eth_chainId" }]).then((r) => r.json());
   assert.equal(mixed.length, 2);
-  await rec.close();
-  await mock.close();
+  await close();
   const all = lines(path.join(dir, "calls.ndjson"));
   assert.deepEqual(all.filter((d) => d.unattributed).map((d) => [d.unattributed, forwarded(d), d.fault]), [["mixed-batch", true, undefined]]);
   const log = all.filter((d) => !d.unattributed);
@@ -327,12 +375,42 @@ test("a stalled dispatch never reaches the upstream, a delayed one reaches it on
   assert.ok(log.find((d) => d.fault.kind === "delay").ms >= 50);
 });
 
-test("every candidate meets identical faults for overlapping actions and late retries, and probes meet none", async () => {
+test("a read held as long as the client waits is a give-up, never an answer in time", async (t) => {
+  // The shipped stall holds exactly as long as the client waits, and every workload deadline is
+  // shorter than that, so even an answer at the boundary could not be useful.
+  const shipped = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "faults/stall-10s.json"), "utf8"));
+  assert.equal(shipped.phases[1].faults[0].answerAfterMs, SCORING.clientGiveUpMs);
+  assert.ok(APPS.every((w) => w.deadlineMs < SCORING.clientGiveUpMs));
+  // The same boundary at 200 ms: the client's timer starts when it sends, before the proxy's hold
+  // starts, so it always fires first.
+  const giveUpMs = 200;
+  const dir = scratch();
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const { injector } = injectorFor({ ...SPEC, phases: [{ name: "stall", rounds: 1, faults: [{ kind: "stall", answerAfterMs: giveUpMs }] }] });
+  const rec = recorder(dir, injector);
+  const close = closer(t, rec, mock);
+  const url = await rec.listen("lasso", "publicnode", mock.url);
+  const call = { jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0x" + "1".repeat(40), "0x10"] };
+  injector.beginRound(1, [{ seq: 0, keys: [requestKey(call.method, call.params)] }], 0);
+  const abort = new AbortController();
+  const timer = setTimeout(() => abort.abort(), giveUpMs);
+  const sentAt = performance.now();
+  await assert.rejects(post(url, call, abort.signal).then((r) => r.json()), { name: "AbortError" });
+  clearTimeout(timer);
+  assert.ok(performance.now() - sentAt >= giveUpMs - 1);
+  await new Promise((r) => setTimeout(r, 50));
+  await close();
+  const [line] = lines(path.join(dir, "calls.ndjson"));
+  assert.deepEqual([line.fault.kind, line.fault.holdMs], ["stall", giveUpMs]);
+});
+
+test("every candidate meets identical faults for overlapping actions and late retries, and probes meet none", async (t) => {
   const dir = scratch();
   const mock = await startMockUpstream({ latencyMs: 1 });
   const raw = { ...SPEC, phases: [{ name: "fault", rounds: 2, faults: [{ kind: "429", retryAfterS: 1, actions: [0, 1] }, { kind: "delay", ms: 30, actions: [1, 2] }] }] };
   const { injector } = injectorFor(raw);
   const rec = recorder(dir, injector);
+  const close = closer(t, rec, mock);
   const tags = ["lasso", "erpc", "viem"];
   const urls = Object.fromEntries(await Promise.all(tags.map(async (t) => [t, await rec.listen(t, "publicnode", mock.url)])));
   const req = (round, seq) => ({ method: "eth_getBalance", params: ["0x" + String(seq + 1).repeat(40), "0x" + (100 + round).toString(16)] });
@@ -349,9 +427,8 @@ test("every candidate meets identical faults for overlapping actions and late re
   await send("viem", req(1, 1));
   register(2);
   await Promise.all([send("viem", req(1, 0)), send("viem", req(2, 1)), probe("viem")]);
-  await Promise.all(tags.map((t) => send(t, req(1, 0))));
-  await rec.close();
-  await mock.close();
+  await Promise.all(tags.map((tag) => send(tag, req(1, 0))));
+  await close();
   const log = lines(path.join(dir, "calls.ndjson"));
   const assigned = (tag) => {
     const byKey = {};
@@ -374,12 +451,13 @@ test("every candidate meets identical faults for overlapping actions and late re
   assert.ok(probes.every((d) => d.unattributed === "no-workload-key" && !d.fault && !d.at && forwarded(d)));
 });
 
-test("a send the limiter paces still meets its fault, and the fault's hold is never limiter delay", async () => {
+test("a send the limiter paces still meets its fault, and the fault's hold is never limiter delay", async (t) => {
   const dir = scratch();
   const mock = await startMockUpstream({ latencyMs: 1 });
   const raw = { ...SPEC, phases: [{ name: "fault", rounds: 1, faults: [{ kind: "delay", ms: 40, actions: [0, 1] }, { kind: "429", retryAfterS: 1, actions: [1, 2] }] }] };
   const { injector } = injectorFor(raw);
   const rec = recorder(dir, injector, 1);
+  const close = closer(t, rec, mock);
   const url = await rec.listen("lasso", "publicnode", mock.url);
   const req = (seq) => ({ jsonrpc: "2.0", id: seq, method: "eth_getBalance", params: ["0x" + String(seq + 1).repeat(40), "0x10"] });
   injector.beginRound(1, [0, 1, 2].map((seq) => ({ seq, keys: [requestKey(req(seq).method, req(seq).params)] })), performance.now());
@@ -389,8 +467,7 @@ test("a send the limiter paces still meets its fault, and the fault's hold is ne
   assert.equal((await post(url, req(1))).status, 429);
   assert.equal(rec.rateReport().publicnode.pacedRequests, 0);
   assert.equal((await post(url, req(0))).status, 200);
-  await rec.close();
-  await mock.close();
+  await close();
   const log = lines(path.join(dir, "calls.ndjson"));
   const [delayed] = log.filter((d) => d.fault?.kind === "delay");
   assert.equal(delayed.fault.applied, true);
@@ -403,10 +480,11 @@ test("a send the limiter paces still meets its fault, and the fault's hold is ne
   assert.equal(rec.rateReport().publicnode.pacedRequests, 1);
 });
 
-test("a real 429 with Retry-After holds every tag's sends to that upstream, reaches the candidate, and is kept as real evidence", async () => {
+test("a real 429 with Retry-After holds every tag's sends to that upstream, reaches the candidate with its Retry-After, and is kept as real evidence", async (t) => {
   const dir = scratch();
   const mock = await startMockUpstream({ latencyMs: 1, limitEvery: 2 });
   const rec = recorder(dir, null);
+  const close = closer(t, rec, mock);
   const lasso = await rec.listen("lasso", "publicnode", mock.url);
   const erpc = await rec.listen("erpc", "publicnode", mock.url);
   const q = (n) => ({ jsonrpc: "2.0", id: n, method: "eth_getBalance", params: ["0x" + String(n).repeat(40), "0x10"] });
@@ -418,8 +496,7 @@ test("a real 429 with Retry-After holds every tag's sends to that upstream, reac
   assert.ok(rec.pauseLeftMs("publicnode") > 0);
   await new Promise((r) => setTimeout(r, rec.pauseLeftMs("publicnode") + 20));
   assert.equal((await post(erpc, q(4))).status, 200);
-  await rec.close();
-  await mock.close();
+  await close();
   const log = lines(path.join(dir, "calls.ndjson"));
   assert.deepEqual(log.map((d) => [d.tag, forwarded(d), Boolean(d.held)]), [["lasso", true, false], ["lasso", true, false], ["erpc", false, true], ["erpc", true, false]]);
   assert.equal(rec.total, 3);
@@ -624,6 +701,47 @@ test("live scoring and a rescore of the run directory give the same injected res
   assert.deepEqual([lag.exposedReads, lag.silentError], [2, 2]);
 });
 
+test("a router that rewrites latest to a block number escapes the fault, so the fault phase is inconclusive and the reason names it", () => {
+  const to = "0x" + "22".repeat(20);
+  const read = (round, block) => [{ to, data: "0x1234" + String(round).padStart(4, "0") }, block];
+  const workloads = [{ id: "w", label: "w", source: "s", deadlineMs: 100, actions: [[[{ method: "eth_call", params: [{ to, data: "0x1234" }, "latest"] }]]] }];
+  const candidates = ["lasso", "erpc", "direct-u1"];
+  const ups = ["u1", "u2"];
+  const spec = parseSpec({ ...SPEC, phases: [{ name: "control", rounds: 1 }, { name: "fault", rounds: 8, faults: [{ kind: "delay", ms: 1 }] }] }, { upstreams: ups, faulted: "u1" });
+  const schedule = expandSchedule(spec, workloads, ups);
+  const scoreWith = (rewrites) => {
+    const injector = new FaultInjector({ spec, schedule });
+    const records = [], references = {}, lines = [], roundStarts = [{ round: 0, t: 0 }];
+    for (let round = 1; round <= schedule.rounds; round++) {
+      const key = requestKey("eth_call", read(round, "latest"));
+      roundStarts.push({ round, t: round * 1000 - 100 });
+      injector.beginRound(round, [{ seq: 0, keys: [key] }], round * 1000 - 100);
+      references[key] = { round, key, agreed: true, sha: "ok" };
+      for (const [ci, candidate] of candidates.entries()) {
+        const schedAt = round * 1000 + ci * 20;
+        // The router sends the read on with latest replaced by a block number.
+        const sent = rewrites && candidate === "erpc" ? requestKey("eth_call", read(round, "0x" + (100 + round).toString(16))) : key;
+        const d = injector.decide({ tag: candidate, slug: "u1", parsed: { id: 1, method: "eth_call" }, items: [{ key: sent }], t: schedAt });
+        lines.push({ t: schedAt + 0.2, sentAt: schedAt + 0.2, tag: candidate, up: "u1", items: [{ method: "eth_call", key: sent }], batch: false, status: 200, ms: 10,
+          ...(d?.at ? { at: d.at } : {}), ...(d?.unattributed ? { unattributed: d.unattributed } : {}), ...(d?.log ? { fault: d.log } : {}) });
+        records.push({ round, block: null, workload: "w", action: 0, seq: 0, candidate, scheduledMs: schedAt, sent: true, schedAt, doneAt: schedAt + 12, latencyMs: 12,
+          requests: [{ method: "eth_call", key, sentAt: schedAt + 0.1, doneAt: schedAt + 12, ms: 12, bytes: 66, error: null, sha: "ok" }] });
+      }
+    }
+    const counters = Object.fromEntries(candidates.map((c) => [c, lines.filter((d) => d.tag === c).length]));
+    const facts = { stopReason: null, upstreams: ups.map((slug) => ({ slug, eligible: true, url: "local mock" })), heldRequests: {}, blockedMethods: {}, pilot: false, host: { cpus: 8, loadAverage: { start: [1, 1, 1], end: [1, 1, 1] } } };
+    return scoreInjected({ workloads, candidates, records, references, lines, measureStartMs: 800, measureEndMs: 9200, counters, facts, schedule, roundStarts, planned: [], headStaleBlocks: 2 });
+  };
+  const clean = scoreWith(false), rewritten = scoreWith(true);
+  assert.deepEqual(clean.untiedToFault, {});
+  assert.doesNotMatch(clean.workloads[0].reason, /could be tied to/);
+  assert.deepEqual(rewritten.untiedToFault, { erpc: { "unknown-key": 8 } });
+  const w = rewritten.workloads[0];
+  assert.equal(w.verdict, "inconclusive");
+  assert.match(w.reason, /erpc sent 8 workload dispatches to the faulted upstream in the fault phase that no scheduled fault could be tied to \(unknown-key 8\)/);
+  assert.doesNotMatch(w.reason, /(lasso|direct-u1) sent \d+ workload dispatches/);
+});
+
 test("the daily run and its 30-minute guard on each side are off limits, every day", () => {
   const at = (iso) => Date.parse(`2026-12-21T${iso}Z`);
   assert.equal(untilDailyGuard(at("01:49:59")), 1000);
@@ -700,13 +818,21 @@ test("an injected run sends nothing while any LIVE_HOLD_FILE path exists, and pl
 
 test("the frozen plan is the same on every machine and run, and --expect-plan holds a run to it", () => {
   const spec = writeSpec(SPEC);
-  const plan = () => run(["--mode", "injected", "--faults", spec, "--faulted", "publicnode", "--plan-only", "--out", path.join(scratch(), "plan")]);
+  // A hold file is in place, so a regression that made plan-only send would be refused.
+  const hold = path.join(scratch(), "STAGE_RUNNING");
+  fs.writeFileSync(hold, "");
+  const plan = (faulted = "publicnode") => {
+    const out = path.join(scratch(), "plan");
+    const r = run(["--mode", "injected", "--faults", spec, "--faulted", faulted, "--plan-only", "--out", out], { LIVE_HOLD_FILE: hold });
+    for (const f of ["calls.ndjson", "throttles.ndjson", "requests.ndjson", "references.ndjson"]) assert.equal(fs.existsSync(path.join(out, f)), false, `plan-only wrote ${f}`);
+    return r;
+  };
   const a = plan(), b = plan();
   assert.equal(a.status, 0, a.stderr);
   const sha = a.stdout.trim().split("\n").at(-1);
   assert.match(sha, /^[0-9a-f]{64}$/);
   assert.equal(b.stdout.trim().split("\n").at(-1), sha);
-  const other = run(["--mode", "injected", "--faults", spec, "--faulted", "blockpi", "--plan-only", "--out", path.join(scratch(), "plan")]);
+  const other = plan("blockpi");
   assert.notEqual(other.stdout.trim().split("\n").at(-1), sha);
   const mismatch = run(["--mode", "injected", "--faults", spec, "--faulted", "mock1", "--mock", "--expect-plan", "0".repeat(64), "--out", path.join(scratch(), "run")]);
   assert.equal(mismatch.status, 2);

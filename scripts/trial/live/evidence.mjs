@@ -81,7 +81,7 @@ export function limiterGaps(countsByCandidate) {
 // { agreed, sha }. `lines` are every calls.ndjson line: call counts and the bypass check use the
 // forwarded ones, limiter waits use all of them. `facts` are the run-level facts runGaps reads,
 // plus the host load.
-export function scoreRun({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, plannedRounds, counters, facts }) {
+export function scoreRun({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, plannedRounds, counters, facts, gaps: extraGaps = [] }) {
   const dispatches = lines.filter(forwarded);
   const verifiable = new Map();
   for (const r of records.filter((x) => x.sent !== false)) {
@@ -122,7 +122,7 @@ export function scoreRun({ workloads, candidates, records, references, lines, me
     bypass[c] = { answeredKeys: answered.size, answeredWithoutDispatch: missing, enforced: MUST_DISPATCH(c), ok: !MUST_DISPATCH(c) || missing === 0 };
   }
   const completedRounds = new Set(records.filter((r) => r.sent !== false && r.round >= 1).map((r) => r.round)).size;
-  const gaps = runGaps({ ...facts, completedRounds, rivals: candidates.filter((c) => c !== "lasso").length });
+  const gaps = [...runGaps({ ...facts, completedRounds, rivals: candidates.filter((c) => c !== "lasso").length }), ...extraGaps];
   for (const c of candidates) {
     if (!crossCheck[c].ok) gaps.push(`${c} call counts disagree (counter ${crossCheck[c].proxyCounter}, log ${crossCheck[c].logLines}, categorized ${crossCheck[c].categorized})`);
     if (!bypass[c].ok) gaps.push(`${c} answered ${bypass[c].answeredWithoutDispatch} requests its proxy never forwarded`);

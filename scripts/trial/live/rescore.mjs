@@ -29,7 +29,7 @@ const out = {
   workloads: scored.workloads,
   methodsObserved: scored.methodsObserved, eligibilityCalls: scored.eligibilityCalls, referenceCalls: scored.referenceCalls,
   crossCheck: scored.crossCheck,
-  ...(injected ? { phases: scored.phases, exposure: scored.exposure } : {}),
+  ...(injected ? { phases: scored.phases, exposure: scored.exposure, faults: { ...run.summary.faults, untiedToFault: scored.untiedToFault } } : {}),
 };
 const errors = validateSummary(out);
 if (errors.length) { console.error(`rescored summary does not match the schema: ${errors.join("; ")}`); process.exit(1); }

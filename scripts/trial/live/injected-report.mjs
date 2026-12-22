@@ -33,21 +33,47 @@ export function scoreInjected({ workloads, candidates, records, references, line
   }
   const calls = lines.map((d) => (d.absorbed ? { ...d, absorbed: undefined } : d));
   const headPoll = workloads.find((w) => w.id === HEAD_POLL.id);
-  const score = (subset, startMs, endMs) => scoreHeadPoll(
-    scoreRun({ workloads, candidates, records: subset, references, lines: calls, measureStartMs: startMs, measureEndMs: endMs, plannedRounds: 0, counters, facts }),
+  const score = (subset, startMs, endMs, gaps = []) => scoreHeadPoll(
+    scoreRun({ workloads, candidates, records: subset, references, lines: calls, measureStartMs: startMs, measureEndMs: endMs, plannedRounds: 0, counters, facts, gaps }),
     { workload: headPoll, candidates },
   );
   const primary = schedule.phases.find((p) => p.faults > 0);
+  const escapes = untiedDispatches({ schedule, phase: primary, candidates, lines, roundAt: roundStarts });
   const inPrimary = new Set(primary.rounds);
   const roundStart = (r) => roundStarts.find((x) => x.round === r)?.t;
   const all = score(recs, measureStartMs, measureEndMs);
-  const fault = score(recs.filter((r) => inPrimary.has(r.round)), roundStart(primary.rounds[0]) ?? measureEndMs, roundStart(primary.rounds.at(-1) + 1) ?? measureEndMs);
+  const fault = score(recs.filter((r) => inPrimary.has(r.round)), roundStart(primary.rounds[0]) ?? measureEndMs, roundStart(primary.rounds.at(-1) + 1) ?? measureEndMs, escapes.gaps);
   const deadlines = Object.fromEntries(workloads.map((w) => [w.id, w.deadlineMs]));
   return {
-    ...fault, primary, breakdown: all.breakdown, actions: all.actions, crossCheck: all.crossCheck, bypass: all.bypass,
+    ...fault, primary, untiedToFault: escapes.byCandidate, breakdown: all.breakdown, actions: all.actions, crossCheck: all.crossCheck, bypass: all.bypass,
     phases: phaseReport({ schedule, candidates, workloads: workloads.map((w) => w.id), actions: all.actions, lines, roundAt: roundStarts }),
     exposure: exposureReport({ schedule, candidates, actions: all.actions, lines, planned, deadlines }),
   };
+}
+
+// Workload dispatches that reached a faulted upstream during a phase's rounds without the fault
+// being able to tie them to one action: a key no action registered (a router that rewrote the
+// request), keys of several actions, or a batch mixing an action's read with anything else. The
+// fault may never have met them, so any such dispatch makes the phase's verdicts inconclusive, with
+// the reason per candidate. Shared reads and requests with no workload key (probes) are expected
+// and pass through by design.
+const ESCAPES = ["unknown-key", "several-actions", "mixed-batch"];
+export function untiedDispatches({ schedule, phase, candidates, lines, roundAt }) {
+  const rounds = new Set(phase.rounds);
+  const faulted = new Set(schedule.cells.filter((c) => rounds.has(c.round)).map((c) => c.upstream));
+  const byCandidate = {}, gaps = [];
+  for (const c of candidates) {
+    const reasons = {};
+    for (const d of lines) {
+      if (d.tag !== c || !ESCAPES.includes(d.unattributed) || !faulted.has(d.up) || !rounds.has(roundOf(d, roundAt))) continue;
+      reasons[d.unattributed] = (reasons[d.unattributed] ?? 0) + 1;
+    }
+    const n = Object.values(reasons).reduce((x, y) => x + y, 0);
+    if (!n) continue;
+    byCandidate[c] = reasons;
+    gaps.push(`${c} sent ${n} workload dispatches to the faulted upstream in the ${phase.name} phase that no scheduled fault could be tied to (${Object.entries(reasons).map(([k, v]) => `${k} ${v}`).join(", ")}), so the fault may not have met them`);
+  }
+  return { byCandidate, gaps };
 }
 
 // Rescores the head-poll workload of a scoreRun result. Its reads have no reference agreement; each

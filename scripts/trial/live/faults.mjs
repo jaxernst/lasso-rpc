@@ -249,7 +249,10 @@ export class FaultInjector {
     if (at.unattributed) return (at.shared && this.sharedStall(at.shared, slug)) || { unattributed: at.unattributed };
     const faults = this.cells.get(`${at.round}|${at.seq}|${slug}`);
     if (!faults) return { at };
-    const okey = `${tag}|${at.round}|${at.seq}|${slug}`;
+    // Delay jitter is drawn per read and per candidate, so a retry of one read never shifts the hold
+    // another read meets.
+    const reads = items.map((i) => i.key).join(",");
+    const okey = `${tag}|${slug}|${reads}`;
     const ordinal = this.ordinals.get(okey) ?? 0;
     this.ordinals.set(okey, ordinal + 1);
     let skipped = null;
@@ -263,7 +266,7 @@ export class FaultInjector {
         return { at, log: { ...log, applied: true, replayHead: replay.head, currentHead: this.heads[slug], bestHead: Math.max(...Object.values(this.heads)), replayAgeMs: replay.ageMs }, holdMs: 0, respond: { status: 200, headers: {}, body } };
       }
       if (f.kind === "delay") {
-        const holdMs = f.ms + Math.floor(unit(this.spec.seed, at.round, at.seq, slug, f.id, ordinal) * (f.jitterMs + 1));
+        const holdMs = f.ms + Math.floor(unit(this.spec.seed, at.round, at.seq, slug, f.id, reads, ordinal) * (f.jitterMs + 1));
         return { at, log: { ...log, applied: true, holdMs }, holdMs, then: "forward" };
       }
       if (f.kind === "stall") return { at, ...this.stall(f) };
@@ -280,10 +283,11 @@ export class FaultInjector {
   }
 
   // A read the actions `seqs` of `round` share is held only when every one of them is stalled on
-  // this upstream by the same fault, so the decision never depends on which candidate sent it.
+  // this upstream by the same fault, so the decision never depends on which candidate sent it. Each
+  // action's fault is the one its own pinned reads meet: the first in its cell that is not a lag.
   sharedStall({ round, seqs }, slug) {
-    const stalls = seqs.map((seq) => (this.cells.get(`${round}|${seq}|${slug}`) ?? []).find((f) => f.kind === "stall"));
-    if (stalls.some((f) => !f || f.id !== stalls[0].id)) return null;
+    const stalls = seqs.map((seq) => (this.cells.get(`${round}|${seq}|${slug}`) ?? []).find((f) => f.kind !== "lag"));
+    if (stalls.some((f) => f?.kind !== "stall" || f.id !== stalls[0].id)) return null;
     return { at: { round, seqs, via: "shared" }, ...this.stall(stalls[0]) };
   }
 

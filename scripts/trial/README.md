@@ -435,9 +435,11 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 - `LIVE_HOLD_FILE` names a hold file, or a colon-separated list of them; unset means no hold check. The proxy checks it before every forward to an upstream: candidate requests, retries and hedges, eligibility and reference reads. If a hold file exists at start, the run exits 3 without sending. If one appears mid-run, sending stops, the summary is written as an early stop (`earlyStop: true`, every verdict inconclusive), and the run exits 3.
 - Lasso comes from the pinned release archive. The runner edits one line of the unpacked copy's `runtime.exs` so it binds loopback, records that diff in `provenance.json`, and refuses to run if anything listens beyond loopback.
 
-Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
+Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `run-config/` (the configs the candidates start from), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
+Configs in `frozen/` hold placeholders instead of addresses and ports: `{{proxy:<upstream>}}` for an upstream's proxy URL, `{{port}}` for the candidate's own port, and `{{closed}}` for a loopback port kept closed. Their hashes are therefore the same on every machine and in every run directory, and `run-config/` holds the same files with the placeholders filled in.
 
 ### Daily run on GitHub Actions
 
@@ -472,6 +474,39 @@ Every other attempt, failed or refused, stores only `run.json`, with a one-line 
 - `scripts/trial/daily/store.test.sh` runs against a local repository.
 - `run.test.sh` signals the daily workflow's own run step, started the way Actions starts it, with a stand-in runner.
 - `rescore.test.sh` rescores exactly the allow-listed files of a mock run, including a run with a rate-limiting and a dead upstream.
+
+### Injected faults
+
+```sh
+scripts/trial/live.sh --mode injected --faults <spec.json> --faulted <upstream>
+```
+
+`--mode injected` puts a fault injector in the recording proxy. A run plays one spec with one upstream in the faulted position. The spec (fields in `live/faults.mjs`) lists phases, typically a healthy control, the fault and a recovery, each with its rounds and the faults it schedules:
+
+- `stall`: hold a read, then forward it after `answerAfterMs`, or drop it at `stallCapMs` when `answerAfterMs` is not set.
+- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`.
+- `429`: answer locally with 429 and `Retry-After: retryAfterS`.
+- `lag`: answer a head read with a real earlier reply from the same upstream at least `blocks` behind. It needs `headPoll: true`, which adds a head-polling workload judged by a staleness rule (`headStaleBlocks`, default 2).
+
+Each fault can be limited to a range of action positions (`actions`), a probability (`p`) and an upstream. The schedule is expanded per round, action position and upstream from the spec's seed, frozen with sha256 in `frozen/schedule.json` before the first request, and is the same for every candidate. Bear in mind:
+
+- Faults touch only requests that one app action owns, plus a read several actions of a round share when every one of those actions is stalled by the same fault. Probes and health checks always reach the upstream, so a stalled upstream still answers health checks. A batch that mixes reads is left untouched.
+- A workload dispatch to the faulted upstream during the fault phase that no scheduled fault could be tied to (a request a router rewrote, keys of several actions, or a mixed batch) makes that phase's verdicts inconclusive. `faults.untiedToFault` in the summary counts them per candidate.
+- Verdicts cover the first faulted phase. The summary's `phases` reports every phase with its onset and recurring bursts apart, and `exposure` judges each read one action owns, per fault and candidate: exposed (with recovered, failed or silently wrong), avoided, or unexercised.
+- Injected runs never write daily history: they refuse `ROUTING_PROOF_OUTPUT` and `ROUTING_PROOF_DIR`, and take their rounds from the spec instead of `--rounds`.
+- Against real upstreams an injected run refuses to start inside the daily run's slot, 02:20 UTC for 6 minutes with 30 minutes on each side, and stops sending if the slot begins (exit 3).
+- `--plan-only` freezes the configs, workloads, scoring and schedule, prints the plan's sha256 and sends nothing. `--expect-plan <sha256>` refuses to send (exit 2) unless the frozen plan has that hash.
+
+`live/faults/stall-10s.json` is a ready spec: 3 control rounds, then 8 rounds in which the faulted upstream holds every app read for 10 s, the client's give-up time, before forwarding it, then 3 recovery rounds. These run it on local mocks, which all answer alike, with each mock faulted in each upstream order:
+
+```sh
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock1
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock2
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock1
+scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock2
+```
+
+`node --test scripts/trial/live/faults.test.mjs` runs the spec, schedule, injector, proxy and injected-scoring tests against local mocks; `scripts/verify-harness` runs it with `live.test.mjs`.
 
 ## Output
 
