@@ -449,7 +449,7 @@ defmodule Lasso.RPC.RequestRunner do
       deadline = Budget.attempt_deadline_us(budget, now, timeout)
       activate(state, id, role, binding, {deadline, hedge_at}, lease)
     else
-      {:deny, _retry, _reason} when keep? ->
+      {:deny, _retry, _reason} when keep? and role == :never ->
         state = unadmit(%{state | walk: Shell.effect(:abandon_receipt, walk)})
         keep(state, walk.channel, id, binding)
 
