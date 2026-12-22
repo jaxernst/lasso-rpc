@@ -33,7 +33,8 @@ Options:
   --chain ethereum        Chain to run (only ethereum).
   --rounds N              Scored rounds (default 8; 3 with --pilot).
   --out DIR               Run directory. summary.json goes to DIR/summary.json.
-  --candidates LIST       Comma list (default lasso,erpc,viem and direct-<slug> per upstream).
+  --candidates LIST       Comma list, or "all" (default lasso,erpc,viem and direct-<slug> per
+                          upstream; with --mock, only direct-<slug>).
   --upstreams LIST        Comma list of upstream slugs, lowercase letters and digits
                           (default publicnode,blockpi; also drpc).
   --pilot                 Small exploratory run: marked "scope": "pilot" and never written to
@@ -151,7 +152,12 @@ function parseArgs(argv) {
     if (!/^[a-z0-9]+$/.test(u)) usage(`upstream slug ${u} must be lowercase letters and digits`);
     if (!o.mock && !UPSTREAMS[u]) usage(`unknown upstream ${u}; known: ${Object.keys(UPSTREAMS).join(", ")}`);
   }
-  o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...o.upstreams.map((u) => `direct-${u}`)];
+  const directs = o.upstreams.map((u) => `direct-${u}`);
+  if (o.candidates?.includes("all")) {
+    if (o.candidates.length > 1) usage("--candidates all cannot be combined with other candidates");
+    o.candidates = ["lasso", "erpc", "viem", ...directs];
+  }
+  o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...directs];
   for (const c of o.candidates) {
     if (!["lasso", "erpc", "viem"].includes(c) && !(c.startsWith("direct-") && o.upstreams.includes(c.slice(7)))) usage(`unknown candidate ${c}`);
   }

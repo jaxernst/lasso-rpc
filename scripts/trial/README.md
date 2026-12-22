@@ -439,7 +439,7 @@ A default `--mock` run starts only the direct candidates, so it needs no downloa
 
 Bear in mind:
 
-- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
+- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`, or is `all`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
 - `ROUTING_PROOF_DIR` overrides `--out`.
 - `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
 - Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
@@ -454,7 +454,7 @@ Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs a
 To check before a real run that every candidate starts on your machine, run them all against the mocks:
 
 ```sh
-scripts/trial/live.sh --mock --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --out scripts/trial/results/mock-all
+scripts/trial/live.sh --mock --candidates all --out scripts/trial/results/mock-all
 ```
 
 It downloads what a real run needs, so the first time takes longer; after that it takes about a minute. It prints `viem ready`, then the same round and verdict lines as below, with `60/60 actions sent` per round, and exits 0. Its verdicts are `inconclusive` too, because the second mock's wrong answers leave more than 10% of actions unverifiable.
