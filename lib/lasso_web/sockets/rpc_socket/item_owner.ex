@@ -164,7 +164,7 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         bytes
       end
 
-    outcomes = Enum.map(items, &{&1.outcome, if(&1.respond?, do: &1.meta)})
+    settled = Enum.map(items, &Map.take(&1, [:outcome, :respond?, :request_id, :meta]))
 
     lease =
       Enum.find_value(items, fn item -> if item.respond?, do: Capacity.lease(item.response) end)
@@ -177,11 +177,10 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
           if Capacity.lease(response) != lease, do: Capacity.release(response, :batch_serialized)
         end)
 
-        {:ok, %{raw_bytes: payload, capacity_lease: lease}, %{batch_outcomes: outcomes}}
+        {:ok, %{raw_bytes: payload, capacity_lease: lease}, %{batch_items: settled}}
 
       {:error, _} ->
-        refused = Enum.map(items, &Map.take(&1, [:outcome, :respond?, :request_id]))
-        {:error, :response_handoff_failed, %{refused_items: refused}}
+        {:error, :response_handoff_failed, %{batch_items: settled}}
     end
   end
 

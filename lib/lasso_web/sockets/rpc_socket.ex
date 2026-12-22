@@ -834,10 +834,10 @@ defmodule LassoWeb.RPCSocket do
   defp as_reply({:push, frame, state}), do: {:reply, :ok, frame, state}
   defp as_reply(result), do: result
 
-  defp handle_forwarded_result({:ok, frame, %{batch_outcomes: outcomes}}, _item, state) do
-    Enum.each(outcomes, fn {outcome, meta} ->
+  defp handle_forwarded_result({:ok, frame, %{batch_items: items}}, _item, state) do
+    Enum.each(items, fn %{outcome: outcome, respond?: respond?, meta: meta} ->
       RequestOutcome.publish(outcome)
-      maybe_enqueue_metadata(meta, outcome)
+      maybe_enqueue_metadata(if(respond?, do: meta), outcome)
     end)
 
     if frame.raw_bytes, do: {:push, {:text, frame.raw_bytes}, state}, else: {:ok, state}
@@ -845,10 +845,11 @@ defmodule LassoWeb.RPCSocket do
     Capacity.release(frame, :websocket_sent)
   end
 
-  # The batch settled but its payload found no byte capacity. Each answered item keeps its
-  # upstream facts and records the owner error it receives instead, without a second projection.
+  # The batch settled but its payload found no byte capacity or its owner exited before the
+  # frame was handed over. Each answered item keeps its upstream facts and records the owner
+  # error it receives instead, without a second projection.
   defp handle_forwarded_result(
-         {:error, :response_handoff_failed, %{refused_items: items}},
+         {:error, :response_handoff_failed, %{batch_items: items}},
          _item,
          state
        ) do
@@ -863,6 +864,9 @@ defmodule LassoWeb.RPCSocket do
     entries = for %{respond?: true, request_id: id} <- items, do: encode(error, id)
     batch_frame(entries, state)
   end
+
+  defp handle_forwarded_result({:error, :response_handoff_failed, _context}, item, state),
+    do: handle_forwarded_result({:error, :response_handoff_failed}, item, state)
 
   defp handle_forwarded_result({:ok, result, updated_ctx}, item, state) do
     {result, state} = apply_subscription_result(result, state)
