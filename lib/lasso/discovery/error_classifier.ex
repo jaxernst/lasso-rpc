@@ -73,7 +73,10 @@ defmodule Lasso.Discovery.ErrorClassifier do
       log_volume_error?(msg) ->
         {:log_volume, %{code: code}}
 
-      state_unavailable?(message) or LassoCore.Classify.history_window?(error["data"]) ->
+      # Only a history window in data turns a message's category into a capability violation.
+      state_unavailable?(message) or
+          (core_category == :capability_violation and
+             ErrorClassification.categorize(code, message) != core_category) ->
         {:state_unavailable, %{code: code}}
 
       true ->

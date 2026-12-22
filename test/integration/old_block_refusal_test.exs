@@ -183,26 +183,46 @@ defmodule Lasso.OldBlockRefusalTest do
     end
   end
 
-  test "an invalid params refusal stops without trying another route despite window data", %{
-    chain: chain
-  } do
-    refusal =
-      {400,
-       %{
-         code: -32_602,
-         message: "invalid argument 1: hex string has odd length",
-         data:
-           "Public endpoint: serves the most recent 128 blocks only; " <>
-             "use an API key for older blocks"
-       }}
+  for message <- ["invalid argument 1: hex string has odd length", "invalid params"] do
+    test "#{message} with window data stops without trying another route", %{chain: chain} do
+      refusal =
+        {400,
+         %{
+           code: -32_602,
+           message: unquote(message),
+           data:
+             "Public endpoint: serves the most recent 128 blocks only; " <>
+               "use an API key for older blocks"
+         }}
 
-    refusing = add_upstream(chain, "refusing", 1, refusal)
-    deep = add_upstream(chain, "deep", 2, nil)
+      refusing = add_upstream(chain, "refusing", 1, refusal)
+      deep = add_upstream(chain, "deep", 2, nil)
+
+      response = rpc(chain, "eth_getBalance", [@address, @old])
+      assert %{"code" => -32_602} = response["error"], inspect(response)
+      assert_receive {:called, ^refusing, "eth_getBalance", :old}
+      refute_receive {:called, ^deep, _method, _age}, 100
+    end
+  end
+
+  test "a state read passes four state-window refusals to reach the deep route", %{chain: chain} do
+    refusers =
+      for priority <- 1..4 do
+        add_upstream(chain, "refusing-#{priority}", priority, @refusals.state_window)
+      end
+
+    deep = add_upstream(chain, "deep", 5, nil)
+    answer = "0x" <> Base.encode16(deep, case: :lower)
 
     response = rpc(chain, "eth_getBalance", [@address, @old])
-    assert %{"code" => -32_602} = response["error"], inspect(response)
-    assert_receive {:called, ^refusing, "eth_getBalance", :old}
-    refute_receive {:called, ^deep, _method, _age}, 100
+    assert %{"result" => ^answer} = response, inspect(response)
+
+    for refusing <- refusers do
+      assert_receive {:called, ^refusing, "eth_getBalance", :old}
+    end
+
+    assert_receive {:called, ^deep, "eth_getBalance", :old}
+    assert length(response["lasso_meta"]["attempted_channels"]) == 5, inspect(response)
   end
 
   defp add_upstream(chain, name, priority, refusal) do

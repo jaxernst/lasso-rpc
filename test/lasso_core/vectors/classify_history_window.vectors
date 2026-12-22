@@ -43,12 +43,34 @@
 {categorize,[-32000,<<"nonce too low">>,<<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>],{ok,execution_revert}}.
 {categorize,[-32000,<<"invalid api key">>,<<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>],{ok,auth_error}}.
 {categorize,[-32005,<<"rate limit exceeded">>,<<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>],{ok,rate_limit}}.
-{categorize,[-32602,<<"invalid params">>,#{<<"data">> => <<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>}],{ok,invalid_params}}.
 {constraint_kind,[#{category => capability_violation,http_status => nil,resolution => nil,data => <<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>,message => <<"block range too large">>}],{ok,nil}}.
-{'history_window?',[<<"Invalid API key. Requests without a valid key are served for the most recent 128 blocks only; use a valid API key for older blocks">>],{ok,false}}.
 {categorize,[-32000,<<"Invalid API key. Requests without a valid key are served for the most recent 128 blocks only; use a valid API key for older blocks">>],{ok,auth_error}}.
-{'history_window?',[<<"Too many requests. Free tier: 25 rps and the most recent 128 blocks; upgrade for archive access">>],{ok,false}}.
 {categorize,[-32000,<<"Too many requests. Free tier: 25 rps and the most recent 128 blocks; upgrade for archive access">>],{ok,rate_limit}}.
 {categorize,[-32601,<<"the method trace_filter does not exist/is not available. This public endpoint keeps only recent 128 blocks; archive and trace methods require a paid plan">>],{ok,method_not_found}}.
 {'history_window?',[<<"only recent blocks are indexed for token holder queries">>],{ok,false}}.
 {categorize,[-32601,<<"only recent blocks are indexed for token holder queries">>],{ok,method_not_found}}.
+%% A recognised fault outranks a history window the same text describes.
+{categorize,[-32000,<<"API key is deactivated. Keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,auth_error}}.
+{categorize,[-32000,<<"Authentication failed: keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,auth_error}}.
+{categorize,[-32000,<<"API key disabled. Keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,auth_error}}.
+{categorize,[-32000,<<"permission denied: key lacks archive scope; this key serves the most recent 128 blocks only">>],{ok,auth_error}}.
+{categorize,[-32000,<<"Missing API key. Keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,auth_error}}.
+{categorize,[-32000,<<"Your app has used all of its compute units; keyless access serves the most recent 128 blocks, upgrade for older blocks">>],{ok,rate_limit}}.
+{categorize,[-32000,<<"throttled: keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,rate_limit}}.
+{categorize,[-32000,<<"Monthly quota reached; Keyless requests are served for the most recent 128 blocks only; use an API key for older blocks">>],{ok,rate_limit}}.
+{categorize,[-32000,<<"historical state temporarily unavailable, please retry">>],{ok,server_error}}.
+{categorize,[-32000,<<"archive backend temporarily unavailable; this endpoint serves recent 128 blocks, try again later">>],{ok,server_error}}.
+{categorize,[-32000,<<"header not found. This endpoint serves the most recent 128 blocks; use an archive endpoint for older blocks">>],{ok,block_not_available}}.
+{categorize,[-32000,<<"execution reverted: this endpoint serves the most recent 128 blocks; use an archive endpoint for older blocks">>],{ok,execution_revert}}.
+{categorize,[-32000,<<"invalid argument 1: this endpoint serves the most recent 128 blocks; older blocks need an archive endpoint">>],{ok,invalid_params}}.
+%% Data names a history window only beside a bare refusal.
+{categorize,[-32602,<<"invalid params">>,<<"Public endpoint: serves the most recent 128 blocks only; use an API key for older blocks">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"Invalid params">>,<<"historical state is not available for pending or malformed block tags">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"hex string has odd length">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_params}}.
+{categorize,[-32602,<<"missing 0x prefix for hex data">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_params}}.
+%% A -32601 that names a method or a disabled namespace keeps method_not_found.
+{categorize,[-32601,<<"method not available on public endpoint, which only serves recent blocks; use an archive endpoint for older blocks">>],{ok,method_not_found}}.
+{categorize,[-32601,<<"unknown method trace_block; this endpoint keeps recent 128 blocks, archive access requires a key">>],{ok,method_not_found}}.
+{categorize,[-32601,<<"Method eth_getProof is not available on the free plan; the free plan serves recent 128 blocks, upgrade for archive access">>],{ok,method_not_found}}.
+{categorize,[-32601,<<"trace_replayBlockTransactions is disabled here; this endpoint keeps recent 128 blocks, archive needs a paid plan">>],{ok,method_not_found}}.
+{categorize,[-32601,<<"method debug_traceTransaction not allowed; this endpoint keeps recent 128 blocks, use an archive endpoint for older blocks">>],{ok,method_not_found}}.
