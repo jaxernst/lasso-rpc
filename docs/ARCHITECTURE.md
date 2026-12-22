@@ -960,7 +960,7 @@ provider that stays down takes about one attempt per cooldown from each breaker 
 each node, and one breaker serves every profile that shares the upstream. When
 every candidate's circuit is open, the request is refused with the shortest
 remaining cooldown; the next request after it expires makes the half-open attempt,
-so Lasso serves again about one cooldown after the first provider recovers.
+so the next eligible request after the cooldown can test recovery.
 An open that interrupts a half-open attempt, such as a probe timeout, drops that
 attempt's report as stale, and its lease gives way to the next half-open attempt.
 The interrupted attempt still runs to its own deadline, so the upstream can see
@@ -1018,29 +1018,30 @@ One success is a thin signal, and a provider that answers it and then misbehaves
 makes the circuit flap:
 
 - **Fails after one success.** The circuit closes and callers send it attempts
-  until the failure threshold (5 server errors, 3 connection failures) reopens it.
-  Closed-state admission has no concurrency limit, so every attempt in flight when
-  the circuit reopens also fails, and a cycle costs at least 5 (3 for connection
-  failures) failed attempts plus whatever was in flight. When client traffic
-  reaches the half-open route, the next attempt closes it again a cooldown later,
-  so a cycle takes about one second; beside a healthy peer the cycle is the head
-  poll interval, as below.
+  until failures reopen it. Each time failures reopen the circuit, at least five
+  server-error attempts or three connection-failure attempts have failed. Attempts
+  already in flight can add further failures. When client traffic reaches the
+  half-open route, the next attempt closes it again a cooldown later, so a cycle
+  takes about one second; beside a healthy peer the cycle is the head poll
+  interval, as below.
 - **Fails reads while head polls succeed.** A head poll that finds the circuit
   half-open closes it, failed reads reopen it, and client requests skip the
-  half-open route until the next poll. Each poll interval costs at least 5 failed
-  attempts (3 for connection failures) plus whatever is in flight when the
-  circuit reopens, so at least about
-  25 a minute at the 12-second default for an unknown block time and 60 a minute
-  at the 5-second floor of the default interval. A shorter configured
-  `http_heads_interval_ms` raises the cost in proportion, to about 300 a minute
-  at 1 second.
+  half-open route until the next poll. If each successful head poll closes the
+  circuit and enough reads fail to reopen it before the next poll, the five-error
+  threshold costs at least 25 failed attempts per minute at a 12-second interval
+  (the default for an unknown block time), 60 at 5 seconds (the floor of the
+  default interval), and 300 at 1 second (a configured `http_heads_interval_ms`).
+  The three-failure threshold gives 15, 36, and 180 respectively under the same
+  conditions. A connection-class route with a free lease can also recover through
+  client traffic between polls.
 - **Hangs after one success.** Closed-state timeouts are neutral, so callers wait
   out their attempt's share of the budget on it until two consecutive probe
   timeouts reopen the circuit. An upstream that keeps answering `eth_chainId`
   while it hangs on reads is never reopened that way.
 
-A failed read on a failover route goes on to the next provider, so its caller sees
-extra latency rather than the failure. A request pinned to one provider gets the
+A failed read on a failover route goes on to the next provider. If the next
+provider answers within the remaining budget, the caller sees the added latency
+rather than the failure. A request pinned to one provider gets the
 failure, and so does a method Lasso sends only once: `eth_subscribe`,
 `eth_unsubscribe`, and methods outside its registry (`LassoCore.MethodKind`,
 `LassoCore.Budget`). `eth_sendRawTransaction` and the other registered send
@@ -1052,11 +1053,12 @@ reconnects already tried, at most 10 seconds, with each wait drawn between three
 fifths of that delay and the full delay (`LassoCore.Reconnect`). An attempt that
 comes due while the circuit is open is skipped and the next one scheduled. At the
 cap a socket whose upstream stays down waits 6 to 10 seconds between attempts,
-at most 10 a minute. With a `recovery_timeout` under about 5.7 seconds, so that
-the cooldown and its 5% jitter end within 6 seconds, the circuit is no
-longer open when the next attempt comes due, so the socket resubscribes at most
-about 10 seconds after the upstream recovers; a longer cooldown can skip attempts
-and add waits. The cap applies to any `reconnect_interval`, so an interval
+at most 10 a minute. At the cap, the next reconnect is scheduled within 10
+seconds. With a `recovery_timeout` under about 5.7 seconds, so that the cooldown
+and its 5% jitter end within 6 seconds, the circuit is no longer open when that
+reconnect comes due; a longer cooldown can skip attempts and add waits.
+Resubscription requires a successful connection, and a fresh circuit open or the
+rate-limited wait can still delay it. The cap applies to any `reconnect_interval`, so an interval
 above 10 seconds waits at most 10. The draw spreads sockets that lost the same
 upstream across two fifths of the delay. A rate-limited reconnect waits at least
 30 seconds.
