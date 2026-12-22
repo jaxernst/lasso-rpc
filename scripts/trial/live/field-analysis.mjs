@@ -8,7 +8,8 @@
 //
 // Missing evidence. A window is affected for a Lasso-rival pair when the rate limiter delayed a
 // late, wrong or error action of that rival in the workload; when it delayed one of Lasso's, or a
-// provider's 429 stopped the window or held its requests, the window is affected for every pair.
+// provider's 429 or the dispatch cap stopped the window, or a 429 held its requests, the window is
+// affected for every pair. A cap stop names no candidate; each one's forwarded calls are shown.
 // The main test leaves affected windows out for that pair, and they do not count toward the floor
 // (the smallest n with rivals x 2^(1 - n) under alpha). A win must also hold in a worst-case test
 // that counts every affected window against Lasso; otherwise it is inconclusive. A loss stands on
@@ -38,6 +39,7 @@ const sign = (x) => (x > 0 ? 1 : x < 0 ? -1 : 0);
 const round3 = (x) => Math.round(x * 1000) / 1000;
 const INTEGRITY = /answered \d+ requests its proxy never forwarded|call counts disagree/;
 const RATE_STOP = /asked to slow down|asked for a .* pause/;
+const CAP_STOP = /dispatch budget of \d+ spent/;
 
 export const planCandidates = (plan, chain) => ["lasso", "erpc", "viem", ...plan.chains[chain].upstreams.use.map((u) => `direct-${u}`)];
 const planWorkloads = (plan, chain) => [...(chain === "ethereum" ? APPS : []), ...fieldWorkloads(plan, chain)].filter((w) => plan.chains[chain].workloads.includes(w.id));
@@ -49,17 +51,19 @@ export const windowFloor = (rivals, alpha = SCORING.alpha) => {
   return n;
 };
 
-// Why a provider's 429 affected a run, or null: the run stopped on rate-limit answers, or the proxy
-// held requests after one.
-export function providerThrottle({ stopReason, heldRequests = {} }) {
+// Why a run is affected for every pair, or null: it stopped on rate-limit answers or on the dispatch
+// cap, or the proxy held requests after a 429.
+export function affectsEveryPair({ stopReason, heldRequests = {} }) {
   if (stopReason && RATE_STOP.test(stopReason)) return `stopped by a provider's rate limit: ${stopReason}`;
+  if (stopReason && CAP_STOP.test(stopReason)) return `stopped by the dispatch cap: ${stopReason}`;
   const held = Object.entries(heldRequests ?? {}).filter(([, n]) => n > 0);
   return held.length ? `requests held after a 429 from ${held.map(([u, n]) => `${u} (${n})`).join(", ")}` : null;
 }
 
 // One window's run of one chain, scored again with the current code. Returns the scored actions and
 // what the analysis needs to place the run in the series: per workload the candidates whose late,
-// wrong or error actions the rate limiter delayed, and whether a provider's 429 affected the run.
+// wrong or error actions the rate limiter delayed, whether a 429 or the dispatch cap affected the
+// run, and each candidate's forwarded calls.
 export function loadWindowRun(dir) {
   const run = loadRun(dir);
   const scored = scoreRun(run);
@@ -67,7 +71,8 @@ export function loadWindowRun(dir) {
     actions: scored.actions,
     gaps: scored.gaps,
     limiterDelayed: limiterDelayedNotUseful(scored.workloads),
-    throttle: providerThrottle(run.provenance),
+    affectsAll: affectsEveryPair(run.provenance),
+    forwardedCalls: Object.fromEntries(Object.entries(scored.breakdown).map(([c, b]) => [c, b.total])),
     stopReason: run.provenance.stopReason ?? null,
     completedRounds: scored.completedRounds,
     fingerprint: fingerprint(run.summary),
@@ -167,13 +172,13 @@ export function analyzeSeries({ plan, runs, notes = new Map(), alpha = SCORING.a
         const integrity = run.gaps.filter((g) => INTEGRITY.test(g));
         const short = row.completedRounds < planned || Boolean(run.stopReason);
         row.status = short ? "partial" : "complete";
-        if (run.throttle) row.throttle = run.throttle;
+        if (run.affectsAll) row.affectsAll = run.affectsAll;
         if (run.fingerprint !== reference) row.excluded = "configuration differs from the chain's first recorded window";
         else if (integrity.length) row.excluded = integrity.join("; ");
         if (row.excluded) gaps.excluded.push({ window: w.id, chain, reason: row.excluded });
-        // A run cut short for any reason but a provider's 429 is left out, without the worst case.
-        const counted = !row.excluded && (!short || Boolean(run.throttle));
-        if (short) gaps.partial.push({ window: w.id, chain, completedRounds: row.completedRounds, plannedRounds: planned, stopReason: run.stopReason ?? null, counted, ...(run.throttle ? { affects: "every pair" } : {}) });
+        // A run cut short for any reason but a 429 or the dispatch cap is left out, without the worst case.
+        const counted = !row.excluded && (!short || Boolean(run.affectsAll));
+        if (short) gaps.partial.push({ window: w.id, chain, completedRounds: row.completedRounds, plannedRounds: planned, stopReason: run.stopReason ?? null, counted, ...(run.affectsAll ? { affects: "every pair", forwardedCalls: run.forwardedCalls ?? null } : {}) });
         if (counted) included.push(w.id);
         if (run.startedLateS > 0) row.startedLateS = run.startedLateS;
       }
@@ -205,10 +210,10 @@ export function analyzeSeries({ plan, runs, notes = new Map(), alpha = SCORING.a
         if (!included.includes(w.id)) continue;
         const delayed = run.limiterDelayed?.[wl.id] ?? {};
         const reasons = [
-          ...(run.throttle ? [run.throttle] : []),
+          ...(run.affectsAll ? [run.affectsAll] : []),
           ...Object.entries(delayed).map(([c, n]) => `the rate limiter delayed ${n.actions} ${c} action${n.actions === 1 ? "" : "s"} that were not useful (longest wait ${n.longestWaitMs} ms)`),
         ];
-        const pairs = run.throttle || delayed.lasso ? rivals : rivals.filter((r) => delayed[r]);
+        const pairs = run.affectsAll || delayed.lasso ? rivals : rivals.filter((r) => delayed[r]);
         const row = { window: w.id, day: dayOf(w) };
         for (const r of rivals) {
           const c = pairedComparison(byCand.lasso, byCand[r]);
@@ -217,7 +222,7 @@ export function analyzeSeries({ plan, runs, notes = new Map(), alpha = SCORING.a
           row[r] = { pairs: c.pairs, lassoOnly: c.lassoOnly, otherOnly: c.otherOnly, sign: c.pairs ? sign(c.lassoOnly - c.otherOnly) : null, affected: pairs.includes(r) };
         }
         windowSigns.push(row);
-        if (pairs.length) affected.push({ window: w.id, pairs: pairs.length === rivals.length ? "all" : pairs, reasons, limiterDelayed: delayed, counts: Object.fromEntries(rivals.map((r) => [r, { pairs: row[r].pairs, lassoOnly: row[r].lassoOnly, otherOnly: row[r].otherOnly }])) });
+        if (pairs.length) affected.push({ window: w.id, pairs: pairs.length === rivals.length ? "all" : pairs, reasons, limiterDelayed: delayed, ...(run.affectsAll ? { forwardedCalls: run.forwardedCalls ?? null } : {}), counts: Object.fromEntries(rivals.map((r) => [r, { pairs: row[r].pairs, lassoOnly: row[r].lassoOnly, otherOnly: row[r].otherOnly }])) });
       }
       const byWindow = new Map(included.map((id) => [id, [id]]));
       const byDay = new Map();

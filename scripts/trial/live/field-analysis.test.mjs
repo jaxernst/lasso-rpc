@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { analyzeSeries, planCandidates, providerThrottle, windowFloor } from "./field-analysis.mjs";
+import { analyzeSeries, planCandidates, affectsEveryPair, windowFloor } from "./field-analysis.mjs";
 import { validateSchedule, freezeSchedule, scheduleRunnable, UNFROZEN } from "./field.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,7 +34,7 @@ function seriesPlan() {
 
 // Scored actions for one window. `useful(candidate, workload, round, action)` says whether an action
 // was useful; every other verified action is late.
-function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = "fixed", stopReason = null, heldRequests = {}, limiterDelayed = {} }) {
+function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = "fixed", stopReason = null, heldRequests = {}, limiterDelayed = {}, forwardedCalls = {} }) {
   const actions = [];
   const sizes = { "recent-logs": 2, "historical-item-recent": 1 };
   for (let round = 1; round <= rounds; round++) {
@@ -47,7 +47,7 @@ function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = 
       }
     }
   }
-  return { actions, gaps: [], limiterDelayed, throttle: providerThrottle({ stopReason, heldRequests }), stopReason, completedRounds: completed, fingerprint, startedLateS: 0 };
+  return { actions, gaps: [], limiterDelayed, affectsAll: affectsEveryPair({ stopReason, heldRequests }), forwardedCalls, stopReason, completedRounds: completed, fingerprint, startedLateS: 0 };
 }
 
 test("the series schedule is validated before anything runs", () => {
@@ -235,6 +235,19 @@ test("a window a provider's 429 held is affected for every pair in every workloa
   assert.equal(logsOf(out).verdict, "win");
   assert.equal(out.windows.find((w) => w.id === 6).chains[0].status, "complete");
   assert.deepEqual(out.gaps.partial, []);
+});
+
+test("a dispatch-cap stop is affected for every pair and shows each candidate's forwarded calls", () => {
+  const calls = { lasso: 410, erpc: 520, viem: 300, "direct-publicnode": 150, "direct-sentio": 120 };
+  const { plan, runs } = aheadSeries((w) => (w.id === 8 ? { completed: 3, stopReason: "dispatch budget of 1500 spent", forwardedCalls: calls } : {}));
+  const out = analyzeSeries({ plan, runs });
+  assert.deepEqual(out.gaps.partial.map((g) => [g.window, g.counted, g.affects, g.forwardedCalls]), [[8, true, "every pair", calls]]);
+  for (const wl of out.chains.base.workloads) {
+    assert.deepEqual(wl.affected.map((a) => [a.window, a.pairs, a.forwardedCalls]), [[8, "all", calls]], wl.id);
+    assert.deepEqual(wl.affected[0].reasons, ["stopped by the dispatch cap: dispatch budget of 1500 spent"], "no candidate is named as the cause");
+    for (const c of wl.comparisons) assert.deepEqual([c.main.units, c.worstCase.units, c.worstCase.behind], [27, 28, 1], `${wl.id} ${c.rival}`);
+  }
+  assert.equal(logsOf(out).verdict, "win", "the win holds with the capped window counted against Lasso");
 });
 
 test("a missing window and one a hold file cut short are listed, not worst-cased", () => {

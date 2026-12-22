@@ -509,7 +509,8 @@
     "verdicts": "loss when any rival is significantly ahead in the main test; win when Lasso is significantly ahead of all four in both the main and the worst-case test; tie when each rival is either significantly behind in both tests or matched Lasso's useful outcome on every paired verified action; otherwise inconclusive. A zero net difference alone is inconclusive",
     "gaps": "every planned action is counted; missing windows, partial windows (stopped early or short of planned rounds), planned-short windows and windows excluded for a configuration change or a failed proxy integrity check are listed apart",
     "missingEvidence": {
-      "affected": "a window is affected for a Lasso-rival pair when the rate limiter delayed a late, wrong or error action of that rival in the workload; when it delayed one of Lasso's, or a provider's 429 stopped the window or held its requests, the window is affected for all four pairs (every workload, for a 429)",
+      "affected": "a window is affected for a Lasso-rival pair when the rate limiter delayed a late, wrong or error action of that rival in the workload; when it delayed one of Lasso's, when a provider's 429 or the dispatch cap stopped the window, or when a 429 held its requests, the window is affected for all four pairs (every workload, for a 429 or a cap stop)",
+      "dispatchCap": "a dispatch-cap stop names no candidate as the cause; each candidate's forwarded calls for that window are shown beside the stop reason",
       "mainTest": "affected windows are left out for that pair and do not count toward the floor: the smallest n with rivals x 2^(1 - n) under alpha, eight with four rivals",
       "worstCase": "the test is rerun with every affected window counted against Lasso; a win must hold in both tests, otherwise the verdict is inconclusive",
       "loss": "a loss stands on the main test alone",
