@@ -32,22 +32,36 @@ defmodule LassoCore.EngineHedgeDiagTest do
         |> Task.async_stream(&case_for(&1, cooldown), ordered: true, timeout: :infinity)
         |> Enum.map(fn {:ok, result} -> result end)
 
-      for {:lost, row} <- results, do: IO.puts("DIAG #{cooldown} lost #{inspect(row)}")
+      lost = for %{lost: %{} = row} <- results, do: row
+      own = Enum.count(lost, & &1.trivial_only)
+      kinds = lost |> Enum.flat_map(& &1.excuses) |> Enum.frequencies_by(&elem(&1, 1))
+      lost_line = "lost #{length(lost)}, only own provider #{own}, #{inspect(kinds)}"
+      IO.puts("DIAG #{cooldown} #{lost_line}")
 
-      never = Enum.count(results, &match?({:gained, _}, &1))
-      sooner = for {:sooner, ms} <- results, do: ms
-      later = for {:later, ms} <- results, do: ms
-      other = Enum.count(results, &match?({:other_answer, _}, &1))
-      trivial = Enum.count(results, &match?({:lost, %{trivial_only: true}}, &1))
-      lost = Enum.count(results, &match?({:lost, _}, &1))
-
-      IO.puts(
-        "DIAG #{cooldown} split: serial error and hedged answer #{never}; " <>
-          "both answer, hedged sooner #{length(sooner)} #{stats(sooner)}; " <>
-          "hedged later #{length(later)} #{stats(later)}; other route #{other}; " <>
-          "serial answer lost #{lost}, excused only by its own provider #{trivial}"
-      )
+      for limit <- [250, 400, 500, 1_000, 2_000],
+          do: IO.puts("DIAG #{cooldown} at #{limit} ms: " <> score(results, limit))
     end
+  end
+
+  defp score(results, limit) do
+    by = fn {outcome, at} -> match?({:answer, _}, outcome) and at <= limit end
+    answered = fn {outcome, _at} -> match?({:answer, _}, outcome) end
+
+    never = Enum.count(results, &(by.(&1.hedged) and not answered.(&1.serial)))
+    later = for r <- results, by.(r.hedged), answered.(r.serial), not by.(r.serial), do: r
+
+    sooner =
+      for r <- results, by.(r.hedged), by.(r.serial), elem(r.hedged, 1) < elem(r.serial, 1),
+          do: elem(r.serial, 1) - elem(r.hedged, 1)
+
+    behind = for r <- later, do: elem(r.serial, 1) - elem(r.hedged, 1)
+    lost = Enum.filter(results, &(by.(&1.serial) and not by.(&1.hedged)))
+    lost_never = Enum.count(lost, &(not answered.(&1.hedged)))
+
+    "hedged answers serial never gets #{never}; " <>
+      "serial gets later than the limit #{length(later)} #{stats(behind)}; " <>
+      "both within, hedged sooner #{length(sooner)} #{stats(sooner)}; " <>
+      "serial within and hedged not #{length(lost)} (#{lost_never} never)"
   end
 
   defp case_for(seed, cooldown) do
@@ -58,37 +72,18 @@ defmodule LassoCore.EngineHedgeDiagTest do
     {so, st} = outcome(fleet, serial)
     {ho, ht} = outcome(fleet, hedged)
 
+    row = %{seed: seed, serial: {so, st}, hedged: {ho, ht}, lost: nil}
+
     case {so, ho} do
       {{:answer, route}, :error} ->
         found = excuses(fleet, serial, replay)
         own = [:never_arrives, :refused_throughout]
         trivial = for {r, name} <- found, r == route, name in own, do: {r, name}
+        only_own = found != [] and length(trivial) == length(found)
+        %{row | lost: %{seed: seed, excuses: found, trivial_only: only_own}}
 
-        {:lost,
-         %{
-           seed: seed,
-           serial: {route, st},
-           hedged_at: ht,
-           sends: {routes(serial), routes(hedged)},
-           excuses: found,
-           trivial_only: found != [] and length(trivial) == length(found),
-           fleet: Enum.map(fleet, &Map.take(&1, [:kind, :head, :gate, :delay, :catchup]))
-         }}
-
-      {:error, {:answer, _}} ->
-        {:gained, ht}
-
-      {{:answer, r}, {:answer, r}} when ht < st ->
-        {:sooner, st - ht}
-
-      {{:answer, r}, {:answer, r}} when ht > st ->
-        {:later, ht - st}
-
-      {{:answer, _}, {:answer, _}} when ht != st ->
-        {:other_answer, st - ht}
-
-      _same ->
-        :same
+      _other ->
+        row
     end
   end
 
