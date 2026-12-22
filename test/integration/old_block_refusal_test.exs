@@ -214,6 +214,18 @@ defmodule Lasso.OldBlockRefusalTest do
     deep = add_upstream(chain, "deep", 5, nil)
     answer = "0x" <> Base.encode16(deep, case: :lower)
 
+    # A deployment reads the block's age against a corroborated, polled head.
+    Lasso.Test.Eventually.assert_eventually(
+      fn ->
+        match?(
+          {:ok, %{qualification: :qualified, reference_height: height}}
+          when is_integer(height) and height > 0x7B,
+          Lasso.Providers.HeadEvidence.snapshot("public", chain)
+        )
+      end,
+      timeout: 30_000
+    )
+
     response = rpc(chain, "eth_getBalance", [@address, @old])
     assert %{"result" => ^answer} = response, inspect(response)
 
