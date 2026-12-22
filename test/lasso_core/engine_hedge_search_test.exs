@@ -72,11 +72,15 @@ defmodule LassoCore.EngineHedgeSearchTest do
         limits? = length(fleet) >= 3
 
         cond do
-          limits? and timing?(serial, hedged, route) -> :timing
+          limits? and timing?(serial, hedged, route) ->
+            :timing
+
           limits? and arrival?(fleet, hedged, route) ->
             IO.puts("ARRIVAL #{cooldown} #{seed} again=#{again?(hedged, route)}")
             :arrival
-          true -> {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+
+          true ->
+            {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
         end
 
       {:error, {:answer, _route}} ->
