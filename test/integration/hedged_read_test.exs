@@ -152,6 +152,39 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("open-next") == 1
   end
 
+  # The second provider's circuit is open when the hedge is due and half-open by the time the
+  # first attempt fails, so the serial walk would reach it; the hedge waits rather than end the
+  # read.
+  test "a hedge keeps a provider whose circuit is open for the walk's later turn",
+       %{chain: chain} do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 700)
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    setup_providers([
+      %{id: "reopen-first", priority: 10, behavior: lacks_block_after("reopen-first", 1_100)},
+      %{id: "reopen-next", priority: 20, behavior: answers_after("reopen-next", 0)}
+    ])
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "reopen-next")
+    breaker = {instance, :http}
+    Lasso.Core.Support.CircuitBreaker.open(breaker)
+    assert Lasso.Core.Support.CircuitBreaker.get_state(breaker).state == :open
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "reopen-next"
+    assert elapsed_ms >= 1_100
+    assert calls("reopen-first") == 1
+    assert calls("reopen-next") == 1
+  end
+
   test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do
     setup_providers([
       %{id: "answers-late", priority: 10, behavior: answers_after("answers-late", 400)},
