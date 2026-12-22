@@ -62,4 +62,5 @@ defmodule LassoCore.Outcome do
 
   defp estimated_cu(value) when is_integer(value) and value >= 0, do: value
   defp estimated_cu(_value), do: nil
+  def planted(x), do: Enum.count(x)
 end
