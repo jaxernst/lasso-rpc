@@ -135,7 +135,8 @@ defmodule Lasso.Core.Request.RequestOwner do
   @doc """
   Ends a running attempt from `start/4` and returns its outcome. A completion already queued
   is kept. Otherwise `:overtaken` closes the attempt as a deadline at this moment, as when
-  another attempt answered first, and the other reasons cancel it.
+  another attempt answered first; cut before its own deadline, it gives the breaker nothing.
+  The other reasons cancel it.
   """
   @spec stop(map(), :overtaken | :superseded | :caller_abandoned | :owner_shutdown) ::
           Outcome.t()
@@ -145,13 +146,22 @@ defmodule Lasso.Core.Request.RequestOwner do
         finish(ended)
 
       running ->
-        cut_us = min(now_us(), running.reducer.deadline_us)
-        finish(close_deadline(%{running | reducer: %{running.reducer | deadline_us: cut_us}}))
+        now = now_us()
+
+        if now < running.reducer.deadline_us do
+          running = %{running | reducer: %{running.reducer | deadline_us: now}}
+          running |> close_deadline() |> finish() |> censored()
+        else
+          finish(close_deadline(running))
+        end
     end
   end
 
   def stop(attempt, reason) when reason in [:superseded, :caller_abandoned, :owner_shutdown],
     do: finish(cancel(attempt, reason))
+
+  defp censored(%{projection: projection} = outcome),
+    do: %{outcome | projection: %{projection | breaker_effect: :none}}
 
   defp wait_ms(:infinity), do: :infinity
   defp wait_ms(wake_at_us), do: max(div(wake_at_us - now_us() + 999, 1_000), 0)

@@ -534,9 +534,15 @@ request map in the start event. Every dispatch is a plain request, and the runne
 deadline as `:timeout`; the Engine emits no timer. Any other policy or start fails its function
 clause.
 
-**Hedged reads.** The runner sends `:budgeted` for a replay-safe read that neither a head policy
-nor missing-block recovery holds; every other request, including transaction sends, unknown
-methods and subscriptions, runs one attempt at a time. When a sent attempt has a fallback
+**Hedged reads.** The runner sends `:budgeted` for a replay-safe client read that neither a head
+policy nor missing-block recovery holds; a system read, such as a header or receipt fetched beside
+a client's request, never races; every other request, including transaction sends, unknown
+methods and subscriptions, runs one attempt at a time. A read at a block number hedges only
+for `eth_call`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and
+`eth_getStorageAt`: these report a missing block as a `block_not_available` error, which steers
+the next send past candidates known to lag rather than holding an answer, so a race loses
+nothing the serial walk would serve. Block, receipt, log and trace reads at a block number stay
+serial. When a sent attempt has a fallback
 candidate and a send left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
 times the route's recent latency over its successful answers
 (`AttemptProjection.success_latency/5`), no sooner than 200 ms, or 200 ms for an unmeasured
@@ -549,8 +555,12 @@ other attempt is pending sends the next candidate beside it; any other failure w
 pending attempt. The first accepted answer or definitive error finishes, and the other attempt
 is stopped: an attempt sent after the winner is cancelled as `:superseded` and leaves no
 routing evidence, and an attempt sent before it was overtaken and closes as a deadline at that
-moment, the same evidence a cut-off attempt records. The request's attempt ledger marks a hedge
-with `role: :hedge` and the loser's outcome as `:overtaken`, `:superseded` or the caller's exit.
+moment, the same evidence a cut-off attempt records. Cut before its own deadline, it gives the
+breaker nothing, since another route answered first; past that deadline it counts as the timeout
+it was. An attempt whose completion was already queued when it was stopped keeps that
+completion. The request's attempt ledger marks a hedge with `role: :hedge`, records a kept
+completion as its success or error, and otherwise records the loser's outcome as `:overtaken`,
+`:superseded` or the caller's exit.
 The runner owns raced attempts itself: `RequestPipeline.start_candidate/1` starts one with
 `RequestOwner.start/4`, `RequestOwner.await/3` returns whichever attempt ends first or the hedge
 point, and `RequestOwner.stop/2` ends a loser. Each attempt keeps the transport task, cutoff and
@@ -1449,6 +1459,11 @@ refuses it.
   deadline, every dispatch is reported or cancelled, the send count matches and stays within
   `max_sends`, no timer is emitted, and the first accepted result is the answer. Hedged walks
   also check that at most two attempts are pending and a hedge starts only beside one.
+- `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
+  for a read at a block number, each answering, reporting the block missing, failing or hanging
+  before or after the hedge point, with its head known as reached, below the block or unknown. It
+  runs each fleet serially and hedged and fails on any answer the hedged walk loses or serves
+  later than the serial walk.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The

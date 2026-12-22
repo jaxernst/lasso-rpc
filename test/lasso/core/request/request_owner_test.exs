@@ -214,6 +214,31 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     Process.flag(:trap_exit, previous)
   end
 
+  test "an overtaken sent attempt counts for its breaker only once its own deadline has passed" do
+    previous = Process.flag(:trap_exit, true)
+
+    hang = fn ->
+      context = AttemptProtocol.context()
+      :ok = AttemptProtocol.send_started(context)
+      :ok = AttemptProtocol.send_confirmed(context)
+      Process.sleep(:infinity)
+    end
+
+    {:running, early} = RequestOwner.start(identity(), deadline_after(1_000), hang)
+    {:running, late} = RequestOwner.start(identity(), deadline_after(20), hang)
+    Process.sleep(60)
+
+    early = RequestOwner.stop(early, :overtaken)
+    assert %AttemptTerminal.Deadline{} = early.fact
+    assert early.projection.breaker_effect == :none
+
+    late = RequestOwner.stop(late, :overtaken)
+    assert %AttemptTerminal.Deadline{} = late.fact
+    assert late.projection.breaker_effect == :failure
+
+    Process.flag(:trap_exit, previous)
+  end
+
   test "the task result and terminal fact settle as one completion" do
     outcome =
       RequestOwner.execute(identity(), deadline_after(100), fn ->
