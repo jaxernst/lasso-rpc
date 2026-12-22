@@ -704,7 +704,7 @@ chain's consensus height gets none and is reported `beyond_head`, so polling for
 costs no evidence call. A request wanting a block joins its fetch while the fetch is younger
 than 500 ms; an older fetch is left to fill the cache and the request reports `evidence_late`
 without waiting on it. A claim whose process died is taken over by the next request that finds
-it. The fetch orders the request's next three cached candidates and the attempt's own route,
+it. The fetch orders the request's next three candidates and the attempt's own route,
 one route per upstream instance, other instances first, without opening a channel. It skips a
 route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by
 declaration or as learned for system reads, and any provider with a declared `request_budget`

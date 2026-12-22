@@ -8,7 +8,7 @@ defmodule Lasso.RPC.LogEvidence do
   known head gets one fetch, joined by other requests while younger than `wait_ms/0`. It reads
   the header, then the receipts when a waiting filter's bloom admits the block or an answer has
   rows, unless the node holds the block under that hash. Reads are system reads pinned to the
-  request's cached candidates, other upstream instances first, never to a route with a declared
+  request's next candidates, other upstream instances first, never to a route with a declared
   request budget or a refusal of an evidence method, each with its method's ordinary timeout and
   outside the send budget. A second route is read only when the first fails or its evidence does
   not verify. `Lasso.RPC.LogEvidence.Cache` keeps what verifies. A fetch belongs to the request's
@@ -320,7 +320,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp run(scope, selector, subscriber, {channel, rest}) do
     fetch = %{scope: scope, selector: selector, subscribers: [subscriber], reads: %{}}
 
-    case routes(channel, rest) do
+    case routes(channel, rest, now_us() + @wait_ms * 1_000) do
       [route | spare] ->
         fetch
         |> Map.merge(%{chain_id: elem(scope, 0), spare: Enum.take(spare, 1)})
@@ -664,7 +664,7 @@ defmodule Lasso.RPC.LogEvidence do
   # the profile's hint at its number.
   defp recheck(plan, selector, hash, excluded, until_us) do
     with true <- until_us > now_us(),
-         %Channel{} = route <- second_route(plan, excluded),
+         %Channel{} = route <- second_route(plan, excluded, until_us),
          {:ok, json} <- header_at(route, plan, selector, until_us),
          {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(selector, header) do
@@ -675,8 +675,8 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp second_route(%{candidates: {channel, rest}}, excluded),
-    do: Enum.find(routes(channel, rest), &(&1.instance_id not in excluded))
+  defp second_route(%{candidates: {channel, rest}}, excluded, until_us),
+    do: Enum.find(routes(channel, rest, until_us), &(&1.instance_id not in excluded))
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.
   defp header_at(route, plan, selector, until_us) do
@@ -699,29 +699,32 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # The usable routes among the request's next cached candidates, one per upstream instance.
-  # Other instances come before the attempt's own route, which may also appear in the
-  # candidates on another transport. Candidates all come from the request's one routing profile.
-  defp routes(channel, rest) do
+  # The usable routes among the request's next candidates, one per upstream instance, opening a
+  # channel no request has used yet by `until_us`. Other instances come before the attempt's own
+  # route, which may also appear in the candidates on another transport. Candidates all come from
+  # the request's one routing profile.
+  defp routes(channel, rest, until_us) do
     rest
-    |> peek(@lookahead, [])
+    |> peek(until_us, @lookahead, [])
     |> Enum.reject(&(&1.instance_id == channel.instance_id))
     |> Kernel.++([channel])
     |> Enum.filter(&usable?/1)
     |> Enum.uniq_by(& &1.instance_id)
   end
 
-  defp peek(_source, 0, acc), do: Enum.reverse(acc)
-  defp peek([%Channel{} = channel | rest], n, acc), do: peek(rest, n - 1, [channel | acc])
+  defp peek(_source, _until_us, 0, acc), do: Enum.reverse(acc)
 
-  defp peek(%CandidateCursor{} = cursor, n, acc) do
-    case CandidateCursor.next_cached(cursor) do
-      {:ok, channel, rest} -> peek(rest, n - 1, [channel | acc])
+  defp peek([%Channel{} = channel | rest], until_us, n, acc),
+    do: peek(rest, until_us, n - 1, [channel | acc])
+
+  defp peek(%CandidateCursor{} = cursor, until_us, n, acc) do
+    case CandidateCursor.next(%{cursor | deadline_us: until_us}) do
+      {:ok, channel, rest} -> peek(rest, until_us, n - 1, [channel | acc])
       _done -> Enum.reverse(acc)
     end
   end
 
-  defp peek(_source, _n, acc), do: Enum.reverse(acc)
+  defp peek(_source, _until_us, _n, acc), do: Enum.reverse(acc)
 
   # A provider with a declared request budget is never read for evidence, whatever its role,
   # nor one that refuses a method the evidence needs, by declaration or as learned for system
