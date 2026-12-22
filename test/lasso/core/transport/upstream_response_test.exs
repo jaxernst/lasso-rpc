@@ -89,12 +89,29 @@ defmodule Lasso.Core.Transport.UpstreamResponseTest do
       {~s({"jsonrpc":"2.0","method":"notice","params":[]}), :unexpected_notification},
       {~s([{"jsonrpc":"2.0","id":"internal","result":1}]), :unexpected_batch},
       {~s({"jsonrpc":"2.0","id":"internal","result":1} trailing), :invalid_json},
-      {~s({"jsonrpc":"2.0","id":"internal","result":1,"error":{}}), :invalid_envelope}
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"error":{}}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"result":2}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"Result":2}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","Result":1}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","ID":"other","result":1}), :invalid_envelope},
+      {~s({"jsonrpc":"2.0","id":"internal","result":1,"ERROR":{}}), :invalid_envelope}
     ]
 
     for {raw, reason} <- vectors do
       assert {:invalid, ^reason} = UpstreamResponse.validate_unary(raw, "internal", 1)
     end
+  end
+
+  test "a decoded result keeps the last value of a repeated key, as clients read it" do
+    raw =
+      ~s({"jsonrpc":"2.0","id":"internal","result":[{"data":"0x01","x":{"a":1,"a":2},"data":"0x02"}]})
+
+    assert {:ok, %Response.Success{} = response} =
+             UpstreamResponse.validate_unary(raw, "internal", 7)
+
+    decoded = {:ok, [%{"data" => "0x02", "x" => %{"a" => 2}}]}
+    assert Response.Success.decode_result(response) == decoded
+    assert Response.Success.decode_result(%{response | result_offset: nil}) == decoded
   end
 
   test "strictly validates the unary JSON-RPC grammar without retaining result values" do
