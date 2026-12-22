@@ -215,7 +215,7 @@ defmodule Lasso.RPC.Transports.HTTP do
           validated_at_us = System.monotonic_time(:microsecond)
 
           checked =
-            LogAddressCheck.check(reply, validated, log_filter, %{
+            LogAddressCheck.check(reply, validated.log_addresses, log_filter, %{
               provider_id: channel.provider_id,
               chain_id: Map.get(channel, :chain_id),
               transport: :http

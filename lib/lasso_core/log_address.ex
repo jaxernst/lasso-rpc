@@ -15,6 +15,16 @@ defmodule LassoCore.LogAddress do
   @type logs :: {%{optional(<<_::160>>) => <<_::160>>}, boolean()} | :unreadable
   @type verdict :: :clean | :foreign | :unverified
 
+  @doc "Whether a case-insensitive client could read this other key as address."
+  @spec address_alias?(term()) :: boolean()
+  def address_alias?("address"), do: false
+
+  def address_alias?(<<first, _::binary>> = key)
+      when first in [?a, ?A] and byte_size(key) in [7, 8, 9],
+      do: Regex.match?(~r/\Aaddress\z/iu, key)
+
+  def address_alias?(_key), do: false
+
   @doc "The address filter that `params` send for `method`: `:any` for every other method."
   @spec filter(term(), term()) :: filter()
   def filter("eth_getLogs", [%{"address" => a, address: b} | _]) when a != b, do: :unchecked

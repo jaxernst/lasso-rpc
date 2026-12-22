@@ -11,15 +11,13 @@ defmodule Lasso.Core.Transport.LogAddressCheck do
   telemetry.
   """
 
-  alias Lasso.Core.Transport.UpstreamResponse.Validated
-  alias Lasso.RPC.Response
   alias LassoCore.LogAddress
 
   @event [:lasso, :upstream, :log_address_check]
 
   @doc """
-  How many distinct log addresses a reply's parse keeps for `filter`: one per address it
-  admits, since an honest answer has no more, and none when nothing will be checked.
+  How many distinct addresses an honest reply can have. The parser keeps one extra
+  to expose a mismatch. A limit of zero disables gathering addresses.
   """
   @spec limit(LogAddress.filter()) :: non_neg_integer()
   def limit({:only, allowed}), do: map_size(allowed)
@@ -29,15 +27,10 @@ defmodule Lasso.Core.Transport.LogAddressCheck do
   Turns a finalized success whose logs leave the filter into an invalid response. Any other
   validation passes through unchanged.
   """
-  @spec check(term(), Validated.t(), LogAddress.filter(), map()) :: term()
-  def check(validation, _validated, :any, _metadata), do: validation
+  @spec check(term(), LogAddress.logs(), LogAddress.filter(), map()) :: term()
+  def check(validation, _logs, :any, _metadata), do: validation
 
-  def check(
-        {:ok, %Response.Success{}} = validation,
-        %Validated{log_addresses: logs},
-        filter,
-        metadata
-      ) do
+  def check({:ok, _response} = validation, logs, filter, metadata) do
     case LogAddress.verdict(filter, logs) do
       :clean ->
         validation
@@ -52,7 +45,7 @@ defmodule Lasso.Core.Transport.LogAddressCheck do
     end
   end
 
-  def check(validation, _validated, _filter, _metadata), do: validation
+  def check(validation, _logs, _filter, _metadata), do: validation
 
   defp emit(outcome, metadata),
     do: :telemetry.execute(@event, %{count: 1}, Map.put(metadata, :outcome, outcome))

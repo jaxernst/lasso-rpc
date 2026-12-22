@@ -348,7 +348,17 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {:retained_object, depth, [{key, value} | pairs], fields}
   end
 
-  defp object_push("address", value, {:log, addresses, readable, room, _seen}) when room >= 0 do
+  defp object_push(key, value, {:log, addresses, readable, room, _seen} = acc) when room >= 0 do
+    cond do
+      key == "address" -> push_address(value, addresses, readable, room)
+      LassoCore.LogAddress.address_alias?(key) -> push_address(value, addresses, false, room)
+      true -> acc
+    end
+  end
+
+  defp object_push(_key, _value, accumulator), do: accumulator
+
+  defp push_address(value, addresses, readable, room) do
     case LassoCore.LogAddress.bytes(value) do
       :error ->
         {:log, addresses, false, room, true}
@@ -360,8 +370,6 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
         {:log, Map.put(addresses, address, address), readable and room > 0, room - 1, true}
     end
   end
-
-  defp object_push(_key, _value, accumulator), do: accumulator
 
   defp object_finish({:object, 0, fields}, {:root, _old_fields}) do
     {{:container, :object}, {:root, fields}}

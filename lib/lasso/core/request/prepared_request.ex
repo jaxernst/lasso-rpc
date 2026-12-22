@@ -65,12 +65,11 @@ defmodule Lasso.RPC.PreparedRequest do
     end
   end
 
+  def log_filter("eth_getLogs", _params), do: :unchecked
   def log_filter(_method, _params), do: :any
 
   defp address_alias?(key) when is_atom(key), do: address_alias?(Atom.to_string(key))
-  defp address_alias?("address"), do: false
-  defp address_alias?(key) when is_binary(key), do: Regex.match?(~r/\Aaddress\z/iu, key)
-  defp address_alias?(_key), do: false
+  defp address_alias?(key), do: LassoCore.LogAddress.address_alias?(key)
 
   @doc false
   @spec to_legacy_map(t()) :: {:ok, map()} | {:error, term()}

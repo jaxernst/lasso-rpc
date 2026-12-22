@@ -606,10 +606,13 @@ If every attempt returns foreign logs, the client receives an error. Lasso never
 the result or substitutes an empty array.
 
 A missing, null or empty address filter is unrestricted. Clients can interpret different
-spellings of the `address` key differently. When the key is ambiguous, the address is
-unreadable or the result is not an array, Lasso keeps the answer and reports the check as
-`:unverified`. Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]`
-to observe these outcomes and `:foreign` rejections. This check covers addresses only.
+spellings of the `address` key differently. Ambiguous request keys disable rejection.
+On replies, every such key counts because a caller could read any of them. A foreign
+value still rejects the reply. Without a confirmed mismatch, ambiguous keys, unreadable
+addresses and non-array results leave the answer intact with an `:unverified` event.
+Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]`
+to observe these outcomes and `:foreign` rejections. This check covers addresses in
+`eth_getLogs` replies only. It does not check subscription notifications.
 
 ### Transport Implementations
 

@@ -29,6 +29,14 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
          :clean},
         {"a duplicate foreign address key",
          ~s([{"address":"#{@wanted}","address":"#{@foreign}"}]), :foreign},
+        {"a case-insensitive reader's foreign address",
+         ~s([{"address":"#{@wanted}","Address":"#{@foreign}"}]), :foreign},
+        {"a foreign address in a Unicode case variant",
+         ~s([{"addre\\u017f\\u017f":"#{@foreign}","address":"#{@wanted}"}]), :foreign},
+        {"a matching alias without the standard key", ~s([{"ADDRESS":"#{@wanted}"}]),
+         :unverified},
+        {"an unrelated key with a common prefix",
+         ~s([{"address":"#{@wanted}","address2":"#{@foreign}"}]), :clean},
         {"a case variant past the filter's size",
          ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"}]), :clean},
         {"a foreign log two past the filter's size",
@@ -140,6 +148,6 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
 
   defp validate(body) do
     {:ok, validated} = UpstreamResponse.parse_unary(body, LogAddressCheck.limit(@filter))
-    {UpstreamResponse.finalize_unary(validated, body, 1, 1), validated}
+    {UpstreamResponse.finalize_unary(validated, body, 1, 1), validated.log_addresses}
   end
 end
