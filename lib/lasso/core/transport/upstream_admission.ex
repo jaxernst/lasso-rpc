@@ -136,16 +136,6 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
     result
   end
 
-  @doc "Whether a send would find a token in the bucket now, read without taking one."
-  @spec budget_open?(budget() | nil) :: boolean()
-  def budget_open?(nil), do: true
-
-  def budget_open?(bucket) do
-    now = System.monotonic_time(:microsecond)
-    {_next, excess} = schedule(bucket, :atomics.get(bucket.counters, 1), now)
-    excess <= 0
-  end
-
   @spec budget_stats(budget() | nil) :: map() | nil
   def budget_stats(nil), do: nil
 
@@ -163,7 +153,9 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   defp debit_budget(bucket) do
     now = System.monotonic_time(:microsecond)
     previous = :atomics.get(bucket.counters, 1)
-    {next, excess} = schedule(bucket, previous, now)
+    interval = ceil(1_000_000 / bucket.config.requests_per_second)
+    next = max(previous, now) + interval
+    excess = next - now - bucket.config.burst * interval
 
     if excess > 0 do
       {:error, {:upstream_request_budget_exhausted, div(excess + 999, 1_000)}}
@@ -173,12 +165,6 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
         _changed -> debit_budget(bucket)
       end
     end
-  end
-
-  defp schedule(bucket, previous, now) do
-    interval = ceil(1_000_000 / bucket.config.requests_per_second)
-    next = max(previous, now) + interval
-    {next, next - now - bucket.config.burst * interval}
   end
 
   @spec child_spec(keyword()) :: Supervisor.child_spec()

@@ -568,32 +568,24 @@ of an instance an attempt is still racing on.
 `/priority` ranks an upstream's HTTP and WebSocket routes next to each other, and the default
 `balanced_fast` order can, since only `load_balanced` puts distinct instances first; when the
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
-ends. While another attempt is in flight, only a candidate's own answer or failure to a request
-it was sent takes it out of the walk. A send beside an attempt in flight that stops before it
-leaves, because the cursor finds the candidate's circuit open or because its breaker, its
-upstream request budget, the host's dispatch capacity, a stale breaker receipt or an unsent
-attempt refuses it, passes the candidate over and keeps it. The send walks on to the next
-candidate, so with the first provider hanging and the second's circuit open or budget empty,
-the hedge goes to the third. A kept candidate goes back to the front of the walk once every
-attempt in flight when it was kept has ended, where the serial walk would reach it, and is
-checked again there. That is its turn: a refusal or skip from then on drops it, as the serial
-walk does, even beside an attempt sent since, so each candidate is passed over at most once
-per read. The cursor keeps a skipped candidate in place (`RequestPipeline.beside/2`, given
-the routes whose turn has come); the runner keeps one refused after the pop. One refused
-before its attempt is activated, by its breaker, its upstream request budget, the dispatch
-capacity or a stale receipt, gives back its candidate admission
-(`Budget.return_candidate/1`), so the admission limit of 16 counts it once, as the serial
-walk would. A candidate that would be kept has its request budget read before activation
-without taking a token (`RequestPipeline.request_budget/1`); the send still takes it. If
-another request takes the last token between that read and the send, the refusal comes after
-activation, and since the admission count numbers activated attempts, that candidate keeps
-its admission and counts twice toward the limit. When only kept
-candidates remain, the send waits for the attempt in flight as `{:route, :refused_beside}`,
-unless a hedge set aside to go back is ready, which goes first. A send with nothing else in
-flight drops a refused candidate, as the serial walk does. A chain-identity rejection and a
-duplicate dispatch drop the candidate in either case: one is sticky, and the other means the
-request already reached that channel. So a hedge can pass over a candidate, but it takes no
-candidate out of the walk that the serial walk would still try.
+ends. While another attempt is in flight, the serial walk reaches the next candidate only after
+that attempt ends, so a send beside it never goes past a candidate that cannot take the request
+now. When the cursor finds the next candidate's circuit open, or its breaker, its upstream
+request budget, the host's dispatch capacity, a stale breaker receipt or an unsent attempt
+refuses the send, the candidate stays where it was and the send waits for the attempt in flight
+as `{:route, :refused_beside}`, unless a hedge set aside to go back is ready, which goes first.
+The cursor stops at the skip (`CandidateCursor.hold_at_skip/2`, set by `RequestPipeline.beside/2`
+for a pop beside an attempt); the runner puts back a candidate refused after the pop. A returned
+hedge refused this way goes back among the set-aside candidates. Each refusal waits for the next
+attempt to end, so a candidate is refused at most once per attempt and the walk ends within the
+send cap; each refusal still spends a candidate admission. A send with nothing else in flight
+drops a refused candidate, as the serial walk does. A chain-identity rejection and a duplicate
+dispatch drop the candidate in either case: one is sticky, and the other means the request
+already reached that channel. So while an attempt is in flight a hedge takes no candidate out
+of the walk, and with the first provider hanging and the second refused, the read gets no hedge
+until the first attempt ends. A hedge can still cost an answer: by spending a provider early it
+can bring the walk to a refused candidate with nothing in flight, which it drops, where the
+serial walk reaches that candidate later, after it recovers.
 Any other dispatch refused beside a pending attempt with a cursor action (`:demote`,
 `:pass_over` or `:walk_on`) moves to the next candidate in its own role; one refused for any
 other reason, such as a declared params refusal, waits for the pending attempt. A fallback
