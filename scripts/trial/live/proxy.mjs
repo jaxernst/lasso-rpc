@@ -262,28 +262,30 @@ export class Recorder {
     res.on("close", () => { if (!res.writableFinished) { cancelled = true; abort.abort(); } });
     const entry = { t: startMs, sentAt, ...pacing, tag, up: slug, items, batch: Array.isArray(parsed) };
     this.unwritten.add(entry);
+    let r, text;
     try {
-      const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: abort.signal });
-      const text = await r.text();
-      let json = null;
-      try { json = JSON.parse(text); } catch {}
-      entry.status = r.status;
-      entry.ms = this.clock() - startMs;
-      entry.bytes = text.length;
-      if (json && !Array.isArray(json) && json.error) entry.rpcError = { code: json.error.code, message: String(json.error.message).slice(0, 160) };
-      if (isRateLimited(r.status, json)) {
-        entry.rateLimited = true;
-        this.#throttled(tag, slug, r, text);
-      }
-      this.#write(entry);
-      if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
+      r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: abort.signal });
+      text = await r.text();
     } catch (e) {
       entry.ms = this.clock() - startMs;
       entry.cancelled = cancelled;
       entry.error = cancelled ? "client cancelled" : String(e.cause?.code ?? e.message).slice(0, 120);
       this.#write(entry);
       if (!res.destroyed) reply(res, 502, id, `upstream unreachable: ${entry.error}`);
+      return;
     }
+    let json = null;
+    try { json = JSON.parse(text); } catch {}
+    entry.status = r.status;
+    entry.ms = this.clock() - startMs;
+    entry.bytes = text.length;
+    if (json && !Array.isArray(json) && json.error) entry.rpcError = { code: json.error.code, message: String(json.error.message).slice(0, 160) };
+    if (isRateLimited(r.status, json)) {
+      entry.rateLimited = true;
+      this.#throttled(tag, slug, r, text);
+    }
+    this.#write(entry);
+    if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
   }
 
   // Pauses every sender to `slug` for as long as it asked, or with doubling backoff when it gave no

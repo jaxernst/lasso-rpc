@@ -374,7 +374,8 @@ test("closing the recorder with requests in flight upstream logs every one it co
   const unhandled = [];
   const onUnhandled = (e) => unhandled.push(e);
   process.on("unhandledRejection", onUnhandled);
-  const mock = await startMockUpstream({ latencyMs: 400 });
+  // The upstream answers long after close cancels, so every counted request is still upstream then.
+  const mock = await startMockUpstream({ latencyMs: 3000 });
   let open = null;
   try {
     // drainMs 0 exercises the shutdown fallback that writes lines for handlers still running.
