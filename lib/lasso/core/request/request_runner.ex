@@ -479,7 +479,7 @@ defmodule Lasso.RPC.RequestRunner do
   # activated, so an empty one is passed over like a capacity denial and gives back its
   # admission. The send still takes the token, and another request can take it first, in which
   # case the refusal comes after activation and the admission stays spent.
-  defp request_budget(true, walk), do: Shell.request_budget(walk)
+  defp request_budget(true, _walk), do: :ok
   defp request_budget(false, _walk), do: :ok
 
   defp reserve_send(budget, {instance, transport} = route, now, fallback, route),
