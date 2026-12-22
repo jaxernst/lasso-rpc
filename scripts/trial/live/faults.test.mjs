@@ -10,7 +10,7 @@ import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHe
 import { Recorder, forwarded } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { SCORING, actionOutcome, validateSummary } from "./score.mjs";
-import { exposureReport, scoreInjected, splitsOf } from "./injected-report.mjs";
+import { exposureReport, isCall, scoreInjected, splitsOf } from "./injected-report.mjs";
 import { loadRun } from "./evidence.mjs";
 import { dailyGuardStops, describeDailyGuards, untilDailyGuard } from "./daily-guard.mjs";
 
@@ -402,6 +402,34 @@ test("a read held as long as the client waits is a give-up, never an answer in t
   await close();
   const [line] = lines(path.join(dir, "calls.ndjson"));
   assert.deepEqual([line.fault.kind, line.fault.holdMs], ["stall", giveUpMs]);
+});
+
+test("closing the recorder while a fault holds requests keeps counts plus absorbed equal to the log", async (t) => {
+  // The stall holds and the upstream answers long after close, so when close begins three reads
+  // are held by the fault and two are upstream.
+  const mock = await startMockUpstream({ latencyMs: 3000 });
+  t.after(() => mock.close());
+  const read = (n) => ({ jsonrpc: "2.0", id: n, method: "eth_getBalance", params: ["0x" + String(n).repeat(40), "0x10"] });
+  for (let i = 0; i < 10; i++) {
+    const dir = scratch();
+    const { injector } = injectorFor({ ...SPEC, phases: [{ name: "stall", rounds: 1, faults: [{ kind: "stall", answerAfterMs: 5000 }] }] });
+    const rec = recorder(dir, injector);
+    const close = closer(t, rec);
+    const url = await rec.listen("lasso", "publicnode", mock.url);
+    injector.beginRound(1, [1, 2, 3].map((n, seq) => ({ seq, keys: [requestKey(read(n).method, read(n).params)] })), performance.now());
+    const bodies = [...[1, 2, 3].map(read), ...[4, 5].map((id) => ({ jsonrpc: "2.0", id, method: "eth_chainId", params: [] }))];
+    const answers = bodies.map((b) => post(url, b).then((r) => r.text(), () => "closed"));
+    for (let waited = 0; (rec.counts.lasso ?? 0) < 2 && waited < 2000; waited += 5) await new Promise((r) => setTimeout(r, 5));
+    await new Promise((r) => setTimeout(r, 100));
+    assert.equal(rec.counts.lasso, 2, "both unfaulted reads are upstream when close begins");
+    assert.equal(rec.absorbed.lasso ?? 0, 0, "the stalled reads are still held when close begins");
+    await close();
+    assert.deepEqual(await Promise.all(answers), answers.map(() => "closed"));
+    const log = lines(path.join(dir, "calls.ndjson")).filter((d) => d.tag === "lasso");
+    assert.equal(rec.counts.lasso + (rec.absorbed.lasso ?? 0), log.filter(isCall).length, `run ${i}: ${JSON.stringify(log)}`);
+    assert.equal(log.filter((d) => d.absorbed && d.cancelled && d.fault?.kind === "stall").length, 3, `run ${i}: ${JSON.stringify(log)}`);
+    assert.equal(log.filter(forwarded).length, 2, `run ${i}: ${JSON.stringify(log)}`);
+  }
 });
 
 test("every candidate meets identical faults for overlapping actions and late retries, and probes meet none", async (t) => {
