@@ -2,8 +2,8 @@ defmodule Lasso.Discovery.ChainRegistry do
   @moduledoc """
   Static registry of known EVM chain metadata.
 
-  Pure data module — no process, no state. Maps chain IDs to human-readable names and to the
-  block times Lasso ships; a chain Lasso does not ship has `block_time_ms: nil`.
+  Pure data module — no process, no state. Maps chain IDs to human-readable names and block
+  times. Block times of shipped chains come from the shipped profile.
   """
 
   @default_block_time_ms 12_000
@@ -42,11 +42,32 @@ defmodule Lasso.Discovery.ChainRegistry do
 
   @shipped_block_times shipped_block_times
 
+  # Block times for registry chains Lasso does not ship. They are for hosts reading this
+  # registry only and never affect routing; head comparison reads only the shipped profile.
+  @host_block_times %{
+    137 => 2_000,
+    43_114 => 2_000,
+    59_144 => 12_000,
+    534_352 => 3_000,
+    324 => 1_000,
+    5000 => 2_000,
+    81_457 => 2_000,
+    143 => 400,
+    10_143 => 400,
+    42_431 => 1_000
+  }
+
+  for {_name, %{"chain_id" => id}} <- shipped_chains, Map.has_key?(@host_block_times, id) do
+    raise ArgumentError,
+          "chain_id #{id} is in config/profiles/public.yml, so remove it from the " <>
+            "registry's host-only block times"
+  end
+
   @type chain_info :: %{
           name: String.t(),
           display_name: String.t(),
           is_testnet: boolean(),
-          block_time_ms: pos_integer() | nil
+          block_time_ms: pos_integer()
         }
 
   @chains %{
@@ -169,7 +190,7 @@ defmodule Lasso.Discovery.ChainRegistry do
   def lookup(chain_id) when is_integer(chain_id) do
     case Map.get(@chains, chain_id) do
       nil -> :unknown
-      info -> {:ok, Map.put(info, :block_time_ms, shipped_block_time_ms(chain_id))}
+      info -> {:ok, Map.put(info, :block_time_ms, block_time_ms_for(chain_id))}
     end
   end
 
@@ -195,7 +216,8 @@ defmodule Lasso.Discovery.ChainRegistry do
 
   @spec block_time_ms_for(integer()) :: pos_integer()
   def block_time_ms_for(chain_id) when is_integer(chain_id) do
-    shipped_block_time_ms(chain_id) || @default_block_time_ms
+    shipped_block_time_ms(chain_id) ||
+      Map.get(@host_block_times, chain_id, @default_block_time_ms)
   end
 
   @spec block_time_ms_for_name(String.t()) :: pos_integer()

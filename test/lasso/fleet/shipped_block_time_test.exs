@@ -85,15 +85,20 @@ defmodule Lasso.FleetShippedBlockTimeTest do
     assert HeadEvidence.reference_freshness_ms(250) == 30_000
   end
 
-  test "the chain registry reports the shipped block time, and nil for a chain Lasso does not ship" do
+  test "the chain registry reports shipped block times, and host-only values never reach routing" do
     assert {:ok, %{name: "arbitrum", block_time_ms: 250}} = ChainRegistry.lookup(@shipped)
-    assert {:ok, %{name: "polygon", block_time_ms: nil}} = ChainRegistry.lookup(137)
-    assert ChainRegistry.lookup(31_337) == :unknown
-
     assert ChainRegistry.block_time_ms_for(@shipped) == 250
-    assert ChainRegistry.block_time_ms_for(137) == 12_000
     assert ChainRegistry.block_time_ms_for_name("arbitrum") == 250
-    assert ChainRegistry.block_time_ms_for_name("polygon") == 12_000
+
+    assert {:ok, %{name: "polygon", block_time_ms: 2_000}} = ChainRegistry.lookup(137)
+    assert ChainRegistry.block_time_ms_for(137) == 2_000
+    assert ChainRegistry.block_time_ms_for_name("polygon") == 2_000
+    assert ChainRegistry.shipped_block_time_ms(137) == nil
+    assert HeadEvidence.block_time_ms(137, nil) == {:default, 12_000}
+    assert HeadEvidence.policy(137, nil).block_time_ms == 12_000
+
+    assert ChainRegistry.lookup(31_337) == :unknown
+    assert ChainRegistry.block_time_ms_for(31_337) == 12_000
   end
 
   # The head-poll interval the block-sync worker coalesces for the chain's upstream, and the
