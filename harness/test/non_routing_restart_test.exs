@@ -14,6 +14,7 @@ defmodule Lasso.Harness.NonRoutingRestartTest do
     :ok
   end
 
+  @tag feature: ["core-failover-12"]
   test "crashing a non-routing child past its restart budget keeps RPC serving" do
     provider = Fleet.start!(self(), "observer-crashes")
     tenant = Tenant.open!([provider])
@@ -89,6 +90,7 @@ defmodule Lasso.Harness.NonRoutingRestartTest do
     end
   end
 
+  @tag feature: ["core-failover-12"]
   test "an observer that cannot start again backs off alone and recovers later" do
     provider = Fleet.start!(self(), "observer-init-failure")
     tenant = Tenant.open!([provider])
@@ -137,6 +139,7 @@ defmodule Lasso.Harness.NonRoutingRestartTest do
     end
   end
 
+  @tag feature: ["core-failover-12"]
   test "a routing child still restarts under the engine supervisor while RPC serves" do
     provider = Fleet.start!(self(), "routing-restart")
     tenant = Tenant.open!([provider])
