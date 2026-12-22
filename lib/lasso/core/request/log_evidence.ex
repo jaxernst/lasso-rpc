@@ -11,7 +11,7 @@ defmodule Lasso.RPC.LogEvidence do
   profile's routes for `eth_getBlockReceipts` returns under the request's transport and
   exclusions, or, for a request pinned to a provider, its own next candidates; never on a route
   with a declared request budget or a refusal of an evidence method. Other upstream instances
-  that were recently quick, or are not yet timed, go first; then the rest by their last time,
+  that were recently quick go first, then those not yet timed, then the rest by their last time,
   and last a route whose read failed, as `LassoCore.LogEvidence.source_order/3` decides. One
   route's reads get at most 2 s in total, and the time they took is kept per profile and
   instance. When they fail or their evidence does not verify, the fetch reads one more route,
@@ -733,8 +733,7 @@ defmodule Lasso.RPC.LogEvidence do
       profile,
       chain_id,
       method,
-      opts ++
-        [limit: @lookahead + 1, request_origin: :system, params: params, deadline_us: until_us]
+      opts ++ [request_origin: :system, params: params, deadline_us: until_us]
     )
   end
 

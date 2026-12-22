@@ -79,9 +79,10 @@ defmodule LassoCore.LogEvidence do
   @doc """
   The order a fetch reads evidence routes in. Each route comes as its instance with its last
   evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`; an entry older
-  than five minutes counts as unknown. Routes other than the answering one that are unknown or
-  took at most 300 ms come first, in the given order; then the rest, fastest first, an unknown
-  answering route before any known slow one, and a route whose last read failed after all.
+  than five minutes counts as unknown. Routes other than the answering one that took at most
+  300 ms come first, then those unknown, each in the given order, so an unknown route is tried
+  only while no quick one is known; then the rest, fastest first, an unknown answering route
+  before any known slow one, and a route whose last read failed after all.
   """
   @spec source_order(
           [{term(), {non_neg_integer() | :failed, integer()} | nil}],
@@ -90,16 +91,18 @@ defmodule LassoCore.LogEvidence do
         ) :: [term()]
   def source_order(routes, answering, now_us) do
     timed = :lists.map(fn {id, last} -> {id, recent(last, now_us)} end, routes)
-    first = :lists.filter(fn route -> preferred?(route, answering) end, timed)
-    rest = :lists.filter(fn route -> not preferred?(route, answering) end, timed)
-    :lists.map(fn {id, _ms} -> id end, first ++ :lists.sort(&faster?/2, rest))
+    in_tier = fn tier -> :lists.filter(fn route -> tier(route, answering) == tier end, timed) end
+    order = in_tier.(:quick) ++ in_tier.(:unknown) ++ :lists.sort(&faster?/2, in_tier.(:rest))
+    :lists.map(fn {id, _ms} -> id end, order)
   end
 
   defp recent({ms, at_us}, now_us) when now_us - at_us <= @speed_ttl_us, do: ms
   defp recent(_last, _now_us), do: nil
 
-  defp preferred?({id, ms}, answering),
-    do: id != answering and (ms == nil or (is_integer(ms) and ms <= @quick_ms))
+  defp tier({answering, _ms}, answering), do: :rest
+  defp tier({_id, nil}, _answering), do: :unknown
+  defp tier({_id, ms}, _answering) when is_integer(ms) and ms <= @quick_ms, do: :quick
+  defp tier(_route, _answering), do: :rest
 
   defp faster?({_id, ms}, {_other, other_ms}), do: rank(ms) <= rank(other_ms)
 

@@ -252,6 +252,8 @@ defmodule LassoCore.LogEvidenceTest do
           {"a time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
            ~w(b a)},
           {"a route at 300 ms as quick", [{"b", {300, @now}}, {"a", nil}], ~w(b a)},
+          {"a known quick route before an unknown one",
+           [{"b", nil}, {"c", {40, @now}}, {"a", nil}], ~w(c b a)},
           {"a failed route after a slow one",
            [{"b", {:failed, @now}}, {"c", {1_900, @now}}, {"a", nil}], ~w(a c b)},
           {"a failed answering route last", [{"b", {700, @now}}, {"a", {:failed, @now}}],
