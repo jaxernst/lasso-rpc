@@ -660,8 +660,19 @@ defmodule Lasso.LimitsComparison.Run do
       ua: :u_a,
       ub: :u_b
     ],
-    t_few: [d1: :deep, w1ka: :w1k, w1kb: :w1k, w10k: :w10k, r: :r, e: :e, ua: :u_a, ub: :u_b]
+    t_few: [
+      d1: :deep,
+      d2: :deep_2500k,
+      w1ka: :w1k,
+      w1kb: :w1k,
+      w10k: :w10k,
+      r: :r,
+      e: :e,
+      ua: :u_a,
+      ub: :u_b
+    ]
   }
+  @scored_seeds 1..5
   @today %{age: 128}
   @probe_ages [100, 1_000, 10_000, 100_000, 2_000_000]
   @probe_repeats 5
@@ -677,7 +688,8 @@ defmodule Lasso.LimitsComparison.Run do
       |> Enum.join("-")
 
     topology = Map.fetch!(@topologies, spec.topology)
-    order = route_order(spec.seed, Keyword.keys(topology))
+    shuffle = shuffle(spec.topology)
+    order = route_order(spec.seed, Keyword.keys(topology), shuffle)
 
     providers =
       Enum.map(topology, fn {name, kind} ->
@@ -702,6 +714,8 @@ defmodule Lasso.LimitsComparison.Run do
       strategy: spec.strategy,
       replica: spec.replica,
       route_order: order,
+      shuffle: shuffle,
+      counter_case: counter_case?(order, topology),
       chain: chain,
       interval_ms: spec.interval_ms,
       request_count: length(spec.requests),
@@ -712,17 +726,71 @@ defmodule Lasso.LimitsComparison.Run do
     run
   end
 
-  @doc "The route order a seed fixes for `/rpc/priority`, identical for every arm."
-  def route_order(seed, names) do
+  @doc """
+  The route order for `/rpc/priority`, identical for every arm: the `shuffle`th draw (from 0) of
+  the seed's stream.
+  """
+  def route_order(seed, names, shuffle \\ 0) do
     state = :rand.seed_s(:exsss, {seed, 15_485_863, 32_452_843})
 
-    {keyed, _state} =
-      Enum.map_reduce(names, state, fn name, state ->
-        {key, state} = :rand.uniform_s(state)
-        {{key, name}, state}
+    {order, _state} =
+      Enum.reduce(0..shuffle, {nil, state}, fn _, {_, state} ->
+        {keyed, state} =
+          Enum.map_reduce(names, state, fn name, state ->
+            {key, state} = :rand.uniform_s(state)
+            {{key, name}, state}
+          end)
+
+        {keyed |> Enum.sort() |> Enum.map(&elem(&1, 1)), state}
       end)
 
-    keyed |> Enum.sort() |> Enum.map(&elem(&1, 1))
+    order
+  end
+
+  @doc """
+  Whether an order puts the 2,500,000 route ahead of every route that truly serves 3,000,000.
+  R may refuse at any age, so only fully deep routes count.
+  """
+  def counter_case?(order, topology) do
+    position = fn kind ->
+      for {name, ^kind} <- topology, do: Enum.find_index(order, &(&1 == name))
+    end
+
+    case position.(:deep_2500k) do
+      [short] -> Enum.all?(position.(:deep), &(short < &1))
+      _ -> false
+    end
+  end
+
+  @doc """
+  The shuffle number a topology uses: the first, counting from 0, under which the counter-case
+  takes effect in at least one scored seed. It equals the number of shuffles skipped. The choice
+  looks at orders only.
+  """
+  def shuffle(topology_name) do
+    topology = Map.fetch!(@topologies, topology_name)
+    names = Keyword.keys(topology)
+
+    Stream.iterate(0, &(&1 + 1))
+    |> Enum.find(fn shuffle ->
+      Enum.any?(@scored_seeds, &counter_case?(route_order(&1, names, shuffle), topology))
+    end)
+  end
+
+  @doc "Each topology's shuffle number and its order and counter-case for every scored seed."
+  def scored_orders do
+    for {name, topology} <- @topologies, into: %{} do
+      shuffle = shuffle(name)
+
+      seeds =
+        for seed <- @scored_seeds do
+          order = route_order(seed, Keyword.keys(topology), shuffle)
+          kinds = Enum.map(order, &Keyword.fetch!(topology, &1))
+          %{seed: seed, order: order, kinds: kinds, counter_case: counter_case?(order, topology)}
+        end
+
+      {name, %{skipped: shuffle, seeds: seeds}}
+    end
   end
 
   defp mock(run_id, chain, seed, name, kind, priority, out) do
@@ -1102,7 +1170,28 @@ defmodule Lasso.LimitsComparison.SelfTest do
        Run.route_order(7, [:a, :b, :c, :d]) == Run.route_order(7, [:a, :b, :c, :d]), true},
       {"the priority order is a permutation",
        Enum.sort(Run.route_order(7, [:a, :b, :c, :d])), [:a, :b, :c, :d]}
-    ]
+    ] ++ counter_cases()
+  end
+
+  defp counter_cases do
+    topology = [d1: :deep, d2: :deep_2500k, r: :r]
+
+    [
+      {"shuffle 0 is the seed's first order",
+       Run.route_order(7, [:a, :b, :c, :d], 0) == Run.route_order(7, [:a, :b, :c, :d]), true},
+      {"a later shuffle is a permutation",
+       Enum.sort(Run.route_order(7, [:a, :b, :c, :d], 3)), [:a, :b, :c, :d]},
+      {"the short route ahead of every deep route is the counter-case",
+       Run.counter_case?([:d2, :r, :d1], topology), true},
+      {"R ahead of the short route does not block the counter-case",
+       Run.counter_case?([:r, :d2, :d1], topology), true},
+      {"a deep route ahead of the short route is no counter-case",
+       Run.counter_case?([:d1, :d2, :r], topology), false}
+    ] ++
+      for {topology, %{skipped: skipped, seeds: seeds}} <- Run.scored_orders() do
+        {"#{topology} has a scored seed with the counter-case after #{skipped} skipped shuffles",
+         Enum.any?(seeds, & &1.counter_case), true}
+      end
   end
 
   defp seeds do
@@ -1127,7 +1216,7 @@ defmodule Lasso.LimitsComparison.Harness do
   @arms [:a, :b, :b_prime, :c]
   @scored_cells [{:t_many, :burst}, {:t_many, :steady}, {:t_few, :burst}, {:t_few, :steady}]
   @side_arms [:b_prime, :c]
-  @practice_seed 102
+  @practice_seed 103
   @paces %{burst: {500, 2_400}, steady: {180, 60_000}, practice: {60, 2_400}}
   @tables [
     limits_comparison_calls: [:bag, :public, :named_table, write_concurrency: true],
@@ -1181,6 +1270,16 @@ defmodule Lasso.LimitsComparison.Harness do
     failures = SelfTest.run(out)
     if failures != [], do: raise("harness self-test failed: #{inspect(failures)}")
     :ok = Watch.start(out)
+    orders = Run.scored_orders()
+    Out.write(out, :events, %{type: "orders", topologies: orders})
+
+    for {topology, %{skipped: skipped, seeds: seeds}} <- orders do
+      IO.puts("priority orders, #{topology}: #{skipped} shuffles skipped")
+
+      for %{seed: seed, order: order, counter_case: hit} <- seeds,
+          do: IO.puts("  seed #{seed}: #{Enum.join(order, " > ")} counter-case: #{hit}")
+    end
+
 
     runs =
       for spec <- specs(mode, side?, replicas) do

@@ -334,6 +334,7 @@ def report(data_dir, out=sys.stdout):
         else:
             write("no verdict: some pair is invalid or incomplete")
 
+    counter_case(agg, write)
     side_report(agg, write)
     probe_cost(agg, pooled, write)
     evidence(agg, write)
@@ -376,9 +377,52 @@ def side_report(agg, write):
         write("  C has no more wrong and no fewer correct answers than B' here.")
 
 
+def counter_case(agg, write):
+    """The priority orders fixed before the run, and the seeds where the 2,500,000 route met a
+    3,000,000 read in C under /rpc/priority."""
+    write()
+    write("== Counter-case: the 2,500,000 route under /rpc/priority ==")
+    orders = next((e["topologies"] for e in agg["events"] if e.get("type") == "orders"), None)
+    if orders is None:
+        write("no priority orders recorded")
+        return
+    write("Orders fixed by seed before any run, by order alone; the counter-case is the 2,500,000 "
+          "route ahead of every route that truly serves 3,000,000.")
+    for topology, entry in sorted(orders.items()):
+        hits = sum(1 for s in entry["seeds"] if s["counter_case"])
+        write("  %s: %d shuffles skipped; counter-case in %d of %d scored seeds"
+              % (cell_name(topology, "").strip(), entry["skipped"], hits, len(entry["seeds"])))
+        for s in entry["seeds"]:
+            write("    seed %d: %s%s" % (s["seed"], " > ".join(s["order"]),
+                                        "  [counter-case]" if s["counter_case"] else ""))
+    short = defaultdict(int)
+    for c in agg["calls"]:
+        if (c["attribution"] == "client" and c["kind"] == "deep_2500k"
+                and c["age"] >= DEEPEST_SCORED_AGE):
+            short[c["run_id"]] += 1
+    taken = defaultdict(set)
+    seen = defaultdict(set)
+    for run_id, run in agg["runs"].items():
+        if (run["arm"] != "c" or run.get("strategy", "priority") != "priority"
+                or run.get("replica", 0) != 0 or run_id not in agg["chosen"].values()):
+            continue
+        cell = (run["topology"], run["mode"])
+        seen[cell].add(run["seed"])
+        if short[run_id]:
+            taken[cell].add(run["seed"])
+    for cell in sorted(seen):
+        write("  %s: the counter-case took effect in %d of %d seeds (C's 2,500,000 route took a "
+              "client call at age 3,000,000 in seeds %s)"
+              % (cell_name(*cell), len(taken[cell]), len(seen[cell]), sorted(taken[cell]) or "none"))
+
+
 def probe_cost(agg, pooled, write):
     write()
     write("== C's probe cost (reported only, one probe sweep per day) ==")
+    write("Probe limit: 5 probes per age leave R about a 0.24% chance per age of being declared "
+          "shallow, assuming independent refusals. A real rotating provider may send quick repeated "
+          "probes to the same backend, so production probes must be spaced out in time. The cost "
+          "below stays at 50 calls per route per day.")
     probes = [e for e in agg["events"] if e.get("type") == "probe" and "calls" in e]
     per_topology = {}
     for e in probes:
