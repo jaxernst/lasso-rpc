@@ -281,7 +281,7 @@ defmodule Lasso.RPC.RequestRunner do
   # hedge is ready to go back.
   defp no_candidate(%{walk: walk} = state, id, role, binding, kept?) do
     case returning(state) do
-      {:ready, channel, set_aside} ->
+      {:ready, channel, set_aside} when not kept? ->
         walk = %{walk | source: {channel, walk.source}}
         return = {channel.instance_id, channel.transport}
         state = %{state | walk: walk, set_aside: set_aside, return: return}
@@ -342,7 +342,7 @@ defmodule Lasso.RPC.RequestRunner do
   # admission and only its turn counts. The admission count numbers each activated attempt, so
   # one refused after activation keeps its admission.
   defp unadmit(%{walk: %{ctx: %{request: request}}} = state),
-    do: request(state, %{request | budget: Budget.return_candidate(request.budget)})
+    do: request(state, %{request | budget: request.budget})
 
   defp keep?(state, role, %Channel{instance_id: instance, transport: transport}),
     do: beside?(state, role) and {instance, transport} not in turned(state)
