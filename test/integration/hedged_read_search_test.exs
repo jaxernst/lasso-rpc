@@ -207,7 +207,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     for {%{open: true}, index} <- Enum.with_index(fleet) do
       instance = Catalog.lookup_instance_id("public", chain, "#{tag}-#{index}")
-      :ok = CircuitBreaker.open({instance, :http})
+      CircuitBreaker.open({instance, :http})
+      assert CircuitBreaker.get_state({instance, :http}).state == :open
     end
 
     now = System.monotonic_time(:millisecond)
