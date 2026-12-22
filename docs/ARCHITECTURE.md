@@ -833,8 +833,10 @@ outlived what it named: the block is fetched again once per request, within the 
 same wait, as any fetch the request starts (one header read by number, then its receipts by
 hash when the filter's bloom admits the block and the node does not already hold it, and the
 same from one spare route if that one fails), and the answer is judged again against it with
-its bloom-only rows and header confirmation as before, but never a second fetch. The answering upstream is
-asked last, and its own block never counts here, since it already named that block and would only
+its bloom-only rows and header confirmation as before, but never a second fetch. Routes are
+asked in speed order, except that the upstream that supplied the replaced block and then the
+answering upstream are asked last: a quick liar would only repeat the block it planted, and the
+answering upstream's own block never counts here, since it already named that block and would only
 vouch for itself. The new evidence names its source and stays for the request's alternates only
 when it settles the answer. Without another source's proven evidence in time, or when the answer
 disagrees with that too, the old evidence and verdict stay, so the answer is still held. Evidence the request

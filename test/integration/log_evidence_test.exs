@@ -313,6 +313,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :independent)
     calls()
 
+    # b supplied the old block, so the block is read again from c first.
     :persistent_term.put(key, true)
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict(:matched, :independent)
@@ -320,7 +321,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1
+             {"c", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -338,18 +339,19 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :independent)
     calls()
 
+    # b supplied the invented block, so the real one is read again from c first.
     :persistent_term.put(key, true)
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
     assert_verdict({:contradicted, :altered}, :independent)
-    assert_verdict(:matched, :same_source)
+    assert_verdict(:matched, :independent)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -465,7 +467,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict(:matched, :same_source)
     calls()
 
-    # a's header disputes the block x planted; a's own answer then reads it again from b.
+    # x's answer matches the block it planted, so one header from a, the first other route,
+    # disputes it and x's answer is held. a's empty answer misses x's invented log and a's own
+    # header names another block, so the block is read again: x has the only quick time, from the
+    # pinned read, but supplied the block, so b is read first, and its header's bloom proves a's
+    # answer.
     assert %{"result" => []} = read.(nil)
     assert_verdict({:unverified, :sources_disagree}, :same_source)
     assert_verdict(:matched, :independent)

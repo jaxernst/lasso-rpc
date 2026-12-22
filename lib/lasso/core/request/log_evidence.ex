@@ -273,7 +273,7 @@ defmodule Lasso.RPC.LogEvidence do
   # wait bound; an older one is left to fill the cache without this request waiting on it.
   # Otherwise a new fetch claims the block. The request watches the fetch's owner, so an owner
   # that ends without evidence for it leaves the block late at once.
-  defp fetch(plan, selector, filter, head) do
+  defp fetch(plan, selector, filter, head, last \\ []) do
     subscriber = {plan.alias, filter}
 
     case owner(plan.scope, selector) do
@@ -288,7 +288,7 @@ defmodule Lasso.RPC.LogEvidence do
       nil ->
         if claim_fetch() do
           %{scope: scope, candidates: candidates} = plan
-          reads = {spares(selector, head), early?(scope, selector, head)}
+          reads = {spares(selector, head), early?(scope, selector, head), last}
           pid = spawn(fn -> own(scope, selector, subscriber, candidates, reads) end)
           watch(plan, pid, selector)
         else
@@ -374,7 +374,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp run({{scope, :claim, selector}, _pid, _started_us} = claim, subscriber, candidates, reads) do
-    {spares, early} = reads
+    {spares, early, last} = reads
     {channel, rest} = candidates
 
     fetch = %{
@@ -394,6 +394,11 @@ defmodule Lasso.RPC.LogEvidence do
 
     until_us = now_us() + @wait_ms * 1_000
     {routes, spare?} = by_speed(scope, routes(channel, rest, scope, selector, until_us), channel)
+    # Instances in `last` are read after every other route, in that order.
+    routes =
+      Enum.reject(routes, &(&1.instance_id in last)) ++
+        for(id <- last, r <- routes, r.instance_id == id, do: r)
+
     spares = if spare?, do: spares, else: 0
 
     case routes do
@@ -762,11 +767,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Evidence the profile's hint led to, at a height where a header read now names another hash,
   # is read again once per request and block within the same wait, and the answer judged again
-  # against it, through `prove_rows/4` and `confirm/5`. The answering route is asked last, and its
-  # own block never judges its answer here: it already named that block, so it would only repeat
-  # itself. The new evidence stays only when it settles the answer. Without another source's proven
-  # evidence in time, or when the answer disagrees with that too, the old evidence and verdict
-  # stay, so the source just read can still answer and be judged against a block it did not supply.
+  # against it, through `prove_rows/4` and `confirm/5`. Routes are read, the spare too, as
+  # `by_speed/3` ranks them, except that the replaced block's source and then the answering route
+  # come last: both already named that block, and the answering route's own block never judges its
+  # answer here, since it would only repeat itself. The new evidence stays only when it settles the
+  # answer. Without another source's proven evidence in time, or when the answer disagrees with
+  # that too, the old evidence and verdict stay, so the source just read can still answer and be
+  # judged against a block it did not supply.
   defp reread(verdict, plan, [], _rows, _channel, _until_us), do: {verdict, plan}
 
   defp reread(verdict, plan, stale, rows, channel, until_us) do
@@ -786,7 +793,7 @@ defmodule Lasso.RPC.LogEvidence do
               sources: Map.drop(plan.sources, stale),
               candidates: {channel, rest}
           },
-          &fetch(&2, &1, plan.filter, head)
+          &fetch(&2, &1, plan.filter, head, [plan.sources[&1], channel.instance_id])
         )
         |> await(until_us)
 
