@@ -35,7 +35,6 @@ defmodule Lasso.RPC.LogEvidence do
 
   require Logger
 
-  alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
@@ -121,9 +120,8 @@ defmodule Lasso.RPC.LogEvidence do
   # request keeps its own candidates, so it reads only what its pin allows.
   defp evidence_routes(%{opts: %RequestOptions{provider_override: nil} = opts} = ctx, _rest) do
     profile = ctx.routing_profile || opts.profile
-    admission = opts.profile_admission || ConfigStore.profile_admission(profile)
 
-    {:select, profile, admission,
+    {:select, profile, opts.profile_admission,
      [
        strategy: if(opts.strategy == :priority, do: :priority, else: :load_balanced),
        transport: opts.transport || :http,
@@ -371,7 +369,7 @@ defmodule Lasso.RPC.LogEvidence do
     stop_reads(fetch)
     until_us = now_us() + @route_ms * 1_000
     fetch = %{fetch | route: route, until_us: until_us, header: nil, receipts: false, reads: %{}}
-    start_read(fetch, :header)
+    start_read(fetch, :header, fetch.selector)
   end
 
   defp collect(fetch) do
@@ -482,17 +480,19 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
+  # Receipts are read by the verified header's hash, so an upstream that has moved to another
+  # block at that height lacks them instead of answering with the other block's.
   defp maybe_receipts(fetch, subscribers, header) do
     if not fetch.receipts and Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end),
-      do: start_read(%{fetch | receipts: true}, :receipts),
+      do: start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash}),
       else: fetch
   end
 
   # A read outlasts its route, whose bound stops it, so a route out of time is told apart from
   # one whose read failed.
-  defp start_read(fetch, kind) do
+  defp start_read(fetch, kind, selector) do
     timeout_ms = 2 * @route_ms
-    {pid, ref} = spawn_read(fetch.route, fetch.chain_id, kind, fetch.selector, timeout_ms)
+    {pid, ref} = spawn_read(fetch.route, fetch.chain_id, kind, selector, timeout_ms)
     %{fetch | reads: Map.put(fetch.reads, ref, {kind, pid})}
   end
 
@@ -728,8 +728,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   # The usable routes, one per upstream instance, opening a channel no request has used yet by
   # `until_us`: a system selection of the profile's routes for the block's receipts, or a pinned
-  # request's next candidates. The attempt's own route comes last here, and may also appear on
-  # another transport; `by_speed/3` decides the order they are read in.
+  # request's next candidates. The attempt's own route comes last here, on its own transport;
+  # `by_speed/3` decides the order they are read in.
   defp routes(channel, rest, scope, selector, until_us) do
     {others, answering} = candidates(rest, channel, scope, selector, until_us)
 

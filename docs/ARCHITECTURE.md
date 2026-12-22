@@ -714,7 +714,8 @@ selection uses HTTP unless the request pins a transport, so a provider reachable
 WebSocket supplies evidence only as the answering route, and a socket that is down is not asked
 for on each fetch. It ranks with `:priority` for a priority request and as load balancing
 otherwise, since source speed decides the order. A read is pinned to the channel the selection
-chose and can only be refused, never moved to another provider. A request pinned to a provider
+chose and can only be refused, never moved to another provider. A profile whose routes leave no
+provider for all three methods gets no evidence. A request pinned to a provider
 takes its next three candidates instead, so a strict pin reads only its provider. The attempt's
 own route is added when the narrowed capture still holds its instance, one route per upstream
 instance, opening a channel no request has used yet for at most 500 ms, and the fetch orders
@@ -754,8 +755,9 @@ header read. One route's reads get at most 2 s together, so a fetch holds its sl
 fetch reads the header first, as a system request pinned to its route, outside the request's
 send budget, with the `:log_evidence` observation activity, which reports to the route's breaker
 as neutral and asks for no probe. A verified header counts only for the block the request names,
-by hash or number, and only then is its bloom read. Receipts are read once the header shows that
-any waiting filter's bloom admits the block, unless the node already holds a verified block
+by hash or number, and only then is its bloom read. Receipts are read, by the header's hash so
+that they are that block's even if the upstream moves to another at its height, once the header
+shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and

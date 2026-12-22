@@ -73,8 +73,20 @@ defmodule Lasso.Integration.LogEvidenceTest do
           })
         )
 
-    defp evidence(conn, request, {:blocks, blocks}, part),
-      do: evidence(conn, request, Map.fetch!(blocks, hd(request["params"])), part)
+    defp evidence(conn, request, {:blocks, blocks}, part) do
+      ref = hd(request["params"])
+      {_number, block} = Enum.find(blocks, fn {n, block} -> ref in [n, hash(block)] end)
+      evidence(conn, request, block, part)
+    end
+
+    # The upstream moves to another block at the height once it has served the header.
+    defp evidence(conn, request, {:moved, block, _other}, :header),
+      do: evidence(conn, request, block, :header)
+
+    defp evidence(conn, request, {:moved, block, other}, :receipts) do
+      block = if hd(request["params"]) == hash(block), do: block, else: other
+      evidence(conn, request, block, :receipts)
+    end
 
     defp evidence(conn, _request, :server_error, _part), do: send_resp(conn, 500, "unavailable")
     defp evidence(conn, request, :null, _part), do: reply(conn, request, nil)
@@ -93,6 +105,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     defp evidence(conn, request, %{"receipts" => receipts}, :receipts),
       do: reply(conn, request, receipts)
+
+    defp hash({:no_receipts, block}), do: hash(block)
+    defp hash(%{"header" => %{"hash" => hash}}), do: hash
 
     defp reply(conn, request, result),
       do:
@@ -536,6 +551,23 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"a", "eth_getBlockByNumber"} => 1,
              {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a source that moves to another block between its reads still proves the first", %{
+    chain: chain
+  } do
+    moved = {:moved, block(), other_block()}
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), moved}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
