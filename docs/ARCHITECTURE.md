@@ -796,8 +796,9 @@ conflicting heads are ambiguous, and no voters means unavailable. The
 reference freshness window is bounded from the head-comparison block time
 (30–60 seconds): the profile's `block_time_ms`, else the value
 `config/profiles/public.yml` ships for the chain ID, read when Lasso is built,
-else 12 s. Head polling reads only the profile's own value. The agreement
-window is 2 seconds. These are local observations, not fork finality or
+else 12 s. The head policy's floor lifetime uses the same block time. Head
+polling and observation freshness read only the profile's own value. The
+agreement window is 2 seconds. These are local observations, not fork finality or
 fleet-wide consensus.
 
 When recent WebSocket facts report different concrete hashes at the same

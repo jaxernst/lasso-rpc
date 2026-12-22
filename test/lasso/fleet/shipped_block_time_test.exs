@@ -3,6 +3,7 @@ defmodule Lasso.FleetShippedBlockTimeTest do
 
   alias Lasso.Config.Backend.File, as: FileBackend
   alias Lasso.Config.{MonitoringDefaults, ObservationConfig}
+  alias Lasso.Discovery.ChainRegistry
   alias Lasso.Fleet
   alias Lasso.Observations.{HeadCadence, HeadComparison}
   alias Lasso.Providers.{HeadEvidence, ObservationPolicy}
@@ -76,6 +77,23 @@ defmodule Lasso.FleetShippedBlockTimeTest do
     assert HeadEvidence.block_time_ms(31_337, nil) == {:default, 12_000}
     assert HeadEvidence.policy(@shipped, 2_000).block_time_ms == 2_000
     assert HeadEvidence.policy(31_337, nil).block_time_ms == 12_000
+  end
+
+  test "client observation freshness for an unset chain stays at the 12 s value" do
+    assert HeadEvidence.policy(@shipped, nil).reference_freshness_ms == 30_000
+    assert HeadEvidence.reference_freshness_ms(nil) == 48_000
+    assert HeadEvidence.reference_freshness_ms(250) == 30_000
+  end
+
+  test "the chain registry reports the shipped block time, and nil for a chain Lasso does not ship" do
+    assert {:ok, %{name: "arbitrum", block_time_ms: 250}} = ChainRegistry.lookup(@shipped)
+    assert {:ok, %{name: "polygon", block_time_ms: nil}} = ChainRegistry.lookup(137)
+    assert ChainRegistry.lookup(31_337) == :unknown
+
+    assert ChainRegistry.block_time_ms_for(@shipped) == 250
+    assert ChainRegistry.block_time_ms_for(137) == 12_000
+    assert ChainRegistry.block_time_ms_for_name("arbitrum") == 250
+    assert ChainRegistry.block_time_ms_for_name("polygon") == 12_000
   end
 
   # The head-poll interval the block-sync worker coalesces for the chain's upstream, and the

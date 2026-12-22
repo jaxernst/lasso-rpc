@@ -2,14 +2,51 @@ defmodule Lasso.Discovery.ChainRegistry do
   @moduledoc """
   Static registry of known EVM chain metadata.
 
-  Pure data module — no process, no state. Maps chain IDs to
-  human-readable names.
+  Pure data module — no process, no state. Maps chain IDs to human-readable names and to the
+  block times Lasso ships; a chain Lasso does not ship has `block_time_ms: nil`.
   """
+
+  @default_block_time_ms 12_000
+
+  # The block time of each chain Lasso ships, read from the shipped profile when Lasso is built,
+  # so that profile stays the one place those values are kept.
+  @shipped_profile Path.expand("../../../config/profiles/public.yml", __DIR__)
+  @external_resource @shipped_profile
+
+  shipped_chains =
+    @shipped_profile
+    |> File.read!()
+    |> String.split(~r/\r?\n---\r?\n/, parts: 2)
+    |> List.last()
+    |> YamlElixir.read_from_string!()
+    |> Map.fetch!("chains")
+
+  shipped_block_times =
+    for {name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
+        is_integer(ms) and ms > 0,
+        reduce: %{} do
+      times ->
+        case times do
+          %{^id => ^ms} ->
+            times
+
+          %{^id => other} ->
+            raise ArgumentError,
+                  "config/profiles/public.yml gives chain_id #{id} two block times, #{other} and " <>
+                    "#{ms} (chain #{name}); set one value"
+
+          _ ->
+            Map.put(times, id, ms)
+        end
+    end
+
+  @shipped_block_times shipped_block_times
 
   @type chain_info :: %{
           name: String.t(),
           display_name: String.t(),
-          is_testnet: boolean()
+          is_testnet: boolean(),
+          block_time_ms: pos_integer() | nil
         }
 
   @chains %{
@@ -132,9 +169,13 @@ defmodule Lasso.Discovery.ChainRegistry do
   def lookup(chain_id) when is_integer(chain_id) do
     case Map.get(@chains, chain_id) do
       nil -> :unknown
-      info -> {:ok, info}
+      info -> {:ok, Map.put(info, :block_time_ms, shipped_block_time_ms(chain_id))}
     end
   end
+
+  @doc "The block time Lasso ships for a chain, or `nil` when it ships none."
+  @spec shipped_block_time_ms(integer()) :: pos_integer() | nil
+  def shipped_block_time_ms(chain_id), do: Map.get(@shipped_block_times, chain_id)
 
   @spec name_for(integer()) :: String.t()
   def name_for(chain_id) when is_integer(chain_id) do
@@ -149,6 +190,19 @@ defmodule Lasso.Discovery.ChainRegistry do
     case lookup(chain_id) do
       {:ok, info} -> info.display_name
       :unknown -> "Chain #{chain_id}"
+    end
+  end
+
+  @spec block_time_ms_for(integer()) :: pos_integer()
+  def block_time_ms_for(chain_id) when is_integer(chain_id) do
+    shipped_block_time_ms(chain_id) || @default_block_time_ms
+  end
+
+  @spec block_time_ms_for_name(String.t()) :: pos_integer()
+  def block_time_ms_for_name(chain_name) when is_binary(chain_name) do
+    case id_for_name(chain_name) do
+      {:ok, chain_id} -> block_time_ms_for(chain_id)
+      :unknown -> @default_block_time_ms
     end
   end
 

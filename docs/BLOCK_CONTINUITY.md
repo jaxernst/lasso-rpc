@@ -13,7 +13,8 @@ Applies to:
 
 Protected responses on the same server stay at or above the live floor, even
 when the upstream changes. The floor expires when its block age exceeds the
-agreement window plus one block time. After expiry, a lower head can be served
+agreement window plus one block time: the chain's `block_time_ms`, else the
+value Lasso ships for the chain, else 12 s. After expiry, a lower head can be served
 if it is younger than that window or its timestamp is strictly newer than
 the floor's. A floor with a missing timestamp or a timestamp that was in the
 future at installation ages from installation. A future-dated floor requires

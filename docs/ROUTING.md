@@ -95,13 +95,17 @@ until a later round measures it within the band. Client head reads and
 Head comparison takes the chain's block time from the profile's
 `block_time_ms` when it sets one, even when that value is wrong for the chain.
 Otherwise it uses the value Lasso ships for that chain ID in
-`config/profiles/public.yml`, and otherwise 12 s. A profile that loads a chain
-with neither logs a warning naming `block_time_ms`, since on a faster chain
-12 s blocks make an upstream polled a moment ago look behind for blocks it
-has. The shipped value applies to head comparison only: the round credit, the
-band, the credit for a fixed block and the reference window. Head-poll intervals
-and observation freshness follow the profile's own `block_time_ms`, so a chain
-that leaves it out keeps polling every 12 s.
+`config/profiles/public.yml`, and otherwise 12 s. Each time Lasso loads or
+reloads profiles, it logs a warning naming `block_time_ms` for every chain with
+neither and at least two upstreams, since on a faster chain 12 s blocks make an
+upstream polled a moment ago look behind for blocks it has. The shipped value
+applies to head comparison: the round credit, the band, the credit for a fixed
+block, the reference window and, under `head_policy`, the floor lifetime (the
+agreement window plus one block time, so 2.25 s rather than 14 s on Arbitrum
+One). Head-poll intervals, observation freshness and the head policy's maximum
+head age follow the profile's own `block_time_ms`, so a chain that leaves it
+out keeps polling every 12 s. Set `block_time_ms` to choose any of these
+values yourself.
 
 A round judges a profile's routes only when at least two of its upstreams
 answered. Two heights cannot show which one is wrong, so the higher one is the

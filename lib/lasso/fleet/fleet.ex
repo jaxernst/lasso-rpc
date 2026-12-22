@@ -96,7 +96,10 @@ defmodule Lasso.Fleet do
   end
 
   # Head comparison assumes 12 s blocks for a chain that sets no block time and that Lasso
-  # ships no block time for.
+  # ships no block time for. A chain with one upstream has no heads to compare.
+  defp block_time_warning(_chain_id, %{providers: providers}) when length(providers) < 2,
+    do: nil
+
   defp block_time_warning(chain_id, chain) do
     case HeadEvidence.block_time_ms(chain_id, chain.block_time_ms) do
       {:default, _block_time_ms} -> %{kind: :block_time_unset}

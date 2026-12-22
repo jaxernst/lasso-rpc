@@ -8,6 +8,7 @@ defmodule Lasso.Providers.HeadEvidence do
   """
 
   alias Lasso.BlockSync.Registry
+  alias Lasso.Discovery.ChainRegistry
   alias Lasso.Observations.{HeadComparison, HeadSnapshot}
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.RoutingPlan
@@ -16,24 +17,6 @@ defmodule Lasso.Providers.HeadEvidence do
   @default_freshness_ms 30_000
   @max_freshness_ms 60_000
   @agreement_window_ms 2_000
-
-  # The block time of each chain Lasso ships, read from the shipped profile when Lasso is built,
-  # so that profile stays the one place those values are kept.
-  @shipped_profile Path.expand("../../../config/profiles/public.yml", __DIR__)
-  @external_resource @shipped_profile
-
-  shipped_chains =
-    @shipped_profile
-    |> File.read!()
-    |> String.split(~r/\r?\n---\r?\n/, parts: 2)
-    |> List.last()
-    |> YamlElixir.read_from_string!()
-    |> Map.fetch!("chains")
-
-  @shipped_block_times for {_name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
-                           is_integer(ms) and ms > 0,
-                           into: %{},
-                           do: {id, ms}
 
   @doc "Captures head evidence for the exact routing-plan generation."
   @spec snapshot_for_plan(RoutingPlan.t()) :: HeadSnapshot.t() | :unavailable
@@ -109,9 +92,9 @@ defmodule Lasso.Providers.HeadEvidence do
     do: {:configured, configured}
 
   def block_time_ms(chain_id, _configured) do
-    case Map.fetch(@shipped_block_times, chain_id) do
-      {:ok, shipped} -> {:shipped, shipped}
-      :error -> {:default, @default_block_time_ms}
+    case ChainRegistry.shipped_block_time_ms(chain_id) do
+      nil -> {:default, @default_block_time_ms}
+      shipped -> {:shipped, shipped}
     end
   end
 
@@ -122,9 +105,15 @@ defmodule Lasso.Providers.HeadEvidence do
 
     %HeadComparison.Policy{
       block_time_ms: block_time_ms,
-      reference_freshness_ms:
-        max(@default_freshness_ms, min(block_time_ms * 4, @max_freshness_ms)),
+      reference_freshness_ms: reference_freshness_ms(block_time_ms),
       agreement_window_ms: @agreement_window_ms
     }
   end
+
+  @doc false
+  @spec reference_freshness_ms(integer() | nil) :: pos_integer()
+  def reference_freshness_ms(block_time_ms) when is_integer(block_time_ms) and block_time_ms > 0,
+    do: max(@default_freshness_ms, min(block_time_ms * 4, @max_freshness_ms))
+
+  def reference_freshness_ms(_unset), do: reference_freshness_ms(@default_block_time_ms)
 end
