@@ -8,22 +8,21 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
   @block_ms 200
   @reads 20
 
-  # Head polls every second give each upstream a head-advance window every ten seconds or so,
-  # and eight windows from two or more upstreams spanning 30 s measure the cadence: three
-  # upstreams have them about 30 s after their first poll.
-  @measure_timeout_ms 60_000
+  # Head polls every second give the observed upstream a head-advance window every ten seconds
+  # or so, and eight windows measure the cadence, about 80 s after its first poll.
+  @measure_timeout_ms 120_000
 
-  # The chain makes a block every 200 ms and the profile leaves `block_time_ms` unset, so until
-  # the cadence is measured an observation is credited a block per 6 s. Three upstreams are
-  # polled every second; the reserve comes last in priority with background observations off,
-  # so it is never observed. Each read asks for the newest block, half a block after it
-  # appears. Credited at the configured rate, the polled upstreams' heads stay short of it and
-  # the unobserved reserve goes first; credited at the measured cadence, they cover it.
-  @tag timeout: 120_000
+  # The reported setup: one upstream observed, and a reserve after it in priority with
+  # background observations off, so it is never observed. The chain makes a block every 200 ms
+  # and the profile leaves `block_time_ms` unset, so until the cadence is measured an
+  # observation is credited a block per 6 s. Each read asks for the newest block, half a block
+  # after it appears. Credited at the configured rate, the observed upstream's head stays short
+  # of it and the unobserved reserve goes first; credited at the measured cadence, it covers it.
+  @tag timeout: 180_000
   test "an unobserved reserve does not serve new blocks once the cadence is measured" do
     started = System.monotonic_time(:millisecond)
     head = fn -> @genesis + div(System.monotonic_time(:millisecond) - started, @block_ms) end
-    fleets = Enum.map(~w(first second third reserve), &Fleet.start!(self(), "cadence-#{&1}"))
+    fleets = Enum.map(~w(observed reserve), &Fleet.start!(self(), "cadence-#{&1}"))
     reserve = List.last(fleets)
 
     for fleet <- fleets do
@@ -69,7 +68,7 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
     end
   end
 
-  # A read of a block far above the chain's head is beyond every polled upstream's credit, so
+  # A read of a block far above the chain's head is beyond the observed upstream's credit, so
   # head suitability moves the unobserved reserve first and explains that order with the
   # cadence it credited. Probes repeat, a second apart, until that cadence is measured. The
   # reserve answers them, so it has latency evidence and draws no stale-route hedge later.

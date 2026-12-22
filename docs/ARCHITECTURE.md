@@ -779,10 +779,12 @@ The HTTP fact carries any qualified profile references captured before that
 poll began. Each fact also keeps up to eight of its route's latest
 head-advance windows, each at least 10 s long, and a profile's snapshot
 resolves the chain's cadence from its upstreams' windows of the last five
-minutes: the median across upstreams of each upstream's median window, once
-two or more upstreams have windows. A head read copies only the fact, not its
-windows. Removing the final profile reference to an upstream clears its
-retained facts; a profile reload does not leave a removed upstream voting.
+minutes: the median across the upstreams with windows of each upstream's
+median window, so a lone observer measures it alone and an upstream joining or
+leaving moves it without a return to the seed. A head read copies only the
+fact, not its windows. Removing the final profile reference to an upstream
+clears its retained facts; a profile reload does not leave a removed upstream
+voting.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
 `Lasso.Observations.HeadComparison`)
@@ -823,9 +825,9 @@ faster than its `block_time_ms` from deferring fresh routes behind unobserved
 ones, its medians keep one upstream's burst from raising it, and a configured
 rate bounds it from below. The response bound for answers above the reference
 still credits at the configured rate; it follows a measured cadence only
-through a response band that independent upstreams agree on. A route whose round lag exceeds the band and whose
-observation stays more than the band below the height that round said it should
-have reached gets no credit.
+through a response band that independent upstreams agree on. A route whose
+round lag exceeds the band and whose observation stays more than the band below
+the height that round said it should have reached gets no credit.
 A route fresh at the qualified reference height on a different hash is
 deferred too. A height-only report at the stored height renews the height
 and keeps the stored block hash, which still expires on the clock of the

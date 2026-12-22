@@ -66,11 +66,26 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   # Observation histories, oldest first, as {ms before the capture, height}. On a 200 ms chain
   # an upstream advances 50 blocks in each 10 s window, and a lagging one 20; on a 12 s chain,
   # one block in each 12 s window. Fast histories end a second before the capture and slow ones
-  # seven seconds before it. Upstream d is never observed.
+  # seven seconds before it. Upstream d, the reserve, is never observed.
   @fast for window <- 4..0//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}
   @fast_alone for window <- 8..0//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}
   @lagging for window <- 4..0//-1, do: {1_000 + 10_000 * window, 10_200 - 20 * window}
   @slow for window <- 4..0//-1, do: {7_000 + 12_000 * window, 1_004 - window}
+
+  # A lone observer that jumps a million blocks in one poll and reports its true head in the
+  # next, one that jumps a million blocks in every poll, and one that stops advancing for its
+  # last two polls.
+  @jumps_once Enum.concat(
+                for(window <- 9..2//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}),
+                [{11_000, 1_010_150}, {1_000, 10_200}]
+              )
+  @jumps_always for window <- 8..0//-1,
+                    do: {1_000 + 10_000 * window, 10_000_000 - 1_000_000 * window}
+  @stalls Enum.concat(
+            for(window <- 10..2//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}),
+            [{11_000, 10_100}, {1_000, 10_100}]
+          )
+  @gone for {ago, height} <- @lagging, do: {ago + 300_000, height}
 
   # Each vector is the profile's `block_time_ms`, a history per upstream, the cadence source
   # and credited block time the capture holds, and verdicts for upstream a at requested
@@ -81,6 +96,13 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   # alone shows a fast window: it catches up ten blocks in one poll, flaps to a lower backend
   # and back, or jumps a million blocks. None of them raises the two blocks credited to a's
   # seven-second-old observation.
+  #
+  # A lone observer measures the cadence by itself. One jump leaves its rate alone; jumping in
+  # every poll collapses its credit to a block per millisecond, and a stall defers it, but the
+  # reserve's verdict never moves: no other route has an observation to credit. A second
+  # observer's first poll leaves the lone rate in place and its first window brings in the
+  # slower of the two; once its windows are older than five minutes the lone rate returns.
+  # Neither step falls back to the seed.
   for {name, block_time_ms, histories, source, credit_ms, verdicts} <- [
         {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast}, :measured,
          100,
@@ -95,10 +117,45 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
            {10_201, {0, :unknown, :within_credit}},
            {10_202, {2, :against, :below_height}}
          ]},
-        {"one upstream's windows alone", nil, %{"a" => @fast_alone}, :seed, 6_000,
+        {"a lone observer", nil, %{"a" => @fast_alone}, :measured, 100,
          [
-           {10_201, {0, :unknown, :within_credit}},
-           {10_202, {2, :against, :below_height}}
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
+         ]},
+        {"a lone observer jumping in one poll", nil, %{"a" => @jumps_once}, :measured, 100,
+         [
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
+         ]},
+        {"a lone observer jumping in every poll", nil, %{"a" => @jumps_always}, :measured, 1,
+         [
+           {10_000_000, {0, :supports, :at_or_above_height}},
+           {10_001_000, {0, :unknown, :within_credit}},
+           {10_001_001, {2, :against, :below_height}}
+         ]},
+        {"a lone observer that stalls", nil, %{"a" => @stalls}, :measured, 100,
+         [
+           {10_110, {0, :unknown, :within_credit}},
+           {10_111, {2, :against, :below_height}},
+           {10_200, {2, :against, :below_height}}
+         ]},
+        {"a second observer's first poll", nil, %{"a" => @fast_alone, "b" => [{1_000, 10_200}]},
+         :measured, 100,
+         [
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
+         ]},
+        {"a second observer's first window", nil,
+         %{"a" => @fast_alone, "b" => Enum.take(@lagging, -2)}, :measured, 250,
+         [
+           {10_204, {0, :unknown, :within_credit}},
+           {10_205, {2, :against, :below_height}}
+         ]},
+        {"a second observer gone for five minutes", nil, %{"a" => @fast_alone, "b" => @gone},
+         :measured, 100,
+         [
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
          ]},
         {"a lagging upstream on a configured 200 ms chain", 200, %{"a" => @fast, "b" => @lagging},
          :measured, 100,

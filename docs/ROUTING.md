@@ -123,27 +123,32 @@ block even after crediting the blocks the chain could have produced since.
 The credit is a block per half the chain's block time. Until the block time is
 measured that is half of `block_time_ms` (6 s when unset). It is measured from
 windows of at least 10 s in which a route's head advanced, over the last five
-minutes, once eight such windows from at least two upstreams span 30 s. Each
-upstream's block time is the median of its windows and the chain's is the
-median across upstreams, taking the slower value when the count is even. So no
-single upstream can make the credit larger: a node catching up after an outage,
-a load-balanced endpoint that reports a lower backend's head and then a higher
-one, or a bogus height jump moves only its own value. The cost is that one
-upstream advancing slower than the chain, such as a node falling behind, makes
-the credit smaller when only two upstreams are measured. The configured or
-default `block_time_ms` bounds that: the measured credit is never smaller than
-the configured one. A profile that observes only one upstream keeps the
-configured rate.
-Upstreams are counted by instance, so two instances behind one backend or one
-shared WebSocket count as two and can make up a measurement between them, the
+minutes, once eight such windows span 30 s. Each upstream's block time is the
+median of its windows and the chain's is the median across the upstreams that
+have windows, taking the slower value when the count is even. A node catching
+up after an outage, a load-balanced endpoint that reports a lower backend's
+head and then a higher one, or a bogus height jump moves only its own value, so
+among two or more upstreams no single one can make the credit larger. The cost
+is that one upstream advancing slower than the chain, such as a node falling
+behind, makes the credit smaller when only two upstreams are measured. The
+configured or default `block_time_ms` bounds that: the measured credit is never
+smaller than the configured one. When only one upstream has windows, as in a
+profile that observes one upstream, it sets the rate alone. One jump leaves its
+median in place; an upstream that misreports in most of its windows can make
+the credit large enough that a route is not deferred for a block it lacks,
+which a profile observing one upstream applies only to that upstream: the
+others have no observation to credit. The credit only orders routes, so it
+never refuses or fails a read. An upstream joining or leaving moves the median
+without a return to the configured rate. Upstreams are counted by instance, so
+two instances behind one backend or one shared WebSocket count as two, the
 same limit as two endpoints on one vendor cluster in [block regression
 protection](BLOCK_CONTINUITY.md). Measuring keeps a chain that runs faster than
 its configured or default `block_time_ms` from deferring fresh routes behind an
 unobserved one for blocks they already have. Until the measurement qualifies,
-about 36 to 48 s after a start with three observed upstreams and 48 to 60 s
-with two at the default 12 s polls, a fresh route on such a chain can still be
-deferred that way; setting `block_time_ms` to the chain's real block time
-avoids it. A
+about 36 to 48 s after a start with three observed upstreams, 48 to 60 s with
+two and 96 to 108 s with one at the default 12 s polls, a fresh route on such a
+chain can still be deferred that way; setting `block_time_ms` to the chain's
+real block time avoids it. A
 route whose round lag exceeds the band, and whose fresh observation stays more
 than the band below the height that round said it should have reached (its
 answer plus its lag), gets no such credit, so a measured laggard is deferred for

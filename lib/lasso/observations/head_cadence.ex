@@ -7,24 +7,28 @@ defmodule Lasso.Observations.HeadCadence do
   gained.
 
   Credit runs at twice the chain's rate, as it does for the seed. That rate is
-  the upper median, across upstreams, of each upstream's upper-median window,
-  so no single upstream can make it faster: a catch-up burst, a load-balanced
-  backend that reports a lower head and then a higher one, or a bogus jump
-  moves only its own upstream's value. With two upstreams the slower one sets
-  the rate, and a seed bounds it, so the credit is never slower than the
+  the upper median, across the upstreams with samples, of each upstream's
+  upper-median window. A catch-up burst, a load-balanced backend that reports a
+  lower head and then a higher one, or a bogus jump moves only its own
+  upstream's value, and among two or more upstreams one cannot make the rate
+  faster; with two the slower one sets it. A lone upstream sets the rate alone.
+  If it misreports in most of its windows, the credit can keep a route from
+  being deferred for a block it lacks; in a profile that observes one upstream,
+  that route is the upstream's own, since no other has an observation to
+  credit. A seed bounds the rate, so the credit is never slower than the
   seed's. Upstreams are told apart by instance; two instances that share a
   backend count as two.
 
-  The measurement qualifies only with enough samples over enough time from at
-  least two upstreams. Until then the configured seed applies, and without a
-  seed cadence stays unknown. Nothing here adapts routing tolerances; the band
-  is the caller's.
+  The measurement qualifies with enough samples over enough time, from however
+  many upstreams have them, so an upstream joining or leaving changes the rate
+  without a return to the seed. Until then the configured seed applies, and
+  without a seed cadence stays unknown. Nothing here adapts routing
+  tolerances; the band is the caller's.
   """
 
   @window_ms 10_000
   @max_sample_ms 300_000
   @min_samples 8
-  @min_upstreams 2
   @min_elapsed_ms 30_000
 
   @type route :: LassoCore.Budget.endpoint_key()
@@ -147,8 +151,7 @@ defmodule Lasso.Observations.HeadCadence do
       samples |> Enum.map(&(&1.at_ms + @max_sample_ms + 1)) |> Enum.min(fn -> nil end)
 
     cond do
-      length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 and
-          length(upstream_rates) >= @min_upstreams ->
+      length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 ->
         %__MODULE__{
           source: :measured,
           expires_at_ms: expires_at_ms,
