@@ -761,9 +761,9 @@ block whose logs each one left out. When the request has no head policy and no n
 candidates are tried within its pins, deadline and send budget. The first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A `sources_disagree` hold gives way only to an alternate whose evidence
-another upstream instance supplied, so a provider whose answer matches a block it invented
-itself never replaces it. When the walk ends any other way, the held answer is served
+and the walk goes on. A checked alternate replaces a `sources_disagree` hold only when another
+upstream instance supplied its evidence, so a provider whose answer matches a block it invented
+itself never does. When the walk ends any other way, the held answer is served
 unverified, never an error, so a provider that is behind and answers `[]` is replaced when an
 honest one is available. Outside a hold, late, failed or unreadable evidence, a crash, or a full
 node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block

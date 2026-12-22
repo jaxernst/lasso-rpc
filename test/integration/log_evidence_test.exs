@@ -629,6 +629,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "an answer held on disagreement gives way to one another upstream's evidence matches", %{
+    chain: chain
+  } do
+    forked = Enum.map(expected(), &Map.put(&1, "blockHash", @fork))
+
+    add_upstreams(chain, [
+      {"a", forked, invented(:empty_bloom)},
+      {"b", expected(), block()},
+      {"c", expected(), block()}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict(:matched, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getLogs"} => 1
+           }
+  end
+
   test "a header that disagrees never lets a later false empty pass as matched", %{
     chain: chain
   } do
