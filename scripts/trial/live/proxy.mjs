@@ -34,6 +34,15 @@ export function retryAfterSeconds(header, nowMs = Date.now()) {
 
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
+// Resolves when `promise` settles or `ms` pass, whichever is first, leaving no timer behind.
+const settledWithin = (promise, ms) => {
+  let timer;
+  const limit = new Promise((r) => { timer = setTimeout(r, ms); });
+  return Promise.race([promise.then(() => {}, () => {}), limit]).finally(() => clearTimeout(timer));
+};
+
+const CLOSE_DRAIN_MS = 2000;
+
 // Whether a calls.ndjson line is a request the proxy forwarded upstream.
 export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.halted && !d.abandoned && !d.closed;
 
@@ -164,6 +173,8 @@ export class Recorder {
     this.pausedUntil = {};
     this.backoffs = {};
     this.servers = [];
+    this.handlers = new Set();
+    this.unwritten = new Set();
   }
 
   // Milliseconds until `slug` may be sent to again.
@@ -183,7 +194,11 @@ export class Recorder {
     if (!(ceiling?.perSecond >= 1)) throw new Error(`upstream ${slug} has no rate ceiling`);
     this.limiters[slug] ??= new WindowLimiter(ceiling.perSecond, this.clock);
     this.sent[slug] ??= [];
-    const server = http.createServer((req, res) => this.#handle(tag, slug, url, req, res));
+    const server = http.createServer((req, res) => {
+      const handler = this.#handle(tag, slug, url, req, res);
+      this.handlers.add(handler);
+      handler.finally(() => this.handlers.delete(handler));
+    });
     server.keepAliveTimeout = 30_000;
     await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));
     this.servers.push(server);
@@ -246,6 +261,7 @@ export class Recorder {
     let cancelled = false;
     res.on("close", () => { if (!res.writableFinished) { cancelled = true; abort.abort(); } });
     const entry = { t: startMs, sentAt, ...pacing, tag, up: slug, items, batch: Array.isArray(parsed) };
+    this.unwritten.add(entry);
     try {
       const r = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body, signal: abort.signal });
       const text = await r.text();
@@ -285,14 +301,22 @@ export class Recorder {
     if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
-  #write(entry) { if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }
+  #write(entry) {
+    this.unwritten.delete(entry);
+    if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n");
+  }
 
-  // Drops queued requests (each logged as closed), stops the listeners, then closes the logs; a
-  // handler that finishes later writes nothing.
-  async close() {
+  // Drops queued requests (each logged as closed), stops the listeners and cancels requests still
+  // upstream, waits up to `drainMs` for their handlers to log them, and logs any still unwritten as
+  // cancelled at shutdown, so every counted dispatch has a line. Then closes the logs; a handler
+  // that finishes later writes nothing.
+  async close({ drainMs = CLOSE_DRAIN_MS } = {}) {
     await Promise.all(Object.values(this.limiters).map((l) => l.close()));
     await new Promise((resolve) => setImmediate(resolve));
     await Promise.all(this.servers.map((s) => new Promise((resolve) => { s.closeAllConnections?.(); s.close(resolve); })));
+    await settledWithin(Promise.allSettled([...this.handlers]), drainMs);
+    for (const entry of [...this.unwritten]) this.#write({ ...entry, ms: this.clock() - entry.t, cancelled: true, error: "proxy closed" });
+    this.unwritten.clear();
     this.closed = true;
     fs.closeSync(this.log);
     fs.closeSync(this.throttleLog);
