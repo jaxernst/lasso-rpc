@@ -369,6 +369,31 @@ defmodule Lasso.RPC.RequestContext do
   end
 
   @doc false
+  def runner_raced(
+        %{request: request} = ctx,
+        %{route: {:some, route}, identity: identity, certainty: certainty},
+        entry
+      ) do
+    entry = Map.put(entry, :channel, identity)
+
+    attempts =
+      case request.attempted_channels do
+        [] -> [entry]
+        attempts -> List.insert_at(attempts, -2, entry)
+      end
+
+    request = %{
+      request
+      | attempted_channels: attempts,
+        attempted_instance_transports:
+          Map.put(request.attempted_instance_transports, route, true),
+        request_dispatch_certainty: strongest(request.request_dispatch_certainty, certainty)
+    }
+
+    %{ctx | request: request}
+  end
+
+  @doc false
   def runner_broadcast(%{request: request} = ctx, identity),
     do: %{
       ctx

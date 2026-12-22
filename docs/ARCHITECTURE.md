@@ -498,7 +498,7 @@ RequestPipeline.execute_via_channels/4 (execute_owned/5 with an owned scope)
      ↓
 RequestRunner.run/1
      ├─ RequestPipeline.prepare/1, then select_channels/1: ordered candidate channels
-     └─ LassoCore.Engine.step/4 loop: one attempt at a time, failover to the next channel
+     └─ LassoCore.Engine.step/4 loop: failover to the next channel, and a hedge beside a slow read
      ↓
 TransactionConfirmation.confirm/6 (acts only on raw transaction sends)
      ↓
@@ -512,8 +512,8 @@ Response; each attempt records metrics per provider, transport and method
 [the pure request core](verification/core/pure-request/README.md)). The Engine's commands are
 dispatch, cancel, timer and finish, and its events are start, result, timeout and abort.
 
-- `{:dispatch, id, role, binding, :request, deadline_us}` sends attempt `id` as `:primary`
-  or `:retry`. The binding is `:next` or `{:next, action}`; the runner applies the action
+- `{:dispatch, id, role, binding, :request, deadline_us}` sends attempt `id` as `:primary`,
+  `:retry` or `:hedge`. The binding is `:next` or `{:next, action}`; the runner applies the action
   (demote, pass over, walk on, discard or retry passed-over candidates, fallback, or
   missing-block recovery) to its candidate cursor before it pops the next candidate.
   If a catalog swap invalidates that cursor, the request shell captures the route again
@@ -528,20 +528,60 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   `{:abort, :caller_gone | {:revoked, binding}}`.
 
 `start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
-`max_sends` (the request's dispatch limit), `hedge_after_us: :none` and an optional
+`max_sends` (the request's dispatch limit), `hedge: :none | :budgeted` and an optional
 `dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
-request map in the start event. A request therefore runs one attempt at a time, every dispatch
-is a plain request, and the runner delivers the deadline as `:timeout`; the Engine emits no
-timer. Any other policy or start fails its function clause. A later budgeted hedge design
-widens the policy again with its own transcripts.
+request map in the start event. Every dispatch is a plain request, and the runner delivers the
+deadline as `:timeout`; the Engine emits no timer. Any other policy or start fails its function
+clause.
+
+**Hedged reads.** The runner sends `:budgeted` for a replay-safe read that neither a head policy
+nor missing-block recovery holds; every other request, including transaction sends, unknown
+methods and subscriptions, runs one attempt at a time. When a sent attempt has a fallback
+candidate and a send left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
+times the route's recent latency over its successful answers
+(`AttemptProjection.success_latency/5`), no sooner than 200 ms, or 200 ms for an unmeasured
+route, and none when it would not come before the attempt's own timeout. `eth_getLogs` and trace reads, whose cost follows their params, never
+hedge. If the attempt is still the only one in flight at its hedge point, the runner delivers
+`:timeout` there and the Engine dispatches a `:hedge` to the next candidate, so at most two
+attempts race. A candidate on the upstream instance already in flight, over either transport,
+is skipped. A refused hedge walks on to the next candidate; a fallback failure while the
+other attempt is pending sends the next candidate beside it; any other failure waits for the
+pending attempt. The first accepted answer or definitive error finishes, and the other attempt
+is stopped: an attempt sent after the winner is cancelled as `:superseded` and leaves no
+routing evidence, and an attempt sent before it was overtaken and closes as a deadline at that
+moment, the same evidence a cut-off attempt records. The request's attempt ledger marks a hedge
+with `role: :hedge` and the loser's outcome as `:overtaken`, `:superseded` or the caller's exit.
+The runner owns raced attempts itself: `RequestPipeline.start_candidate/1` starts one with
+`RequestOwner.start/4`, `RequestOwner.await/3` returns whichever attempt ends first or the hedge
+point, and `RequestOwner.stop/2` ends a loser. Each attempt keeps the transport task, cutoff and
+evidence of `RequestOwner.execute/4`, and the runner reports each outcome with
+`RequestPipeline.complete_candidate/2` as it would a direct send. Response bytes stay with the
+runner unless a monitored caller took them over, and the runner releases a loser's bytes as
+`:hedge_lost`. From the first race until the last raced attempt ends the runner traps exits, so
+a handler shut down mid-race stops both attempts and records caller abandonment, as
+`RequestOwner` does for a single attempt.
+
+Hedging exists because a read whose fast route stops answering otherwise waits out its attempt
+timeout (60% of the method deadline when a fallback exists) before trying the next route, so
+every read already sent there in the first moments of a hang misses a client deadline of a few
+hundred milliseconds. Cutting the attempt sooner instead abandons answers that would still
+arrive in time when every route is slow; a hedge keeps the first attempt and spends the same
+second upstream call a cut would. The hedge point follows successful answers only because the
+overtaken attempts of a route that keeps hanging record censored deadlines; a mean that counted
+them would push the hedge point up with every read until hedging stopped while the route still
+hung. Route evidence is kept per upstream instance, transport and method family
+(`RoutingEvidence.Workload`), so a node that hangs on `eth_call` while it answers
+`eth_blockNumber` keeps hedging its state reads at their own hedge point. Under `/priority` such a
+node keeps its configured place, and each of its state reads is answered by the hedge.
 
 A plain read takes two steps: `:start` dispatches the first attempt as `:primary`, or
 finishes at once when the deadline has already passed, and its `{:ok, route}` result finishes
 with that attempt as the answer.
 
 The runner is inline. It calls `Engine.step/4` in the caller's process, and each attempt runs
-in a task under `Lasso.Core.Request.RequestOwner.execute/4` that the runner waits on. Nothing
-else holds the Engine state between steps.
+in a task under `Lasso.Core.Request.RequestOwner.execute/4` that the runner waits on; a hedged
+read starts its attempts with `RequestOwner.start/4` in the same process so two can race.
+Nothing else holds the Engine state between steps.
 
 Before each send the runner checks the live gates in order: the caller and deadline
 (`RequestPipeline.caller_and_deadline/2`), a learned method refusal (which demotes the
@@ -1415,10 +1455,11 @@ refuses it.
 - `test/lasso_core/vectors/engine.transcripts` holds Engine transcripts: a policy, a deadline
   and a list of `{now, event, commands}` steps. `test/lasso_core/engine_test.exs` replays each
   one and compares the commands exactly.
-- The same test runs 4,000 seeded serial walks through `Lasso.Test.EngineSimulation` and
-  checks, on every seed, that the request finishes once by its deadline, every dispatch is
-  reported or cancelled, the send count matches and stays within `max_sends`, no timer is
-  emitted, and the first accepted result is the answer.
+- The same test runs 4,000 seeded serial walks and 4,000 seeded hedged walks through
+  `Lasso.Test.EngineSimulation` and checks, on every seed, that the request finishes once by its
+  deadline, every dispatch is reported or cancelled, the send count matches and stays within
+  `max_sends`, no timer is emitted, and the first accepted result is the answer. Hedged walks
+  also check that at most two attempts are pending and a hedge starts only beside one.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The

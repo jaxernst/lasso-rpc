@@ -28,6 +28,7 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
   alias Lasso.JSONRPC.Error, as: JError
+  alias Lasso.Observability.Tracing
   alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
@@ -162,7 +163,7 @@ defmodule Lasso.RPC.RequestPipeline do
     caller_guard = ExecutionScope.open(execution_scope)
 
     try do
-      Lasso.Observability.Tracing.request(chain_id, method, opts, fn ->
+      Tracing.request(chain_id, method, opts, fn ->
         ReplayProbe.request method, opts.strategy do
           execute_owned_request(execution_scope, caller_guard, chain_id, method, params, opts)
         end
@@ -797,10 +798,31 @@ defmodule Lasso.RPC.RequestPipeline do
   Sends the activated attempt and reports its outcome to the breaker, projections and
   knowledge. A failure the breaker counts after a timeout or deadline asks for a probe.
   """
-  def send_candidate(
-        %{channel: channel, ctx: ctx, attempt: {timeout_ms, knowledge_dispatch}} = walk
+  def send_candidate(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk),
+    do: complete_candidate(walk, run_owned_attempt(channel, ctx, walk, timeout_ms))
+
+  @doc """
+  Starts the activated attempt in this process so another attempt can race it, with its
+  trace span left open until `ended_candidate/2`. `complete_candidate/2` reports the ending
+  like a direct send.
+  """
+  def start_candidate(%{channel: channel, ctx: ctx, attempt: {timeout_ms, _}} = walk) do
+    case Tracing.start_attempt(channel, ctx, fn ->
+           start_owned_attempt(channel, ctx, walk, timeout_ms)
+         end) do
+      {span, {:running, attempt}} -> {:running, attempt, span}
+      {span, {:ended, outcome}} -> {:ended, Tracing.end_attempt(span, outcome)}
+    end
+  end
+
+  @doc "Closes a started attempt's trace span with its outcome."
+  def ended_candidate(span, outcome), do: Tracing.end_attempt(span, outcome)
+
+  @doc "Reports a raced attempt's outcome to the breaker, projections and knowledge."
+  def complete_candidate(
+        %{channel: channel, ctx: ctx, attempt: {_timeout_ms, knowledge_dispatch}} = walk,
+        outcome
       ) do
-    outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
@@ -911,6 +933,27 @@ defmodule Lasso.RPC.RequestPipeline do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
        fallback_availability(rest, ctx)}
+    end
+  end
+
+  @doc """
+  The walk's route latency for hedging: unpredictable for logs and trace reads, whose cost
+  follows their own params, and otherwise the route's latency over its recent answers.
+  """
+  def route_latency(%{channel: channel, ctx: ctx}) do
+    if Workload.family(ctx.method) in [:logs, :trace] do
+      :unpredictable
+    else
+      case AttemptProjection.success_latency(
+             ctx.routing_profile || ctx.opts.profile,
+             ctx.chain_id,
+             channel.instance_id,
+             channel.transport,
+             Workload.for_request(ctx.opts.request_origin, ctx.method)
+           ) do
+        {:measured, _us} = measured -> measured
+        :none -> :unmeasured
+      end
     end
   end
 
@@ -1420,22 +1463,29 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp run_owned_attempt(channel, ctx, walk, timeout_ms) do
+    Tracing.attempt(channel, ctx, fn ->
+      owned_attempt(&RequestOwner.execute/4, ctx, walk, channel, timeout_ms)
+    end)
+  end
+
+  defp start_owned_attempt(channel, ctx, walk, timeout_ms),
+    do: owned_attempt(&RequestOwner.start/4, ctx, walk, channel, timeout_ms)
+
+  defp owned_attempt(owner, ctx, walk, channel, timeout_ms) do
     %{identity: identity, attempt_deadline_us: attempt_deadline_us, guard: caller_guard} = walk
     prepared_request = ctx.prepared_request
 
-    Lasso.Observability.Tracing.attempt(channel, ctx, fn ->
-      RequestOwner.execute(
+    owner.(
+      identity,
+      attempt_deadline_us,
+      build_transport_task(channel, prepared_request, timeout_ms, ctx.opts)
+      |> Lasso.BlockSync.ClientObservation.wrap(
+        prepared_request,
         identity,
-        attempt_deadline_us,
-        build_transport_task(channel, prepared_request, timeout_ms, ctx.opts)
-        |> Lasso.BlockSync.ClientObservation.wrap(
-          prepared_request,
-          identity,
-          ctx.opts.request_origin
-        ),
-        caller_guard_options(caller_guard)
-      )
-    end)
+        ctx.opts.request_origin
+      ),
+      caller_guard_options(caller_guard)
+    )
   end
 
   defp observe_attempt(outcome, channel, ctx) do

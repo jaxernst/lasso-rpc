@@ -35,7 +35,7 @@ defmodule Lasso.RPC.AttemptProjection do
     :recent_success_probability,
     :recent_failure_rate,
     :mean_latency_ms,
-    :successful_p95_latency_ms
+    :success_latency_ms
   ]
   @latency_ewma_weight 8
   @reliability_ewma_weight 8
@@ -345,6 +345,29 @@ defmodule Lasso.RPC.AttemptProjection do
     end
   rescue
     ArgumentError -> nil
+  end
+
+  @doc """
+  A route's current latency over its successful answers for a workload, in whole microseconds,
+  or `:none` when the scope is degraded or the evidence is missing or expired. Timeouts and
+  cut attempts leave it alone, so a route that stops answering keeps the latency it answered at.
+  """
+  @spec success_latency(binary(), pos_integer(), binary(), :http | :ws, Workload.t()) ::
+          {:measured, pos_integer()} | :none
+  def success_latency(profile, chain_id, instance_id, transport, workload) do
+    scope = scope_state(profile, chain_id)
+
+    with false <- scope.degraded?,
+         %{success_latency_ms: mean, observed_at_us: observed_at_us}
+         when is_number(mean) and mean > 0 <-
+           route_state(scope, instance_id, transport, Workload.encode(workload)),
+         false <- routing_evidence_stale?(observed_at_us, System.monotonic_time(:microsecond)) do
+      {:measured, max(round(mean * 1_000), 1)}
+    else
+      _other -> :none
+    end
+  rescue
+    ArgumentError -> :none
   end
 
   @spec batch_summaries(binary(), [Channel.t() | map()], pos_integer(), atom()) :: map()
@@ -748,7 +771,7 @@ defmodule Lasso.RPC.AttemptProjection do
         row
         | usable_successes: successes,
           mean_latency_ms: mean_latency(row.mean_latency_ms, latency_ms),
-          successful_p95_latency_ms: nil,
+          success_latency_ms: mean_latency(row.success_latency_ms, latency_ms),
           recent_success_probability:
             recent_success_probability(row.recent_success_probability, 1.0),
           recent_failure_rate: decay_failure_rate(row.recent_failure_rate)
@@ -1263,7 +1286,7 @@ defmodule Lasso.RPC.AttemptProjection do
       recent_success_probability: nil,
       recent_failure_rate: nil,
       mean_latency_ms: nil,
-      successful_p95_latency_ms: nil
+      success_latency_ms: nil
     }
   end
 
@@ -1663,7 +1686,7 @@ defmodule Lasso.RPC.AttemptProjection do
       comparable_attempts: row.comparable_attempts,
       usable_successes: row.usable_successes,
       mean_latency_ms: row.mean_latency_ms,
-      successful_p95_latency_ms: row.successful_p95_latency_ms,
+      success_latency_ms: row.success_latency_ms,
       last_observed_at_ms: div(row.observed_at_us, 1_000),
       oldest_observed_at_ms: div(row.oldest_observed_at_us, 1_000),
       support_source: workload_support_source(workload_key),
@@ -1695,7 +1718,7 @@ defmodule Lasso.RPC.AttemptProjection do
 
   defp attach_system_prior(%Summary{state: :stale} = primary, prior) do
     attach_fresh_prior(
-      %{primary | mean_latency_ms: nil, successful_p95_latency_ms: nil},
+      %{primary | mean_latency_ms: nil, success_latency_ms: nil},
       prior
     )
   end
@@ -1717,7 +1740,7 @@ defmodule Lasso.RPC.AttemptProjection do
         primary
         | state: prior_backed_state(primary.state, prior),
           mean_latency_ms: prior.mean_latency_ms,
-          successful_p95_latency_ms: prior.successful_p95_latency_ms,
+          success_latency_ms: prior.success_latency_ms,
           last_observed_at_ms: prior.last_observed_at_ms,
           oldest_observed_at_ms: prior.oldest_observed_at_ms,
           support_source: :system_prior

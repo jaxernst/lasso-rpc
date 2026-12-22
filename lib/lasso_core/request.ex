@@ -21,10 +21,17 @@ defmodule LassoCore.Request do
           route_generation: non_neg_integer()
         }
 
+  @typedoc """
+  One sent attempt. A hedge carries `role: :hedge`. An attempt that lost a race ends as
+  `:overtaken` when the attempt that settled the request was sent after it, `:superseded` when
+  it was sent after the one that settled the request, and as the caller's exit otherwise.
+  """
   @type attempt :: %{
           optional(:exhaustion_category) => atom(),
+          optional(:role) => :hedge,
           channel: route_identity(),
-          outcome: :success | :error,
+          outcome:
+            :success | :error | :overtaken | :superseded | :caller_abandoned | :owner_shutdown,
           category: atom() | nil,
           code: integer() | nil
         }

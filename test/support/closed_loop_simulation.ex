@@ -15,7 +15,7 @@ defmodule Lasso.Test.ClosedLoopSimulation do
 
   @learners [MethodRefusal, SpanBracket, HistoricalDepth, OutcomeStatistics]
   @measured [:method, :logs, :history]
-  @policy %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
+  @policy %{settle: :first_accepted, max_sends: 3, hedge: :none}
   @deadline 100_000
   @epoch_ms 1_700_000_000_000
   @recovery_rounds 65

@@ -14,6 +14,8 @@ defmodule LassoCore.Budget do
   @minimum_attempt_ms 25
   @max_candidate_admissions 16
   @max_replay_safe_dispatches 3
+  @hedge_floor_ms 200
+  @hedge_latency_multiple 4
 
   @type execution_safety ::
           :replay_safe
@@ -26,6 +28,7 @@ defmodule LassoCore.Budget do
   @type transport :: :http | :ws
   @type endpoint_key :: {String.t(), transport()}
   @type fallback :: :fallback_available | :no_fallback
+  @type route_latency :: {:measured, pos_integer()} | :unmeasured | :unpredictable
   @type dispatch_refusal :: :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch
 
   @type t :: %{
@@ -156,6 +159,35 @@ defmodule LassoCore.Budget do
       do: deadline_us,
       else: reserved_at_us + attempt_timeout_ms * 1_000
   end
+
+  @doc """
+  When a reserved replay-safe attempt with a fallback and a send left starts a second
+  attempt beside it, in milliseconds: four times its route's mean latency, given in
+  microseconds, and no sooner than 200 ms, or at that floor when the route is unmeasured. A read whose cost follows its own params is `:unpredictable` and never hedges,
+  and neither does an attempt whose timeout comes first.
+  """
+  @spec hedge_after_ms(t(), pos_integer(), fallback(), route_latency()) ::
+          {:some, pos_integer()} | :none
+  def hedge_after_ms(
+        %{execution_safety: :replay_safe, dispatch_count: count, dispatch_limit: limit},
+        timeout_ms,
+        :fallback_available,
+        latency
+      )
+      when count < limit and latency != :unpredictable do
+    after_ms =
+      case latency do
+        {:measured, mean_us} ->
+          max(@hedge_floor_ms, div(mean_us * @hedge_latency_multiple + 999, 1_000))
+
+        :unmeasured ->
+          @hedge_floor_ms
+      end
+
+    if after_ms < timeout_ms, do: {:some, after_ms}, else: :none
+  end
+
+  def hedge_after_ms(_budget, _timeout_ms, _fallback, _latency), do: :none
 
   @spec release_dispatch(t(), String.t(), transport()) :: t()
   def release_dispatch(budget, instance_id, transport) do

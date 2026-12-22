@@ -43,7 +43,7 @@ defmodule LassoCore.EngineTest do
   test "execution laws hold for serial walks" do
     for seed <- 1..@law_seeds do
       :rand.seed(:exsss, {seed, seed * 3, seed * 5})
-      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge_after_us: :none}
+      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge: :none}
       count = pick([0, 1, 2, 3, 4, 5])
       fleet = for route <- 0..(count - 1)//1, do: upstream(route)
 
@@ -55,11 +55,30 @@ defmodule LassoCore.EngineTest do
     end
   end
 
+  test "execution laws hold for hedged walks" do
+    for seed <- 1..@law_seeds do
+      :rand.seed(:exsss, {seed, seed * 7, seed * 11})
+      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge: :budgeted}
+      count = pick([0, 1, 2, 3, 4, 5])
+      fleet = for route <- 0..(count - 1)//1, do: upstream(route)
+
+      run =
+        EngineSimulation.run(policy, @deadline, fleet,
+          abort_at: pick([nil, nil, 3, 120, 700]),
+          hedge_after: pick([100, 200, 600])
+        )
+
+      context = "seed #{seed}\n#{inspect(run.log, limit: :infinity)}"
+      check_laws(run, policy, context)
+      check_race(run.log, context)
+    end
+  end
+
   test "a start outside the runner's policy fails its clause" do
-    policy = %{settle: :first_accepted, max_sends: 3, hedge_after_us: :none}
+    policy = %{settle: :first_accepted, max_sends: 3, hedge: :none}
     deadline = %{deadline_us: 100}
 
-    for outside <- [%{policy | max_sends: 0}, %{policy | hedge_after_us: 10}] do
+    for outside <- [%{policy | max_sends: 0}, %{policy | hedge: 10}] do
       assert_raise FunctionClauseError, fn -> Engine.new(outside, deadline) end
     end
 
@@ -68,6 +87,15 @@ defmodule LassoCore.EngineTest do
     assert_raise FunctionClauseError, fn ->
       Engine.step(Engine.new(policy, deadline), signed, 0, 0)
     end
+  end
+
+  test "a serial request fails a timeout delivered before its deadline" do
+    policy = %{settle: :first_accepted, max_sends: 3, hedge: :none}
+
+    {engine, [{:dispatch, 1, :primary, :next, :request, 100}]} =
+      Engine.step(Engine.new(policy, %{deadline_us: 100}), {:start, %{}, [], %{}}, 0, 0)
+
+    assert_raise FunctionClauseError, fn -> Engine.step(engine, :timeout, 50, 0) end
   end
 
   defp upstream(route) do
@@ -145,7 +173,37 @@ defmodule LassoCore.EngineTest do
     end
 
     check_no_dispatch_after_abort(before, context)
-    assert Enum.all?(launches, fn {_, _, role, _, _} -> role in [:primary, :retry] end), context
+
+    roles =
+      if policy.hedge == :none, do: [:primary, :retry], else: [:primary, :retry, :hedge]
+
+    assert Enum.all?(launches, fn {_, _, role, _, _} -> role in roles end), context
+  end
+
+  # At most two attempts race, and a hedge starts only at a hedge point beside one pending attempt.
+  defp check_race(log, context) do
+    Enum.reduce(log, {[], nil}, fn
+      {_, {:event, event}}, {pending, _} ->
+        pending =
+          case event do
+            {:result, id, _} -> List.delete(pending, id)
+            _ -> pending
+          end
+
+        {pending, event}
+
+      {_, {:dispatch, id, role, _, _, _}}, {pending, event} ->
+        if role == :hedge, do: assert(length(pending) == 1 and event != nil, context)
+        assert length(pending) < 2, context
+        {pending ++ [id], event}
+
+      {_, {:cancel, id, reason}}, {pending, event} ->
+        assert reason in [:winner, :deadline, :caller, :revoked], context
+        {List.delete(pending, id), event}
+
+      _, acc ->
+        acc
+    end)
   end
 
   defp check_no_dispatch_after_abort(entries, context) do

@@ -44,6 +44,111 @@ defmodule Lasso.Core.Request.RequestOwner do
   @spec shutdown_requested?() :: boolean()
   def shutdown_requested?, do: Process.get(@shutdown_requested, false)
 
+  @doc """
+  Handles a linked exit that reached a process trapping exits around its attempts: a normal
+  exit is ignored, a shutdown marks the request abandoned, and any other reason exits.
+  """
+  @spec linked_exit(term()) :: :ignore | :shutdown
+  def linked_exit(:normal), do: :ignore
+
+  def linked_exit(reason) when is_shutdown(reason) do
+    Process.put(@shutdown_requested, true)
+    :shutdown
+  end
+
+  def linked_exit(reason), do: exit(reason)
+
+  @doc """
+  Starts an attempt that the calling process owns beside others, as `execute/4` would run it.
+  The caller traps exits while it owns attempts, collects each ending with `await/3` and ends
+  one early with `stop/2`. An attempt that cannot start comes back already ended. The attempt
+  reacts only to its own transport task and leaves every other exit to its owner.
+  """
+  @spec start(AttemptIdentity.t(), integer(), (-> term()), [option()]) ::
+          {:running, map()} | {:ended, Outcome.t()}
+  def start(%AttemptIdentity{} = identity, deadline_us, fun, opts \\ [])
+      when is_integer(deadline_us) and is_function(fun, 0) do
+    started_us = now_us()
+
+    if started_us >= deadline_us do
+      {:ended, deadline_outcome(ExecutionReducer.new(identity, started_us, started_us))}
+    else
+      launch(identity, started_us, deadline_us, fun, opts, true)
+    end
+  end
+
+  @doc """
+  Waits for one of the caller's attempts, keyed by the caller, to end. Returns that attempt's
+  outcome, `:timeout` at `wake_at_us`, or `:caller_gone` when the guarded caller exits or a
+  linked shutdown reaches a caller that was not trapping exits before its attempts.
+  """
+  @spec await(%{term() => map()}, integer() | :infinity, boolean()) ::
+          {:ended, term(), Outcome.t()} | :timeout | :caller_gone
+  def await(attempts, wake_at_us, previous_trap_exit) do
+    by_ref = Map.new(attempts, fn {key, attempt} -> {attempt.task.ref, key} end)
+    by_pid = Map.new(attempts, fn {key, attempt} -> {attempt.task.pid, key} end)
+    by_attempt = Map.new(attempts, fn {key, attempt} -> {attempt.attempt_ref, key} end)
+    %{caller_monitor: caller_ref} = attempts |> Map.values() |> hd()
+    ended = &{:ended, &1, finish(&2)}
+
+    receive do
+      {ref, %AttemptCompletion{} = completion} when is_map_key(by_ref, ref) ->
+        key = Map.fetch!(by_ref, ref)
+        ended.(key, handle_completion(Map.fetch!(attempts, key), completion))
+
+      {:request_owner_cutoff, attempt_ref, token} when is_map_key(by_attempt, attempt_ref) ->
+        key = Map.fetch!(by_attempt, attempt_ref)
+        attempt = Map.fetch!(attempts, key)
+
+        if token == attempt.cutoff_token,
+          do: ended.(key, close_deadline(attempt)),
+          else: await(attempts, wake_at_us, previous_trap_exit)
+
+      {:EXIT, pid, :normal} when is_map_key(by_pid, pid) ->
+        await(attempts, wake_at_us, previous_trap_exit)
+
+      {:DOWN, ref, :process, _pid, :normal} when is_map_key(by_ref, ref) ->
+        key = Map.fetch!(by_ref, ref)
+        ended.(key, protocol_failure(Map.fetch!(attempts, key), :missing_completion, now_us()))
+
+      {:EXIT, pid, reason} when is_map_key(by_pid, pid) ->
+        key = Map.fetch!(by_pid, pid)
+        ended.(key, handle_task_down(Map.fetch!(attempts, key), reason))
+
+      {:DOWN, ref, :process, _pid, reason} when is_map_key(by_ref, ref) ->
+        key = Map.fetch!(by_ref, ref)
+        ended.(key, handle_task_down(Map.fetch!(attempts, key), reason))
+
+      {:DOWN, ^caller_ref, :process, _pid, _reason} when is_reference(caller_ref) ->
+        :caller_gone
+
+      {:EXIT, _pid, reason} when previous_trap_exit == false ->
+        case linked_exit(reason) do
+          :ignore -> await(attempts, wake_at_us, previous_trap_exit)
+          :shutdown -> :caller_gone
+        end
+    after
+      wait_ms(wake_at_us) -> :timeout
+    end
+  end
+
+  @doc """
+  Ends a running attempt from `start/4` and returns its outcome. `:overtaken` closes it as a
+  deadline at this moment, as when another attempt answered first; the other reasons cancel it.
+  """
+  @spec stop(map(), :overtaken | :superseded | :caller_abandoned | :owner_shutdown) ::
+          Outcome.t()
+  def stop(attempt, :overtaken) do
+    cut_us = min(now_us(), attempt.reducer.deadline_us)
+    finish(close_deadline(%{attempt | reducer: %{attempt.reducer | deadline_us: cut_us}}))
+  end
+
+  def stop(attempt, reason) when reason in [:superseded, :caller_abandoned, :owner_shutdown],
+    do: finish(cancel(attempt, reason))
+
+  defp wait_ms(:infinity), do: :infinity
+  defp wait_ms(wake_at_us), do: max(div(wake_at_us - now_us() + 999, 1_000), 0)
+
   @spec execute(AttemptIdentity.t(), integer(), (-> term()), [option()]) :: Outcome.t()
   def execute(%AttemptIdentity{} = identity, deadline_us, fun, opts \\ [])
       when is_integer(deadline_us) and is_function(fun, 0) do
@@ -66,6 +171,13 @@ defmodule Lasso.Core.Request.RequestOwner do
   end
 
   defp do_execute(identity, started_us, deadline_us, fun, opts, previous_trap_exit) do
+    case launch(identity, started_us, deadline_us, fun, opts, previous_trap_exit) do
+      {:running, state} -> state |> await_terminal() |> finish()
+      {:ended, outcome} -> outcome
+    end
+  end
+
+  defp launch(identity, started_us, deadline_us, fun, opts, previous_trap_exit) do
     attempt_ref = make_ref()
     context = AttemptProtocol.new_context(self(), attempt_ref, deadline_us)
 
@@ -75,9 +187,12 @@ defmodule Lasso.Core.Request.RequestOwner do
 
     case Attempt.abandonment(caller_state.status, shutdown_requested?()) do
       {:abandon, reason} ->
-        context
-        |> preflight_cancellation(reducer, started_us, reason)
-        |> build_outcome()
+        outcome =
+          context
+          |> preflight_cancellation(reducer, started_us, reason)
+          |> build_outcome()
+
+        {:ended, outcome}
 
       :proceed ->
         run(context, reducer, caller_state, attempt_ref, deadline_us, fun, previous_trap_exit)
@@ -91,24 +206,23 @@ defmodule Lasso.Core.Request.RequestOwner do
     if now_us() >= deadline_us do
       cancel_cutoff(cutoff_timer, attempt_ref, cutoff_token)
       AttemptProtocol.close(context)
-      deadline_outcome(reducer)
+      {:ended, deadline_outcome(reducer)}
     else
       task = start_transport_task(context, fun)
 
-      %{
-        attempt_ref: attempt_ref,
-        caller_monitor: caller_state.monitor,
-        caller_pid: caller_state.pid,
-        context: context,
-        cutoff_timer: cutoff_timer,
-        cutoff_token: cutoff_token,
-        gate_snapshot: nil,
-        previous_trap_exit: previous_trap_exit,
-        reducer: reducer,
-        task: task
-      }
-      |> await_terminal()
-      |> finish()
+      {:running,
+       %{
+         attempt_ref: attempt_ref,
+         caller_monitor: caller_state.monitor,
+         caller_pid: caller_state.pid,
+         context: context,
+         cutoff_timer: cutoff_timer,
+         cutoff_token: cutoff_token,
+         gate_snapshot: nil,
+         previous_trap_exit: previous_trap_exit,
+         reducer: reducer,
+         task: task
+       }}
     end
   end
 
