@@ -340,7 +340,9 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp validate(%{walk: walk} = state, id, role, binding) do
+  defp validate(%{walk: walk, runs: runs} = state, id, role, binding) do
+    beside? = role == :hedge or map_size(runs) > 0
+
     case Shell.admit(walk, state.bypass?) do
       {:ok, walk} ->
         reserve(%{state | walk: walk}, id, role, binding)
@@ -351,11 +353,11 @@ defmodule Lasso.RPC.RequestRunner do
       {:rejected, :declared} ->
         refuse(skipped(state), id, binding, {:route, :declared})
 
-      # A breaker or quota that refuses a hedge may admit the serial walk's later send, so the
-      # hedge leaves the candidate next and waits for the attempt in flight.
-      {:error, _reason} when role == :hedge ->
+      # A breaker or quota that refuses a send beside an attempt in flight may admit the serial
+      # walk's later send, so the send leaves the candidate next and waits for that attempt.
+      {:error, _reason} when beside? ->
         walk = Shell.effect({:restore, walk.channel}, walk)
-        refuse(%{state | walk: walk}, id, binding, {:route, :hedge_refused})
+        refuse(%{state | walk: walk}, id, binding, {:route, :refused_beside})
 
       {:error, reason} ->
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
@@ -648,13 +650,13 @@ defmodule Lasso.RPC.RequestRunner do
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
 
-        hedge? = report.role == :hedge
+        beside? = report.role == :hedge or map_size(state.runs) > 0
 
         case report.refusal do
-          {:refused, delay, elapsed} when hedge? ->
+          {:refused, delay, elapsed} when beside? ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
             restored = Shell.effect({:restore, walk.channel}, %{state.walk | ctx: ctx})
-            refuse(%{state | walk: restored}, id, binding, {:route, :hedge_refused})
+            refuse(%{state | walk: restored}, id, binding, {:route, :refused_beside})
 
           {:refused, delay, elapsed} ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)

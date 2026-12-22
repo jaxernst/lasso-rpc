@@ -223,6 +223,18 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a retry beside an attempt in flight waits on a cooling-down candidate" do
+    fleet = [{:missing_slow, :reached}, {:missing_fast, :reached}, {:cooling_down, :reached}]
+
+    assert {%{reply: {:attempt, 3}}, 440} = finish(run(@serial, fleet))
+
+    for policy <- [@spare, @within_cap] do
+      run = run(policy, fleet)
+      assert {%{reply: {:attempt, _}}, 420} = finish(run)
+      assert [{1, 0}, {2, 1}, {_, 2}] = run.sends
+    end
+  end
+
   test "a released hold lets the walk hedge again" do
     fleet = [
       {:fail_slow, :reached},

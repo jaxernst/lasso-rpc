@@ -143,15 +143,18 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, or one its breaker or quota refuses, and leaves it next in the cursor.
+  # racing on, and any send beside an attempt in flight waits rather than take one its breaker
+  # or quota refuses, leaving it next in the cursor.
   defp dispatch(%{cursor: [upstream | _]} = sim, id, role, binding, deadline) do
+    beside? = role == :hedge or sim.in_flight != []
+
     cond do
       role == :hedge and racing?(sim, upstream) ->
         refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
-      role == :hedge and sim.now < deadline and refused?(sim, upstream) ->
-        refusal = {:predispatch, binding, {:route, :hedge_refused}, nil}
+      beside? and sim.now < deadline and refused?(sim, upstream) ->
+        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
       true ->
