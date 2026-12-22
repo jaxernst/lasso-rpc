@@ -443,6 +443,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     with {:ok, route, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <- reserve_send(ctx.request.budget, route, now, fallback, return),
+         :ok <- request_budget(keep?, walk),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
       state = request(state, %{ctx.request | budget: budget})
       hedge_at = hedge_at(state, budget, timeout, fallback, now)
@@ -473,6 +474,13 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(state, id, binding, scope)
     end
   end
+
+  # A candidate that would be kept has its upstream request budget read before its attempt is
+  # activated, so an empty one is passed over like a capacity denial and gives back its
+  # admission. The send still takes the token, and another request can take it first, in which
+  # case the refusal comes after activation and the admission stays spent.
+  defp request_budget(true, walk), do: Shell.request_budget(walk)
+  defp request_budget(false, _walk), do: :ok
 
   defp reserve_send(budget, {instance, transport} = route, now, fallback, route),
     do: Budget.reserve_return(budget, instance, transport, now, fallback)
