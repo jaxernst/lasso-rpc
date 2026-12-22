@@ -457,7 +457,7 @@ To check before a real run that every candidate starts on your machine, run them
 scripts/trial/live.sh --mock --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --out scripts/trial/results/mock-all
 ```
 
-It downloads what a real run needs, so the first time takes longer; after that it takes about a minute. It prints `viem ready`, then the same round and verdict lines as below, with `60/60 actions sent` per round, and exits 0. Its verdicts are `inconclusive` for the same reason.
+It downloads what a real run needs, so the first time takes longer; after that it takes about a minute. It prints `viem ready`, then the same round and verdict lines as below, with `60/60 actions sent` per round, and exits 0. Its verdicts are `inconclusive` too, because the second mock's wrong answers leave more than 10% of actions unverifiable.
 
 A healthy default `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
 
