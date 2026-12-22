@@ -59,48 +59,29 @@ defmodule Lasso.SharedBudgetMeasureTest do
     end
   end
 
-  test "1. slow recovery, short-budget profile 90%, long-budget profile 10%" do
-    env = start_env(["public", "testnet"], ["a"])
-    open_all(env, fn n -> mixed(n) end)
-    set_modes(env, a: {:slow, 1_300})
-    report("slow recovery, mixed profiles", env, run(env, 75_000, 50, &mixed/1))
-  end
-
-  test "2. slow recovery, short-budget profile only" do
-    env = start_env(["public"], ["a"])
-    open_all(env, fn _ -> short() end)
-    set_modes(env, a: {:slow, 1_300})
-    report("slow recovery, short only", env, run(env, 75_000, 50, fn _ -> short() end))
-  end
-
-  test "3. method variant: alternating eth_blockNumber and eth_call, A slow, B down" do
-    env = start_env(["public"], ["a", "b"])
-    open_all(env, &alternating/1)
-    set_modes(env, a: {:slow, 1_300})
-    report("method variant", env, run(env, 75_000, 100, &alternating/1))
-  end
-
-  test "4. provider that hangs, short-budget profile 90%" do
-    env = start_env(["public", "testnet"], ["a"])
-    open_all(env, fn n -> mixed(n) end)
-    set_modes(env, a: :hang)
-    report("hang, mixed profiles", env, run(env, 30_000, 50, &mixed/1))
-  end
-
-  test "5. closed circuit, slow upstream, short-budget profile 90%" do
-    env = start_env(["public", "testnet"], ["a"])
-    set_modes(env, a: {:slow, 1_300})
-    report("closed, slow, mixed profiles", env, run(env, 20_000, 50, &mixed/1))
+  for {affected, label} <- [{["a"], "one"}, {["a", "b"], "all"}],
+      {mode, mode_label} <- [{{:slow, 1_300}, "slow 1.3 s"}, {:hang, "hung"}],
+      {mix, mix_label} <- [{:profiles, "profile mix"}, {:methods, "method mix"}] do
+    @tag affected: affected, mode: mode, mix: mix
+    test "#{mode_label}, #{label} affected, #{mix_label}", ctx do
+      env = start_env(["public", "testnet"], ["a", "b"])
+      picker = picker(ctx.mix)
+      open_circuits(env, ctx.affected, picker)
+      set_modes(env, Map.new(ctx.affected, &{&1, ctx.mode}))
+      report(ctx.test, env, run(env, 75_000, 50, picker))
+    end
   end
 
   defp short, do: {"public", "eth_blockNumber", []}
   defp long, do: {"testnet", "eth_call", @call_params}
-  defp mixed(n), do: if(rem(n, 10) == 0, do: long(), else: short())
+  defp picker(:profiles), do: fn n -> if(rem(n, 10) == 0, do: long(), else: short()) end
 
-  defp alternating(n) do
-    if rem(n, 2) == 0,
-      do: {"public", "eth_call", @call_params},
-      else: {"public", "eth_blockNumber", []}
+  defp picker(:methods) do
+    fn n ->
+      if rem(n, 2) == 0,
+        do: {"public", "eth_call", @call_params},
+        else: {"public", "eth_blockNumber", []}
+    end
   end
 
   defp start_env(profiles, names) do
@@ -151,32 +132,34 @@ defmodule Lasso.SharedBudgetMeasureTest do
       for u <- upstreams, do: Plug.Cowboy.shutdown(u.ref)
     end)
 
-    [first | _] = upstreams
-    instances = Enum.map(profiles, &Catalog.lookup_instance_id(&1, chain, first.id))
+    instances =
+      Map.new(upstreams, fn u ->
+        {u.name, Enum.map(profiles, &Catalog.lookup_instance_id(&1, chain, u.id))}
+      end)
 
     %{
       chain: chain,
       modes: modes,
       profiles: profiles,
-      breaker: {hd(instances), :http},
-      shared?: Enum.uniq(instances) |> length() == 1
+      breakers: Map.new(instances, fn {name, [id | _]} -> {name, {id, :http}} end),
+      shared?: Enum.all?(instances, fn {_, ids} -> length(Enum.uniq(ids)) == 1 end)
     }
   end
 
-  defp open_all(env, picker) do
-    for n <- 1..length(env.profiles) * 2 do
+  defp open_circuits(env, affected, picker) do
+    for n <- 1..4 do
       {profile, method, params} = picker.(n)
       assert %{"result" => _} = rpc(env.chain, profile, method, params)
     end
 
-    set_modes(env, Map.new(Agent.get(env.modes, & &1), fn {name, _} -> {name, :down} end))
+    set_modes(env, Map.new(affected, &{&1, :down}))
 
     opened =
-      Enum.find_value(1..80, fn n ->
+      Enum.find_value(1..120, fn n ->
         {profile, method, params} = picker.(n)
-        response = rpc(env.chain, profile, method, params)
+        rpc(env.chain, profile, method, params)
         Process.sleep(50)
-        refused?(response)
+        Enum.all?(affected, &(CircuitBreaker.get_state(Map.fetch!(env.breakers, &1)).state == :open))
       end)
 
     assert opened
@@ -189,7 +172,8 @@ defmodule Lasso.SharedBudgetMeasureTest do
 
   defp run(env, window_ms, spacing_ms, picker) do
     started = now()
-    sampler = Task.async(fn -> sample_states(env.breaker, started + window_ms, []) end)
+    sampler =
+      Task.async(fn -> sample_states(Map.fetch!(env.breakers, "a"), started + window_ms, []) end)
 
     tasks =
       for n <- 1..div(window_ms, spacing_ms) do
@@ -223,10 +207,11 @@ defmodule Lasso.SharedBudgetMeasureTest do
           |> Enum.map(fn {_, sent, wait, _, _} -> sent + wait end)
           |> Enum.min(fn -> nil end)
 
-        first_ok_6s =
+        first_from_a =
           mine
-          |> Enum.filter(fn {_, sent, _, kind, _} -> sent < 6_000 and match?({:ok, _}, kind) end)
-          |> length()
+          |> Enum.filter(fn {_, _, _, kind, _} -> kind == {:ok, "a"} end)
+          |> Enum.map(fn {_, sent, wait, _, _} -> sent + wait end)
+          |> Enum.min(fn -> nil end)
 
         kinds =
           Enum.frequencies_by(mine, fn {_, _, _, kind, _} ->
@@ -245,7 +230,8 @@ defmodule Lasso.SharedBudgetMeasureTest do
          %{
            requests: length(mine),
            first_success_ms: first_ok,
-           successes_sent_in_first_6s: first_ok_6s,
+           first_success_from_a_ms: first_from_a,
+           refusals: Enum.count(mine, fn {_, _, _, kind, _} -> kind == :refused end),
            kinds: kinds,
            waited_over_150ms: Enum.count(waits, &(&1 >= 150)),
            median_wait_ms: Enum.at(waits, div(length(waits), 2)),
@@ -262,12 +248,12 @@ defmodule Lasso.SharedBudgetMeasureTest do
       "MEASURE669 " <>
         inspect(
           %{
-            case: name,
+            case: to_string(name),
             shared_breaker: env.shared?,
-            first_closed_ms:
+            a_first_closed_ms:
               Enum.find_value(ordered, fn {at, state} -> state == :closed and at - started end),
-            entries_into_open: Enum.count(runs, fn [{_, state} | _] -> state == :open end),
-            share_of_samples:
+            a_entries_into_open: Enum.count(runs, fn [{_, state} | _] -> state == :open end),
+            a_share_of_samples:
               ordered
               |> Enum.frequencies_by(&elem(&1, 1))
               |> Map.new(fn {state, n} -> {state, Float.round(n / max(length(ordered), 1), 2)} end),
