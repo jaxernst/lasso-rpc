@@ -82,9 +82,9 @@ The `endpoint` candidate puts any JSON-RPC endpoint you run through the same sce
 
 | upstream | URL with the default `PORT_BASE` |
 |---|---|
-| up1 | `http://127.0.0.1:43001` (`PORT_BASE` + 1) |
-| up2 | `http://127.0.0.1:43002` (`PORT_BASE` + 2) |
-| up3 | `http://127.0.0.1:43003` (`PORT_BASE` + 3) |
+| up1 | `http://127.0.0.1:24001` (`PORT_BASE` + 1) |
+| up2 | `http://127.0.0.1:24002` (`PORT_BASE` + 2) |
+| up3 | `http://127.0.0.1:24003` (`PORT_BASE` + 3) |
 
 Configure your proxy or load balancer with those three upstreams for chain id 137 (`0x89`) and start it. Then pass its URL:
 
@@ -279,7 +279,7 @@ The scenarios are built so the differences they show are larger than these bound
 A workload asks one question of a scenario set: how many of the reads an application schedules come back fresh, correct and within the application's deadline, for the same allowance of upstream calls? The allowance counts JSON-RPC calls to the mock upstreams, not money; the kit prices nothing. Everything here is synthetic, on mock upstreams; it is not adoption or production evidence. A spec in `workloads/` pins everything the answer depends on, and each spec was committed before any run of it: the request mix, the arrival trace and its seed, the deadline, the freshness tolerance and its reference time, the correctness oracle, the budget unit, window and allowance, the repeat count and what counts as a material win. Each field carries the reason for its value. The runner refuses a spec whose arrival trace no longer hashes to its pinned `trace_sha256`.
 
 ```sh
-PORT_BASE=62510 node scripts/trial/workload.mjs run latest-reads
+node scripts/trial/workload.mjs run latest-reads
 ```
 
 This runs every scenario of the spec with every arm, repeats them, and writes `workload.md`, `workload.json` and `losses.jsonl` into `scripts/trial/results/<spec>-<UTC time>/`, next to the usual `tables.md`. Each arm's run directory also gets `reads.jsonl`, one scored row per scheduled read. It goes through `run.sh`, so Lasso comes from this checkout's release unless `LASSO_REL` is set, and `OUT` names another results directory. `kit.json` records the kit commit, any local changes to the kit, the Lasso version and the Node.js version. `run` takes the name of a spec in `workloads/`, the only place the runner and the scorer read specs from. `node scripts/trial/workload.mjs <results dir>` scores existing runs again. Both exit 1 when a run is inconclusive or a planned run is missing; a tie or a loss is a result and exits 0.
@@ -375,7 +375,7 @@ An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and ev
 - In `latest-reads` and `hang-and-lag` every fault lands on up1, the quickest upstream, which the fallback tries first. A result against the fallback there holds only for that order; `rotating-lag` varies it.
 - The mocks have no propagation delay, so an honest upstream always serves the current head.
 - In `latest-reads`, `hang-and-lag` and `rotating-lag`, answers encode only their block, so the oracle catches wrong blocks, future blocks, malformed values and mismatched ids, not an answer swapped between two reads at the same block. `latest-reads-v2` catches that swap too.
-- Every arm runs on one machine at the same time, each with its own mocks. A busy host slows them all and can make a run inconclusive. macOS hands out ports from 49152 up to any process, so another program can take a port the kit needs; the run then fails before it starts and scores as inconclusive.
+- Every arm runs on one machine at the same time, each with its own mocks. A busy host slows them all and can make a run inconclusive. An outbound connection from any program can take a port inside the host's ephemeral range, so a `PORT_BASE` block inside that range can fail a run before it starts, which scores as inconclusive. See `PORT_BASE` under [Environment](#environment).
 
 ## Environment
 
@@ -390,7 +390,7 @@ An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and ev
 | `TRIAL_LEARNING_OFF` | set to `1` to run `lasso-learned` with all four learned effects off and keep its bars active. |
 | `REPEATS`, `DURATION` | `run.sh` repeats (default 3, or the spec's) and seconds per scenario (default 180). |
 | `OUT` | `run.sh` results directory (default `scripts/trial/results/<UTC time>`). It must not exist yet; `run.sh` refuses an existing one. |
-| `PORT_BASE` | first port the kit uses (default 43000). Each candidate in a run uses 60 ports, see [Changing faults by hand](#changing-faults-by-hand). |
+| `PORT_BASE` | first port the kit uses (default 24000). `endpoint` uses `PORT_BASE` to `PORT_BASE + 59` and every other candidate the next 60 ports in list order, so a run with N other candidates uses ports up to `PORT_BASE + 60 * (N + 1) - 1` (24479 for the seven arms of `latest-reads`). Keep the block below the host's ephemeral range (macOS from 49152, Linux from 32768 by default) and check it is free first, for example `lsof -nP -iTCP:24000-24479`, which should print nothing. |
 | `RUN_ID`, `RESULTS_DIR` | `runner.mjs` run name (default: the scenario and the UTC time) and parent directory (default `scripts/trial/results/runs`). The runner refuses a run directory that already exists. |
 | `IDLE_S` | overrides the 600 s idle length of S8 and S10. |
 | `BLOCK_PATTERN` | `burst` makes the mock chain alternate 10 s of 250 ms blocks with 10 s of 2 s blocks, in scenarios that don't set `blocks` themselves. |
@@ -399,11 +399,11 @@ An inconclusive run is unmeasured: it gets no score and no `reads.jsonl`, and ev
 
 ## Changing faults by hand
 
-Each candidate's mock process has a control port at `PORT_BASE + 60 * i + 49`. `endpoint` has `i` 0; every other candidate has its place in the run's candidate list, counting from 1. `GET /` returns the run's identity token and every instance's settings; `POST /config/<instance>` merges JSON into one instance. With the default `PORT_BASE` and candidates, the `lasso` candidate is third and its control port is 43229:
+Each candidate's mock process has a control port at `PORT_BASE + 60 * i + 49`. `endpoint` has `i` 0; every other candidate has its place in the run's candidate list, counting from 1. `GET /` returns the run's identity token and every instance's settings; `POST /config/<instance>` merges JSON into one instance. With the default `PORT_BASE` and candidates, the `lasso` candidate is third and its control port is 24229:
 
 ```sh
-curl -X POST localhost:43229/config/up1 -d '{"hang": true}'
-curl -X POST localhost:43229/config/up1 -d '{"hang": false, "behind": 5, "rate_429": 0.3}'
+curl -X POST localhost:24229/config/up1 -d '{"hang": true}'
+curl -X POST localhost:24229/config/up1 -d '{"hang": false, "behind": 5, "rate_429": 0.3}'
 ```
 
 Settings: `latency_ms`, `jitter`, `behind` (blocks), `stall` (freeze the head), `rate_429` (fraction), `refuse_methods` (list), `hang`, `send_timeout` (hang on sends only), `max_range` (`eth_getLogs` block cap), `range_error` (`{code, message}`, `{cap}` in the message is replaced), `hang_every` (hold every Nth tagged read), `omit_log` (leave the first log out of each `eth_getLogs` answer), `read_error_share` (fraction of tagged reads answered with a retryable JSON-RPC error), `state_depth` (blocks of state kept), `false_error` (`{method, match, code, message}`: answer that method with that error when its JSON params contain `match`), `chain_id`. Timed switches in S2m, S2r, S4m, S9m and S11 use the same endpoint.
