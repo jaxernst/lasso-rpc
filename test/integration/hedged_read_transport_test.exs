@@ -95,7 +95,7 @@ defmodule Lasso.Integration.HedgedReadTransportTest do
   # The provider's socket opens in the background; a read pinned to it over WebSocket answers
   # from it once it is up.
   defp await_socket(chain, id) do
-    assert_eventually(fn ->
+    Lasso.Test.Eventually.assert_eventually(fn ->
       response =
         rpc("provider/#{id}/#{chain}", "&transport=ws", "eth_getTransactionCount", @balance)
 
