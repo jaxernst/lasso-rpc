@@ -31,7 +31,7 @@ attempt() {
 }
 record() {
   local code=0
-  GITHUB_RUN_ID=$1 "$store" record "$2" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+  GITHUB_RUN_ID=$1 GITHUB_RUN_ATTEMPT=0 "$store" record "$2" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
   echo "$code"
 }
 tree() { git --git-dir="$work/data.git" ls-tree -r --name-only "$branch"; }
@@ -78,7 +78,7 @@ mkdir -p "$work/template/hooks"
 printf '#!/bin/sh\ngit --git-dir="%s" update-ref refs/heads/%s %s\n' "$work/data.git" "$branch" "$moved" > "$work/template/hooks/post-checkout"
 chmod +x "$work/template/hooks/post-checkout"
 code=0
-GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=5 "$store" record "$(attempt 5 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=5 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 5 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
 [[ $code == 1 ]] || fail "a push over a moved branch did not fail (exit $code): $(cat "$work/out")"
 grep -q "nothing was overwritten" "$work/out" || fail "the refused push does not say so"
 [[ $(git --git-dir="$work/data.git" rev-parse "$branch") == "$moved" ]] || fail "the moved branch was overwritten"
