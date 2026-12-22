@@ -956,8 +956,14 @@ connection probation lease keeps the route at its normal priority position so
 ordinary requests can recover it even with background observations disabled.
 Other failure classes need `success_threshold` successes. Rate limits never open
 a shared circuit; routing holds a rate-limited provider back for its `Retry-After`.
-A WebSocket whose circuit is open reconnects on its ordinary backoff,
-`reconnect_interval` times the attempt count up to 30 seconds, plus jitter.
+A WebSocket reconnects on the same backoff whether or not its circuit is open:
+none for the first reconnect after a drop, then `reconnect_interval` times the
+reconnects already tried, at most 10 seconds, with each wait drawn between half
+that delay and the full delay (`LassoCore.Reconnect`). At the cap a socket whose
+upstream stays down tries about 8 times a minute, and it resubscribes at most
+about 10 seconds after the upstream recovers. The draw spreads sockets that lost
+the same upstream across half the delay. A rate-limited reconnect still waits at
+least 30 seconds.
 A closed-state request timeout is neutral to the circuit, because it shows only that a
 provider was slower than that attempt's share of one request's budget. It asks
 the probe coordinator to probe the instance instead. The coordinator runs one

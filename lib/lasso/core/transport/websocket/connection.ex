@@ -42,7 +42,8 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   ### Reconnection Logic
 
   * `[:lasso, :websocket, :reconnect_scheduled]` - Reconnection scheduled
-    * Measurements: `%{delay_ms, jitter_ms}`
+    * Measurements: `%{delay_ms, jitter_ms}`: the scheduled wait, and how much the random
+      draw shortened it from the backoff delay
     * Metadata: `%{provider_id, attempt, max_attempts}`
 
   * `[:lasso, :websocket, :reconnect_exhausted]` - Max reconnection attempts reached
@@ -86,6 +87,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
   alias Lasso.Providers.{Catalog, SocketSupervisor}
   alias Lasso.RPC.{ProviderCapacity, Response}
   alias Lasso.RPC.Transport.WebSocket.{Client, Endpoint, Handler}
+  alias LassoCore.Reconnect
 
   @reconnect_log_threshold 5
   @shared_profile "__shared__"
@@ -2135,9 +2137,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     max_attempts = state.endpoint.max_reconnect_attempts
 
     if max_attempts == :infinity or state.reconnect_attempts < max_attempts do
-      delay = reconnect_delay(state)
-      jitter = if delay > 0, do: :rand.uniform(1000), else: 0
-      total_delay = delay + jitter
+      delay = Reconnect.delay(state.endpoint.reconnect_interval, state.reconnect_attempts)
+      total_delay = Reconnect.wait(delay, :rand.uniform(delay + 1) - 1)
+      jitter = delay - total_delay
       max_label = if max_attempts == :infinity, do: "", else: "/#{max_attempts}"
 
       Logger.log(
@@ -2844,14 +2846,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       %{state | reconnect_ref: nil}
     else
       state
-    end
-  end
-
-  defp reconnect_delay(state) do
-    if state.reconnect_attempts == 0 do
-      0
-    else
-      min(state.endpoint.reconnect_interval * state.reconnect_attempts, 30_000)
     end
   end
 
