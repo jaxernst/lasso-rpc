@@ -705,16 +705,23 @@ one fetch process, claimed per chain, profile and block in ETS. A request wantin
 its fetch while the fetch is younger than 500 ms and watches the fetch's process; an older fetch
 is left to fill the cache and the request reports `evidence_late` without waiting on it, as it
 does at once when a fetch it joined ends without evidence for it. A claim whose process died is
-taken over by the next request that finds it. The fetch takes the request's next three
-candidates and the attempt's own route, one route per upstream instance, opening a channel no
-request has used yet for at most 500 ms, and orders them by how long each instance's last
-evidence took in the profile (`LassoCore.LogEvidence.source_order/3`). Other instances that took
+taken over by the next request that finds it. The fetch takes the first four routes a system
+selection of the profile's routes for `eth_getBlockReceipts` returns for the block, under the
+request's strategy, transport, exclusions and the routes' declared history, so an upstream the
+profile never asks for logs can still supply evidence. A request pinned to a provider takes its
+next three candidates instead, so a strict pin reads only its provider. The attempt's own route
+is added, one route per upstream instance, opening a channel no request has used yet for at
+most 500 ms, and the fetch orders them by how long each instance's last evidence took in the
+profile (`LassoCore.LogEvidence.source_order/3`). Other instances that took
 at most 300 ms, or have no time younger than five minutes, come first in the request's order;
 then the rest, fastest first, with an untimed answering route before any route known to be
 slow. A completed header and receipts read records its time; a header alone, a block the node
 already held, a failure, or a route out of time records its time only when it is over 300 ms,
-since receipts are the slow part. A slow independent source therefore costs the full wait about
-once in five minutes. Until its time expires, blocks that need only a header are read elsewhere
+since receipts are the slow part. A read the upstream answers with an error, or with something
+unreadable, records a failure, which puts the instance after every other until it is five
+minutes old: a method refusal learned from client traffic never covers these reads, since a
+refusal for a fixed block cannot show the method fails at head. A slow independent source
+therefore costs the full wait about once in five minutes. Until its time expires, blocks that need only a header are read elsewhere
 too, and when no other instance is quick they read the answering route's own evidence, which
 judges its answer `same_source` and a later candidate's answer independently.
 
@@ -742,9 +749,11 @@ route's instance, and every header a fetch verifies at that number for the profi
 it. A numbered read from the cache is credited to the instance in its profile's hint, whoever
 later supplied the same bytes; a read by hash is credited to the instance whose bytes the cache
 holds, since the caller, not an upstream, chose the hash. The cache lives in
-`Lasso.RPC.LogEvidence.Cache`. A request uses a cached block only when it names the hash or its
-own profile's hint does. Pins and exclusions do not scope evidence: a pinned request can join a
-fetch, or use a hint, that another of its profile's routes supplied.
+`Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
+its size, so the bound covers the memory held; decoded, a response's strings can be slices of the
+whole response. A request uses a cached block only when it names the hash or its
+own profile's hint does. Pins and exclusions scope only the fetches a request starts: a pinned
+request can join a fetch, or use a hint, that another of its profile's routes supplied.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer

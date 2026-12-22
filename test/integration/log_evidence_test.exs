@@ -506,6 +506,53 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a source whose receipts fail is not asked on the next cold block", %{chain: chain} do
+    [first, second] = pair()
+    evidence = {:blocks, pair_blocks()}
+    refusing = {:blocks, Map.new(pair_blocks(), fn {n, block} -> {n, {:no_receipts, block}} end)}
+
+    add_upstreams(
+      chain,
+      [{"a", pair_logs(), evidence}, {"b", pair_logs(), refusing}, {"c", pair_logs(), evidence}],
+      pair_head()
+    )
+
+    assert get_block_logs(chain, first)["result"] == first["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a provider that serves no logs supplies independent evidence", %{chain: chain} do
+    no_logs = %{capabilities: %{unsupported_methods: ["eth_getLogs"]}}
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block(), no_logs}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "a block read after a route switch is credited to the route that supplied it", %{
     chain: chain
   } do
@@ -1090,6 +1137,40 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert read.(block()) == evidence.()
     assert read.(block()) == %{{"a", "eth_getLogs"} => 1}
     assert read.(small) == evidence.()
+  end
+
+  test "the cache counts the bytes it holds and keeps no slice of a larger response" do
+    bound = 4_096
+    Application.put_env(:lasso, :log_evidence_cache_bytes, bound)
+    on_exit(fn -> Application.delete_env(:lasso, :log_evidence_cache_bytes) end)
+    response = :crypto.strong_rand_bytes(64 * 1_024)
+    scope = {9_999_001, "cache-bytes"}
+
+    for n <- 1..100 do
+      header = %{
+        hash: binary_part(response, n * 32, 32),
+        number: n,
+        receipts_root: binary_part(response, n * 32 + 1, 32),
+        bloom: binary_part(response, n * 256, 256)
+      }
+
+      Lasso.RPC.LogEvidence.Cache.put_header(scope, {:number, n}, header, "source")
+    end
+
+    [{:bytes, counted}] = :ets.lookup(:lasso_log_evidence_cache, :bytes)
+    assert counted <= bound
+
+    stored =
+      for {_key, seq, value} when is_integer(seq) <- :ets.tab2list(:lasso_log_evidence_cache),
+          do: value
+
+    assert stored != []
+    assert Enum.all?(stored, &(:binary.referenced_byte_size(&1) == byte_size(&1)))
+
+    assert {:header, %{number: 100, bloom: bloom}, "source"} =
+             Lasso.RPC.LogEvidence.Cache.get(scope, {:number, 100})
+
+    assert :binary.referenced_byte_size(bloom) == 256
   end
 
   test "client metadata reports a match and whose headers it rests on", %{chain: chain} do

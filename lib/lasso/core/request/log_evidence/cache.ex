@@ -94,17 +94,20 @@ defmodule Lasso.RPC.LogEvidence.Cache do
 
   defp lookup(key) do
     case :ets.lookup(@table, key) do
-      [{^key, _seq, value}] -> {:ok, value}
+      [{^key, _seq, stored}] -> {:ok, :erlang.binary_to_term(stored)}
       [] -> :none
     end
   rescue
     ArgumentError -> :none
   end
 
+  # An entry is kept encoded, so the bytes counted are the bytes held: a decoded response's
+  # strings can be slices of the whole response, which would stay alive with them.
   defp put(key, value) do
-    bytes = :erlang.external_size(value)
+    stored = :erlang.term_to_binary(value)
+    bytes = byte_size(stored)
     seq = :ets.update_counter(@table, :seq, {2, 1}, {:seq, 0})
-    :ets.insert(@table, {key, seq, value})
+    :ets.insert(@table, {key, seq, stored})
     :ets.insert(@order, {seq, key, bytes})
     evict(:ets.update_counter(@table, :bytes, {2, bytes}, {:bytes, 0}), bound_bytes())
   rescue

@@ -78,13 +78,16 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The order a fetch reads evidence routes in. Each route comes as its instance with its last
-  evidence time and when it was taken, `{ms, at_us}`, or `nil`; a time older than five minutes
-  counts as unknown. Routes other than the answering one that are unknown or took at most 300 ms
-  come first, in the given order; then the rest, fastest first, an unknown answering route
-  before any known slow one.
+  evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`; an entry older
+  than five minutes counts as unknown. Routes other than the answering one that are unknown or
+  took at most 300 ms come first, in the given order; then the rest, fastest first, an unknown
+  answering route before any known slow one, and a route whose last read failed after all.
   """
-  @spec source_order([{term(), {non_neg_integer(), integer()} | nil}], term(), integer()) ::
-          [term()]
+  @spec source_order(
+          [{term(), {non_neg_integer() | :failed, integer()} | nil}],
+          term(),
+          integer()
+        ) :: [term()]
   def source_order(routes, answering, now_us) do
     timed = :lists.map(fn {id, last} -> {id, recent(last, now_us)} end, routes)
     first = :lists.filter(fn route -> preferred?(route, answering) end, timed)
@@ -95,15 +98,22 @@ defmodule LassoCore.LogEvidence do
   defp recent({ms, at_us}, now_us) when now_us - at_us <= @speed_ttl_us, do: ms
   defp recent(_last, _now_us), do: nil
 
-  defp preferred?({id, ms}, answering), do: id != answering and (ms == nil or ms <= @quick_ms)
-  defp faster?({_id, ms}, {_other, other_ms}), do: (ms || 0) <= (other_ms || 0)
+  defp preferred?({id, ms}, answering),
+    do: id != answering and (ms == nil or (is_integer(ms) and ms <= @quick_ms))
+
+  defp faster?({_id, ms}, {_other, other_ms}), do: rank(ms) <= rank(other_ms)
+
+  defp rank(:failed), do: {1, 0}
+  defp rank(ms), do: {0, ms || 0}
 
   @doc """
   The time worth keeping for a route's evidence read: a whole block's, or, for a header alone or
-  a read that failed, only one that already shows the route slow, since receipts are the slow
-  part.
+  a read that ran out of time or did not verify, only one that already shows the route slow,
+  since receipts are the slow part. A read the upstream refused or could not answer is kept as
+  `:failed`.
   """
-  @spec speed(:block | :partial, non_neg_integer()) :: non_neg_integer() | nil
+  @spec speed(:block | :partial | :failed, non_neg_integer()) :: non_neg_integer() | :failed | nil
+  def speed(:failed, _ms), do: :failed
   def speed(:block, ms), do: ms
   def speed(:partial, ms) when ms > @quick_ms, do: ms
   def speed(:partial, _ms), do: nil
