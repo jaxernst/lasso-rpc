@@ -1,0 +1,228 @@
+{
+  "id": "field-example",
+  "status": "example",
+  "label": "Example field plan",
+  "protocol": {
+    "name": "field-v1.md, section A and the common rules",
+    "sha256": "6d2c66aa847878e718f08da930f7f2f3532117d0842cb9d3c16812b8706c661e"
+  },
+  "kind": "live",
+  "candidates": [
+    "lasso",
+    "erpc",
+    "viem",
+    "direct-<upstream>"
+  ],
+  "rounds": 8,
+  "caps": {
+    "gapMs": 400,
+    "maxClientActionsPerSecond": 2.5,
+    "maxDispatches": 6000,
+    "stopAfterRateLimits": 20,
+    "stopAfterRetryAfterS": 60,
+    "defaultUpstreamRps": 10,
+    "referenceGapMs": 250,
+    "settleS": 30
+  },
+  "deadlinesMs": {
+    "wallet-portfolio": 2000,
+    "dex-quote": 1500,
+    "lending-market": 2500,
+    "recent-logs": 2000,
+    "historical-state": 3000,
+    "historical-item": 3000
+  },
+  "chains": {
+    "ethereum": {
+      "rounds": 6,
+      "maxDispatches": 3000,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "blockpi"
+        ],
+        "witnesses": [],
+        "selection": {
+          "order": [
+            "publicnode",
+            "blockpi"
+          ],
+          "required": 2,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "wallet-portfolio",
+        "dex-quote",
+        "lending-market",
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 5,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 25,
+          "intermediate": 7200,
+          "older": 2628000
+        },
+        "native": "0xc02aaa39b223fe8d0a0e5c4f27ead9083c756cc2",
+        "token": "0xa0b86991c6218b36c1d19d4a2e9eb0ce3606eb48",
+        "tokenSupplySlot": "0xb"
+      }
+    },
+    "base": {
+      "rounds": 5,
+      "maxDispatches": 1500,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "sentio"
+        ],
+        "witnesses": [
+          "pocket"
+        ],
+        "selection": {
+          "order": [
+            "publicnode",
+            "bloxroute",
+            "tenderly",
+            "sentio",
+            "pocket",
+            "drpc",
+            "blockreq",
+            "thirdweb"
+          ],
+          "required": 1,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 15,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0x4200000000000000000000000000000000000006",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 150,
+          "intermediate": 43200,
+          "older": 15768000
+        },
+        "native": "0x4200000000000000000000000000000000000006",
+        "token": "0x833589fcd6edb6e08f4c7c32d4f71b54bda02913",
+        "tokenSupplySlot": "0xb"
+      }
+    },
+    "arbitrum": {
+      "rounds": 5,
+      "maxDispatches": 1500,
+      "upstreams": {
+        "use": [
+          "publicnode",
+          "thirdweb"
+        ],
+        "witnesses": [
+          "nodies"
+        ],
+        "selection": {
+          "order": [
+            "publicnode",
+            "thirdweb",
+            "blast",
+            "tenderly",
+            "nodies",
+            "drpc"
+          ],
+          "required": 1,
+          "count": 2
+        },
+        "exclusions": []
+      },
+      "workloads": [
+        "recent-logs",
+        "historical-state-recent",
+        "historical-state-intermediate",
+        "historical-state-older",
+        "historical-item-recent",
+        "historical-item-intermediate",
+        "historical-item-older"
+      ],
+      "recentLogs": {
+        "rangeBlocks": 20,
+        "filters": [
+          {
+            "label": "USDC Transfer",
+            "address": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          },
+          {
+            "label": "WETH Transfer",
+            "address": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+            "topics": [
+              "0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef"
+            ]
+          }
+        ]
+      },
+      "historical": {
+        "depths": {
+          "recent": 60,
+          "intermediate": 345600,
+          "older": 126144000
+        },
+        "native": "0x82af49447d8a07e3bd95bd0d56f35241523fbab1",
+        "token": "0xaf88d065e77c8cc2239327c5edb3a432268e5831",
+        "tokenSupplySlot": "0xb"
+      }
+    }
+  }
+}

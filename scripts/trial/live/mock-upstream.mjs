@@ -1,14 +1,26 @@
 // A local stand-in for a public Ethereum endpoint, for `--mock` runs and tests. Answers are a
 // deterministic function of the request, so every honest mock agrees; `wrongEvery` makes one
-// return a different answer on every nth state read.
+// return a different answer on every nth state read. With `chain` (live/mock-chain.mjs) it serves
+// blocks, receipts and logs from that chain; `omitLogEvery` drops the last log from every nth log
+// answer, `throttleAt` answers that one request (counted from 1) with HTTP 429 and
+// `Retry-After: retryAfterS`, and `pruneDepth` refuses state reads more than that many blocks
+// below the chain head, as a pruned node does.
 import http from "node:http";
 import crypto from "node:crypto";
 
-export async function startMockUpstream({ latencyMs = 10, wrongEvery = 0, headStart = 20_000_000 } = {}) {
-  let reads = 0;
+const STATE = new Set(["eth_getBalance", "eth_call", "eth_getStorageAt", "eth_getProof", "eth_getCode"]);
+
+export async function startMockUpstream({ latencyMs = 10, wrongEvery = 0, headStart = 20_000_000, chainId = 1, chain = null, omitLogEvery = 0, throttleAt = 0, retryAfterS = 1, pruneDepth = 0 } = {}) {
+  let reads = 0, logReads = 0, requests = 0;
   const started = Date.now();
   const answer = (p) => {
-    if (p.method === "eth_chainId") return "0x1";
+    if (p.method === "eth_chainId") return "0x" + chainId.toString(16);
+    if (pruneDepth && chain && STATE.has(p.method) && Number(BigInt(p.params.at(-1))) < chain.head() - pruneDepth) throw new Error("missing trie node: historical state is not available");
+    if (chain?.methods.has(p.method)) {
+      const result = chain.answer(p.method, p.params);
+      if (p.method === "eth_getLogs" && omitLogEvery && ++logReads % omitLogEvery === 0) return result.slice(0, -1);
+      return result;
+    }
     if (p.method === "net_listening") return true;
     if (p.method === "eth_blockNumber") return "0x" + (headStart + Math.floor((Date.now() - started) / 12_000)).toString(16);
     const digest = crypto.createHash("sha256").update(JSON.stringify([p.method, p.params])).digest("hex");
@@ -20,7 +32,11 @@ export async function startMockUpstream({ latencyMs = 10, wrongEvery = 0, headSt
     for await (const c of req) chunks.push(c);
     const body = JSON.parse(Buffer.concat(chunks).toString("utf8"));
     await new Promise((r) => setTimeout(r, latencyMs));
-    const one = (p) => ({ jsonrpc: "2.0", id: p.id, result: answer(p) });
+    if (throttleAt && ++requests === throttleAt) {
+      res.writeHead(429, { "content-type": "application/json", "retry-after": String(retryAfterS) }).end(JSON.stringify({ jsonrpc: "2.0", id: null, error: { code: 429, message: "Too Many Requests" } }));
+      return;
+    }
+    const one = (p) => { try { return { jsonrpc: "2.0", id: p.id, result: answer(p) }; } catch (e) { return { jsonrpc: "2.0", id: p.id, error: { code: -32601, message: e.message } }; } };
     res.writeHead(200, { "content-type": "application/json" }).end(JSON.stringify(Array.isArray(body) ? body.map(one) : one(body)));
   });
   await new Promise((resolve) => server.listen(0, "127.0.0.1", resolve));

@@ -1,6 +1,7 @@
 // Scoring for the live comparison: pure functions over recorded data, frozen into each run.
 // An action is one app screen. Its outcome is exactly one of useful, late, wrong or error, or it is
-// unverifiable (upstreams did not agree on the answer) and left out of the totals.
+// unverifiable (no trustworthy reference for its answer) or never sent (its slot passed after the
+// run stopped or while its provider was held), and left out of the totals.
 
 export const SCORING = Object.freeze({
   primary: "useful share: actions answered correctly within the workload deadline, counted from the scheduled send time",
@@ -38,7 +39,7 @@ const round3 = (x) => Math.round(x * 1000) / 1000;
 // Totals for one candidate on one workload from its scored actions.
 export function tally(actions) {
   const count = (o) => actions.filter((a) => a.outcome === o).length;
-  const scored = actions.filter((a) => a.outcome !== "unverifiable");
+  const scored = actions.filter((a) => a.outcome !== "unverifiable" && a.outcome !== "never-sent");
   const answered = scored.filter((a) => a.outcome !== "error").map((a) => a.latencyMs);
   const rounds = [...new Set(scored.map((a) => a.round))].sort((a, b) => a - b);
   const perRound = rounds.map((r) => {
@@ -47,7 +48,7 @@ export function tally(actions) {
   });
   return {
     total: scored.length, useful: count("useful"), late: count("late"), wrong: count("wrong"), errors: count("error"),
-    unverifiable: count("unverifiable"),
+    unverifiable: count("unverifiable"), neverSent: count("never-sent"),
     p50Ms: percentile(answered, 50), p95Ms: percentile(answered, 95),
     usefulByRound: perRound, usefulRoundSd: perRound.length ? round3(sd(perRound)) : null,
   };
@@ -166,8 +167,10 @@ export function validateSummary(s) {
   for (const [i, c] of (s?.candidates ?? []).entries()) {
     need(isStr(c?.id) && CANDIDATE_ID.test(c.id), `candidates[${i}].id must be lasso, erpc, viem or direct-<slug>`);
     for (const f of ["label", "version", "config"]) need(isStr(c?.[f]), `candidates[${i}].${f} must be a string`);
+    need(!VOLATILE.test(String(c?.config)), `candidates[${i}].config must not name a local port or path`);
     ids.add(c?.id);
   }
+  if (s?.scenario !== undefined) errors.push(...validateScenario(s.scenario));
   need(Array.isArray(s?.workloads), "workloads must be an array");
   for (const [i, w] of (s?.workloads ?? []).entries()) {
     const at = `workloads[${i}]`;
@@ -185,5 +188,28 @@ export function validateSummary(s) {
       need(r?.useful + r?.late + r?.wrong + r?.errors === r?.total, `${rt}: useful + late + wrong + errors must equal total`);
     }
   }
+  return errors;
+}
+
+const VOLATILE = /(127\.0\.0\.1|localhost):\d+|(^|[\s"'])(\/Users\/|\/home\/|\/tmp\/|\/private\/|~\/)|\d{4}-\d{2}-\d{2}T\d{2}:\d{2}/;
+
+// Errors in a summary's scenario: what pairs runs of the same scenario across versions. Its
+// conditions must hold no volatile value (a local port, an absolute path or a timestamp), and its
+// controls are the non-Lasso candidate ids.
+export function validateScenario(sc) {
+  const errors = [];
+  const need = (ok, msg) => { if (!ok) errors.push(msg); };
+  for (const f of ["id", "label", "description"]) need(isStr(sc?.[f]) && sc[f].length > 0, `scenario.${f} must be a non-empty string`);
+  need(sc?.conditions !== null && typeof sc?.conditions === "object" && !Array.isArray(sc?.conditions), "scenario.conditions must be an object");
+  const volatile = [];
+  const walk = (v, at) => {
+    if (typeof v === "string") { if (VOLATILE.test(v)) volatile.push(at); }
+    else if (v && typeof v === "object") for (const [k, x] of Object.entries(v)) walk(x, `${at}.${k}`);
+  };
+  walk(sc?.conditions, "scenario.conditions");
+  need(!volatile.length, `${volatile.join(", ")} must not hold a local port, path or timestamp`);
+  need(Array.isArray(sc?.controls) && sc.controls.length > 0, "scenario.controls must be a non-empty array");
+  for (const c of sc?.controls ?? []) need(isStr(c) && CANDIDATE_ID.test(c) && c !== "lasso", `scenario.controls must list non-Lasso candidate ids, not ${c}`);
+  need(new Set(sc?.controls ?? []).size === (sc?.controls ?? []).length, "scenario.controls must not repeat an id");
   return errors;
 }

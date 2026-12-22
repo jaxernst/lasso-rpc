@@ -86,7 +86,11 @@ export const APPS = [
 ];
 
 // The JSON-RPC requests of one action at a block, stage by stage.
-export const materialize = (stages, block) => stages.map((stage) => stage.map((r) => ({ method: r.method, params: r.params(block) })));
+// `ctx` carries round data a request may need beyond the block; a request with `when` is left out
+// of rounds where it returns false, and a stage left empty is dropped.
+export const materialize = (stages, block, ctx = {}) => stages
+  .map((stage) => stage.filter((r) => !r.when || r.when(ctx)).map((r) => ({ method: r.method, params: r.params(block, ctx) })))
+  .filter((stage) => stage.length);
 
 // The key that matches a request seen at an upstream to the workload request it serves, whatever
 // JSON-RPC id or field order a proxy used.
@@ -96,6 +100,14 @@ export function requestKey(method, params) {
     return `${method}|${String(tx?.to).toLowerCase()}|${String(tx?.data ?? tx?.input).toLowerCase()}|${normBlock(block)}`;
   }
   if (method === "eth_getBalance") return `${method}|${String(params?.[0]).toLowerCase()}|${normBlock(params?.[1])}`;
+  if (method === "eth_getStorageAt") return `${method}|${String(params?.[0]).toLowerCase()}|${normBlock(params?.[1])}|${normBlock(params?.[2])}`;
+  if (method === "eth_getBlockByNumber") return `${method}|${normBlock(params?.[0])}|${Boolean(params?.[1])}`;
+  if (method === "eth_getTransactionReceipt") return `${method}|${String(params?.[0]).toLowerCase()}`;
+  if (method === "eth_getLogs") {
+    const f = params?.[0] ?? {};
+    const topics = (f.topics ?? []).map((t) => (t === null ? null : [t].flat().map((x) => x.toLowerCase())));
+    return `${method}|${JSON.stringify([[f.address ?? []].flat().map((a) => a.toLowerCase()), topics, normBlock(f.fromBlock), normBlock(f.toBlock)])}`;
+  }
   return null;
 }
 const normBlock = (b) => (typeof b === "string" && /^0x[0-9a-f]+$/i.test(b) ? "0x" + BigInt(b).toString(16) : typeof b === "object" && b ? JSON.stringify(b) : String(b));

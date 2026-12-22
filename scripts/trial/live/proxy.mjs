@@ -2,9 +2,15 @@
 // each dispatch is tagged with the candidate that sent it. The proxy logs one line per dispatch
 // (no addresses, no headers), keeps its own counters as a cross-check on that log, refuses to
 // forward once the run's dispatch budget is spent, and notes when an upstream asks it to slow down.
+// With `holds`, a real Retry-After holds that provider for every tag until it passes: requests that
+// arrive meanwhile are answered locally with 429 and the time left, and are never forwarded. Every
+// rate-limit answer is kept as evidence with its status, safe headers and the start of its body.
 import http from "node:http";
 import fs from "node:fs";
 import { requestKey } from "./apps.mjs";
+import { retryAfterSeconds } from "./guard.mjs";
+
+const EVIDENCE_HEADERS = /^(retry-after|content-type|x-ratelimit-.*|ratelimit-.*|x-rate-limit-.*)$/i;
 
 const RATE_LIMIT_CODES = new Set([-32005, 429]);
 const RATE_LIMIT_TEXT = /rate.?limit|too many requests|throttl|request limit|quota/i;
@@ -16,10 +22,15 @@ export function isRateLimited(status, json) {
 }
 
 export class Recorder {
-  constructor({ logFile, maxDispatches, clock }) {
+  constructor({ logFile, maxDispatches, clock, holds = null, throttleFile = null, chain = null }) {
     this.log = fs.openSync(logFile, "a");
+    this.throttleLog = throttleFile && fs.openSync(throttleFile, "a");
     this.maxDispatches = maxDispatches;
     this.clock = clock;
+    this.holds = holds;
+    this.chain = chain;
+    this.attempts = {};
+    this.held = {};
     this.counts = {};
     this.total = 0;
     this.refused = 0;
@@ -45,6 +56,15 @@ export class Recorder {
     try { parsed = JSON.parse(body.toString("utf8")); } catch {}
     const items = (Array.isArray(parsed) ? parsed : [parsed]).filter(Boolean).map((p) => ({ method: p.method, key: requestKey(p.method, p.params) }));
     const startMs = this.clock();
+    this.attempts[tag] = (this.attempts[tag] ?? 0) + 1;
+    const holdMs = this.holds?.remainingMs(slug) ?? 0;
+    if (holdMs > 0) {
+      this.held[slug] = (this.held[slug] ?? 0) + 1;
+      this.#write({ t: startMs, tag, up: slug, items, held: true, holdMs });
+      const after = String(Math.ceil(holdMs / 1000));
+      res.writeHead(429, { "content-type": "application/json", "retry-after": after }).end(JSON.stringify({ jsonrpc: "2.0", id: parsed?.id ?? null, error: { code: 429, message: `live trial: provider held by Retry-After for ${after} s` } }));
+      return;
+    }
     if (this.total >= this.maxDispatches) {
       this.refused++;
       this.#write({ t: startMs, tag, up: slug, items, refused: true });
@@ -69,8 +89,15 @@ export class Recorder {
       if (isRateLimited(r.status, json)) {
         entry.rateLimited = true;
         this.rateLimits[slug] = (this.rateLimits[slug] ?? 0) + 1;
-        const after = Number(r.headers.get("retry-after"));
-        if (Number.isFinite(after)) this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, after);
+        const after = retryAfterSeconds(r.headers.get("retry-after"));
+        if (after !== null) {
+          this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, after);
+          this.holds?.hold(slug, after);
+        }
+        if (this.throttleLog) {
+          const headers = Object.fromEntries([...r.headers].filter(([k]) => EVIDENCE_HEADERS.test(k)));
+          fs.writeSync(this.throttleLog, JSON.stringify({ at: new Date().toISOString(), t: startMs, chain: this.chain, provider: slug, tag, methods: items.map((i) => i.method), status: r.status, headers, body: text.slice(0, 600), retryAfterS: after }) + "\n");
+        }
       }
       this.#write(entry);
       if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
@@ -88,5 +115,6 @@ export class Recorder {
   async close() {
     await Promise.all(this.servers.map((s) => new Promise((resolve) => { s.closeAllConnections?.(); s.close(resolve); })));
     fs.closeSync(this.log);
+    if (this.throttleLog) fs.closeSync(this.throttleLog);
   }
 }
