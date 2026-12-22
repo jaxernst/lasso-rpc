@@ -82,7 +82,7 @@ defmodule Lasso.RPC.RequestContext do
           request_facts: Lasso.RPC.RequestFacts.t() | nil,
           null_recovery: Lasso.RPC.NullRecovery.State.t() | nil,
           missing_block: %{original?: boolean(), missing: map() | nil},
-          log_evidence: LassoCore.LogEvidence.verdict() | nil,
+          log_evidence: LassoCore.LogEvidence.finding() | nil,
           attempt_observation: map() | nil,
 
           # Timing

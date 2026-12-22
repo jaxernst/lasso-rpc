@@ -213,11 +213,20 @@ defmodule LassoCore.LogEvidenceTest do
            })
   end
 
-  test "facts/1 reports completeness and contents only for a match" do
-    assert %{completeness: :verified, log_contents: :verified} = LogEvidence.facts(:matched)
+  test "facts/1 reports a match as verified only with whose headers it rests on" do
+    hash = <<1::256>>
+
+    for basis <- [:independent, :same_source] do
+      assert LogEvidence.facts(%{verdict: :matched, basis: basis, blocks: [hash]}) ==
+               %{completeness: :verified, log_contents: :verified, basis: basis, blocks: [hash]}
+    end
+
+    assert %{completeness: :unverified, log_contents: :unverified, basis: :none} =
+             LogEvidence.facts(%{verdict: :matched, basis: :none, blocks: []})
 
     for verdict <- [{:unverified, :evidence_late}, {:contradicted, :missing}] do
-      assert %{completeness: :unverified, log_contents: :unverified} = LogEvidence.facts(verdict)
+      assert %{completeness: :unverified, log_contents: :unverified, basis: :independent} =
+               LogEvidence.facts(%{verdict: verdict, basis: :independent, blocks: [hash]})
     end
   end
 

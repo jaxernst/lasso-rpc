@@ -145,7 +145,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict(:matched, :cache)
+    assert_verdict(:matched, :independent)
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 

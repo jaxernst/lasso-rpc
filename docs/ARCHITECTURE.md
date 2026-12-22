@@ -692,8 +692,11 @@ recovery on the evidence route, one extra send; its alternate is served only whe
 contradict the evidence and is not missing the same logs, and otherwise the original empty
 answer is served. A matched empty answer skips missing-block recovery. Neither the check nor a
 gap in evidence reports to the answering upstream's breaker. Each check emits
-`[:lasso, :rpc, :log_evidence]` with its verdict, reason, evidence basis (`:independent`,
-`:same_source`, `:cache` or `:none`), wait and evidence calls.
+`[:lasso, :rpc, :log_evidence]` with its verdict, reason, evidence basis, wait and evidence
+calls. The basis says whose headers the verdict rests on: `:same_source` when any block's
+evidence, fetched or cached, came from the answering upstream, `:independent` when it all came
+from others, and `:none` without evidence. The request keeps the verdict, basis and verified
+block hashes for client log metadata.
 
 ### Transport Implementations
 

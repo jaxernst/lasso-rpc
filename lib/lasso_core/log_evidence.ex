@@ -28,9 +28,13 @@ defmodule LassoCore.LogEvidence do
           | {:ruled_out, LogProof.header()}
           | {:unverified, atom()}
   @type verdict :: :matched | {:contradicted, atom()} | {:unverified, atom()}
+  @type basis :: :independent | :same_source | :none
+  @type finding :: %{verdict: verdict(), basis: basis(), blocks: [<<_::256>>]}
   @type facts :: %{
           completeness: :verified | :unverified,
-          log_contents: :verified | :unverified
+          log_contents: :verified | :unverified,
+          basis: basis(),
+          blocks: [<<_::256>>]
         }
 
   @doc "The most blocks a numeric range may span and still be checked."
@@ -125,10 +129,17 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  @doc "What a served answer's verdict establishes, in the terms of client log metadata."
-  @spec facts(verdict()) :: facts()
-  def facts(:matched), do: %{completeness: :verified, log_contents: :verified}
-  def facts(_verdict), do: %{completeness: :unverified, log_contents: :unverified}
+  @doc """
+  What a served answer's finding establishes, in the terms of client log metadata, with whose
+  headers it rests on: `:same_source` when any block's evidence came from the answering
+  upstream itself, `:independent` when it all came from others.
+  """
+  @spec facts(finding()) :: facts()
+  def facts(%{verdict: :matched, basis: basis, blocks: blocks}) when basis != :none,
+    do: %{completeness: :verified, log_contents: :verified, basis: basis, blocks: blocks}
+
+  def facts(%{basis: basis, blocks: blocks}),
+    do: %{completeness: :unverified, log_contents: :unverified, basis: basis, blocks: blocks}
 
   defp blocks([], _evidence, acc), do: {:ok, :lists.reverse(acc, [])}
 

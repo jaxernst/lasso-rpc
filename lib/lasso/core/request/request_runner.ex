@@ -404,10 +404,10 @@ defmodule Lasso.RPC.RequestRunner do
          report
        )
        when not is_nil(plan) do
-    {verdict, plan} = LogEvidence.check(plan, walk)
-    state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: verdict}}}
+    {finding, plan} = LogEvidence.check(plan, walk)
+    state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
-    case {state.recovery, verdict} do
+    case {state.recovery, finding.verdict} do
       {{_, _}, {:contradicted, _reason}} -> {:unproven, state}
       {{_, _}, {:unverified, :unsettled_block}} -> {:unproven, state}
       {{_, _}, _verdict} -> {state, report}

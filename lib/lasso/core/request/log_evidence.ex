@@ -110,13 +110,14 @@ defmodule Lasso.RPC.LogEvidence do
   def start(plan, _walk), do: plan
 
   @doc """
-  The verdict on the walk's accepted logs answer, waiting for missing evidence within the
-  request's bound, with the plan carried to the next attempt.
+  The finding on the walk's accepted logs answer, waiting for missing evidence within the
+  request's bound, with the plan carried to the next attempt. The finding holds the verdict,
+  whose headers it rests on and the hashes of the blocks it was judged against.
   """
-  @spec check(plan(), map()) :: {LogEvidence.verdict(), plan()}
+  @spec check(plan(), map()) :: {LogEvidence.finding(), plan()}
   def check({:uncovered, reason} = plan, walk) do
     emit({:unverified, reason}, :none, 0, walk)
-    {{:unverified, reason}, plan}
+    {finding({:unverified, reason}, :none, []), plan}
   end
 
   def check(%{} = plan, %{ctx: ctx, attempt: %{decision: {:ok, %Success{} = answer}}} = walk) do
@@ -137,15 +138,20 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     waited_us = now_us() - started_us
-    emit(verdict, basis(plan, walk.channel), waited_us, walk, plan.calls)
-    {verdict, %{plan | waited_us: plan.waited_us + waited_us, calls: 0}}
+    basis = basis(plan, walk.channel)
+    emit(verdict, basis, waited_us, walk, plan.calls)
+
+    {finding(verdict, basis, blocks(plan)),
+     %{plan | waited_us: plan.waited_us + waited_us, calls: 0}}
   rescue
     error ->
       Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      {{:unverified, :evidence_failed}, plan}
+      {finding({:unverified, :evidence_failed}, :none, []), plan}
   end
 
-  def check(plan, _walk), do: {{:unverified, :unreadable_answer}, plan}
+  def check(plan, _walk), do: {finding({:unverified, :unreadable_answer}, :none, []), plan}
+
+  defp finding(verdict, basis, blocks), do: %{verdict: verdict, basis: basis, blocks: blocks}
 
   @doc """
   The recovery evidence for an empty answer that verified block evidence shows to be missing
@@ -194,13 +200,14 @@ defmodule Lasso.RPC.LogEvidence do
       fetchers: %{},
       alias: :erlang.alias(),
       route: nil,
+      sources: %{},
       calls: 0,
       waited_us: 0
     }
 
     Enum.reduce(selectors, plan, fn selector, plan ->
       case cached(scope, selector, filter) do
-        {:settled, evidence} -> put_result(plan, selector, evidence)
+        {:settled, evidence, source} -> settle(plan, selector, evidence, source)
         :missing -> fetch(plan, scope, selector, {channel, rest})
       end
     end)
@@ -208,12 +215,12 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp cached(scope, selector, filter) do
     case cached_evidence(scope, selector) do
-      {:verified, _block} = verified ->
-        {:settled, verified}
+      {:verified, block, source} ->
+        {:settled, {:verified, block}, source}
 
-      {:header, header} ->
+      {:header, header, source} ->
         if LogEvidence.names?(selector, header) and LogProof.bloom(header, filter) == :ruled_out,
-          do: {:settled, {:ruled_out, header}},
+          do: {:settled, {:ruled_out, header}, source},
           else: :missing
 
       nil ->
@@ -223,6 +230,9 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp put_result(plan, selector, evidence),
     do: %{plan | results: Map.put(plan.results, selector, evidence)}
+
+  defp settle(plan, selector, evidence, source),
+    do: %{put_result(plan, selector, evidence) | sources: Map.put(plan.sources, selector, source)}
 
   # A block another request is already fetching is joined; otherwise a new fetch claims it.
   defp fetch(plan, scope, selector, candidates) do
@@ -248,7 +258,7 @@ defmodule Lasso.RPC.LogEvidence do
     plan = %{plan | fetchers: Map.put(plan.fetchers, selector, pid)}
 
     case cached(scope, selector, plan.filter) do
-      {:settled, evidence} -> put_result(plan, selector, evidence)
+      {:settled, evidence, source} -> settle(plan, selector, evidence, source)
       :missing -> plan
     end
   end
@@ -311,7 +321,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     case route(channel, rest, now_us() + timeout_ms * 1_000) do
       %Channel{} = route ->
-        send_route(subscriber, route)
+        send_route(subscriber, selector, route)
 
         fetch
         |> Map.merge(%{
@@ -341,7 +351,7 @@ defmodule Lasso.RPC.LogEvidence do
         end
 
       {:join, subscriber} ->
-        send_route(subscriber, fetch.route)
+        send_route(subscriber, fetch.selector, fetch.route)
         fetch = %{fetch | subscribers: [subscriber | fetch.subscribers]}
 
         case fetch.header do
@@ -363,7 +373,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
-      put_header(fetch.scope, fetch.selector, header)
+      put_header(fetch.scope, fetch.selector, header, fetch.route.instance_id)
       deliver(fetch.subscribers, fetch.selector, {:header, header})
       fetch = maybe_receipts(%{fetch | header: {header, json}}, fetch.subscribers, header)
 
@@ -391,7 +401,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp block(fetch, json, receipts) do
     evidence = LogProof.verify_block(json, receipts)
-    put_block(fetch.chain_id, evidence)
+    put_block(fetch.chain_id, evidence, fetch.route.instance_id)
     {:done, fetch, evidence}
   end
 
@@ -447,8 +457,8 @@ defmodule Lasso.RPC.LogEvidence do
   defp deliver(subscribers, selector, evidence),
     do: for({alias, _filter} <- subscribers, do: send(alias, {alias, selector, evidence}))
 
-  defp send_route({alias, _filter}, %Channel{instance_id: instance_id, transport: transport}),
-    do: send(alias, {alias, :route, {instance_id, transport}})
+  defp send_route({alias, _filter}, selector, %Channel{} = route),
+    do: send(alias, {alias, selector, {:route, {route.instance_id, route.transport}}})
 
   defp read_result({:evidence, value}), do: value
   defp read_result(_crash), do: {:error, :evidence_failed}
@@ -533,7 +543,9 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp take(plan, {_alias, :call}), do: %{plan | calls: plan.calls + 1}
-  defp take(plan, {_alias, :route, route}), do: %{plan | route: route}
+
+  defp take(plan, {_alias, selector, {:route, {instance_id, _transport} = route}}),
+    do: %{plan | route: route, sources: Map.put(plan.sources, selector, instance_id)}
 
   # A header settles its block only when it is the requested block and its bloom rules this
   # request's filter out. A failure never replaces evidence that already arrived.
@@ -563,12 +575,23 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp basis(%{route: nil, fetchers: fetchers}, _channel) when map_size(fetchers) == 0,
-    do: :cache
+  # Whose headers the verdict rests on: the answering upstream's own for any block makes the
+  # whole verdict same-source.
+  defp basis(%{sources: sources}, %Channel{instance_id: answering}) do
+    cond do
+      map_size(sources) == 0 -> :none
+      answering in Map.values(sources) -> :same_source
+      true -> :independent
+    end
+  end
 
-  defp basis(%{route: nil}, _channel), do: :none
-  defp basis(%{route: {id, _transport}}, %Channel{instance_id: id}), do: :same_source
-  defp basis(_plan, _channel), do: :independent
+  # The blocks whose verified evidence the verdict was judged against, by hash.
+  defp blocks(%{selectors: selectors, results: results}) do
+    for selector <- selectors,
+        {kind, %{hash: hash}} <- [Map.get(results, selector)],
+        kind in [:verified, :ruled_out],
+        do: hash
+  end
 
   # The first usable route of another upstream instance among the request's next candidates,
   # else the attempt's own route.
@@ -625,8 +648,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp cached_hash(chain_id, hash) do
     case {lookup({chain_id, :block, hash}), lookup({chain_id, :header, hash})} do
-      {{:ok, block}, _header} -> {:verified, block}
-      {:none, {:ok, header}} -> {:header, header}
+      {{:ok, {source, block}}, _header} -> {:verified, block, source}
+      {:none, {:ok, {source, header}}} -> {:header, header, source}
       {:none, :none} -> nil
     end
   end
@@ -640,8 +663,8 @@ defmodule Lasso.RPC.LogEvidence do
     ArgumentError -> :none
   end
 
-  defp put_header({chain_id, _profile} = scope, selector, %{hash: hash} = header) do
-    put({chain_id, :header, hash}, header)
+  defp put_header({chain_id, _profile} = scope, selector, %{hash: hash} = header, source) do
+    put({chain_id, :header, hash}, {source, header})
 
     case selector do
       {:number, number} -> put({scope, :number, number}, hash)
@@ -649,10 +672,10 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp put_block(chain_id, {:verified, %{hash: hash} = block}),
-    do: put({chain_id, :block, hash}, block)
+  defp put_block(chain_id, {:verified, %{hash: hash} = block}, source),
+    do: put({chain_id, :block, hash}, {source, block})
 
-  defp put_block(_chain_id, _evidence), do: :ok
+  defp put_block(_chain_id, _evidence, _source), do: :ok
 
   defp put(key, value) do
     bytes = :erlang.external_size(value)
