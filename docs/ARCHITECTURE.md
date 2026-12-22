@@ -958,9 +958,10 @@ every provider that is not rate-limited, and it still serves when no other route
 A WebSocket reconnects on the same backoff whether or not its circuit is open:
 none for the first reconnect after a drop, then `reconnect_interval` times the
 reconnects already tried, at most 10 seconds, with each wait drawn between half
-that delay and the full delay (`LassoCore.Reconnect`). At the cap a socket whose
-upstream stays down tries about 8 times a minute, and it resubscribes at most
-about 10 seconds after the upstream recovers. The cap applies to any
+that delay and the full delay (`LassoCore.Reconnect`). An attempt that comes due
+while the circuit is open is skipped and the next one scheduled. At the cap a
+socket whose upstream stays down waits 5 to 10 seconds between attempts, so it
+resubscribes at most about 10 seconds after the upstream recovers. The cap applies to any
 `reconnect_interval`, so an interval above 10 seconds waits at most 10. The draw
 spreads sockets that lost the same upstream across half the delay. A rate-limited
 reconnect waits at least 30 seconds.
