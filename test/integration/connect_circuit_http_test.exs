@@ -125,8 +125,9 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     assert CircuitBreaker.get_state(breaker).state == :open
     refute_receive :connect_a, 0
 
-    # Forced requests exercise the same leased probation used by head polls.
-    for expected <- [2_000, 4_000, 4_000] do
+    # Forced requests exercise the same leased probation used by head polls. Every failed
+    # probation reopens for the same one-second cooldown.
+    for expected <- [1_000, 1_000, 1_000] do
       Eventually.assert_eventually(
         fn -> CircuitBreaker.get_state(breaker).state == :half_open end,
         timeout: 5_000

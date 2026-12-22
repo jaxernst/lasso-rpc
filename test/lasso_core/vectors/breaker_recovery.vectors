@@ -1,0 +1,38 @@
+%% LassoCore.Breaker recovery rules: each term after the first is {Function, Args, Result}, where
+%% Result is {ok, Value} or {raise, Class, Reason}. Every counted failure waits one flat cooldown,
+%% the same for each opening; a rate limit waits its retry hint in full. A shared breaker counts a
+%% timeout only when it ends a half-open trial, never an authentication refusal or a rate limit.
+%% Two successes close a probing breaker unless a failed connect or a rate limit opened it.
+{module,'Elixir.LassoCore.Breaker'}.
+{cooldown,[server_error,none,1000],{ok,1000}}.
+{cooldown,[network_error,none,1000],{ok,1000}}.
+{cooldown,[connect_failure,none,1000],{ok,1000}}.
+{cooldown,[timeout,none,1000],{ok,1000}}.
+{cooldown,[auth_error,none,1000],{ok,1000}}.
+{cooldown,[server_error,none,30000],{ok,30000}}.
+{cooldown,[server_error,{some,90000},1000],{ok,1000}}.
+{cooldown,[rate_limit,{some,90000},1000],{ok,90000}}.
+{cooldown,[rate_limit,{some,250},1000],{ok,250}}.
+{cooldown,[rate_limit,none,1000],{ok,1000}}.
+{'counts?',[shared,half_open,timeout,false],{ok,true}}.
+{'counts?',[shared,closed,timeout,true],{ok,false}}.
+{'counts?',[shared,open,timeout,true],{ok,false}}.
+{'counts?',[shared,closed,server_error,false],{ok,true}}.
+{'counts?',[shared,half_open,server_error,false],{ok,true}}.
+{'counts?',[shared,closed,network_error,false],{ok,true}}.
+{'counts?',[shared,closed,connect_failure,true],{ok,true}}.
+{'counts?',[shared,closed,auth_error,true],{ok,false}}.
+{'counts?',[shared,half_open,auth_error,true],{ok,false}}.
+{'counts?',[shared,closed,rate_limit,false],{ok,false}}.
+{'counts?',[shared,half_open,rate_limit,false],{ok,false}}.
+{'counts?',[dedicated,closed,timeout,true],{ok,true}}.
+{'counts?',[dedicated,half_open,rate_limit,false],{ok,false}}.
+{failure,[half_open,0,5],{ok,{reopen,1}}}.
+{failure,[half_open,4,5],{ok,{reopen,5}}}.
+{success_threshold,[server_error,2],{ok,2}}.
+{success_threshold,[timeout,2],{ok,2}}.
+{success_threshold,[connect_failure,2],{ok,1}}.
+{success,[open,0,2],{ok,probe}}.
+{success,[half_open,0,2],{ok,{count,1}}}.
+{success,[half_open,1,2],{ok,close}}.
+{jitter_bound,[1000],{ok,50}}.

@@ -79,7 +79,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
   alias Lasso.Core.Streaming.{Ingress, InstanceEventBus, InstanceSubscriptionManager}
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
   alias Lasso.Core.Transport.UpstreamResponse
   alias Lasso.Core.Transport.UpstreamResponse.Validated
@@ -1101,10 +1100,9 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_connected, connection, connection_generation},
         %{connection: connection, connection_id: connection_generation} = state
       ) do
-    # NOTE: We intentionally do NOT call signal_recovery here.
-    # Recovery is signaled only after the connection proves stable (see {:connection_stable}).
-    # This allows circuit breaker failures to accumulate when providers accept connections
-    # but immediately drop them (e.g., dRPC connection limits).
+    # Reconnect backoff resets only once the connection proves stable (see
+    # {:connection_stable}), so a provider that accepts connections and drops them at once
+    # keeps backing off.
 
     connection_id = connection_generation
 
@@ -1524,7 +1522,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
         {:ws_disconnected, provider_id, jerr_with_penalty}
       end)
 
-      state = schedule_reconnect_with_circuit_check(state)
+      state = schedule_reconnect(state)
       write_ws_status(state, :disconnected)
       {:noreply, release_connection_lease(state)}
     rescue
@@ -1770,7 +1768,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
       {:ws_disconnected, provider_id, jerr_with_penalty}
     end)
 
-    state = schedule_reconnect_with_circuit_check(state)
+    state = schedule_reconnect(state)
     write_ws_status(state, :disconnected)
     {:noreply, release_connection_lease(state)}
   end
@@ -2006,43 +2004,6 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     end
   end
 
-  defp schedule_reconnect_with_circuit_check(state) do
-    case Snapshot.lookup(circuit(state)) do
-      {:ok, %Snapshot{state: :open}} ->
-        # Circuit is open - use longer delay before next reconnect attempt
-        Logger.debug("Circuit breaker open for #{state.endpoint.id}, delaying reconnect")
-
-        delay = 10_000 + :rand.uniform(5_000)
-
-        # Emit telemetry
-        :telemetry.execute(
-          [:lasso, :websocket, :reconnect_scheduled],
-          %{delay_ms: delay, jitter_ms: 0},
-          %{
-            provider_id: state.endpoint.id,
-            attempt: state.reconnect_attempts + 1,
-            max_attempts: state.endpoint.max_reconnect_attempts,
-            circuit_state: :open
-          }
-        )
-
-        ref = Process.send_after(self(), {:reconnect}, delay)
-
-        new_state = %{
-          state
-          | reconnect_attempts: state.reconnect_attempts + 1,
-            reconnect_ref: ref
-        }
-
-        write_ws_status(new_state, :reconnecting)
-        new_state
-
-      _ ->
-        # Circuit closed or half-open - use normal reconnect logic
-        schedule_reconnect(state)
-    end
-  end
-
   defp schedule_reconnect_rate_limited(state, delay) do
     state = cancel_pending_reconnect(state)
 
@@ -2079,7 +2040,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
     do: schedule_reconnect_rate_limited(state, @default_rate_limit_delay_ms)
 
   defp schedule_close_recovery(state, :reconnect),
-    do: schedule_reconnect_with_circuit_check(state)
+    do: schedule_reconnect(state)
 
   defp close_recovery(1013, _reason), do: :rate_limited
 

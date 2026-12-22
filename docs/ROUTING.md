@@ -400,7 +400,7 @@ Circuit breakers track provider health per transport (HTTP/WS independently):
 
 - **Closed**: Healthy. Provider is tried normally.
 - **Half-open**: Recovering. Provider is deprioritized but periodically probed for recovery.
-- **Open**: Failing. Provider is excluded from selection entirely until timeout expires.
+- **Open**: Failing. Provider is excluded from selection until its cooldown expires (one second by default); then one request at a time may try it.
 
 Circuit breakers trip based on consecutive failures and success rate thresholds. See [OBSERVABILITY.md](OBSERVABILITY.md#circuit-breaker-metrics) for metrics and configuration.
 
