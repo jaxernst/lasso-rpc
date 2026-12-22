@@ -697,14 +697,20 @@ host reads) are not checked. Setting `:lasso, :log_evidence` to `false` turns th
 it is read per request, so it takes effect on a running node.
 
 When the request sends its first logs attempt, each covered block missing from the cache gets
-one fetch process, claimed per chain, profile and block in ETS, which every request wanting that block
-joins while it runs. A claim whose process died is taken over by the next request that finds
-it. The fetch picks the first of the request's next three candidates from another upstream
-instance, or the attempt's own route when none remains, skipping a route with a declared
-request budget or one that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
-`eth_getBlockReceipts`. It reads the header first, as a system request pinned to that route,
-outside the request's send budget, with the `:log_evidence` observation activity, which reports
-to the route's breaker as neutral and asks for no probe. A verified header counts only for the block the request
+one fetch process, claimed per chain, profile and block in ETS. A request wanting that block
+joins the fetch while it is younger than 500 ms; an older fetch is left to fill the cache and
+the request reports `evidence_late` without waiting on it. A claim whose process died is taken
+over by the next request that finds it. The fetch orders the request's next three candidates
+and the attempt's own route, one route per upstream instance: other instances first, and last
+any route whose most recent evidence read for the profile took longer than 500 ms. It skips a
+route with a declared request budget or one that refuses `eth_getBlockByNumber`,
+`eth_getBlockByHash` or `eth_getBlockReceipts`. It reads from the first route, and from the
+second only when the first lacks the block, fails, or returns evidence that does not verify:
+at most two sources a block. A request does not wait on a route marked slow; that fetch still
+runs for the cache, and a successful read within 500 ms clears the mark. The mark is one ETS
+entry per profile and route. The fetch reads the header first, as a system request pinned to
+its route, outside the request's send budget, with the `:log_evidence` observation activity,
+which reports to the route's breaker as neutral and asks for no probe. A verified header counts only for the block the request
 names, by hash or number, and only then is its bloom read. Receipts are read as soon as the
 header shows that any waiting filter's bloom admits the block, or when an answer has rows
 while the header is still out. A node runs at most 32 fetches. Verified headers and blocks
@@ -718,7 +724,12 @@ An accepted answer waits for missing evidence at most 500 ms per request, and ne
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
 for its block, and refutes rows that name that block's hash, without receipts. Otherwise
 `LogProof.compare` judges the whole answer against every requested block. Rows naming another
-hash at a requested height are a possible fork and leave the answer unverified. Late, failed
+hash at a requested height are a possible fork and leave the answer unverified, unless the
+height sits 64 or more blocks below the chain's consensus height and a second source, neither
+the answering upstream nor the first source, returns a header there with the evidence's hash
+within the same wait. Two such sources agreeing is a contradiction; a second source naming yet
+another block leaves the answer unverified (`sources_disagree`), and one source alone never
+convicts. Late, failed
 or unreadable evidence, a crash, or a full node leaves the answer's bytes unchanged and
 unverified. A contradiction (an omitted, altered, extra or reordered row) releases the answer
 and fails over like a typed head-policy rejection, within the request's pins, deadline and

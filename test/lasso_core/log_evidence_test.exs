@@ -202,6 +202,25 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "fork/4 names only a settled block whose evidence rows dispute", ctx do
+    selector = {:number, ctx.number}
+    forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+    evidence = %{selector => {:verified, ctx.block}}
+    hash = ctx.block.hash
+    settled = {:some, ctx.number + LogEvidence.settle_depth()}
+
+    assert {:ok, ^selector, ^hash} = LogEvidence.fork([selector], evidence, forked, settled)
+    assert :none = LogEvidence.fork([selector], evidence, forked, {:some, ctx.number + 1})
+    assert :none = LogEvidence.fork([selector], evidence, forked, :none)
+    assert :none = LogEvidence.fork([selector], evidence, ctx.logs, settled)
+    assert :none = LogEvidence.fork([selector], %{}, forked, settled)
+
+    by_hash = {:hash, hash}
+
+    assert :none =
+             LogEvidence.fork([by_hash], %{by_hash => {:verified, ctx.block}}, forked, settled)
+  end
+
   test "settled?/2 waits for every requested block", ctx do
     first = {:number, ctx.number}
     second = {:number, ctx.number + 1}

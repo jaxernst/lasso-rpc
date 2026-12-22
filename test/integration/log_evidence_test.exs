@@ -207,7 +207,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
   end
 
-  test "slow evidence leaves the answer intact within the wait bound", %{chain: chain} do
+  test "slow evidence leaves the answer intact, and a later read never waits on that fetch", %{
+    chain: chain
+  } do
     add_upstreams(chain, [
       {"a", bad(:omitted), block()},
       {"b", expected(), {:slow, 1_500, block()}}
@@ -219,37 +221,105 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:unverified, :evidence_late}, [:independent, :none])
     assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
 
+    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, %{"address" => @wanted}) end)
+    assert %{"result" => result} = response
+    assert result == bad(:omitted)
+    assert_verdict({:unverified, :evidence_late}, [:independent, :none])
+    assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
+
     assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getLogs"} => 2,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
+  test "a route that missed the wait bound is passed over for the next block", %{chain: chain} do
+    [_first, small] = pair()
+    blocks = Map.put(pair_blocks(), block()["header"]["number"], block())
+    logs = {:by_block, Map.new(blocks, fn {number, block} -> {number, block["logs"]} end)}
+
+    add_upstreams(
+      chain,
+      [{"a", logs, {:blocks, blocks}}, {"b", logs, {:slow, 800, {:blocks, blocks}}}],
+      pair_head()
+    )
+
+    read = fn block ->
+      filter = %{"fromBlock" => block["header"]["number"], "toBlock" => block["header"]["number"]}
+      :timer.tc(fn -> get_logs(chain, filter, nil, false) end)
+    end
+
+    read.(block())
+    assert_verdict({:unverified, :evidence_late}, [:independent, :none])
+    Process.sleep(600)
+    calls()
+
+    {elapsed_us, %{"result" => result}} = read.(small)
+    assert result == small["logs"]
+    assert_verdict(:matched, :same_source)
+    assert elapsed_us < Lasso.RPC.LogEvidence.wait_ms() * 1_000
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "evidence the first source cannot give is read from a second", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", {:slow, 100, bad(:omitted)}, block()},
+      {"b", expected(), :error}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :missing}, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   for {label, evidence} <- [{"erroring", :error}, {"garbage", :garbage}] do
-    test "#{label} evidence leaves the answer intact", %{chain: chain} do
+    test "#{label} evidence from both sources leaves the answer intact", %{chain: chain} do
       add_upstreams(chain, [
-        {"a", {:slow, 100, bad(:omitted)}, block()},
+        {"a", {:slow, 100, bad(:omitted)}, unquote(evidence)},
         {"b", expected(), unquote(evidence)}
       ])
 
       {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, %{"address" => @wanted}) end)
       assert %{"result" => result} = response
       assert result == bad(:omitted)
-      assert_verdict({:unverified, evidence_reason(unquote(evidence))}, :independent)
+      assert_verdict({:unverified, evidence_reason(unquote(evidence))}, :same_source)
       assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
-      assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"a", "eth_getBlockByNumber"} => 1
+             }
     end
   end
 
   test "failing evidence reads never open the evidence route's breaker", %{chain: chain} do
-    add_upstreams(chain, [{"a", [], block()}, {"b", [], :server_error}])
+    add_upstreams(chain, [{"a", [], :server_error}, {"b", [], :server_error}])
 
     for _read <- 1..8 do
       assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     end
 
-    assert calls() == %{{"a", "eth_getLogs"} => 8, {"b", "eth_getBlockByNumber"} => 8}
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 8,
+             {"b", "eth_getBlockByNumber"} => 8,
+             {"a", "eth_getBlockByNumber"} => 8
+           }
   end
 
   test "every provider omitting a log is an explicit error", %{chain: chain} do
@@ -304,21 +374,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   test "evidence for another block is never used against the answer", %{chain: chain} do
     add_upstreams(chain, [
-      {"a", {:slow, 100, bad(:omitted)}, block()},
+      {"a", {:slow, 100, bad(:omitted)}, other_block()},
       {"b", expected(), other_block()}
     ])
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == bad(:omitted)
-    assert_verdict({:unverified, :evidence_mismatch}, :independent)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+    assert_verdict({:unverified, :evidence_mismatch}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
+           }
   end
 
-  test "an answer from another block at the height is a possible fork, not a contradiction", %{
+  test "one source alone never convicts an answer from another block at the height", %{
     chain: chain
   } do
     forked = Enum.map(expected(), &Map.put(&1, "blockHash", @fork))
     add_upstreams(chain, [{"a", forked, block()}, {"b", expected(), block()}])
+    await_head(chain)
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == forked
@@ -328,6 +404,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "an answer from another block at a settled height is refused when two sources agree", %{
+    chain: chain
+  } do
+    forked = Enum.map(expected(), &Map.put(&1, "blockHash", @fork))
+
+    add_upstreams(chain, [
+      {"a", forked, block()},
+      {"b", expected(), block()},
+      {"c", expected(), block()}
+    ])
+
+    await_head(chain)
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :different_block}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1
            }
   end
 
@@ -578,7 +681,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     dead = spawn(fn -> :ok end)
     ref = Process.monitor(dead)
     assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
-    :ets.insert(:lasso_log_evidence, {{{chain, "public"}, :claim, {:number, number()}}, dead})
+    :ets.insert(:lasso_log_evidence, {{{chain, "public"}, :claim, {:number, number()}}, dead, 0})
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
@@ -650,12 +753,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
   } do
     add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
 
-    response = get_logs(chain, %{"address" => @wanted}, "/rpc/priority/#{chain}?include_meta=body")
+    path = "/rpc/priority/#{chain}?include_meta=body"
+    response = get_logs(chain, %{"address" => @wanted}, path)
+
     assert %{"completeness" => "verified", "evidence_basis" => "independent"} =
              response["lasso_meta"]["log_check"]
 
     filter = %{"address" => @wanted, "fromBlock" => hex(number() - 4), "toBlock" => hex(number())}
-    response = get_logs(chain, filter, "/rpc/priority/#{chain}?include_meta=body", false)
+    response = get_logs(chain, filter, path, false)
     check = response["lasso_meta"]["log_check"]
     assert %{"completeness" => "unverified", "log_contents" => "unverified"} = check
     refute Map.has_key?(check, "evidence_basis")

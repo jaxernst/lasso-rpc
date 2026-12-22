@@ -11,10 +11,11 @@ defmodule LassoCore.LogEvidence do
   the block with its own hash, so evidence counts only when its hash or number is the one the
   request names. The answer is then compared with every requested block at once. Rows naming
   another hash at a requested height are a possible honest fork and leave the answer
-  unverified. Logs missing from a numbered block the answer returned no rows for convict it only
-  once that block sits `settle_depth/0` blocks below the known head, since nearer the head the
-  answering upstream may hold another block at that height. Only a contradiction rejects the
-  answer.
+  unverified; `fork/4` names the settled block whose evidence such rows dispute, so a second
+  source can decide it. Logs missing from a numbered block the answer returned no rows for
+  convict it only once that block sits `settle_depth/0` blocks below the known head, since
+  nearer the head the answering upstream may hold another block at that height. Only a
+  contradiction rejects the answer.
   """
 
   alias LassoCore.LogProof
@@ -53,7 +54,8 @@ defmodule LassoCore.LogEvidence do
   def coverage([criteria]) when is_map(criteria) do
     case LogProof.span(criteria) do
       {:ok, {:hash, hash}} -> {:covered, [{:hash, hash}], criteria}
-      {:ok, {:range, from, to}} when to - from < @max_span -> {:covered, numbers(from, to, []), criteria}
+      {:ok, {:range, from, to}} when to - from < @max_span ->
+        {:covered, numbers(from, to, []), criteria}
       {:ok, {:range, _from, _to}} -> {:uncovered, :span_too_wide}
       {:unverified, reason} -> {:uncovered, reason}
     end
@@ -99,6 +101,47 @@ defmodule LassoCore.LogEvidence do
 
   def facts(%{basis: basis, blocks: blocks}),
     do: %{completeness: :unverified, log_contents: :unverified, basis: basis, blocks: blocks}
+
+  @doc """
+  The first numbered block at a settled height whose evidence the answer's rows dispute, with
+  the evidence's hash: a row there names another block. Only such a block can convict an answer
+  for naming another hash, and only once a second source reports the evidence's block.
+  """
+  @spec fork([selector()], %{optional(selector()) => evidence()}, term(), term()) ::
+          {:ok, selector(), <<_::256>>} | :none
+  def fork(selectors, evidence, rows, head) when is_list(rows) do
+    case :lists.filter(fn selector -> forked?(selector, evidence, rows, head) end, selectors) do
+      [selector | _rest] -> {:ok, selector, evidence_hash(Map.get(evidence, selector))}
+      [] -> :none
+    end
+  end
+
+  def fork(_selectors, _evidence, _rows, _head), do: :none
+
+  defp forked?({:number, number} = selector, evidence, rows, head) do
+    case evidence_hash(Map.get(evidence, selector)) do
+      nil ->
+        false
+
+      hash ->
+        settled_height?(number, head) and
+          :lists.any(
+            fn row ->
+              row_number(row) == {:ok, number} and other_hash?(row_hash(row), hash)
+            end,
+            rows
+          )
+    end
+  end
+
+  defp forked?({:hash, _hash}, _evidence, _rows, _head), do: false
+
+  defp other_hash?({:ok, named}, hash), do: named != hash
+  defp other_hash?(:error, _hash), do: false
+
+  defp evidence_hash({:verified, %{hash: hash}}), do: hash
+  defp evidence_hash({:ruled_out, %{hash: hash}}), do: hash
+  defp evidence_hash(_evidence), do: nil
 
   defp blocks([], _evidence, acc), do: {:ok, :lists.reverse(acc, [])}
 
@@ -151,6 +194,15 @@ defmodule LassoCore.LogEvidence do
 
   defp row_number(%{"blockNumber" => number}), do: quantity(number)
   defp row_number(_row), do: :error
+
+  defp row_hash(%{"blockHash" => <<"0x", hex::binary-size(64)>>}) do
+    case Base.decode16(hex, case: :mixed) do
+      {:ok, hash} -> {:ok, hash}
+      :error -> :error
+    end
+  end
+
+  defp row_hash(_row), do: :error
 
   defp quantity(<<"0x", hex::binary>>) when byte_size(hex) >= 1 and byte_size(hex) <= 64 do
     padded = if odd?(byte_size(hex)), do: "0" <> hex, else: hex

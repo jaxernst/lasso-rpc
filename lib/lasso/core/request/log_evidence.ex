@@ -6,20 +6,27 @@ defmodule Lasso.RPC.LogEvidence do
 
   When the request sends its first logs attempt, each covered block missing from the cache gets
   one fetch, shared by every request that wants the block while it runs. The fetch reads the
-  header first, as a system read pinned to one route of the request's own candidates: the first
-  from another upstream instance, or the attempt's own route when no other remains. A route with
-  a declared request budget, or one that refuses a method the evidence needs, is never used.
-  Receipts are read only when a waiting filter's bloom admits the block, or when an answer has
-  rows while the header is still out. Fetches run outside the request's send budget, each read
-  with its method's ordinary timeout. Verified headers and blocks are cached per chain by hash,
-  within `cache_bytes/0` for the node, so later reads of the block take no further call. A fetch,
-  and the hint from a block number to its hash, belong to the request's profile: one profile's
-  providers never decide which block another profile's request is checked against.
+  header first, as a system read pinned to a route of the request's own candidates: another
+  upstream instance before the attempt's own route, and a route whose last evidence read for the
+  profile missed `wait_ms/0` after the rest. When that source lacks the block, fails or returns
+  evidence that does not verify, the fetch reads once more from the next route: at most two
+  sources a block. A request does not wait on a route marked slow, nor join a fetch older than
+  `wait_ms/0`; the fetch still fills the cache, and a later read within the bound clears the
+  mark. A route with a declared request budget, or one that refuses a method the evidence needs,
+  is never used. Receipts are read only when a waiting filter's bloom admits the block, or when
+  an answer has rows while the header is still out. Fetches run outside the request's send
+  budget, each read with its method's ordinary timeout. Verified headers and blocks are cached
+  per chain by hash, within `cache_bytes/0` for the node, so later reads of the block take no
+  further call. A fetch, and the hint from a block number to its hash, belong to the request's
+  profile: one profile's providers never decide which block another profile's request is
+  checked against.
 
   An accepted answer waits for missing evidence at most `wait_ms/0` in all per request, and
   never past the request deadline less `delivery_reserve_us/0`. Late, failed or unreadable
   evidence, a crash, or the node's fetch limit leaves the answer as it is, unverified, with a
-  reason. Its bytes are never changed. Only a contradiction rejects the answer, which then
+  reason. Its bytes are never changed. Rows naming another block at a settled height convict
+  only when a second source, neither the answering upstream nor the first, reports the
+  evidence's block within the same wait. Only a contradiction rejects the answer, which then
   fails over like a typed head-policy rejection.
   """
 
@@ -96,7 +103,7 @@ defmodule Lasso.RPC.LogEvidence do
       ) do
     case enabled?() && LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
-        begin({ctx.chain_id, channel.profile}, selectors, filter, channel, walk.rest)
+        begin({ctx.chain_id, channel.profile}, selectors, filter, {channel, walk.rest})
 
       {:uncovered, _reason} = uncovered ->
         uncovered
@@ -131,10 +138,11 @@ defmodule Lasso.RPC.LogEvidence do
         {:ok, rows} ->
           plan = drain(plan)
           if rows != [], do: request_receipts(plan)
-          plan = await(plan, wait_until(plan, ctx, started_us))
+          until_us = wait_until(plan, ctx, started_us)
+          plan = await(plan, until_us)
           head = head(ctx.chain_id)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows, head)
-          {verdict, drain(plan)}
+          confirm(verdict, drain(plan), rows, head, walk.channel, until_us)
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, plan}
@@ -177,16 +185,19 @@ defmodule Lasso.RPC.LogEvidence do
     )
   end
 
-  defp begin(scope, selectors, filter, channel, rest) do
+  defp begin(scope, selectors, filter, candidates) do
     plan = %{
+      scope: scope,
+      candidates: candidates,
       selectors: selectors,
       filter: filter,
       results: %{},
       headers: %{},
       fetchers: %{},
       alias: :erlang.alias(),
-      route: nil,
       sources: %{},
+      tried: %{},
+      slow: %{},
       calls: 0,
       waited_us: 0
     }
@@ -194,7 +205,7 @@ defmodule Lasso.RPC.LogEvidence do
     Enum.reduce(selectors, plan, fn selector, plan ->
       case cached(scope, selector, filter) do
         {:settled, evidence, source} -> settle(plan, selector, evidence, source)
-        :missing -> fetch(plan, scope, selector, {channel, rest})
+        :missing -> fetch(plan, selector)
       end
     end)
   end
@@ -220,14 +231,21 @@ defmodule Lasso.RPC.LogEvidence do
   defp settle(plan, selector, evidence, source),
     do: %{put_result(plan, selector, evidence) | sources: Map.put(plan.sources, selector, source)}
 
-  # A block another request is already fetching is joined; otherwise a new fetch claims it.
-  defp fetch(plan, scope, selector, candidates) do
+  # A block another request is already fetching is joined while the fetch is younger than the
+  # wait bound; an older one is left to fill the cache without this request waiting on it.
+  # Otherwise a new fetch claims the block.
+  defp fetch(plan, selector) do
+    %{scope: scope, candidates: candidates} = plan
     subscriber = {plan.alias, plan.filter}
 
     case owner(scope, selector) do
-      pid when is_pid(pid) ->
-        send(pid, {:join, subscriber})
-        joined(plan, scope, selector, pid)
+      {pid, started_us} ->
+        if late?(started_us) do
+          put_result(plan, selector, {:unverified, :evidence_late})
+        else
+          send(pid, {:join, subscriber})
+          joined(plan, scope, selector, pid)
+        end
 
       nil ->
         if claim_fetch() do
@@ -238,6 +256,8 @@ defmodule Lasso.RPC.LogEvidence do
         end
     end
   end
+
+  defp late?(started_us), do: now_us() - started_us > @wait_ms * 1_000
 
   # A fetch that finished between the claim lookup and the join has already cached its block.
   defp joined(plan, scope, selector, pid) do
@@ -253,11 +273,11 @@ defmodule Lasso.RPC.LogEvidence do
     key = {scope, :claim, selector}
 
     case :ets.lookup(@table, key) do
-      [{^key, pid}] ->
+      [{^key, pid, started_us} = claim] ->
         if Process.alive?(pid) do
-          pid
+          {pid, started_us}
         else
-          :ets.delete_object(@table, {key, pid})
+          :ets.delete_object(@table, claim)
           nil
         end
 
@@ -278,18 +298,20 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp claimed(scope, selector, subscriber, candidates, tries) do
-    key = {scope, :claim, selector}
+    claim = {{scope, :claim, selector}, self(), now_us()}
 
-    if :ets.insert_new(@table, {key, self()}) do
+    if :ets.insert_new(@table, claim) do
       try do
         run(scope, selector, subscriber, candidates)
       after
-        :ets.delete_object(@table, {key, self()})
+        :ets.delete_object(@table, claim)
       end
     else
       case owner(scope, selector) do
-        pid when is_pid(pid) ->
-          send(pid, {:join, subscriber})
+        {pid, started_us} ->
+          if late?(started_us),
+            do: deliver([subscriber], selector, {:unverified, :evidence_late}),
+            else: send(pid, {:join, subscriber})
 
         nil when tries > 1 ->
           claimed(scope, selector, subscriber, candidates, tries - 1)
@@ -300,59 +322,77 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
+  # The fetch reads from the first of its routes, and from the second only when the first lacks
+  # the block, fails or returns evidence that does not verify: at most two sources a block.
   defp run(scope, selector, subscriber, {channel, rest}) do
     timeout_ms = max(timeout_ms("eth_getBlockByNumber"), timeout_ms("eth_getBlockReceipts"))
-    until_us = now_us() + (2 * timeout_ms + 1_000) * 1_000
-    fetch = %{selector: selector, subscribers: [subscriber], header: nil}
+    fetch = %{scope: scope, selector: selector, subscribers: [subscriber], header: nil}
 
-    case route(channel, rest, now_us() + timeout_ms * 1_000) do
-      %Channel{} = route ->
-        send_route(subscriber, selector, route)
-
+    case routes(scope, channel, rest, now_us() + timeout_ms * 1_000) do
+      [route | spare] ->
         fetch
         |> Map.merge(%{
           chain_id: elem(scope, 0),
-          scope: scope,
-          route: route,
           timeout_ms: timeout_ms,
-          receipts: :idle,
-          reads: %{}
+          spare: Enum.take(spare, 1)
         })
-        |> start_read(:header)
-        |> collect(until_us)
+        |> use_route(route)
+        |> collect()
 
-      nil ->
+      [] ->
         finish(fetch, {:unverified, :no_evidence_route})
     end
   end
 
-  defp collect(fetch, until_us) do
+  defp use_route(fetch, route) do
+    fetch =
+      Map.merge(fetch, %{
+        route: route,
+        pace: pace(fetch.scope, route),
+        header: nil,
+        receipts: :idle,
+        reads: %{},
+        until_us: now_us() + (2 * fetch.timeout_ms + 1_000) * 1_000
+      })
+
+    for subscriber <- fetch.subscribers, do: send_route(subscriber, fetch)
+    start_read(fetch, :header)
+  end
+
+  defp collect(fetch) do
     receive do
       {:DOWN, ref, :process, _pid, reason} when is_map_key(fetch.reads, ref) ->
-        {kind, reads} = Map.pop(fetch.reads, ref)
+        {{kind, started_us}, reads} = Map.pop(fetch.reads, ref)
+        result = read_result(reason)
+        record_pace(fetch, started_us, result)
 
-        case read_done(%{fetch | reads: reads}, kind, read_result(reason)) do
-          {:continue, fetch} -> collect(fetch, until_us)
+        case read_done(%{fetch | reads: reads}, kind, result) do
+          {:continue, fetch} -> collect(fetch)
+          {:done, %{spare: [route]} = fetch, {:unverified, _reason}} ->
+            collect(use_route(%{fetch | spare: []}, route))
+
           {:done, fetch, evidence} -> finish(fetch, evidence)
         end
 
       {:join, subscriber} ->
-        send_route(subscriber, fetch.selector, fetch.route)
+        send_route(subscriber, fetch)
         fetch = %{fetch | subscribers: [subscriber | fetch.subscribers]}
 
         case fetch.header do
           {header, _json} ->
             deliver([subscriber], fetch.selector, {:header, header})
-            collect(maybe_receipts(fetch, [subscriber], header), until_us)
+            collect(maybe_receipts(fetch, [subscriber], header))
 
           nil ->
-            collect(fetch, until_us)
+            collect(fetch)
         end
 
       :receipts_now ->
-        collect(start_receipts(fetch), until_us)
+        collect(start_receipts(fetch))
     after
-      max(div(until_us - now_us(), 1_000), 0) -> finish(fetch, {:unverified, :evidence_late})
+      max(div(fetch.until_us - now_us(), 1_000), 0) ->
+        mark_slow(fetch.scope, fetch.route)
+        finish(fetch, {:unverified, :evidence_late})
     end
   end
 
@@ -413,7 +453,7 @@ defmodule Lasso.RPC.LogEvidence do
       end)
 
     for {alias, _filter} <- fetch.subscribers, do: send(alias, {alias, :call})
-    %{fetch | reads: Map.put(fetch.reads, ref, kind)}
+    %{fetch | reads: Map.put(fetch.reads, ref, {kind, now_us()})}
   end
 
   # The final evidence reaches every subscriber, including one whose join is still queued. A
@@ -443,8 +483,8 @@ defmodule Lasso.RPC.LogEvidence do
   defp deliver(subscribers, selector, evidence),
     do: for({alias, _filter} <- subscribers, do: send(alias, {alias, selector, evidence}))
 
-  defp send_route({alias, _filter}, selector, %Channel{} = route),
-    do: send(alias, {alias, selector, {:route, {route.instance_id, route.transport}}})
+  defp send_route({alias, _filter}, %{selector: selector, route: route, pace: pace}),
+    do: send(alias, {alias, selector, {:route, route.instance_id, pace}})
 
   defp read_result({:evidence, value}), do: value
   defp read_result(_crash), do: {:error, :evidence_failed}
@@ -505,7 +545,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp await(plan, until_us) do
-    if LogEvidence.settled?(plan.selectors, plan.results) do
+    if LogEvidence.settled?(plan.selectors, Map.merge(plan.slow, plan.results)) do
       plan
     else
       alias = plan.alias
@@ -530,8 +570,23 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp take(plan, {_alias, :call}), do: %{plan | calls: plan.calls + 1}
 
-  defp take(plan, {_alias, selector, {:route, {instance_id, _transport} = route}}),
-    do: %{plan | route: route, sources: Map.put(plan.sources, selector, instance_id)}
+  # A block is credited to the route that is reading it until evidence arrives. An answer does
+  # not wait on a route whose last evidence read missed the wait bound.
+  defp take(plan, {_alias, selector, {:route, instance_id, pace}}) do
+    tried = Map.update(plan.tried, selector, [instance_id], &[instance_id | &1])
+
+    slow =
+      case pace do
+        :slow -> Map.put(plan.slow, selector, true)
+        :ok -> Map.delete(plan.slow, selector)
+      end
+
+    plan = %{plan | tried: tried, slow: slow}
+
+    if Map.has_key?(plan.results, selector),
+      do: plan,
+      else: %{plan | sources: Map.put(plan.sources, selector, instance_id)}
+  end
 
   # A header settles its block only when it is the requested block and its bloom rules this
   # request's filter out. A failure never replaces evidence that already arrived.
@@ -552,6 +607,60 @@ defmodule Lasso.RPC.LogEvidence do
   defp wait_until(plan, ctx, started_us) do
     budget_us = max(@wait_ms * 1_000 - plan.waited_us, 0)
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
+  end
+
+  # Rows naming another block at a settled height convict the answer only when a second
+  # upstream, neither the answering one nor the first source, returns the header the evidence
+  # names there. A second source naming yet another block leaves the answer unverified, as
+  # does one source alone.
+  defp confirm({:unverified, :different_block} = verdict, plan, rows, head, channel, until_us) do
+    with {:ok, selector, hash} <- LogEvidence.fork(plan.selectors, plan.results, rows, head),
+         source = Map.get(plan.sources, selector),
+         true <- source not in [nil, channel.instance_id],
+         true <- length(Map.get(plan.tried, selector, [])) < 2 and until_us > now_us(),
+         %Channel{} = route <- second_route(plan, [source, channel.instance_id], until_us) do
+      plan = %{plan | calls: plan.calls + 1}
+
+      with {:ok, json} <- header_at(route, plan, selector, until_us),
+           {:verified, header} <- LogProof.verify_header(json),
+           true <- LogEvidence.names?(selector, header) do
+        if header.hash == hash,
+          do: {{:contradicted, :different_block}, plan},
+          else: {{:unverified, :sources_disagree}, plan}
+      else
+        _no_header -> {verdict, plan}
+      end
+    else
+      _no_second_source -> {verdict, plan}
+    end
+  end
+
+  defp confirm(verdict, plan, _rows, _head, _answering, _until_us), do: {verdict, plan}
+
+  defp second_route(%{scope: scope, candidates: {channel, rest}}, excluded, until_us) do
+    scope
+    |> routes(channel, rest, until_us)
+    |> Enum.find(&(&1.instance_id not in excluded and pace(scope, &1) == :ok))
+  end
+
+  # One header read within the answer's remaining wait. A read still out at the bound is left
+  # to finish on its own.
+  defp header_at(route, plan, selector, until_us) do
+    timeout_ms = max(div(until_us - now_us(), 1_000), 1)
+    chain_id = elem(plan.scope, 0)
+
+    {pid, ref} =
+      spawn_monitor(fn ->
+        exit({:evidence, read(route, chain_id, :header, selector, timeout_ms)})
+      end)
+
+    receive do
+      {:DOWN, ^ref, :process, ^pid, reason} -> read_result(reason)
+    after
+      timeout_ms ->
+        Process.demonitor(ref, [:flush])
+        {:error, :evidence_late}
+    end
   end
 
   defp head(chain_id) do
@@ -579,19 +688,52 @@ defmodule Lasso.RPC.LogEvidence do
         do: hash
   end
 
-  # The first usable route of another upstream instance among the request's next candidates,
-  # else the attempt's own route.
-  defp route(channel, rest, deadline_us) do
+  # The usable routes among the request's next candidates in the attempt's profile, one per
+  # upstream instance: other instances before the attempt's own route, and routes whose last
+  # evidence read missed the wait bound after the rest.
+  defp routes(scope, channel, rest, deadline_us) do
     others =
       rest
       |> peek(deadline_us, @lookahead, [])
-      |> Enum.filter(&(&1.instance_id != channel.instance_id and usable?(&1)))
+      |> Enum.filter(&(&1.instance_id != channel.instance_id and &1.profile == channel.profile))
 
-    case others do
-      [other | _] -> other
-      [] -> if usable?(channel), do: channel
+    (others ++ [channel])
+    |> Enum.filter(&usable?/1)
+    |> Enum.uniq_by(& &1.instance_id)
+    |> Enum.sort_by(&(pace(scope, &1) == :slow))
+  end
+
+  # Whether a route's last evidence read for the profile missed the wait bound. Any read that
+  # does marks it slow; a later successful read within the bound clears it.
+  defp pace(scope, %Channel{} = route) do
+    if :ets.member(@table, pace_key(scope, route)), do: :slow, else: :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp record_pace(fetch, started_us, result) do
+    cond do
+      late?(started_us) -> mark_slow(fetch.scope, fetch.route)
+      match?({:ok, _value}, result) -> forget(pace_key(fetch.scope, fetch.route))
+      true -> :ok
     end
   end
+
+  defp mark_slow(scope, route) do
+    :ets.insert(@table, {pace_key(scope, route), true})
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp forget(key) do
+    :ets.delete(@table, key)
+    :ok
+  rescue
+    ArgumentError -> :ok
+  end
+
+  defp pace_key(scope, %Channel{} = route), do: {scope, :slow, route.instance_id, route.transport}
 
   defp peek(_source, _deadline_us, 0, acc), do: Enum.reverse(acc)
 
