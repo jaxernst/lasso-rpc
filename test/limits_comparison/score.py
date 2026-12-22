@@ -471,14 +471,16 @@ def stale_report(agg, write):
     else:
         write("C declared no W10k limit in these runs")
     orders = next((e.get("orders", []) for e in agg["events"] if e.get("type") == "orders"), [])
-    # Every route serves age 950 and C excludes only W1k and E there, so C sends a 950 read to
-    # W10k only when W10k comes before D1, R, U_A and U_B.
-    reachable = [o["seed"] for o in orders if o["topology"] == "t_few"
-                 and all(o["order"].index("w10k") < o["order"].index(n)
-                         for n in ("d1", "r", "ua", "ub"))]
-    write("W10k is C's first route for age-950 reads, so C can meet the stale window, in seeds %s "
-          "of those whose orders were recorded (%s)"
-          % (reachable or "none", sorted(o["seed"] for o in orders if o["topology"] == "t_few")))
+    write("W10k's position is forced first in these runs, the same in both arms, with the rest of "
+          "each seed's shuffle kept: the numbers show the cost when the preferred route is the one "
+          "that shrank, not how often that happens.")
+    forced = defaultdict(set)
+    for run in stale_runs.values():
+        order = tuple(p["name"] for p in sorted(run["providers"], key=lambda p: p["priority"]))
+        forced[(run["seed"], run["mode"])].add(order)
+    for (seed, mode), seen in sorted(forced.items()):
+        write("  seed %s %s: %s%s" % (seed, mode, " > ".join(next(iter(seen))),
+                                     "" if len(seen) == 1 else "  DIFFERS between arms"))
     total = {arm: new_metrics() for arm in SIDE_ARMS}
     for mode, by_arm in sorted(cells.items()):
         seeds = sorted({r["seed"] for r in stale_runs.values() if r["mode"] == mode})
@@ -494,11 +496,19 @@ def stale_report(agg, write):
                      m["calls_all"], m["calls_client"], m["polls"],
                      n("before", "calls"), n("before", "refused"),
                      n("after", "calls"), n("after", "refused")))
+    refused = {arm: sum(w10k[(mode, arm, "after", "refused")] for mode in cells)
+               for arm in SIDE_ARMS}
+    for arm in SIDE_ARMS:
+        write("W10k refused %d of %s's reads after it shrank" % (refused[arm], LABEL[arm]))
+    if refused["c"] == 0:
+        write("The stale case is UNTESTED: C met no refusal from the shrunken W10k.")
     write("Decided in advance: if C has more wrong answers or more client errors than B' here, "
           "measured limits must not go into production as fixed settings; if C only spends more "
           "calls, that result sets how often limits are re-measured.")
     c, bp = total["c"], total["b_prime"]
-    if c["wrong"] > bp["wrong"] or c["client_error"] > bp["client_error"]:
+    if refused["c"] == 0:
+        write("Result: untested")
+    elif c["wrong"] > bp["wrong"] or c["client_error"] > bp["client_error"]:
         write("Result: C has more wrong answers or client errors than B' (wrong %d vs %d, client "
               "errors %d vs %d): measured limits must not go into production as fixed settings"
               % (c["wrong"], bp["wrong"], c["client_error"], bp["client_error"]))
@@ -578,10 +588,10 @@ def evidence(agg, write):
         write("  recorded %s the start event" % ("before" if before else "NOT before"))
         for o in events[types.index("orders")].get("orders", []):
             write("  seed %s %s: %s" % (o["seed"], o["topology"], " > ".join(o["order"])))
-    write("Priority order is fixed by the seed and identical across arms:")
+    write("Priority order is fixed by the seed and identical across arms (stale runs aside):")
     orders = defaultdict(dict)
     for run in runs.values():
-        if run.get("replica", 0) == 0 and not run.get("rerun"):
+        if run.get("replica", 0) == 0 and not run.get("rerun") and not run.get("stale"):
             order = [p.get("name", p["kind"])
                      for p in sorted(run["providers"], key=lambda p: p["priority"])]
             orders[(run["seed"], run["topology"])][(strategy_of(run), run["arm"])] = order

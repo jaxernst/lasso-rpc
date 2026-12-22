@@ -690,6 +690,8 @@ defmodule Lasso.LimitsComparison.Run do
 
     topology = Map.fetch!(@topologies, spec.topology)
     order = route_order(spec.seed, Keyword.keys(topology))
+    # The stale runs force W10k first, the same in both arms, and keep the rest of the shuffle.
+    order = if spec.stale, do: [:w10k | List.delete(order, :w10k)], else: order
     stale_from = if spec.stale, do: div(length(spec.requests), 4)
 
     providers =
