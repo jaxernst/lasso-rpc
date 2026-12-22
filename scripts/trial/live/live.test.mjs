@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -370,27 +371,67 @@ test("closing the recorder drops queued requests without waiting out the window"
   assert.ok(clock() < 3000, "close does not wait out the window");
 });
 
-test("closing the recorder with a request in flight upstream throws nothing in today's ordering", async () => {
-  const dir = scratch();
-  const t0 = performance.now();
+test("closing the recorder with requests in flight upstream logs every one it counted, as cancelled", async () => {
   const unhandled = [];
   const onUnhandled = (e) => unhandled.push(e);
   process.on("unhandledRejection", onUnhandled);
-  const mock = await startMockUpstream({ latencyMs: 400 });
-  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => performance.now() - t0, ceilings: { up: { perSecond: 10 } } });
-  const url = await recorder.listen("lasso", "up", mock.url);
-  const answer = fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }) }).then((r) => r.json(), () => "closed");
-  await new Promise((r) => setTimeout(r, 100));
-  // The handler is waiting on the upstream when close begins. Close cancels it, and in today's
-  // ordering its line is written before the log closes, so this does not reach the write guards.
-  await recorder.close();
-  assert.equal(await answer, "closed");
-  await new Promise((r) => setTimeout(r, 500));
-  process.off("unhandledRejection", onUnhandled);
-  await mock.close();
-  assert.deepEqual(unhandled, [], "closing with a request in flight throws nothing");
-  const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
-  assert.ok(calls.length <= 1 && calls.every((c) => forwarded(c) && c.cancelled === true), JSON.stringify(calls));
+  // The upstream answers long after close cancels, so every counted request is still upstream then.
+  const mock = await startMockUpstream({ latencyMs: 3000 });
+  let open = null;
+  try {
+    // drainMs 0 exercises the shutdown fallback that writes lines for handlers still running.
+    for (const drainMs of [undefined, 0]) {
+      for (let i = 0; i < 20; i++) {
+        const dir = scratch();
+        const t0 = performance.now();
+        const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => performance.now() - t0, ceilings: { up: { perSecond: 100 } } });
+        open = recorder;
+        const url = await recorder.listen("viem", "up", mock.url);
+        const answers = [1, 2, 3, 4, 5].map((id) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id, method: "eth_chainId", params: [] }) }).then((r) => r.json(), () => "closed"));
+        for (let waited = 0; (recorder.counts.viem ?? 0) < answers.length && waited < 2000; waited += 5) await new Promise((r) => setTimeout(r, 5));
+        assert.equal(recorder.counts.viem, answers.length, "every request is upstream when close begins");
+        open = null;
+        await recorder.close(drainMs === undefined ? undefined : { drainMs });
+        assert.deepEqual(await Promise.all(answers), answers.map(() => "closed"));
+        const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").filter(Boolean).map((l) => JSON.parse(l));
+        assert.equal(calls.filter(forwarded).length, recorder.counts.viem, `drainMs ${drainMs}, run ${i}: ${JSON.stringify(calls)}`);
+        assert.ok(calls.every((c) => c.cancelled === true), JSON.stringify(calls));
+      }
+    }
+    await new Promise((r) => setTimeout(r, 500));
+  } finally {
+    await open?.close();
+    process.off("unhandledRejection", onUnhandled);
+    await mock.close();
+  }
+  assert.deepEqual(unhandled, [], "closing with requests in flight throws nothing");
+});
+
+test("a client that drops in the middle of its body does not end the run", async () => {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const dir = scratch();
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => performance.now(), ceilings: { up: { perSecond: 100 } } });
+  try {
+    const url = new URL(await recorder.listen("viem", "up", mock.url));
+    await new Promise((resolve) => {
+      const socket = net.connect(Number(url.port), url.hostname, () => {
+        socket.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"jsonrpc\"");
+        setTimeout(() => { socket.destroy(); resolve(); }, 50);
+      });
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const answer = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }) }).then((r) => r.json());
+    assert.equal(answer.result, "0x1");
+    assert.equal(recorder.counts.viem, 1);
+  } finally {
+    await recorder.close();
+    process.off("unhandledRejection", onUnhandled);
+    await mock.close();
+  }
+  assert.deepEqual(unhandled, [], "a dropped client throws nothing");
 });
 
 test("a limiter delay on an action that was late, wrong or an error voids its workload, live and on rescore", () => {
