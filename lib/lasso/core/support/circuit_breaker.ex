@@ -1138,7 +1138,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           true ->
             result
             |> normalize_transport_result()
-            |> apply_result(state_without_attempt, :half_open)
+            |> apply_result(state_without_attempt, :unleased)
             |> release_half_open_attempt(attempt)
         end
 
