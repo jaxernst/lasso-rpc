@@ -323,7 +323,7 @@ defmodule LassoCore.LogProofTest do
         {%{"blockHash" => hash, "limit" => 5}, :unsupported_filter},
         {%{}, :moving_bound},
         {%{"fromBlock" => "0x9", "toBlock" => "latest"}, :moving_bound},
-        {%{"fromBlock" => "0x09", "toBlock" => "0x9"}, :malformed_filter},
+        {%{"fromBlock" => "0x09", "toBlock" => "0x9"}, :missing_proof},
         {%{"fromBlock" => 9, "toBlock" => "0x9"}, :malformed_filter},
         {%{"fromBlock" => "0xa", "toBlock" => "0x9"}, :invalid_range},
         {%{"fromBlock" => "0x8", "toBlock" => "0x9"}, :missing_proof},

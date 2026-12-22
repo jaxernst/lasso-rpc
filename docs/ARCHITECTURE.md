@@ -666,8 +666,11 @@ Keccak is a native function outside the core's allowed list, so the core returns
 header's RLP encoding and the receipts trie as a plan of nodes with holes for child
 hashes. `Lasso.RPC.LogProof` hashes them and hands the results back for the decision.
 
-`compare/3` reads the filter with Geth's semantics and needs one bound block for each
-selected height. It returns `:matched`, `:contradicted` with `:missing`, `:altered`,
+`compare/3` reads the criteria through `LassoCore.LogFilter`, the same reading as the
+[Log filter check](#log-filter-check), with Geth's semantics, and needs one bound block for
+each selected height. A proof is stricter than the filter check: a key other than Geth's five
+in any spelling, and any constraint `LogFilter` leaves unchecked, leave the answer unverified,
+never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:altered`,
 `:extra` or `:order`, `:different_block` when a row in a range names another hash at a
 covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes

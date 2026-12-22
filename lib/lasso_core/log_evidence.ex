@@ -45,62 +45,21 @@ defmodule LassoCore.LogEvidence do
   @spec settle_depth() :: pos_integer()
   def settle_depth, do: @settle_depth
 
-  @doc "The blocks a logs request's params name, or why it is not checked."
+  @doc """
+  The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
+  the criteria through `LassoCore.LogFilter`, as strictly as a proof needs.
+  """
   @spec coverage(term()) :: {:covered, [selector()], map()} | {:uncovered, atom()}
-  def coverage([filter]) when is_map(filter) do
-    case LogProof.bloom_values(filter) do
-      {:ok, _groups} -> covered(filter)
+  def coverage([criteria]) when is_map(criteria) do
+    case LogProof.span(criteria) do
+      {:ok, {:hash, hash}} -> {:covered, [{:hash, hash}], criteria}
+      {:ok, {:range, from, to}} when to - from < @max_span -> {:covered, numbers(from, to, []), criteria}
+      {:ok, {:range, _from, _to}} -> {:uncovered, :span_too_wide}
       {:unverified, reason} -> {:uncovered, reason}
     end
   end
 
   def coverage(_params), do: {:uncovered, :unsupported_filter}
-
-  defp covered(%{"blockHash" => hash} = filter) when hash != nil do
-    with false <- Map.get(filter, "fromBlock") != nil or Map.get(filter, "toBlock") != nil,
-         <<"0x", hex::binary-size(64)>> <- hash,
-         {:ok, bytes} <- Base.decode16(hex, case: :mixed) do
-      {:covered, [{:hash, bytes}], filter}
-    else
-      true -> {:uncovered, :ambiguous_filter}
-      _malformed -> {:uncovered, :malformed_filter}
-    end
-  end
-
-  defp covered(filter) do
-    case {bound(Map.get(filter, "fromBlock")), bound(Map.get(filter, "toBlock"))} do
-      {{:ok, from}, {:ok, to}} when to >= from and to - from < @max_span ->
-        {:covered, numbers(from, to, []), filter}
-
-      {{:ok, from}, {:ok, to}} when to >= from ->
-        {:uncovered, :span_too_wide}
-
-      {{:ok, _from}, {:ok, _to}} ->
-        {:uncovered, :invalid_range}
-
-      {{:ok, _from}, {:uncovered, reason}} ->
-        {:uncovered, reason}
-
-      {{:uncovered, reason}, _to} ->
-        {:uncovered, reason}
-    end
-  end
-
-  # Geth reads a bound as a tag or a hex quantity without leading zeros.
-  defp bound(<<"0x0">>), do: {:ok, 0}
-  defp bound(<<"0x0", _rest::binary>>), do: {:uncovered, :malformed_filter}
-
-  defp bound(<<"0x", _digits::binary>> = value) do
-    case quantity(value) do
-      {:ok, number} -> {:ok, number}
-      :error -> {:uncovered, :malformed_filter}
-    end
-  end
-
-  defp bound(tag) when tag in [nil, "latest", "pending", "safe", "finalized", "earliest"],
-    do: {:uncovered, :moving_bound}
-
-  defp bound(_value), do: {:uncovered, :malformed_filter}
 
   defp numbers(from, to, acc) when to < from, do: acc
   defp numbers(from, to, acc), do: numbers(from, to - 1, [{:number, to} | acc])

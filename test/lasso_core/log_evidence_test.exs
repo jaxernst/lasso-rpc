@@ -51,13 +51,15 @@ defmodule LassoCore.LogEvidenceTest do
 
       assert {:covered, [{:number, 499}, {:number, 500}], _} =
                LogEvidence.coverage([%{"fromBlock" => "0x1f3", "toBlock" => "0x1f4"}])
+
+      assert {:covered, [{:number, 500}], _} =
+               LogEvidence.coverage([%{"fromBlock" => "0x01f4", "toBlock" => "0x1F4"}])
     end
 
     for {label, filter, reason} <- [
           {"wide range", %{"fromBlock" => "0x1f0", "toBlock" => "0x1f4"}, :span_too_wide},
           {"moving bound", %{"fromBlock" => "0x1f4", "toBlock" => "latest"}, :moving_bound},
           {"filter without bounds", %{}, :moving_bound},
-          {"leading zero", %{"fromBlock" => "0x01f4", "toBlock" => "0x1f4"}, :malformed_filter},
           {"reversed range", %{"fromBlock" => "0x1f5", "toBlock" => "0x1f4"}, :invalid_range},
           {"case-folded key", %{"blockhash" => @some_hash}, :unsupported_filter},
           {"empty topic alternative",

@@ -38,7 +38,7 @@ defmodule Lasso.RPC.LogProof do
     with {:ok, groups} <- LogProof.bloom_values(filter) do
       LogProof.bloom(
         header,
-        Enum.map(groups, fn group -> Enum.map(group, &ExKeccak.hash_256/1) end)
+        Enum.map(groups, fn group -> group |> Map.keys() |> Enum.map(&ExKeccak.hash_256/1) end)
       )
     end
   end

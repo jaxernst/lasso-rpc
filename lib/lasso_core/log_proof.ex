@@ -21,15 +21,18 @@ defmodule LassoCore.LogProof do
   binds the logs to the block with that hash.
 
   `compare/3` judges an answer against bound blocks that cover every block of its request,
-  with Geth's filter semantics. A filter whose meaning differs between clients (a null or
-  empty list of topic alternatives), a moving bound or a block without a bound proof leaves
-  the answer unverified. In a range, a row naming a block hash other than the proof's for its
+  with Geth's filter semantics, reading the criteria through `LassoCore.LogFilter`. A key
+  other than Geth's five, a filter whose meaning differs between clients (a null or empty list
+  of topic alternatives), a moving bound or a block without a bound proof leaves the answer
+  unverified. In a range, a row naming a block hash other than the proof's for its
   height is a different block, which may be an honest fork, and is reported apart from
   contradictions. A request by block hash admits rows from that block only.
   `bloom_values/1` and `bloom/2` say whether a bound header's bloom rules a filter out.
   """
 
   require Record
+
+  alias LassoCore.LogFilter
 
   Record.defrecord(:log, [:address, :topics, :data, :transaction_index, :log_index, :label])
 
@@ -175,25 +178,39 @@ defmodule LassoCore.LogProof do
   that cover every block the filter selects.
   """
   @spec compare([block()], term(), term()) :: verdict()
-  def compare(blocks, filter, rows) do
-    with {:ok, addresses, topics} <- selection(filter),
-         {:ok, span} <- span(filter),
+  def compare(blocks, criteria, rows) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter),
+         {:ok, span} <- block_span(filter),
          {:ok, covered} <- cover(blocks, span),
          {:ok, answer} <- read_rows(rows, []) do
       judge(covered, span, addresses, topics, answer)
     end
   end
 
-  @doc "The filter's address alternatives and each position's topic alternatives, to hash."
-  @spec bloom_values(term()) :: {:ok, [[binary()]]} | {:unverified, filter_reason()}
-  def bloom_values(filter) do
-    with {:ok, addresses, topics} <- selection(filter) do
-      {:ok,
-       :lists.map(
-         fn group -> Map.values(group) end,
-         :lists.filter(fn group -> group != :any end, [addresses | topics])
-       )}
-    end
+  @doc """
+  The blocks the filter selects, by hash or as a numeric range, once its criteria read
+  unambiguously.
+  """
+  @spec span(term()) ::
+          {:ok, {:hash, <<_::256>>} | {:range, non_neg_integer(), non_neg_integer()}}
+          | {:unverified, filter_reason()}
+  def span(criteria) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, _addresses, _topics} <- selection(filter),
+         do: block_span(filter)
+  end
+
+  @doc """
+  The filter's address alternatives and each position's topic alternatives, each a set keyed
+  by the value's bytes, for the shell to hash.
+  """
+  @spec bloom_values(term()) ::
+          {:ok, [%{optional(binary()) => true}]} | {:unverified, filter_reason()}
+  def bloom_values(criteria) do
+    with {:ok, filter} <- read_filter(criteria),
+         {:ok, addresses, topics} <- selection(filter),
+         do: {:ok, :lists.filter(fn group -> group != :any end, [addresses | topics])}
   end
 
   @doc """
@@ -502,82 +519,37 @@ defmodule LassoCore.LogProof do
 
   defp sized(_value, _size), do: :error
 
-  # Filter criteria, following Geth
+  # Filter criteria, read by `LassoCore.LogFilter`. A proof reads them more strictly than the
+  # filter check: a key other than Geth's five, in any spelling, could narrow what an upstream
+  # returns, and any constraint `LogFilter` leaves unchecked leaves the answer unverified.
 
-  defp selection(filter) when is_map(filter) do
-    if entries(filter) == present_count(filter, @filter_keys) do
-      with {:ok, addresses} <- addresses(Map.get(filter, "address")),
-           {:ok, topics} <- topics(Map.get(filter, "topics")),
-           do: {:ok, addresses, topics}
-    else
-      {:unverified, :unsupported_filter}
-    end
+  defp read_filter(criteria) when is_map(criteria) do
+    if entries(criteria) == present_count(criteria, @filter_keys),
+      do: {:ok, LogFilter.filter("eth_getLogs", [criteria], %{})},
+      else: {:unverified, :unsupported_filter}
   end
 
-  defp selection(_filter), do: {:unverified, :unsupported_filter}
+  defp read_filter(_criteria), do: {:unverified, :unsupported_filter}
 
-  defp span(%{"blockHash" => hash} = filter) when hash != nil do
-    cond do
-      Map.get(filter, "fromBlock") != nil or Map.get(filter, "toBlock") != nil ->
-        {:unverified, :ambiguous_filter}
-
-      match?({:ok, _}, sized(hash, 32)) ->
-        {:ok, {:hash, elem(sized(hash, 32), 1)}}
-
-      true ->
-        {:unverified, :malformed_filter}
-    end
+  defp selection(%{address: address, topics: topics}) do
+    with {:ok, addresses} <- group(address),
+         {:ok, positions} <- positions(topics),
+         do: {:ok, addresses, positions}
   end
 
-  defp span(filter) do
-    with {:ok, from} <- bound(Map.get(filter, "fromBlock")),
-         {:ok, to} <- bound(Map.get(filter, "toBlock")) do
-      if from <= to, do: {:ok, {:range, from, to}}, else: {:unverified, :invalid_range}
-    end
-  end
+  defp selection({:unchecked, reason}), do: {:unverified, filter_reason(reason)}
 
-  # Geth reads a bound as a tag or a hex quantity without leading zeros.
-  defp bound(<<prefix::binary-size(2), digits::binary>>)
-       when prefix in ["0x", "0X"] and digits != "" do
-    case digits do
-      <<"0", _::binary-size(1), _::binary>> -> {:unverified, :malformed_filter}
-      _ -> bound_number(digits)
-    end
-  end
+  defp group(:any), do: {:ok, :any}
+  defp group({:only, set}), do: {:ok, set}
+  defp group({:unchecked, reason}), do: {:unverified, filter_reason(reason)}
 
-  defp bound(tag) when tag in [nil, "latest", "pending", "safe", "finalized", "earliest"],
-    do: {:unverified, :moving_bound}
+  defp positions({:unchecked, reason}), do: {:unverified, filter_reason(reason)}
 
-  defp bound(_value), do: {:unverified, :malformed_filter}
-
-  defp bound_number(digits) do
-    case number("0x" <> digits) do
-      {:ok, n} -> {:ok, n}
-      :error -> {:unverified, :malformed_filter}
-    end
-  end
-
-  defp addresses(nil), do: {:ok, :any}
-  defp addresses([]), do: {:ok, :any}
-  defp addresses(address) when is_binary(address), do: addresses([address])
-
-  defp addresses(list) when is_list(list) do
-    case alternatives(list, 20, %{}) do
-      {:ok, set} -> {:ok, set}
-      _error -> {:unverified, :malformed_filter}
-    end
-  end
-
-  defp addresses(_value), do: {:unverified, :malformed_filter}
-
-  defp topics(nil), do: {:ok, []}
-  defp topics(list) when is_list(list) and length(list) > 4, do: {:unverified, :too_many_topics}
-
-  defp topics(list) when is_list(list) do
+  defp positions(list) do
     :lists.foldl(
       fn
         position, {:ok, acc} ->
-          case topic_position(position) do
+          case group(position) do
             {:ok, set} -> {:ok, acc ++ [set]}
             unverified -> unverified
           end
@@ -590,32 +562,24 @@ defmodule LassoCore.LogProof do
     )
   end
 
-  defp topics(_value), do: {:unverified, :malformed_filter}
+  defp block_span(%{block: {:hash, hash}}), do: {:ok, {:hash, hash}}
 
-  defp topic_position(nil), do: {:ok, :any}
-  defp topic_position(topic) when is_binary(topic), do: topic_position([topic])
-
-  defp topic_position(list) when is_list(list) and list != [] do
-    case alternatives(list, 32, %{}) do
-      {:ok, set} -> {:ok, set}
-      :null -> {:unverified, :ambiguous_filter}
-      :error -> {:unverified, :malformed_filter}
-    end
+  defp block_span(%{block: {:range, from, to}}) when is_integer(from) and is_integer(to) do
+    if from <= to, do: {:ok, {:range, from, to}}, else: {:unverified, :invalid_range}
   end
 
-  defp topic_position([]), do: {:unverified, :ambiguous_filter}
-  defp topic_position(_value), do: {:unverified, :malformed_filter}
+  defp block_span(%{block: {:range, {:unchecked, reason}, _to}}),
+    do: {:unverified, filter_reason(reason)}
 
-  defp alternatives([nil | _rest], _size, _set), do: :null
+  defp block_span(%{block: {:range, _from, {:unchecked, reason}}}),
+    do: {:unverified, filter_reason(reason)}
 
-  defp alternatives([value | rest], size, set) do
-    case sized(value, size) do
-      {:ok, bytes} -> alternatives(rest, size, Map.put(set, bytes, bytes))
-      :error -> :error
-    end
-  end
+  defp block_span(%{block: {:unchecked, reason}}), do: {:unverified, filter_reason(reason)}
 
-  defp alternatives([], _size, set), do: {:ok, set}
+  defp filter_reason(:ambiguous), do: :ambiguous_filter
+  defp filter_reason(:malformed), do: :malformed_filter
+  defp filter_reason(:tag), do: :moving_bound
+  defp filter_reason(:too_many_topics), do: :too_many_topics
 
   defp matches?(log(address: address, topics: have), addresses, wanted) do
     (addresses == :any or Map.has_key?(addresses, address)) and length(wanted) <= length(have) and
