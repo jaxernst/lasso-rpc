@@ -196,11 +196,21 @@ resource class (state, proofs, traces, blocks, receipts or logs), so an
 `eth_call` refusal and an `eth_getBalance` refusal at the same depth describe the
 same pruned state. Hints need a qualified request age plus fresh failure
 witnesses; head lag, empty results and zero values do not establish missing
-history. A recognized pruned-state refusal (such as geth's `missing trie node`)
-to a replay-safe state, proof or trace read of a block below the accepted head
-does not spend the read's dispatch budget, so the read can reach an archive
-behind several full nodes; the deadline and the admission cap still bound it.
-Block, receipt and log reads keep spending the budget. Span
+history. A recognized pruned-history refusal (such as geth's `missing trie node`)
+to a replay-safe state, proof, trace or log read selected by block hash, or whose
+lowest fixed block is below the qualified head, does not spend the read's dispatch
+budget, so the read can reach an archive behind several full nodes; the deadline,
+the cursor's 10-channel limit and the admission cap still bound it. Without a
+qualified head, a height-based read keeps its ordinary send cap; a block-hash read
+still qualifies. For `eth_getLogs`, only a recognized execution-client
+pruned-history error or an exact old-block-window refusal earns an extra send. The
+client errors are code `4444` with geth's or reth's
+`pruned history unavailable` text, or `-32000` with Erigon's
+`old data not available due to pruning` text, matched with case against the whole
+message. The read then skips that provider's other transports, so each provider
+that refuses for history is asked at most once. An HTTP timeout leaves the
+provider's WebSocket channel eligible if the read still has send budget.
+Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
 

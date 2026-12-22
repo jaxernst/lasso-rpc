@@ -692,9 +692,30 @@ attempt or recording an upstream failure; a request refusal (caller gone, deadli
 ends the request. An empty cursor reports `:no_candidate`, unless a hedge set aside to go
 back is still waiting on an attempt in flight. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
-to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`. A hedged
-state read at a block number also raises it by one at its first hedge (see Hedged reads).
+the send cap by one, up to 16: an upstream history refusal on a read of prunable history
+(state, proofs, traces or logs selected by block hash, or whose lowest fixed block is below the
+qualified head), a quota answer to a registered transaction send, or a `-32601` answer to
+`eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
+upstreams used to fail at the send cap even when an archive upstream could answer. Block and
+receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
+execution-client pruned-history error or an exact old-block-window refusal earns an extra send
+(`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also appears in
+range and plan limits that an archive would not lift. A history refusal also removes that
+provider's other channels from the walk, so each provider that refuses for history is asked at
+most once; one provider reachable over HTTP and WebSocket would otherwise refuse twice and use
+two of the cursor's channels. A state read's refusal that is also `:block_not_available` takes
+the steered missing-block path, which rebuilds the remaining candidates without this exclusion.
+An HTTP timeout leaves the provider's WebSocket channel eligible if the read still has send
+budget. The exclusion is by provider id, while upstream identity is per
+instance, so every instance configured under that provider id is skipped. Without a qualified
+head, a height-based read keeps its ordinary send cap. A block-hash read still qualifies.
+Learned historical depth moves shallow providers later in the walk. If every provider refuses,
+an old logs read can still send once per provider ID it reaches, until its deadline expires or
+the cursor's `@max_channel_candidates` limit of 10 channels runs out; only a catalog change that
+rebuilds the cursor mid-read takes it further, to the 16 sends `@max_candidate_admissions`
+allows. A read whose refusals are slow can run out its deadline before its candidates and answer
+a deadline error rather than the last refusal. A hedged state read at a block number also raises
+the cap by one at its first hedge (see Hedged reads).
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,

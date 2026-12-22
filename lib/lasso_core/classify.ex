@@ -148,6 +148,19 @@ defmodule LassoCore.Classify do
   @state_window ~r/^\s*request declined: this endpoint will not serve this request\.?\s*$/
   @state_window_data ~r/^\s*historical state read beyond the state window is not served by this endpoint\.?\s*$/
 
+  # go-ethereum core/history/historymode.go, and reth's fixed text.
+  @pruned_history ~r/\Apruned history unavailable\z/
+  # reth crates/rpc/rpc-eth-types/src/error/mod.rs.
+  @pruned_history_window ~r/\Apruned history unavailable: requested \d+, earliest available \d+\z/
+  # Erigon rpc/jsonrpc/eth_api.go.
+  @pruned_old_data_window Regex.compile!(
+                            "\\Aold data not available due to pruning: requested block \\d+, " <>
+                              "(?:blocks are|history is) available from block \\d+\\z",
+                            ""
+                          )
+  # Erigon rpc/jsonrpc/eth_receipts.go, v3.1 to v3.3.
+  @pruned_old_data ~r/\Aold data not available due to pruning\z/
+
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
   ]
@@ -1070,6 +1083,24 @@ defmodule LassoCore.Classify do
     do: exact?(@state_window, message) and exact?(@state_window_data, data)
 
   def history_refusal?(_code, _message, _data), do: false
+
+  @doc "Whether a logs error is exactly a client's pruned-history or an old-block window refusal."
+  @spec logs_history_refusal?(map()) :: boolean()
+  def logs_history_refusal?(%{code: code, message: message} = error)
+      when is_binary(message) and byte_size(message) <= 512 do
+    history_refusal?(code, message, Map.get(error, :data)) or
+      pruned_logs?(code, message)
+  end
+
+  def logs_history_refusal?(_error), do: false
+
+  defp pruned_logs?(4444, message),
+    do: Regex.match?(@pruned_history, message) or Regex.match?(@pruned_history_window, message)
+
+  defp pruned_logs?(-32_000, message),
+    do: Regex.match?(@pruned_old_data_window, message) or Regex.match?(@pruned_old_data, message)
+
+  defp pruned_logs?(_code, _message), do: false
 
   defp exact?(pattern, text) when is_binary(text) and byte_size(text) <= 512,
     do: Regex.match?(pattern, String.downcase(text))
