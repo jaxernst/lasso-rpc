@@ -583,16 +583,13 @@ async function main() {
       return out;
     };
 
-    const actions = [], setupKeys = new Set(), sends = Object.fromEntries(candidates.map((c) => [c, []]));
+    const actions = [], sends = Object.fromEntries(candidates.map((c) => [c, []]));
     const refLog = fs.openSync(path.join(runDir, "references.ndjson"), "a");
     const reqLog = fs.openSync(path.join(runDir, "requests.ndjson"), "a");
     let roundsDone = 0, rateLimitsSeen = 0, backoffs = 0;
     if (runnable) {
       say("warm-up round (not scored)");
-      try {
-        const warm = await runRound(0, 1);
-        for (const d of warm.done) for (const a of d.answers) setupKeys.add(a.key);
-      } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; }
+      try { await runRound(0, 1); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; }
       measureStartMs = clock();
       for (let round = 1; round <= o.rounds && !checkStop(); round++) {
         let block, done;
@@ -638,7 +635,7 @@ async function main() {
     const breakdown = {}, crossCheck = {};
     for (const c of candidates) {
       const mine = dispatches.filter((d) => d.tag === c);
-      breakdown[c] = callBreakdown(mine, { sends: sends[c], setupKeys, measureStartMs, workloads: workloadIds });
+      breakdown[c] = callBreakdown(mine, { sends: sends[c], measureStartMs, workloads: workloadIds });
       const categorized = breakdown[c].setup + Object.values(breakdown[c].perWorkload).reduce((s, w) => s + w.request + w.retry + w.hedge + w.probe, 0);
       crossCheck[c] = { proxyCounter: liveCounts[c] ?? 0, logLines: mine.length, categorized, ok: (liveCounts[c] ?? 0) === mine.length && mine.length === categorized };
     }

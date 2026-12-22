@@ -56,8 +56,8 @@ test("verdicts follow the two-proportion rule from Lasso's side", () => {
 
 test("call breakdown sorts every dispatch into one category", () => {
   const d = (t, ms, key) => ({ t, ms, items: [{ key }] });
-  const dispatches = [d(1, 5, "warm"), d(2, 5, null), d(20, 50, "k1"), d(30, 10, "k1"), d(80, 5, "k1"), d(90, 5, "k2"), d(95, 5, null), d(96, 5, null), d(97, 5, null), d(98, 5, null)];
-  const b = callBreakdown(dispatches, { sends: [{ key: "k1", workload: "w1" }, { key: "k2", workload: "w2" }], setupKeys: new Set(["warm"]), measureStartMs: 10, workloads: ["w1", "w2"] });
+  const dispatches = [d(1, 5, "k1"), d(2, 5, null), d(20, 50, "k1"), d(30, 10, "k1"), d(80, 5, "k1"), d(90, 5, "k2"), d(95, 5, null), d(96, 5, null), d(97, 5, null), d(98, 5, null)];
+  const b = callBreakdown(dispatches, { sends: [{ key: "k1", workload: "w1" }, { key: "k2", workload: "w2" }], measureStartMs: 10, workloads: ["w1", "w2"] });
   assert.equal(b.setup, 2);
   assert.deepEqual(b.perWorkload.w1, { request: 1, hedge: 1, retry: 1, probe: 3 });
   assert.deepEqual(b.perWorkload.w2, { request: 1, hedge: 0, retry: 0, probe: 1 });

@@ -107,9 +107,9 @@ export function verdict(results, gaps, scoring = SCORING) {
 // retry and hedge. A dispatch whose request key the candidate sent during measurement belongs to
 // that request's workload: the first dispatches up to the number of client sends are requests, one
 // that starts while another for the same key is in flight is a hedge, and any other is a retry.
-// Everything else is setup (before measurement or a warm-up key) or a probe, and probes are shared
+// Everything else is setup (sent before measurement began) or a probe, and probes are shared
 // out across workloads in proportion to their own dispatches.
-export function callBreakdown(dispatches, { sends, setupKeys, measureStartMs, workloads }) {
+export function callBreakdown(dispatches, { sends, measureStartMs, workloads }) {
   const sendCount = new Map(), workloadOf = new Map();
   for (const s of sends) {
     sendCount.set(s.key, (sendCount.get(s.key) ?? 0) + 1);
@@ -122,7 +122,7 @@ export function callBreakdown(dispatches, { sends, setupKeys, measureStartMs, wo
   for (const d of ordered) {
     const keys = d.items.map((i) => i.key);
     const key = keys.find((k) => k && workloadOf.has(k));
-    if (d.t < measureStartMs || keys.some((k) => setupKeys.has(k))) { setup++; continue; }
+    if (d.t < measureStartMs) { setup++; continue; }
     if (!key) { probe++; continue; }
     const live = (inflight.get(key) ?? []).filter((end) => end > d.t);
     const n = seen.get(key) ?? 0;
