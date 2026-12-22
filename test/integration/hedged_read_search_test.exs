@@ -19,6 +19,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   """
   use Lasso.Test.LassoIntegrationCase
 
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.Catalog
   alias Lasso.Testing.{ChainHelper, MockProviderBehavior}
 
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
@@ -79,6 +81,35 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     )
 
     assert tally.lost == [], Enum.map_join(tally.lost, "\n", &inspect(&1, limit: :infinity))
+  end
+
+  # The first provider fails at 400 ms, the second answers at once but its circuit is open with
+  # a 500 ms recovery, and the third fails at 700 ms. The hedge waits at the open circuit; when
+  # the first attempt fails, nothing is in flight and the circuit is still open, so the walk
+  # drops it and is never sent to it, as the serial read is.
+  test "a hedged read gives the serial read's outcome when a circuit opens before the hedge" do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 500)
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    fleet = [
+      %{behaviour: {:fail, 400}, denied_until: nil},
+      %{behaviour: {:answer, 0}, denied_until: nil, open: true},
+      %{behaviour: {:fail, 700}, denied_until: nil}
+    ]
+
+    serial = read(0, fleet, :system)
+    hedged = read(0, fleet, :client)
+
+    assert serial.answered == nil
+    assert hedged.answered == serial.answered
+    assert Enum.map(serial.calls, &elem(&1, 0)) == [0, 2]
+    assert Enum.map(hedged.calls, &elem(&1, 0)) == [0, 2]
   end
 
   defp search(seed) do
@@ -173,6 +204,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       end)
 
     setup_providers(specs, chain: chain)
+
+    for {%{open: true}, index} <- Enum.with_index(fleet) do
+      instance = Catalog.lookup_instance_id("public", chain, "#{tag}-#{index}")
+      :ok = CircuitBreaker.open({instance, :http})
+    end
+
     now = System.monotonic_time(:millisecond)
     :atomics.put(started, 1, now)
 
