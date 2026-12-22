@@ -32,22 +32,22 @@ defmodule Lasso.RPC.RequestOutcome do
        category, outcome.capability_exhaustion}
 
     outcome
-    |> Map.delete(:log_address_check)
+    |> Map.delete(:log_filter_check)
     |> Map.merge(Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
   end
 
   @doc """
-  Records the address check on a served `eth_getLogs` answer: the verdict its transport
+  Records the filter check on a served `eth_getLogs` answer: the verdict its transport
   stamped on that upstream reply, or `:unverified` for an answer no check reached.
   """
-  @spec put_log_address_check(Outcome.t(), :ok | :error, term()) :: Outcome.t()
-  def put_log_address_check(%{method: "eth_getLogs"} = outcome, :ok, value),
-    do: Map.put(outcome, :log_address_check, log_address_check(value))
+  @spec put_log_filter_check(Outcome.t(), :ok | :error, term()) :: Outcome.t()
+  def put_log_filter_check(%{method: "eth_getLogs"} = outcome, :ok, value),
+    do: Map.put(outcome, :log_filter_check, log_filter_check(value))
 
-  def put_log_address_check(outcome, _status, _value), do: outcome
+  def put_log_filter_check(outcome, _status, _value), do: outcome
 
-  defp log_address_check(%{log_address_check: verdict}) when verdict != nil, do: verdict
-  defp log_address_check(_value), do: :unverified
+  defp log_filter_check(%{log_filter_check: verdict}) when verdict != nil, do: verdict
+  defp log_filter_check(_value), do: :unverified
 
   @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten
@@ -57,10 +57,10 @@ defmodule Lasso.RPC.RequestOutcome do
   def projected(outcome, reply, reply), do: outcome
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, %JError{}),
-    do: Map.delete(outcome, :log_address_check)
+    do: Map.delete(outcome, :log_filter_check)
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, _projected),
-    do: Map.put(outcome, :log_address_check, :unverified)
+    do: Map.put(outcome, :log_filter_check, :unverified)
 
   def projected(outcome, _reply, _projected), do: outcome
 

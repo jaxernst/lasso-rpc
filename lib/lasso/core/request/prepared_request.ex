@@ -17,7 +17,7 @@ defmodule Lasso.RPC.PreparedRequest do
           client_id: term(),
           method: String.t(),
           encoded: binary(),
-          log_filter: LassoCore.LogAddress.filter()
+          log_filter: LassoCore.LogFilter.filter()
         }
 
   @spec new(map(), String.t()) :: {:ok, t()} | {:error, term()}
@@ -54,22 +54,21 @@ defmodule Lasso.RPC.PreparedRequest do
     end
   end
 
-  # Clients differ on whether they match JSON field names case-insensitively.
-  # A provider following a different spelling cannot be blamed for a mismatch.
+  # Clients differ on whether they match JSON field names case-insensitively, so another
+  # spelling of a filter key leaves that constraint unchecked.
   @doc false
+  @spec log_filter(term(), term()) :: LassoCore.LogFilter.filter()
   def log_filter("eth_getLogs" = method, [criteria | _] = params) when is_map(criteria) do
-    if Enum.any?(Map.keys(criteria), &address_alias?/1) do
-      :unchecked
-    else
-      LassoCore.LogAddress.filter(method, params)
-    end
+    aliased =
+      for key <- Map.keys(criteria), name = alias_of(key), into: %{}, do: {name, true}
+
+    LassoCore.LogFilter.filter(method, params, aliased)
   end
 
-  def log_filter("eth_getLogs", _params), do: :unchecked
-  def log_filter(_method, _params), do: :none
+  def log_filter(method, params), do: LassoCore.LogFilter.filter(method, params, %{})
 
-  defp address_alias?(key) when is_atom(key), do: address_alias?(Atom.to_string(key))
-  defp address_alias?(key), do: LassoCore.LogAddress.address_alias?(key)
+  defp alias_of(key) when is_atom(key), do: LassoCore.LogFilter.alias_of(Atom.to_string(key))
+  defp alias_of(key), do: LassoCore.LogFilter.alias_of(key)
 
   @doc false
   @spec to_legacy_map(t()) :: {:ok, map()} | {:error, term()}
