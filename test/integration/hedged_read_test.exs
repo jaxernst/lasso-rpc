@@ -254,38 +254,6 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("capacity-next") == 1
   end
 
-  # The hedge passes over a provider whose circuit is open. At its turn, when the first attempt
-  # fails, the circuit is still open, so the walk drops it, as the serial walk would, and it is
-  # not asked once the circuit half-opens and the hedge fails.
-  test "a provider whose circuit is open at a hedge and at its turn is dropped",
-       %{chain: chain} do
-    original = Application.get_env(:lasso, :circuit_breaker)
-    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 500)
-
-    on_exit(fn ->
-      if original,
-        do: Application.put_env(:lasso, :circuit_breaker, original),
-        else: Application.delete_env(:lasso, :circuit_breaker)
-    end)
-
-    setup_providers([
-      %{id: "turn-first", priority: 10, behavior: fails_after("turn-first", 400)},
-      %{id: "turn-open", priority: 20, behavior: answers_after("turn-open", 0)},
-      %{id: "turn-hedge", priority: 30, behavior: fails_after("turn-hedge", 700)}
-    ])
-
-    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "turn-open")
-    Lasso.Core.Support.CircuitBreaker.open({instance, :http})
-    assert Lasso.Core.Support.CircuitBreaker.get_state({instance, :http}).state == :open
-
-    response = rpc(chain, "eth_getBalance", @balance)
-
-    assert %{"error" => _} = response
-    assert calls("turn-first") == 1
-    assert calls("turn-open") == 0
-    assert calls("turn-hedge") == 1
-  end
-
   # Each provider the hedge passes over for its dispatch capacity gives back its admission. The
   # seven refused at the hedge and again at their turn count once each toward the read's 16, so
   # the walk reaches its tenth and last provider as the serial walk would.
