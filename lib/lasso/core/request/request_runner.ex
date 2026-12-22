@@ -226,6 +226,9 @@ defmodule Lasso.RPC.RequestRunner do
 
     case Shell.take_candidate(source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
+        diag({:pop, role, beside?, turned(state), Shell.kept_routes(rest), channel.provider_id,
+         Map.keys(state.runs)})
+
         state = pass(state, Shell.kept_routes(rest))
 
         if role == :hedge and racing?(state, channel) do
@@ -270,6 +273,7 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
       {nil, rest, ctx, held} ->
+        diag({:pop, role, beside?, turned(state), Shell.kept_routes(rest), nil, Map.keys(state.runs)})
         state = pass(state, Shell.kept_routes(rest))
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
         kept? = beside? and (state.kept != [] or Shell.kept_skipped?(rest))
@@ -280,6 +284,8 @@ defmodule Lasso.RPC.RequestRunner do
   # A walk left with only kept candidates waits for the attempt in flight, unless a set-aside
   # hedge is ready to go back.
   defp no_candidate(%{walk: walk} = state, id, role, binding, kept?) do
+    diag({:no_candidate, role, kept?, returning(state), walk.passed_over})
+
     case returning(state) do
       {:ready, channel, set_aside} ->
         walk = %{walk | source: {channel, walk.source}}
@@ -316,6 +322,13 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp set_aside(state, _role, _channel, _steer), do: state
 
+  defp diag(term) do
+    case Process.whereis(:diag_turn_open) do
+      nil -> :ok
+      pid -> send(pid, {:diag, System.monotonic_time(:millisecond), term})
+    end
+  end
+
   defp beside?(state, role), do: role == :hedge or map_size(state.runs) > 0
 
   # While another attempt is in flight, only a provider's own answer or failure takes it out of
@@ -325,6 +338,7 @@ defmodule Lasso.RPC.RequestRunner do
   # returned hedge goes back among the set-aside candidates. A provider is passed over once: at
   # its turn, a refusal drops it as the serial walk would.
   defp keep(%{runs: runs, return: return} = state, channel, id, binding) do
+    diag({:keep, channel.provider_id, Map.keys(runs)})
     route = {channel.instance_id, channel.transport}
     passed = Map.put_new(state.passed, route, Map.keys(runs))
     entry = {channel, Map.fetch!(passed, route)}
@@ -731,6 +745,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp result(%{walk: walk} = state, id, binding, observed, report) do
+    diag({:result, walk.channel.provider_id, report.role, report.disposition, Map.keys(state.runs)})
     route = observed.route
 
     cond do

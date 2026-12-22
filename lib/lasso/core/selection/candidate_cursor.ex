@@ -490,7 +490,9 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
       {:skip, :channel_uncached} when cursor.channel_lookup == :steer ->
         {:uncached, cursor}
 
-      {:skip, _reason} when keep? ->
+      {:skip, reason} when keep? ->
+        diag({:skip, descriptor_route(descriptor), reason, :kept, cursor.keep_skipped})
+
         case scan(cursor) do
           {:ok, channel, remaining} -> {:ok, channel, keep(remaining, descriptor)}
           {:done, remaining} -> {:done, keep(remaining, descriptor)}
@@ -498,6 +500,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
         end
 
       {:skip, reason} ->
+        diag({:skip, descriptor_route(descriptor), reason, :dropped, cursor.keep_skipped})
+
         case scan(cursor) do
           {:done, remaining} ->
             rejection = %{
@@ -534,6 +538,13 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
     route = descriptor_route(descriptor)
     routes = if route in routes, do: routes, else: [route | routes]
     %{cursor | descriptors: [descriptor | cursor.descriptors], kept_routes: routes}
+  end
+
+  defp diag(term) do
+    case Process.whereis(:diag_turn_open) do
+      nil -> :ok
+      pid -> send(pid, {:diag, System.monotonic_time(:millisecond), term})
+    end
   end
 
   defp descriptor_route(descriptor) do

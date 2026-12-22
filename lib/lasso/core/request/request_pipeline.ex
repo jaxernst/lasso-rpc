@@ -1266,6 +1266,11 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   defp recapture_candidate(previous, ctx, guard, held) do
+    case Process.whereis(:diag_turn_open) do
+      nil -> :ok
+      pid -> send(pid, {:diag, System.monotonic_time(:millisecond), {:recapture, previous.keep_skipped}})
+    end
+
     case caller_and_deadline(ctx, guard) do
       :ok ->
         ctx = capture_routing(%{ctx | routing_capture: nil})
