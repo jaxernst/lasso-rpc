@@ -78,7 +78,7 @@ chains:
 | `chain_id` | integer | Yes | EIP-155 chain ID |
 | `name` | string | No | Display name (defaults to chain key) |
 | `head_policy` | string | No | `off` (default), `local` (one running instance), or `global` ([durable fleet setup](BLOCK_CONTINUITY_OPERATIONS.md)). Covers block choice, not automatic pinning of state reads. |
-| `block_time_ms` | integer | No | Average block time in milliseconds. Sets the bounded profile-head reference window and supports legacy chain-wide time alignment. |
+| `block_time_ms` | integer | No | Average block time in milliseconds. Head comparison uses it to credit observations and size the head band and reference window, and with `head_policy` on it sets the floor lifetime (2 s plus one block time). Without it, all of these use the value for the chain ID in the copy of `config/profiles/public.yml` that Lasso was built with (a `public.yml` edited or mounted later does not change it), or 12000 for a chain Lasso does not ship. In that last case a chain with at least two upstreams gets a warning, logged when the node first publishes the chain and again after its configuration changes or the node restarts. An explicit value always wins. Head-poll intervals and observation freshness read only this field, never the shipped value. See [Head freshness](ROUTING.md#head-freshness). |
 
 ### HTTP chain identity
 

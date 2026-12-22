@@ -79,7 +79,7 @@ defmodule Lasso.RPC.HeadPolicy do
           max_head_age_ms: Head.max_age_ms(block_time),
           target: nil,
           minimum_height: if(is_map(floor), do: floor.height),
-          comparison: HeadEvidence.policy(chain.block_time_ms),
+          comparison: HeadEvidence.policy(ctx.chain_id, chain.block_time_ms),
           reference: nil,
           reference_height: nil,
           last_error: nil,

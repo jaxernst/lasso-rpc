@@ -82,15 +82,32 @@ upstreams, a height more than the agreement band above their lower median is an
 outlier and cannot be the mark. A route's lag is the mark less its own height.
 Answers land at different moments, since an HTTP poll may take up to its 3 s
 deadline, so a route that answered before the mark is also credited with the
-whole blocks its `block_time_ms` fits between the two answers. The credit
-assumes the chain makes blocks at its configured `block_time_ms` and never
+whole blocks its block time fits between the two answers. The credit
+assumes the chain makes blocks at that block time and never
 consults measured cadence, so it is exactly as good as that setting: on a chain
 that runs faster than configured, an early answer can still look up to the
-difference behind, and the band absorbs small drift. The band is the blocks the chain produces in two seconds at its `block_time_ms`,
+difference behind, and the band absorbs small drift. The band is the blocks the chain produces in two seconds at its block time,
 from 1 to 20, the same span of time on a 250 ms chain and a 12 s chain. A route
 whose lag exceeds the band is deferred behind the others in its health tier
 until a later round measures it within the band. Client head reads and
 `newHeads` events between rounds never change a route's moving-head verdict.
+
+Head comparison takes the chain's block time from the profile's
+`block_time_ms` when it sets one, even when that value is wrong for the chain.
+Otherwise it uses the value for that chain ID in the copy of
+`config/profiles/public.yml` that Lasso was built with, and otherwise 12 s; a
+`public.yml` edited or mounted after the build does not change it. For a chain
+with neither and at least two upstreams, Lasso logs a warning naming
+`block_time_ms` when the node first publishes that profile's chain, and again
+after the chain's configuration changes or the node restarts, since on a faster chain 12 s blocks make an upstream
+polled a moment ago look behind for blocks it has. The shipped value
+applies to head comparison: the round credit, the band, the credit for a fixed
+block, the reference window and, under `head_policy`, the floor lifetime (the
+agreement window plus one block time, so 2.25 s rather than 14 s on Arbitrum
+One). Head-poll intervals, observation freshness and the head policy's maximum
+head age follow the profile's own `block_time_ms`, so a chain that leaves it
+out keeps polling every 12 s. Set `block_time_ms` to choose any of these
+values yourself.
 
 A round judges a profile's routes only when at least two of its upstreams
 answered. Two heights cannot show which one is wrong, so the higher one is the
@@ -119,7 +136,8 @@ A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the
 same upstreams, and so do unobserved and stale routes. A read at a fixed block,
 in any profile, defers a route whose fresh observation stays short of that
-block even after crediting the blocks the chain could have produced since. A
+block even after crediting the blocks the chain could have produced since, at
+twice the rate of its block time. A
 route whose round lag exceeds the band, and whose fresh observation stays more
 than the band below the height that round said it should have reached (its
 answer plus its lag), gets no such credit, so a measured laggard is deferred for

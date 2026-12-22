@@ -198,10 +198,7 @@ defmodule Lasso.BlockSync.ClientObservation do
           observed_at_ms: observed_at_ms,
           origin_member_id: Topology.self_node_id(),
           poll_references: references,
-          attributes: %{
-            collection: :client,
-            evidence_freshness_ms: plan.head_scope.policy.reference_freshness_ms
-          }
+          attributes: %{collection: :client}
         })
       )
     end

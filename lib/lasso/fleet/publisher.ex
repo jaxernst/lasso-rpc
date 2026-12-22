@@ -427,7 +427,7 @@ defmodule Lasso.Fleet.Publisher do
   defp prepare_snapshot(fleet, generation, projection, previous, revisions) do
     {rows, plans, budgets} = Catalog.build_view(generation, fleet)
     config = ConfigView.build(fleet)
-    report_warnings(fleet)
+    report_warnings(fleet, previous)
     publication_barrier(:after_catalog_populate, generation)
 
     routes = Catalog.routing_control_routes(rows)
@@ -475,13 +475,31 @@ defmodule Lasso.Fleet.Publisher do
       {:error, {:catalog_publication_failed, message}}
   end
 
-  defp report_warnings(fleet) do
+  defp report_warnings(fleet, previous) do
+    published =
+      case previous do
+        %{fleet: %{profiles: profiles}} -> profiles
+        _none -> %{}
+      end
+
     for warning <- fleet.warnings do
       case warning do
         %{kind: :chain_config, profile: profile, chain: chain, reason: reason} ->
           Logger.warning(
             "Chain #{chain} validation failed for profile #{profile}: #{inspect(reason)}"
           )
+
+        # Logged when the chain is first published or its configuration changes, not again
+        # each time another profile is published.
+        %{kind: :block_time_unset, profile: profile, chain: chain} ->
+          if get_in(published, [profile, chain]) != get_in(fleet.profiles, [profile, chain]) do
+            Logger.warning(
+              "Chain #{chain} in profile #{profile} sets no block_time_ms and Lasso ships none " <>
+                "for it, so head comparison assumes 12 s blocks. On a faster chain that " <>
+                "defers upstreams for blocks they already have. Set block_time_ms to the " <>
+                "chain's block time."
+            )
+          end
 
         %{reason: :instance_identity_collision} ->
           metadata = %{
