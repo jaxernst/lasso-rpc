@@ -706,39 +706,40 @@ its fetch while the fetch is younger than 500 ms and watches the fetch's process
 is left to fill the cache and the request reports `evidence_late` without waiting on it, as it
 does at once when a fetch it joined ends without evidence for it. A claim whose process died is
 taken over by the next request that finds it. The fetch takes the routes a system selection
-returns for the block's `eth_getBlockReceipts`, from one capture of the profile in the scope
-the request was admitted with, narrowed to the providers the profile's routes allow for all
-three evidence methods (`Selection.route_all/2`), under the request's exclusions and the
-routes' declared history. So an upstream the profile never asks for logs can still supply
-evidence. The selection uses HTTP unless the request pins a transport, so a provider reachable
-only over WebSocket supplies evidence only as the answering route, and a socket that is down is
-not asked for on each fetch. It ranks with `:priority` for a priority request and as load
-balancing otherwise, since source speed decides the order. A read is pinned to the channel the
-selection chose and can only be refused, never moved to another provider. A request pinned to a
-provider takes its next three candidates instead, so a strict pin reads only its provider. The
-attempt's own route is added when the narrowed capture still holds its instance, one route per
-upstream instance, opening a channel no request has used yet for at most
-500 ms, and the fetch orders them by how long each instance's last evidence took in the profile
+returns for the block's `eth_getBlockReceipts`, from one capture of the profile in the scope the
+request was admitted with, narrowed to the providers the profile's routes allow for all three
+evidence methods (`Selection.route_all/2`), under the request's exclusions and the routes'
+declared history. So an upstream the profile never asks for logs can still supply evidence. The
+selection uses HTTP unless the request pins a transport, so a provider reachable only over
+WebSocket supplies evidence only as the answering route, and a socket that is down is not asked
+for on each fetch. It ranks with `:priority` for a priority request and as load balancing
+otherwise, since source speed decides the order. A read is pinned to the channel the selection
+chose and can only be refused, never moved to another provider. A request pinned to a provider
+takes its next three candidates instead, so a strict pin reads only its provider. The attempt's
+own route is added when the narrowed capture still holds its instance, one route per upstream
+instance, opening a channel no request has used yet for at most 500 ms, and the fetch orders
+them by how long each instance's last evidence took in the profile
 (`LassoCore.LogEvidence.source_order/3`). Other instances that took at most 300 ms come first,
 then those with no time younger than five minutes, each in the selection's order, so an untimed
 instance is tried only while no quick one is known; then the rest, fastest first, with an
 untimed answering route before any route known to be slow. A completed header and receipts read
 records its time; a header alone, a block the node already held, evidence that does not verify,
 or a route out of time records its time only when it is over 300 ms, since receipts are the slow
-part. A read the upstream answers with an error (an HTTP error, a 429 or a method refusal
-among them), with something unreadable, with a header for another block, or with evidence that
-does not hash to what it claims records a failure, which puts the instance after every other
-until it is five minutes old (`LassoCore.LogEvidence.speed/3`). A method refusal learned from
-client traffic never covers these reads, since a refusal for a fixed block cannot show the
-method fails at head. A header for another block is the upstream's fault even across a fork, as
-an honest node answers a number with its block at that number. Lasso's own refusal of a read
-(its capacity or response byte budget), a read that never left the node, a crash of the read's
-process and evidence in a format Lasso cannot read record nothing. When every route's last read
-failed, as on a chain whose receipts never verify, a fetch reads one route and no second, so a
-cold block costs one header and one receipts read and the answer is served unverified. A slow independent source therefore costs the full wait about once in five minutes.
-Until its time expires, blocks that need only a header are read elsewhere too, and when no other
-instance is quick they read the answering route's own evidence, which judges its answer
-`same_source` and a later candidate's answer independently.
+part. A read the upstream answers with an error (an HTTP error, a 429 or a method refusal among
+them), with something unreadable, with a header for another block, or with evidence that does
+not hash to what it claims records a failure, which puts the instance after every other until it
+is five minutes old (`LassoCore.LogEvidence.speed/3`). A method refusal learned from client
+traffic never covers these reads, since a refusal for a fixed block cannot show the method fails
+at head. A header for another block is the upstream's fault even across a fork, as an honest
+node answers a number with its block at that number. Lasso's own refusal of a read (its capacity
+or response byte budget), a read that never left the node, a crash of the read's process and
+evidence in a format Lasso cannot read record nothing. When every route's last read failed, as
+on a chain whose receipts never verify, a fetch reads one route and no second, so a cold block
+costs one header and one receipts read and the answer is served unverified. A slow independent
+source therefore costs the full wait about once in five minutes. Until its time expires, blocks
+that need only a header are read elsewhere too, and when no other instance is quick they read
+the answering route's own evidence, which judges its answer `same_source` and a later
+candidate's answer independently.
 
 The fetch skips a route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
 `eth_getBlockReceipts`, by declaration or as
