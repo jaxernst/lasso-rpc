@@ -165,8 +165,9 @@ for arg; do
   [ "\$arg" = push ] || continue
   [ -e "$work/moved-once" ] && [ $1 = once ] && break
   touch "$work/moved-once"
-  new=\$("$real_git" --git-dir="$bare" commit-tree -p $branch -m other "$branch^{tree}")
-  "$real_git" --git-dir="$bare" update-ref refs/heads/$branch "\$new"
+  new=\$("$real_git" -c user.name=other -c user.email=other@example.invalid --git-dir="$bare" \\
+    commit-tree -p $branch -m other "$branch^{tree}") || exit 99
+  "$real_git" --git-dir="$bare" update-ref refs/heads/$branch "\$new" || exit 99
   echo "\$new" > "$work/moved"
   break
 done
