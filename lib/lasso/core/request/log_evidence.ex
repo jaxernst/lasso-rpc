@@ -746,7 +746,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp confirm(verdict, plan, rows, channel, until_us) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->
-        {verdict, plan}
+        {vouched(verdict, plan, channel, until_us), plan}
 
       blocks ->
         outcomes =
@@ -855,35 +855,68 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
-  # One header read now, from the answering route, or when it cannot be used from one that is
-  # neither the evidence's source nor the answering route. A header naming another hash never
-  # becomes the profile's hint, and drops the one at its height.
-  defp recheck(plan, {{:number, number} = selector, hash}, channel, until_us) do
+  # A match on a block the profile's hint supplied from the answering route rests on that route's
+  # word alone, so one header from another route within the same wait must not name another hash.
+  # One that does holds the answer as disputed, with the evidence, its source and the hint kept, so
+  # only a match on another source's evidence replaces it.
+  defp vouched(:matched, plan, channel, until_us) do
+    own =
+      for selector <- plan.hinted,
+          Map.get(plan.sources, selector) == channel.instance_id,
+          {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <-
+            [Map.get(plan.results, selector)],
+          do: {selector, hash}
+
+    disputed? = fn block ->
+      compare(plan, block, other_route(plan, block, channel, until_us), until_us) == :other
+    end
+
+    if Enum.any?(own, disputed?), do: {:unverified, :sources_disagree}, else: :matched
+  end
+
+  defp vouched(verdict, _plan, _channel, _until_us), do: verdict
+
+  # One header read now, from the answering route, or when it cannot be used from another. A header
+  # naming another hash never becomes the profile's hint, and drops the one at its height.
+  defp recheck(plan, {{:number, number}, _hash} = block, channel, until_us) do
+    with :other <-
+           compare(plan, block, confirming_route(plan, block, channel, until_us), until_us) do
+      Cache.drop_hint(plan.scope, number)
+      :other
+    end
+  end
+
+  defp compare(plan, {selector, hash}, route, until_us) do
     with true <- until_us > now_us(),
-         %Channel{} = route <- confirming_route(plan, selector, channel, until_us),
+         %Channel{} <- route,
          {:ok, json} <- header_at(route, plan, selector, until_us),
          {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(selector, header) do
-      if header.hash == hash do
-        :same
-      else
-        Cache.drop_hint(plan.scope, number)
-        :other
-      end
+      if header.hash == hash, do: :same, else: :other
     else
       _no_header -> :none
     end
   end
 
-  defp confirming_route(plan, selector, channel, until_us) do
+  defp confirming_route(plan, block, channel, until_us) do
     if usable?(channel, ["eth_getBlockByNumber"]) do
       channel
     else
-      {first, rest} = plan.candidates
-      excluded = [Map.get(plan.sources, selector), channel.instance_id]
-      routes = routes(first, rest, plan.scope, selector, until_us)
-      Enum.find(routes, &(&1.instance_id not in excluded))
+      other_route(plan, block, channel, until_us)
     end
+  end
+
+  # The quickest usable route, as `by_speed/3` orders them, that is neither the evidence's source
+  # nor the answering route.
+  defp other_route(plan, {selector, _hash}, channel, until_us) do
+    {first, rest} = plan.candidates
+    excluded = [Map.get(plan.sources, selector), channel.instance_id]
+    routes = routes(first, rest, plan.scope, selector, until_us)
+
+    {routes, _spare} =
+      by_speed(plan.scope, Enum.reject(routes, &(&1.instance_id in excluded)), channel)
+
+    List.first(routes)
   end
 
   # One header read within the answer's remaining wait; one still out then finishes on its own.

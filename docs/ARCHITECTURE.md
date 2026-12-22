@@ -798,11 +798,16 @@ holds, since the caller, not an upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A request uses a cached block only when it names the hash or its own
-profile's hint does. That block, like one read for an earlier attempt of the same request, can
-have come from the answering upstream itself, so an upstream that invented a block can have its
-own later answer matched against it; that result is `same_source`: no other upstream vouched for
-the block. Pins and exclusions scope only the fetches a request starts: a pinned
-request can join a fetch, or use a hint, that another of its profile's routes supplied.
+profile's hint does. When the profile's hint led to a block the answering upstream supplied
+itself, a match on it waits for one header at that number from the quickest other route, as
+evidence reads order them, within the same wait: a header naming another hash holds the answer
+(`sources_disagree`) with the block, its source and the hint kept, so only a match on another
+upstream's evidence replaces it. With no such header in time, or no other route to read, as for
+a pinned request, the match stands as `same_source`, as does one on a block the answering
+upstream supplied for this request or an earlier attempt of it, or one the request names by hash:
+no other upstream vouched for the block. Pins and exclusions scope only the fetches a request
+starts: a pinned request can join a fetch, or use a hint, that another of its profile's routes
+supplied.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
@@ -817,12 +822,13 @@ against every requested block. Evidence for a numbered block never convicts an a
 source's word alone when the answer names no row in that block, or names another block there.
 At any height, such an answer is convicted only when one header read during the request reports
 the evidence's hash. That header comes from the answering upstream, whose own block then shows
-its answer wrong, or, when its route cannot be used, from a route that is neither the answering
-upstream nor the evidence's source. The read gets the rest of the answer's wait. A header naming
-another hash leaves the answer unverified (`sources_disagree`), never becomes the profile's
-hint, and drops the hint at its height; no header in time leaves it `unconfirmed`, as with a
-provider that has not reached the block yet. When that block's evidence came from the cache
-through the profile's hint, as after a reorg or a block most providers invented, the hint
+its answer wrong, or, when its route cannot be used, from the quickest route, as evidence reads
+order them, that is neither the answering upstream nor the evidence's source. The read gets
+the rest of the answer's wait. A header naming another hash leaves the answer unverified
+(`sources_disagree`), never becomes the profile's hint, and drops the hint at its height; no
+header in time leaves it `unconfirmed`, as with a provider that has not reached the block yet.
+When that block's evidence came from the cache through the profile's hint, as after a reorg
+or a block most providers invented, the hint
 outlived what it named: the block is fetched again once per request, within the rest of the
 same wait, as any fetch the request starts (one header read by number, then its receipts by
 hash when the filter's bloom admits the block and the node does not already hold it, and the

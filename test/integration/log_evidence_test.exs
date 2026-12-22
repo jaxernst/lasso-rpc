@@ -451,6 +451,62 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a liar's answer on the block it planted is held for an honest one", %{chain: chain} do
+    add_upstreams(chain, [
+      {"x", forged_rows(), invented(:absent_log)},
+      {"a", [], block()},
+      {"b", [], block()}
+    ])
+
+    read = &get_logs(chain, %{"address" => @absent}, &1)
+
+    assert %{"result" => forged} = read.("/rpc/provider/x/#{chain}")
+    assert forged == forged_rows()
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    # a's header disputes the block x planted; a's own answer then reads it again from b.
+    assert %{"result" => []} = read.(nil)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"x", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
+  end
+
+  test "an honest answer on its own remembered block is served when a liar disputes it", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], block()}, {"x", :server_error, invented(:absent_log)}])
+    read = &get_logs(chain, %{"address" => @absent}, &1)
+
+    assert %{"result" => []} = read.("/rpc/provider/a/#{chain}")
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    assert %{"result" => []} = read.(nil)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+    assert %{{"a", "eth_getLogs"} => 1, {"x", "eth_getBlockByNumber"} => 1} = calls()
+  end
+
+  test "a remembered block with no other route to confirm it costs no read", %{chain: chain} do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    read = fn -> get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}") end
+
+    assert %{"result" => result} = read.()
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    assert %{"result" => ^result} = read.()
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
   test "a row invented in a block whose bloom excludes the filter is refused", %{chain: chain} do
     invented = [Map.put(hd(expected()), "address", @absent)]
     add_upstreams(chain, [{"a", invented, block()}, {"b", [], block()}])
@@ -980,9 +1036,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getBlockReceipts"} => 1
            }
 
+    # a's own block stands once b's header names it too.
     assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
     assert_verdict(:matched, :same_source)
-    assert calls() == %{{"a", "eth_getLogs"} => 1}
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
   end
 
   test "evidence the first source cannot give is read from a second", %{chain: chain} do
@@ -1400,9 +1457,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
     assert_verdict(:matched, :same_source)
 
+    # One header from a convicts a's answer, the other confirms the block b supplied.
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getLogs"} => 1
            }
   end
