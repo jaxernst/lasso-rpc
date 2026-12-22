@@ -7,8 +7,11 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   Each candidate becomes a mock provider that replies after the candidate's delay, with its head
   planted in the block registry and given to its head probe, or with a head probe that fails
   when its head is unknown. A block reaches a provider at one moment: the registry moves its
-  head, and from then on its probe and its calls see the block. A refusal becomes dispatch
-  capacity denied until it clears, or throughout, and shared instances become separate ones.
+  head, and from then on its probe and its calls see the block. An open circuit becomes a
+  breaker opened before the read, with the time it clears as the breaker's recovery, so it
+  half-opens during the read. Breakers share one recovery, so a read opens either the first
+  circuit that clears or every one that stays open, and any other refusal becomes dispatch
+  capacity denied until it clears, or throughout. Shared instances become separate ones.
   The read is a client `eth_getBalance` at block 100 with a 2 s timeout under the priority
   strategy, run twice, each on a fresh chain. The hedged read meets unmeasured routes and hedges
   after 200 ms with the spare send. Before the serial read, every route records three 500 ms
@@ -123,18 +126,11 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   # the first attempt fails, nothing is in flight and the circuit is still open, so the walk
   # drops it and is never sent to it, as the serial read is.
   test "a hedged read gives the serial read's outcome when a circuit opens before the hedge" do
-    original = Application.get_env(:lasso, :circuit_breaker)
-    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 500)
-
-    on_exit(fn ->
-      if original,
-        do: Application.put_env(:lasso, :circuit_breaker, original),
-        else: Application.delete_env(:lasso, :circuit_breaker)
-    end)
+    open_until = {:blocked_until, 500, {:route, :walk_on}}
 
     fleet = [
       HedgeFleet.turn(0, {:failure, 0, :network_error, :fallback, %{}}, 400, :open),
-      Map.put(HedgeFleet.turn(1, {:ok, 1}, 0, :open), :open, true),
+      Map.put(HedgeFleet.turn(1, {:ok, 1}, 0, open_until), :circuit, true),
       HedgeFleet.turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
     ]
 
@@ -145,6 +141,17 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     assert hedged.answered == serial.answered
     assert Enum.map(serial.calls, &elem(&1, 0)) == [0, 2]
     assert Enum.map(hedged.calls, &elem(&1, 0)) == [0, 2]
+  end
+
+  test "a hedged read gives the serial read's answer when a steer reaches a refusal" do
+    fleet = HedgeFleet.steer_to_refusal()
+    serial = read(0, fleet, :serial)
+    hedged = read(0, fleet, :hedged)
+    simulated = simulate(fleet)
+    runs = inspect(%{serial: serial, hedged: hedged, simulated: simulated}, limit: :infinity)
+
+    assert serial.answered == 3, runs
+    assert hedged.answered == serial.answered, runs
   end
 
   defp search(seed, cooldown) do
@@ -244,14 +251,15 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
         }
       end
 
-    setup_providers(specs, chain: chain)
+    {recovery, circuits} = circuits(fleet)
+    with_recovery(recovery, fn -> setup_providers(specs, chain: chain) end)
     instances = for upstream <- fleet, do: instance(chain, tag, upstream)
     if arm == :serial, do: Enum.each(Enum.zip(fleet, instances), &measure(chain, tag, &1))
 
     for {upstream, instance} <- Enum.zip(fleet, instances) do
       if upstream.head, do: :ok = Registry.put_height(chain, instance, upstream.head, :http, %{})
 
-      if Map.get(upstream, :open) do
+      if upstream.route in circuits do
         CircuitBreaker.open({instance, :http})
         assert CircuitBreaker.get_state({instance, :http}).state == :open
       end
@@ -259,9 +267,11 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     now = System.monotonic_time(:millisecond)
 
-    for {route, until} <- Enum.map(fleet, &{&1.route, denied_until(&1)}), until != nil do
-      :persistent_term.put({DeniesUntil, "#{tag}-#{route}"}, {now + until, observer})
-    end
+    for %{route: route} = upstream <- fleet,
+        route not in circuits,
+        until <- [denied_until(upstream)],
+        until != nil,
+        do: :persistent_term.put({DeniesUntil, "#{tag}-#{route}"}, {now + until, observer})
 
     arrivals =
       for {%{catchup: {at, head, _result}} = upstream, instance} <- Enum.zip(fleet, instances) do
@@ -345,6 +355,31 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   defp instance(chain, tag, upstream),
     do: Catalog.lookup_instance_id("public", chain, "#{tag}-#{upstream.route}")
+
+  # The circuits a read opens before it starts and the recovery they share. A circuit that
+  # clears during the read sets it, and every other refusal is then by dispatch capacity.
+  defp circuits(fleet) do
+    case Enum.find(fleet, &match?(%{circuit: true, gate: {:blocked_until, _, _}}, &1)) do
+      %{route: route, gate: {:blocked_until, at, _reason}} ->
+        {at, [route]}
+
+      nil ->
+        {60_000, for(%{circuit: true, gate: {:blocked, _}, route: route} <- fleet, do: route)}
+    end
+  end
+
+  defp with_recovery(recovery, fun) do
+    original = Application.get_env(:lasso, :circuit_breaker)
+    Application.put_env(:lasso, :circuit_breaker, recovery_timeout: recovery)
+
+    try do
+      fun.()
+    after
+      if original,
+        do: Application.put_env(:lasso, :circuit_breaker, original),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end
+  end
 
   defp denied_until(%{gate: {:blocked_until, at, _reason}}), do: at
   defp denied_until(%{gate: {:blocked, _reason}}), do: 60_000

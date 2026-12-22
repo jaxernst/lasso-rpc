@@ -74,6 +74,19 @@ defmodule LassoCore.EngineHedgeSearchTest do
     end
   end
 
+  test "a hedged read gives the serial walk's answer when a steer reaches a refusal" do
+    fleet = HedgeFleet.steer_to_refusal()
+    serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
+    assert HedgeFleet.served(fleet, serial) == {:answer, 3}, inspect(serial.log, limit: :infinity)
+    assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 3]
+
+    for policy <- [@within_cap, @spare] do
+      hedged = EngineSimulation.run(policy, @deadline, fleet, HedgeFleet.walk(hedge_after: 200))
+      log = inspect(hedged.log, limit: :infinity)
+      assert HedgeFleet.served(fleet, hedged) == {:answer, 3}, log
+    end
+  end
+
   defp search(seed, cooldown) do
     %{fleet: fleet, hedge_after: hedge_after, spare?: spare?} = HedgeFleet.draw(seed, cooldown)
     policy = if spare?, do: @spare, else: @within_cap

@@ -49,6 +49,27 @@ defmodule Lasso.Test.HedgeFleet do
   end
 
   @doc """
+  A steer that reaches a refusal beside a hung hedge. The first and second candidates have no
+  known head: the first finds the block missing at 769 ms and the second hangs. The third has
+  the block but is refused until 938 ms and reverts 750 ms after it is sent, and the fourth is
+  below the block until it arrives at 102 ms. The serial walk sends to the first, drops the
+  refused third when the missing block steers it there, and the fourth answers at 984 ms.
+  """
+  def steer_to_refusal do
+    blocked = {:blocked_until, 938, {:route, :walk_on}}
+    catchup = {102, @height, {:ok, 3}}
+    revert = {:failure, 2, :execution_revert, :terminal, %{}}
+
+    [
+      turn(0, missing(0), 769, :open),
+      %{turn(1, {:ok, 1}, 0, :open) | kind: :hang, result: :hang},
+      %{turn(2, revert, 750, blocked) | kind: :revert, head: @height},
+      %{turn(3, missing(3), 215, :open) | kind: :catchup, head: @height - 1}
+      |> Map.put(:catchup, catchup)
+    ]
+  end
+
+  @doc """
   The replays of a candidate's changes during the read, each named, with the change removed
   both ways: a refusal that clears never refusing or refusing throughout, and a block that
   arrives there from the start or never arriving.
@@ -154,14 +175,17 @@ defmodule Lasso.Test.HedgeFleet do
   defp gate(upstream, :open, _cooldown), do: upstream
 
   defp gate(upstream, :circuit, :short),
-    do: %{upstream | gate: {:blocked_until, :rand.uniform(999), {:route, :walk_on}}}
+    do: circuit(%{upstream | gate: {:blocked_until, :rand.uniform(999), {:route, :walk_on}}})
 
-  defp gate(upstream, :circuit, :default), do: %{upstream | gate: {:blocked, {:route, :walk_on}}}
+  defp gate(upstream, :circuit, :default),
+    do: circuit(%{upstream | gate: {:blocked, {:route, :walk_on}}})
 
   defp gate(upstream, :clears, _cooldown),
     do: %{upstream | gate: {:blocked_until, :rand.uniform(1_500), {:route, :walk_on}}}
 
   defp gate(upstream, :quota, _cooldown), do: Map.put(upstream, :refusal, {:budget, 1_000})
+
+  defp circuit(upstream), do: Map.put(upstream, :circuit, true)
 
   defp pick(weighted) do
     roll = :rand.uniform(Enum.sum(Keyword.values(weighted)))
