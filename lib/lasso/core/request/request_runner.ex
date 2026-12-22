@@ -114,7 +114,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp hedge_send(ctx) do
     if ctx.method in @pinned_state_reads and MissingBlock.height(ctx) != nil,
-      do: :spare,
+      do: :within_cap,
       else: :within_cap
   end
 
@@ -404,9 +404,6 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp reserve_send(budget, {instance, transport} = route, now, fallback, route),
-    do: Budget.reserve_return(budget, instance, transport, now, fallback)
-
   defp reserve_send(budget, {instance, transport}, now, fallback, _return),
     do: Budget.reserve_dispatch(budget, instance, transport, now, fallback)
 
@@ -659,7 +656,7 @@ defmodule Lasso.RPC.RequestRunner do
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
 
-        beside? = report.role == :hedge or map_size(state.runs) > 0
+        beside? = report.role == :hedge
 
         case report.refusal do
           {:refused, delay, elapsed} when beside? ->

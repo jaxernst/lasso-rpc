@@ -235,17 +235,6 @@ defmodule LassoCore.Engine do
   # skipped the held candidate, and walking on never loses an answer. The held error is the
   # one the serial walk reaches first: attempts follow its order until a missing block steers
   # the walk, and after that only a lead is surely reached before the attempts sent after it.
-  defp record(
-         %{pending: [_other], lead: lead, held: held} = state,
-         id,
-         {:failure, _, category, :terminal, _},
-         _now_us
-       )
-       when id != lead and category != :execution_revert do
-    held = if serial_first?(state, id), do: id, else: held
-    {%{hold_error(state, id, category) | stop_dispatch: {:terminal, id}, held: held}, []}
-  end
-
   defp record(%{held: held} = state, id, {:failure, _, category, :terminal, _}, _now_us)
        when held != :none and category != :execution_revert do
     if serial_first?(state, id),
