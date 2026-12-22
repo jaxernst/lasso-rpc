@@ -234,6 +234,26 @@ defmodule LassoCore.LogEvidenceTest do
            })
   end
 
+  test "finding/5 names whose evidence a verdict rests on and the blocks it checked", ctx do
+    first = {:number, ctx.number}
+    second = {:number, ctx.number + 1}
+    evidence = %{first => {:verified, ctx.block}, second => {:unverified, :evidence_late}}
+    sources = %{first => :b, second => :c}
+
+    assert LogEvidence.finding(:matched, [first, second], evidence, sources, :a) ==
+             %{verdict: :matched, basis: :independent, blocks: [ctx.block.hash]}
+
+    assert %{basis: :same_source} =
+             LogEvidence.finding(:matched, [first, second], evidence, sources, :c)
+
+    ruled_out = %{first => {:ruled_out, ctx.header}}
+
+    assert %{basis: :none, blocks: [hash]} =
+             LogEvidence.finding(:matched, [first], ruled_out, %{}, :a)
+
+    assert hash == ctx.header.hash
+  end
+
   test "facts/1 reports a match as verified only with whose headers it rests on" do
     hash = <<1::256>>
 

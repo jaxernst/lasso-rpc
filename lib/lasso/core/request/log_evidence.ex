@@ -15,11 +15,10 @@ defmodule Lasso.RPC.LogEvidence do
   mark. A route with a declared request budget, or one that refuses a method the evidence needs,
   is never used. Receipts are read only when a waiting filter's bloom admits the block, or when
   an answer has rows while the header is still out. Fetches run outside the request's send
-  budget, each read with its method's ordinary timeout. Verified headers and blocks are cached
-  per chain by hash, within `cache_bytes/0` for the node, so later reads of the block take no
-  further call. A fetch, and the hint from a block number to its hash, belong to the request's
-  profile: one profile's providers never decide which block another profile's request is
-  checked against.
+  budget, each read with its method's ordinary timeout. `Lasso.RPC.LogEvidence.Cache` keeps
+  what they verify, so later reads of the block take no further call. A fetch belongs to the
+  request's profile: one profile's providers never decide which block another profile's
+  request is checked against.
 
   An accepted answer waits for missing evidence at most `wait_ms/0` in all per request, and
   never past the request deadline less `delivery_reserve_us/0`. Late, failed or unreadable
@@ -34,7 +33,9 @@ defmodule Lasso.RPC.LogEvidence do
 
   alias Lasso.Config.MethodPolicy
   alias Lasso.Core.Request.ExecutionScope
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.RPC.{ChainState, Channel, LogProof, RequestContext, RequestOptions}
+  alias Lasso.RPC.LogEvidence.Cache
   alias Lasso.RPC.Providers.AdapterFilter
   alias Lasso.RPC.RequestPipeline
   alias Lasso.RPC.Response.{Capacity, Success}
@@ -42,10 +43,8 @@ defmodule Lasso.RPC.LogEvidence do
   alias LassoCore.LogEvidence
 
   @table :lasso_log_evidence
-  @order :lasso_log_evidence_order
   @wait_ms 500
   @delivery_reserve_us 50_000
-  @cache_bytes 64 * 1024 * 1024
   @max_fetches 32
   @lookahead 3
   @event [:lasso, :rpc, :log_evidence]
@@ -54,15 +53,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   @spec create_table!() :: atom()
   def create_table! do
-    :ets.new(@order, [:named_table, :public, :ordered_set, write_concurrency: true])
-
-    :ets.new(@table, [
-      :named_table,
-      :public,
-      :set,
-      read_concurrency: true,
-      write_concurrency: true
-    ])
+    Cache.create_tables!()
+    :ets.new(@table, [:named_table, :public, :set, write_concurrency: true])
   end
 
   @doc "The most an answer waits for evidence, per request."
@@ -80,13 +72,6 @@ defmodule Lasso.RPC.LogEvidence do
   """
   @spec enabled?() :: boolean()
   def enabled?, do: Application.get_env(:lasso, :log_evidence, true) != false
-
-  @doc """
-  The most the node's cache of verified headers and blocks holds, in bytes: 64 MB unless the
-  `:lasso, :log_evidence_cache_bytes` application setting says otherwise.
-  """
-  @spec cache_bytes() :: pos_integer()
-  def cache_bytes, do: Application.get_env(:lasso, :log_evidence_cache_bytes, @cache_bytes)
 
   @doc """
   Starts the evidence for a client's logs request as it sends its first attempt, unless the
@@ -127,7 +112,7 @@ defmodule Lasso.RPC.LogEvidence do
   @spec check(plan(), map()) :: {LogEvidence.finding(), plan()}
   def check({:uncovered, reason} = plan, walk) do
     emit({:unverified, reason}, :none, 0, walk)
-    {finding({:unverified, reason}, :none, []), plan}
+    {unverified(reason), plan}
   end
 
   def check(%{} = plan, %{ctx: ctx, attempt: %{decision: {:ok, %Success{} = answer}}} = walk) do
@@ -149,20 +134,19 @@ defmodule Lasso.RPC.LogEvidence do
       end
 
     waited_us = now_us() - started_us
-    basis = basis(plan, walk.channel)
-    emit(verdict, basis, waited_us, walk, plan.calls)
-
-    {finding(verdict, basis, blocks(plan)),
-     %{plan | waited_us: plan.waited_us + waited_us, calls: 0}}
+    answering = walk.channel.instance_id
+    finding = LogEvidence.finding(verdict, plan.selectors, plan.results, plan.sources, answering)
+    emit(verdict, finding.basis, waited_us, walk, plan.calls)
+    {finding, %{plan | waited_us: plan.waited_us + waited_us, calls: 0}}
   rescue
     error ->
       Logger.warning("Log evidence check failed: #{Exception.message(error)}")
-      {finding({:unverified, :evidence_failed}, :none, []), plan}
+      {unverified(:evidence_failed), plan}
   end
 
-  def check(plan, _walk), do: {finding({:unverified, :unreadable_answer}, :none, []), plan}
+  def check(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
-  defp finding(verdict, basis, blocks), do: %{verdict: verdict, basis: basis, blocks: blocks}
+  defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
@@ -192,7 +176,6 @@ defmodule Lasso.RPC.LogEvidence do
       selectors: selectors,
       filter: filter,
       results: %{},
-      headers: %{},
       fetchers: %{},
       alias: :erlang.alias(),
       sources: %{},
@@ -211,7 +194,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp cached(scope, selector, filter) do
-    case cached_evidence(scope, selector) do
+    case Cache.get(scope, selector) do
       {:verified, block, source} ->
         {:settled, {:verified, block}, source}
 
@@ -402,7 +385,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
-      put_header(fetch.scope, fetch.selector, header, fetch.route.instance_id)
+      Cache.put_header(fetch.scope, fetch.selector, header, fetch.route.instance_id)
       deliver(fetch.subscribers, fetch.selector, {:header, header})
       fetch = maybe_receipts(%{fetch | header: {header, json}}, fetch.subscribers, header)
 
@@ -430,7 +413,7 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp block(fetch, json, receipts) do
     evidence = LogProof.verify_block(json, receipts)
-    put_block(fetch.chain_id, evidence, fetch.route.instance_id)
+    Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
     {:done, fetch, evidence}
   end
 
@@ -537,11 +520,11 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp timeout_ms(method), do: MethodPolicy.timeout_for(method)
 
-  # An answer with rows needs receipts even while a header is still out.
+  # An answer with rows needs receipts even while a header is still out. A fetch whose header
+  # already admitted the block is reading them, so the message changes nothing there.
   defp request_receipts(plan) do
     for {selector, pid} <- plan.fetchers,
         not Map.has_key?(plan.results, selector),
-        not Map.has_key?(plan.headers, selector),
         do: send(pid, :receipts_now)
 
     :ok
@@ -594,8 +577,6 @@ defmodule Lasso.RPC.LogEvidence do
   # A header settles its block only when it is the requested block and its bloom rules this
   # request's filter out. A failure never replaces evidence that already arrived.
   defp take(plan, {_alias, selector, {:header, header}}) do
-    plan = %{plan | headers: Map.put(plan.headers, selector, header)}
-
     if not Map.has_key?(plan.results, selector) and LogEvidence.names?(selector, header) and
          LogProof.bloom(header, plan.filter) == :ruled_out,
        do: put_result(plan, selector, {:ruled_out, header}),
@@ -673,37 +654,24 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  # Whose headers the verdict rests on: the answering upstream's own for any block makes the
-  # whole verdict same-source.
-  defp basis(%{sources: sources}, %Channel{instance_id: answering}) do
-    cond do
-      map_size(sources) == 0 -> :none
-      answering in Map.values(sources) -> :same_source
-      true -> :independent
-    end
-  end
-
-  # The blocks whose verified evidence the verdict was judged against, by hash.
-  defp blocks(%{selectors: selectors, results: results}) do
-    for selector <- selectors,
-        {kind, %{hash: hash}} <- [Map.get(results, selector)],
-        kind in [:verified, :ruled_out],
-        do: hash
-  end
-
-  # The usable routes among the request's next candidates in the attempt's profile, one per
-  # upstream instance: other instances before the attempt's own route, and routes whose last
-  # evidence read missed the wait bound after the rest.
+  # The usable routes among the request's next candidates, one per upstream instance. Other
+  # instances come before the attempt's own route, which may also appear in the candidates on
+  # another transport. Routes whose last evidence read missed the wait bound come after the
+  # rest, in a fresh order each time so that a slow route that recovers is read again even when
+  # every route is marked. Candidates all come from the request's one routing profile.
   defp routes(scope, channel, rest, deadline_us) do
     others =
       rest
       |> peek(deadline_us, @lookahead, [])
-      |> Enum.filter(&(&1.instance_id != channel.instance_id and &1.profile == channel.profile))
+      |> Enum.reject(&(&1.instance_id == channel.instance_id))
 
-    (others ++ [channel])
-    |> Enum.filter(&usable?/1)
-    |> Enum.uniq_by(& &1.instance_id)
-    |> Enum.sort_by(&(pace(scope, &1) == :slow))
+    {ready, slow} =
+      (others ++ [channel])
+      |> Enum.filter(&usable?/1)
+      |> Enum.uniq_by(& &1.instance_id)
+      |> Enum.split_with(&(pace(scope, &1) == :ok))
+
+    ready ++ Enum.shuffle(slow)
   end
 
   # Whether a route's last evidence read for the profile missed the wait bound. Any read that
@@ -752,87 +720,13 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp peek(_source, _deadline_us, _n, acc), do: Enum.reverse(acc)
 
+  # A provider with a declared request budget is never read for evidence, whatever its role.
   defp usable?(%Channel{} = channel) do
-    config = channel.template_provider_config || %{}
-
-    Map.get(config, :request_budget) == nil and
+    not UpstreamAdmission.declared?(channel.template_provider_config) and
       Enum.all?(
         ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"],
         &AdapterFilter.method_supported?(channel, &1)
       )
-  end
-
-  # The cache holds verified headers and blocks by hash, shared by the chain's profiles because
-  # a hash proves its content, and a hint from each number read to the hash of the header the
-  # profile's own route returned at it. A hint, and a fetch claim, belong to the profile whose
-  # route supplied them: a header proves only its own hash, so one profile's provider never
-  # names the block at a height for another profile. A reorg only moves a hint. Entries leave
-  # oldest first once the node's total passes the bound.
-  defp cached_evidence({chain_id, _profile}, {:hash, hash}), do: cached_hash(chain_id, hash)
-
-  defp cached_evidence({chain_id, _profile} = scope, {:number, number}) do
-    case lookup({scope, :number, number}) do
-      {:ok, hash} -> cached_hash(chain_id, hash)
-      :none -> nil
-    end
-  end
-
-  defp cached_hash(chain_id, hash) do
-    case {lookup({chain_id, :block, hash}), lookup({chain_id, :header, hash})} do
-      {{:ok, {source, block}}, _header} -> {:verified, block, source}
-      {:none, {:ok, {source, header}}} -> {:header, header, source}
-      {:none, :none} -> nil
-    end
-  end
-
-  defp lookup(key) do
-    case :ets.lookup(@table, key) do
-      [{^key, _seq, value}] -> {:ok, value}
-      [] -> :none
-    end
-  rescue
-    ArgumentError -> :none
-  end
-
-  defp put_header({chain_id, _profile} = scope, selector, %{hash: hash} = header, source) do
-    put({chain_id, :header, hash}, {source, header})
-
-    case selector do
-      {:number, number} -> put({scope, :number, number}, hash)
-      {:hash, _hash} -> :ok
-    end
-  end
-
-  defp put_block(chain_id, {:verified, %{hash: hash} = block}, source),
-    do: put({chain_id, :block, hash}, {source, block})
-
-  defp put_block(_chain_id, _evidence, _source), do: :ok
-
-  defp put(key, value) do
-    bytes = :erlang.external_size(value)
-    seq = :ets.update_counter(@table, :seq, {2, 1}, {:seq, 0})
-    :ets.insert(@table, {key, seq, value})
-    :ets.insert(@order, {seq, key, bytes})
-    evict(:ets.update_counter(@table, :bytes, {2, bytes}, {:bytes, 0}))
-  rescue
-    ArgumentError -> :ok
-  end
-
-  # Each evicting writer takes its own oldest entry, so concurrent writers never count a byte
-  # twice, and an entry rewritten since is left to its newer sequence number.
-  defp evict(total), do: evict(total, cache_bytes())
-
-  defp evict(total, bound) when total <= bound, do: :ok
-
-  defp evict(_total, bound) do
-    with seq when is_integer(seq) <- :ets.first(@order),
-         [{^seq, key, bytes}] <- :ets.take(@order, seq) do
-      :ets.select_delete(@table, [{{key, seq, :_}, [], [true]}])
-      evict(:ets.update_counter(@table, :bytes, {2, -bytes}), bound)
-    else
-      :"$end_of_table" -> :ok
-      [] -> evict(:ets.update_counter(@table, :bytes, {2, 0}), bound)
-    end
   end
 
   defp claim_fetch do

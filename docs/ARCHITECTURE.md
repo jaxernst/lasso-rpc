@@ -703,11 +703,14 @@ the request reports `evidence_late` without waiting on it. A claim whose process
 over by the next request that finds it. The fetch orders the request's next three candidates
 and the attempt's own route, one route per upstream instance: other instances first, and last
 any route whose most recent evidence read for the profile took longer than 500 ms. It skips a
-route with a declared request budget or one that refuses `eth_getBlockByNumber`,
-`eth_getBlockByHash` or `eth_getBlockReceipts`. It reads from the first route, and from the
+route that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, and
+any provider with a declared `request_budget` in every role, the answering one included, by
+the same rule (`UpstreamAdmission.declared?/1`) that keeps stale hedges off it. With no route
+left the answer is served unverified with `no_evidence_route`. It reads from the first route, and from the
 second only when the first lacks the block, fails, or returns evidence that does not verify:
 at most two sources a block. A request does not wait on a route marked slow; that fetch still
-runs for the cache, and a successful read within 500 ms clears the mark. The mark is one ETS
+runs for the cache, and a successful read within 500 ms clears the mark. Marked routes are tried in a fresh
+order each time, so a recovered route is read again even when every route is marked. The mark is one ETS
 entry per profile and route. The fetch reads the header first, as a system request pinned to
 its route, outside the request's send budget, with the `:log_evidence` observation activity,
 which reports to the route's breaker as neutral and asks for no probe. A verified header counts only for the block the request
@@ -716,8 +719,11 @@ header shows that any waiting filter's bloom admits the block, or when an answer
 while the header is still out. A node runs at most 32 fetches. Verified headers and blocks
 are cached by hash, shared by the chain's profiles, and evicted oldest first past 64 MB for
 the node. A header proves only its own hash, so the hint from a block number to its hash
-belongs to the profile whose route read it, and a later verified header at that number
-replaces it. A request uses a cached block only when it names the hash or its own profile's
+belongs to the profile whose route read it, together with that route's instance, and a later
+verified header at that number replaces it. A numbered read from the cache is credited to the
+instance in its profile's hint, whoever later supplied the same bytes; a read by hash is
+credited to the instance whose bytes the cache holds, since the caller, not an upstream, chose
+the hash. The cache lives in `Lasso.RPC.LogEvidence.Cache`. A request uses a cached block only when it names the hash or its own profile's
 hint does.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer

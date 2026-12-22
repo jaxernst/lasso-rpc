@@ -74,6 +74,17 @@ defmodule Lasso.Core.Transport.UpstreamAdmission do
   end
 
   @doc """
+  Whether a provider's config declares a `request_budget`. A declared budget marks a provider
+  whose sends are scarce, so no work Lasso starts on its own (a stale hedge or a log evidence
+  read) is sent to it.
+  """
+  @spec declared?(map() | nil) :: boolean()
+  def declared?(config) when is_map(config),
+    do: Map.get(config, :request_budget, Map.get(config, "request_budget")) != nil
+
+  def declared?(_config), do: false
+
+  @doc """
   Reads a `request_budget` as `normalize_budget/1` does, returning the reason instead of
   raising when it is malformed.
   """

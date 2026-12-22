@@ -97,6 +97,34 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
+  The finding on a verdict: whose evidence it rests on, given the instance credited with each
+  block's evidence and the answering instance, and the hashes of the blocks it was judged
+  against. The basis is `:same_source` when the answering instance supplied any block's
+  evidence, `:independent` when others supplied all of it, and `:none` without evidence.
+  """
+  @spec finding(verdict(), [selector()], %{optional(selector()) => evidence()}, map(), term()) ::
+          finding()
+  def finding(verdict, selectors, evidence, sources, answering) do
+    %{
+      verdict: verdict,
+      basis: basis(Map.values(sources), answering),
+      blocks: :lists.filtermap(&checked(Map.get(evidence, &1)), selectors)
+    }
+  end
+
+  defp basis([], _answering), do: :none
+
+  defp basis(sources, answering),
+    do: if(:lists.member(answering, sources), do: :same_source, else: :independent)
+
+  defp checked(evidence) do
+    case evidence_hash(evidence) do
+      nil -> false
+      hash -> {true, hash}
+    end
+  end
+
+  @doc """
   What a served answer's finding establishes, in the terms of client log metadata, with whose
   headers it rests on: `:same_source` when any block's evidence came from the answering
   upstream itself, `:independent` when it all came from others.

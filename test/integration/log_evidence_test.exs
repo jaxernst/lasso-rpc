@@ -23,6 +23,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
   @absent "0x" <> String.duplicate("cc", 20)
   @fork "0x" <> String.duplicate("03", 32)
   @garbage_header %{"hash" => "nope", "number" => "x"}
+  @budget %{request_budget: %{requests_per_second: 1_000, burst: 1_000}}
 
   defmodule Upstream do
     import Plug.Conn
@@ -308,6 +309,44 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  test "a budgeted answering provider is never its own second source", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", {:slow, 100, bad(:omitted)}, block(), @budget},
+      {"b", expected(), :error}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:omitted)
+    assert_verdict({:unverified, :evidence_error}, :independent)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+  end
+
+  test "a budgeted other provider is never read for evidence", %{chain: chain} do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block(), @budget}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "with every provider budgeted the answer is served without evidence", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", bad(:omitted), block(), @budget},
+      {"b", expected(), block(), @budget}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:omitted)
+    assert_verdict({:unverified, :no_evidence_route}, :none)
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
   test "failing evidence reads never open the evidence route's breaker", %{chain: chain} do
     add_upstreams(chain, [{"a", [], :server_error}, {"b", [], :server_error}])
 
@@ -575,6 +614,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict(:matched, :independent)
     assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+  end
+
+  test "a numbered read stays credited to the upstream that named the block for its profile", %{
+    chain: chain
+  } do
+    other = other_profile(chain)
+    add_upstreams(chain, [{"a", expected(), block()}])
+    add_upstreams(chain, [{"x", expected(), block()}], nil, other)
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :same_source)
+
+    get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
   test "one profile's invented empty bloom never proves another profile's false empty", %{
@@ -879,11 +938,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # What the cache holds for one verified block read by number: its header and block, each
-  # with the upstream that supplied it, and the number's hint to its hash.
+  # with the upstream that supplied it, and the number's hint to its hash with the upstream
+  # that named it.
   defp cached_bytes(block, source) do
     {:verified, header} = Lasso.RPC.LogProof.verify_header(block["header"])
 
-    :erlang.external_size({source, header}) + :erlang.external_size(header.hash) +
+    :erlang.external_size({source, header}) + :erlang.external_size({source, header.hash}) +
       cached_block_bytes(block, source)
   end
 
@@ -916,7 +976,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
     head = hex(head || number() + 0x100)
 
-    for {{name, logs, evidence}, priority} <- Enum.with_index(upstreams, 1) do
+    for {upstream, priority} <- Enum.with_index(upstreams, 1) do
+      {name, logs, evidence, config} =
+        case upstream do
+          {name, logs, evidence} -> {name, logs, evidence, %{}}
+          {_name, _logs, _evidence, _config} = upstream -> upstream
+        end
+
       ref = {__MODULE__, chain, name}
 
       {:ok, _} =
@@ -940,12 +1006,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
                Providers.add_provider(
                  profile,
                  chain,
-                 %{
+                 Map.merge(config, %{
                    id: name,
                    name: name,
                    priority: priority,
                    url: "http://127.0.0.1:#{:ranch.get_port(ref)}"
-                 },
+                 }),
                  validate: false
                )
     end
