@@ -13,7 +13,7 @@ import { Recorder, READ_ONLY_METHODS, forwarded } from "./live/proxy.mjs";
 import { SCORING, validateSummary } from "./live/score.mjs";
 import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
-import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, isHeadRead, parseSpec, roundPlan } from "./live/faults.mjs";
+import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, isHeadRead, parseSpec, roundPlan, stallMethod } from "./live/faults.mjs";
 import { scoreInjected } from "./live/injected-report.mjs";
 import { DAILY_RUN, untilDailyGuard } from "./live/daily-guard.mjs";
 import { DEFAULT_UPSTREAMS, LEFT_OUT, UPSTREAMS, VIEM_CONFIG, configString, frozenConfigs, runConfigs } from "./live/candidates.mjs";
@@ -66,6 +66,12 @@ Injected faults (kind "injected", never daily history):
   --plan-only             Freeze the configs, workloads, scoring and fault schedule, print the plan
                           sha256 and exit without sending anything.
   --expect-plan SHA       Send nothing unless the frozen plan has this sha256.
+
+  The 10 s stall on local mocks, each mock faulted in each upstream order:
+    scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock1
+    scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock1,mock2 --faulted mock2
+    scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock1
+    scripts/trial/live.sh --mock --mode injected --faults scripts/trial/live/faults/stall-10s.json --candidates lasso,erpc,viem,direct-mock1,direct-mock2 --upstreams mock2,mock1 --faulted mock2
 
 Environment:
   ROUTING_PROOF_OUTPUT    When set, summary.json is also written to this path. Ignored with --pilot
@@ -752,7 +758,9 @@ async function main() {
       `Configs and scoring are frozen with sha256 before the first request. The proxy forwards only ${READ_ONLY_METHODS.join(", ")}; at most ${caps.maxClientActionsPerSecond} client actions per second and ${o.maxDispatches} upstream dispatches. When an upstream answers 429 or a rate-limit error, the proxy holds every candidate's requests to it for its Retry-After time (5 s doubling to 60 s without one); the run stops after ${o.stopAfterRateLimits} such answers from one upstream or a requested pause over 60 s. Before every forward the proxy checks the hold files named in LIVE_HOLD_FILE; once one exists it sends nothing more and the run ends as an early stop.`,
       ...(injected ? [
         `Injected faults: the recording proxy holds, delays or answers locally according to a schedule keyed by round, action and upstream, frozen with sha256 before the first request and identical for every candidate. The proxy decides a dispatch's fault when it arrives, before the rate limiter; a fault's hold runs before the limiter and is never counted as limiter delay, and a fault answered locally never reaches the limiter or the upstream. A held request is forwarded at most once, never when the candidate gave up; a lagged head read is a real earlier reply from the same upstream at least the fault's blocks behind, and pinned reads are never lagged. A call a fault absorbed counts as the candidate's call.`,
-        `Faults touch only requests that one app action owns. Health checks, probes and reads several actions share pass through untouched and are counted, so health checks to the faulted upstream still succeed during a fault; a provider-wide outage is a separate scenario. A batch whose reads do not all belong to one action is left wholly untouched and its reason recorded.`,
+        `Faults touch only requests that one app action owns, with one exception: a read several actions of a round share is stalled when every one of those actions is stalled on that upstream by the same fault. It counts in each of those actions' results and is listed apart in exposure as sharedReadsHeld, never in the per-read counts. Health checks, probes and other shared reads pass through untouched and are counted, so health checks to the faulted upstream still succeed during a fault; a provider-wide outage is a separate scenario. A batch whose reads do not all belong to one action is left wholly untouched and its reason recorded.`,
+        ...stallMethod(o.spec, SCORING.clientGiveUpMs),
+        "Swapping --upstreams changes the order viem and eRPC try upstreams. Lasso picks by measured speed, so swapping hardly changes Lasso.",
         `Verdicts and workload totals cover the ${primary.name} phase (rounds ${primary.rounds[0]}-${primary.rounds.at(-1)}), measured from its first round's start to the next round's, under the same scoring as every other run; head-poll actions are judged by the head staleness rule (${HEAD_REFERENCE}). phases lists every phase with its onset, recurring-burst and later actions apart and two-layer call cost; the control and recovery phases are descriptive only. The fault phase starts on a warm system: its onset is the first fault onset (warm system) and its later bursts are recurring bursts.`,
         `exposure judges each read one action owns, per fault and candidate. Exposed: a dispatch for it met the fault before the read completed; then useful is a recovery, late a late recovery, an error a failure, and a wrong answer a silent error. Avoided: before completing, it was forwarded only to a healthy upstream, no dispatch of its key went to the faulted one, and this candidate had already met the fault earlier in the phase; wrong answers there are listed apart. Anything else, a read never sent, sent only in a mixed batch, or sent to the faulted upstream only after it completed, is unexercised and supports no claim. Lag is unexercised when the upstream has no earlier head to replay.`,
         ...(o.mock ? [] : [`The run does not start inside the daily run's guarded slot (${DAILY_SPAN}) and stops sending when it begins.`]),

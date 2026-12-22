@@ -176,7 +176,8 @@ export function lagStats(lines, faultId) {
 
 // What each candidate did about one scheduled fault, judged read by read on the runner's unrounded
 // clock, which the proxy shares. Only reads that one action owns are judged; a read never sent, or
-// sent only inside a mixed batch, is unexercised.
+// sent only inside a mixed batch, is unexercised. A read several actions share that the proxy held
+// with them is listed apart in sharedReadsHeld and never sets when a candidate first met the fault.
 //   exposed: a dispatch for the read met the fault on the faulted upstream before the read
 //     completed. Correct within the deadline is a recovery, correct but late a late recovery, an
 //     error a failure, a wrong answer a silent error.
@@ -212,6 +213,9 @@ function judge({ cells, id, candidate, actionAt, linesAt, sentByKey, readsAt, de
   };
 }
 
+const metFault = (d, id) => d.fault?.id === id && d.fault.applied;
+const isShared = (d) => d.at?.via === "shared";
+
 export function exposureReport({ schedule, candidates, actions, lines, planned, deadlines }) {
   const actionAt = new Map(actions.map((a) => [`${a.candidate}|${a.round}|${a.seq}`, a]));
   const readsAt = new Map(planned.map((p) => [`${p.round}|${p.seq}`, p.reads.filter((r) => r.attributable)]));
@@ -236,7 +240,7 @@ export function exposureReport({ schedule, candidates, actions, lines, planned, 
     const firstHits = new Map(candidates.map((c) => {
       const first = new Map();
       for (const d of lines) {
-        if (d.tag !== c || d.fault?.id !== id || !d.fault.applied) continue;
+        if (d.tag !== c || !metFault(d, id) || isShared(d)) continue;
         const p = phaseOf.get(d.at.round);
         if (!first.has(p) || d.t < first.get(p)) first.set(p, d.t);
       }
@@ -252,7 +256,14 @@ export function exposureReport({ schedule, candidates, actions, lines, planned, 
     return {
       id, kind, params, scheduledCells: cells.length, windows: new Set(cells.map((c) => c.round)).size,
       upstreams: [...new Set(cells.map((c) => c.upstream))],
-      dispatchesIntoFault: Object.fromEntries(candidates.map((c) => [c, lines.filter((d) => d.tag === c && d.fault?.id === id && d.fault.applied).length])),
+      dispatchesIntoFault: Object.fromEntries(candidates.map((c) => [c, lines.filter((d) => d.tag === c && metFault(d, id) && !isShared(d)).length])),
+      sharedReadsHeld: {
+        label: "reads several actions of a round share, held because every one of those actions was stalled; each counts in those actions' results, never in the per-read counts",
+        byCandidate: Object.fromEntries(candidates.map((c) => {
+          const held = lines.filter((d) => d.tag === c && metFault(d, id) && isShared(d));
+          return [c, { dispatches: held.length, reads: new Set(held.flatMap((d) => d.items.map((i) => `${d.at.round}|${i.key}`))).size }];
+        })),
+      },
       ...(kind === "lag" ? { lag: lagStats(lines, id) } : {}),
       segments,
     };

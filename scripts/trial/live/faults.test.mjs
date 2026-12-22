@@ -6,7 +6,7 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { APPS, materialize, requestKey } from "./apps.mjs";
-import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256 } from "./faults.mjs";
+import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256, stallMethod } from "./faults.mjs";
 import { Recorder, forwarded } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { actionOutcome, validateSummary } from "./score.mjs";
@@ -110,6 +110,123 @@ test("the lending workload's shared reserves read is unattributed, every other w
   }
   assert.equal(unattributed.size, 1);
   assert.match([...unattributed][0], /^lending-market:/);
+});
+
+// Every request of round `round`, keyed as the runner keys them, at a block of its own.
+const roundReads = (apps, round) => {
+  const block = "0x" + (0x100 + round).toString(16);
+  return roundPlan(apps, round).map((p) => ({ seq: p.seq, app: p.app.id, reads: materialize(p.app.actions[p.a], block).flat().map((r) => ({ ...r, key: requestKey(r.method, r.params) })) }));
+};
+const begin = (injector, apps, round) => {
+  const plan = roundReads(apps, round);
+  injector.beginRound(round, plan.map((p) => ({ seq: p.seq, keys: p.reads.map((r) => r.key) })), 0);
+  return plan;
+};
+const sharedKeyOf = (plan) => {
+  const seen = new Map();
+  for (const p of plan) for (const r of new Set(p.reads.map((x) => x.key))) seen.set(r, [...(seen.get(r) ?? []), p.seq]);
+  const shared = [...seen].filter(([, seqs]) => seqs.length > 1);
+  assert.equal(shared.length, 1);
+  return { key: shared[0][0], seqs: shared[0][1] };
+};
+const TAGS = ["lasso", "erpc", "viem", "direct-publicnode", "direct-blockpi"];
+
+test("a read several actions share is held only when every one of them is stalled by the same fault, the same for every candidate", () => {
+  const lending = roundPlan(APPS, 1).filter((p) => p.app.id === "lending-market").map((p) => p.seq);
+  const stall = (actions) => ({ kind: "stall", answerAfterMs: 10_000, ...(actions ? { actions } : {}) });
+  const specs = {
+    all: [stall()],
+    mixed: [stall([lending[0], lending[0] + 1])],
+    split: [stall([0, lending[1]]), stall([lending[1], 1000])],
+  };
+  const decide = (faults, tag, slug, keys) => {
+    const { injector } = injectorFor({ ...SPEC, phases: [{ name: "stall", rounds: 1, faults }] });
+    const plan = begin(injector, APPS, 1);
+    return { d: injector.decide({ tag, slug, parsed: { id: 1, method: "eth_call" }, items: keys(plan).map((key) => ({ key })), t: 0 }), plan };
+  };
+  const shared = (plan) => [sharedKeyOf(plan).key];
+  for (const tag of TAGS) {
+    const { d, plan } = decide(specs.all, tag, "publicnode", shared);
+    assert.deepEqual(sharedKeyOf(plan).seqs, lending);
+    assert.deepEqual(d, { at: { round: 1, seqs: lending, via: "shared" }, log: { id: "stall.0", kind: "stall", applied: true, holdMs: 10_000 }, holdMs: 10_000, then: "forward" });
+    // The healthy upstream, a mixed stall and two different stall faults leave it untouched.
+    assert.deepEqual(decide(specs.all, tag, "blockpi", shared).d, { unattributed: "shared-key" });
+    assert.deepEqual(decide(specs.mixed, tag, "publicnode", shared).d, { unattributed: "shared-key" });
+    assert.deepEqual(decide(specs.split, tag, "publicnode", shared).d, { unattributed: "shared-key" });
+    // The stalled action's own read is still stalled under the mixed stall.
+    const own = (plan) => [plan.find((p) => p.seq === lending[0]).reads.find((r) => r.key !== sharedKeyOf(plan).key).key];
+    assert.equal(decide(specs.mixed, tag, "publicnode", own).d.log.kind, "stall");
+    // A batch of the shared read with an owned one, and a probe, stay untouched.
+    assert.deepEqual(decide(specs.all, tag, "publicnode", (plan) => [...shared(plan), ...own(plan)]).d, { unattributed: "mixed-batch" });
+    assert.deepEqual(decide(specs.all, tag, "publicnode", () => [null]).d, { unattributed: "no-workload-key" });
+  }
+  assert.equal(decide(specs.all, "reference", "publicnode", shared).d, null);
+});
+
+// In-test copies of the eight real-provider windows: four specs, each run with either upstream
+// faulted. Labels and descriptions are placeholders; every field that shapes the schedule is as
+// planned.
+const WINDOW = { schema: 1, label: "window", description: "window", seed: "injected-v1" };
+const phases3 = (faults) => [{ name: "control", rounds: 3, firstBurstActions: 3 }, { name: "fault", rounds: 8, firstBurstActions: 3, faults }, { name: "recovery", rounds: 3, firstBurstActions: 3 }];
+const WINDOWS = [
+  { ...WINDOW, id: "delay-isolated", phases: phases3([{ kind: "delay", ms: 1500, jitterMs: 1000, p: 0.25 }]) },
+  { ...WINDOW, id: "stale-head", headPoll: true, headStaleBlocks: 2, phases: phases3([{ kind: "lag", blocks: 4 }]) },
+  { ...WINDOW, id: "stall-first-burst", stallCapMs: 15000, phases: phases3([{ kind: "stall", actions: [0, 3] }]) },
+  { ...WINDOW, id: "throttle-429", phases: phases3([{ kind: "429", actions: [0, 6], retryAfterS: 5 }]) },
+];
+
+test("the shared-read hold changes no decision in any of the eight real-provider windows", () => {
+  class SharedNeverHeld extends FaultInjector { sharedStall() { return null; } }
+  let shared = 0;
+  for (const raw of WINDOWS) for (const faulted of UPS) {
+    const spec = parseSpec(raw, { upstreams: UPS, faulted });
+    const apps = spec.headPoll ? [...APPS, HEAD_POLL] : APPS;
+    const schedule = expandSchedule(spec, apps, UPS);
+    const decisions = (injector) => {
+      const out = [];
+      for (let round = 1; round <= schedule.rounds; round++) {
+        const plan = begin(injector, apps, round);
+        const reads = [...new Map(plan.flatMap((p) => p.reads).map((r) => [r.key, r])).values()];
+        for (const tag of TAGS) for (const slug of UPS) for (const r of reads) {
+          out.push(injector.decide({ tag, slug, parsed: { jsonrpc: "2.0", id: 1, method: r.method, params: r.params }, items: [{ key: r.key }], t: round }));
+        }
+      }
+      return out;
+    };
+    const now = decisions(new FaultInjector({ spec, schedule }));
+    const before = decisions(new SharedNeverHeld({ spec, schedule }));
+    assert.deepEqual(now, before, `${raw.id} with ${faulted} faulted`);
+    assert.ok(now.every((d) => d?.at?.via !== "shared"), `${raw.id} with ${faulted} faulted`);
+    shared += now.filter((d) => d?.unattributed === "shared-key").length;
+  }
+  assert.ok(shared > 0, "every window still sends the lending workload's shared read");
+});
+
+test("the shipped 10 s stall spec stalls every action read on the faulted upstream, shared read included, until the client gives up", () => {
+  const raw = JSON.parse(fs.readFileSync(path.join(path.dirname(fileURLToPath(import.meta.url)), "faults/stall-10s.json"), "utf8"));
+  const ups = ["mock1", "mock2"];
+  const spec = parseSpec(raw, { upstreams: ups, faulted: "mock1" });
+  assert.deepEqual(spec.phases.map((p) => [p.name, p.rounds, p.faults.length]), [["control", 3, 0], ["stall", 8, 1], ["recovery", 3, 0]]);
+  assert.deepEqual(spec.phases[1].faults, [{ kind: "stall", actions: [0, null], p: 1, upstream: "mock1", answerAfterMs: 10_000 }]);
+  const schedule = expandSchedule(spec, APPS, ups);
+  assert.equal(schedule.rounds, 14);
+  assert.equal(schedule.cells.length, 8 * schedule.actionsPerRound);
+  assert.ok(schedule.cells.every((c) => c.upstream === "mock1" && c.round >= 4 && c.round <= 11));
+  const injector = new FaultInjector({ spec, schedule });
+  for (let round = 1; round <= 5; round++) {
+    const { key, seqs } = sharedKeyOf(begin(injector, APPS, round));
+    const ask = (tag, slug) => injector.decide({ tag, slug, parsed: { id: 1, method: "eth_call" }, items: [{ key }], t: 0 });
+    for (const tag of ["lasso", "erpc", "viem", "direct-mock1", "direct-mock2"]) {
+      if (round < 4) assert.deepEqual(ask(tag, "mock1"), { unattributed: "shared-key" });
+      else assert.deepEqual([ask(tag, "mock1").at, ask(tag, "mock1").holdMs], [{ round, seqs, via: "shared" }, 10_000]);
+      assert.deepEqual(ask(tag, "mock2"), { unattributed: "shared-key" });
+    }
+  }
+  assert.deepEqual(stallMethod(spec, 10_000), [
+    "Health checks and probes still reach the stalled upstream during the stall.",
+    "A stalled read is held until the client's 10 s give-up, so it can't return in time.",
+  ]);
+  assert.deepEqual(stallMethod(parseSpec(WINDOWS[0], { upstreams: UPS, faulted: "blockpi" }), 10_000), []);
 });
 
 test("delay jitter is seeded by action and dispatch order, and 429 answers carry Retry-After", () => {
@@ -357,6 +474,29 @@ test("only exposure before a read completes supports recovery, failure or a sile
   assert.deepEqual([onset.results[0].recovered, onset.results[0].exposedReads], [1, 1]);
   assert.equal(recurring.results[0].exposedReads, 2);
   assert.equal(r.windows, 8);
+});
+
+test("a shared read held with its stalled actions is listed apart and never enters the per-read counts", () => {
+  const schedule = {
+    actionsPerRound: 2,
+    phases: [{ name: "stall", rounds: [1, 2], firstBurstActions: 0, faults: 1 }],
+    cells: [1, 2].flatMap((round) => [0, 1].map((seq) => ({ round, seq, workload: "w", action: seq, upstream: "u1", faults: [{ id: "stall.0", kind: "stall" }] }))),
+  };
+  const planned = [1, 2].flatMap((round) => [0, 1].map((seq) => ({ round, seq, reads: [{ key: `r${round}${seq}`, attributable: true }, { key: `s${round}`, attributable: false }] })));
+  const actions = [{ candidate: "a", round: 2, seq: 0, scheduledMs: 200, requests: [{ key: "r20", sentAt: 200, doneAt: 240, outcome: "correct" }, { key: "s2", sentAt: 200, doneAt: 240, outcome: "correct" }] }];
+  const held = (t) => ({ tag: "a", up: "u1", t, at: { round: 1, seqs: [0, 1], via: "shared" }, items: [{ key: "s1" }], fault: { id: "stall.0", kind: "stall", applied: true, holdMs: 10_000 }, absorbed: true });
+  const dispatches = [
+    held(101), held(150),
+    // Round 2 goes only to the healthy upstream. Meeting the fault through the shared read alone
+    // does not make that an avoidance.
+    { tag: "a", up: "u2", t: 205, at: { round: 2, seq: 0, via: "key" }, items: [{ key: "r20" }] },
+  ];
+  const [r] = exposureReport({ schedule, candidates: ["a"], actions, lines: dispatches, planned, deadlines: { w: 100 } });
+  const a = r.segments[0].results[0];
+  assert.deepEqual([a.exposedReads, a.avoidedReads, a.recovered, a.avoided], [0, 0, 0, 0]);
+  assert.equal(r.dispatchesIntoFault.a, 0);
+  assert.deepEqual(r.sharedReadsHeld.byCandidate.a, { dispatches: 2, reads: 1 });
+  assert.match(r.sharedReadsHeld.label, /counts in those actions' results, never in the per-read counts/);
 });
 
 test("phases split their onset from recurring bursts and never call either a cold start", () => {

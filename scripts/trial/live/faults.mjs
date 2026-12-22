@@ -8,10 +8,12 @@
 //
 // A dispatch meets a scheduled fault only when every request in it carries a key that belongs to
 // the same single action, so every candidate's dispatches for an action, retries and hedges
-// included, meet the same fault whenever they arrive. Anything else is unattributed, forwarded
-// untouched and counted apart with its reason: probes and health checks (so health checks to a
-// faulted upstream still succeed), a key several actions or rounds share, and any batch that mixes
-// such a request with an attributable one.
+// included, meet the same fault whenever they arrive. One exception: a read several actions of one
+// round share is held when every one of those actions is stalled on that upstream by the same
+// fault, keyed by round and upstream alone. Anything else is unattributed, forwarded untouched and
+// counted apart with its reason: probes and health checks (so health checks to a faulted upstream
+// still succeed), a key several actions or rounds share, and any batch that mixes such a request
+// with an attributable one.
 //
 // Faults only hold, delay or refuse locally. A held dispatch is forwarded once on release, or never
 // if the candidate gave up or the stall has no answer. A lagged head read is answered with a real
@@ -154,6 +156,21 @@ export function expandSchedule(spec, apps, upstreams) {
   return { rounds: round - 1, actionsPerRound: roundPlan(apps, 1).length, phases, cells };
 }
 
+// Method sentences for a spec with stall faults: what still reaches the stalled upstream and
+// whether a held read can still answer before the client gives up.
+export function stallMethod(spec, giveUpMs) {
+  const stalls = spec.phases.flatMap((p) => p.faults).filter((f) => f.kind === "stall");
+  if (!stalls.length) return [];
+  const holds = [...new Set(stalls.map((f) => f.answerAfterMs ?? spec.stallCapMs))];
+  const s = (ms) => `${ms / 1000} s`;
+  return [
+    "Health checks and probes still reach the stalled upstream during the stall.",
+    holds.every((ms) => ms >= giveUpMs)
+      ? `A stalled read is held until the client's ${s(giveUpMs)} give-up, so it can't return in time.`
+      : `A stalled read is held ${holds.map(s).join(" or ")}${stalls.some((f) => f.answerAfterMs === null) ? "" : " and then forwarded"}.`,
+  ];
+}
+
 const HEAD_TAGS = new Set(["latest", "pending"]);
 const BLOCK_ARG = { eth_call: 1, eth_getBalance: 1, eth_getCode: 1, eth_getTransactionCount: 1, eth_getStorageAt: 2 };
 
@@ -192,30 +209,36 @@ export class FaultInjector {
   }
 
   // Request keys of the round's actions. A key that several actions send (the same reserves read
-  // for every lending user), or that an earlier round already sent, belongs to no action.
+  // for every lending user) belongs to no action but remembers the round and actions that share
+  // it; one an earlier round already sent belongs to nothing.
   beginRound(round, actions, t) {
     this.roundAt.push({ round, t });
     const owners = new Map();
     for (const { seq, keys } of actions) for (const k of new Set(keys)) if (k) owners.set(k, [...(owners.get(k) ?? []), seq]);
-    for (const [k, seqs] of owners) this.keys.set(k, seqs.length === 1 && !this.keys.has(k) ? { round, seq: seqs[0] } : { shared: true });
+    for (const [k, seqs] of owners) this.keys.set(k, this.keys.has(k) ? { shared: true } : seqs.length === 1 ? { round, seq: seqs[0] } : { shared: true, round, seqs });
     for (const { seq, keys } of actions) this.planned.push({ round, seq, reads: [...new Set(keys)].map((key) => ({ key, attributable: Boolean(key) && !this.keys.get(key).shared })) });
   }
 
-  // The one action a dispatch serves, or why there is none.
+  // The one action a dispatch serves, or why there is none. A dispatch of reads that the same
+  // actions of one round share also carries that round and those actions.
   locate(tag, items) {
     if (this.exempt.has(tag)) return null;
-    const found = new Map(), reasons = new Set();
+    const found = new Map(), reasons = new Set(), groups = new Map();
     for (const { key } of items) {
       const owned = key ? this.keys.get(key) : null;
       if (!key) reasons.add("no-workload-key");
       else if (!owned) reasons.add("unknown-key");
-      else if (owned.shared) reasons.add("shared-key");
-      else found.set(`${owned.round}|${owned.seq}`, owned);
+      else if (owned.shared) {
+        reasons.add("shared-key");
+        groups.set(owned.round === undefined ? "earlier-round" : `${owned.round}|${owned.seqs.join(",")}`, owned);
+      } else found.set(`${owned.round}|${owned.seq}`, owned);
     }
     if (found.size === 1 && !reasons.size) return { ...found.values().next().value, via: "key" };
     if (found.size > 1) return { unattributed: "several-actions" };
     if (found.size === 1) return { unattributed: "mixed-batch" };
-    return { unattributed: reasons.size === 1 ? [...reasons][0] : "mixed-batch" };
+    if (reasons.size > 1) return { unattributed: "mixed-batch" };
+    const [group] = groups.values();
+    return { unattributed: [...reasons][0], ...(groups.size === 1 && group.round !== undefined ? { shared: { round: group.round, seqs: group.seqs } } : {}) };
   }
 
   // What to do with one candidate dispatch. Returns null (forward untouched) or a decision with
@@ -223,7 +246,7 @@ export class FaultInjector {
   decide({ tag, slug, parsed, items, t }) {
     const at = this.locate(tag, items);
     if (!at) return null;
-    if (at.unattributed) return { unattributed: at.unattributed };
+    if (at.unattributed) return (at.shared && this.sharedStall(at.shared, slug)) || { unattributed: at.unattributed };
     const faults = this.cells.get(`${at.round}|${at.seq}|${slug}`);
     if (!faults) return { at };
     const okey = `${tag}|${at.round}|${at.seq}|${slug}`;
@@ -243,14 +266,25 @@ export class FaultInjector {
         const holdMs = f.ms + Math.floor(unit(this.spec.seed, at.round, at.seq, slug, f.id, ordinal) * (f.jitterMs + 1));
         return { at, log: { ...log, applied: true, holdMs }, holdMs, then: "forward" };
       }
-      if (f.kind === "stall") {
-        const answers = f.answerAfterMs !== null;
-        return { at, log: { ...log, applied: true, holdMs: answers ? f.answerAfterMs : this.spec.stallCapMs }, holdMs: answers ? f.answerAfterMs : this.spec.stallCapMs, then: answers ? "forward" : "drop" };
-      }
+      if (f.kind === "stall") return { at, ...this.stall(f) };
       const body = JSON.stringify({ jsonrpc: "2.0", id: Array.isArray(parsed) ? null : parsed?.id ?? null, error: { code: 429, message: "Too Many Requests" } });
       return { at, log: { ...log, applied: true }, holdMs: 0, respond: { status: 429, headers: { "retry-after": String(f.retryAfterS) }, body } };
     }
     return { at, log: skipped };
+  }
+
+  stall(f) {
+    const answers = f.answerAfterMs !== null;
+    const holdMs = answers ? f.answerAfterMs : this.spec.stallCapMs;
+    return { log: { id: f.id, kind: f.kind, applied: true, holdMs }, holdMs, then: answers ? "forward" : "drop" };
+  }
+
+  // A read the actions `seqs` of `round` share is held only when every one of them is stalled on
+  // this upstream by the same fault, so the decision never depends on which candidate sent it.
+  sharedStall({ round, seqs }, slug) {
+    const stalls = seqs.map((seq) => (this.cells.get(`${round}|${seq}|${slug}`) ?? []).find((f) => f.kind === "stall"));
+    if (stalls.some((f) => !f || f.id !== stalls[0].id)) return null;
+    return { at: { round, seqs, via: "shared" }, ...this.stall(stalls[0]) };
   }
 
   // Records a real reply from an upstream: its head, and head-read answers for later replay.
