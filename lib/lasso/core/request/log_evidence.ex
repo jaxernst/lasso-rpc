@@ -443,6 +443,7 @@ defmodule Lasso.RPC.LogEvidence do
       captured_channel: route,
       transport: route.transport,
       request_origin: :system,
+      observation_activity: :log_evidence,
       timeout_ms: timeout_ms,
       request_id: "log-evidence:#{System.unique_integer([:positive, :monotonic])}"
     }

@@ -802,6 +802,7 @@ defmodule Lasso.RPC.RequestPipeline do
       ) do
     outcome = run_owned_attempt(channel, ctx, walk, timeout_ms)
     {:attempted, observed} = observe_attempt(outcome, channel, ctx)
+    observed = breaker_neutral(observed, ctx)
     attempt = new_attempt(outcome, channel, knowledge_dispatch)
 
     probe =
@@ -812,7 +813,10 @@ defmodule Lasso.RPC.RequestPipeline do
 
     {decision, ctx} = qualify_response(outcome, ctx, channel)
     qualification = Request.qualification(elem(decision, 0))
-    projection = ExecutionProjector.qualify(outcome.projection, qualification)
+
+    projection =
+      breaker_neutral(ExecutionProjector.qualify(outcome.projection, qualification), ctx)
+
     _control_result = CircuitBreaker.report_canonical(walk.receipt, outcome.fact, projection)
     :ok = request_probe(probe, channel)
 
@@ -853,6 +857,15 @@ defmodule Lasso.RPC.RequestPipeline do
        refusal: observe_refusal(outcome, ctx)
      }, %{walk | ctx: ctx, attempt: %{attempt | decision: decision, projection: projection}}}
   end
+
+  # A log evidence read checks another request's answer. Its outcome says nothing the breaker
+  # should act on, so it neither opens nor closes the route's breaker and asks for no probe.
+  defp breaker_neutral(%{breaker_effect: _} = effect, %{
+         opts: %{observation_activity: :log_evidence}
+       }),
+       do: %{effect | breaker_effect: :none}
+
+  defp breaker_neutral(effect, _ctx), do: effect
 
   @doc "Admits the walk's channel: its parameters, then its breaker."
   def admit(%{ctx: ctx, channel: channel} = walk, bypass?) do

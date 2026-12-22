@@ -69,6 +69,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
           })
         )
 
+    defp evidence(conn, _request, :server_error, _part), do: send_resp(conn, 500, "unavailable")
+
     defp evidence(conn, request, :garbage, :header),
       do: reply(conn, request, %{"hash" => "nope", "number" => "x"})
 
@@ -232,6 +234,16 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
       assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
     end
+  end
+
+  test "failing evidence reads never open the evidence route's breaker", %{chain: chain} do
+    add_upstreams(chain, [{"a", [], block()}, {"b", [], :server_error}])
+
+    for _read <- 1..8 do
+      assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    end
+
+    assert calls() == %{{"a", "eth_getLogs"} => 8, {"b", "eth_getBlockByNumber"} => 8}
   end
 
   test "every provider omitting a log is an explicit error", %{chain: chain} do
