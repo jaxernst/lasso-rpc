@@ -152,6 +152,8 @@ defmodule Lasso.Integration.HedgedReadTest do
   # waits there rather than go past it, and the read is answered by the first provider, as the
   # serial read is.
   test "a hedge waits at a provider whose circuit is open", %{chain: chain} do
+    Lasso.Test.CircuitBreakerHelper.hold_open_cooldown()
+
     setup_providers([
       %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 800)},
       %{id: "open-circuit", priority: 20, behavior: answers_after("open-circuit", 0)},
@@ -234,6 +236,8 @@ defmodule Lasso.Integration.HedgedReadTest do
   # the hedge's provider, ready to be asked again, goes first.
   test "a hedge ready to be asked again goes before a wait at an open circuit",
        %{chain: chain} do
+    Lasso.Test.CircuitBreakerHelper.hold_open_cooldown()
+
     setup_providers([
       %{id: "ready-first", priority: 10, behavior: lacks_block_after("ready-first", 700)},
       %{id: "ready-return", priority: 20, behavior: lacks_block_once("ready-return")},
