@@ -101,7 +101,7 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   # every poll collapses its credit to a block per millisecond, and a stall defers it, but the
   # reserve's verdict never moves: no other route has an observation to credit. A second
   # observer's first poll leaves the lone rate in place and its first window brings in the
-  # slower of the two; once its windows are older than five minutes the lone rate returns.
+  # slower of the two; once it has been down for five minutes the lone rate returns.
   # Neither step falls back to the seed.
   for {name, block_time_ms, histories, source, credit_ms, verdicts} <- [
         {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast}, :measured,
@@ -151,7 +151,7 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
            {10_204, {0, :unknown, :within_credit}},
            {10_205, {2, :against, :below_height}}
          ]},
-        {"a second observer gone for five minutes", nil, %{"a" => @fast_alone, "b" => @gone},
+        {"a second observer down for five minutes", nil, %{"a" => @fast_alone, "b" => @gone},
          :measured, 100,
          [
            {10_210, {0, :unknown, :within_credit}},

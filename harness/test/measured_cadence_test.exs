@@ -1,11 +1,9 @@
 defmodule Lasso.Harness.MeasuredCadenceTest do
   use ExUnit.Case, async: false
-  alias Lasso.Test.Harness.{Fleet, Rpc, Settle, Tenant}
+  alias Lasso.Test.Harness.{Chain, Fleet, Settle, Tenant}
   @moduletag :harness
   @moduletag feature: ["core-routing-7"]
 
-  @genesis 10_000
-  @block_ms 200
   @reads 20
 
   # Head polls every second give the observed upstream a head-advance window every ten seconds
@@ -20,44 +18,26 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
   # of it and the unobserved reserve goes first; credited at the measured cadence, it covers it.
   @tag timeout: 180_000
   test "an unobserved reserve does not serve new blocks once the cadence is measured" do
-    started = System.monotonic_time(:millisecond)
-    head = fn -> @genesis + div(System.monotonic_time(:millisecond) - started, @block_ms) end
+    started = Chain.start()
+    head = fn -> Chain.head(started) end
     fleets = Enum.map(~w(observed reserve), &Fleet.start!(self(), "cadence-#{&1}"))
-    reserve = List.last(fleets)
-
-    for fleet <- fleets do
-      Fleet.script(fleet, "eth_blockNumber", [], {:respond, fn _ -> {:answer, hex(head.())} end})
-      Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block(&1, head.())})
-    end
+    [observed, reserve] = fleets
+    Enum.each(fleets, &Chain.serve(&1, head, head))
 
     try do
       tenant =
         Tenant.open!(fleets,
           chain: %{"monitoring" => %{"http_heads_interval_ms" => 1_000}},
-          providers:
-            Map.new(fleets -- [reserve], &{&1.name, %{"background_observations" => true}})
+          providers: %{observed.name => %{"background_observations" => true}}
         )
 
       try do
         # The identity probe is background work, so the reserve never receives one.
-        Settle.identified(fleets -- [reserve])
-        measured!(tenant, head)
+        Settle.identified([observed])
+        Chain.measured!(tenant, started, @measure_timeout_ms)
 
         for _read <- 1..@reads do
-          height = next_block(started)
-          params = [hex(height), false]
-
-          {response, sent} =
-            Settle.closed(
-              fn -> Rpc.call(Tenant.credentials(tenant), "eth_getBlockByNumber", params) end,
-              fleets,
-              %{method: "eth_getBlockByNumber", params: params}
-            )
-
-          assert response.status == 200
-          assert get_in(response.body, ["result", "number"]) == hex(height)
-          names = Enum.map(sent, & &1.fleet)
-          assert names != [], "block #{height} reached no upstream"
+          {height, names} = Chain.read_next!(tenant, fleets, started)
           refute reserve.name in names, "block #{height} reached #{inspect(names)}"
         end
       after
@@ -67,65 +47,4 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
       Enum.each(fleets, &Fleet.stop/1)
     end
   end
-
-  # A read of a block far above the chain's head is beyond the observed upstream's credit, so
-  # head suitability moves the unobserved reserve first and explains that order with the
-  # cadence it credited. Probes repeat, a second apart, until that cadence is measured. The
-  # reserve answers them, so it has latency evidence and draws no stale-route hedge later.
-  defp measured!(tenant, head) do
-    meta = %{rpc_url: Tenant.credentials(tenant).rpc_url <> "?include_meta=body"}
-
-    Settle.await(
-      "the head polls measure the chain's cadence",
-      fn ->
-        response = Rpc.call(meta, "eth_getBlockByNumber", [hex(head.() + 100_000), false])
-        sources = cadence_sources(response.body["lasso_meta"])
-
-        if "measured" in sources do
-          {:ok, :measured}
-        else
-          Process.sleep(1_000)
-          sources
-        end
-      end,
-      @measure_timeout_ms
-    )
-  end
-
-  defp cadence_sources(%{"cadence" => %{"source" => source}} = meta),
-    do: [source | cadence_sources(Map.delete(meta, "cadence"))]
-
-  defp cadence_sources(meta) when is_map(meta),
-    do: Enum.flat_map(Map.values(meta), &cadence_sources/1)
-
-  defp cadence_sources(meta) when is_list(meta), do: Enum.flat_map(meta, &cadence_sources/1)
-  defp cadence_sources(_value), do: []
-
-  # Sleeps to the middle of the next block and returns that block's number.
-  defp next_block(started) do
-    elapsed = System.monotonic_time(:millisecond) - started
-    middle = (div(elapsed, @block_ms) + 1) * @block_ms + div(@block_ms, 2)
-    Process.sleep(middle - elapsed)
-    @genesis + div(middle, @block_ms)
-  end
-
-  defp block(%{"params" => [selector | _]}, have) do
-    wanted = if String.starts_with?(selector, "0x"), do: number(selector), else: have
-
-    {:answer,
-     if(wanted <= have,
-       do: %{
-         "number" => hex(wanted),
-         "hash" => hash(wanted),
-         "timestamp" => Fleet.block_timestamp(),
-         "transactions" => []
-       }
-     )}
-  end
-
-  defp number("0x" <> digits), do: String.to_integer(digits, 16)
-
-  defp hash(height), do: "0x" <> String.pad_leading(Integer.to_string(height, 16), 64, "0")
-
-  defp hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
 end
