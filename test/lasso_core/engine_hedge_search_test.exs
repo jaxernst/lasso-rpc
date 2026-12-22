@@ -54,6 +54,41 @@ defmodule LassoCore.EngineHedgeSearchTest do
     end
   end
 
+  # The first provider fails at 400 ms, the second answers at once but its circuit is open until
+  # 500 ms, and the third fails at 700 ms. The hedge waits at the open circuit; when the first
+  # attempt fails, nothing is in flight and the circuit is still open, so the walk drops it, as
+  # the serial walk does.
+  test "a hedged read gives the serial walk's outcome when a circuit opens before the hedge" do
+    fleet = [
+      turn(0, {:failure, 0, :network_error, :fallback, %{}}, 400, :open),
+      turn(1, {:ok, 1}, 0, {:blocked_until, 500, {:route, :walk_on}}),
+      turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
+    ]
+
+    serial = EngineSimulation.run(@serial, @deadline, fleet)
+    assert served(fleet, serial) == :error
+    assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 2]
+
+    for policy <- [@within_cap, @spare] do
+      hedged = EngineSimulation.run(policy, @deadline, fleet, hedge_after: 200)
+      assert served(fleet, hedged) == served(fleet, serial)
+      assert Enum.map(hedged.sends, &elem(&1, 1)) == [0, 2]
+    end
+  end
+
+  defp turn(route, result, delay, gate) do
+    %{
+      route: route,
+      instance: route,
+      kind: elem(result, 0),
+      gate: gate,
+      result: result,
+      delay: delay,
+      head: nil,
+      steer: {"eth_call", @height}
+    }
+  end
+
   defp search(seed, cooldown) do
     :rand.seed(:exsss, {seed, 7, 11})
     fleet = fleet(cooldown)
