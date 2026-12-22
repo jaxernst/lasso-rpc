@@ -219,10 +219,12 @@ defmodule Lasso.BlockSync.Round do
 
     Map.new(answers, fn {instance_id, {height, at}} ->
       early_blocks = div(max(mark_at - at, 0), policy.block_time_ms)
+      lag = max(mark - height - early_blocks, 0)
 
       {instance_id,
        %{
-         lag: max(mark - height - early_blocks, 0),
+         lag: lag,
+         reach: height + lag,
          round: round.sequence,
          measured_at_ms: round.started_at_ms
        }}

@@ -736,7 +736,9 @@ nothing. For the moving head, a route is deferred when the latest head round
 that judged its profile found its upstream more than the agreement band behind
 that round's mark; passive observations never change that verdict. For a
 numeric block, a route is deferred when its fresh observation stays short of
-the block even after crediting the blocks the chain could have produced since.
+the block even after crediting the blocks the chain could have produced since;
+a route whose round lag exceeds the band and whose observation stays more than
+the band below the height that round said it should have reached gets no credit.
 A route fresh at the qualified reference height on a different hash is
 deferred too. Deferral stays within the route's health tier and never excludes
 it; see [Head freshness](ROUTING.md#head-freshness). Operator

@@ -13,47 +13,51 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
   @behind 9_950
   @start 10_000
+  @witness 1_000
+  @told [:witness, :trailing, :peer, :peer]
   @rounds 10
   @alternate_ms 150
 
-  # On a 20 ms chain the band is 20 blocks, so the round keeps the laggard 50 blocks behind
-  # out of head reads. Age credit lifts its observation past the blocks the client reads,
-  # so it keeps its strategy position for them and answers null for blocks it lacks.
+  # The trailing route reported the head the peers start from and makes no block after it, so
+  # it answers null for every block they advance to. It is first among the routes a block read
+  # can use: the witness ahead of it in priority stays far short of every block read here.
+  # Head reads avoid the witness once the opening round has measured it, and the client is
+  # told each new head by a read pinned to the first peer.
   test "a block the client was just told about is recovered from the route that told it" do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
-      # The laggard's head was observed no later than this, so its credit grows from here at
-      # one block every 20 ms at least.
+    world(@told, fn tenant, [witness, first, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, witness)
+      # The first route's head was observed no later than this, so its credit grows from here
+      # at one block every 20 ms at least.
       observed_by = System.monotonic_time(:millisecond)
 
       for round <- 1..@rounds do
-        credited!(tenant, fleets, laggard, @start + 2 * round, observed_by)
+        credited!(tenant, fleets, first, @start, @start + 2 * round, observed_by)
 
         with_projection_held(fn ->
-          height = advance(tenant, head, 2)
-          assert_recovered(tenant, fleets, laggard, peer, height, round)
+          height = advance(tenant, peer, head, 2)
+          assert_recovered(tenant, fleets, first, peer, height, round)
         end)
       end
     end)
   end
 
   test "a held poll at the same millisecond cannot erase the height served to a client" do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
-      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
+    world(@told, fn tenant, [witness, first, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, witness)
+      credited!(tenant, fleets, first, @start, @start + 2, System.monotonic_time(:millisecond))
       instance = Catalog.lookup_instance_id(tenant.profile, 31_337, peer.name)
 
       with_projection_held(fn ->
         height =
           with_poll_held(instance, fn poll ->
             assert poll.height == @start
-            height = advance(tenant, head, 2)
+            height = advance(tenant, peer, head, 2)
             assert {:ok, client} = Registry.get_observation(31_337, instance, :http)
             assert client.height == height
             {height, client.observed_at_ms}
           end)
 
-        assert_recovered(tenant, fleets, laggard, peer, height, 1)
+        assert_recovered(tenant, fleets, first, peer, height, 1)
       end)
     end)
   end
@@ -177,7 +181,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     end
   end
 
-  defp assert_recovered(tenant, fleets, laggard, peer, height, round) do
+  defp assert_recovered(tenant, fleets, first, peer, height, round) do
     params = [hex(height), false]
 
     signals =
@@ -198,7 +202,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       })
 
     actual = {get_in(response.body, ["result", "number"]), Enum.map(sent, & &1.fleet)}
-    expected = {hex(height), [laggard.name, peer.name]}
+    expected = {hex(height), [first.name, peer.name]}
 
     for signal <- signals, do: Settle.unlisten(signal)
     events = Enum.flat_map(signals, &drain_events(&1.id, tenant.profile))
@@ -231,7 +235,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     world([:peer, :laggard], fn tenant, [peer, laggard] = fleets, head ->
       deferred!(tenant, fleets, laggard)
       decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
-      height = advance(tenant, head, 2)
+      height = advance(tenant, peer, head, 2)
       params = [hex(height), false]
 
       Fleet.script(
@@ -450,11 +454,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   defp assert_recovery_ends(alternate, decision) do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, spare] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
+    world(@told, fn tenant, [witness, first, peer, spare] = fleets, head ->
+      deferred!(tenant, fleets, witness)
       observed_by = System.monotonic_time(:millisecond)
-      credited!(tenant, fleets, laggard, @start + 2, observed_by)
-      height = advance(tenant, head, 2)
+      credited!(tenant, fleets, first, @start, @start + 2, observed_by)
+      height = advance(tenant, peer, head, 2)
       params = [hex(height), false]
       pinned = %{rpc_url: tenant.rpc_url <> "?provider=" <> spare.name}
       block_number = hex(height)
@@ -470,7 +474,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
           })
 
         assert {Enum.map(sent, & &1.fleet), response.body["result"]} ==
-                 {[laggard.name | expected_sends], nil}
+                 {[first.name | expected_sends], nil}
 
         for result <- [:proposed, decision] do
           assert {_, _, %{result: ^result}} =
@@ -533,10 +537,10 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
 
   @tag feature: ["core-failover-10"]
   test "a failed alternate's upstream time counts toward the served null" do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
-      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
-      params = [hex(advance(tenant, head, 2)), false]
+    world(@told, fn tenant, [witness, first, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, witness)
+      credited!(tenant, fleets, first, @start, @start + 2, System.monotonic_time(:millisecond))
+      params = [hex(advance(tenant, peer, head, 2)), false]
       Fleet.script(peer, "eth_getBlockByNumber", [], {:error, -32_000, "internal error"})
       Fleet.pace(peer, @alternate_ms)
       meta = %{rpc_url: Tenant.credentials(tenant).rpc_url <> "?include_meta=body"}
@@ -550,7 +554,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
       assert %{"result" => nil, "lasso_meta" => %{"upstream_latency_ms" => upstream}} =
                response.body
 
-      assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+      assert Enum.map(sent, & &1.fleet) == [first.name, peer.name]
       assert upstream >= @alternate_ms
     end)
   end
@@ -606,10 +610,10 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   defp assert_alternate_released(alternate, decision, ingress) do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
-      credited!(tenant, fleets, laggard, @start + 2, System.monotonic_time(:millisecond))
-      height = advance(tenant, head, 2)
+    world(@told, fn tenant, [witness, first, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, witness)
+      credited!(tenant, fleets, first, @start, @start + 2, System.monotonic_time(:millisecond))
+      height = advance(tenant, peer, head, 2)
       params = [hex(height), false]
       decisions = Settle.listen([:lasso, :rpc, :null_recovery, :decision])
 
@@ -621,7 +625,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
           })
 
         assert {Enum.map(sent, & &1.fleet), number(response.body)} ==
-                 {[laggard.name | expected_sends], if(alternate == :block, do: hex(height))}
+                 {[first.name | expected_sends], if(alternate == :block, do: hex(height))}
 
         Settle.event(decisions, &(&1.profile == tenant.profile and &1.result == decision))
       end)
@@ -726,11 +730,11 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
   end
 
   defp assert_alternate_judged(alternate, decision, ingress) do
-    world([:laggard, :peer, :peer], fn tenant, [laggard, peer, _other] = fleets, head ->
-      deferred!(tenant, fleets, laggard)
+    world(@told, fn tenant, [witness, first, peer, _other] = fleets, head ->
+      deferred!(tenant, fleets, witness)
       observed_by = System.monotonic_time(:millisecond)
-      credited!(tenant, fleets, laggard, @start + 2, observed_by)
-      height = advance(tenant, head, 2)
+      credited!(tenant, fleets, first, @start, @start + 2, observed_by)
+      height = advance(tenant, peer, head, 2)
       params = [hex(height), false]
 
       alternate(peer, head, alternate)
@@ -745,7 +749,7 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
         })
 
       assert_receive {:alternate_writer_slowed, ^slowed}, 200
-      assert Enum.map(sent, & &1.fleet) == [laggard.name, peer.name]
+      assert Enum.map(sent, & &1.fleet) == [first.name, peer.name]
 
       assert %{"result" => _} = response.body
       assert number(response.body) == if(alternate == :block, do: hex(height))
@@ -839,6 +843,16 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block(&1, @behind)})
   end
 
+  defp script(fleet, :witness, _head) do
+    Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(@witness)})
+    Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block(&1, @witness)})
+  end
+
+  defp script(fleet, :trailing, _head) do
+    Fleet.script(fleet, "eth_blockNumber", [], {:answer, hex(@start)})
+    Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block(&1, @start)})
+  end
+
   defp script(fleet, :peer, head) do
     Fleet.script(
       fleet,
@@ -875,43 +889,44 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
      )}
   end
 
-  # The head comparison carries the round's answers forward one block per 20 ms to the head read
-  # that checks them, so the reference that read leaves depends on when it lands: 30 to 70
-  # blocks after the round, the laggard 50 behind agrees with the peer it reads. Under the trace
-  # differential the read waits 700 ms after the round's verdict, 35 blocks or more, so it lands
-  # inside that span in every run.
-  defp deferred!(tenant, fleets, laggard) do
+  # Head reads avoid `avoided` once the opening round has measured every route. The head
+  # comparison carries the round's answers forward one block per 20 ms to the head read that
+  # checks them, so the reference that read leaves depends on when it lands: 30 to 70 blocks
+  # after the round, a laggard 50 behind agrees with the peer it reads. Under the trace
+  # differential the read waits 700 ms after the round's verdict, 35 blocks or more, so it
+  # lands inside that span in every run.
+  defp deferred!(tenant, fleets, avoided) do
     verdict_at =
       Settle.rounds("the round judges every route", tenant, fn ->
         {:ok, System.monotonic_time(:millisecond)}
       end)
 
-    Settle.at("the round keeps head reads off the laggard", verdict_at + 700, fn ->
+    Settle.at("the round keeps head reads off #{avoided.name}", verdict_at + 700, fn ->
       case sends(tenant, fleets, "eth_blockNumber", []) do
-        [name] = sent when name != laggard.name -> {:ok, sent}
+        [name] = sent when name != avoided.name -> {:ok, sent}
         other -> other
       end
     end)
   end
 
-  # The peers support block @start at any age, so the laggard goes first for it only once
-  # no round has polled for the 50 blocks of credit it needs. The second peer, polled in
-  # those rounds alone, is then credited past `height` too, so the laggard going first for
-  # `height` shows its own credit reaches it. No head read lands between the two reads. Under
-  # the trace differential the reads come once, 600 ms after the laggard's credit reaches
-  # `height` even if its head was observed at `observed_by`. The laggard's credited head is
-  # then 30 blocks or more past the client's, outside the 20-block band however long the
-  # requests take, so whether the head comparison counts it in agreement never varies.
-  defp credited!(tenant, fleets, laggard, height, observed_by) do
-    credited_at = observed_by + (height - @behind) * 20 + 600
+  # The peers support block @start at any age. A `route` that reported below it goes first for
+  # it only once no round has polled for the credit it needs; one at @start supports it too.
+  # The second peer, polled in those rounds alone, is then credited past `height`, so `route`
+  # going first for `height` shows its own credit reaches it. No head read lands
+  # between the two reads. Under the trace differential the reads come once, 600 ms after its
+  # credit reaches `height` even if its head was observed at `observed_by`, so a laggard 50
+  # blocks behind is then credited 30 blocks or more past the client's head, outside the
+  # 20-block band however long the requests take.
+  defp credited!(tenant, fleets, route, reported, height, observed_by) do
+    credited_at = observed_by + (height - reported) * 20 + 600
 
-    Settle.at("the laggard's credit reaches block #{height}", credited_at, fn ->
+    Settle.at("#{route.name}'s credit reaches block #{height}", credited_at, fn ->
       head_reads = head_reads(fleets)
       supported = sends(tenant, fleets, "eth_getBlockByNumber", [hex(@start), false])
       target = sends(tenant, fleets, "eth_getBlockByNumber", [hex(height), false])
 
       case {supported, target, head_reads(fleets) - head_reads} do
-        {[first | _], [first | _], 0} = routes when first == laggard.name -> {:ok, routes}
+        {[first | _], [first | _], 0} = routes when first == route.name -> {:ok, routes}
         other -> other
       end
     end)
@@ -935,14 +950,15 @@ defmodule Lasso.Harness.MissingBlockRecoveryTest do
     Enum.map(reports, & &1.fleet)
   end
 
-  # Advances the upstream head one block at a time and reads each new head through Lasso.
-  defp advance(tenant, head, blocks) do
+  # Advances the upstream head one block at a time and has `teller` tell each new head to the
+  # client through Lasso.
+  defp advance(tenant, teller, head, blocks) do
+    told = %{rpc_url: tenant.rpc_url <> "?provider=" <> teller.name}
+
     for _ <- 1..blocks, reduce: nil do
       _ ->
         height = :atomics.add_get(head, 1, 1)
-
-        assert %{body: %{"result" => result}} =
-                 Rpc.call(Tenant.credentials(tenant), "eth_blockNumber")
+        assert %{body: %{"result" => result}} = Rpc.call(told, "eth_blockNumber")
 
         assert result == hex(height)
         height
