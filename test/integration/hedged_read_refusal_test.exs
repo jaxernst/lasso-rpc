@@ -1,0 +1,145 @@
+defmodule Lasso.Integration.HedgedReadRefusalTest do
+  use ExUnit.Case, async: false
+  @moduletag :integration
+  @moduletag timeout: 20_000
+
+  import Phoenix.ConnTest
+  import Plug.Conn
+
+  alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.Providers.{Catalog, InstanceState}
+  alias Lasso.Testing.ChainHelper
+
+  @endpoint LassoWeb.Endpoint
+  @pinned ["0x0000000000000000000000000000000000000001", "0x1"]
+
+  defmodule Upstream do
+    import Plug.Conn
+    def init(opts), do: opts
+
+    # "first" finds the block missing after 600 ms and "second" at once; "third" answers.
+    def call(conn, _opts) do
+      {:ok, bytes, conn} = read_body(conn)
+      request = Jason.decode!(bytes)
+      [chain, provider] = conn.path_info
+
+      case :persistent_term.get({__MODULE__, chain}, nil) do
+        nil -> :ok
+        observer -> send(observer, {:upstream_call, provider, request["method"]})
+      end
+
+      reply =
+        case {request["method"], provider} do
+          {"eth_chainId", _} ->
+            %{result: "0x" <> Integer.to_string(String.to_integer(chain), 16)}
+
+          {"eth_blockNumber", _} ->
+            %{result: "0x64"}
+
+          {"eth_getBalance", "first"} ->
+            Process.sleep(600)
+            %{error: %{code: -32_000, message: "header not found"}}
+
+          {"eth_getBalance", "second"} ->
+            %{error: %{code: -32_000, message: "header not found"}}
+
+          _ ->
+            %{result: "0x1"}
+        end
+
+      conn
+      |> put_resp_content_type("application/json")
+      |> send_resp(200, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: request["id"]}, reply)))
+    end
+  end
+
+  setup do
+    ref = {__MODULE__, System.unique_integer([:positive])}
+
+    start_supervised!(
+      Plug.Cowboy.child_spec(scheme: :http, plug: Upstream, options: [port: 0, ref: ref])
+    )
+
+    old = Application.get_env(:lasso, :http_client)
+    Application.put_env(:lasso, :http_client, Lasso.RPC.Transport.HTTP.Client.Finch)
+    on_exit(fn -> Application.put_env(:lasso, :http_client, old) end)
+    %{port: :ranch.get_port(ref)}
+  end
+
+  # The retry sent beside the first attempt finds the third provider's request budget spent. The
+  # budget refills before the first attempt ends, where the serial walk would send to it, so the
+  # retry waits for the first attempt and leaves the third provider next.
+  test "a retry beside an attempt in flight waits on a provider its request budget refuses", c do
+    chain = chain(c.port)
+    observe_upstream(chain)
+
+    assert %{"result" => "0x1"} = rpc("/rpc/provider/third/#{chain}", "eth_getBalance", @pinned)
+    response = rpc("/rpc/priority/#{chain}", "eth_getBalance", @pinned)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "third"
+    assert balance_calls() == %{"first" => 1, "second" => 1, "third" => 2}
+  end
+
+  defp balance_calls do
+    Stream.repeatedly(fn ->
+      receive do
+        {:upstream_call, provider, "eth_getBalance"} -> provider
+      after
+        50 -> nil
+      end
+    end)
+    |> Enum.take_while(& &1)
+    |> Enum.frequencies()
+  end
+
+  defp rpc(path, method, params) do
+    build_conn()
+    |> put_req_header("content-type", "application/json")
+    |> post(
+      path <> "?include_meta=body",
+      Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params})
+    )
+    |> json_response(200)
+  end
+
+  defp observe_upstream(chain) do
+    key = {Upstream, Integer.to_string(chain)}
+    :persistent_term.put(key, self())
+    on_exit(fn -> :persistent_term.erase(key) end)
+  end
+
+  defp chain(port) do
+    chain = 8_400_000 + System.unique_integer([:positive])
+    url = &"http://127.0.0.1:#{port}/#{chain}/#{&1}"
+
+    :ok =
+      ChainHelper.put_chain("public", chain, %{
+        chain_id: chain,
+        name: "Hedged read refusal",
+        monitoring: %{background_observations: false},
+        providers: [
+          %{id: "first", name: "First", priority: 1, url: url.("first")},
+          %{id: "second", name: "Second", priority: 2, url: url.("second")},
+          %{
+            id: "third",
+            name: "Third",
+            priority: 3,
+            url: url.("third"),
+            request_budget: %{requests_per_second: 2, burst: 1}
+          }
+        ]
+      })
+
+    instances = Enum.map(Catalog.get_profile_providers("public", chain), & &1.instance_id)
+    Enum.each(instances, &CircuitBreaker.close({&1, :http}))
+
+    on_exit(fn ->
+      ChainHelper.remove_chain("public", chain)
+      Catalog.build_from_config()
+      Enum.each(instances, &InstanceState.clear/1)
+    end)
+
+    chain
+  end
+end
