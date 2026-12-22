@@ -9,27 +9,34 @@ defmodule LassoWeb.RPC.BatchResult do
     {response, context} = normalize(result, item.request_id)
     outcome = outcome(context, response, item, settlement)
 
+    {response, meta_outcome, context} =
+      if item.respond?,
+        do: project(response, outcome, context, item.request_id, requested_profile),
+        else: {response, outcome, context}
+
     %{
       index: item.index,
       request_id: item.request_id,
       respond?: item.respond?,
       meta: item[:meta],
-      response:
-        if(item.respond?,
-          do: project(response, outcome, item.request_id, requested_profile),
-          else: response
-        ),
+      response: response,
       context: context,
-      outcome: outcome
+      outcome: outcome,
+      meta_outcome: meta_outcome
     }
   end
 
-  defp project(response, outcome, id, requested_profile) do
+  # Client metadata describes the delivered reply; the published Outcome keeps the served one.
+  defp project(response, outcome, context, id, requested_profile) do
     reply = reply(response)
 
     case ReplyProjection.project(reply, outcome, id, requested_profile) do
-      ^reply -> response
-      projected -> replace(response, projected, id)
+      ^reply ->
+        {response, outcome, context}
+
+      projected ->
+        {replace(response, projected, id), RequestOutcome.projected(outcome, reply, projected),
+         RequestOutcome.projected_context(context, reply, projected)}
     end
   end
 

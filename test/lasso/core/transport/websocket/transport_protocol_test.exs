@@ -149,7 +149,8 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
                    Task.await(task)
 
         :ok ->
-          assert {:ok, %Response.Success{id: 7}, _io_ms} = Task.await(task)
+          assert {:ok, %Response.Success{id: 7, log_address_check: :matched}, _io_ms} =
+                   Task.await(task)
       end
     end
   end

@@ -109,7 +109,7 @@ A pure failover and reorg-replay machine that reuses the Engine for backfill rea
 
 ## 5. Outcome and telemetry
 
-`Lasso.Outcome` is versioned and body-free, emitted at `:finish`. It carries what response headers, `lasso_meta` and a host's accounting need: operation id, batch position, method, requested and effective profile, strategy, how the answer was produced (`:upstream_success`, `:upstream_error`, `:local`, `:cached`, `:synthesized`), provider, error code and category, retries, estimated compute units and range receipts. Per-attempt telemetry is emitted as each attempt settles, with its role, cancel initiator and timing, so breakers react at once and cancelled hedges never skew latency.
+`Lasso.Outcome` is versioned and body-free, emitted at `:finish`. It carries what response headers, `lasso_meta` and a host's accounting need: operation id, batch position, method, requested and effective profile, strategy, how the answer was produced (`:upstream_success`, `:upstream_error`, `:local`, `:cached`, `:synthesized`), provider, error code and category, retries, estimated compute units and range receipts, and for an `eth_getLogs` answer which address check its served reply passed (`:matched`, `:unrestricted` or `:unverified`), never the logs themselves. Per-attempt telemetry is emitted as each attempt settles, with its role, cancel initiator and timing, so breakers react at once and cancelled hedges never skew latency.
 
 ## 6. Packages and host extension points
 

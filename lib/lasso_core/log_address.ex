@@ -4,16 +4,17 @@ defmodule LassoCore.LogAddress do
 
   The filter comes from the sent params under an `"address"` or `:address` key, which encode
   alike. Addresses compare as 20 bytes, so hex case never matters. No address, a null address
-  or an empty list admits every contract; an unreadable address, or both keys with different
-  values, leaves the answer unchecked. The answer arrives as its logs' distinct `address`
-  readings and whether every log was readable, or `:unreadable` when the result is no array.
-  One address outside the filter makes it foreign; anything unreadable leaves an otherwise
-  clean answer unverified.
+  or an empty list admits every contract; an unreadable address, both keys with different
+  values, or criteria that are not an object leave the answer unchecked. Every other method
+  has no filter, `:none`. The answer arrives as its logs' distinct `address` readings and
+  whether every log was readable, or `:unreadable` when the result is no array. One address
+  outside the filter makes it foreign, anything unreadable leaves an otherwise matching answer
+  unverified, and an answer to a request without addresses is unrestricted.
   """
 
-  @type filter :: :any | :unchecked | {:only, %{optional(<<_::160>>) => true}}
+  @type filter :: :none | :any | :unchecked | {:only, %{optional(<<_::160>>) => true}}
   @type logs :: {%{optional(<<_::160>>) => <<_::160>>}, boolean()} | :unreadable
-  @type verdict :: :clean | :foreign | :unverified
+  @type verdict :: :matched | :unrestricted | :foreign | :unverified
 
   @doc "Whether a case-insensitive client could read this other key as address."
   @spec address_alias?(term()) :: boolean()
@@ -25,14 +26,16 @@ defmodule LassoCore.LogAddress do
 
   def address_alias?(_key), do: false
 
-  @doc "The address filter that `params` send for `method`: `:any` for every other method."
+  @doc "The address filter that `params` send for `method`."
   @spec filter(term(), term()) :: filter()
   def filter("eth_getLogs", [%{"address" => a, address: b} | _]) when a != b, do: :unchecked
 
   def filter("eth_getLogs", [criteria | _rest]) when is_map(criteria),
     do: addresses(Map.get(criteria, "address", Map.get(criteria, :address)))
 
-  def filter(_method, _params), do: :any
+  def filter("eth_getLogs", [_criteria | _rest]), do: :unchecked
+  def filter("eth_getLogs", _params), do: :any
+  def filter(_method, _params), do: :none
 
   defp addresses(nil), do: :any
   defp addresses([]), do: :any
@@ -47,14 +50,14 @@ defmodule LassoCore.LogAddress do
 
   @doc "The verdict on an answer's logs under the filter its request sent."
   @spec verdict(filter(), logs()) :: verdict()
-  def verdict(:any, _logs), do: :clean
+  def verdict(:any, _logs), do: :unrestricted
   def verdict(:unchecked, _logs), do: :unverified
   def verdict({:only, _allowed}, :unreadable), do: :unverified
 
   def verdict({:only, allowed}, {addresses, readable}) do
     cond do
       :lists.any(&(not Map.has_key?(allowed, &1)), Map.values(addresses)) -> :foreign
-      readable -> :clean
+      readable -> :matched
       true -> :unverified
     end
   end

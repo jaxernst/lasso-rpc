@@ -8,7 +8,8 @@ defmodule Lasso.Core.Transport.LogAddressCheck do
   never decodes the reply again. `LassoCore.LogAddress` decides what they mean. A foreign log
   turns the reply into an invalid response, which releases its lease and fails over like any
   other invalid answer. A reply the check cannot verify is kept and reported through
-  telemetry.
+  telemetry. Every kept `eth_getLogs` reply carries its verdict in `log_address_check`, so a
+  refused attempt never lends a verdict to the reply that is served.
   """
 
   alias LassoCore.LogAddress
@@ -24,24 +25,25 @@ defmodule Lasso.Core.Transport.LogAddressCheck do
   def limit(_filter), do: 0
 
   @doc """
-  Turns a finalized success whose logs leave the filter into an invalid response. Any other
-  validation passes through unchanged.
+  Turns a finalized success whose logs leave the filter into an invalid response and stamps
+  any other `eth_getLogs` success with its verdict. Any other validation passes through
+  unchanged.
   """
   @spec check(term(), LogAddress.logs(), LogAddress.filter(), map()) :: term()
-  def check(validation, _logs, :any, _metadata), do: validation
+  def check(validation, _logs, :none, _metadata), do: validation
 
-  def check({:ok, _response} = validation, logs, filter, metadata) do
+  def check({:ok, success}, logs, filter, metadata) do
     case LogAddress.verdict(filter, logs) do
-      :clean ->
-        validation
-
-      :unverified ->
-        emit(:unverified, metadata)
-        validation
-
       :foreign ->
         emit(:foreign, metadata)
         {:invalid, :log_address_mismatch}
+
+      :unverified ->
+        emit(:unverified, metadata)
+        {:ok, %{success | log_address_check: :unverified}}
+
+      verdict ->
+        {:ok, %{success | log_address_check: verdict}}
     end
   end
 

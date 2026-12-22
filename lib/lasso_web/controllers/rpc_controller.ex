@@ -162,15 +162,19 @@ defmodule LassoWeb.RPCController do
   defp reply_single(result, conn, request, chain, id) do
     outcome = note_single(result, conn, request, chain)
     ctx = result_context(result)
-    conn = maybe_inject_observability_metadata(conn, ctx)
 
     if notification_request?(request) do
-      send_resp(conn, 204, "")
+      conn
+      |> maybe_inject_observability_metadata(ctx)
+      |> send_resp(204, "")
     else
-      result
-      |> reply_value()
-      |> ReplyProjection.project(outcome, id, conn.path_params["profile"])
-      |> send_single(conn, id, ctx)
+      reply = reply_value(result)
+      projected = ReplyProjection.project(reply, outcome, id, conn.path_params["profile"])
+      ctx = RequestOutcome.projected_context(ctx, reply, projected)
+
+      conn
+      |> maybe_inject_observability_metadata(ctx)
+      |> then(&send_single(projected, &1, id, ctx))
     end
   after
     release_response_capacity(result, release_reason(result, request))
