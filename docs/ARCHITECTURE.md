@@ -589,42 +589,68 @@ submitted hash turns the send into a success with that hash. When no lookup find
 that could not answer leaves a send that may have broadcast indeterminate; otherwise the error
 stands.
 
-### Log address check
+### Log filter check
 
-For an `eth_getLogs` request with an address filter, each attempt compares the logs
-against the addresses it sent. The envelope decoder collects distinct addresses as 20
-bytes, so different hex spellings count once. HTTP keeps at most the number of addresses
-in the filter plus one. Any additional distinct address already proves a mismatch.
-An upstream WebSocket decodes a frame before identifying the request, so it keeps at
-most 1,025 distinct addresses. Beyond that limit it reports an unfinished check unless
-a retained address already proves a mismatch.
+For an `eth_getLogs` request, each attempt checks the returned rows against the filter it
+sent (`LassoCore.LogFilter`): the address alternatives, each topic position's alternatives,
+and either the block hash or each numeric block bound. The envelope decoder reads each row
+as it is decoded and folds it into a bounded summary, never storing the rows: the distinct
+addresses and the distinct topics at each named position, kept as bytes so hex spellings
+count once, the fewest topics any row has, the lowest and highest block number and up to
+two distinct block hashes. HTTP knows the filter before it parses, so it keeps only what
+the filter needs, at most its alternatives plus one at each field; one more distinct value
+already proves a mismatch. An upstream WebSocket decodes a frame before identifying the
+request, so it keeps at most 1,025 distinct addresses and 129 distinct topics at each
+position, enough to judge a filter of 1,024 addresses or 128 topic alternatives. Beyond that
+limit a field is left unchecked unless a retained value already proves a mismatch. Each new
+value is decoded once and remembered in the spelling it arrived in, so a repeated value costs
+a map lookup.
 
-One foreign address disqualifies the whole reply. The attempt releases its capacity,
-reports `log_address_mismatch` as an invalid upstream response and counts as a reliability
-failure. Failover stays within the request's existing candidates, pins and send budget.
-If every attempt returns foreign logs, the client receives an error. Lasso never trims
-the result or substitutes an empty array.
+A row breaks the filter when its address or a topic at a position that names values is
+outside the alternatives, when it has fewer topics than the last position that names values,
+when its block number is below a numeric `fromBlock` or above a numeric `toBlock`, or when it
+names another block hash than the requested `blockHash`. Rows marked `removed: true` are
+judged like any other: the flag says the block was reorganized away, not that the row
+belongs to a different filter, and exempting it would let a wrong row through. One broken
+constraint disqualifies the whole reply, whatever else was left unchecked. The attempt
+releases its capacity, reports `log_filter_mismatch` as an invalid upstream response and
+counts as a reliability failure. Failover stays within the request's existing candidates,
+pins and send budget, and costs no extra provider call. If every attempt breaks the filter,
+the client receives an error. Lasso never trims the result or substitutes an empty array.
 
-A missing, null or empty address filter is unrestricted. Clients can interpret different
-spellings of the `address` key differently. Ambiguous request keys disable rejection.
-On replies, every such key counts because a caller could read any of them. A foreign
-value still rejects the reply. Without a confirmed mismatch, ambiguous keys, unreadable
-addresses and non-array results leave the answer intact with an `:unverified` event.
-Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]`
-to observe these outcomes and `:foreign` rejections. This check covers addresses in
-`eth_getLogs` replies only. It does not check subscription notifications.
+A constraint that mainstream clients could read differently is left unchecked and never
+penalizes a provider:
 
-Each kept reply carries its own verdict, so a refused attempt cannot lend its result to
-the reply that is served. A successful `eth_getLogs` Outcome records that verdict as
-`log_address_check`: `:matched`, `:unrestricted` or `:unverified`, the last also for an
-answer no check reached. Other methods, errors and answers replaced by a delivered error
-carry no such fact. Client metadata projects it as `log_check`, with `address_membership`
-set to the verdict and `completeness`, `log_contents` and `canonicality` always
-`unverified`. A matched empty result shows only that no returned log came from another
-contract, not that the range has none. The projection names no address, log or rejected
-attempt. When the [reply callback](#reply-projection) replaces the answer, client metadata
-describes what the client received: a replaced result is `unverified` and a replaced
-error has no `log_check`, while the Outcome keeps the served reply's verdict.
+- another spelling of a filter key that a case-insensitive reader could take for it, or
+  string and atom keys with different values;
+- a topic position whose alternatives are an empty list or include null;
+- a block hash beside a block bound;
+- a value that is not hex of the right size, more than four topic positions, or criteria
+  that are not an object;
+- a tag such as `latest` or a missing bound, never turned into a height;
+- a row short only of trailing positions that name no values.
+
+A missing, null or empty address filter and a null topic position admit everything. On
+replies, every key a case-insensitive reader could take for a log field counts, so a wrong
+value under any of them rejects the reply, while the field is no longer fully checked.
+Missing or unreadable row fields and non-array results leave that constraint unchecked.
+When a reply value left a checkable constraint unchecked, Lasso emits an `:unverified`
+event on `[:lasso, :upstream, :log_filter_check]`; a rejection emits `:mismatch` with the
+broken `constraint`. This check covers `eth_getLogs` replies only, not subscription
+notifications.
+
+Each kept reply carries its own verdict, so a refused attempt cannot lend its verdict to the
+reply that is served. A successful `eth_getLogs` Outcome records it as `log_filter_check`:
+`:matched` when every constraint was checked on every row, `:partial` when some constraint,
+such as a tag bound, was not, and `:unverified` when none was, also for an answer no check
+reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
+Client metadata projects it as `log_check`, with `filter_match` set to the verdict and
+`completeness`, `log_contents` and `canonicality` always `unverified`. A matched empty result
+shows only that no returned row broke the filter, not that the range has none. The
+projection names no address, topic, log or rejected attempt. When the
+[reply callback](#reply-projection) replaces the answer, client metadata describes what the
+client received: a replaced result is `unverified` and a replaced error has no `log_check`,
+while the Outcome keeps the served reply's verdict.
 
 ### Log proofs
 
@@ -1065,7 +1091,7 @@ chain, request origin and ingress transport,
 ending, selected upstream result kind and provider, error code and category,
 capability exhaustion, billable status, attempts, retries, an optional host-supplied
 compute-unit estimate, normalized routing and timing facts, and for a successful
-`eth_getLogs` answer the [address check](#log-address-check) on the served reply.
+`eth_getLogs` answer the [filter check](#log-filter-check) on the served reply.
 Execution returns the versioned plain map in the response context. Built-in HTTP and WebSocket
 adapters call the configured `:lasso, :outcome_callback` synchronously before
 replying. The hook may only do local, non-blocking work (an ETS or atomics write,
@@ -1267,7 +1293,7 @@ X-Lasso-Meta: eyJ2ZXJzaW9u... (base64url JSON)
 ```
 
 A successful `eth_getLogs` answer also carries `log_check` (see
-[Log address check](#log-address-check)) in headers, body, each batch item and the
+[Log filter check](#log-filter-check)) in headers, body, each batch item and the
 WebSocket `lasso_meta` notification. Metadata whose encoding exceeds
 `max_meta_header_bytes` (4,096 by default) drops the `X-Lasso-Meta` header, so a batch of
 more than two or three items usually needs body mode.

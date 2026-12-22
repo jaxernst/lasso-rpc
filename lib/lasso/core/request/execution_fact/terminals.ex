@@ -169,7 +169,7 @@ defmodule Lasso.RPC.AttemptTerminal.InvalidResponse do
     :id_mismatch,
     :unexpected_notification,
     :unexpected_batch,
-    :log_address_mismatch
+    :log_filter_mismatch
   ]
   @enforce_keys [:identity, :reason, :io_duration_us]
   defstruct @enforce_keys

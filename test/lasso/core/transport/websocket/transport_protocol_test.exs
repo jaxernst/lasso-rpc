@@ -116,19 +116,25 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:ok, %Response.Success{id: nil}, _io_ms} = Task.await(task)
   end
 
-  test "a log outside the sent address filter is an invalid response; one inside passes",
-       context do
+  test "a log outside the sent filter is an invalid response; one inside passes", context do
     wanted = "0x" <> String.duplicate("aa", 20)
+    topic = "0x" <> String.duplicate("11", 32)
+    wrong_topic = "0x" <> String.duplicate("22", 32)
+    good = %{"address" => wanted, "topics" => [topic], "blockNumber" => "0x10"}
 
-    for {address, expected} <- [
-          {"0x" <> String.duplicate("bb", 20), :invalid},
-          {"0x" <> String.duplicate("AA", 20), :ok}
+    for {log, expected} <- [
+          {%{good | "address" => "0x" <> String.duplicate("bb", 20)}, :invalid},
+          {%{good | "topics" => [wrong_topic]}, :invalid},
+          {%{good | "blockNumber" => "0x21"}, :invalid},
+          {%{good | "address" => String.upcase(wanted)}, :matched}
         ] do
       request = %{
         "jsonrpc" => "2.0",
         "id" => 7,
         "method" => "eth_getLogs",
-        "params" => [%{"address" => wanted}]
+        "params" => [
+          %{"address" => wanted, "topics" => [topic], "fromBlock" => "0x10", "toBlock" => "0x20"}
+        ]
       }
 
       transport_id = "lasso-ws-logs-#{System.unique_integer([:positive])}"
@@ -140,16 +146,16 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
         TestSupport.ProtocolWSClient.acknowledge(
           ws_pid,
           transport_id,
-          success_response(transport_id, [%{"address" => address, "logIndex" => "0x0"}])
+          success_response(transport_id, [good, log])
         )
 
       case expected do
         :invalid ->
-          assert {:error, %JError{data: %{reason: :log_address_mismatch}}, _io_ms} =
+          assert {:error, %JError{data: %{reason: :log_filter_mismatch}}, _io_ms} =
                    Task.await(task)
 
-        :ok ->
-          assert {:ok, %Response.Success{id: 7, log_address_check: :matched}, _io_ms} =
+        :matched ->
+          assert {:ok, %Response.Success{id: 7, log_filter_check: :matched}, _io_ms} =
                    Task.await(task)
       end
     end

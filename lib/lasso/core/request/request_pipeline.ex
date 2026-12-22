@@ -2273,7 +2273,7 @@ defmodule Lasso.RPC.RequestPipeline do
     outcome =
       ctx
       |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
-      |> RequestOutcome.put_log_address_check(status, value)
+      |> RequestOutcome.put_log_filter_check(status, value)
 
     RequestProjection.record_and_enqueue(
       request_terminal,
