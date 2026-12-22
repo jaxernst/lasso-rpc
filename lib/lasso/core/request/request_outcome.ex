@@ -32,7 +32,7 @@ defmodule Lasso.RPC.RequestOutcome do
        category, outcome.capability_exhaustion}
 
     outcome
-    |> Map.delete(:log_filter_check)
+    |> Map.drop([:log_filter_check, :log_evidence])
     |> Map.merge(Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
   end
 
@@ -50,6 +50,21 @@ defmodule Lasso.RPC.RequestOutcome do
   defp log_filter_check(_value), do: :unverified
 
   @doc """
+  Records what block evidence established for a served `eth_getLogs` answer, from the
+  request's finding on it, with the checked block hashes as hex. An answer no check reached
+  has none, which reads as unverified.
+  """
+  @spec put_log_evidence(Outcome.t(), :ok | :error, LassoCore.LogEvidence.finding() | nil) ::
+          Outcome.t()
+  def put_log_evidence(%{method: "eth_getLogs"} = outcome, :ok, %{verdict: _} = finding) do
+    facts = LassoCore.LogEvidence.facts(finding)
+    blocks = Enum.map(facts.blocks, &("0x" <> Base.encode16(&1, case: :lower)))
+    Map.put(outcome, :log_evidence, %{facts | blocks: blocks})
+  end
+
+  def put_log_evidence(outcome, _status, _finding), do: outcome
+
+  @doc """
   The Outcome client metadata describes once the reply callback has run. A rewritten
   `eth_getLogs` result is one no check reached, and a rewritten error is no answer at all.
   """
@@ -57,10 +72,10 @@ defmodule Lasso.RPC.RequestOutcome do
   def projected(outcome, reply, reply), do: outcome
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, %JError{}),
-    do: Map.delete(outcome, :log_filter_check)
+    do: Map.drop(outcome, [:log_filter_check, :log_evidence])
 
   def projected(%{method: "eth_getLogs"} = outcome, _reply, _projected),
-    do: Map.put(outcome, :log_filter_check, :unverified)
+    do: outcome |> Map.put(:log_filter_check, :unverified) |> Map.delete(:log_evidence)
 
   def projected(outcome, _reply, _projected), do: outcome
 

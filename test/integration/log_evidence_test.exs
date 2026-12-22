@@ -347,7 +347,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "a false empty near the head recovers once on the evidence route", %{chain: chain} do
+  test "a false empty near the head is replaced by a candidate that matches", %{chain: chain} do
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() + 2)
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
@@ -363,7 +363,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "an empty recovery near the head serves the original empty answer", %{chain: chain} do
+  test "when no candidate matches near the head the held answer is served", %{chain: chain} do
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}], number() + 2)
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
@@ -375,6 +375,66 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a false empty near the head reaches an honest third provider", %{chain: chain} do
+    add_upstreams(
+      chain,
+      [{"a", [], block()}, {"b", [], block()}, {"c", expected(), block()}],
+      number() + 2
+    )
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict({:unverified, :unsettled_block}, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"c", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a false empty near the head is caught with the block already cached", %{chain: chain} do
+    a = {:by_address, %{nil => all_logs(), @wanted => []}}
+    b = {:by_address, %{nil => all_logs(), @wanted => expected()}}
+    add_upstreams(chain, [{"a", a, block()}, {"b", b, block()}], number() + 2)
+
+    assert %{"result" => result} = get_logs(chain, %{})
+    assert result == all_logs()
+    assert_verdict(:matched, :independent)
+    calls()
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getLogs"} => 1}
+  end
+
+  test "a provider behind the head that returns only the older block is replaced", %{
+    chain: chain
+  } do
+    [first, second] = pair()
+    honest = first["logs"] ++ second["logs"]
+    evidence = {:blocks, pair_blocks()}
+    head = pair_number(second) + 2
+    add_upstreams(chain, [{"a", first["logs"], evidence}, {"b", honest, evidence}], head)
+
+    assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
+    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 2
            }
   end
 
@@ -566,6 +626,39 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert read.(block()) == evidence.()
     assert read.(block()) == %{{"a", "eth_getLogs"} => 1}
     assert read.(small) == evidence.()
+  end
+
+  test "client metadata reports a match and whose headers it rests on", %{chain: chain} do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    hash = String.downcase(block()["header"]["hash"])
+
+    response =
+      get_logs(chain, %{"address" => @wanted}, "/rpc/provider/a/#{chain}?include_meta=body")
+
+    assert response["lasso_meta"]["log_check"] == %{
+             "filter_match" => "matched",
+             "completeness" => "verified",
+             "log_contents" => "verified",
+             "canonicality" => "unverified",
+             "evidence_basis" => "same_source",
+             "checked_blocks" => [hash]
+           }
+  end
+
+  test "client metadata reports independent evidence and leaves a gap unverified", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+
+    response = get_logs(chain, %{"address" => @wanted}, "/rpc/priority/#{chain}?include_meta=body")
+    assert %{"completeness" => "verified", "evidence_basis" => "independent"} =
+             response["lasso_meta"]["log_check"]
+
+    filter = %{"address" => @wanted, "fromBlock" => hex(number() - 4), "toBlock" => hex(number())}
+    response = get_logs(chain, filter, "/rpc/priority/#{chain}?include_meta=body", false)
+    check = response["lasso_meta"]["log_check"]
+    assert %{"completeness" => "unverified", "log_contents" => "unverified"} = check
+    refute Map.has_key?(check, "evidence_basis")
   end
 
   test "a wide range is served unchanged as unverified", %{chain: chain} do

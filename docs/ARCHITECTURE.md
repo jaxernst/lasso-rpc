@@ -644,8 +644,16 @@ reply that is served. A successful `eth_getLogs` Outcome records it as `log_filt
 `:matched` when every constraint was checked on every row, `:partial` when some constraint,
 such as a tag bound, was not, and `:unverified` when none was, also for an answer no check
 reached. Other methods, errors and answers replaced by a delivered error carry no such fact.
-Client metadata projects it as `log_check`, with `filter_match` set to the verdict and
-`completeness`, `log_contents` and `canonicality` always `unverified`. A matched empty result
+Client metadata projects it as `log_check`, with `filter_match` set to the verdict.
+`completeness` and `log_contents` are `verified` only when the served answer matched verified
+block evidence (see [Log evidence check](#log-evidence-check)); then `evidence_basis` says
+whose headers that evidence came from and `checked_blocks` lists the block hashes it covered.
+`same_source` means the answering upstream supplied the header and receipts for at least one
+of those blocks, so the answer agrees with that upstream's own blocks but no other upstream
+vouched for them; `independent` means every block's evidence came from other upstreams.
+Neither shows that the blocks are canonical, so `canonicality` stays `unverified`. Any other
+answer, including a held answer served after its alternates failed, keeps all three
+`unverified`. A matched empty result
 shows only that no returned row broke the filter, not that the range has none. The
 projection names no address, topic, log or rejected attempt. When the
 [reply callback](#reply-projection) replaces the answer, client metadata describes what the

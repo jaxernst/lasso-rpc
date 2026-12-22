@@ -36,7 +36,7 @@ defmodule Lasso.RPC.Observability do
       transport: to_string(facts[:transport] || facts[:ingress_transport]),
       candidate_providers: format_candidate_providers(facts[:candidate_providers]),
       circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown),
-      log_check: log_check(facts[:log_filter_check])
+      log_check: log_check(facts[:log_filter_check], facts[:log_evidence])
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -58,17 +58,31 @@ defmodule Lasso.RPC.Observability do
     end
   end
 
-  # Lasso checks only whether each returned log fits the filter, never the answer's
-  # completeness or the logs' contents.
-  defp log_check(nil), do: nil
+  # Completeness and log contents are verified only when the answer matched block evidence,
+  # with whose headers that evidence came from and the hashes of the blocks it covered.
+  # Canonicality is never shown: a verified header binds logs to its hash, not to the chain.
+  defp log_check(nil, _evidence), do: nil
 
-  defp log_check(filter_match) do
-    %{
+  defp log_check(filter_match, evidence) do
+    base = %{
       filter_match: filter_match,
       completeness: :unverified,
       log_contents: :unverified,
       canonicality: :unverified
     }
+
+    case evidence do
+      %{completeness: :verified, log_contents: :verified, basis: basis, blocks: blocks} ->
+        Map.merge(base, %{
+          completeness: :verified,
+          log_contents: :verified,
+          evidence_basis: basis,
+          checked_blocks: blocks
+        })
+
+      _unverified ->
+        base
+    end
   end
 
   defp format_candidate_providers(providers) when is_list(providers), do: providers
