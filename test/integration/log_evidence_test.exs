@@ -633,11 +633,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
     assert_verdict({:contradicted, :missing}, :same_source)
 
-    assert calls() == %{
-             {"c", "eth_getLogs"} => 1,
-             {"c", "eth_getBlockByNumber"} => 2,
-             {"c", "eth_getBlockReceipts"} => 1
-           }
+    # c names the block b already supplied, so its receipts are not read again.
+    assert calls() == %{{"c", "eth_getLogs"} => 1, {"c", "eth_getBlockByNumber"} => 2}
   end
 
   test "a block hash request is checked by hash", %{chain: chain} do
