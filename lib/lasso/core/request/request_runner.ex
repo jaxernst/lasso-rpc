@@ -58,6 +58,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery: nil,
       bypass?: false,
       runs: %{},
+      set_aside: [],
+      returned: [],
       last_completed: nil,
       trap: nil
     }
@@ -259,11 +261,62 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
       {nil, rest, ctx, held} ->
-        state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
-        retry = if held == [], do: nil, else: :passed_over
-        refuse(state, id, binding, :no_candidate, retry)
+        walk = %{walk | ctx: ctx, source: rest, passed_over: held}
+
+        case returning(state) do
+          {:ready, channel, set_aside} ->
+            walk = %{walk | source: {channel, rest}}
+            candidate(%{state | walk: walk, set_aside: set_aside}, id, role, binding)
+
+          :waiting ->
+            refuse(%{state | walk: walk}, id, binding, {:route, :hedge_returning})
+
+          :none ->
+            retry = if held == [], do: nil, else: :passed_over
+            refuse(%{state | walk: walk}, id, binding, :no_candidate, retry)
+        end
     end
   end
+
+  # A hedge that finds the block missing may have raced a block still reaching its upstream, so
+  # its candidate goes back once, after the rest of the walk, when every attempt it raced has
+  # ended. Until then a walk with nothing else to send waits rather than end.
+  defp set_aside(%{returned: returned} = state, :hedge, channel, %{head_window: _}) do
+    route = {channel.instance_id, channel.transport}
+
+    if route in returned do
+      state
+    else
+      set_aside = state.set_aside ++ [{channel, Map.keys(state.runs)}]
+      %{state | returned: [route | returned], set_aside: set_aside}
+    end
+  end
+
+  defp set_aside(state, _role, _channel, _steer), do: state
+
+  defp returning(%{set_aside: set_aside, runs: runs, returned: returned}) do
+    ready =
+      Enum.find_index(set_aside, fn {_channel, raced} ->
+        not Enum.any?(raced, &is_map_key(runs, &1))
+      end)
+
+    cond do
+      ready != nil ->
+        {{channel, _raced}, set_aside} = List.pop_at(set_aside, ready)
+        {:ready, channel, set_aside}
+
+      set_aside != [] or Enum.any?(runs, &returnable?(&1, returned)) ->
+        :waiting
+
+      true ->
+        :none
+    end
+  end
+
+  defp returnable?({_id, %{role: :hedge, fields: %{channel: channel}}}, returned),
+    do: {channel.instance_id, channel.transport} not in returned
+
+  defp returnable?(_run, _returned), do: false
 
   # A hedge goes to another upstream instance, whatever its transport. When the next candidate
   # shares the instance in flight, the hedge waits and leaves it next in the walk, so every send
@@ -662,7 +715,7 @@ defmodule Lasso.RPC.RequestRunner do
             walk: %{walk | source: Shell.fallback_source(ordered), passed_over: []}
         }
 
-        state = alternate_failed(state, attempt)
+        state = set_aside(alternate_failed(state, attempt), report.role, walk.channel, steer)
         evidence = evidence |> Map.merge(translation) |> Map.merge(steer)
         report_failure(state, id, route, attempt, evidence)
     end

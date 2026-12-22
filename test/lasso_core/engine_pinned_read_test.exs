@@ -10,7 +10,8 @@ defmodule LassoCore.EnginePinnedReadTest do
   first hedge adds one send, as the runner grants a pinned state read. Each fleet is walked
   again with each pair of its candidates as the two transports of one upstream instance, where
   a hedge waits rather than race the instance in flight. Fleets that never steer are also
-  hedged within the cap, as every other hedged read is.
+  hedged within the cap, as every other hedged read is. Fleets of two are also walked with a
+  candidate the block reaches during the request.
   """
   use ExUnit.Case, async: true
 
@@ -55,6 +56,14 @@ defmodule LassoCore.EnginePinnedReadTest do
     history_refused: {:excluded, 20}
   ]
   @every @behaviours ++ @refusals
+  # Candidates the block reaches 300 ms into the request: a send before then finds it missing.
+  @catching_up [catchup: {:catchup, 20}, catchup_slow: {:catchup, 400}]
+  @known @every ++ @catching_up
+  @block_arrives 300
+  # A hedge that finds the block missing before it arrives is asked again once the rest of the
+  # walk is spent, so its answer can come later than the serial walk's. In
+  # [missing_slow, catchup_slow] the serial walk answers at 800 ms and the hedged walk at 1000.
+  @returned_wait 200
   @heads [reached: @height, below: @height - 1, unknown: nil]
   @shown 12
 
@@ -74,6 +83,10 @@ defmodule LassoCore.EnginePinnedReadTest do
 
     unsteered = Keyword.drop(@every, [:missing_fast, :missing_slow])
     assert_hedging(@within_cap, candidates(unsteered, Keyword.take(@heads, [:reached])), 3)
+  end
+
+  test "hedging as the block reaches a candidate loses no answer with two candidates" do
+    assert_hedging(@spare, candidates(@behaviours ++ @catching_up, @heads), 2, @returned_wait)
   end
 
   test "a hedged pinned read serves only a candidate that answered" do
@@ -233,6 +246,46 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a hedge that found the block missing is asked again once the walk runs out" do
+    fleet = [{:missing_slow, :reached}, {:catchup_slow, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      run = run(policy, fleet)
+      assert {%{reply: {:attempt, _}}, @deadline} = finish(run)
+      assert [{1, 0}, {2, 1}, {_, 1}] = run.sends
+    end
+  end
+
+  test "a first attempt cut off beside a hedge the block had not reached is answered there" do
+    fleet = [{:fail_cutoff, :reached}, {:catchup, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      run = run(policy, fleet)
+      assert {%{reply: {:attempt, _}}, 620} = finish(run)
+      assert [{1, 0}, {2, 1}, {_, 1}] = run.sends
+    end
+  end
+
+  # The serial walk answers at 820 ms from the third candidate, sent after the block reached it.
+  # The hedge reached it at 220 ms, before the block, and the walk asks it again only at 620 ms:
+  # with the spare send that answer would land at 1020 ms, past the deadline, and within the cap
+  # no send is left for it. Three candidates and this timing are a known limit.
+  test "a hedge asked again too late or past the cap is the limit of returning it" do
+    fleet = [{:missing_fast, :reached}, {:missing_slow, :reached}, {:catchup_slow, :reached}]
+
+    assert {%{reply: {:attempt, _}}, 820} = finish(run(@serial, fleet))
+
+    spare = run(@spare, fleet)
+    assert {%{reply: reply}, @deadline} = finish(spare)
+    refute match?({:attempt, _}, reply)
+    assert [{1, 0}, {2, 1}, {3, 2}, {_, 2}] = spare.sends
+
+    within_cap = run(@within_cap, fleet)
+    assert {%{reply: reply}, 620} = finish(within_cap)
+    refute match?({:attempt, _}, reply)
+    assert [{1, 0}, {2, 1}, {3, 2}] = within_cap.sends
+  end
+
   test "a missing block steers the retry past a candidate known to lag" do
     fleet = [{:missing_fast, :below}, {:hang, :below}, {:answer_fast, :reached}]
 
@@ -265,7 +318,7 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   # The serial walk never hedges, so one serial run serves a fleet and its shared-instance
   # variants. Only the first few violations of each kind are kept.
-  defp assert_hedging(policy, candidates, size \\ 4) do
+  defp assert_hedging(policy, candidates, size \\ 4, answer_slack \\ 0) do
     {total, found} =
       Enum.reduce(fleets(candidates, size), {0, %{}}, fn fleet, acc ->
         serial = served(fleet, run(@serial, fleet))
@@ -273,19 +326,20 @@ defmodule LassoCore.EnginePinnedReadTest do
         Enum.reduce([fleet | shared_instance(fleet)], acc, fn variant, {total, found} ->
           hedged = run(policy, variant)
           comparison = {variant, serial, served(variant, hedged), ending(hedged)}
-          {total + 1, Enum.reduce(violations(comparison, policy), found, &keep/2)}
+          violations = violations(comparison, policy, answer_slack)
+          {total + 1, Enum.reduce(violations, found, &keep/2)}
         end)
       end)
 
     assert found == %{}, report(found, total)
   end
 
-  defp violations({fleet, serial, hedged, ending}, policy) do
+  defp violations({fleet, serial, hedged, ending}, policy, answer_slack) do
     spare = if Map.get(policy, :hedge_send) == :spare and ending.hedged?, do: 1, else: 0
 
     checks = [
       {"answers lost", match?({{:answer, _, _}, {:error, _, _}}, {serial, hedged})},
-      {"answers later than serial", later?(serial, hedged, :answer, 0)},
+      {"answers later than serial", later?(serial, hedged, :answer, answer_slack)},
       {"errors later than serial past the pin", later?(serial, hedged, :error, @later_error_pin)},
       {"errors held idle or past the deadline", held?(hedged, ending)},
       {"definitive errors dropped", dropped?(hedged, ending)},
@@ -314,7 +368,8 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   # Until a missing block steers the walk, its sends follow the serial walk's order, so the
   # definitive error it returns is the one the serial walk reaches first.
-  defp unsteered?(fleet), do: not Enum.any?(fleet, &match?({:missing, _}, behaviour(&1)))
+  defp unsteered?(fleet),
+    do: not Enum.any?(fleet, &match?({kind, _} when kind in [:missing, :catchup], behaviour(&1)))
 
   defp another?({:error, {:definitive, _} = error, _}, {:error, hedged, _}), do: hedged != error
   defp another?(_serial, _hedged), do: false
@@ -402,9 +457,9 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   defp upstream({{behaviour, head}, route}) do
     {result, delay} =
-      case Keyword.fetch!(@every, behaviour) do
+      case Keyword.fetch!(@known, behaviour) do
         {:answer, delay} -> {{:ok, route}, delay}
-        {:missing, delay} -> {{:failure, route, :block_not_available, :fallback, %{}}, delay}
+        {kind, delay} when kind in [:missing, :catchup] -> {missing(route), delay}
         {:fail, delay} -> {{:failure, route, :network_error, :fallback, %{}}, delay}
         {:revert, delay} -> {{:failure, route, :execution_revert, :terminal, %{}}, delay}
         {:terminal, delay} -> {{:failure, route, :invalid_params, :terminal, %{}}, delay}
@@ -424,17 +479,25 @@ defmodule LassoCore.EnginePinnedReadTest do
       steer: {"eth_call", @height}
     }
 
-    case Keyword.fetch!(@every, behaviour) do
+    case Keyword.fetch!(@known, behaviour) do
       {:refused, :quota} -> Map.put(upstream, :refusal, {:budget, 1_000})
       {:refused, gate} -> %{upstream | gate: gate}
+      {:catchup, _} -> catching_up(upstream, route)
       _other -> upstream
     end
   end
 
+  defp catching_up(upstream, route) do
+    arrival = {@block_arrives, @height, {:ok, route}}
+    Map.put(%{upstream | head: @height - 1}, :catchup, arrival)
+  end
+
+  defp missing(route), do: {:failure, route, :block_not_available, :fallback, %{}}
+
   defp excluded, do: %{budget_effect: :exclude}
 
   defp behaviour(fleet, route), do: behaviour(Enum.at(fleet, route))
-  defp behaviour(candidate), do: Keyword.fetch!(@every, elem(candidate, 0))
+  defp behaviour(candidate), do: Keyword.fetch!(@known, elem(candidate, 0))
 
   defp served(fleet, run) do
     case finish(run) do
