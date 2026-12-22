@@ -21,6 +21,9 @@ defmodule Lasso.RPC.RequestRunner do
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
+  # Log evidence verdicts that hold an answer while the request's other candidates are tried.
+  @held [:unsettled_block, :unconfirmed]
+
   def run(walk) do
     case Shell.prepare(walk) do
       {:continue, walk} ->
@@ -398,8 +401,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
   # answer needs no missing-block recovery; a contradicted one fails over. An answer the
-  # evidence shows missing logs at a block near the head is held while the request's other
-  # candidates are tried, and only one that matches the evidence replaces it. During a
+  # evidence shows missing logs at a block near the head, or at a block whose hash no second
+  # source confirmed, is held while the request's other candidates are tried, and only one that
+  # matches the evidence replaces it. During a
   # missing-block recovery, an alternate that contradicts the evidence, or is missing the same
   # logs, gives way to the held original.
   defp verify_logs(
@@ -414,11 +418,11 @@ defmodule Lasso.RPC.RequestRunner do
       {%{}, _recovery, :matched} -> {state, %{report | recovery: nil}}
       {%{}, _recovery, {_tag, reason}} -> {:contradicted, reason, state}
       {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
-      {nil, {_, _}, {:unverified, :unsettled_block}} -> {:unproven, state}
+      {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
       {nil, {_, _}, _verdict} -> {state, report}
       {nil, nil, {:contradicted, reason}} -> {:contradicted, reason, state}
       {nil, nil, :matched} -> {state, %{report | recovery: nil}}
-      {nil, nil, {:unverified, :unsettled_block}} -> gap(state, report)
+      {nil, nil, {:unverified, reason}} when reason in @held -> gap(state, report)
       {nil, nil, _unverified} -> {state, report}
     end
   end
