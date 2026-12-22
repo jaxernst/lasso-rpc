@@ -22,9 +22,10 @@ defmodule LassoCore.LogEvidence do
   alias LassoCore.LogProof
 
   @max_span 2
-  @quick_ms 300
+  @quick_ms 200
   @alike_ms 50
-  @speed_ttl_us 300_000_000
+  @time_ttl_us 3_600_000_000
+  @failure_ttl_us 300_000_000
 
   # The upstream's own doing: an error answer, an unreadable one, a header for another block,
   # or evidence that does not hash to what it claims. A format Lasso cannot read fails on every
@@ -95,9 +96,10 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The order a fetch reads evidence routes in. Each route comes as its instance with its last
-  evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`; an entry older
-  than five minutes counts as unknown. Routes other than the answering one that took at most
-  300 ms come first: those within twice the quickest one's time, or 50 ms, in the given order,
+  evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`. A time counts for
+  an hour, so no request waits to test a slow route again more than hourly; a failure counts for
+  five minutes, since a rate limit clears; older entries count as unknown. Routes other than the
+  answering one that took at most 200 ms come first: those within twice the quickest one's time, or 50 ms, in the given order,
   so routes about as quick share the reads, then the others, fastest first. The unknown ones
   follow in the given order, so an unknown route is tried only while no quick one is known; then
   the rest, fastest first, an unknown answering route before any known slow one, and a route
@@ -123,7 +125,7 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   Whether a fetch over these routes, timed as for `source_order/3`, may read a second one: not
-  when every route's last read failed within five minutes, as on a chain whose evidence no
+  when every route's last read failed recently, as on a chain whose evidence no
   source can prove, where a second route would cost two more reads for the same failure.
   """
   @spec spare?([{term(), {non_neg_integer() | :failed, integer()} | nil}], integer()) ::
@@ -134,7 +136,8 @@ defmodule LassoCore.LogEvidence do
   defp in_tier(routes, answering, tier),
     do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
 
-  defp recent({ms, at_us}, now_us) when now_us - at_us <= @speed_ttl_us, do: ms
+  defp recent({:failed, at_us}, now_us) when now_us - at_us <= @failure_ttl_us, do: :failed
+  defp recent({ms, at_us}, now_us) when is_integer(ms) and now_us - at_us <= @time_ttl_us, do: ms
   defp recent(_last, _now_us), do: nil
 
   defp tier({answering, _ms}, answering), do: :rest

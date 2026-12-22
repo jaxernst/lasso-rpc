@@ -269,6 +269,7 @@ defmodule LassoCore.LogEvidenceTest do
   describe "source_order/3" do
     @now 1_000_000_000
     @stale @now - 300_000_001
+    @old @now - 3_600_000_001
 
     for {label, routes, expected} <- [
           {"unknown independent routes in request order, the answering one last",
@@ -281,14 +282,17 @@ defmodule LassoCore.LogEvidenceTest do
            [{"b", {700, @now}}, {"c", {40, @now}}, {"a", nil}], ~w(c a b)},
           {"the fastest known route when no independent one is quick",
            [{"b", {900, @now}}, {"c", {400, @now}}, {"a", {600, @now}}], ~w(c a b)},
-          {"a time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
-           ~w(b a)},
-          {"a route at 300 ms as quick", [{"b", {300, @now}}, {"a", nil}], ~w(b a)},
+          {"a slow time older than five minutes as still slow",
+           [{"b", {700, @stale}}, {"a", nil}], ~w(a b)},
+          {"a time older than an hour as unknown", [{"b", {700, @old}}, {"a", nil}], ~w(b a)},
+          {"a route at 200 ms as quick", [{"b", {200, @now}}, {"a", nil}], ~w(b a)},
+          {"a quicker answering route before one at 250 ms",
+           [{"b", {250, @now}}, {"a", {50, @now}}], ~w(a b)},
           {"routes within twice the quickest one's time in request order",
            [{"b", {160, @now}}, {"c", {80, @now}}, {"a", nil}], ~w(b c a)},
           {"a quick route over twice the quickest one's time after it, before an unknown one",
-           [{"b", {240, @now}}, {"d", nil}, {"e", {200, @now}}, {"c", {80, @now}}, {"a", nil}],
-           ~w(c e b d a)},
+           [{"b", {180, @now}}, {"d", nil}, {"e", {240, @now}}, {"c", {80, @now}}, {"a", nil}],
+           ~w(c b d a e)},
           {"routes under 50 ms in request order",
            [{"b", {50, @now}}, {"c", {4, @now}}, {"a", nil}], ~w(b c a)},
           {"a known quick route before an unknown one",
@@ -313,6 +317,7 @@ defmodule LassoCore.LogEvidenceTest do
           {"a slow whole block's time", {:verified, %{}}, true, 700, 700},
           {"no time for a quick header alone", {:header, %{}}, false, 20, nil},
           {"a slow header's time", {:header, %{}}, false, 700, 700},
+          {"a header's time over 200 ms", {:header, %{}}, false, 250, 250},
           {"no time for a held block read quickly", {:verified, %{}}, false, 20, nil},
           {"no time for a quick route out of time", {:unverified, :evidence_late}, false, 20,
            nil},
