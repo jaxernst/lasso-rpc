@@ -112,7 +112,13 @@ defmodule Lasso.HeadPollMeasureTest do
     %{chain: chain, modes: modes, hits: hits}
   end
 
-  for poll_ms <- [1_000, 5_000, 12_000], read_gap_ms <- [500, 100] do
+  for {poll_ms, read_gap_ms} <-
+        [{1_000, 1_500}, {1_000, 1_000}] ++
+          for(
+            poll_ms <- [1_000, 5_000, 12_000],
+            read_gap_ms <- [500, 100],
+            do: {poll_ms, read_gap_ms}
+          ) do
     @tag poll_ms: poll_ms, read_gap_ms: read_gap_ms
     test "measure poll #{poll_ms} ms, one read per #{read_gap_ms} ms", ctx do
       assert %{"result" => "a"} = rpc(ctx.chain)
