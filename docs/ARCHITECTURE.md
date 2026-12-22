@@ -686,7 +686,8 @@ never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:al
 covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
 are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
-never convicts; the answer is unverified as `transaction_hash_mismatch`. A bound header is not shown to be canonical. A header's bloom can rule a
+never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
+name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
 `selects?/2` says whether a bound block holds a log the filter selects.
 
@@ -697,7 +698,8 @@ would read as that member, is an invalid upstream response, like a repeated memb
 a key that a case-insensitive reader could take for a field the proof reads (`address`,
 `topics`, `data`, `blockNumber`, `blockHash`, `transactionIndex`, `logIndex`, `removed`,
 `transactionHash`), or with such a field it cannot read, such as bad hex, a null `blockHash`,
-a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`. Extra
+a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`, unless its
+rows name another block, which is then `different_block`. Extra
 keys, upper-case hex digits and leading zeros in quantities read alike everywhere and are
 judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
 holds a log reorganized away.

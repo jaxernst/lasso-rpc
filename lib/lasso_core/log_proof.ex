@@ -201,9 +201,14 @@ defmodule LassoCore.LogProof do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter),
          {:ok, span} <- block_span(filter),
-         {:ok, covered} <- cover(blocks, span),
-         {:ok, answer} <- read_rows(rows, []) do
-      judge(covered, span, addresses, topics, answer)
+         {:ok, covered} <- cover(blocks, span) do
+      hashes = hashes(covered)
+
+      case {read_rows(rows, []), other_block(rows, hashes, span)} do
+        {{:ok, answer}, 0} -> tally(expected(covered, addresses, topics), answer, length(covered))
+        {{:unverified, _reason} = unread, 0} -> unread
+        {_read, different} -> {:different_block, %{rows: different}}
+      end
     end
   end
 
@@ -702,38 +707,40 @@ defmodule LassoCore.LogProof do
 
   # Judgment
 
-  defp judge(covered, span, addresses, topics, answer) do
-    hashes = :lists.foldl(fn %{hash: hash}, acc -> Map.put(acc, hash, true) end, %{}, covered)
+  defp hashes(covered),
+    do: :lists.foldl(fn %{hash: hash}, acc -> Map.put(acc, hash, true) end, %{}, covered)
 
-    expected =
-      :lists.flatmap(
-        fn %{hash: hash, number: number, logs: logs} ->
-          :lists.flatmap(
-            fn found ->
-              if matches?(found, addresses, topics),
-                do: [expectation(hash, number, found)],
-                else: []
-            end,
-            logs
-          )
-        end,
-        covered
-      )
-
-    different =
-      length(
-        :lists.filter(
-          fn {{hash, _index}, number, _content, _label} ->
-            not Map.has_key?(hashes, hash) and within?(span, number)
+  defp expected(covered, addresses, topics) do
+    :lists.flatmap(
+      fn %{hash: hash, number: number, logs: logs} ->
+        :lists.flatmap(
+          fn found ->
+            if matches?(found, addresses, topics),
+              do: [expectation(hash, number, found)],
+              else: []
           end,
-          answer
+          logs
         )
-      )
-
-    if different > 0,
-      do: {:different_block, %{rows: different}},
-      else: tally(expected, answer, length(covered))
+      end,
+      covered
+    )
   end
+
+  # How many rows name another block at a covered height, read from those two fields alone, so a
+  # row unreadable elsewhere still shows which block the answer is from.
+  defp other_block(rows, hashes, span) when is_list(rows),
+    do: length(:lists.filter(fn row -> other_block?(row, hashes, span) end, rows))
+
+  defp other_block(_rows, _hashes, _span), do: 0
+
+  defp other_block?(%{"blockHash" => hash, "blockNumber" => number}, hashes, span) do
+    with {:ok, hash} <- sized(hash, 32),
+         {:ok, number} <- number(number),
+         do: not Map.has_key?(hashes, hash) and within?(span, number),
+         else: (:error -> false)
+  end
+
+  defp other_block?(_row, _hashes, _span), do: false
 
   defp expectation(hash, number, found) do
     log(
@@ -770,7 +777,7 @@ defmodule LassoCore.LogProof do
             elem(Map.fetch!(wanted, key), 0) != content ->
               {Map.put(seen, key, true), bump(counts, :altered), labels}
 
-            elem(Map.fetch!(wanted, key), 1) != label ->
+            elem(Map.fetch!(wanted, key), 1) not in [nil, label] ->
               {Map.put(seen, key, true), counts, labels + 1}
 
             true ->

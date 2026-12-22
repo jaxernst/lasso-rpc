@@ -174,6 +174,29 @@ defmodule LassoCore.LogEvidenceTest do
                LogEvidence.judge([first, second], failed, filter, ctx.logs)
     end
 
+    test "an unreadable row never hides that the rows name another block", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      [first | rest] = ctx.logs
+      odd = Map.put(first, "data", "0xz")
+      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1)
+
+      assert {:unverified, :malformed_answer} = judge.([odd | rest])
+
+      fork = Enum.map([odd | rest], &Map.put(&1, "blockHash", @fork))
+      assert {:unverified, :different_block} = judge.(fork)
+    end
+
+    test "receipts that name no transaction leave the rows' names unjudged", ctx do
+      %{number: number, filter: filter, logs: logs} = ctx
+      fixture = load(@path)
+      receipts = Enum.map(fixture["receipts"], &Map.delete(&1, "transactionHash"))
+      {:verified, block} = Shell.verify_block(fixture["header"], receipts)
+      evidence = %{{:number, number} => {:verified, block}}
+
+      assert :matched = LogEvidence.judge([{:number, number}], evidence, filter, logs)
+    end
+
     test "rows naming another transaction are neither proven nor convicted", ctx do
       %{block: block, logs: logs, number: number, filter: filter} = ctx
       evidence = %{{:number, number} => {:verified, block}}

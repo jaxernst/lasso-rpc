@@ -462,6 +462,25 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "an odd row never lets a liar's own block replace an honest answer", %{chain: chain} do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
+    forged = invented(%{"extraData" => "0x01"}, block()["receipts"])
+    lies = Enum.map(expected(), &Map.put(&1, "blockHash", forged["header"]["hash"]))
+    add_upstreams(chain, [{"a", odd, block()}, {"x", lies, forged}])
+
+    assert %{"result" => ^odd} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"x", "eth_getBlockByNumber"} => 1,
+             {"x", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "a malformed row with no honest alternate is served unverified", %{chain: chain} do
     odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
     add_upstreams(chain, [{"a", odd, block()}, {"b", odd, block()}])
