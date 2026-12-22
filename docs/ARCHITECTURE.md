@@ -798,7 +798,10 @@ holds, since the caller, not an upstream, chose the hash. The cache lives in
 `Lasso.RPC.LogEvidence.Cache`, which stores each entry encoded with `term_to_binary` and counts
 its size, so the bound covers the memory held; decoded, a response's strings can be slices of
 the whole response. A request uses a cached block only when it names the hash or its own
-profile's hint does. Pins and exclusions scope only the fetches a request starts: a pinned
+profile's hint does. That block, like one read for an earlier attempt of the same request, can
+have come from the answering upstream itself, so an upstream that invented a block can have its
+own later answer matched against it; that result is `same_source`: no other upstream vouched for
+the block. Pins and exclusions scope only the fetches a request starts: a pinned
 request can join a fetch, or use a hint, that another of its profile's routes supplied.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer

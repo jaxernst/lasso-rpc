@@ -99,11 +99,11 @@ defmodule LassoCore.LogEvidence do
   evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`. A time counts for
   an hour, so no request waits to test a slow route again more than hourly; a failure counts for
   five minutes, since a rate limit clears; older entries count as unknown. Routes other than the
-  answering one that took at most 200 ms come first: those within twice the quickest one's time, or 50 ms, in the given order,
-  so routes about as quick share the reads, then the others, fastest first. The unknown ones
-  follow in the given order, so an unknown route is tried only while no quick one is known; then
-  the rest, fastest first, an unknown answering route before any known slow one, and a route
-  whose last read failed after all.
+  answering one that took at most 200 ms come first: those within twice the quickest one's time,
+  or 50 ms, in the given order, so routes about as quick share the reads, then the others,
+  fastest first. The unknown ones follow in the given order, so an unknown route is tried only
+  while no quick one is known; then the rest, fastest first, an unknown answering route before
+  any known slow one, and a route whose last read failed after all.
   """
   @spec source_order(
           [{term(), {non_neg_integer() | :failed, integer()} | nil}],
