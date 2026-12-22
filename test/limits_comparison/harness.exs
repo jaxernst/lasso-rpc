@@ -180,7 +180,8 @@ defmodule Lasso.LimitsComparison.Leak do
 
     known =
       MapSet.new(
-        Enum.flat_map(identities, &[&1.provider_id, &1.instance_id]) |> Enum.reject(&is_nil/1)
+        Enum.flat_map(identities, &[&1.provider_id, &1.instance_id])
+        |> Enum.reject(&is_nil/1)
       )
 
     telemetry = :ets.tab2list(:limits_comparison_telemetry)
@@ -209,7 +210,10 @@ defmodule Lasso.LimitsComparison.Leak do
         "every response's routing metadata names only its own run's providers",
         "a mock receives a client read only for an index its own run issued"
       ],
-      violations: leaks |> Enum.take(100) |> Enum.map(fn {kind, detail} -> %{kind: kind, detail: detail} end),
+      violations:
+        leaks
+        |> Enum.take(100)
+        |> Enum.map(fn {kind, detail} -> %{kind: kind, detail: detail} end),
       violation_count: length(leaks)
     }
 
@@ -382,8 +386,7 @@ defmodule Lasso.LimitsComparison.Mock do
        "error" => %{
          "code" => -32_602,
          "message" => "request declined: this endpoint will not serve this request",
-         "data" =>
-           "historical state read beyond the state window is not served by this endpoint"
+         "data" => "historical state read beyond the state window is not served by this endpoint"
        }
      }}
   end
@@ -392,6 +395,7 @@ defmodule Lasso.LimitsComparison.Mock do
     do: {status, %{"error" => %{"code" => code, "message" => message}}}
 
   defp reply(:serve, "eth_getLogs", _block, _address, "system"), do: {200, %{"result" => []}}
+
   defp reply(:serve, method, block, address, _attribution),
     do: {200, %{"result" => Chain.truth(method, block, address)}}
 
@@ -451,7 +455,8 @@ defmodule Lasso.LimitsComparison.Mock do
         end
 
       unless issued,
-        do: Leak.record(:unissued_client_read, %{run_id: run_id, provider: opts[:id], index: index})
+        do:
+          Leak.record(:unissued_client_read, %{run_id: run_id, provider: opts[:id], index: index})
     end
   end
 end
@@ -603,7 +608,9 @@ defmodule Lasso.LimitsComparison.Watch do
 
     for {chain, run} <- :ets.tab2list(:limits_comparison_runs),
         provider <- run.providers,
-        {:ok, by_transport} <- [Lasso.Diagnostics.provider_knowledge("public", chain, provider.id)],
+        {:ok, by_transport} <- [
+          Lasso.Diagnostics.provider_knowledge("public", chain, provider.id)
+        ],
         {transport, hints} <- by_transport,
         %{} = hint <- hints,
         hint[:kind] != :outcome_stats do
@@ -902,7 +909,12 @@ defmodule Lasso.LimitsComparison.SelfTest do
   def run(out) do
     results =
       for {name, actual, expected} <- verdicts() ++ windows() ++ refusals() ++ seeds() do
-        %{name: name, ok: actual == expected, actual: inspect(actual), expected: inspect(expected)}
+        %{
+          name: name,
+          ok: actual == expected,
+          actual: inspect(actual),
+          expected: inspect(expected)
+        }
       end
 
     Enum.each(results, &Out.write(out, :events, Map.put(&1, :type, "selftest")))
@@ -943,8 +955,8 @@ defmodule Lasso.LimitsComparison.SelfTest do
       {"a transport failure is a client error", verdict.("eth_getLogs", {:error, "closed"}),
        "client_error"},
       {"a marker round-trips its index", Chain.marker_index(Chain.marker(499)), 499},
-      {"a non-marker address has no index", Chain.marker_index("0x" <> String.duplicate("ab", 20)),
-       nil}
+      {"a non-marker address has no index",
+       Chain.marker_index("0x" <> String.duplicate("ab", 20)), nil}
     ]
   end
 
@@ -973,7 +985,13 @@ defmodule Lasso.LimitsComparison.SelfTest do
   end
 
   defp refusals do
-    for shape <- [:missing_trie_node, :history_pruned, :keyless_window, :recent_only, :state_window] do
+    for shape <- [
+          :missing_trie_node,
+          :history_pruned,
+          :keyless_window,
+          :recent_only,
+          :state_window
+        ] do
       {status, %{"error" => error}} = Mock.refusal(shape, 17_000_000)
       code = error["code"]
       message = error["message"]
