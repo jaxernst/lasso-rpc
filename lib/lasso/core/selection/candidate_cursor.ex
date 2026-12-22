@@ -294,7 +294,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   reach them later.
   """
   @spec keep_skipped(t(), boolean()) :: t()
-  def keep_skipped(%__MODULE__{} = cursor, keep?), do: %{cursor | keep_skipped: keep?}
+  def keep_skipped(%__MODULE__{} = cursor, _keep?), do: cursor
 
   @doc "Whether a cursor that found nothing still holds candidates it skipped and kept."
   @spec kept_skipped?(t()) :: boolean()
