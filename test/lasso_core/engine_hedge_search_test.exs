@@ -1,0 +1,213 @@
+defmodule LassoCore.EngineHedgeSearchTest do
+  @moduledoc """
+  A seeded random search of hedged reads against the same reads walked serially, through the
+  Engine and the simulated walk.
+
+  Each case draws a fleet of two to four candidates. Each answers, finds the block missing,
+  fails, hangs, reverts, returns a definitive error or gets the block during the read, after a
+  random delay, with its head known as reached, below the block or not at all. A candidate's
+  circuit may be open, a send-time refusal may clear during the read, or its quota may refuse
+  it, and two candidates may share an upstream instance. With a 1 s breaker cooldown an open
+  circuit clears during the read; with the default cooldown it stays open.
+
+  A case fails when the serial walk answers and the hedged walk does not, unless the loss is
+  the known timing limit: the hedged walk was refused by a candidate with nothing in flight,
+  the serial walk sent to that candidate once the refusal had cleared, and the serial answer
+  came from it or from the walk after it. `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the
+  cases per cooldown and the first seed.
+  """
+  use ExUnit.Case, async: true
+
+  alias Lasso.Test.EngineSimulation
+
+  @deadline 2_000
+  @height 100
+  @max_sends 3
+  @serial %{settle: :first_accepted, max_sends: @max_sends, hedge: :none}
+  @within_cap Map.merge(@serial, %{hedge: :budgeted})
+  @spare Map.merge(@within_cap, %{hedge_send: :spare})
+
+  @behaviours [answer: 2, missing: 2, fail: 2, hang: 2, terminal: 1, revert: 1, catchup: 1]
+  @gates [open: 10, circuit: 3, clears: 5, quota: 2]
+  @heads [@height, @height - 1, nil]
+  @shown 5
+
+  for cooldown <- [:short, :default] do
+    @tag cooldown: cooldown
+    @tag timeout: :infinity
+    test "a hedged read loses no answer the serial walk gets, #{cooldown} breaker cooldown",
+         %{cooldown: cooldown} do
+      first = env_integer("HEDGE_SEARCH_SEED", 1)
+      seeds = first..(first + env_integer("HEDGE_SEARCH_CASES", 4_000) - 1)
+
+      tally =
+        seeds
+        |> Task.async_stream(&search(&1, cooldown), ordered: false, timeout: :infinity)
+        |> Enum.reduce(%{losses: [], lost: 0, excused: 0, gained: 0}, fn {:ok, found}, tally ->
+          tally(found, tally)
+        end)
+
+      IO.puts(summary(cooldown, seeds, tally))
+      assert tally.lost == 0, Enum.map_join(tally.losses, "\n", &inspect(&1, limit: :infinity))
+    end
+  end
+
+  defp search(seed, cooldown) do
+    :rand.seed(:exsss, {seed, 7, 11})
+    fleet = fleet(cooldown)
+    hedge_after = 199 + :rand.uniform(201)
+
+    policy =
+      if Enum.any?(fleet, &(&1.kind in [:missing, :catchup])) or :rand.uniform(2) == 1,
+        do: @spare,
+        else: @within_cap
+
+    serial = EngineSimulation.run(@serial, @deadline, fleet)
+    hedged = EngineSimulation.run(policy, @deadline, fleet, hedge_after: hedge_after)
+
+    case {served(fleet, serial), served(fleet, hedged)} do
+      {{:answer, route}, :error} ->
+        if excused?(serial, hedged, route),
+          do: :excused,
+          else: {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+
+      {:error, {:answer, _route}} ->
+        :gained
+
+      _same ->
+        :same
+    end
+  end
+
+  defp tally({:lost, example}, tally) do
+    %{tally | lost: tally.lost + 1, losses: Enum.take(tally.losses ++ [example], @shown)}
+  end
+
+  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
+  defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
+  defp tally(:same, tally), do: tally
+
+  defp summary(cooldown, seeds, tally) do
+    flag = if tally.excused * 2 >= tally.gained and tally.excused > 0, do: " FLAG", else: ""
+
+    "hedge search, #{cooldown} cooldown, seeds #{seeds.first}..#{seeds.last}: " <>
+      "#{tally.lost} lost, #{tally.excused} excused, #{tally.gained} gained#{flag}"
+  end
+
+  # The timing limit: a candidate the hedged walk was refused by with nothing in flight, which
+  # the serial walk sent to, at or before the candidate whose answer it served.
+  defp excused?(serial, hedged, answer_route) do
+    sent = Enum.map(serial.sends, &elem(&1, 1))
+    answer_index = Enum.find_index(sent, &(&1 == answer_route))
+
+    Enum.any?(hedged.log, fn
+      {_, {:refused, route, false}} ->
+        index = Enum.find_index(sent, &(&1 == route))
+        index != nil and index <= answer_index
+
+      _entry ->
+        false
+    end)
+  end
+
+  defp fleet(cooldown) do
+    size = 1 + :rand.uniform(3)
+    fleet = for route <- 0..(size - 1), do: candidate(route, cooldown)
+
+    if :rand.uniform(10) <= 3 do
+      [first, second] = Enum.take_random(0..(size - 1), 2)
+
+      fleet
+      |> List.update_at(first, &%{&1 | instance: :shared})
+      |> List.update_at(second, &%{&1 | instance: :shared})
+    else
+      fleet
+    end
+  end
+
+  defp candidate(route, cooldown) do
+    kind = pick(@behaviours)
+    delay = :rand.uniform(900)
+
+    {result, delay} =
+      case kind do
+        :answer -> {{:ok, route}, delay}
+        kind when kind in [:missing, :catchup] -> {missing(route), delay}
+        :fail -> {{:failure, route, :network_error, :fallback, %{}}, delay}
+        :revert -> {{:failure, route, :execution_revert, :terminal, %{}}, delay}
+        :terminal -> {{:failure, route, :invalid_params, :terminal, %{}}, delay}
+        :hang -> {:hang, 0}
+      end
+
+    upstream = %{
+      route: route,
+      instance: route,
+      kind: kind,
+      gate: :open,
+      result: result,
+      delay: delay,
+      head: Enum.random(@heads),
+      steer: {"eth_call", @height}
+    }
+
+    upstream =
+      if kind == :catchup,
+        do: Map.put(%{upstream | head: @height - 1}, :catchup, catchup(route)),
+        else: upstream
+
+    gate(upstream, pick(@gates), cooldown)
+  end
+
+  defp catchup(route), do: {:rand.uniform(1_200), @height, {:ok, route}}
+
+  defp gate(upstream, :open, _cooldown), do: upstream
+
+  defp gate(upstream, :circuit, :short),
+    do: %{upstream | gate: {:blocked_until, :rand.uniform(999), {:route, :walk_on}}}
+
+  defp gate(upstream, :circuit, :default), do: %{upstream | gate: {:blocked, {:route, :walk_on}}}
+
+  defp gate(upstream, :clears, _cooldown),
+    do: %{upstream | gate: {:blocked_until, :rand.uniform(1_500), {:route, :walk_on}}}
+
+  defp gate(upstream, :quota, _cooldown), do: Map.put(upstream, :refusal, {:budget, 1_000})
+
+  defp pick(weighted) do
+    roll = :rand.uniform(Enum.sum(Keyword.values(weighted)))
+
+    Enum.reduce_while(weighted, roll, fn {choice, weight}, left ->
+      if left <= weight, do: {:halt, choice}, else: {:cont, left - weight}
+    end)
+  end
+
+  defp missing(route), do: {:failure, route, :block_not_available, :fallback, %{}}
+
+  # A revert counts as an answer.
+  defp served(fleet, run) do
+    [finish] = for {_at, {:finish, finish}} <- run.log, do: finish
+
+    case finish do
+      %{reply: {:attempt, id}} ->
+        {:answer, route(run, id)}
+
+      %{reply: {:held, id, _}} ->
+        route = route(run, id)
+        if Enum.at(fleet, route).kind == :revert, do: {:answer, route}, else: :error
+
+      _error ->
+        :error
+    end
+  end
+
+  defp route(run, id) do
+    {^id, route} = List.keyfind(run.sends, id, 0)
+    route
+  end
+
+  defp env_integer(name, default) do
+    case System.get_env(name) do
+      nil -> default
+      value -> String.to_integer(value)
+    end
+  end
+end
