@@ -31,10 +31,14 @@ defmodule Lasso.BlockPublication.Runtime do
   def init(opts) do
     config = Keyword.merge(Application.get_env(:lasso, :block_publication, []), opts)
     members = Keyword.get(config, :members, [])
+    member = config[:member] || Lasso.Cluster.Topology.self_node_id()
+
+    if members != [] and member not in members,
+      do: Logger.error("Block publication member #{member} is not in the configured roster")
 
     state = %{
       members: members,
-      member: Lasso.Cluster.Topology.self_node_id(),
+      member: member,
       journal: Keyword.get(config, :journal),
       probe: Keyword.get(config, :probe, Probe),
       interval: Keyword.get(config, :interval_ms, 1_000),

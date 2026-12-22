@@ -78,6 +78,12 @@ one region. All instances use the same initial member list. On the SJC instance,
 set `LASSO_NODE_ID=sjc-1`. A replacement process receives a new boot identity.
 Unknown or unfenced replacement boots cannot serve protected block choices.
 
+A host can join under a member name other than its node ID with
+`config :lasso, :block_publication, member: "iad"`, for example a region name
+that outlives machine replacement. Run one publishing process per such name. A
+runtime whose member is missing from the member list logs an error and cannot
+join.
+
 Run migrations once using the new artifact and the database environment:
 
 ```sh
