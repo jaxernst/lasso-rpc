@@ -233,7 +233,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
           context: context,
           deadline_us: deadline_us,
           classification_context: classification_context,
-          log_filter: LassoCore.LogAddress.filter(method, params)
+          log_filter: PreparedRequest.log_filter(method, params)
         })
 
       {:error, reason} ->

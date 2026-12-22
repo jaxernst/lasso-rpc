@@ -16,7 +16,7 @@ defmodule LassoCore.LogAddress do
   @doc "The address filter that `params` send for `method`: `:any` for every other method."
   @spec filter(term(), term()) :: filter()
   def filter("eth_getLogs", [criteria | _rest]) when is_map(criteria),
-    do: addresses(Map.get(criteria, "address"))
+    do: addresses(Map.get(criteria, "address", Map.get(criteria, :address)))
 
   def filter(_method, _params), do: :any
 

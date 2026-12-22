@@ -45,7 +45,7 @@ defmodule Lasso.RPC.PreparedRequest do
                client_id: client_id,
                method: method,
                encoded: encoded,
-               log_filter: LassoCore.LogAddress.filter(method, Map.get(rpc_request, "params"))
+               log_filter: log_filter(method, Map.get(rpc_request, "params"))
              }}
 
           {:error, reason} ->
@@ -53,6 +53,25 @@ defmodule Lasso.RPC.PreparedRequest do
         end
     end
   end
+
+  # Clients differ on whether they match JSON field names case-insensitively.
+  # A provider following a different spelling cannot be blamed for a mismatch.
+  @doc false
+  def log_filter("eth_getLogs" = method, [criteria | _] = params) when is_map(criteria) do
+    if Enum.any?(Map.keys(criteria), &address_alias?/1) or
+         (Map.has_key?(criteria, :address) and Map.has_key?(criteria, "address")) do
+      :unchecked
+    else
+      LassoCore.LogAddress.filter(method, params)
+    end
+  end
+
+  def log_filter(_method, _params), do: :any
+
+  defp address_alias?(key) when is_atom(key), do: address_alias?(Atom.to_string(key))
+  defp address_alias?("address"), do: false
+  defp address_alias?(key) when is_binary(key), do: Regex.match?(~r/\Aaddress\z/iu, key)
+  defp address_alias?(_key), do: false
 
   @doc false
   @spec to_legacy_map(t()) :: {:ok, map()} | {:error, term()}

@@ -86,7 +86,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     perform_request(
       Map.merge(channel, %{
         method: method,
-        log_filter: LassoCore.LogAddress.filter(method, params)
+        log_filter: PreparedRequest.log_filter(method, params)
       }),
       request_id,
       request_id,

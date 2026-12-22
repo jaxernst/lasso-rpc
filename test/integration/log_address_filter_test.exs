@@ -124,6 +124,16 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     assert_receive {:get_logs, "a", _}
   end
 
+  test "ambiguous address keys cannot disqualify a provider", %{chain: chain} do
+    logs = [log(@other_wanted, 0, "11")]
+    add_upstreams(chain, [{"a", 1, logs}, {"b", 2, []}])
+    filter = %{"address" => @wanted, "ADDRESS" => @other_wanted}
+
+    assert %{"result" => ^logs} = get_logs(chain, filter)
+    assert_receive {:get_logs, "a", [%{"address" => @wanted, "ADDRESS" => @other_wanted}]}
+    refute_received {:get_logs, "b", _}
+  end
+
   for {label, filter} <- [
         {"no address", %{}},
         {"a null address", %{"address" => nil}},

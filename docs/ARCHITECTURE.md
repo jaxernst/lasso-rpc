@@ -599,13 +599,15 @@ the pure `LassoCore.LogAddress` compares each one with the filter as 20 bytes, s
 never matters. One log from another contract makes the whole reply an invalid response with
 reason `log_address_mismatch`: its capacity lease is released, its attempt counts as a
 reliability failure, and the request fails over through its ordinary candidates and send
-budget. A request pinned without failover stays on its provider. When no candidate answers
-inside the filter, the client receives `-32000 Invalid upstream response`, never a trimmed or empty result. A filter
-with no address, a null address or an empty list is not checked. A reply the check cannot read
-(a log with no readable address, a result that is not an array, or a request whose own
-address is unreadable) is kept and emits `[:lasso, :upstream, :log_address_check]` with
-`outcome: :unverified`; a rejected reply emits the same event with `outcome: :foreign`. Block
-ranges and topics are not checked.
+budget. A request pinned without failover stays on its provider. If all replies contradict
+the filter, the client receives `-32000 Invalid upstream response`. Lasso never trims a
+foreign reply or substitutes an empty result.
+
+A missing, null or empty address filter is unrestricted. Clients can interpret different
+spellings of the `address` key differently. When the key is ambiguous, the address is
+unreadable or the result is not an array, Lasso keeps the answer and reports the check as
+`:unverified`. Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]`
+to observe these outcomes and `:foreign` rejections. This check covers addresses only.
 
 ### Transport Implementations
 
