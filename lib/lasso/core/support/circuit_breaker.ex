@@ -283,7 +283,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         fact,
         %{breaker_effect: _} = projection
       ) do
-    case {current_fact_generation(fact), canonical_control_signal(fact, projection)} do
+    case {current_fact_generation(fact), half_open_signal(fact, projection)} do
       {{:ok, _route_generation}, :neutral} ->
         release_half_open(receipt)
 
@@ -1275,6 +1275,23 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         {:failure, :internal_error, false}
     end
   end
+
+  defp half_open_signal(fact, projection) do
+    case canonical_control_signal(fact, projection) do
+      {:failure, :timeout, _marked} = signal ->
+        if Breaker.hang?(ran_ms(fact)), do: signal, else: :neutral
+
+      signal ->
+        signal
+    end
+  end
+
+  defp ran_ms(%AttemptTerminal.Deadline{censoring_boundary_us: us}), do: div(us, 1_000)
+
+  defp ran_ms(%AttemptTerminal.TransportFailure{io_duration_us: us}) when is_integer(us),
+    do: div(us, 1_000)
+
+  defp ran_ms(_fact), do: 0
 
   defp canonical_control_signal(_fact, %{breaker_effect: :none}),
     do: :neutral

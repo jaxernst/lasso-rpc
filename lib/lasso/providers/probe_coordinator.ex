@@ -45,7 +45,7 @@ defmodule Lasso.Providers.ProbeCoordinator do
   alias Lasso.RPC.Transport.HTTP.Client.Finch, as: BoundedHTTP
 
   @tick_interval_ms 200
-  @default_timeout_ms 5_000
+  @default_timeout_ms LassoCore.Breaker.probe_timeout_ms()
   @base_backoff_ms 2_000
   @max_backoff_ms 30_000
   @rate_limit_backoff_ms 30_000

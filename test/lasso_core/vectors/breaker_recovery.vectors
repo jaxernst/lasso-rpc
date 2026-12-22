@@ -27,3 +27,6 @@
 {success,[half_open,0,2],{ok,{count,1}}}.
 {success,[half_open,1,2],{ok,close}}.
 {jitter_bound,[1000],{ok,50}}.
+{probe_timeout_ms,[],{ok,5000}}.
+{'hang?',[4999],{ok,false}}.
+{'hang?',[5000],{ok,true}}.

@@ -10,6 +10,20 @@ defmodule LassoCore.Breaker do
   @type mode :: :shared | :dedicated
   @type admission :: :half_open | :closed | :unleased
 
+  @probe_timeout_ms 5_000
+
+  @doc "How long a health probe waits for an answer before it counts a timeout."
+  @spec probe_timeout_ms() :: pos_integer()
+  def probe_timeout_ms, do: @probe_timeout_ms
+
+  @doc """
+  Whether a half-open attempt that timed out after `ran_ms` shows a hang: it waited at least as
+  long as a health probe would. A shorter one shows only that its own budget was short, so it
+  decides nothing for the other profiles and methods that share the breaker.
+  """
+  @spec hang?(non_neg_integer()) :: boolean()
+  def hang?(ran_ms), do: ran_ms >= @probe_timeout_ms
+
   @doc """
   Whether a retriable failure counts against a breaker, given how its attempt was admitted:
   under the half-open lease, while closed, or reported with no lease, as a WebSocket
