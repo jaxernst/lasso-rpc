@@ -127,7 +127,7 @@ record() {
     cp "${summaries[0]}" "$data/$dest"
   else
     mkdir -p "$data/$meta"
-    cp -R "$attempt/evidence" "$data/$meta/evidence"
+    if [[ -d "$attempt/evidence" ]]; then cp -R "$attempt/evidence" "$data/$meta/evidence"; fi
   fi
   for f in runner.log checks.json; do [[ -f "$attempt/$f" ]] && cp "$attempt/$f" "$data/$meta/$f"; done
   local workflow_run=null

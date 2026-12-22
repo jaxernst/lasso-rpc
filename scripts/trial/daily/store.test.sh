@@ -51,6 +51,11 @@ ok "the first attempt creates the branch and a refused attempt is kept"
 grep -q "the runner exited 1" "$work/out" || fail "the failed runner's reason is missing"
 ok "a failed runner is kept as a refused attempt"
 
+mkdir "$work/attempt-7"
+[[ $(record 7 "$work/attempt-7") == 3 ]] || fail "an attempt whose runner never started was not kept: $(cat "$work/out")"
+grep -q "the runner did not run" "$work/out" || fail "the never-started attempt's reason is missing"
+ok "an attempt whose runner never started is kept as a refused attempt"
+
 big=$(attempt 6 live daily)
 summary=$(echo "$big"/evidence/*/summary.json)
 jq '.pad = ("x" * 530000)' "$summary" > "$work/big.json"
@@ -77,7 +82,7 @@ tree | grep -q '^attempts/.*-run4-0/run.json$' || fail "the second attempt was n
 ok "a later attempt for a stored day is kept apart and the day is unchanged"
 
 [[ -z $(git --git-dir="$work/data.git" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
-[[ $(git --git-dir="$work/data.git" rev-list --count "$branch") == 5 ]] || fail "expected five commits"
+[[ $(git --git-dir="$work/data.git" rev-list --count "$branch") == 6 ]] || fail "expected six commits"
 ok "every commit only adds files"
 
 # Someone else moves the branch between store.sh's clone and its push: a post-checkout hook in
