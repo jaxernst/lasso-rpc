@@ -763,10 +763,10 @@ Lasso cannot read record nothing. When every route's last read failed, as on a c
 receipts never verify, a fetch reads one route and no second, so a cold block costs one header
 and one receipts read and the answer is served unverified. A slow time or a failure stays five
 minutes, since a cold connection or a rate limit passes, so a slow independent source costs the
-full wait at most about once every five minutes. A timed instance's first failure stays 30 s,
-since a quick source's rate limit usually passes sooner, and while it is asked last, blocks that
-only it serves quickly, such as older ones, wait on slower sources; an instance that always
-fails keeps five minutes. A quick source refreshes its time whenever it is read. In a profile
+full wait at most about once every five minutes. A timed instance's failure stays 30 s, however
+many reads fail at once, since a quick source's rate limit usually passes sooner, and while it is
+asked last, blocks that only it serves quickly, such as older ones, wait on slower sources; one
+that fails again after that, or always fails, keeps five minutes. A quick source refreshes its time whenever it is read. In a profile
 whose only independent sources are slow, answers are judged `same_source` against the answering
 route's own evidence for those five minutes, unless the answering route is itself slower. Until
 its time expires, blocks that need only a header are read elsewhere too, and when no other

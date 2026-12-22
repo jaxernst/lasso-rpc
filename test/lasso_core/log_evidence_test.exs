@@ -368,7 +368,7 @@ defmodule LassoCore.LogEvidenceTest do
           {"a first failure as failed", [:failed], :failed},
           {"a timed route's failure as a lapse", [20, :failed], :lapsed},
           {"a slow route's failure as a lapse", [700, :failed], :lapsed},
-          {"a second failure in a row as failed", [20, :failed, :failed], :failed},
+          {"failures at once as one lapse", [20, :failed, :failed], :lapsed},
           {"a time after a failure as it is", [:failed, 700], 700},
           {"a time after a lapse as it is", [20, :failed, 700], 700}
         ] do
@@ -387,6 +387,11 @@ defmodule LassoCore.LogEvidenceTest do
       assert LogEvidence.kept_time({20, stale}, 847, @now) == 50
       assert LogEvidence.kept_time({20, @old}, 847, @now) == 847
       assert LogEvidence.kept_time({700, stale}, 20, @now) == 20
+    end
+
+    test "keeps a failure after a lapse's 30 s as failed" do
+      assert LogEvidence.kept_time({:lapsed, @now - 30_000_000}, :failed, @now) == :lapsed
+      assert LogEvidence.kept_time({:lapsed, @now - 30_000_001}, :failed, @now) == :failed
     end
   end
 

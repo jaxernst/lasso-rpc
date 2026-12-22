@@ -182,8 +182,9 @@ defmodule LassoCore.LogEvidence do
   it, so that no single read decides its place: a slower read at most doubles the kept time, or
   raises it to 50 ms, and a quicker one moves it halfway. A first read, or one after a failure or
   once the kept time has expired, is kept as read. A failure is kept as `:lapsed` when the route
-  had a time and as `:failed` otherwise, so a timed route is put last for five minutes only by
-  a second failure in a row.
+  had a time or a lapse that still counts, as when one rate limit fails several reads at once, and
+  as `:failed` otherwise, so a timed route is put last for five minutes only when it fails again
+  after its 30 s.
   """
   @spec kept_time(
           {non_neg_integer() | :failed | :lapsed, integer()} | nil,
@@ -197,6 +198,9 @@ defmodule LassoCore.LogEvidence do
       _first -> ms
     end
   end
+
+  def kept_time({:lapsed, at_us}, :failed, now_us) when now_us - at_us <= @lapse_ttl_us,
+    do: :lapsed
 
   def kept_time(last, :failed, now_us),
     do: if(is_integer(recent(last, now_us)), do: :lapsed, else: :failed)
