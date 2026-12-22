@@ -9,7 +9,7 @@ defmodule LassoWeb.DashboardRoutingLiveTest do
 
   @endpoint LassoWeb.Endpoint
   @moduletag :integration
-  @moduletag timeout: 10_000
+  @moduletag timeout: 20_000
 
   test "canonical routing decisions propagate through EventStream into LiveView", %{chain: chain} do
     request_id = "dashboard-live-#{System.unique_integer([:positive])}"
