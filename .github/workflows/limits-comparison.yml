@@ -1,8 +1,7 @@
 name: Limits comparison
 
 on:
-  push:
-    branches: [t3/limits-comparison]
+  workflow_dispatch:
 
 concurrency:
   group: limits-comparison
@@ -14,7 +13,7 @@ jobs:
     runs-on: ubuntu-26.04
     timeout-minutes: 300
     env:
-      LIMITS_MODE: scored
+      LIMITS_MODE: practice
       LIMITS_OUT: ${{ github.workspace }}/limits_out
       LIMITS_SIDE: "1"
       LIMITS_STALE: "1"
