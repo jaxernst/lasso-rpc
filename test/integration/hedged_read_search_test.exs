@@ -154,6 +154,42 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     assert hedged.answered == serial.answered, runs
   end
 
+  test "diag: steer decisions and channel cache" do
+    :telemetry.attach(
+      "diag-steer",
+      [:lasso, :rpc, :null_recovery, :decision],
+      fn _event, _measure, meta, pid -> send(pid, {:diag_steer, meta}) end,
+      self()
+    )
+
+    cases =
+      [{:steer_to_refusal, HedgeFleet.steer_to_refusal()}] ++
+        for seed <- [1943, 17178, 5043], cooldown <- [:default, :short] do
+          %{fleet: fleet} = HedgeFleet.draw(seed, cooldown)
+          {{seed, cooldown}, Enum.map(fleet, &%{&1 | instance: &1.route})}
+        end
+
+    for {name, fleet} <- cases, arm <- [:serial, :hedged] do
+      run = read(0, fleet, arm)
+      decisions = collect_steers([])
+      sim = simulate(fleet)
+
+      IO.puts(
+        "DIAG #{inspect(name)} #{arm}: #{inspect(run, limit: :infinity)} " <>
+          "steers=#{inspect(decisions, limit: :infinity)} sim=#{inspect(sim)}"
+      )
+    end
+  end
+
+  defp collect_steers(acc) do
+    receive do
+      {:diag_steer, meta} ->
+        collect_steers([Map.take(meta, [:result, :reason, :steered_next]) | acc])
+    after
+      0 -> Enum.reverse(acc)
+    end
+  end
+
   defp search(seed, cooldown) do
     %{fleet: fleet} = HedgeFleet.draw(seed, cooldown)
     fleet = Enum.map(fleet, &%{&1 | instance: &1.route})
@@ -266,6 +302,18 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     end
 
     now = System.monotonic_time(:millisecond)
+
+    cache =
+      for upstream <- fleet do
+        key = {"public", chain, "#{tag}-#{upstream.route}", :http}
+
+        case :ets.lookup(:transport_channel_cache, key) do
+          [{_, channel}] -> {upstream.route, :cached, channel.route_generation}
+          [] -> {upstream.route, :uncached}
+        end
+      end
+
+    IO.puts("DIAG cache #{tag} generation=#{Catalog.active_generation()}: #{inspect(cache)}")
 
     for %{route: route} = upstream <- fleet,
         route not in circuits,
