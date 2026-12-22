@@ -811,12 +811,17 @@ its size, so the bound covers the memory held; decoded, a response's strings can
 the whole response. A request uses a cached block only when it names the hash or its own
 profile's hint does. When the profile's hint led to a block the answering upstream supplied
 itself, a match on it waits for one header at that number from the quickest other route, as
-evidence reads order them, within the same wait: a header naming another hash holds the answer
-(`sources_disagree`) with the block, its source and the hint kept, so only a match on another
-upstream's evidence replaces it. With no such header in time, or no other route to read, as for
-a pinned request, the match stands as `same_source`, as does one on a block the answering
-upstream supplied for this request or an earlier attempt of it, or one the request names by hash:
-no other upstream vouched for the block. Pins and exclusions scope only the fetches a request
+evidence reads order them, within the same wait, in one of the node's fetch slots: a header
+naming another hash holds the answer (`sources_disagree`) with the block, its source and the
+hint kept, so only a match on another upstream's evidence replaces it. A header naming the block
+only guards against a block the answering upstream planted: the match keeps its `same_source`
+basis. Each such request reads the header again, since a header read earlier says nothing after
+a reorg. An error, a header that does not verify, or none in time when at least half
+the wait was left counts as that route's failed read for five minutes; a null header, as from a
+provider behind, counts as neither. With no header, no other route whose last read did not fail,
+as for a pinned request, or no free fetch slot, the match stands as `same_source`, as does
+one on a block the answering upstream supplied for this request or an earlier attempt of it, or
+one the request names by hash: no other upstream vouched for the block. Pins and exclusions scope only the fetches a request
 starts: a pinned request can join a fetch, or use a hint, that another of its profile's routes
 supplied.
 

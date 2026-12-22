@@ -1066,10 +1066,37 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getBlockReceipts"} => 1
            }
 
-    # a's own block stands once b's header names it too.
+    # b's last read failed, so its header is not asked for a's own block.
     assert %{"result" => ^result} = get_logs(chain, %{"address" => @wanted})
     assert_verdict(:matched, :same_source)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
+  for {label, slow?} <- [{"fails", false}, {"is slow", true}] do
+    test "a second route whose header read #{label} is not asked on the next request", %{
+      chain: chain
+    } do
+      evidence = if unquote(slow?), do: {:slow, 1_500, block()}, else: :error
+      add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), evidence}])
+      read = &get_logs(chain, %{"address" => @wanted}, &1)
+
+      assert %{"result" => result} = read.("/rpc/provider/a/#{chain}")
+      assert_verdict(:matched, :same_source)
+      calls()
+
+      # b's header errs or misses the wait, so the match stands and b counts as failed.
+      {elapsed_us, response} = :timer.tc(fn -> read.(nil) end)
+      assert %{"result" => ^result} = response
+      assert_verdict(:matched, :same_source)
+      assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
+      assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+
+      {elapsed_us, response} = :timer.tc(fn -> read.(nil) end)
+      assert %{"result" => ^result} = response
+      assert_verdict(:matched, :same_source)
+      assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
+      assert calls() == %{{"a", "eth_getLogs"} => 1}
+    end
   end
 
   test "evidence the first source cannot give is read from a second", %{chain: chain} do
