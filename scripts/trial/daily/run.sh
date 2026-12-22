@@ -14,8 +14,10 @@ if (($# < 3)); then
   echo "usage: run.sh RUNNER_DIR RUNNER_SHA ATTEMPT_DIR [live.sh arguments...]" >&2
   exit 2
 fi
+runner_arg=$1
 want=$2
 attempt=$3
+shift 3
 if [[ -e "$attempt" ]]; then
   echo "attempt directory already exists: $attempt" >&2
   exit 1
@@ -40,7 +42,7 @@ if ((${#missing[@]})); then
   exit 1
 fi
 
-runner=$(cd "$1" && pwd) || refuse "the runner checkout is missing"
+runner=$(cd "$runner_arg" && pwd) || refuse "the runner checkout is missing"
 got=$(git -C "$runner" rev-parse HEAD 2> /dev/null || true)
 [[ "$got" == "$want" ]] || refuse "the runner checkout is not at the pinned commit"
 [[ -z "$(git -C "$runner" status --porcelain)" ]] || refuse "the runner checkout has local changes"

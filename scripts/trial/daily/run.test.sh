@@ -11,11 +11,13 @@ trap 'rm -rf "$work"' EXIT
 fail() { echo "not ok: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
-# A runner that leaves raw evidence, then waits; on SIGTERM it takes a second to clean up.
+# A runner that records its arguments and leaves raw evidence, then waits; on SIGTERM it takes a
+# second to clean up.
 runner=$work/runner
 mkdir -p "$runner/scripts/trial"
 cat > "$runner/scripts/trial/live.sh" <<'EOF'
 #!/usr/bin/env bash
+printf '%s\n' "$@" > "$ROUTING_PROOF_DIR/../args"
 mkdir -p "$ROUTING_PROOF_DIR/20990101T000000Z-daily/release" "$ROUTING_PROOF_DIR/20990101T000000Z-daily/logs"
 echo '{"rpcError": {"message": "raw upstream text"}}' > "$ROUTING_PROOF_DIR/20990101T000000Z-daily/calls.ndjson"
 echo "raw router log" > "$ROUTING_PROOF_DIR/20990101T000000Z-daily/logs/lasso.log"
@@ -30,10 +32,11 @@ git -C "$runner" -c user.name=t -c user.email=t@t commit -q -m runner
 sha=$(git -C "$runner" rev-parse HEAD)
 
 attempt=$work/attempt
-"$here/run.sh" "$runner" "$sha" "$attempt" > "$work/run.out" 2>&1 &
+"$here/run.sh" "$runner" "$sha" "$attempt" --chain "two words" > "$work/run.out" 2>&1 &
 pid=$!
 for _ in $(seq 100); do [[ -e "$attempt/started" ]] && break; sleep 0.1; done
 [[ -e "$attempt/started" ]] || fail "the stand-in runner never started: $(cat "$work/run.out")"
+[[ $(cat "$attempt/args") == $'--chain\ntwo words' ]] || fail "the runner got other arguments than run.sh was given after its own: $(cat "$attempt/args")"
 kill -TERM "$pid"
 code=0
 wait "$pid" || code=$?
