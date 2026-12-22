@@ -113,11 +113,12 @@ export function lagStats(dispatches, faultId) {
 //   exposed: a dispatch for the read met the fault on the faulted upstream before the read
 //     completed. Correct within the deadline is a recovery, correct but late a late recovery, an
 //     error a failure, a wrong answer a silent error.
-//   avoided: before the read completed it went to a healthy upstream and never to the faulted one,
-//     after this candidate had already met this fault earlier in the phase.
+//   avoided: before the read completed it went, attributed to its action, to a healthy upstream,
+//     and no dispatch of its key, attributed or not, batched or not, reached the faulted one; and
+//     this candidate had already met this fault earlier in the phase.
 //   unexercised: anything else, including a dispatch after the read completed and a lag with no
 //     earlier head to replay. Its outcomes, wrong answers included, are listed but support no claim.
-function judge({ cells, id, candidate, actionAt, linesAt, readsAt, deadlines, firstHit, phaseOf }) {
+function judge({ cells, id, candidate, actionAt, linesAt, sentByKey, readsAt, deadlines, firstHit, phaseOf }) {
   const buckets = { exposed: zero(), avoided: zero(), unexercised: zero() };
   for (const cell of cells) {
     const action = actionAt.get(`${candidate}|${cell.round}|${cell.seq}`);
@@ -126,10 +127,10 @@ function judge({ cells, id, candidate, actionAt, linesAt, readsAt, deadlines, fi
       const rec = action?.requests.find((r) => r.key === read.key);
       if (!rec) { buckets.unexercised.neverSent++; continue; }
       const outcome = rec.outcome === "correct" ? (rec.doneAt - action.scheduledMs <= deadlines[cell.workload] ? "useful" : "late") : rec.outcome;
-      const before = (linesAt.get(`${candidate}|${cell.round}|${cell.seq}`) ?? []).filter((d) => d.t <= rec.doneAt && d.items.some((i) => i.key === read.key));
-      const toFaulted = before.filter((d) => d.up === cell.upstream);
+      const toFaulted = (sentByKey.get(`${candidate}|${read.key}`) ?? []).filter((d) => d.t <= rec.doneAt && d.up === cell.upstream);
       const exposed = toFaulted.some((d) => d.fault?.id === id && d.fault.applied);
-      const rerouted = !toFaulted.length && before.length > 0;
+      const rerouted = !toFaulted.length && (linesAt.get(`${candidate}|${cell.round}|${cell.seq}`) ?? [])
+        .some((d) => d.t <= rec.doneAt && d.up !== cell.upstream && d.items.some((i) => i.key === read.key));
       const bucket = exposed ? "exposed" : rerouted && met !== undefined && met < action.scheduledMs ? "avoided" : "unexercised";
       buckets[bucket][outcome]++;
     }
@@ -147,12 +148,11 @@ function judge({ cells, id, candidate, actionAt, linesAt, readsAt, deadlines, fi
 export function exposureReport({ schedule, candidates, actions, dispatches, planned, deadlines }) {
   const actionAt = new Map(actions.map((a) => [`${a.candidate}|${a.round}|${a.seq}`, a]));
   const readsAt = new Map(planned.map((p) => [`${p.round}|${p.seq}`, p.reads.filter((r) => r.attributable)]));
-  const linesAt = new Map();
+  const linesAt = new Map(), sentByKey = new Map();
+  const add = (map, k, d) => { if (!map.has(k)) map.set(k, []); map.get(k).push(d); };
   for (const d of dispatches) {
-    if (!d.at) continue;
-    const k = `${d.tag}|${d.at.round}|${d.at.seq}`;
-    if (!linesAt.has(k)) linesAt.set(k, []);
-    linesAt.get(k).push(d);
+    if (d.at) add(linesAt, `${d.tag}|${d.at.round}|${d.at.seq}`, d);
+    for (const key of new Set((d.items ?? []).map((i) => i.key).filter(Boolean))) add(sentByKey, `${d.tag}|${key}`, d);
   }
   const byFault = new Map();
   for (const cell of schedule.cells) {
@@ -179,7 +179,7 @@ export function exposureReport({ schedule, candidates, actions, dispatches, plan
       const mine = cells.filter((c) => split.has(c.round, c.seq));
       return {
         name: split.name, label: split.label, scheduledCells: mine.length, windows: new Set(mine.map((c) => c.round)).size,
-        results: candidates.map((c) => judge({ cells: mine, id, candidate: c, actionAt, linesAt, readsAt, deadlines, firstHit: firstHits.get(c), phaseOf })),
+        results: candidates.map((c) => judge({ cells: mine, id, candidate: c, actionAt, linesAt, sentByKey, readsAt, deadlines, firstHit: firstHits.get(c), phaseOf })),
       };
     }).filter((s) => s.scheduledCells);
     return {

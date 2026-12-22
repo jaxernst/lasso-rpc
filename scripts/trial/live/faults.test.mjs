@@ -365,6 +365,28 @@ test("phases split their onset from recurring bursts and never call either a col
   assert.ok(labels.every((l) => !/cold/i.test(l)));
 });
 
+test("a read that reached the faulted upstream inside a mixed batch before completing is never avoided", () => {
+  const schedule = {
+    actionsPerRound: 1,
+    phases: [{ name: "fault", rounds: [1, 2], firstBurstActions: 0, faults: 1 }],
+    cells: [1, 2].map((round) => ({ round, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] })),
+  };
+  const planned = [1, 2].map((round) => ({ round, seq: 0, reads: [{ key: `r${round}`, attributable: true }] }));
+  const actions = [1, 2].map((round) => ({ candidate: "a", round, seq: 0, scheduledMs: round * 100, requests: [{ key: `r${round}`, sentAt: round * 100, doneAt: round * 100 + 40, outcome: "correct" }] }));
+  const dispatches = [
+    // Round 1: the candidate meets the fault, so a later reroute could count as avoidance.
+    { tag: "a", up: "u1", t: 105, at: { round: 1, seq: 0, via: "key" }, items: [{ key: "r1" }], fault: { id: "fault.0", kind: "stall", applied: true } },
+    { tag: "a", up: "u2", t: 120, at: { round: 1, seq: 0, via: "key" }, items: [{ key: "r1" }] },
+    // Round 2: the read goes to the faulted upstream in a mixed batch, which the proxy leaves
+    // untouched and unattributed, then alone to the healthy upstream before it completes.
+    { tag: "a", up: "u1", t: 203, unattributed: "mixed-batch", items: [{ key: "r2" }, { key: null }] },
+    { tag: "a", up: "u2", t: 210, at: { round: 2, seq: 0, via: "key" }, items: [{ key: "r2" }] },
+  ];
+  const [r] = exposureReport({ schedule, candidates: ["a"], actions, dispatches, planned, deadlines: { w: 100 } });
+  const a = r.segments[0].results[0];
+  assert.deepEqual([a.exposedReads, a.avoidedReads, a.unexercisedReads, a.buckets.unexercised.useful], [1, 0, 1, 1]);
+});
+
 test("a fault answered within the same millisecond still counts as exposure, and deadlines match the action scorer", () => {
   const schedule = {
     actionsPerRound: 1,
