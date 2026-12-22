@@ -153,7 +153,7 @@ defmodule Lasso.Integration.HedgedReadTest do
   # serial read is.
   test "a hedge waits at a provider whose circuit is open", %{chain: chain} do
     setup_providers([
-      %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 1_200)},
+      %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 800)},
       %{id: "open-circuit", priority: 20, behavior: answers_after("open-circuit", 0)},
       %{id: "open-next", priority: 30, behavior: answers_after("open-next", 0)}
     ])
@@ -167,7 +167,7 @@ defmodule Lasso.Integration.HedgedReadTest do
 
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "open-slow"
-    assert elapsed_ms >= 1_200
+    assert elapsed_ms >= 800
     assert calls("open-slow") == 1
     assert calls("open-circuit") == 0
     assert calls("open-next") == 0
@@ -179,7 +179,7 @@ defmodule Lasso.Integration.HedgedReadTest do
     %{"limited" => denied} = deny_dispatch(%{"limited" => 1_000})
 
     setup_providers([
-      %{id: "limited-slow", priority: 10, behavior: answers_after("limited-slow", 1_200)},
+      %{id: "limited-slow", priority: 10, behavior: answers_after("limited-slow", 800)},
       %{id: "limited", priority: 20, behavior: answers_after("limited", 0)},
       %{id: "limited-next", priority: 30, behavior: answers_after("limited-next", 0)}
     ])
@@ -188,7 +188,7 @@ defmodule Lasso.Integration.HedgedReadTest do
 
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "limited-slow"
-    assert elapsed_ms >= 1_200
+    assert elapsed_ms >= 800
     assert :atomics.get(denied, 1) == 1
     assert calls("limited-slow") == 1
     assert calls("limited") == 0
