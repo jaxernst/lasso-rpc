@@ -432,6 +432,27 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a system read of logs starts no evidence", %{chain: chain} do
+    add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
+    number = block()["header"]["number"]
+    filter = %{"address" => @wanted, "fromBlock" => number, "toBlock" => number}
+
+    opts = %Lasso.RPC.RequestOptions{
+      profile: "public",
+      strategy: :priority,
+      request_origin: :system,
+      timeout_ms: 5_000
+    }
+
+    assert {:ok, response, _ctx} =
+             Lasso.RPC.RequestPipeline.execute_via_channels(chain, "eth_getLogs", [filter], opts)
+
+    assert {:ok, rows} = Lasso.RPC.Response.Success.decode_result(response)
+    assert rows == bad(:omitted)
+    refute_receive {:verdict, _measurements, _metadata}, 200
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
   test "a wide range is served unchanged as unverified", %{chain: chain} do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
 

@@ -71,11 +71,17 @@ defmodule Lasso.RPC.LogEvidence do
   def cache_bytes, do: @cache_bytes
 
   @doc """
-  Starts the evidence for a logs request as it sends its first attempt. Any other request, or
-  one already started, keeps its plan.
+  Starts the evidence for a client's logs request as it sends its first attempt. Any other
+  request, a system read among them, or one already started, keeps its plan.
   """
   @spec start(plan(), map()) :: plan()
-  def start(nil, %{ctx: %{method: "eth_getLogs"} = ctx, channel: %Channel{} = channel} = walk) do
+  def start(
+        nil,
+        %{
+          ctx: %{method: "eth_getLogs", opts: %{request_origin: :client}} = ctx,
+          channel: %Channel{} = channel
+        } = walk
+      ) do
     case LogEvidence.coverage(ctx.params) do
       {:covered, selectors, filter} ->
         begin({ctx.chain_id, channel.profile}, selectors, filter, channel, walk.rest)
