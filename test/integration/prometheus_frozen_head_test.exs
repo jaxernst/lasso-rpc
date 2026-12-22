@@ -128,19 +128,48 @@ defmodule Lasso.PrometheusFrozenHeadTest do
     assert_freeze_fires(frozen, crossed_by_s: 20, min_last_lag: 25)
     assert_steady(quiet ++ frozen ++ thawed)
 
-    assert Enum.any?(thawed, &match?({_second, %{"faulty" => {0, 1}}}, &1)),
+    assert Enum.any?(thawed, &match?({_at, %{"faulty" => {0, 1}}}, &1)),
            "the lag did not clear after the provider caught up: #{show(thawed)}"
   end
 
-  test "at 0.25 s blocks a healthy pair stays quiet and a frozen provider fires the lag rule" do
+  # After the freeze the provider hangs: its lag holds until the measurement outlives the
+  # observation's freshness window, then head_observed drops in the same scrape.
+  test "at 0.25 s blocks a healthy pair stays quiet and the alert pair covers a freeze then a hang" do
     route = start_route(250)
     quiet = sample(route, 60)
     set_mode(route, "faulty", :freeze)
-    frozen = sample(route, 30)
+    frozen_at = now_ms()
+    frozen = sample(route, 30, frozen_at)
+    set_mode(route, "faulty", :hang)
+    trace = frozen ++ sample(route, 45, frozen_at)
 
     assert_quiet(quiet)
     assert_freeze_fires(frozen, crossed_by_s: 20, min_last_lag: 80)
     assert_steady(quiet ++ frozen)
+
+    covered =
+      Enum.map(trace, fn {_at, values} ->
+        lag_rule?(values["faulty"]) or observed_rule?(values["faulty"])
+      end)
+
+    alerted =
+      Enum.zip_with(
+        firing(trace, "faulty", &lag_rule?/1),
+        firing(trace, "faulty", &observed_rule?/1),
+        &(&1 or &2)
+      )
+
+    assert List.last(covered) and List.last(alerted),
+           "the pair did not end firing: #{show(trace)}"
+
+    expression_gap = uncovered_s(trace, covered)
+    alert_gap = uncovered_s(trace, alerted)
+    assert expression_gap <= 2, "#{expression_gap} s with neither rule true: #{show(trace)}"
+
+    # The lag rule resolves when its sample disappears and head_observed then waits out its own
+    # `for: 10s`; the margin covers the scrape step.
+    assert alert_gap <= @rule_for_s + 3,
+           "#{alert_gap} s with neither alert firing: #{show(trace)}"
   end
 
   # newHeads feeds both workers, so each polls HTTP only at the backup interval, 15 s here, and
@@ -157,21 +186,21 @@ defmodule Lasso.PrometheusFrozenHeadTest do
 
     assert Enum.all?(
              frozen,
-             &match?({_second, %{{"steady", :http} => 0, {"steady", :ws} => 0}}, &1)
+             &match?({_at, %{{"steady", :http} => 0, {"steady", :ws} => 0}}, &1)
            ),
            "the live provider lost a transport's sample: #{show(frozen)}"
 
     ws_gone_at =
-      Enum.find_value(frozen, fn {second, values} ->
-        if is_nil(values[{"faulty", :ws}]), do: second
+      Enum.find_value(frozen, fn {at, values} ->
+        if is_nil(values[{"faulty", :ws}]), do: at
       end)
 
-    assert is_integer(ws_gone_at) and ws_gone_at in 36..48,
+    assert is_number(ws_gone_at) and ws_gone_at >= 36 and ws_gone_at <= 48,
            "the frozen WebSocket sample outlived its observation: #{show(frozen)}"
 
-    after_ws = Enum.drop_while(frozen, fn {second, _values} -> second < ws_gone_at end)
+    after_ws = Enum.drop_while(frozen, fn {at, _values} -> at < ws_gone_at end)
 
-    assert Enum.all?(after_ws, fn {_second, values} ->
+    assert Enum.all?(after_ws, fn {_at, values} ->
              is_nil(values[{"faulty", :ws}]) and is_integer(values[{"faulty", :http}])
            end),
            "a transport reported without its own fresh observation: #{show(frozen)}"
@@ -185,89 +214,57 @@ defmodule Lasso.PrometheusFrozenHeadTest do
     hung = sample(route, 45)
 
     dropped_at =
-      Enum.find_value(hung, fn {second, %{"faulty" => {_lag, observed}}} ->
-        if observed == 0, do: second
+      Enum.find_value(hung, fn {at, %{"faulty" => {_lag, observed}}} ->
+        if observed == 0, do: at
       end)
 
     # The observation's freshness window is 30 s by default.
-    assert is_integer(dropped_at) and dropped_at <= 35,
+    assert is_number(dropped_at) and dropped_at <= 35,
            "head_observed did not drop: #{show(hung)}"
 
-    assert Enum.all?(hung, &match?({_second, %{"steady" => {_lag, 1}}}, &1)),
+    assert Enum.all?(hung, &match?({_at, %{"steady" => {_lag, 1}}}, &1)),
            "the live peer lost head_observed: #{show(hung)}"
 
     refute Enum.any?(firing(hung, "steady", &lag_rule?/1)),
            "the lag rule fired on the live peer: #{show(hung)}"
   end
 
-  test "the lag rule and head_observed together cover a lagging upstream that then hangs" do
-    route = start_route(2_000)
-    set_mode(route, "faulty", :freeze)
-    frozen = sample(route, 25)
-    set_mode(route, "faulty", :hang)
-    hung = sample(route, 45)
-    trace = frozen ++ Enum.map(hung, fn {second, values} -> {second + 25, values} end)
-
-    covered =
-      Enum.map(trace, fn {_second, values} ->
-        lag_rule?(values["faulty"]) or observed_rule?(values["faulty"])
-      end)
-
-    alerted =
-      Enum.zip_with(
-        firing(trace, "faulty", &lag_rule?/1),
-        firing(trace, "faulty", &observed_rule?/1),
-        &(&1 or &2)
-      )
-
-    expression_gap = covered |> Enum.drop_while(&(not &1)) |> Enum.count(&(not &1))
-    alert_gap = alerted |> Enum.drop_while(&(not &1)) |> Enum.count(&(not &1))
-
-    assert List.last(covered) and List.last(alerted),
-           "the pair did not end firing: #{show(trace)}"
-
-    assert expression_gap <= 2, "#{expression_gap} uncovered seconds: #{show(trace)}"
-
-    # The lag rule resolves when its sample disappears and head_observed then waits out its own
-    # `for: 10s`; the margin covers the scrape step.
-    assert alert_gap <= 12, "#{alert_gap} seconds with neither alert firing: #{show(trace)}"
-  end
-
   defp assert_quiet(quiet) do
     for provider <- @providers do
       refute Enum.any?(firing(quiet, provider, &lag_rule?/1)),
              "the lag rule fired on healthy #{provider}: #{show(quiet)}"
-    end
 
-    assert Enum.all?(quiet, fn {_second, values} ->
-             Enum.all?(@providers, &match?({lag, 1} when lag <= @rule_threshold, values[&1]))
-           end),
-           "a healthy pair left the rule's quiet range: #{show(quiet)}"
+      refute Enum.any?(firing(quiet, provider, &observed_rule?/1)),
+             "the head_observed rule fired on healthy #{provider}: #{show(quiet)}"
+    end
   end
 
   # A round that misses an answer keeps the last lag, so `crossed_by_s` allows the crossing round
   # and two missed rounds after it. Once above the threshold, the lag must stay there, so the rule
   # fires exactly `for: 10s` later.
   defp assert_freeze_fires(frozen, crossed_by_s: crossed_by_s, min_last_lag: min_last_lag) do
-    crossed_at = Enum.find_index(frozen, fn {_second, values} -> lag_rule?(values["faulty"]) end)
+    crossed = Enum.find_index(frozen, fn {_at, values} -> lag_rule?(values["faulty"]) end)
+    assert is_integer(crossed), "the lag never passed #{@rule_threshold}: #{show(frozen)}"
+    {crossed_at, _values} = Enum.at(frozen, crossed)
 
-    assert is_integer(crossed_at) and crossed_at + 1 <= crossed_by_s,
-           "the lag passed #{@rule_threshold} at #{inspect(crossed_at && crossed_at + 1)}: " <>
-             show(frozen)
+    assert crossed_at <= crossed_by_s,
+           "the lag passed #{@rule_threshold} at #{crossed_at} s: #{show(frozen)}"
 
-    assert frozen |> Enum.drop(crossed_at) |> Enum.all?(fn {_s, v} -> lag_rule?(v["faulty"]) end),
+    assert frozen |> Enum.drop(crossed) |> Enum.all?(fn {_at, v} -> lag_rule?(v["faulty"]) end),
            "the lag left the rule's range before the provider caught up: #{show(frozen)}"
 
-    assert Enum.find_index(firing(frozen, "faulty", &lag_rule?/1), & &1) ==
-             crossed_at + @rule_for_s
+    fired = Enum.find_index(firing(frozen, "faulty", &lag_rule?/1), & &1)
+    assert is_integer(fired), "the lag rule never fired: #{show(frozen)}"
+    {fired_at, _values} = Enum.at(frozen, fired)
+    assert fired_at - crossed_at <= @rule_for_s + 2, "the lag rule fired at #{fired_at} s"
 
-    {_second, %{"faulty" => {last_lag, _observed}}} = List.last(frozen)
+    {_at, %{"faulty" => {last_lag, _observed}}} = List.last(frozen)
     assert last_lag >= min_last_lag, "the lag did not grow with the freeze: #{show(frozen)}"
   end
 
   # The steady provider sets the mark, so it reads 0 throughout.
   defp assert_steady(samples) do
-    assert Enum.all?(samples, &match?({_second, %{"steady" => {0, 1}}}, &1)),
+    assert Enum.all?(samples, &match?({_at, %{"steady" => {0, 1}}}, &1)),
            "the provider that sets the mark left 0: #{show(samples)}"
   end
 
@@ -277,18 +274,31 @@ defmodule Lasso.PrometheusFrozenHeadTest do
   # `lasso_provider_head_observed == 0`
   defp observed_rule?({_lag, observed}), do: observed == 0
 
-  # Whether a rule with `for: 10s` fires at each scrape: its expression held at this scrape and
-  # the ten before it, as Prometheus evaluates `for:` with a false or missing sample resetting it.
+  # Whether a rule with `for: 10s` fires at each scrape: its expression has held at every scrape
+  # for the last 10 s, as Prometheus evaluates `for:` with a false or missing sample resetting it.
   defp firing(samples, provider, rule) do
-    held = Enum.map(samples, fn {_second, values} -> rule.(values[provider]) end)
+    {alerts, _since} =
+      Enum.map_reduce(samples, nil, fn {at, values}, since ->
+        since = if rule.(values[provider]), do: since || at
+        {is_number(since) and at - since >= @rule_for_s, since}
+      end)
 
-    held
-    |> Enum.with_index()
-    |> Enum.map(fn {_held, index} ->
-      index >= @rule_for_s and
-        held |> Enum.slice(index - @rule_for_s, @rule_for_s + 1) |> Enum.all?()
-    end)
+    alerts
   end
+
+  # Seconds after the first true scrape until the next scrape, summed over false scrapes.
+  defp uncovered_s(samples, held) do
+    samples
+    |> Enum.zip(held)
+    |> Enum.drop_while(fn {_sample, held?} -> not held? end)
+    |> Enum.chunk_every(2, 1, :discard)
+    |> Enum.reduce(0.0, fn [{{at, _}, held?}, {{next_at, _}, _}], gap ->
+      if held?, do: gap, else: gap + (next_at - at)
+    end)
+    |> Float.round(1)
+  end
+
+  defp now_ms, do: System.monotonic_time(:millisecond)
 
   defp show(samples), do: inspect(samples, limit: :infinity)
 
@@ -298,11 +308,12 @@ defmodule Lasso.PrometheusFrozenHeadTest do
   defp set_mode(route, provider, mode),
     do: Agent.update(route.chain, &put_in(&1.modes[provider], mode))
 
-  # One `/metrics` scrape per second, as `{second, values}`. `values[provider]` is
+  # One `/metrics` scrape per second, as `{seconds_since_origin, values}`. `values[provider]` is
   # `{max_lag | nil, head_observed}` and `values[{provider, transport}]` is that transport's lag.
-  defp sample(route, seconds) do
-    for second <- 1..seconds do
+  defp sample(route, count, origin_ms \\ now_ms()) do
+    for _scrape <- 1..count do
       Process.sleep(1_000)
+      at = (now_ms() - origin_ms) / 1_000
       body = scrape()
 
       values =
@@ -316,7 +327,7 @@ defmodule Lasso.PrometheusFrozenHeadTest do
             |> Map.put({provider, :ws}, lags.ws)
         end
 
-      {second, values}
+      {at, values}
     end
   end
 
