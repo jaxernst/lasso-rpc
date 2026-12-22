@@ -334,7 +334,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     :persistent_term.put(key, true)
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
-    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+  end
+
+  test "an honest answer still wins when its upstream supplied the second read", %{chain: chain} do
+    key = moved_key(chain)
+    before = invented(:empty_bloom)
+
+    add_upstreams(chain, [
+      {"a", {:switch, key, [], :server_error}, {:switch, key, before, :error}},
+      {"x", {:switch, key, [], forged_rows()}, {:switch, key, before, invented(:absent_log)}},
+      {"b", [], {:switch, key, before, block()}}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, :independent)
+
+    :persistent_term.put(key, true)
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict({:unverified, :sources_disagree}, :same_source)
+    assert_verdict(:matched, :independent)
   end
 
   test "a hinted block that cannot be read again keeps the answer held", %{chain: chain} do

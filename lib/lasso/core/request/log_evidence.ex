@@ -59,6 +59,8 @@ defmodule Lasso.RPC.LogEvidence do
   @receipts_heap_words 262_144
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
+  # Verdicts on which the answer and the evidence disagree without either being shown wrong.
+  @disputed [:sources_disagree, :transaction_hash_mismatch]
 
   @type plan :: map() | {:uncovered, atom()} | nil
 
@@ -655,8 +657,14 @@ defmodule Lasso.RPC.LogEvidence do
   defp take(plan, {_alias, selector, {:unverified, _reason} = evidence, _source}),
     do: %{plan | results: Map.put_new(plan.results, selector, evidence)}
 
-  defp take(plan, {_alias, selector, evidence, source}),
-    do: settle(plan, selector, evidence, source)
+  # Proven evidence keeps its block, so a read that ends late never replaces what the answer was
+  # judged against.
+  defp take(plan, {_alias, selector, evidence, source}) do
+    case Map.get(plan.results, selector) do
+      {kind, _proof} when kind in [:verified, :ruled_out] -> plan
+      _unproven -> settle(plan, selector, evidence, source)
+    end
+  end
 
   defp wait_until(plan, ctx, started_us) do
     budget_us = max(@wait_ms * 1_000 - plan.waited_us, 0)
@@ -684,7 +692,9 @@ defmodule Lasso.RPC.LogEvidence do
   # is read again once per request and block within the same wait, and the answer judged again
   # against it, through `prove_rows/4` and `confirm/5`. The answering route is asked last, and its
   # own block never judges its answer here: it already named that block, so it would only repeat
-  # itself. Without another source's proven evidence in time the old evidence and verdict stay.
+  # itself. The new evidence stays only when it settles the answer. Without another source's proven
+  # evidence in time, or when the answer disagrees with that too, the old evidence and verdict
+  # stay, so the source just read can still answer and be judged against a block it did not supply.
   defp reread(verdict, plan, [], _rows, _channel, _until_us), do: {verdict, plan}
 
   defp reread(verdict, plan, stale, rows, channel, until_us) do
@@ -714,9 +724,16 @@ defmodule Lasso.RPC.LogEvidence do
       if fresh == [] do
         {verdict, plan}
       else
-        verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
-        {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-        confirm(verdict, plan, rows, channel, until_us)
+        again = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
+        {again, plan} = prove_rows(again, plan, rows, until_us)
+
+        case confirm(again, plan, rows, channel, until_us) do
+          {{:unverified, reason}, plan} when reason in @disputed ->
+            {verdict, restore(plan, stale, kept)}
+
+          settled ->
+            settled
+        end
       end
     else
       {verdict, plan}
