@@ -689,7 +689,11 @@ are not committed by the receipts root, so a disagreeing `transactionHash` is co
 never convicts; the answer is unverified as `transaction_hash_mismatch`. Receipts that
 name no transaction leave the rows' names unjudged. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
-`selects?/2` says whether a bound block holds a log the filter selects.
+A log that satisfies every topic position it has but has fewer topics than the filter has
+positions, short only of trailing null ones, is returned by some clients and not by others,
+so an answer may return it or leave it out, each such log on its own; returned, it must be
+the block's log in its place like any other. `selects?/2` says whether a bound block holds a
+log the filter selects that every answer must return.
 
 The proof judges the answer as clients read it. The decoded answer keeps the last value of a
 repeated key, as JavaScript, Go and Python decoders do. A reply whose envelope has another

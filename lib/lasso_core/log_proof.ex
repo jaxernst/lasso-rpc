@@ -22,7 +22,10 @@ defmodule LassoCore.LogProof do
   binds the logs to the block with that hash.
 
   `compare/3` judges an answer against bound blocks that cover every block of its request,
-  with Geth's filter semantics, reading the criteria through `LassoCore.LogFilter`. A key
+  with Geth's filter semantics, reading the criteria through `LassoCore.LogFilter`, except that
+  a log with fewer topics than the filter has positions, short only of trailing ones that name
+  no values, may be left out, since clients differ on returning it; returned, it must be the
+  block's log in its place like any other. A key
   other than Geth's five, a filter whose meaning differs between clients (a null or empty list
   of topic alternatives), a moving bound or a block without a bound proof leaves the answer
   unverified. In a range, a row naming a block hash other than the proof's for its
@@ -181,12 +184,12 @@ defmodule LassoCore.LogProof do
 
   def bind_receipts(_header, _root, _logs, _count), do: {:unverified, :receipts_root_mismatch}
 
-  @doc "Whether a bound block holds a log the filter selects."
+  @doc "Whether a bound block holds a log the filter selects and every answer must return."
   @spec selects?(block(), term()) :: boolean()
   def selects?(%{logs: logs}, criteria) do
     with {:ok, filter} <- read_filter(criteria),
          {:ok, addresses, topics} <- selection(filter) do
-      :lists.any(fn found -> matches?(found, addresses, topics) end, logs)
+      :lists.any(fn found -> selected(found, addresses, topics) == :required end, logs)
     else
       _unread -> false
     end
@@ -605,17 +608,23 @@ defmodule LassoCore.LogProof do
   defp filter_reason(:tag), do: :moving_bound
   defp filter_reason(:too_many_topics), do: :too_many_topics
 
-  defp matches?(log(address: address, topics: have), addresses, wanted) do
-    (addresses == :any or Map.has_key?(addresses, address)) and length(wanted) <= length(have) and
-      topics_match?(wanted, have)
+  # A log that satisfies every position it has but has fewer topics than the filter has
+  # positions, all of the missing ones naming no values, is returned by some clients and not by
+  # others, so an answer may leave it out.
+  defp selected(log(address: address, topics: have), addresses, wanted) do
+    if addresses == :any or Map.has_key?(addresses, address),
+      do: topics_selected(wanted, have),
+      else: false
   end
 
-  defp topics_match?([:any | wanted], [_topic | have]), do: topics_match?(wanted, have)
+  defp topics_selected([], _have), do: :required
 
-  defp topics_match?([set | wanted], [topic | have]),
-    do: Map.has_key?(set, topic) and topics_match?(wanted, have)
+  defp topics_selected([set | wanted], [topic | have]) do
+    if set == :any or Map.has_key?(set, topic), do: topics_selected(wanted, have), else: false
+  end
 
-  defp topics_match?([], _have), do: true
+  defp topics_selected(wanted, []),
+    do: if(:lists.all(fn set -> set == :any end, wanted), do: :optional, else: false)
 
   # Coverage
 
@@ -715,9 +724,10 @@ defmodule LassoCore.LogProof do
       fn %{hash: hash, number: number, logs: logs} ->
         :lists.flatmap(
           fn found ->
-            if matches?(found, addresses, topics),
-              do: [expectation(hash, number, found)],
-              else: []
+            case selected(found, addresses, topics) do
+              false -> []
+              need -> [expectation(hash, number, found, need)]
+            end
           end,
           logs
         )
@@ -742,7 +752,7 @@ defmodule LassoCore.LogProof do
 
   defp other_block?(_row, _hashes, _span), do: false
 
-  defp expectation(hash, number, found) do
+  defp expectation(hash, number, found, need) do
     log(
       transaction_index: position,
       log_index: index,
@@ -752,7 +762,7 @@ defmodule LassoCore.LogProof do
       label: label
     ) = found
 
-    {{hash, index}, {number, position, address, topics, data, false}, label}
+    {{hash, index}, {number, position, address, topics, data, false}, label, need}
   end
 
   # A request that names its block admits no other, so such a row is an extra, not a fork.
@@ -762,7 +772,7 @@ defmodule LassoCore.LogProof do
   defp tally(expected, answer, blocks) do
     wanted =
       :lists.foldl(
-        fn {key, content, label}, acc -> Map.put(acc, key, {content, label}) end,
+        fn {key, content, label, _need}, acc -> Map.put(acc, key, {content, label}) end,
         %{},
         expected
       )
@@ -788,14 +798,19 @@ defmodule LassoCore.LogProof do
         answer
       )
 
-    counts = Map.put(counts, :missing, entries(wanted) - entries(seen))
+    missed = fn {key, _content, _label, need} ->
+      need == :required and not Map.has_key?(seen, key)
+    end
+
+    returned = :lists.filter(fn {key, _, _, _} -> Map.has_key?(seen, key) end, expected)
+    counts = Map.put(counts, :missing, length(:lists.filter(missed, expected)))
 
     cond do
       Map.fetch!(counts, :missing) > 0 -> {:contradicted, :missing, counts}
       Map.fetch!(counts, :altered) > 0 -> {:contradicted, :altered, counts}
       Map.fetch!(counts, :extra) > 0 -> {:contradicted, :extra, counts}
-      keys(answer) != keys(expected) -> {:contradicted, :order, counts}
-      true -> {:matched, %{logs: length(expected), blocks: blocks, label_mismatches: labels}}
+      keys(answer) != keys(returned) -> {:contradicted, :order, counts}
+      true -> {:matched, %{logs: length(returned), blocks: blocks, label_mismatches: labels}}
     end
   end
 

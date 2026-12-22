@@ -276,6 +276,21 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "logs short of the filter's trailing null positions are served returned or left out", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", [], block()}])
+    topic = hd(hd(expected())["topics"])
+    filter = %{"address" => @wanted, "topics" => [topic, nil, nil]}
+
+    assert %{"result" => result} = get_logs(chain, filter)
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert %{"result" => []} = get_logs(chain, filter, "/rpc/provider/b/#{chain}")
+    assert_verdict(:matched, [:independent, :same_source])
+  end
+
   test "a pinned provider's stale number hint never convicts an honest empty answer", %{
     chain: chain
   } do

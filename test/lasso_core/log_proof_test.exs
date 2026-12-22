@@ -301,6 +301,11 @@ defmodule LassoCore.LogProofTest do
         for log <- logs do
           assert :possible == Shell.bloom(bound, %{"address" => log["address"]})
           assert :possible == Shell.bloom(bound, %{"topics" => [log["topics"]]})
+
+          padded = Enum.take(log["topics"] ++ List.duplicate(nil, 4), 4)
+
+          assert :possible ==
+                   Shell.bloom(bound, %{"address" => log["address"], "topics" => padded})
         end
 
         assert :possible == Shell.bloom(bound, %{})
@@ -331,37 +336,59 @@ defmodule LassoCore.LogProofTest do
       %{block: %{hash: @hash, number: 9, logs: logs}}
     end
 
+    # Each case names the logs every answer must return and the logs, short only of trailing
+    # null positions, that an answer may return or leave out.
     test "Geth's address, topic and arity semantics", %{block: block} do
+      t1 = hex_bytes(@t1)
+
       cases = [
-        {%{}, [0, 1, 2, 3]},
-        {%{"address" => hex_bytes(@a)}, [0, 2]},
-        {%{"address" => [hex_bytes(@a), hex_bytes(@b)]}, [0, 1, 2, 3]},
-        {%{"address" => []}, [0, 1, 2, 3]},
-        {%{"address" => nil}, [0, 1, 2, 3]},
-        {%{"topics" => []}, [0, 1, 2, 3]},
-        {%{"topics" => [nil]}, [0, 1, 3]},
-        {%{"topics" => [hex_bytes(@t1)]}, [0, 1]},
-        {%{"topics" => [[hex_bytes(@t1), hex_bytes(@t2)]]}, [0, 1, 3]},
-        {%{"topics" => [nil, hex_bytes(@t1)]}, [3]},
-        {%{"topics" => [nil, nil]}, [0, 3]},
-        {%{"topics" => [nil, nil, nil, nil]}, []},
-        {%{"address" => hex_bytes(@b), "topics" => [nil, nil, hex_bytes(@t1)]}, [3]}
+        {%{}, [0, 1, 2, 3], []},
+        {%{"address" => hex_bytes(@a)}, [0, 2], []},
+        {%{"address" => [hex_bytes(@a), hex_bytes(@b)]}, [0, 1, 2, 3], []},
+        {%{"address" => []}, [0, 1, 2, 3], []},
+        {%{"address" => nil}, [0, 1, 2, 3], []},
+        {%{"topics" => []}, [0, 1, 2, 3], []},
+        {%{"topics" => [nil]}, [0, 1, 3], [2]},
+        {%{"topics" => [t1]}, [0, 1], []},
+        {%{"topics" => [t1, nil]}, [0], [1]},
+        {%{"topics" => [[t1, hex_bytes(@t2)]]}, [0, 1, 3], []},
+        {%{"topics" => [nil, t1]}, [3], []},
+        {%{"topics" => [nil, nil]}, [0, 3], [1, 2]},
+        {%{"topics" => [nil, nil, nil, nil]}, [], [0, 1, 2, 3]},
+        {%{"address" => hex_bytes(@b), "topics" => [nil, nil, t1]}, [3], []}
       ]
 
-      for {criteria, indexes} <- cases do
+      for {criteria, required, optional} <- cases,
+          returned <- [[], Enum.take(optional, 1), optional] do
         filter = Map.put(criteria, "blockHash", hex_bytes(@hash))
+        indexes = Enum.sort(required ++ returned)
         rows = for i <- indexes, do: row(block, Enum.at(block.logs, i))
 
         assert {:matched, %{logs: n}} = LogProof.compare([block], filter, rows),
-               "#{inspect(criteria)}"
+               "#{inspect(criteria)} returning #{inspect(indexes)}"
 
         assert n == length(indexes)
+        assert LogProof.selects?(block, filter) == (required != [])
       end
 
       rows = Enum.map(block.logs, &row(block, &1))
       padded = %{"fromBlock" => "0x09", "toBlock" => "0x9"}
       assert {:matched, %{logs: 4}} = LogProof.compare([block], padded, rows)
       assert {:contradicted, :missing, %{missing: 4}} = LogProof.compare([block], padded, [])
+    end
+
+    test "a log short of trailing null positions, once returned, is judged like any other", %{
+      block: block
+    } do
+      filter = %{"blockHash" => hex_bytes(@hash), "topics" => [hex_bytes(@t1), nil]}
+      [first, short, empty, _other] = Enum.map(block.logs, &row(block, &1))
+
+      altered = Map.put(short, "data", "0x07")
+      assert {:contradicted, :altered, _} = LogProof.compare([block], filter, [first, altered])
+      assert {:contradicted, :order, _} = LogProof.compare([block], filter, [short, first])
+      assert {:contradicted, :extra, _} = LogProof.compare([block], filter, [first, short, short])
+      assert {:contradicted, :extra, _} = LogProof.compare([block], filter, [first, empty])
+      assert {:contradicted, :missing, _} = LogProof.compare([block], filter, [short])
     end
 
     test "filters a client could read another way are unverified", %{block: block} do
