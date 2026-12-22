@@ -10,7 +10,6 @@ defmodule LassoCore.Breaker do
   @type mode :: :shared | :dedicated
   @type admission :: :half_open | :closed | :unleased
   @type origin :: :client | :system
-  @type counts :: {non_neg_integer(), non_neg_integer()}
 
   @doc """
   Whether a retriable failure counts against a breaker, given how its attempt was admitted:
@@ -31,18 +30,25 @@ defmodule LassoCore.Breaker do
   def counts?(_mode, _admission, _category, marked), do: marked
 
   @doc """
-  What a success does to a breaker with `{client, system}` failure counts. A closed breaker
-  forgets its failures, but a system request's success, such as a head poll's, forgets only
-  those of system requests, since answering a poll says little about serving reads. An open or
-  half-open breaker closes on either. One success is enough because the half-open lease admits
-  one attempt at a time for every profile sharing the breaker: requiring a second success in a
-  row lets any caller whose attempt cannot fit the provider's latency reset the count, so a
-  recovered but slow provider could stay out of service while short-budget callers keep arriving.
+  What a success does, given whether a client request has failed since the last success of a
+  system request: a closed breaker forgets its failures, and an open or half-open one closes.
+  A system request's success, such as a head poll's, leaves a closed breaker's failures in place
+  while a client failure is that recent, since answering a poll says little about serving reads.
+  Every success clears the flag, so a second poll with no failed read between clears what earlier
+  reads left. One success closes because the half-open lease admits one attempt at a time for
+  every profile sharing the breaker: requiring a second success in a row lets any caller whose
+  attempt cannot fit the provider's latency reset the count, so a recovered but slow provider
+  could stay out of service while short-budget callers keep arriving.
   """
-  @spec success(phase(), origin(), counts()) :: {:clear_failures | :close, counts()}
-  def success(:closed, :system, {client, _system}), do: {:clear_failures, {client, 0}}
-  def success(:closed, _origin, _counts), do: {:clear_failures, {0, 0}}
-  def success(_phase, _origin, _counts), do: {:close, {0, 0}}
+  @spec success(phase(), origin(), boolean()) :: :clear_failures | :keep_failures | :close
+  def success(:closed, :system, true), do: :keep_failures
+  def success(:closed, _origin, _client_failed?), do: :clear_failures
+  def success(_phase, _origin, _client_failed?), do: :close
+
+  @doc "Whether a client request has failed since the last system success, after a counted failure."
+  @spec client_failed?(origin(), boolean()) :: boolean()
+  def client_failed?(:client, _client_failed?), do: true
+  def client_failed?(:system, client_failed?), do: client_failed?
 
   @doc "How many counted failures open a closed breaker: the category's own count, or the default."
   @spec failure_threshold(%{optional(atom()) => pos_integer()}, atom(), pos_integer()) ::
@@ -51,16 +57,16 @@ defmodule LassoCore.Breaker do
     do: Map.get(thresholds, category, configured)
 
   @doc """
-  What a counted failure does: a closed breaker opens when its client and system failures
-  together reach the threshold, a probing one reopens, and otherwise the failure is only
-  counted, under the origin of the attempt that failed.
+  What a counted failure does: a closed breaker opens on reaching its threshold, a probing one
+  reopens, and otherwise the failure is only counted.
   """
-  @spec failure(phase(), origin(), counts(), pos_integer()) ::
-          {:open | :reopen | :count, counts()}
-  def failure(phase, origin, {client, system}, threshold) do
-    counts = if origin == :system, do: {client, system + 1}, else: {client + 1, system}
-    {failure_action(phase, client + system + 1, threshold), counts}
-  end
+  @spec failure(phase(), non_neg_integer(), pos_integer()) ::
+          {:open | :reopen | :count, pos_integer()}
+  def failure(:closed, failures, threshold) when failures + 1 >= threshold,
+    do: {:open, failures + 1}
+
+  def failure(:half_open, failures, _threshold), do: {:reopen, failures + 1}
+  def failure(_phase, failures, _threshold), do: {:count, failures + 1}
 
   @doc """
   The upper bound of a delay's jitter draw: a twentieth of the delay, divided toward zero, and
@@ -68,8 +74,4 @@ defmodule LassoCore.Breaker do
   """
   @spec jitter_bound(non_neg_integer()) :: pos_integer()
   def jitter_bound(delay_ms), do: max(1, div(delay_ms, 20))
-
-  defp failure_action(:closed, failures, threshold) when failures >= threshold, do: :open
-  defp failure_action(:half_open, _failures, _threshold), do: :reopen
-  defp failure_action(_phase, _failures, _threshold), do: :count
 end

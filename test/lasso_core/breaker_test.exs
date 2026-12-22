@@ -3,43 +3,66 @@ defmodule LassoCore.BreakerTest do
 
   alias LassoCore.Breaker
 
-  @threshold 5
+  defp run(steps, threshold \\ 5) do
+    Enum.reduce(steps, {:closed, 0, false}, fn
+      {origin, :success}, {:closed, failures, client_failed?} ->
+        case Breaker.success(:closed, origin, client_failed?) do
+          :clear_failures -> {:closed, 0, false}
+          :keep_failures -> {:closed, failures, false}
+        end
 
-  defp run(steps) do
-    Enum.reduce(steps, {:closed, {0, 0}}, fn
-      {origin, :success}, {:closed, counts} ->
-        {:clear_failures, counts} = Breaker.success(:closed, origin, counts)
-        {:closed, counts}
+      {origin, :failure}, {:closed, failures, client_failed?} ->
+        client_failed? = Breaker.client_failed?(origin, client_failed?)
 
-      {origin, :failure}, {:closed, counts} ->
-        case Breaker.failure(:closed, origin, counts, @threshold) do
-          {:open, counts} -> {:open, counts}
-          {:count, counts} -> {:closed, counts}
+        case Breaker.failure(:closed, failures, threshold) do
+          {:open, failures} -> {:open, failures, client_failed?}
+          {:count, failures} -> {:closed, failures, client_failed?}
         end
     end)
   end
 
-  test "head polls answering between failed reads do not keep the breaker closed" do
-    rounds = List.duplicate([{:system, :success}, {:client, :failure}], 4)
+  defp rounds(round, times), do: List.flatten(List.duplicate(round, times))
 
-    assert {:open, {5, 0}} = run(List.flatten(rounds) ++ [{:client, :failure}])
+  test "head polls answering between failed reads do not keep the breaker closed" do
+    steps = rounds([system: :success, client: :failure], 4) ++ [client: :failure]
+
+    assert {:open, 5, true} = run(steps)
   end
 
   test "a client success between failed reads keeps the breaker closed" do
-    rounds = List.duplicate([{:client, :success}, {:client, :failure}], 4)
+    steps = rounds([client: :success, client: :failure], 4) ++ [client: :failure]
 
-    assert {:closed, {2, 0}} = run(List.flatten(rounds) ++ [{:client, :failure}])
+    assert {:closed, 2, true} = run(steps)
   end
 
-  test "a poll success forgets failed polls, so sporadic poll failures never open it" do
-    rounds = List.duplicate([{:system, :failure}, {:system, :success}], 10)
+  test "two polls with no failed read between them clear what earlier reads left" do
+    steps = rounds([client: :failure], 4) ++ rounds([system: :success], 2)
 
-    assert {:closed, {0, 0}} = run(List.flatten(rounds))
+    assert {:closed, 0, false} = run(steps)
   end
 
-  test "failed polls and failed reads together reach the threshold" do
-    steps = [system: :failure, client: :failure, system: :failure, client: :failure]
+  test "reads failing about as often as polls open late when an interval holds no read" do
+    steps =
+      rounds([system: :success, client: :failure], 3) ++
+        [system: :success, system: :success] ++
+        rounds([system: :success, client: :failure], 4)
 
-    assert {:open, {3, 2}} = run(steps ++ [client: :failure])
+    assert {:closed, 4, true} = run(steps)
+  end
+
+  test "failed polls that alternate with successful polls never open the breaker" do
+    assert {:closed, 0, false} = run(rounds([system: :failure, system: :success], 10))
+  end
+
+  test "sparse failed reads spread across poll intervals never open a backup" do
+    steps = rounds([client: :failure, system: :success, system: :success], 5)
+
+    assert {:closed, 0, false} = run(steps)
+  end
+
+  test "failed reads cleared by quiet polls leave one failed poll below a threshold of three" do
+    steps = rounds([client: :failure], 2) ++ rounds([system: :success], 2) ++ [system: :failure]
+
+    assert {:closed, 1, false} = run(steps, 3)
   end
 end

@@ -145,13 +145,16 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
       :failure ->
         enqueue_failure(receipt, signal, owner_pid, capacity, wakeup, diagnostics, ring_ref)
 
-      # A system success takes an ordinary slot, so it never replaces a pending client success,
-      # and losing it is a lost control signal like a lost failure.
       :system_success ->
-        if success_required?(wakeup),
-          do:
-            enqueue_failure(receipt, signal, owner_pid, capacity, wakeup, diagnostics, ring_ref),
-          else: :ok
+        enqueue_system_success(
+          receipt,
+          signal,
+          owner_pid,
+          capacity,
+          wakeup,
+          diagnostics,
+          ring_ref
+        )
 
       :neutral ->
         :ok
@@ -172,6 +175,24 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
       reserve_success(receipt, signal, owner_pid, wakeup, diagnostics, ring_ref)
     else
       :ok
+    end
+  end
+
+  # A system success takes an ordinary slot, so it never replaces a pending client success. A
+  # dropped one is a success drop, like a dropped client success, and does not degrade control.
+  defp enqueue_system_success(receipt, signal, owner_pid, capacity, wakeup, diagnostics, ring_ref) do
+    cond do
+      not success_required?(wakeup) ->
+        :ok
+
+      reserve(receipt, signal, capacity, ring_ref) == :ok ->
+        notify_once(owner_pid, receipt, wakeup)
+        :ok
+
+      true ->
+        :atomics.add(diagnostics, 2, 1)
+        notify_once(owner_pid, receipt, wakeup)
+        {:error, :saturated}
     end
   end
 
@@ -306,8 +327,13 @@ defmodule Lasso.Core.Support.CircuitBreaker.ControlRing do
               :ok
             end
 
-          kind when kind in [:failure, :system_success] ->
+          :failure ->
             reserve(receipt, signal, capacity, ring_ref)
+
+          :system_success ->
+            if success_required?(wakeup),
+              do: reserve(receipt, signal, capacity, ring_ref),
+              else: :ok
 
           :neutral ->
             :ok
