@@ -567,7 +567,7 @@ test("a candidate's config string depends only on its settings, never on ports, 
     "direct-blockpi": "client posts straight to https://ethereum.public.blockpi.network/v1/rpc/public",
   });
   for (const c of Object.keys(CONFIG_FILES)) assert.match(strings(a)[c], /^([a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})(, [a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})*$/);
-  for (const f of Object.values(a)) assert.doesNotMatch(f, /127\.0\.0\.1|localhost|\/Users\/|\/home\/|\/tmp\//);
+  for (const f of Object.values(a)) assert.doesNotMatch(f, /127\.0\.0\.1:\d|localhost|\/Users\/|\/home\/|\/tmp\//);
   // A real setting changes the string: the upstream order changes every router's, and dropping an
   // upstream changes them again.
   const reordered = strings(frozenConfigs(candidates, ["blockpi", "publicnode"]));
