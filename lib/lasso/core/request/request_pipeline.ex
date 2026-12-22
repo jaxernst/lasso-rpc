@@ -27,10 +27,9 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
-  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observability.Tracing
-  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -988,26 +987,6 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc """
-  Whether the channel's upstream request budget has a token now, read without taking one: the
-  send still takes its token, and a send can find it gone if another request took it first.
-  """
-  def request_budget(%{channel: channel}) do
-    if UpstreamAdmission.budget_open?(budget_handle(channel)),
-      do: :ok,
-      else: {:deny, 0, :upstream_request_budget}
-  end
-
-  defp budget_handle(%Channel{transport: :http, raw_channel: %{request_config: config}}),
-    do: Map.get(config, :request_budget_handle)
-
-  defp budget_handle(%Channel{instance_id: instance}) do
-    case Catalog.get_instance(instance) do
-      {:ok, config} -> Map.get(config, :request_budget_handle)
-      _missing -> nil
-    end
-  end
-
-  @doc """
   Completes the request with its answer: the attempt that succeeded, a local answer, an
   unselected walk's observation, a held attempt's error or an error the runner chose.
   """
@@ -1202,20 +1181,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp prepare_candidates({:unavailable, _} = source, ctx, _guard),
     do: {nil, source, [], ctx}
 
-  @doc """
-  Marks whether the walk's next pop is beside an attempt in flight: `false`, or the routes
-  whose turn has come, which it no longer keeps when their gates skip them.
-  """
-  def beside(%CandidateCursor{} = cursor, keep), do: CandidateCursor.keep_skipped(cursor, keep)
-  def beside(source, _keep), do: source
+  @doc "Marks whether the walk's next pop is beside an attempt in flight, so it stops at a skip."
+  def beside(%CandidateCursor{} = cursor, beside?),
+    do: CandidateCursor.hold_at_skip(cursor, beside?)
 
-  @doc "Whether a walk that found no candidate still holds ones a send beside skipped."
-  def kept_skipped?(%CandidateCursor{} = cursor), do: CandidateCursor.kept_skipped?(cursor)
-  def kept_skipped?(_source), do: false
+  def beside(source, _beside?), do: source
 
-  @doc "The routes a send beside skipped and kept in the walk."
-  def kept_routes(%CandidateCursor{} = cursor), do: CandidateCursor.kept_routes(cursor)
-  def kept_routes(_source), do: []
+  @doc "Whether a walk that found no candidate stopped at one its gate skipped beside an attempt."
+  def held_at_skip?(%CandidateCursor{} = cursor), do: CandidateCursor.held_at_skip?(cursor)
+  def held_at_skip?(_source), do: false
 
   @doc "Pops the next candidate and retains any admissions held for last resort."
   def take_candidate({channel, rest}, ctx, _guard, held),
@@ -1273,7 +1247,7 @@ defmodule Lasso.RPC.RequestPipeline do
         case validate_capture(ctx) do
           :ok ->
             {source, ctx} = selection_source(ctx)
-            source = beside(source, previous.keep_skipped)
+            source = beside(source, previous.hold_at_skip)
             pop_refreshed(source, ctx, guard, held, previous.excluded_provider_ids)
 
           {:capture_refused, {:scope, _} = refusal, ctx} ->

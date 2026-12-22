@@ -17,8 +17,8 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
     import Plug.Conn
     def init(opts), do: opts
 
-    # "first" finds the block missing after 900 ms and "second" at once, "fails" fails after
-    # 900 ms and "hangs" answers after 3 s; any other provider answers.
+    # "first" finds the block missing after 900 ms and "second" at once; any other provider
+    # answers.
     def call(conn, _opts) do
       {:ok, bytes, conn} = read_body(conn)
       request = Jason.decode!(bytes)
@@ -44,14 +44,6 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
           {"eth_getBalance", "second"} ->
             %{error: %{code: -32_000, message: "header not found"}}
 
-          {"eth_getBalance", "fails"} ->
-            Process.sleep(900)
-            %{error: %{code: -32_000, message: "internal error"}}
-
-          {"eth_getBalance", "hangs"} ->
-            Process.sleep(3_000)
-            %{result: "0x1"}
-
           _ ->
             %{result: "0x1"}
         end
@@ -60,27 +52,6 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
       |> put_resp_content_type("application/json")
       |> send_resp(200, Jason.encode!(Map.merge(%{jsonrpc: "2.0", id: request["id"]}, reply)))
     end
-  end
-
-  # Denies dispatch to a provider `deny_dispatch_after/2` names once its time has come.
-  defmodule DeniesAfter do
-    def acquire(:dispatch, %{provider_id: provider_id}) do
-      case :persistent_term.get({__MODULE__, provider_id}, nil) do
-        {at, denied} ->
-          if System.monotonic_time(:millisecond) >= at do
-            :atomics.add(denied, 1, 1)
-            {:deny, 100, :test_capacity}
-          else
-            {:ok, nil}
-          end
-
-        nil ->
-          {:ok, nil}
-      end
-    end
-
-    def acquire(_kind, _facts), do: {:ok, nil}
-    def release(_lease), do: :ok
   end
 
   setup do
@@ -96,10 +67,11 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
     %{port: :ranch.get_port(ref)}
   end
 
-  # The retry sent beside the first attempt finds the third provider's request budget spent and
-  # keeps the provider without sending to it. The budget refills 500 ms after the drain, before
-  # the first attempt ends at 900 ms, where the serial walk sends to it, and it answers.
-  test "a retry beside an attempt in flight keeps a provider its request budget refuses", c do
+  # The retry sent beside the first attempt finds the third provider's request budget spent, so
+  # it waits for the first attempt and leaves the provider next. The budget refills 500 ms after
+  # the drain, before the first attempt ends at 900 ms, where the walk sends to it, and it
+  # answers.
+  test "a retry beside an attempt in flight waits on a provider its request budget refuses", c do
     chain = chain(c.port, ~w(first second third), %{"third" => 2})
     observe_upstream(chain)
     observe_budget_refusals(Catalog.lookup_instance_id("public", chain, "third"))
@@ -110,52 +82,8 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "third"
     assert balance_calls() == %{"first" => 1, "second" => 1, "third" => 2}
+    assert_received {:budget_refused, _instance}
     refute_received {:budget_refused, _instance}
-  end
-
-  # Seven providers with their request budgets drained sit between a first provider that fails
-  # at 900 ms and one that hangs. The hedge passes each over before its attempt is activated, so
-  # it gives back its admission, and by its turn its dispatch capacity is gone, so the walk drops
-  # it there. Each counts once toward the read's 16 admissions, and the walk reaches the tenth.
-  test "a long list with seven budgets spent at the hedge reaches its last provider", c do
-    spent = for n <- 1..7, do: "spent-#{n}"
-    chain = chain(c.port, ["fails"] ++ spent ++ ["hangs", "last"], Map.new(spent, &{&1, 1}))
-    observe_upstream(chain)
-
-    for provider <- spent do
-      path = "/rpc/provider/#{provider}/#{chain}"
-      assert %{"result" => "0x1"} = rpc(path, "eth_getBalance", @pinned)
-    end
-
-    denied = deny_dispatch_after(spent, 500)
-    response = rpc("/rpc/priority/#{chain}", "eth_getBalance", @pinned)
-
-    assert %{"result" => "0x1"} = response
-    assert response["lasso_meta"]["selected_provider"]["id"] == "last"
-    assert Enum.map(spent, &:atomics.get(Map.fetch!(denied, &1), 1)) == List.duplicate(1, 7)
-    calls = balance_calls()
-    assert Enum.map(spent, &calls[&1]) == List.duplicate(1, 7)
-    assert Map.take(calls, ~w(fails hangs last)) == %{"fails" => 1, "hangs" => 1, "last" => 1}
-  end
-
-  defp deny_dispatch_after(providers, after_ms) do
-    at = System.monotonic_time(:millisecond) + after_ms
-    original = Application.get_env(:lasso, :provider_capacity)
-    Application.put_env(:lasso, :provider_capacity, DeniesAfter)
-
-    on_exit(fn ->
-      for provider <- providers, do: :persistent_term.erase({DeniesAfter, provider})
-
-      if original,
-        do: Application.put_env(:lasso, :provider_capacity, original),
-        else: Application.delete_env(:lasso, :provider_capacity)
-    end)
-
-    Map.new(providers, fn provider ->
-      denied = :atomics.new(1, [])
-      :persistent_term.put({DeniesAfter, provider}, {at, denied})
-      {provider, denied}
-    end)
   end
 
   defp observe_budget_refusals(instance) do

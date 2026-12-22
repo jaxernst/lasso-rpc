@@ -148,9 +148,12 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("late-hedge") == 2
   end
 
-  test "a hedge passes a provider whose circuit is open", %{chain: chain} do
+  # The serial walk reaches the open provider only after the first attempt ends, so the hedge
+  # waits there rather than go past it, and the read is answered by the first provider, as the
+  # serial read is.
+  test "a hedge waits at a provider whose circuit is open", %{chain: chain} do
     setup_providers([
-      %{id: "open-hangs", priority: 10, behavior: answers_after("open-hangs", 3_000)},
+      %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 1_200)},
       %{id: "open-circuit", priority: 20, behavior: answers_after("open-circuit", 0)},
       %{id: "open-next", priority: 30, behavior: answers_after("open-next", 0)}
     ])
@@ -163,17 +166,39 @@ defmodule Lasso.Integration.HedgedReadTest do
     {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
 
     assert %{"result" => "0x1"} = response
-    assert response["lasso_meta"]["selected_provider"]["id"] == "open-next"
-    assert elapsed_ms < 1_000
-    assert calls("open-hangs") == 1
+    assert response["lasso_meta"]["selected_provider"]["id"] == "open-slow"
+    assert elapsed_ms >= 1_200
+    assert calls("open-slow") == 1
     assert calls("open-circuit") == 0
-    assert calls("open-next") == 1
+    assert calls("open-next") == 0
+  end
+
+  # The same holds for a provider whose dispatch capacity denies the hedge: it is asked once,
+  # at the hedge point, and the read is answered by the first provider.
+  test "a hedge waits at a provider whose dispatch capacity denies it", %{chain: chain} do
+    %{"limited" => denied} = deny_dispatch(%{"limited" => 1_000})
+
+    setup_providers([
+      %{id: "limited-slow", priority: 10, behavior: answers_after("limited-slow", 1_200)},
+      %{id: "limited", priority: 20, behavior: answers_after("limited", 0)},
+      %{id: "limited-next", priority: 30, behavior: answers_after("limited-next", 0)}
+    ])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "limited-slow"
+    assert elapsed_ms >= 1_200
+    assert :atomics.get(denied, 1) == 1
+    assert calls("limited-slow") == 1
+    assert calls("limited") == 0
+    assert calls("limited-next") == 0
   end
 
   # The second provider's circuit is open when the hedge is due and half-open by the time the
-  # first attempt fails, so the serial walk would reach it; the hedge waits rather than end the
-  # read.
-  test "a hedge keeps a provider whose circuit is open for the walk's later turn",
+  # first attempt fails, so the hedge waits and the walk then sends to it, as the serial walk
+  # does.
+  test "a provider whose circuit is open at the hedge is asked once it half-opens",
        %{chain: chain} do
     original = Application.get_env(:lasso, :circuit_breaker)
     Application.put_env(:lasso, :circuit_breaker, recovery_timeout: 700)
@@ -205,18 +230,18 @@ defmodule Lasso.Integration.HedgedReadTest do
 
   # The hedge finds the block missing on its provider, which gets the block soon after, and the
   # retry beside the first attempt sends to a provider that hangs. When the first attempt fails,
-  # the next provider's circuit is open and is kept beside the hanging attempt; the hedge's
-  # provider is asked again rather than wait behind the open circuit.
-  test "a hedge ready to be asked again goes before a provider kept for its open circuit",
+  # the next provider's circuit is open, and the retry beside the hung attempt would wait there;
+  # the hedge's provider, ready to be asked again, goes first.
+  test "a hedge ready to be asked again goes before a wait at an open circuit",
        %{chain: chain} do
     setup_providers([
-      %{id: "kept-first", priority: 10, behavior: lacks_block_after("kept-first", 400)},
-      %{id: "kept-return", priority: 20, behavior: lacks_block_once("kept-return")},
-      %{id: "kept-hangs", priority: 30, behavior: answers_after("kept-hangs", 3_000)},
-      %{id: "kept-open", priority: 40, behavior: answers_after("kept-open", 0)}
+      %{id: "ready-first", priority: 10, behavior: lacks_block_after("ready-first", 700)},
+      %{id: "ready-return", priority: 20, behavior: lacks_block_once("ready-return")},
+      %{id: "ready-hangs", priority: 30, behavior: answers_after("ready-hangs", 3_000)},
+      %{id: "ready-open", priority: 40, behavior: answers_after("ready-open", 0)}
     ])
 
-    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "kept-open")
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "ready-open")
     Lasso.Core.Support.CircuitBreaker.open({instance, :http})
     assert Lasso.Core.Support.CircuitBreaker.get_state({instance, :http}).state == :open
 
@@ -226,21 +251,21 @@ defmodule Lasso.Integration.HedgedReadTest do
       end)
 
     assert %{"result" => "0x1"} = response
-    assert response["lasso_meta"]["selected_provider"]["id"] == "kept-return"
-    assert elapsed_ms < 1_000
-    assert calls("kept-first") == 1
-    assert calls("kept-return") == 2
-    assert calls("kept-open") == 0
-    assert calls("kept-hangs") == 1
+    assert response["lasso_meta"]["selected_provider"]["id"] == "ready-return"
+    assert elapsed_ms < 1_500
+    assert calls("ready-first") == 1
+    assert calls("ready-return") == 2
+    assert calls("ready-open") == 0
+    assert calls("ready-hangs") == 1
   end
 
   # The hedge's provider has no dispatch capacity at the hedge point and has it again when the
-  # first attempt fails, where the serial walk sends to it.
-  test "a hedge keeps a provider whose dispatch capacity denies it", %{chain: chain} do
+  # first attempt fails, where the walk sends to it, as the serial walk does.
+  test "a provider whose dispatch capacity denies the hedge is asked after", %{chain: chain} do
     %{"capacity-next" => denied} = deny_dispatch(%{"capacity-next" => 1})
 
     setup_providers([
-      %{id: "capacity-first", priority: 10, behavior: lacks_block_after("capacity-first", 400)},
+      %{id: "capacity-first", priority: 10, behavior: lacks_block_after("capacity-first", 700)},
       %{id: "capacity-next", priority: 20, behavior: answers_after("capacity-next", 0)}
     ])
 
@@ -248,53 +273,23 @@ defmodule Lasso.Integration.HedgedReadTest do
 
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "capacity-next"
-    assert elapsed_ms >= 400
+    assert elapsed_ms >= 700
     assert :atomics.get(denied, 1) == 2
     assert calls("capacity-first") == 1
     assert calls("capacity-next") == 1
   end
 
-  # Each provider the hedge passes over for its dispatch capacity gives back its admission. The
-  # seven refused at the hedge and again at their turn count once each toward the read's 16, so
-  # the walk reaches its tenth and last provider as the serial walk would.
-  test "a long list with several providers kept beside a hedge reaches its last provider",
-       %{chain: chain} do
-    kept = for n <- 1..7, do: "long-denied-#{n}"
-    denied = deny_dispatch(Map.new(kept, &{&1, 2}))
-
-    first = %{id: "long-first", priority: 10, behavior: fails_after("long-first", 400)}
-    hangs = %{id: "long-hangs", priority: 30, behavior: answers_after("long-hangs", 3_000)}
-    last = %{id: "long-last", priority: 40, behavior: answers_after("long-last", 0)}
-
-    refused =
-      for {provider_id, n} <- Enum.with_index(kept, 1),
-          do: %{id: provider_id, priority: 10 + n, behavior: answers_after(provider_id, 0)}
-
-    setup_providers([first | refused] ++ [hangs, last])
-
-    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
-
-    assert %{"result" => "0x1"} = response
-    assert response["lasso_meta"]["selected_provider"]["id"] == "long-last"
-    assert elapsed_ms < 1_500
-    assert Enum.map(kept, &:atomics.get(Map.fetch!(denied, &1), 1)) == List.duplicate(2, 7)
-    assert calls("long-first") == 1
-    assert Enum.map(kept, &calls/1) == List.duplicate(0, 7)
-    assert calls("long-hangs") == 1
-    assert calls("long-last") == 1
-  end
-
-  # The hedge passes over a provider out of capacity. At its turn, when the first attempt
-  # fails, it is still out of capacity, so the walk drops it, as the serial walk would, and it
-  # is not asked again when the hedge fails.
-  test "a provider kept beside a hedge and refused again at its turn is dropped",
+  # The hedge waits on a provider out of capacity. When the first attempt fails, nothing else is
+  # in flight and the provider is still out of capacity, so the walk drops it, as the serial
+  # walk does, and is not asked again when the next provider fails.
+  test "a provider refused at the hedge and again with nothing in flight is dropped",
        %{chain: chain} do
     %{"again-denied" => denied} = deny_dispatch(%{"again-denied" => 3})
 
     setup_providers([
-      %{id: "again-first", priority: 10, behavior: fails_after("again-first", 400)},
+      %{id: "again-first", priority: 10, behavior: fails_after("again-first", 700)},
       %{id: "again-denied", priority: 20, behavior: answers_after("again-denied", 0)},
-      %{id: "again-hedge", priority: 30, behavior: fails_after("again-hedge", 700)}
+      %{id: "again-next", priority: 30, behavior: fails_after("again-next", 0)}
     ])
 
     response = rpc(chain, "eth_getBalance", @balance)
@@ -303,7 +298,7 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert :atomics.get(denied, 1) == 2
     assert calls("again-first") == 1
     assert calls("again-denied") == 0
-    assert calls("again-hedge") == 1
+    assert calls("again-next") == 1
   end
 
   test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do

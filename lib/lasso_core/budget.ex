@@ -107,13 +107,6 @@ defmodule LassoCore.Budget do
 
   def admit_candidate(_budget, _now_us), do: {:error, :candidate_budget_exhausted}
 
-  @doc "Give back the admission of a candidate passed over unsent; its turn admits it again."
-  @spec return_candidate(t()) :: t()
-  def return_candidate(%{candidate_admission_count: count} = budget) when count > 0,
-    do: %{budget | candidate_admission_count: count - 1}
-
-  def return_candidate(budget), do: budget
-
   @spec reserve_dispatch(t(), String.t(), transport(), integer(), fallback()) ::
           {:ok, t(), pos_integer()}
           | {:error, dispatch_refusal()}

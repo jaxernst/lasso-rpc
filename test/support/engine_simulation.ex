@@ -28,8 +28,6 @@ defmodule Lasso.Test.EngineSimulation do
       set_aside: [],
       returned: [],
       return: nil,
-      kept: [],
-      passed: %{},
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -96,15 +94,7 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim) do
     sim = %{sim | roles: Map.put(sim.roles, id, role)}
-    dispatch(unkeep(move(sim, binding)), id, role, binding, deadline)
-  end
-
-  # Like the runner, a candidate kept beside an attempt goes back to the front of the walk once
-  # every attempt then in flight has ended.
-  defp unkeep(%{kept: kept, in_flight: in_flight} = sim) do
-    flying = Enum.map(in_flight, &elem(&1, 0))
-    {back, kept} = Enum.split_with(kept, fn {_upstream, raced} -> raced -- flying == raced end)
-    %{sim | cursor: Enum.map(back, &elem(&1, 0)) ++ sim.cursor, kept: kept}
+    dispatch(move(sim, binding), id, role, binding, deadline)
   end
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
@@ -139,16 +129,10 @@ defmodule Lasso.Test.EngineSimulation do
   defp move(sim, _binding), do: sim
 
   defp dispatch(%{cursor: []} = sim, id, role, binding, deadline) do
-    kept? = sim.kept != [] and (role == :hedge or sim.in_flight != [])
-
     case returning(sim) do
       {:ready, upstream, set_aside} ->
         sim = %{sim | cursor: [upstream], set_aside: set_aside, return: upstream.route}
         dispatch(sim, id, role, binding, deadline)
-
-      _not_ready when kept? ->
-        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
 
       :waiting ->
         refusal = {:predispatch, binding, {:route, :hedge_returning}, nil}
@@ -161,9 +145,9 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, and any send beside an attempt in flight passes over and keeps a candidate its
-  # breaker or quota refuses, until the attempts then in flight end and its turn comes. A
-  # returned hedge goes back among the set-aside candidates.
+  # racing on, and any send beside an attempt in flight waits on a candidate its breaker or
+  # quota refuses and leaves it next. A set-aside hedge ready to go back is sent first, and a
+  # returned hedge refused this way goes back among the set-aside candidates.
   defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
     beside? = role == :hedge or sim.in_flight != []
 
@@ -172,28 +156,32 @@ defmodule Lasso.Test.EngineSimulation do
         refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
-      beside? and sim.now < deadline and upstream.route not in turned(sim) and
-          refused?(sim, upstream) ->
-        raced = Map.get(sim.passed, upstream.route, Enum.map(sim.in_flight, &elem(&1, 0)))
-        entry = {upstream, raced}
-        sim = %{sim | cursor: rest, passed: Map.put(sim.passed, upstream.route, raced)}
-
-        sim =
-          if sim.return == upstream.route,
-            do: %{sim | set_aside: sim.set_aside ++ [entry]},
-            else: %{sim | kept: sim.kept ++ [entry]}
-
-        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
+      beside? and sim.now < deadline and refused?(sim, upstream) ->
+        wait(sim, id, binding, upstream, rest)
 
       true ->
         take(sim, id, binding, deadline)
     end
   end
 
-  defp turned(%{passed: passed, in_flight: in_flight}) do
-    flying = Enum.map(in_flight, &elem(&1, 0))
-    for {route, raced} <- passed, raced -- flying == raced, do: route
+  defp wait(sim, id, binding, upstream, rest) do
+    sim =
+      if sim.return == upstream.route,
+        do: %{sim | cursor: rest, set_aside: sim.set_aside ++ [{upstream, flying(sim)}]},
+        else: sim
+
+    case returning(sim) do
+      {:ready, ready, set_aside} ->
+        sim = %{sim | cursor: [ready | sim.cursor], set_aside: set_aside, return: ready.route}
+        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
+
+      _not_ready ->
+        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
+    end
   end
+
+  defp flying(sim), do: Enum.map(sim.in_flight, &elem(&1, 0))
 
   defp refused?(sim, upstream) do
     case gate(sim, upstream) do
