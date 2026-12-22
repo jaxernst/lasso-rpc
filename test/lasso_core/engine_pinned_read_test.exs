@@ -223,6 +223,16 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a hedge passes a candidate whose circuit is open, which keeps its turn" do
+    fleet = [{:hang, :reached}, {:breaker_open, :reached}, {:answer_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      run = run(policy, fleet)
+      assert {%{reply: {:attempt, 2}}, 220} = finish(run)
+      assert [{1, 0}, {2, 2}] = run.sends
+    end
+  end
+
   test "a retry beside an attempt in flight waits on a cooling-down candidate" do
     fleet = [{:missing_slow, :reached}, {:missing_fast, :reached}, {:cooling_down, :reached}]
 
