@@ -423,15 +423,18 @@ async function main() {
   }
   if (o.planOnly) { console.log(frozenSha256); return 0; }
 
-  // Upstreams: real endpoints, or local mocks. The second mock is slower and answers every 7th
-  // read wrongly; a mock slug starting with "dead" points at a closed port, and one starting with
-  // "limited" answers every 25th read with a 429.
+  // Upstreams: real endpoints, or local mocks. In a plain mock run the second mock is slower and
+  // answers every 7th read wrongly. In an injected run every mock has the same latency and never
+  // answers wrongly, so the injected fault is the only difference between upstreams and swapping
+  // --upstreams changes only their order. A mock slug starting with "dead" points at a closed
+  // port, and one starting with "limited" answers every 25th read with a 429.
   const mocks = [];
-  const upstreamUrl = {};
+  const upstreamUrl = {}, mockSettings = {};
   if (o.mock) {
     for (const [i, u] of o.upstreams.entries()) {
       if (u.startsWith("dead")) { upstreamUrl[u] = `http://127.0.0.1:${await freePort()}`; continue; }
-      const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0, limitEvery: u.startsWith("limited") ? 25 : 0, blockMs: injected ? 250 : 1000 });
+      mockSettings[u] = { ...(injected ? { latencyMs: 10, wrongEvery: 0 } : { latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0 }), limitEvery: u.startsWith("limited") ? 25 : 0 };
+      const m = await startMockUpstream({ ...mockSettings[u], blockMs: injected ? 250 : 1000 });
       mocks.push(m);
       upstreamUrl[u] = m.url;
     }
@@ -691,7 +694,7 @@ async function main() {
     const lines = readLines(path.join(runDir, "calls.ndjson"));
 
     // Score. The facts are the ones provenance keeps, so a rescore names the same gaps.
-    const upstreamFacts = eligibility.map((e) => ({ ...e, url: o.mock ? "local mock" : UPSTREAMS[e.slug].url }));
+    const upstreamFacts = eligibility.map((e) => ({ ...e, url: o.mock ? "local mock" : UPSTREAMS[e.slug].url, ...(mockSettings[e.slug] ? { mock: mockSettings[e.slug] } : {}) }));
     const host = { cpus: os.cpus().length, loadAverage: { start: loadAtStart, end: os.loadavg().map((x) => Math.round(x * 10) / 10) } };
     const facts = { stopReason, upstreams: upstreamFacts, heldRequests: held, blockedMethods: blocked, pilot: o.pilot, host };
     const workloadDefs = JSON.parse(fs.readFileSync(path.join(runDir, "frozen/workloads.json"), "utf8"));

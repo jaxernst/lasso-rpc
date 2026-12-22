@@ -573,6 +573,24 @@ test("the frozen plan is the same on every machine and run, and --expect-plan ho
   assert.match(mismatch.stderr, /does not match --expect-plan/);
 });
 
+test("in an injected mock run every mock answers alike, so swapping --upstreams changes only their order", () => {
+  const spec = writeSpec({ ...SPEC, phases: [{ name: "control", rounds: 1 }, { name: "fault", rounds: 1, faults: [{ kind: "delay", ms: 1, actions: [0, 1] }] }] });
+  const runWith = (ups) => {
+    const out = path.join(scratch(), "run");
+    const r = run(["--mode", "injected", "--faults", spec, "--faulted", "mock1", "--mock", "--upstreams", ups, "--gap-ms", "20", "--out", out]);
+    assert.equal(r.status, 0, r.stderr);
+    return JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
+  };
+  const settings = (s) => Object.fromEntries(s.upstreams.map((u) => [u.slug, u.mock]));
+  const [forward, swapped] = [runWith("mock1,mock2"), runWith("mock2,mock1")];
+  for (const s of [forward, swapped]) {
+    for (const p of s.phases) for (const split of p.splits) for (const row of split.results) assert.equal(row.wrong, 0, `${p.name} ${split.name} ${row.candidate}`);
+    assert.deepEqual(settings(s).mock1, settings(s).mock2);
+    assert.equal(settings(s).mock1.wrongEvery, 0);
+  }
+  assert.deepEqual(settings(forward), settings(swapped));
+});
+
 test("an injected mock run completes with a valid scenario summary, fault evidence and matching call layers", () => {
   const spec = writeSpec({ ...SPEC, stallCapMs: 300, headPoll: true, phases: [
     { name: "control", rounds: 1 },
