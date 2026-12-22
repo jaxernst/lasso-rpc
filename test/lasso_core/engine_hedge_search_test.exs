@@ -10,13 +10,14 @@ defmodule LassoCore.EngineHedgeSearchTest do
   it, and two candidates may share an upstream instance. With a 1 s breaker cooldown an open
   circuit clears during the read; with the default cooldown it stays open.
 
-  A case fails when the serial walk answers and the hedged walk does not, unless the loss is a
-  known limit. The timing limit: the hedged walk was refused by a candidate with nothing in
-  flight, the serial walk sent to that candidate once the refusal had cleared, and the serial
-  answer came from it or from the walk after it. The block-arrival limit: the serial answer
-  came from a candidate the block reached during the read, which the hedged walk asked before
-  the block reached it. `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the cases per cooldown
-  and the first seed.
+  A case fails when the serial walk answers and the hedged walk does not, unless the fleet has
+  three or more candidates and the loss is a known limit. The timing limit: the hedged walk was
+  refused by a candidate with nothing in flight, the serial walk sent to that candidate once the
+  refusal had cleared, and the serial answer came from it or from the walk after it. The
+  block-arrival limit: the serial answer came from a candidate the hedged walk asked, which
+  reported the block missing, and the block reached it after that ask. With two candidates every
+  loss fails. `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the cases per cooldown and the
+  first seed.
   """
   use ExUnit.Case, async: true
 
@@ -68,9 +69,11 @@ defmodule LassoCore.EngineHedgeSearchTest do
 
     case {served(fleet, serial), served(fleet, hedged)} do
       {{:answer, route}, :error} ->
+        limits? = length(fleet) >= 3
+
         cond do
-          timing?(serial, hedged, route) -> :timing
-          arrival?(fleet, hedged, route) -> :arrival
+          limits? and timing?(serial, hedged, route) -> :timing
+          limits? and arrival?(fleet, hedged, route) -> :arrival
           true -> {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
         end
 
@@ -116,15 +119,25 @@ defmodule LassoCore.EngineHedgeSearchTest do
   end
 
   # The block-arrival limit: the serial answer came from a candidate catching up, which the
-  # hedged walk sent to before the block reached it.
+  # hedged walk sent to before the block reached it and which reported the block missing.
   defp arrival?(fleet, hedged, answer_route) do
     case Enum.at(fleet, answer_route) do
       %{catchup: {arrives, _head, _result}} ->
-        Enum.any?(hedged.log, &match?({at, {:sent, _id, ^answer_route}} when at < arrives, &1))
+        Enum.any?(hedged.log, fn
+          {at, {:sent, id, ^answer_route}} when at < arrives -> missing?(hedged, id)
+          _entry -> false
+        end)
 
       _other ->
         false
     end
+  end
+
+  defp missing?(run, id) do
+    Enum.any?(run.log, fn
+      {_at, {:event, {:result, ^id, {:failure, _, :block_not_available, _, _}}}} -> true
+      _entry -> false
+    end)
   end
 
   defp fleet(cooldown) do
