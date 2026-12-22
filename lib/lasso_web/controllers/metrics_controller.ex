@@ -88,24 +88,47 @@ defmodule LassoWeb.MetricsController do
       error_rate_percent: if(success_rate, do: 100.0 - success_rate)
     }
 
-    # Get provider-specific metrics
-    provider_metrics =
-      Enum.map(provider_leaderboard, fn provider ->
+    configured_ids = MapSet.new(provider_configs, & &1.id)
+    connection_by_id = Map.new(connections, &{&1.id, &1})
+    ranked_ids = MapSet.new(provider_leaderboard, & &1.provider_id)
+
+    ranked_metrics =
+      for %{provider_id: id} = provider <- provider_leaderboard,
+          MapSet.member?(configured_ids, id) do
         %{
-          id: provider.provider_id,
-          name: get_provider_name(provider.provider_id, provider_configs),
+          id: id,
+          name: get_provider_name(id, provider_configs),
           score: Float.round(provider.score || 0.0, 2),
           success_rate: Float.round(provider.success_rate || 0.0, 2),
           total_calls: provider.total_calls || 0,
           avg_latency_ms: Float.round(provider.avg_latency_ms || 0.0, 2),
           calls_last_minute:
             Map.get(
-              BenchmarkStore.get_real_time_stats(profile, chain_id, provider.provider_id),
+              BenchmarkStore.get_real_time_stats(profile, chain_id, id),
               :calls_last_minute,
               0
             )
         }
-      end)
+        |> Map.merge(provider_state(connection_by_id[id]))
+      end
+
+    # The leaderboard holds only providers with a retained call, so configured
+    # providers without one are listed with empty stats.
+    idle_metrics =
+      for %{id: id} <- provider_configs, not MapSet.member?(ranked_ids, id) do
+        %{
+          id: id,
+          name: get_provider_name(id, provider_configs),
+          score: nil,
+          success_rate: nil,
+          total_calls: 0,
+          avg_latency_ms: nil,
+          calls_last_minute: 0
+        }
+        |> Map.merge(provider_state(connection_by_id[id]))
+      end
+
+    provider_metrics = ranked_metrics ++ idle_metrics
 
     # Get detailed per-method RPC performance metrics
     rpc_methods = Map.get(realtime_stats, :rpc_methods, [])
@@ -150,6 +173,13 @@ defmodule LassoWeb.MetricsController do
       last_updated: Map.get(realtime_stats, :last_updated, System.system_time(:millisecond))
     }
   end
+
+  # A chain's connections are absent when its head snapshot cannot be read.
+  defp provider_state(nil),
+    do: %{http_circuit_state: nil, ws_circuit_state: nil, head_lag: nil, blocks_behind: nil}
+
+  defp provider_state(connection),
+    do: Map.take(connection, [:http_circuit_state, :ws_circuit_state, :head_lag, :blocks_behind])
 
   defp get_provider_name(provider_id, provider_configs) do
     case Enum.find(provider_configs, &(&1.id == provider_id)) do

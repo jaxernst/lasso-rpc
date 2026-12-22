@@ -437,8 +437,16 @@ profile, including provider and per-method latency and success data. These are
 upstream attempt measurements, not end-to-end client request counts.
 
 `chain_performance.total_providers` counts configured providers, including those
-without traffic. `success_rate` and `error_rate_percent` are percentages and are
-`null` before any observations. Provider and per-method success rates are fractions
+without traffic, and `providers` lists each of them once. A provider with no retained
+call reports `total_calls: 0`, `calls_last_minute: 0` and `null` score, success rate and
+latency. Every row carries the provider's current `http_circuit_state` and
+`ws_circuit_state` (`closed`, `open`, `half_open` or `unavailable`), `head_lag` and
+`blocks_behind`, or `null` when the node could not read that state. The chain totals
+still include retained calls of providers removed from the configuration, so
+`chain_performance.total_calls` can exceed the sum over `providers`.
+
+`success_rate` and `error_rate_percent` are percentages and are `null` before any
+observations. Provider and per-method success rates are fractions
 between 0 and 1. Latency percentiles use retained samples from provider/method
 entries updated within five minutes.
 
