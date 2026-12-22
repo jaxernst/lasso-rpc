@@ -413,6 +413,8 @@ for series limits, units, and the versioned Grafana dashboard.
 
 Lasso serves HTTP. Terminate TLS at your reverse proxy or load balancer. Set `PHX_HOST` to your public hostname. Production URL generation defaults to HTTPS; set `PHX_SCHEME=http` when serving locally without a TLS proxy.
 
+Lasso closes an idle HTTP connection after 65 seconds. Where your proxy allows it, set its upstream idle timeout below that so a request never lands on a closing connection.
+
 ### Reverse proxy examples
 
 The [Caddy](../deployment/proxy/Caddyfile) and

@@ -10,7 +10,9 @@ defmodule Lasso.Application do
       Lasso.Supervisor,
       LassoWeb.Endpoint,
       # Stop the drainer before the endpoint, and keep dashboard restarts away from ingress.
-      {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 30_000},
+      # A reused keep-alive connection can hold the drain to its limit, so the limit leaves
+      # the endpoint time to stop within a 30 s container grace period.
+      {Plug.Cowboy.Drainer, refs: [LassoWeb.Endpoint.HTTP], shutdown: 20_000},
       LassoWeb.Dashboard.Supervisor
     ]
 

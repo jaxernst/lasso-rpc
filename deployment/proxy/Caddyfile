@@ -7,5 +7,9 @@ rpc.example.com {
 
   # All paths retain their original URI: /rpc, /ws/rpc, /dashboard,
   # /live/websocket, /api/ready, and /metrics. Caddy handles WebSocket upgrades.
-  reverse_proxy 127.0.0.1:4000
+  reverse_proxy 127.0.0.1:4000 {
+    transport http {
+      keepalive 60s
+    }
+  }
 }
