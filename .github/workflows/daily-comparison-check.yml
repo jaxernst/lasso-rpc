@@ -1,0 +1,111 @@
+name: Daily comparison check
+
+# Mock-mode checks for the daily comparison: the pinned runner with every candidate on Linux,
+# loopback-only listeners, a rescore of its evidence, the data-branch rules against a local
+# repository, and the README's command from a fresh clone. Nothing is sent to a real upstream and
+# nothing is pushed. Per-candidate results stay in files on the runner and never reach this log.
+
+on:
+  pull_request:
+    branches: [main]
+    paths:
+      - .github/workflows/daily-comparison*.yml
+      - scripts/trial/daily/**
+      - scripts/trial/live.sh
+      - scripts/trial/live.mjs
+      - scripts/trial/live/**
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: daily-comparison-check-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  RUNNER_SHA: 612adc34abcf87dfef2230163491169eb6a728c3
+  CANDIDATES: lasso,erpc,viem,direct-mock1,direct-mock2
+
+jobs:
+  pinned-mock:
+    name: Pinned runner, mock mode
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: ci
+          persist-credentials: false
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          ref: ${{ env.RUNNER_SHA }}
+          path: runner
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Data branch rules
+        run: ci/scripts/trial/daily/store.test.sh
+
+      - name: Run every candidate against local mocks
+        timeout-minutes: 10
+        run: ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --mock --candidates "$CANDIDATES"
+
+      - name: Check the run without printing its results
+        run: |
+          a=$RUNNER_TEMP/attempt
+          run=$(echo "$a"/evidence/*/)
+          jq -e '.runnerExit == 0 and .loopbackOnly' "$a/checks.json" > /dev/null
+          echo "ok: the runner exited 0 and every new listener was on loopback (ss)"
+          jq -e '[.listeners[].process] | any(startswith("beam")) and any(startswith("erpc"))' "$a/checks.json" > /dev/null
+          echo "ok: the pinned router and the pinned Lasso release were seen listening"
+          jq -e '.listeners | type == "array" and length > 0 and all(.loopback)' "$run/provenance.json" > /dev/null
+          echo "ok: the runner's own lsof check ran and found loopback only"
+          jq -e --arg sha "$RUNNER_SHA" --arg c "$CANDIDATES" '
+            .kind == "mock" and .gitSha == $sha and .rounds.completed == .rounds.planned
+            and ([.candidates[].id] == ($c | split(","))) and (.workloads | length) == 3
+            and (.region | startswith("GitHub-hosted runner"))' "$run/summary.json" > /dev/null
+          echo "ok: a complete mock summary from the pinned commit with all five candidates and three scored workloads"
+          (cd runner && node scripts/trial/live/rescore.mjs "$run" > "$RUNNER_TEMP/rescore.log" 2>&1)
+          jq -e -n --slurpfile a "$run/summary.json" --slurpfile b "$(echo "$run"/summary.rescored-v*.json)" \
+            '$a[0].workloads == $b[0].workloads' > /dev/null
+          echo "ok: rescoring the stored evidence reproduces every workload result"
+
+      - name: Store the mock attempt in a local repository
+        run: |
+          git init -q --bare "$RUNNER_TEMP/data.git"
+          code=0
+          ci/scripts/trial/daily/store.sh record "$RUNNER_TEMP/attempt" "file://$RUNNER_TEMP/data.git" data "$RUNNER_SHA" || code=$?
+          test "$code" = 3
+          files=$(git --git-dir="$RUNNER_TEMP/data.git" ls-tree -r --name-only data)
+          grep -q '^attempts/[^/]*/evidence/[^/]*/summary.json$' <<< "$files"
+          grep -q '^attempts/[^/]*/runner.log$' <<< "$files"
+          ! grep -q '^days/' <<< "$files"
+          echo "ok: a mock attempt is stored as a refused attempt with its evidence, never as a day"
+
+  readme-mock:
+    name: README command from a fresh clone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: "22"
+
+      - name: Clone and run the documented mock command
+        env:
+          HEAD_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          git clone -q "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" fresh
+          cd fresh
+          git checkout -q "$HEAD_SHA"
+          test ! -e scripts/trial/results
+          node --test scripts/trial/live/live.test.mjs > "$RUNNER_TEMP/test.log" 2>&1 || { tail -n 20 "$RUNNER_TEMP/test.log" | grep -E '^# (pass|fail)'; exit 1; }
+          echo "ok: node --test scripts/trial/live/live.test.mjs"
+          scripts/trial/live.sh --mock --candidates "$CANDIDATES" --out scripts/trial/results/live-mock > "$RUNNER_TEMP/readme.log" 2>&1
+          jq -e '.kind == "mock" and (.candidates | length) == 5 and (.workloads | length) == 3' scripts/trial/results/live-mock/summary.json > /dev/null
+          echo "ok: the README's mock command ran every candidate from a fresh clone with an empty cache"

@@ -427,7 +427,7 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 
 `live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
 
-- `--mock` runs everything against local mock upstreams, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`.
+- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
 - `ROUTING_PROOF_DIR` overrides `--out`.
 - `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
 - Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
@@ -438,6 +438,14 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
+### Daily run on GitHub Actions
+
+`.github/workflows/daily-comparison.yml` runs `live.sh --chain ethereum` once a day on a GitHub-hosted `ubuntu-24.04` runner. It runs only while the repository variable `DAILY_COMPARISON_ENABLED` is `true`; a manual dispatch without it fails without running anything. The runner code comes from the commit pinned in the workflow's `RUNNER_SHA`, not from the workflow's own ref, so changes on `main` do not change the series. Runs never overlap and are never retried.
+
+`scripts/trial/daily/run.sh` sends everything the runner prints to a file, since Actions logs are public, and fails the attempt if `ss` sees any new listener beyond loopback. `scripts/trial/daily/store.sh` keeps each attempt on the `daily-comparison-data` branch: the first accepted live summary for a UTC day becomes `days/<day>/` with its evidence, and every other attempt goes to `attempts/<id>/` with the reasons in `run.json`. It only adds files and never force-pushes. The recorded region says what the job is told about its runner: its image and, when Azure's instance metadata answers, the datacenter region. The workflow does not choose the region.
+
+`.github/workflows/daily-comparison-check.yml` checks all of this in mock mode on pull requests that touch it, and runs `scripts/trial/daily/store.test.sh` against a local repository.
 
 ## Output
 

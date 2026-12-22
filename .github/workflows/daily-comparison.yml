@@ -1,0 +1,82 @@
+name: Daily comparison
+
+# Runs the live mainnet comparison (scripts/trial/live.sh) once a day from one pinned runner commit
+# and stores each attempt on the data branch through scripts/trial/daily/store.sh. It runs only
+# while the repository variable DAILY_COMPARISON_ENABLED is "true"; a manual dispatch without it
+# fails without running anything. Actions logs are public, so the runner's output goes to the data
+# branch and never to the log.
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-comparison
+  cancel-in-progress: false
+
+env:
+  RUNNER_SHA: 612adc34abcf87dfef2230163491169eb6a728c3
+  DATA_BRANCH: daily-comparison-data
+
+jobs:
+  refuse:
+    if: github.event_name == 'workflow_dispatch' && vars.DAILY_COMPARISON_ENABLED != 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::DAILY_COMPARISON_ENABLED is not 'true'; nothing ran"
+          exit 1
+
+  compare:
+    if: vars.DAILY_COMPARISON_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: ci
+          sparse-checkout: scripts/trial/daily
+          persist-credentials: false
+
+      - name: Skip a day that is already stored
+        id: day
+        run: |
+          day=$(date -u +%F)
+          if ci/scripts/trial/daily/store.sh taken "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$DATA_BRANCH" "$day"; then
+            echo "::notice::days/$day is already stored on $DATA_BRANCH; nothing ran"
+            echo "free=false" >> "$GITHUB_OUTPUT"
+          else
+            echo "free=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.day.outputs.free == 'true'
+        with:
+          ref: ${{ env.RUNNER_SHA }}
+          path: runner
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.day.outputs.free == 'true'
+        with:
+          node-version: "22"
+
+      - name: Run the comparison
+        if: steps.day.outputs.free == 'true'
+        timeout-minutes: 25
+        run: ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --chain ethereum
+
+      - name: Store the attempt
+        if: ${{ !cancelled() && steps.day.outputs.free == 'true' }}
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/attempt"
+          ci/scripts/trial/daily/store.sh record "$RUNNER_TEMP/attempt" \
+            "https://x-access-token:$GH_TOKEN@github.com/$GITHUB_REPOSITORY.git" "$DATA_BRANCH" "$RUNNER_SHA"
