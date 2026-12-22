@@ -77,6 +77,18 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a retry beside a hedge takes the other transport of the hedge's instance" do
+    fleet = [
+      {:missing_slow, :reached},
+      {:hang, :below, :shared},
+      {:answer_fast, :reached, :shared}
+    ]
+
+    for {_policy, run} <- runs(fleet) do
+      assert {%{reply: {:attempt, _}}, 420} = finish(run)
+    end
+  end
+
   test "a missing block steers the retry past a candidate known to lag" do
     fleet = [{:missing_fast, :below}, {:hang, :below}, {:answer_fast, :reached}]
 
@@ -132,7 +144,11 @@ defmodule LassoCore.EnginePinnedReadTest do
       {"answers later than serial", later?(serial, hedged, :answer, 0)},
       {"errors later than serial past the pin", later?(serial, hedged, :error, @later_error_pin)},
       {"errors held idle or past the deadline", held?(hedged, ending)},
-      {"sends past the cap", ending.sends > @max_sends + spare}
+      {"sends past the cap", ending.sends > @max_sends + spare},
+      {"hedges sent to an instance already in flight",
+       Enum.any?(ending.hedges, fn {route, beside} ->
+         Enum.any?(beside, &(instance(fleet, &1) == instance(fleet, route)))
+       end)}
     ]
 
     for {label, true} <- checks, do: {label, {fleet, serial, hedged, ending}}
@@ -153,7 +169,7 @@ defmodule LassoCore.EnginePinnedReadTest do
   end
 
   # Whether the walk finished at the deadline with nothing left in flight, how many attempts it
-  # sent and whether one of them was a hedge.
+  # sent, whether one of them was a hedge, and the routes in flight as each hedge was sent.
   defp ending(run) do
     {before, _} = Enum.split_while(run.log, fn {_, entry} -> not match?({:finish, _}, entry) end)
 
@@ -165,8 +181,41 @@ defmodule LassoCore.EnginePinnedReadTest do
     %{
       idle?: event == :timeout and not Enum.any?(step, &match?({_, {:cancel, _, _}}, &1)),
       sends: length(run.sends),
-      hedged?: Enum.any?(before, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1))
+      hedged?: Enum.any?(before, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1)),
+      hedges: hedges(run.log)
     }
+  end
+
+  # An attempt is in flight from its send until its result or cancellation.
+  defp hedges(log) do
+    {_flying, _roles, hedges} =
+      Enum.reduce(log, {[], %{}, []}, fn
+        {_, {:dispatch, id, role, _, _, _}}, {flying, roles, hedges} ->
+          {flying, Map.put(roles, id, role), hedges}
+
+        {_, {:sent, id, route}}, {flying, roles, hedges} ->
+          beside = Enum.map(flying, &elem(&1, 1))
+          hedges = if roles[id] == :hedge, do: [{route, beside} | hedges], else: hedges
+          {[{id, route} | flying], roles, hedges}
+
+        {_, {:event, {:result, id, _}}}, {flying, roles, hedges} ->
+          {List.keydelete(flying, id, 0), roles, hedges}
+
+        {_, {:cancel, id, _}}, {flying, roles, hedges} ->
+          {List.keydelete(flying, id, 0), roles, hedges}
+
+        _entry, acc ->
+          acc
+      end)
+
+    hedges
+  end
+
+  defp instance(fleet, route) do
+    case Enum.at(fleet, route) do
+      {_behaviour, _head, :shared} -> :shared
+      _candidate -> route
+    end
   end
 
   defp runs(fleet, hedged \\ @spare),
