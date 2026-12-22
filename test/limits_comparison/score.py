@@ -13,13 +13,13 @@ import tempfile
 from collections import defaultdict
 
 ARMS = ["a", "b", "b_prime", "c"]
+SCORED_PAIRS = 20
 SIDE_ARMS = ["b_prime", "c"]
 LABEL = {"a": "A", "b": "B", "b_prime": "B'", "c": "C"}
 RESOURCES = ["logs", "state"]
 RESOURCE_OF = {"eth_getLogs": "logs", "eth_call": "state"}
 CALL_RATIO = 0.85
 POLLING_TOLERANCE = 0.05
-DEEPEST_SCORED_AGE = 3_000_000
 
 
 def load(path):
@@ -55,13 +55,19 @@ def new_metrics():
     }
 
 
+def strategy_of(run):
+    """The run's variant: priority, balanced_fast, or priority_stale for the stale-W10k runs."""
+    strategy = run.get("strategy", "priority")
+    return strategy + "_stale" if run.get("stale") else strategy
+
+
 def run_key(run):
     return (
         run["seed"],
         run["topology"],
         run["mode"],
         run.get("replica", 0),
-        run.get("strategy", "priority"),
+        strategy_of(run),
         run["arm"],
     )
 
@@ -319,23 +325,17 @@ def report(data_dir, out=sys.stdout):
     write()
     write("== Verdict: C against B' ==")
     outcomes = [v for _, v in verdicts]
+    side = side_totals(agg)
     if not verified:
         write("none: the isolation check did not pass")
-    elif not outcomes:
-        write("none: no complete pair")
     else:
-        write("%d pairs: %d pass, %d fail, %d invalid, %d incomplete"
-              % (len(outcomes), outcomes.count("pass"), outcomes.count("fail"),
-                 outcomes.count("invalid"), outcomes.count("incomplete")))
-        if all(v == "pass" for v in outcomes):
-            write("C earns \"feed the record into routing\"")
-        elif "fail" in outcomes:
-            write("C does not earn it; the fix is B'")
-        else:
-            write("no verdict: some pair is invalid or incomplete")
+        scored = any(run["mode"] in ("burst", "steady") for run in runs.values())
+        for line in verdict(outcomes, SCORED_PAIRS if scored else len(outcomes), side):
+            write(line)
 
-    counter_case(agg, write)
-    side_report(agg, write)
+    side_report(side, write)
+    stale_report(agg, write)
+    coin_check(agg, write)
     probe_cost(agg, pooled, write)
     evidence(agg, write)
     cpu_report(data_dir, agg["events"], write)
@@ -351,16 +351,51 @@ def add_totals(total, m):
             total["by_resource"][r][k] += m["by_resource"][r][k]
 
 
-def side_report(agg, write):
+def verdict(outcomes, required, side):
+    """The verdict lines. C earns it only when all required pairs pass; anything else, including
+    an invalid or incomplete pair, means the fix is B′. A pass is then subject to the pooled
+    balanced_fast check decided in advance."""
+    lines = ["%d of %d pairs: %d pass, %d fail, %d invalid, %d incomplete, %d missing"
+             % (len(outcomes), required, outcomes.count("pass"), outcomes.count("fail"),
+                outcomes.count("invalid"), outcomes.count("incomplete"),
+                max(0, required - len(outcomes)))]
+    if required == 0 or len(outcomes) != required or any(v != "pass" for v in outcomes):
+        lines.append("C does not earn it; the fix is B′ (%d failed, %d invalid, %d incomplete)"
+                     % (outcomes.count("fail"), outcomes.count("invalid"),
+                        outcomes.count("incomplete") + max(0, required - len(outcomes))))
+    elif side is None:
+        lines.append("C clears the bar under /rpc/priority, but the balanced_fast side runs did "
+                     "not happen, so the pre-decided check that a priority pass is enough was not "
+                     "made")
+    elif side_worse(side):
+        lines.append("C clears the bar under /rpc/priority, but pooled balanced_fast has C with "
+                     "more wrong or fewer correct answers than B′: a priority pass alone is not "
+                     "enough to change production limits")
+    else:
+        lines.append("C earns \"feed the record into routing\" (pooled balanced_fast has C with no "
+                     "more wrong and no fewer correct answers than B′)")
+    return lines
+
+
+def side_totals(agg):
     side = {arm: new_metrics() for arm in SIDE_ARMS}
     found = False
     for key, run_id in agg["chosen"].items():
         if key[4] == "balanced_fast" and key[5] in side:
             add_totals(side[key[5]], agg["metrics"][run_id])
             found = True
+    return side if found else None
+
+
+def side_worse(side):
+    c, bp = side["c"], side["b_prime"]
+    return c["wrong"] > bp["wrong"] or c["correct"] < bp["correct"]
+
+
+def side_report(side, write):
     write()
     write("== balanced_fast side run (unscored, pooled across seeds and cells) ==")
-    if not found:
+    if side is None:
         write("not run")
         return
     for arm in SIDE_ARMS:
@@ -369,51 +404,101 @@ def side_report(agg, write):
               "client calls %d, head polls %d"
               % (LABEL[arm], m["requests"], m["correct"], m["wrong"], m["client_error"],
                  m["calls_all"], m["calls_client"], m["polls"]))
-    c, bp = side["c"], side["b_prime"]
-    if c["wrong"] > bp["wrong"] or c["correct"] < bp["correct"]:
+    if side_worse(side):
         write("  C has more wrong or fewer correct answers than B' here: a priority pass alone "
               "would not change production limits.")
     else:
         write("  C has no more wrong and no fewer correct answers than B' here.")
 
 
-def counter_case(agg, write):
-    """The priority orders fixed before the run, and the seeds where the 2,500,000 route met a
-    3,000,000 read in C under /rpc/priority."""
-    write()
-    write("== Counter-case: the 2,500,000 route under /rpc/priority ==")
-    orders = next((e["topologies"] for e in agg["events"] if e.get("type") == "orders"), None)
-    if orders is None:
-        write("no priority orders recorded")
-        return
-    write("Orders fixed by seed before any run, by order alone; the counter-case is the 2,500,000 "
-          "route ahead of every route that truly serves 3,000,000.")
-    for topology, entry in sorted(orders.items()):
-        hits = sum(1 for s in entry["seeds"] if s["counter_case"])
-        write("  %s: %d shuffles skipped; counter-case in %d of %d scored seeds"
-              % (cell_name(topology, "").strip(), entry["skipped"], hits, len(entry["seeds"])))
-        for s in entry["seeds"]:
-            write("    seed %d: %s%s" % (s["seed"], " > ".join(s["order"]),
-                                        "  [counter-case]" if s["counter_case"] else ""))
-    short = defaultdict(int)
+def coin_check(agg, write):
+    """R's coin for a client read depends only on (seed, request index, attempt on R), so every
+    run that reaches R on the same attempt of the same request must meet the same coin."""
+    coins = defaultdict(dict)
     for c in agg["calls"]:
-        if (c["attribution"] == "client" and c["kind"] == "deep_2500k"
-                and c["age"] >= DEEPEST_SCORED_AGE):
-            short[c["run_id"]] += 1
-    taken = defaultdict(set)
-    seen = defaultdict(set)
-    for run_id, run in agg["runs"].items():
-        if (run["arm"] != "c" or run.get("strategy", "priority") != "priority"
-                or run.get("replica", 0) != 0 or run_id not in agg["chosen"].values()):
+        if c["attribution"] != "client" or c["kind"] != "r" or c.get("coin") is None:
             continue
-        cell = (run["topology"], run["mode"])
-        seen[cell].add(run["seed"])
-        if short[run_id]:
-            taken[cell].add(run["seed"])
-    for cell in sorted(seen):
-        write("  %s: the counter-case took effect in %d of %d seeds (C's 2,500,000 route took a "
-              "client call at age 3,000,000 in seeds %s)"
-              % (cell_name(*cell), len(taken[cell]), len(seen[cell]), sorted(taken[cell]) or "none"))
+        run = agg["runs"].get(c["run_id"])
+        if run is not None:
+            coins[(run["seed"], c["index"], c["attempt"])][c["run_id"]] = c["coin"]
+    shared = [by_run for by_run in coins.values() if len(by_run) > 1]
+    differing = [by_run for by_run in shared if len(set(by_run.values())) > 1]
+    arms = defaultdict(set)
+    for by_run in shared:
+        for run_id in by_run:
+            arms[len(by_run)].add(agg["runs"][run_id]["arm"])
+    write()
+    write("== R's coin per (seed, request, attempt) ==")
+    if not coins:
+        write("no client reads reached R")
+        return
+    write("%d (seed, request, attempt) keys met R; %d met R in more than one run, across arms %s; "
+          "%d of those saw different coins (expect 0)"
+          % (len(coins), len(shared),
+             sorted({LABEL[a] for s in arms.values() for a in s}), len(differing)))
+    for by_run in differing[:5]:
+        write("  DIFFERS: %s" % json.dumps(by_run, sort_keys=True))
+
+
+def stale_report(agg, write):
+    write()
+    write("== Stale-measurement side run (unscored; T-few, /rpc/priority, W10k shrinks to 128 "
+          "after the first quarter) ==")
+    cells = defaultdict(lambda: {arm: new_metrics() for arm in SIDE_ARMS})
+    stale_runs = {}
+    for key, run_id in agg["chosen"].items():
+        if key[4] == "priority_stale" and key[5] in SIDE_ARMS:
+            stale_runs[run_id] = agg["runs"][run_id]
+            add_totals(cells[key[2]][key[5]], agg["metrics"][run_id])
+    if not stale_runs:
+        write("not run")
+        return
+    w10k = defaultdict(int)
+    for c in agg["calls"]:
+        run = stale_runs.get(c["run_id"])
+        if run and c["attribution"] == "client" and c["kind"] == "w10k":
+            phase = "after" if c.get("stale") else "before"
+            refused = c["outcome"].startswith("refused")
+            w10k[(run["mode"], run["arm"], phase, "calls")] += 1
+            w10k[(run["mode"], run["arm"], phase, "refused")] += refused
+    declared = sorted({v for run in stale_runs.values() if run["arm"] == "c"
+                       for p in run["providers"] if p["kind"] == "w10k"
+                       for v in p["declared"].values() if v is not None})
+    if declared:
+        write("Age 950 %s between 128 and C's declared W10k limit (%s)"
+              % ("falls" if all(128 < 950 <= d for d in declared) else "does NOT fall",
+                 ", ".join(str(d) for d in declared)))
+    else:
+        write("C declared no W10k limit in these runs")
+    total = {arm: new_metrics() for arm in SIDE_ARMS}
+    for mode, by_arm in sorted(cells.items()):
+        seeds = sorted({r["seed"] for r in stale_runs.values() if r["mode"] == mode})
+        write("  %s, seeds %s" % (mode, seeds))
+        write("  arm   served  correct  wrong  client_err  calls_all  calls_client  head_polls  "
+              "W10k calls (refused) before / after the switch")
+        for arm in SIDE_ARMS:
+            m = by_arm[arm]
+            add_totals(total[arm], m)
+            n = lambda phase, what: w10k[(mode, arm, phase, what)]
+            write("  %-4s  %6d  %7d  %5d  %10d  %9d  %12d  %10d  %d (%d) / %d (%d)"
+                  % (LABEL[arm], m["requests"], m["correct"], m["wrong"], m["client_error"],
+                     m["calls_all"], m["calls_client"], m["polls"],
+                     n("before", "calls"), n("before", "refused"),
+                     n("after", "calls"), n("after", "refused")))
+    write("Decided in advance: if C has more wrong answers or more client errors than B' here, "
+          "measured limits must not go into production as fixed settings; if C only spends more "
+          "calls, that result sets how often limits are re-measured.")
+    c, bp = total["c"], total["b_prime"]
+    if c["wrong"] > bp["wrong"] or c["client_error"] > bp["client_error"]:
+        write("Result: C has more wrong answers or client errors than B' (wrong %d vs %d, client "
+              "errors %d vs %d): measured limits must not go into production as fixed settings"
+              % (c["wrong"], bp["wrong"], c["client_error"], bp["client_error"]))
+    elif c["calls_all"] > bp["calls_all"] or c["calls_client"] > bp["calls_client"]:
+        write("Result: C only spends more calls (all %d vs %d, client %d vs %d): this sets how "
+              "often limits are re-measured"
+              % (c["calls_all"], bp["calls_all"], c["calls_client"], bp["calls_client"]))
+    else:
+        write("Result: C has no more wrong answers, client errors or calls than B' here")
 
 
 def probe_cost(agg, pooled, write):
@@ -427,7 +512,7 @@ def probe_cost(agg, pooled, write):
     per_topology = {}
     for e in probes:
         run = agg["runs"].get(e["run_id"])
-        if not run or run.get("strategy", "priority") != "priority":
+        if not run or strategy_of(run) != "priority":
             continue
         per_topology.setdefault(run["topology"], {})[e["provider"].rsplit("-", 1)[0]] = e["calls"]
     if not per_topology:
@@ -453,7 +538,7 @@ def probe_cost(agg, pooled, write):
 def first_replica_runs(runs, arm, strategy="priority"):
     return sorted(
         r for r, run in runs.items()
-        if run["arm"] == arm and run.get("strategy", "priority") == strategy
+        if run["arm"] == arm and strategy_of(run) == strategy
         and run.get("replica", 0) == 0
     )
 
@@ -475,12 +560,22 @@ def evidence(agg, write):
     write()
     write("== Evidence (first replica) ==")
 
+    types = [e.get("type") for e in events]
+    write("Priority orders written before t0:")
+    if "orders" not in types:
+        write("  none recorded")
+    else:
+        before = "start" in types and types.index("orders") < types.index("start")
+        write("  recorded %s the start event" % ("before" if before else "NOT before"))
+        for o in events[types.index("orders")].get("orders", []):
+            write("  seed %s %s: %s" % (o["seed"], o["topology"], " > ".join(o["order"])))
     write("Priority order is fixed by the seed and identical across arms:")
     orders = defaultdict(dict)
     for run in runs.values():
         if run.get("replica", 0) == 0 and not run.get("rerun"):
-            order = [p["kind"] for p in sorted(run["providers"], key=lambda p: p["priority"])]
-            orders[(run["seed"], run["topology"])][(run.get("strategy", "priority"), run["arm"])] = order
+            order = [p.get("name", p["kind"])
+                     for p in sorted(run["providers"], key=lambda p: p["priority"])]
+            orders[(run["seed"], run["topology"])][(strategy_of(run), run["arm"])] = order
     for (seed, topology), by_arm in sorted(orders.items()):
         distinct = {tuple(o) for o in by_arm.values()}
         write("  seed %s %s: %s across %d runs; order %s"
@@ -507,7 +602,7 @@ def evidence(agg, write):
         learned = {}
         for e in hints:
             run = runs.get(e["run_id"], {})
-            if e["arm"] != arm or run.get("replica", 0) or run.get("strategy", "priority") != "priority":
+            if e["arm"] != arm or run.get("replica", 0) or strategy_of(run) != "priority":
                 continue
             h = e["hint"]
             learned.setdefault((e["run_id"], e["provider_kind"], h.get("dimension")),
@@ -546,20 +641,6 @@ def evidence(agg, write):
                     refused += 1
         write("    %d reads had a route declared deep enough; %d of them refused before dispatch "
               "(expect 0)" % (covered, refused))
-        short = [c for c in calls_by_run[run_id] if c["kind"] == "deep_2500k"
-                 and c["age"] >= DEEPEST_SCORED_AGE]
-        if any(p["kind"] == "deep_2500k" for p in runs[run_id]["providers"]):
-            indexes = {c["index"] for c in short}
-            outcomes = defaultdict(int)
-            for r in rows:
-                if r["index"] in indexes:
-                    outcomes[r["verdict"]] += 1
-            answers = defaultdict(int)
-            for c in short:
-                answers[c["outcome"]] += 1
-            write("    the 2,500,000 route took %d client calls at age 3,000,000 (%s); those reads "
-                  "ended %s" % (len(short), dict(sorted(answers.items())),
-                                dict(sorted(outcomes.items()))))
 
 
 def cpu_report(data_dir, events, write):
@@ -679,6 +760,28 @@ def self_test():
               m["calls_client"], 3)
         check("polling is counted apart and only inside the workload window",
               (m["polls"], m["calls_system"], m["calls_all"]), (1, 1, 4))
+
+    worse = {"c": arm(90), "b_prime": arm(100)}
+    better = {"c": arm(100), "b_prime": arm(100)}
+    passes = ["pass"] * 20
+    check("all 20 passing with balanced_fast no worse earns it",
+          verdict(passes, 20, better)[1].startswith("C earns"), True)
+    check("all 20 passing but balanced_fast worse is not enough",
+          "a priority pass alone is not enough" in verdict(passes, 20, worse)[1], True)
+    check("all 20 passing without side runs says so",
+          "side runs did not happen" in verdict(passes, 20, None)[1], True)
+    check("an invalid pair means the fix is B′",
+          verdict(["pass"] * 19 + ["invalid"], 20, better)[1],
+          "C does not earn it; the fix is B′ (0 failed, 1 invalid, 0 incomplete)")
+    check("a missing pair counts as incomplete",
+          verdict(["pass"] * 19, 20, better)[1],
+          "C does not earn it; the fix is B′ (0 failed, 0 invalid, 1 incomplete)")
+    check("a failed and an incomplete pair are both counted",
+          verdict(["pass"] * 18 + ["fail", "incomplete"], 20, better)[1],
+          "C does not earn it; the fix is B′ (1 failed, 0 invalid, 1 incomplete)")
+    check("no verdict wording never appears",
+          any("no verdict" in line for o in (["invalid"] * 20, [], ["incomplete"])
+              for line in verdict(o, 20, better)), False)
 
     if failures:
         print("scorer self-test FAILED:")
