@@ -120,6 +120,11 @@ moving-head reads keep strategy order even when another profile observes the
 same upstreams, and so do unobserved and stale routes. A read at a fixed block,
 in any profile, defers a route whose fresh observation stays short of that
 block even after crediting the blocks the chain could have produced since. A
+route whose round lag exceeds the band, and whose fresh observation stays more
+than the band below the height that round said it should have reached (its
+answer plus its lag), gets no such credit, so a measured laggard is deferred for
+every block above its observation until it reports a head within the band of
+that height. A
 fresh route that reports the qualified reference height on a different block
 hash is deferred the same way. Deferral never excludes a route, so when every
 current route fails or lacks the method, a lagging route still serves.

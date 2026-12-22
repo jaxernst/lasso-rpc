@@ -24,7 +24,11 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     with the blocks the chain could have produced since it was observed, at the
     fastest cadence the chain has shown, or at twice the configured rate until
     cadence is measured; without either, an exact request height uses the
-    observed height while a recovery height remains unknown;
+    observed height while a recovery height remains unknown. A request height
+    above a route's observation gets no credit while its upstream's round lag,
+    as above, exceeds the band and the observation stays more than the band
+    below the height that round says it should have reached: such a route is
+    `:against`;
   - everything else is `:unknown`.
 
   Initial selection orders by verdict inside each availability tier. Missing-block failover
@@ -153,7 +157,11 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     reference_hash = qualified_reference_hash(head_snapshot, now_ms)
     band = HeadComparison.agreement_blocks(plan.head_scope.policy)
 
-    lags = if requirement == :at_head, do: Registry.get_head_lags(plan.head_scope), else: %{}
+    lags =
+      case requirement do
+        {:recovery_height, _height} -> %{}
+        _judged_by_lag -> Registry.get_head_lags(plan.head_scope)
+      end
 
     evidence =
       Map.new(route_heads(plan, lags, now_ms), fn {route, head} ->
@@ -381,10 +389,23 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
       observation.height + HeadCadence.credit_blocks(capture.cadence, age_ms) < target ->
         {:against, :below_height}
 
+      behind_mark?(observation, capture.band) ->
+        {:against, :behind_mark}
+
       true ->
         {:unknown, :within_credit}
     end
   end
+
+  # Credit counts blocks the chain made since an observation as blocks the route may have
+  # gained. A route whose round measured it more than the band behind the mark, and whose
+  # newest observation is still more than the band short of the height that round says it
+  # should have reached, gains no credit. A newer head within the band of that height outdates
+  # the lag; a round that put the upstream within the band or above the mark defers nothing.
+  defp behind_mark?(%{height: height, round_lag: %{lag: lag, reach: reach}}, band),
+    do: lag > band and reach - height > band
+
+  defp behind_mark?(_unmeasured, _band), do: false
 
   defp without_cadence({:request_height, _height}), do: {:against, :below_height}
   defp without_cadence({:recovery_height, _height}), do: {:unknown, :cadence_unknown}

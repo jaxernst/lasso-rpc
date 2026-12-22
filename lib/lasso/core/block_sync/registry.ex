@@ -39,11 +39,14 @@ defmodule Lasso.BlockSync.Registry do
 
   @typedoc """
   An upstream's lag in blocks behind its scope's mark in a head round, the
-  round's place in `next_sequence/0` order, and the wall-clock time it started,
-  which expires the lag on the same clock as the route's head observations.
+  height it would have had to answer with to trail that mark by nothing (its
+  answer plus its lag), the round's place in `next_sequence/0` order, and the
+  wall-clock time it started, which expires the lag on the same clock as the
+  route's head observations.
   """
   @type head_lag :: %{
           lag: non_neg_integer(),
+          reach: non_neg_integer(),
           round: pos_integer(),
           measured_at_ms: integer()
         }
