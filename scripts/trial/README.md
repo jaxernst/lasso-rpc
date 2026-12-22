@@ -419,6 +419,26 @@ UPSTREAMS=https://rpc-a.example,https://rpc-b.example,https://rpc-c.example CHAI
 
 The URLs are written into the configuration files under `results/<run>/`. If they contain keys, remove those files before sharing anything but `results.json` and `tables.md`. The runner prints the same warning.
 
+## Live mainnet comparison
+
+```sh
+scripts/trial/live.sh --out scripts/trial/results/live-<name>
+```
+
+`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
+
+- `--mock` runs everything against local mock upstreams, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`.
+- `ROUTING_PROOF_DIR` overrides `--out`.
+- `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
+- Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
+- Each upstream has a rate ceiling in `live/pins.json`: requests in any sliding one-second window, with its published source or the reason for a conservative default. Batch elements count one each. Every request to an upstream passes one shared first-in, first-out limiter, whichever candidate or check sent it. The window is measured at the proxy's grant, not at the upstream, so differences in connection setup or network delay can let the upstream count more than the ceiling in its own second. Until shutdown the limiter delays a send and never drops one its sender still waits for; a request whose sender gives up while queued never goes upstream and frees its place, and requests still queued at shutdown are dropped and logged as `closed`. `calls.ndjson` marks each dispatch it held with `paced` and `queuedMs`, and the summary's `rateCeilings` gives each upstream's busiest one-second window. Because the limiter is shared, one candidate's traffic can delay another's, so a workload in which it delayed any late, wrong or error action is inconclusive, including a request a router gave up on while it waited; result rows count `limiterDelayed` and `limiterDelayedNotUseful` actions either way.
+- `LIVE_HOLD_FILE` names a hold file, or a colon-separated list of them; unset means no hold check. The proxy checks it before every forward to an upstream: candidate requests, retries and hedges, eligibility and reference reads. If a hold file exists at start, the run exits 3 without sending. If one appears mid-run, sending stops, the summary is written as an early stop (`earlyStop: true`, every verdict inconclusive), and the run exits 3.
+- Lasso comes from the pinned release archive. The runner edits one line of the unpacked copy's `runtime.exs` so it binds loopback, records that diff in `provenance.json`, and refuses to run if anything listens beyond loopback.
+
+Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
+
+`node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
 ## Output
 
 Before a run starts, the kit checks that every port the candidate will use is free, including ports meant to stay closed, and that the mock answering its control port is the one it just started. A busy port fails the run.

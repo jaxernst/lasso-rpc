@@ -5,11 +5,7 @@ import Config
 config :lasso, LassoWeb.Endpoint,
   http: [
     ip: {127, 0, 0, 1},
-    port: 4000,
-    protocol_options: [
-      max_connections: 1000,
-      idle_timeout: 60_000
-    ]
+    port: 4000
   ],
   check_origin: false,
   code_reloader: true,
