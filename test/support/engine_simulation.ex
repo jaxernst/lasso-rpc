@@ -1,7 +1,7 @@
 defmodule Lasso.Test.EngineSimulation do
   @moduledoc false
 
-  alias LassoCore.Engine
+  alias LassoCore.{Budget, Engine}
 
   def run(policy, deadline, fleet, options \\ []) do
     abort_at = Keyword.get(options, :abort_at)
@@ -10,7 +10,7 @@ defmodule Lasso.Test.EngineSimulation do
     sim = %{
       engine: Engine.new(policy, %{deadline_us: deadline}),
       fleet: fleet,
-      cursor: fleet,
+      cursor: head_order(fleet, Keyword.get(options, :request_height)),
       current: nil,
       passed_over: [],
       bypass_limits: false,
@@ -22,6 +22,7 @@ defmodule Lasso.Test.EngineSimulation do
       now: 0,
       timer: deadline,
       hedge_after: Keyword.get(options, :hedge_after),
+      first_share: Keyword.get(options, :first_share),
       in_flight: [],
       instances: %{},
       roles: %{},
@@ -42,6 +43,15 @@ defmodule Lasso.Test.EngineSimulation do
     sim = sim |> deliver(event) |> drain()
 
     %{sim | log: Enum.reverse(sim.log), sends: Enum.reverse(sim.sends)}
+  end
+
+  # Like the cursor, a candidate whose known head is below the request height goes after the
+  # rest, which keep their order.
+  defp head_order(fleet, nil), do: fleet
+
+  defp head_order(fleet, height) do
+    {below, rest} = Enum.split_with(fleet, &(is_integer(&1.head) and &1.head < height))
+    rest ++ below
   end
 
   defp drain(%{timer: nil, events: []} = sim), do: sim
@@ -371,8 +381,25 @@ defmodule Lasso.Test.EngineSimulation do
 
     sim = note(sim, {:sent, id, upstream.route})
     report_at = sim.now + upstream.delay
-    sent(sim, id, upstream, report_at)
+
+    case cut_at(sim) do
+      cut when is_integer(cut) and (upstream.result == :hang or report_at > cut) ->
+        enqueue(sim, cut, {:result, id, {:failure, upstream.route, :timeout, :fallback, %{}}})
+
+      _cut ->
+        sent(sim, id, upstream, report_at)
+    end
   end
+
+  # Like the request budget, the first send, when a candidate is left to fall back on, is cut at
+  # a share of the time left, and no shorter than the minimum attempt.
+  defp cut_at(%{first_share: share, sends: [_first], cursor: [_ | _]} = sim)
+       when is_integer(share) do
+    remaining = sim.deadline - sim.now
+    sim.now + min(remaining, max(Budget.minimum_attempt_ms(), div(remaining * share, 100)))
+  end
+
+  defp cut_at(_sim), do: nil
 
   defp sent(sim, _id, %{result: :hang}, _at), do: sim
 

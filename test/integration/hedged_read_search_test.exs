@@ -5,7 +5,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   fleets `Lasso.Test.HedgeFleet` draws for the Engine search, with each breaker cooldown.
 
   Each candidate becomes a mock provider that replies after the candidate's delay, with its head
-  planted in the block registry and moved when the block reaches it. A refusal becomes dispatch
+  planted in the block registry and given to its head probe, or with a head probe that fails
+  when its head is unknown. A block reaches a provider at one moment: the registry moves its
+  head, and from then on its probe and its calls see the block. A refusal becomes dispatch
   capacity denied until it clears, or throughout, and shared instances become separate ones.
   The read is a client `eth_getBalance` at block 100 with a 2 s timeout under the priority
   strategy, run twice, each on a fresh chain. The hedged read meets unmeasured routes and hedges
@@ -201,8 +203,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   # The provider each simulated walk served its answer from, or nil.
   defp simulate(fleet) do
-    serial = EngineSimulation.run(@serial, @deadline, fleet)
-    hedged = EngineSimulation.run(@spare, @deadline, fleet, hedge_after: @hedge_after)
+    serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
+    options = HedgeFleet.walk(hedge_after: @hedge_after)
+    hedged = EngineSimulation.run(@spare, @deadline, fleet, options)
     {answer(HedgeFleet.served(fleet, serial)), answer(HedgeFleet.served(fleet, hedged))}
   end
 
@@ -229,7 +232,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp read(seed, fleet, arm) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
     tag = "search-#{seed}-#{arm}-#{System.unique_integer([:positive])}"
-    started = :atomics.new(1, signed: true)
+    arrived = :atomics.new(length(fleet), [])
     observer = self()
 
     specs =
@@ -237,7 +240,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
         %{
           id: "#{tag}-#{upstream.route}",
           priority: 10 * (upstream.route + 1),
-          behavior: behaviour(upstream, {tag, upstream.route}, started, observer)
+          behavior: behaviour(upstream, {tag, upstream.route}, arrived, observer)
         }
       end
 
@@ -255,17 +258,17 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     end
 
     now = System.monotonic_time(:millisecond)
-    :atomics.put(started, 1, now)
 
     for {route, until} <- Enum.map(fleet, &{&1.route, denied_until(&1)}), until != nil do
       :persistent_term.put({DeniesUntil, "#{tag}-#{route}"}, {now + until, observer})
     end
 
     arrivals =
-      for {%{catchup: {at, head, _result}}, instance} <- Enum.zip(fleet, instances) do
+      for {%{catchup: {at, head, _result}} = upstream, instance} <- Enum.zip(fleet, instances) do
         spawn(fn ->
           Process.sleep(at)
           Registry.put_height(chain, instance, head, :http, %{})
+          :atomics.put(arrived, upstream.route + 1, 1)
         end)
       end
 
@@ -397,37 +400,43 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     end
   end
 
-  defp behaviour(upstream, call, started, observer) do
+  # A provider with no head gives no head evidence: its head probe fails.
+  defp behaviour(upstream, call, arrived, observer) do
     {:conditional,
      fn
-       "eth_blockNumber" = method, params, state ->
-         if upstream.head,
-           do: {:ok, "0x" <> Integer.to_string(head(upstream, elapsed(started)), 16)},
-           else: MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+       "eth_blockNumber", _params, _state ->
+         case head(upstream, arrived) do
+           nil -> {:error, %{code: -32_000, message: "internal error"}}
+           head -> {:ok, "0x" <> Integer.to_string(head, 16)}
+         end
 
        "eth_chainId" = method, params, state ->
          MockProviderBehavior.execute_behavior(:healthy, method, params, state)
 
        _method, _params, _state ->
-         call(upstream, call, started, observer)
+         call(upstream, call, arrived, observer)
      end}
   end
 
-  defp elapsed(started), do: System.monotonic_time(:millisecond) - :atomics.get(started, 1)
+  defp arrived?(arrived, %{route: route}), do: :atomics.get(arrived, route + 1) == 1
 
-  defp head(%{catchup: {at, head, _result}}, elapsed) when elapsed >= at, do: head
-  defp head(upstream, _elapsed), do: upstream.head
+  defp head(%{catchup: {_at, head, _result}} = upstream, arrived) do
+    if arrived?(arrived, upstream), do: head, else: upstream.head
+  end
+
+  defp head(upstream, _arrived), do: upstream.head
+
+  defp answer(%{catchup: {_at, _head, result}} = upstream, arrived) do
+    if arrived?(arrived, upstream), do: result, else: upstream.result
+  end
+
+  defp answer(upstream, _arrived), do: upstream.result
 
   # Like the simulated walk, a provider the block reaches answers a call that starts after it.
-  defp call(upstream, {tag, index}, started, observer) do
+  defp call(upstream, {tag, index}, arrived, observer) do
     send(observer, {:call_started, tag, index, System.monotonic_time(:millisecond)})
-    elapsed = elapsed(started)
 
-    {label, reply} =
-      case upstream do
-        %{catchup: {at, _head, result}} when elapsed >= at -> reply(result)
-        upstream -> reply(upstream.result)
-      end
+    {label, reply} = reply(answer(upstream, arrived))
 
     Process.sleep(if label == :hang, do: @hang, else: upstream.delay)
     send(observer, {:call_ended, tag, index, System.monotonic_time(:millisecond), label})

@@ -19,6 +19,12 @@ defmodule Lasso.Test.HedgeFleet do
 
   def height, do: @height
 
+  @doc """
+  The simulated walk's options for these fleets, as the runner walks them: a candidate whose
+  head is known below the block goes last, and the first send is cut at 60% of the time left.
+  """
+  def walk(options \\ []), do: options ++ [request_height: @height, first_share: 60]
+
   @doc "Draws a seed's fleet, when its hedge goes out, and whether it may spend the spare send."
   def draw(seed, cooldown) do
     :rand.seed(:exsss, {seed, 7, 11})

@@ -3,6 +3,8 @@ defmodule LassoCore.EngineHedgeSearchTest do
   A seeded random search of hedged reads against the same reads walked serially, through the
   Engine and the simulated walk, over the fleets `Lasso.Test.HedgeFleet` draws. It runs with
   the `:short` breaker cooldown, where open circuits clear during the read, and the default.
+  Both walks follow the runner's client read: candidates whose head is known below the block go
+  last, the first send is cut at 60% of the time left, and a missing block steers the walk.
 
   A case fails when the serial walk answers and the hedged walk does not. The one excuse needs
   three or more candidates and a change during the read on the serial walk's path: a refusal
@@ -61,12 +63,12 @@ defmodule LassoCore.EngineHedgeSearchTest do
       HedgeFleet.turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
     ]
 
-    serial = EngineSimulation.run(@serial, @deadline, fleet)
+    serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
     assert HedgeFleet.served(fleet, serial) == :error
     assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 2]
 
     for policy <- [@within_cap, @spare] do
-      hedged = EngineSimulation.run(policy, @deadline, fleet, hedge_after: 200)
+      hedged = EngineSimulation.run(policy, @deadline, fleet, HedgeFleet.walk(hedge_after: 200))
       assert HedgeFleet.served(fleet, hedged) == HedgeFleet.served(fleet, serial)
       assert Enum.map(hedged.sends, &elem(&1, 1)) == [0, 2]
     end
@@ -112,8 +114,10 @@ defmodule LassoCore.EngineHedgeSearchTest do
   end
 
   defp runs(fleet, policy, hedge_after) do
-    serial = EngineSimulation.run(@serial, @deadline, fleet)
-    {serial, EngineSimulation.run(policy, @deadline, fleet, hedge_after: hedge_after)}
+    serial = EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
+    options = HedgeFleet.walk(hedge_after: hedge_after)
+    hedged = EngineSimulation.run(policy, @deadline, fleet, options)
+    {serial, hedged}
   end
 
   # The first replay, as the candidate and the replay's name, of a change on the serial walk's
