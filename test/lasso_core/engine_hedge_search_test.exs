@@ -1,14 +1,8 @@
 defmodule LassoCore.EngineHedgeSearchTest do
   @moduledoc """
   A seeded random search of hedged reads against the same reads walked serially, through the
-  Engine and the simulated walk.
-
-  Each case draws a fleet of two to four candidates. Each answers, finds the block missing,
-  fails, hangs, reverts, returns a definitive error or gets the block during the read, after a
-  random delay, with its head known as reached, below the block or not at all. A candidate's
-  circuit may be open, a send-time refusal may clear during the read, or its quota may refuse
-  it, and two candidates may share an upstream instance. With a 1 s breaker cooldown an open
-  circuit clears during the read; with the default cooldown it stays open.
+  Engine and the simulated walk, over the fleets `Lasso.Test.HedgeFleet` draws. It runs with
+  the `:short` breaker cooldown, where open circuits clear during the read, and the default.
 
   A case fails when the serial walk answers and the hedged walk does not. The one excuse needs
   three or more candidates and a serial answer that depended on something changing during the
@@ -19,18 +13,13 @@ defmodule LassoCore.EngineHedgeSearchTest do
   """
   use ExUnit.Case, async: true
 
-  alias Lasso.Test.EngineSimulation
+  alias Lasso.Test.{EngineSimulation, HedgeFleet}
 
   @deadline 2_000
-  @height 100
   @max_sends 3
   @serial %{settle: :first_accepted, max_sends: @max_sends, hedge: :none}
   @within_cap Map.merge(@serial, %{hedge: :budgeted})
   @spare Map.merge(@within_cap, %{hedge_send: :spare})
-
-  @behaviours [answer: 2, missing: 2, fail: 2, hang: 2, terminal: 1, revert: 1, catchup: 1]
-  @gates [open: 10, circuit: 3, clears: 5, quota: 2]
-  @heads [@height, @height - 1, nil]
   @shown 5
   @tally %{cases: 0, losses: [], lost: 0, excused: 0, gained: 0}
 
@@ -63,49 +52,30 @@ defmodule LassoCore.EngineHedgeSearchTest do
   # the serial walk does.
   test "a hedged read gives the serial walk's outcome when a circuit opens before the hedge" do
     fleet = [
-      turn(0, {:failure, 0, :network_error, :fallback, %{}}, 400, :open),
-      turn(1, {:ok, 1}, 0, {:blocked_until, 500, {:route, :walk_on}}),
-      turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
+      HedgeFleet.turn(0, {:failure, 0, :network_error, :fallback, %{}}, 400, :open),
+      HedgeFleet.turn(1, {:ok, 1}, 0, {:blocked_until, 500, {:route, :walk_on}}),
+      HedgeFleet.turn(2, {:failure, 2, :network_error, :fallback, %{}}, 700, :open)
     ]
 
     serial = EngineSimulation.run(@serial, @deadline, fleet)
-    assert served(fleet, serial) == :error
+    assert HedgeFleet.served(fleet, serial) == :error
     assert Enum.map(serial.sends, &elem(&1, 1)) == [0, 2]
 
     for policy <- [@within_cap, @spare] do
       hedged = EngineSimulation.run(policy, @deadline, fleet, hedge_after: 200)
-      assert served(fleet, hedged) == served(fleet, serial)
+      assert HedgeFleet.served(fleet, hedged) == HedgeFleet.served(fleet, serial)
       assert Enum.map(hedged.sends, &elem(&1, 1)) == [0, 2]
     end
   end
 
-  defp turn(route, result, delay, gate) do
-    %{
-      route: route,
-      instance: route,
-      kind: elem(result, 0),
-      gate: gate,
-      result: result,
-      delay: delay,
-      head: nil,
-      steer: {"eth_call", @height}
-    }
-  end
-
   defp search(seed, cooldown) do
-    :rand.seed(:exsss, {seed, 7, 11})
-    fleet = fleet(cooldown)
-    hedge_after = 199 + :rand.uniform(201)
-
-    policy =
-      if Enum.any?(fleet, &(&1.kind in [:missing, :catchup])) or :rand.uniform(2) == 1,
-        do: @spare,
-        else: @within_cap
+    %{fleet: fleet, hedge_after: hedge_after, spare?: spare?} = HedgeFleet.draw(seed, cooldown)
+    policy = if spare?, do: @spare, else: @within_cap
 
     replay = &runs(&1, policy, hedge_after)
     {serial, hedged} = replay.(fleet)
 
-    case {served(fleet, serial), served(fleet, hedged)} do
+    case {HedgeFleet.served(fleet, serial), HedgeFleet.served(fleet, hedged)} do
       {{:answer, route}, :error} ->
         if excused?(fleet, hedged, route, replay),
           do: :excused,
@@ -149,34 +119,21 @@ defmodule LassoCore.EngineHedgeSearchTest do
       Enum.all?(changes, fn unchanged ->
         fleet = List.replace_at(fleet, route, unchanged)
         {serial, hedged} = replay.(fleet)
-        served(fleet, serial) == :error or served(fleet, hedged) != :error
+        HedgeFleet.served(fleet, serial) == :error or HedgeFleet.served(fleet, hedged) != :error
       end)
   end
 
-  # The candidate with each change the hedged walk saw before it happened held for the whole
-  # read: a refusal it met that later cleared, or a block it reported missing that later arrived.
+  # The answering candidate with each change the hedged walk met before it happened held off:
+  # a refusal it met that later cleared, or a block it reported missing that later arrived.
   defp seen_changes(%{route: route} = upstream, hedged) do
-    refused =
-      case upstream.gate do
-        {:blocked_until, at, reason} when at < @deadline ->
-          if Enum.any?(hedged.log, &match?({_at, {:refused, ^route}}, &1)),
-            do: [%{upstream | gate: {:blocked, reason}}],
-            else: []
-
-        _gate ->
-          []
-      end
+    refused? = Enum.any?(hedged.log, &match?({_at, {:refused, ^route}}, &1))
 
     missing? =
       Enum.any?(hedged.sends, fn {id, sent} -> sent == route and missing?(hedged, id) end)
 
-    case upstream do
-      %{catchup: {at, _head, _result}} when at < @deadline and missing? ->
-        [Map.delete(upstream, :catchup) | refused]
-
-      _upstream ->
-        refused
-    end
+    refusals = if refused?, do: HedgeFleet.held(upstream, :refusal, @deadline), else: []
+    arrivals = if missing?, do: HedgeFleet.held(upstream, :arrival, @deadline), else: []
+    refusals ++ arrivals
   end
 
   defp missing?(run, id) do
@@ -184,100 +141,6 @@ defmodule LassoCore.EngineHedgeSearchTest do
       {_at, {:event, {:result, ^id, {:failure, _, :block_not_available, _, _}}}} -> true
       _entry -> false
     end)
-  end
-
-  defp fleet(cooldown) do
-    size = 1 + :rand.uniform(3)
-    fleet = for route <- 0..(size - 1), do: candidate(route, cooldown)
-
-    if :rand.uniform(10) <= 3 do
-      [first, second] = Enum.take_random(0..(size - 1), 2)
-
-      fleet
-      |> List.update_at(first, &%{&1 | instance: :shared})
-      |> List.update_at(second, &%{&1 | instance: :shared})
-    else
-      fleet
-    end
-  end
-
-  defp candidate(route, cooldown) do
-    kind = pick(@behaviours)
-    delay = :rand.uniform(900)
-
-    {result, delay} =
-      case kind do
-        :answer -> {{:ok, route}, delay}
-        kind when kind in [:missing, :catchup] -> {missing(route), delay}
-        :fail -> {{:failure, route, :network_error, :fallback, %{}}, delay}
-        :revert -> {{:failure, route, :execution_revert, :terminal, %{}}, delay}
-        :terminal -> {{:failure, route, :invalid_params, :terminal, %{}}, delay}
-        :hang -> {:hang, 0}
-      end
-
-    upstream = %{
-      route: route,
-      instance: route,
-      kind: kind,
-      gate: :open,
-      result: result,
-      delay: delay,
-      head: Enum.random(@heads),
-      steer: {"eth_call", @height}
-    }
-
-    upstream =
-      if kind == :catchup,
-        do: Map.put(%{upstream | head: @height - 1}, :catchup, catchup(route)),
-        else: upstream
-
-    gate(upstream, pick(@gates), cooldown)
-  end
-
-  defp catchup(route), do: {:rand.uniform(1_200), @height, {:ok, route}}
-
-  defp gate(upstream, :open, _cooldown), do: upstream
-
-  defp gate(upstream, :circuit, :short),
-    do: %{upstream | gate: {:blocked_until, :rand.uniform(999), {:route, :walk_on}}}
-
-  defp gate(upstream, :circuit, :default), do: %{upstream | gate: {:blocked, {:route, :walk_on}}}
-
-  defp gate(upstream, :clears, _cooldown),
-    do: %{upstream | gate: {:blocked_until, :rand.uniform(1_500), {:route, :walk_on}}}
-
-  defp gate(upstream, :quota, _cooldown), do: Map.put(upstream, :refusal, {:budget, 1_000})
-
-  defp pick(weighted) do
-    roll = :rand.uniform(Enum.sum(Keyword.values(weighted)))
-
-    Enum.reduce_while(weighted, roll, fn {choice, weight}, left ->
-      if left <= weight, do: {:halt, choice}, else: {:cont, left - weight}
-    end)
-  end
-
-  defp missing(route), do: {:failure, route, :block_not_available, :fallback, %{}}
-
-  # A revert counts as an answer.
-  defp served(fleet, run) do
-    [finish] = for {_at, {:finish, finish}} <- run.log, do: finish
-
-    case finish do
-      %{reply: {:attempt, id}} ->
-        {:answer, route(run, id)}
-
-      %{reply: {:held, id, _}} ->
-        route = route(run, id)
-        if Enum.at(fleet, route).kind == :revert, do: {:answer, route}, else: :error
-
-      _error ->
-        :error
-    end
-  end
-
-  defp route(run, id) do
-    {^id, route} = List.keyfind(run.sends, id, 0)
-    route
   end
 
   defp env_integer(name, default) do
