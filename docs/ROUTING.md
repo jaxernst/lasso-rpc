@@ -197,10 +197,10 @@ resource class (state, proofs, traces, blocks, receipts or logs), so an
 same pruned state. Hints need a qualified request age plus fresh failure
 witnesses; head lag, empty results and zero values do not establish missing
 history. A recognized pruned-state refusal (such as geth's `missing trie node`)
-to a replay-safe state, proof or trace read of a block below the accepted head
+to a replay-safe state, proof, trace or log read of a block below the accepted head
 does not spend the read's dispatch budget, so the read can reach an archive
 behind several full nodes; the deadline and the admission cap still bound it.
-Block, receipt and log reads keep spending the budget. Span
+Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
 

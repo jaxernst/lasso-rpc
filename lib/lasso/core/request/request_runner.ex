@@ -451,7 +451,7 @@ defmodule Lasso.RPC.RequestRunner do
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
        ) do
-    if Classify.constraint_kind(details) == :archival and Shell.historical_state_read?(ctx),
+    if Classify.constraint_kind(details) == :archival and Shell.prunable_history_read?(ctx),
       do: excluded(state),
       else: {state, %{}}
   end

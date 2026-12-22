@@ -84,6 +84,107 @@ defmodule Lasso.LogsPrunedRefusalTest do
     attempts = response["lasso_meta"]["attempted_channels"]
     assert length(attempts) == 4, inspect(response["lasso_meta"])
     assert Jason.encode!(List.last(attempts)) =~ archive
+
+    candidates = response["lasso_meta"]["candidate_providers"]
+    assert Enum.any?(candidates, &String.starts_with?(&1, archive)),
+           inspect(response["lasso_meta"])
+  end
+
+  # None of these wordings matches the pruned or archival patterns: the first two
+  # are not capability refusals, and the third is one without history-loss wording.
+  @unrecognised [
+    {"an opaque server error", {200, %{code: -32_000, message: "upstream processing failed"}}},
+    {"an inexact block-window refusal",
+     {200,
+      %{
+        code: -32_002,
+        message: "keyless requests are served for the most recent 10000 blocks only"
+      }}},
+    {"an old-block refusal without pruned wording",
+     {200,
+      %{
+        code: -32_000,
+        message: "history lookups for old blocks are not supported on this endpoint"
+      }}}
+  ]
+
+  @counted [
+    {"a logs range limit", {200, %{code: -32_000, message: "block range too large"}}},
+    {"a rate limit", {200, %{code: -32_005, message: "rate limit exceeded"}}}
+    | @unrecognised
+  ]
+
+  for {label, reply} <- @counted do
+    test "#{label} spends a dispatch, so the read stops at three", %{chain: chain} do
+      reply = unquote(Macro.escape(reply))
+
+      refusers =
+        for priority <- 1..3 do
+          add_upstream(chain, "full-#{priority}", priority, reply)
+        end
+
+      archive = add_upstream(chain, "archive", 4, :serve)
+      await_reference_head(chain)
+
+      response = rpc(chain, "eth_getLogs", @old_logs)
+      assert %{"error" => _} = response, inspect(response)
+
+      for refusing <- refusers, do: assert_receive({:called, ^refusing})
+      refute_receive {:called, ^archive}, 200
+      assert length(response["lasso_meta"]["attempted_channels"]) == 3, inspect(response)
+    end
+  end
+
+  test "a timeout spends a dispatch, so the read stops at three", %{chain: chain} do
+    previous = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(previous, "eth_getLogs", 1_500))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
+
+    [{_label, filler} | _] = @unrecognised
+    slow = add_upstream(chain, "slow", 1, {:sleep, 5_000})
+
+    failing =
+      for priority <- 2..3 do
+        add_upstream(chain, "full-#{priority}", priority, filler)
+      end
+
+    archive = add_upstream(chain, "archive", 4, :serve)
+    await_reference_head(chain)
+
+    response = rpc(chain, "eth_getLogs", @old_logs)
+    assert %{"error" => _} = response, inspect(response)
+
+    for upstream <- [slow | failing], do: assert_receive({:called, ^upstream})
+    refute_receive {:called, ^archive}, 200
+    assert length(response["lasso_meta"]["attempted_channels"]) == 3, inspect(response)
+  end
+
+  test "a repeated old logs read reaches the archive again", %{chain: chain} do
+    refusers =
+      for priority <- 1..3 do
+        add_upstream(chain, "full-#{priority}", priority, @pruned)
+      end
+
+    archive = add_upstream(chain, "archive", 4, :serve)
+    await_reference_head(chain)
+
+    for round <- 1..2 do
+      response = rpc(chain, "eth_getLogs", @old_logs)
+      assert %{"result" => []} = response, inspect(response)
+      called = drain_calls()
+      attempts = length(response["lasso_meta"]["attempted_channels"])
+      IO.puts("read #{round}: #{attempts} attempts, upstreams called #{inspect(called)}")
+      assert archive in called
+      if round == 1, do: assert(Enum.all?(refusers, &(&1 in called)))
+    end
+  end
+
+  defp drain_calls do
+    receive do
+      {:called, name} -> [name | drain_calls()]
+    after
+      0 -> []
+    end
   end
 
   defp await_reference_head(chain) do

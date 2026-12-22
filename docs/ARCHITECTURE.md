@@ -553,8 +553,11 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
-to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`.
+the send cap by one, up to 16: an upstream history refusal on a read of prunable history (state,
+proofs, traces or logs below the accepted head), a quota answer to a registered transaction send, or
+a `-32601` answer to `eth_sendRawTransaction`. Logs are included because an old logs read behind
+three shallow upstreams used to fail at the send cap even when an archive upstream could answer.
+Block and receipt reads stay out until a case shows they need it.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
