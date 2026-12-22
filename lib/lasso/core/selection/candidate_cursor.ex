@@ -63,6 +63,7 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
                 diversity_ordered_tiers: MapSet.new(),
                 supported?: false,
                 keep_skipped: false,
+                kept_routes: [],
                 supported_deferred: @empty_queues,
                 unsupported_deferred: @empty_queues
               ] ++ @replay_fields
@@ -291,15 +292,20 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   @doc """
   Sets whether the next pops keep the candidates their gates skip in place, so a later pop
   checks them again. A pop beside an attempt in flight keeps them, since the serial walk would
-  reach them later.
+  reach them later, except on the routes given, whose turn has come: those it drops, as the
+  serial walk would. `false` drops every skipped candidate.
   """
-  @spec keep_skipped(t(), boolean()) :: t()
-  def keep_skipped(%__MODULE__{} = cursor, keep?), do: %{cursor | keep_skipped: keep?}
+  @spec keep_skipped(t(), false | [{String.t(), :http | :ws}]) :: t()
+  def keep_skipped(%__MODULE__{} = cursor, keep), do: %{cursor | keep_skipped: keep}
 
   @doc "Whether a cursor that found nothing still holds candidates it skipped and kept."
   @spec kept_skipped?(t()) :: boolean()
-  def kept_skipped?(%__MODULE__{keep_skipped: keep?, descriptors: kept} = cursor),
-    do: keep? and kept != [] and cursor.returned < cursor.limit
+  def kept_skipped?(%__MODULE__{keep_skipped: keep, descriptors: kept} = cursor),
+    do: is_list(keep) and kept != [] and cursor.returned < cursor.limit
+
+  @doc "The routes of every candidate this cursor skipped and kept."
+  @spec kept_routes(t()) :: [{String.t(), :http | :ws}]
+  def kept_routes(%__MODULE__{kept_routes: routes}), do: routes
 
   @doc "Retains bounded rejection and learning evidence on terminal cursors."
   @spec next_with_evidence(t()) :: {:ok, Channel.t(), t()} | {:done | :stale, t()}
@@ -454,7 +460,8 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp scan(%__MODULE__{effect_context: %{steer_preview: [channel | rest]} = context} = cursor),
     do: return(channel, %{cursor | effect_context: %{context | steer_preview: rest}})
 
-  defp scan(%__MODULE__{descriptors: [descriptor | rest], keep_skipped: keep?} = cursor) do
+  defp scan(%__MODULE__{descriptors: [descriptor | rest], keep_skipped: keep} = cursor) do
+    keep? = is_list(keep) and descriptor_route(descriptor) not in keep
     cursor = %{cursor | descriptors: rest}
 
     case materialize(cursor, descriptor) do
@@ -523,7 +530,16 @@ defmodule Lasso.RPC.Selection.CandidateCursor do
   defp scan(%__MODULE__{} = cursor),
     do: pop_deferred(cursor, :unsupported_deferred, @queue_keys)
 
-  defp keep(cursor, descriptor), do: %{cursor | descriptors: [descriptor | cursor.descriptors]}
+  defp keep(%{kept_routes: routes} = cursor, descriptor) do
+    route = descriptor_route(descriptor)
+    routes = if route in routes, do: routes, else: [route | routes]
+    %{cursor | descriptors: [descriptor | cursor.descriptors], kept_routes: routes}
+  end
+
+  defp descriptor_route(descriptor) do
+    {_provider_id, instance_id, transport} = descriptor_identity(descriptor)
+    {instance_id, transport}
+  end
 
   defp diversity_seen(:load_balanced, method, opts) do
     if is_nil(Keyword.get(opts, :preferred_head_height)) and

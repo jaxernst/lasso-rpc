@@ -1,0 +1,8 @@
+%% LassoCore.Budget returned admissions: each term after the first is {Function, Args, Result}.
+%% A candidate passed over without a send gives its admission back, so its later turn is the
+%% only one counted; a budget with no admission left is unchanged.
+{module,'Elixir.LassoCore.Budget'}.
+{return_candidate,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 3,dispatched_channels => [{<<"a">>,http}]}],
+ {ok,#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 2,dispatched_channels => [{<<"a">>,http}]}}}.
+{return_candidate,[#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 0,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []}],
+ {ok,#{deadline_us => 1000000,original_timeout_ms => 1000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 0,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []}}}.
