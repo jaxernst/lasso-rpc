@@ -1121,7 +1121,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp forged_rows do
     %{"header" => header, "receipts" => receipts} = invented(:absent_log)
 
-    for receipt <- receipts, log <- receipt["logs"], log["address"] == @absent,
+    for receipt <- receipts,
+        log <- receipt["logs"],
+        log["address"] == @absent,
         do: Map.put(log, "blockHash", header["hash"])
   end
 
