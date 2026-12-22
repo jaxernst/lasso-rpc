@@ -86,6 +86,7 @@ defmodule Lasso.LogsPrunedRefusalTest do
     assert Jason.encode!(List.last(attempts)) =~ archive
 
     candidates = response["lasso_meta"]["candidate_providers"]
+
     assert Enum.any?(candidates, &String.starts_with?(&1, archive)),
            inspect(response["lasso_meta"])
   end
