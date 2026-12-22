@@ -205,9 +205,12 @@ Never automatically fence based only on reachability.
 
 To add an instance, use `Operator.add_member(key, member)` for each relevant
 scope before sending it protected traffic. To remove one, quiesce/fence its boot,
-then use `Operator.remove_fenced_member(key, member)`. Keep environment rosters
-aligned with the durable roster before reenabling or creating scopes. Never
-route around an admission error through an unenrolled binary.
+then use `Operator.remove_fenced_member(key, member)`. A disabled scope adopts
+the configured roster the next time its runtime ensures it, keeping its floor and
+fencing history; `Operator.enable/1` does not re-roster, so edit the disabled
+scope's roster before calling it. Keep environment rosters aligned with the
+durable roster before creating scopes. Never route around an admission error
+through an unenrolled binary.
 
 ## Recovery and rollback checks
 

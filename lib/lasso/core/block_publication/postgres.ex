@@ -150,6 +150,8 @@ defmodule Lasso.BlockPublication.Postgres do
   defp ensure_scope(profile, chain_id, key, members, max_age_ms) do
     safely(fn ->
       repo().transaction(fn ->
+        repo().query!("SET LOCAL lock_timeout = '1000ms'")
+
         repo().insert!(
           %__MODULE__{
             profile: profile,
@@ -159,12 +161,24 @@ defmodule Lasso.BlockPublication.Postgres do
           on_conflict: :nothing
         )
 
-        row = repo().one!(query(key))
+        row = repo().one!(from(p in query(key), lock: "FOR UPDATE"))
 
-        if Enum.sort(Map.keys(row.state["members"])) != Enum.sort(members),
-          do: repo().rollback(:membership_mismatch)
+        cond do
+          Enum.sort(Map.keys(row.state["members"])) == Enum.sort(members) ->
+            row.state
 
-        row.state
+          row.state["phase"] == "disabled" ->
+            {:ok, state} = Publication.apply(row.state, {:set_members, members})
+
+            row
+            |> Ecto.Changeset.change(state: state, revision: state["revision"])
+            |> repo().update!()
+
+            state
+
+          true ->
+            repo().rollback(:membership_mismatch)
+        end
       end)
     end)
   end

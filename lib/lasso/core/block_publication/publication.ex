@@ -273,6 +273,19 @@ defmodule Lasso.BlockPublication.Publication do
     end
   end
 
+  # A disabled scope holds no grants, so it adopts the configured roster.
+  defp transition(%{"phase" => "disabled"} = s, {:set_members, members}) when members != [] do
+    {:ok,
+     %{
+       s
+       | "members" => Map.new(members, &{&1, nil}),
+         "active_members" => %{},
+         "ready" => %{},
+         "closed" => %{},
+         "candidate" => nil
+     }}
+  end
+
   defp transition(_, _), do: {:error, :stale_command}
 
   defp complete_disable(%{"phase" => "disabling"} = state) do

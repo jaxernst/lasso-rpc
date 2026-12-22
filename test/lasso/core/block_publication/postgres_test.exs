@@ -26,6 +26,26 @@ defmodule Lasso.BlockPublication.PostgresTest do
     assert {:error, :membership_mismatch} = Postgres.ensure(key, ["a"], 60_000)
   end
 
+  test "a disabled scope adopts the configured roster and keeps its floor and fences" do
+    key = {"replaced-members", 1}
+    assert {:ok, _} = Postgres.ensure(key, ["a", "b"], 60_000)
+    assert {:ok, _} = Postgres.command(key, {:join, "a", "boot-a", 101})
+    assert {:ok, _} = Postgres.command(key, {:fence, "a", "boot-a", "Test boot stopped"})
+    assert {:error, :membership_mismatch} = Postgres.ensure(key, ["c", "d"], 60_000)
+
+    assert {:ok, disabled} = Postgres.command(key, :disable)
+    assert disabled["phase"] == "disabled"
+    assert {:ok, rostered} = Postgres.ensure(key, ["c", "d"], 60_000)
+    assert Enum.sort(Map.keys(rostered["members"])) == ["c", "d"]
+    assert rostered["phase"] == "disabled"
+    assert rostered["minimum_height"] == 101
+    assert rostered["fenced_boots"]["boot-a"] == "a"
+    assert Postgres.get(key) == rostered
+    assert {:ok, ^rostered} = Postgres.ensure(key, ["d", "c"], 60_000)
+    assert {:ok, enabled} = Postgres.command(key, :enable)
+    assert enabled["phase"] == "joining"
+  end
+
   test "disabled history is retained and does not appear in every active poll" do
     state = %{
       Publication.new(["a"], 60_000)
