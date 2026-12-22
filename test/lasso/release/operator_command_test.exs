@@ -15,7 +15,7 @@ defmodule Lasso.Release.OperatorCommandTest do
 
     File.chmod!(lasso, 0o755)
     File.chmod!(runtime, 0o755)
-    %{lasso: lasso, stderr: Path.join(tmp_dir, "stderr")}
+    %{lasso: lasso, runtime: runtime, stderr: Path.join(tmp_dir, "stderr")}
   end
 
   test "prefixes a cookie that erl would parse as a flag for every command", ctx do
@@ -44,8 +44,54 @@ defmodule Lasso.Release.OperatorCommandTest do
     assert {"start unset", ""} = run(ctx, ["start"], nil)
   end
 
+  @help_aliases ["--help", "-h", "help"]
+
+  test "help lists Lasso's commands before the release's and succeeds", ctx do
+    File.write!(ctx.runtime, ~S"""
+    #!/bin/sh
+    if [ "$#" -ne 0 ]; then
+      echo "ERROR: Unknown command $1" >&2
+      exit 1
+    fi
+    echo "Usage: $(basename "$0") COMMAND [ARGS]
+
+        remote         Connects to the running system via a remote shell" >&2
+    """)
+
+    for flag <- @help_aliases do
+      {stdout, ""} = run(ctx, [flag], nil)
+      [lasso, release] = String.split(stdout, "Release commands:")
+      for command <- ~w(start check-config reload version), do: assert(lasso =~ command)
+      assert release =~ "Usage: lasso COMMAND [ARGS]"
+      assert release =~ "remote"
+      refute stdout =~ "lasso-runtime"
+      refute stdout =~ "Unknown command"
+    end
+  end
+
+  test "help reports a failing release script unchanged with its status", ctx do
+    File.write!(ctx.runtime, ~S"""
+    #!/bin/sh
+    echo "Usage: $(basename "$0") COMMAND [ARGS]" >&2
+    echo "$(basename "$0"): could not locate the runtime" >&2
+    exit 7
+    """)
+
+    for flag <- @help_aliases do
+      assert {"", stderr, 7} = run_status(ctx, [flag], nil)
+
+      assert stderr ==
+               "Usage: lasso-runtime COMMAND [ARGS]\nlasso-runtime: could not locate the runtime\n"
+    end
+  end
+
   defp run(ctx, command, cookie) do
-    {stdout, 0} =
+    {stdout, stderr, 0} = run_status(ctx, command, cookie)
+    {stdout, stderr}
+  end
+
+  defp run_status(ctx, command, cookie) do
+    {stdout, status} =
       System.cmd(
         "sh",
         [
@@ -58,6 +104,6 @@ defmodule Lasso.Release.OperatorCommandTest do
         env: [{"RELEASE_COOKIE", cookie}]
       )
 
-    {stdout, File.read!(ctx.stderr)}
+    {stdout, File.read!(ctx.stderr), status}
   end
 end
