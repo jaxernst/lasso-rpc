@@ -639,13 +639,15 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp confirm(verdict, _plan, _rows, _head, _channel, _until_us), do: verdict
 
-  # Rows in a block proven only by its bloom need its receipts. The block is fetched again with a
-  # filter that admits every log, within the same wait, and keeps its bloom when they do not
-  # arrive in time.
+  # Rows in a block proven only by its bloom need its receipts, which an empty bloom excludes even
+  # for a filter that admits every log, so they are asked for by name. The block is fetched again
+  # within the same wait and keeps its bloom when they do not arrive in time.
   defp prove_rows({:unverified, :bloom_only}, plan, rows, head, until_us) do
     proving = for {_selector, {:ruled_out, _header}} = entry <- plan.results, into: %{}, do: entry
     plan = %{plan | results: Map.drop(plan.results, Map.keys(proving)), proving: proving}
-    plan = proving |> Map.keys() |> Enum.reduce(plan, &fetch(&2, &1, :all)) |> await(until_us)
+    plan = proving |> Map.keys() |> Enum.reduce(plan, &fetch(&2, &1, :all))
+    request_receipts(plan)
+    plan = await(plan, until_us)
 
     results =
       Map.merge(proving, plan.results, fn _selector, bloom, found ->
