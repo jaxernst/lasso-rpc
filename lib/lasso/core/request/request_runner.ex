@@ -277,7 +277,7 @@ defmodule Lasso.RPC.RequestRunner do
   # hedge is ready to go back.
   defp no_candidate(%{walk: walk} = state, id, role, binding, kept?) do
     case returning(state) do
-      {:ready, channel, set_aside} ->
+      {:ready, channel, set_aside} when not kept? ->
         walk = %{walk | source: {channel, walk.source}}
         return = {channel.instance_id, channel.transport}
         state = %{state | walk: walk, set_aside: set_aside, return: return}
@@ -422,7 +422,7 @@ defmodule Lasso.RPC.RequestRunner do
       deadline = Budget.attempt_deadline_us(budget, now, timeout)
       activate(state, id, role, binding, {deadline, hedge_at}, lease)
     else
-      {:deny, _retry, _reason} when beside? ->
+      {:deny, _retry, _reason} when beside? and role == :never ->
         keep(%{state | walk: Shell.effect(:abandon_receipt, walk)}, walk.channel, id, binding)
 
       {:error, :chain_identity_rejected = reason} ->
