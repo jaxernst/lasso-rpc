@@ -28,6 +28,7 @@ defmodule Lasso.Test.EngineSimulation do
       set_aside: [],
       returned: [],
       return: nil,
+      kept: [],
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -94,7 +95,15 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim) do
     sim = %{sim | roles: Map.put(sim.roles, id, role)}
-    dispatch(move(sim, binding), id, role, binding, deadline)
+    dispatch(unkeep(move(sim, binding)), id, role, binding, deadline)
+  end
+
+  # Like the runner, a candidate kept beside an attempt goes back to the front of the walk once
+  # every attempt then in flight has ended.
+  defp unkeep(%{kept: kept, in_flight: in_flight} = sim) do
+    flying = Enum.map(in_flight, &elem(&1, 0))
+    {back, kept} = Enum.split_with(kept, fn {_upstream, raced} -> raced -- flying == raced end)
+    %{sim | cursor: Enum.map(back, &elem(&1, 0)) ++ sim.cursor, kept: kept}
   end
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
@@ -129,10 +138,16 @@ defmodule Lasso.Test.EngineSimulation do
   defp move(sim, _binding), do: sim
 
   defp dispatch(%{cursor: []} = sim, id, role, binding, deadline) do
+    kept? = sim.kept != [] and (role == :hedge or sim.in_flight != [])
+
     case returning(sim) do
       {:ready, upstream, set_aside} ->
         sim = %{sim | cursor: [upstream], set_aside: set_aside, return: upstream.route}
         dispatch(sim, id, role, binding, deadline)
+
+      _not_ready when kept? ->
+        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
 
       :waiting ->
         refusal = {:predispatch, binding, {:route, :hedge_returning}, nil}
@@ -145,9 +160,9 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, and any send beside an attempt in flight waits rather than take one its breaker
-  # or quota refuses, leaving it next in the cursor.
-  defp dispatch(%{cursor: [upstream | _]} = sim, id, role, binding, deadline) do
+  # racing on, and any send beside an attempt in flight passes over and keeps a candidate its
+  # breaker or quota refuses. A returned hedge goes back among the set-aside candidates.
+  defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
     beside? = role == :hedge or sim.in_flight != []
 
     cond do
@@ -156,8 +171,14 @@ defmodule Lasso.Test.EngineSimulation do
         enqueue(sim, sim.now, {:result, id, refusal})
 
       beside? and sim.now < deadline and refused?(sim, upstream) ->
-        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
+        entry = {upstream, Enum.map(sim.in_flight, &elem(&1, 0))}
+
+        sim =
+          if sim.return == upstream.route,
+            do: %{sim | cursor: rest, set_aside: sim.set_aside ++ [entry]},
+            else: %{sim | cursor: rest, kept: sim.kept ++ [entry]}
+
+        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
 
       true ->
         take(sim, id, binding, deadline)

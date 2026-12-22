@@ -562,24 +562,28 @@ delivers `:timeout` there and the Engine dispatches a `:hedge` to the next candi
 two attempts race. A hedge goes to another upstream instance than the attempt in flight,
 whatever the transport: when the next candidate is on that instance, the hedge is refused as
 `{:route, :instance_racing}`, the candidate stays next in the walk, and the request waits for
-the attempt in flight. A hedge therefore never passes over a candidate, so it never spends a
-send the serial walk would give a candidate it skipped. A retry walks the candidates the serial
-walk would, so it may reach the other transport of an instance an attempt is still racing on.
+the attempt in flight. The instance in flight is the one candidate a hedge waits on rather than
+pass. A retry walks the candidates the serial walk would, so it may reach the other transport
+of an instance an attempt is still racing on.
 `/priority` ranks an upstream's HTTP and WebSocket routes next to each other, and the default
 `balanced_fast` order can, since only `load_balanced` puts distinct instances first; when the
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
-ends. A hedge, or any send beside an attempt in flight, that the candidate's breaker or upstream
-request budget refuses also waits and leaves the candidate next, since the refusal may clear
-before the serial walk's send reaches it; a send with nothing else in flight walks past the
-refusal as the serial walk does. So no hedge goes past a refused candidate. The cursor checks
-each candidate's circuit as it pops it. A send with nothing else in flight drops one whose
-circuit is open, as the serial walk does. A send beside an attempt in flight
-(`RequestPipeline.beside/2`) passes over it but keeps it in the cursor, so with the first
-provider hanging and the second's circuit open, the hedge goes to the third, and the walk's
-next pop checks the second again. When the cursor holds only such kept candidates, the send
-waits for the attempt in flight, since a circuit that goes half-open before then admits the
-serial walk's send. At send time a breaker refuses only while its one probe is taken or its
-owner is unavailable, and for those the read waits too.
+ends. While another attempt is in flight, only a candidate's own answer or failure to a request
+it was sent takes it out of the walk. A send beside an attempt in flight that stops before it
+leaves, because the cursor finds the candidate's circuit open or because its breaker, its
+upstream request budget, the host's dispatch capacity, a stale breaker receipt or an unsent
+attempt refuses it, passes the candidate over and keeps it. The send walks on to the next
+candidate, so with the first provider hanging and the second's circuit open or budget empty,
+the hedge goes to the third. A kept candidate goes back to the front of the walk once every
+attempt in flight when it was kept has ended, where the serial walk would reach it, and is
+checked again there. The cursor keeps a skipped candidate in place
+(`RequestPipeline.beside/2`); the runner keeps one refused after the pop. When only kept
+candidates remain, the send waits for the attempt in flight as `{:route, :refused_beside}`,
+unless a hedge set aside to go back is ready, which goes first. A send with nothing else in
+flight drops a refused candidate, as the serial walk does. A chain-identity rejection and a
+duplicate dispatch drop the candidate in either case: one is sticky, and the other means the
+request already reached that channel. So a hedge can pass over a candidate, but it takes no
+candidate out of the walk that the serial walk would still try.
 Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
@@ -631,8 +635,9 @@ later, would find the block there. So a hedge that reports the block missing goe
 walk once: the runner sets its candidate aside with the attempts it raced, and when the rest of
 the walk is spent, those attempts have ended and none is in flight on its instance, sends it
 again within the cap. Until then a walk with nothing else to send is refused as
-`{:route, :hedge_returning}` and waits rather than end. Only the runner holds this; the Engine
-sees an ordinary dispatch. The send reservation refuses a second send to a channel as a
+`{:route, :hedge_returning}` and waits rather than end. A send-time refusal of that repeat send
+beside an attempt in flight puts the candidate back among the set-aside ones. Only the runner
+holds this; the Engine sees an ordinary dispatch. The send reservation refuses a second send to a channel as a
 duplicate dispatch, except this one: `LassoCore.Budget.reserve_return/5` admits one repeat send
 per request, to a channel a replay-safe read sent to once, counted against the same cap. The candidate goes back
 at the end rather than in its serial place because a repeat send there takes the cap from a
