@@ -11,6 +11,7 @@ import { Recorder } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { actionOutcome, validateSummary } from "./score.mjs";
 import { exposureReport, splitsOf } from "./injected-report.mjs";
+import { untilDailyGuard } from "./daily-guard.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-faults-"));
@@ -409,6 +410,17 @@ test("a fault answered within the same millisecond still counts as exposure, and
   assert.deepEqual([res.exposedReads, res.silentError, res.recovered, res.recoveredLate, res.unexercisedReads], [3, 1, 1, 1, 0]);
   assert.equal(actionOutcome(["correct"], reads[1].doneAt - reads[1].scheduledMs, deadline), "useful");
   assert.equal(actionOutcome(["correct"], reads[2].doneAt - reads[2].scheduledMs, deadline), "late");
+});
+
+test("the daily run and its 30-minute guard on each side are off limits, every day", () => {
+  const at = (iso) => Date.parse(`2026-12-21T${iso}Z`);
+  assert.equal(untilDailyGuard(at("01:49:59")), 1000);
+  assert.equal(untilDailyGuard(at("01:50:00")), 0);
+  assert.equal(untilDailyGuard(at("02:23:00")), 0);
+  assert.equal(untilDailyGuard(at("02:55:59.999")), 0);
+  assert.equal(untilDailyGuard(at("02:56:00")), (23 * 60 - 6) * 60_000);
+  assert.equal(untilDailyGuard(at("00:00:00")), 110 * 60_000);
+  assert.equal(untilDailyGuard(at("23:59:00")), 111 * 60_000);
 });
 
 const SUMMARY = () => ({
