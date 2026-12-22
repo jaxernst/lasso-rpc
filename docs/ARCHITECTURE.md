@@ -947,6 +947,8 @@ each node, and one breaker serves every profile that shares the upstream. When
 every candidate's circuit is open, the request is refused with the shortest
 remaining cooldown; the next request after it expires makes the half-open attempt,
 so Lasso serves again about one cooldown after the first provider recovers.
+An open that interrupts a half-open attempt, such as a probe timeout, drops that
+attempt's report as stale, and its lease gives way to the next half-open attempt.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
 One successful HTTP attempt closes a connection-class circuit. While such a

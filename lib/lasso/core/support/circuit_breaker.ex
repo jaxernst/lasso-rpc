@@ -1014,7 +1014,8 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       claimed?: false
     }
 
-    if :ets.insert_new(Storage.lease_table(), {breaker_id, lease}) do
+    if :ets.insert_new(Storage.lease_table(), {breaker_id, lease}) or
+         replace_stale_lease(state, breaker_id, lease) do
       owner_monitor = Process.monitor(owner_pid)
 
       attempt = %{
@@ -1046,6 +1047,25 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       {:ok, receipt, new_state}
     else
       :busy
+    end
+  end
+
+  # A lease from an earlier transition or process belongs to an attempt whose report the
+  # breaker drops as stale, so it gives way to the current half-open attempt instead of holding
+  # the circuit busy until that attempt's deadline.
+  defp replace_stale_lease(state, breaker_id, lease) do
+    current = {state.transition_generation, state.process_epoch}
+
+    case :ets.lookup(Storage.lease_table(), breaker_id) do
+      [{^breaker_id, %{generation: generation, epoch: epoch} = held}]
+      when {generation, epoch} != current ->
+        :ets.select_replace(
+          Storage.lease_table(),
+          [{{breaker_id, held}, [], [{:const, {breaker_id, lease}}]}]
+        ) == 1
+
+      _current ->
+        false
     end
   end
 

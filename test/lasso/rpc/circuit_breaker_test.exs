@@ -340,6 +340,53 @@ defmodule Lasso.RPC.CircuitBreakerTest do
       assert {:ok, :half_open} = CircuitBreaker.record_failure_sync(id, timeout_error)
     end
 
+    test "a bounded timeout report leaves half-open alone; a bounded network error reopens" do
+      alias Lasso.JSONRPC.Error, as: JError
+
+      id = {"cb_shared_bounded_timeout", :ws}
+
+      {:ok, _pid} =
+        CircuitBreaker.start_link(
+          {id,
+           %{
+             shared_mode: true,
+             failure_threshold: 1,
+             recovery_timeout: 60,
+             success_threshold: 2,
+             category_thresholds: %{server_error: 1, network_error: 1}
+           }}
+        )
+
+      server_error =
+        JError.new(-32_000, "Upstream server error", category: :server_error, retriable?: true)
+
+      timeout_error =
+        JError.new(-32_007, "Connect timeout",
+          category: :timeout,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      network_error =
+        JError.new(-32_000, "Connection refused",
+          category: :network_error,
+          retriable?: true,
+          breaker_penalty?: true
+        )
+
+      assert {:executed, {:error, _}} = CircuitBreaker.call(id, fn -> {:error, server_error} end)
+      Process.sleep(100)
+      assert CircuitBreaker.get_state(id).state == :half_open
+
+      assert :ok = CircuitBreaker.report_external_bounded(id, {:error, timeout_error})
+      Process.sleep(50)
+      assert CircuitBreaker.get_state(id).state == :half_open
+
+      assert :ok = CircuitBreaker.report_external_bounded(id, {:error, network_error})
+      Process.sleep(50)
+      assert CircuitBreaker.get_state(id).state == :open
+    end
+
     test "shared mode penalizes server errors" do
       alias Lasso.JSONRPC.Error, as: JError
 
