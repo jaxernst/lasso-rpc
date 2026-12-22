@@ -614,6 +614,29 @@ Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]
 to observe these outcomes and `:foreign` rejections. This check covers addresses in
 `eth_getLogs` replies only. It does not check subscription notifications.
 
+### Log proofs
+
+`LassoCore.LogProof` decides whether an `eth_getLogs` answer omits, adds, reorders or
+alters logs, given block headers and receipts. No request path calls it yet. A header is
+bound when its fields hash to its own `hash`, and its receipts when they rebuild its
+`receiptsRoot`. The bound block keeps its hash, number and ordered logs, with transaction
+and log indexes derived from receipt order. Unknown header fields, unknown receipt types,
+pre-Byzantium receipts, malformed hex and a wrong root leave the block unverified with a
+named reason.
+
+Keccak is a native function outside the core's allowed list, so the core returns the
+header's RLP encoding and the receipts trie as a plan of nodes with holes for child
+hashes. `Lasso.RPC.LogProof` hashes them and hands the results back for the decision.
+
+`compare/3` reads the filter with Geth's semantics and needs one bound block for each
+selected height. It returns `:matched`, `:contradicted` with `:missing`, `:altered`,
+`:extra` or `:order`, `:different_block` when a row names another hash at a covered
+height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
+empty list of topic alternatives and missing proofs are unverified. Transaction hashes
+are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
+never convicts. A bound header is not shown to be canonical. A header's bloom can rule a
+filter out for its block without receipts; a positive bloom proves nothing.
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)
