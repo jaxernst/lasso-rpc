@@ -33,7 +33,7 @@ defmodule LassoCore.EngineHedgeSearchTest do
   @behaviours [answer: 2, missing: 2, fail: 2, hang: 2, terminal: 1, revert: 1, catchup: 1]
   @gates [open: 10, circuit: 3, clears: 5, quota: 2]
   @heads [@height, @height - 1, nil]
-  @shown 12
+  @shown 100
   @tally %{losses: [], lost: 0, timing: 0, arrival: 0, gained: 0}
 
   for cooldown <- [:short, :default] do
