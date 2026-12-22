@@ -81,7 +81,7 @@ defmodule Lasso.RPC.ExecutionFact.WireTest do
          error_category: &1
        )},
       {["reason"],
-       ~w(invalid_json invalid_envelope unsupported_version id_mismatch unexpected_notification unexpected_batch),
+       ~w(invalid_json invalid_envelope unsupported_version id_mismatch unexpected_notification unexpected_batch log_address_mismatch),
        &AttemptTerminal.InvalidResponse.new(a(), &1, 14)},
       {["reason"], ~w(connection closed timeout protocol tls dns local_capacity unknown),
        &AttemptTerminal.TransportFailure.new(a(), &1, :dispatched)},

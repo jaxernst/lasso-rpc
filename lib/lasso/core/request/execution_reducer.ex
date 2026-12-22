@@ -242,7 +242,8 @@ defmodule Lasso.RPC.ExecutionReducer do
               :unsupported_version,
               :id_mismatch,
               :unexpected_notification,
-              :unexpected_batch
+              :unexpected_batch,
+              :log_address_mismatch
             ],
        do: event
 

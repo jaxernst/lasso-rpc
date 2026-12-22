@@ -10,13 +10,14 @@ defmodule Lasso.RPC.PreparedRequest do
   alias Lasso.Core.Transport.UpstreamResponse
 
   @enforce_keys [:transport_id, :client_id, :method, :encoded]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [log_filter: :any]
 
   @type t :: %__MODULE__{
           transport_id: String.t(),
           client_id: term(),
           method: String.t(),
-          encoded: binary()
+          encoded: binary(),
+          log_filter: LassoCore.LogAddress.filter()
         }
 
   @spec new(map(), String.t()) :: {:ok, t()} | {:error, term()}
@@ -43,7 +44,8 @@ defmodule Lasso.RPC.PreparedRequest do
                transport_id: transport_id,
                client_id: client_id,
                method: method,
-               encoded: encoded
+               encoded: encoded,
+               log_filter: log_filter(method, Map.get(rpc_request, "params"))
              }}
 
           {:error, reason} ->
@@ -51,6 +53,23 @@ defmodule Lasso.RPC.PreparedRequest do
         end
     end
   end
+
+  # Clients differ on whether they match JSON field names case-insensitively.
+  # A provider following a different spelling cannot be blamed for a mismatch.
+  @doc false
+  def log_filter("eth_getLogs" = method, [criteria | _] = params) when is_map(criteria) do
+    if Enum.any?(Map.keys(criteria), &address_alias?/1) do
+      :unchecked
+    else
+      LassoCore.LogAddress.filter(method, params)
+    end
+  end
+
+  def log_filter("eth_getLogs", _params), do: :unchecked
+  def log_filter(_method, _params), do: :any
+
+  defp address_alias?(key) when is_atom(key), do: address_alias?(Atom.to_string(key))
+  defp address_alias?(key), do: LassoCore.LogAddress.address_alias?(key)
 
   @doc false
   @spec to_legacy_map(t()) :: {:ok, map()} | {:error, term()}

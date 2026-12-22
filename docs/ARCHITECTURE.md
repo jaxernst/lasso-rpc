@@ -589,6 +589,31 @@ submitted hash turns the send into a success with that hash. When no lookup find
 that could not answer leaves a send that may have broadcast indeterminate; otherwise the error
 stands.
 
+### Log address check
+
+For an `eth_getLogs` request with an address filter, each attempt compares the logs
+against the addresses it sent. The envelope decoder collects distinct addresses as 20
+bytes, so different hex spellings count once. HTTP keeps at most the number of addresses
+in the filter plus one. Any additional distinct address already proves a mismatch.
+An upstream WebSocket decodes a frame before identifying the request, so it keeps at
+most 1,025 distinct addresses. Beyond that limit it reports an unfinished check unless
+a retained address already proves a mismatch.
+
+One foreign address disqualifies the whole reply. The attempt releases its capacity,
+reports `log_address_mismatch` as an invalid upstream response and counts as a reliability
+failure. Failover stays within the request's existing candidates, pins and send budget.
+If every attempt returns foreign logs, the client receives an error. Lasso never trims
+the result or substitutes an empty array.
+
+A missing, null or empty address filter is unrestricted. Clients can interpret different
+spellings of the `address` key differently. Ambiguous request keys disable rejection.
+On replies, every such key counts because a caller could read any of them. A foreign
+value still rejects the reply. Without a confirmed mismatch, ambiguous keys, unreadable
+addresses and non-array results leave the answer intact with an `:unverified` event.
+Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]`
+to observe these outcomes and `:foreign` rejections. This check covers addresses in
+`eth_getLogs` replies only. It does not check subscription notifications.
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)

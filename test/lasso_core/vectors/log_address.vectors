@@ -1,0 +1,37 @@
+%% LassoCore.LogAddress: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Filters read from sent params, and the verdict on an
+%% answer's distinct log addresses, keyed by their decoded bytes, and whether every log was readable.
+{module,'Elixir.LassoCore.LogAddress'}.
+{'address_alias?',[<<"Address">>],{ok,true}}.
+{'address_alias?',[<<"addre",197,191,197,191>>],{ok,true}}.
+{'address_alias?',[<<"address">>],{ok,false}}.
+{'address_alias?',[<<"address1">>],{ok,false}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>}]],{ok,{only,#{<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>> => true}}}}.
+{filter,[<<"eth_getLogs">>,[#{address => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>}]],{ok,{only,#{<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>> => true}}}}.
+{filter,[<<"eth_getLogs">>,[#{address => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>, <<"address">> => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>}]],{ok,{only,#{<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>> => true}}}}.
+{filter,[<<"eth_getLogs">>,[#{address => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>, <<"address">> => <<"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">>}]],{ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{address => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>, <<"address">> => nil}]],{ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => [<<"0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,
+                                                  <<"0X00000000000000000000000000000000000000cc">>,
+                                                  <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>]}]],
+        {ok,{only,#{<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>> => true, <<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,204>> => true}}}}.
+{filter,[<<"eth_getLogs">>,[#{}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => nil}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => []}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => <<"0xaaaa">>}]],{ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => [<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,
+                                                  <<"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz">>]}]],
+        {ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => 7}]],{ok,unchecked}}.
+{filter,[<<"eth_getBalance">>,[<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,<<"latest">>]],{ok,any}}.
+{bytes,[<<"0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa">>],{ok,<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>}}.
+{bytes,[<<"0xaaaa">>],{ok,error}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{},true}],{ok,clean}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{<<1:160>> => <<1:160>>},true}],{ok,clean}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{<<1:160>> => <<1:160>>},false}],{ok,unverified}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{<<2:160>> => <<2:160>>},true}],{ok,foreign}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{<<2:160>> => <<2:160>>},false}],{ok,foreign}}.
+{verdict,[{only,#{<<1:160>> => true}},unreadable],{ok,unverified}}.
+{verdict,[any,unreadable],{ok,clean}}.
+{verdict,[unchecked,{#{},true}],{ok,unverified}}.
