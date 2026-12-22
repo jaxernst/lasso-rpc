@@ -367,11 +367,14 @@ defmodule Lasso.RPC.LogEvidence do
         record_pace(fetch, started_us, result)
 
         case read_done(%{fetch | reads: reads}, kind, result) do
-          {:continue, fetch} -> collect(fetch)
+          {:continue, fetch} ->
+            collect(fetch)
+
           {:done, %{spare: [route]} = fetch, {:unverified, _reason}} ->
             collect(use_route(%{fetch | spare: []}, route))
 
-          {:done, fetch, evidence} -> finish(fetch, evidence)
+          {:done, fetch, evidence} ->
+            finish(fetch, evidence)
         end
 
       {:join, subscriber} ->

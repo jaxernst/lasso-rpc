@@ -53,11 +53,17 @@ defmodule LassoCore.LogEvidence do
   @spec coverage(term()) :: {:covered, [selector()], map()} | {:uncovered, atom()}
   def coverage([criteria]) when is_map(criteria) do
     case LogProof.span(criteria) do
-      {:ok, {:hash, hash}} -> {:covered, [{:hash, hash}], criteria}
+      {:ok, {:hash, hash}} ->
+        {:covered, [{:hash, hash}], criteria}
+
       {:ok, {:range, from, to}} when to - from < @max_span ->
         {:covered, numbers(from, to, []), criteria}
-      {:ok, {:range, _from, _to}} -> {:uncovered, :span_too_wide}
-      {:unverified, reason} -> {:uncovered, reason}
+
+      {:ok, {:range, _from, _to}} ->
+        {:uncovered, :span_too_wide}
+
+      {:unverified, reason} ->
+        {:uncovered, reason}
     end
   end
 
