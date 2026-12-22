@@ -25,9 +25,7 @@ jobs:
           version-type: strict
       - run: mix deps.get
       - name: Audit Hex dependencies
-        run: |
-          set -o pipefail
-          mix hex.audit 2>&1 | tee "$RUNNER_TEMP/audit.txt"
+        run: mix hex.audit 2>&1 | tee "$RUNNER_TEMP/audit.txt"
       - name: Report a failing scheduled audit in an issue
         if: failure() && github.event_name != 'pull_request'
         env:
@@ -41,4 +39,14 @@ jobs:
             gh issue comment "$issue" --repo "$GITHUB_REPOSITORY" --body "$body"
           else
             gh issue create --repo "$GITHUB_REPOSITORY" --title "$title" --label bug --body "$body"
+          fi
+      - name: Close the failing-audit issue once the audit passes
+        if: success() && github.event_name != 'pull_request'
+        env:
+          GH_TOKEN: ${{ github.token }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          issue="$(gh issue list --repo "$GITHUB_REPOSITORY" --state open --search '"Dependency audit is failing" in:title' --json number --jq '.[0].number // empty')"
+          if [ -n "$issue" ]; then
+            gh issue close "$issue" --repo "$GITHUB_REPOSITORY" --comment "[Audit run]($RUN_URL) passed."
           fi

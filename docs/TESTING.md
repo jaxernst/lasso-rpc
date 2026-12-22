@@ -112,7 +112,7 @@ CI separately runs compilation with warnings as errors, formatting, Credo,
 Dialyzer, container publication guard tests, and Docker build/boot checks. The
 dependency audit (`mix hex.audit`) runs daily and on pull requests that change
 `mix.lock`; a failing daily audit opens or comments on a "Dependency audit is
-failing" issue. The main local commands are:
+failing" issue, and the next passing run closes it. The main local commands are:
 
 ```bash
 mix compile --warnings-as-errors
