@@ -16,7 +16,7 @@ import { loadSpec, traceSha, readParams } from "./workload.mjs";
 
 const exec = promisify(execFile);
 const KIT = path.dirname(fileURLToPath(import.meta.url));
-const PORT_BASE = Number(process.env.PORT_BASE || 43000);
+const PORT_BASE = Number(process.env.PORT_BASE || 24000);
 const BLOCK = 60;
 
 // Every routing effect Lasso learns from traffic, by the setting that turns it off. The unlearned
