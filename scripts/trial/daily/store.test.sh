@@ -53,7 +53,8 @@ ok "a failed runner is kept as a refused attempt"
 
 big=$(attempt 6 live daily)
 summary=$(echo "$big"/evidence/*/summary.json)
-jq --arg pad "$(head -c 530000 /dev/zero | tr '\0' x)" '.pad = $pad' "$summary" > "$work/big.json" && mv "$work/big.json" "$summary"
+jq '.pad = ("x" * 530000)' "$summary" > "$work/big.json"
+mv "$work/big.json" "$summary"
 [[ $(record 6 "$big") == 3 ]] || fail "a summary over 512 KiB was accepted"
 grep -q "over 512 KiB" "$work/out" || fail "the oversized summary's reason is missing"
 ok "a summary over 512 KiB is kept as a refused attempt"
