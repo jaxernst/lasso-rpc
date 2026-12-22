@@ -327,6 +327,8 @@ defmodule LassoWeb.RPCControllerWireContractTest do
     test "provider exhaustion returns an HTTP 200 JSON-RPC error with the client ID", %{
       chain: chain
     } do
+      Lasso.Test.CircuitBreakerHelper.hold_open_cooldown(10_000)
+
       setup_providers([
         %{id: "unavailable", priority: 10, behavior: :healthy, profile: "public"}
       ])
@@ -367,11 +369,15 @@ defmodule LassoWeb.RPCControllerWireContractTest do
                }
              } = body
 
-      assert is_integer(retry_after_ms) and retry_after_ms > 0
+      # The held cooldown is ten seconds plus at most a twentieth of it in jitter.
+      assert is_integer(retry_after_ms) and retry_after_ms > 0 and retry_after_ms <= 10_500
+
+      # The stated wait rounds up to whole seconds.
+      stated_wait = if retry_after_ms <= 10_000, do: "10s", else: "11s"
 
       assert message ==
                "No available channels for method: eth_blockNumber. All circuits open, " <>
-                 "retry after #{div(retry_after_ms, 1_000)}s"
+                 "retry after " <> stated_wait
     end
   end
 

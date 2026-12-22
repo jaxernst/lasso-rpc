@@ -217,7 +217,7 @@ defmodule Lasso.Config.ProfileIsolationTest do
       cb_id_a = {"isolation_instance_a", :http}
       cb_id_b = {"isolation_instance_b", :http}
 
-      cb_config = %{failure_threshold: 2, recovery_timeout: 1000, success_threshold: 1}
+      cb_config = %{failure_threshold: 2, recovery_timeout: 1000}
       {:ok, _} = CircuitBreaker.start_link({cb_id_a, cb_config})
       {:ok, _} = CircuitBreaker.start_link({cb_id_b, cb_config})
 

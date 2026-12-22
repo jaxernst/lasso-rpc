@@ -101,7 +101,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
     assert :ok = CircuitBreaker.report_canonical(receipt, fact, ExecutionProjector.project(fact))
     await_no_lease(id)
 
-    assert %{state: :half_open, inflight_count: 0, success_count: 0, failure_count: 0} =
+    assert %{state: :half_open, inflight_count: 0, failure_count: 0} =
              :sys.get_state(breaker_pid)
   end
 
@@ -153,7 +153,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
     assert :ok = CircuitBreaker.report_canonical(receipt, fact, projection)
     await_no_lease(id)
 
-    assert %{state: :half_open, inflight_count: 0, success_count: 0, failure_count: 0} =
+    assert %{state: :half_open, inflight_count: 0, failure_count: 0} =
              :sys.get_state(breaker_pid)
   end
 
@@ -165,7 +165,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
 
     {:ok, old_snapshot} = Snapshot.lookup(id)
     :ok = GenServer.stop(breaker_pid)
-    {:ok, restarted_pid} = CircuitBreaker.start_link({id, %{success_threshold: 1}})
+    {:ok, restarted_pid} = CircuitBreaker.start_link({id, %{}})
 
     on_exit(fn -> stop_if_alive(restarted_pid) end)
 
@@ -405,9 +405,37 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
     CircuitBreaker.abandon_unclaimed(receipt, self())
     assert [] = :ets.lookup(Storage.lease_table(), id)
 
-    {:ok, restarted_pid} = CircuitBreaker.start_link({id, %{success_threshold: 1}})
+    {:ok, restarted_pid} = CircuitBreaker.start_link({id, %{}})
     on_exit(fn -> stop_if_alive(restarted_pid) end)
     assert %{inflight_count: 0} = :sys.get_state(restarted_pid)
+  end
+
+  test "an open that interrupts a half-open attempt frees the lease for the next one" do
+    id = {"half-open-reopen-#{System.unique_integer([:positive])}", :http}
+    {:ok, pid} = CircuitBreaker.start_link({id, %{recovery_timeout: 50}})
+
+    on_exit(fn ->
+      stop_if_alive(pid)
+      :ets.delete(Storage.snapshot_table(), id)
+      :ets.delete(Storage.lease_table(), id)
+      :ets.delete(Storage.control_meta_table(), id)
+    end)
+
+    CircuitBreaker.open(id)
+    Process.sleep(100)
+
+    assert {:ok, %AdmissionReceipt{kind: :half_open} = held} =
+             CircuitBreaker.admit(id, System.monotonic_time(:microsecond) + 2_000_000)
+
+    assert :ok = CircuitBreaker.activate_attempt(held, self())
+
+    CircuitBreaker.open(id)
+    Process.sleep(100)
+
+    assert {:ok, %AdmissionReceipt{kind: :half_open} = next} =
+             CircuitBreaker.admit(id, deadline_us())
+
+    assert next.token != held.token
   end
 
   defp await_snapshot_state(id, state, attempts \\ 100)
@@ -440,7 +468,7 @@ defmodule Lasso.RPC.CircuitBreakerHalfOpenAdmissionTest do
 
   defp start_half_open_breaker do
     id = {"half-open-#{System.unique_integer([:positive])}", :http}
-    {:ok, pid} = CircuitBreaker.start_link({id, %{success_threshold: 1}})
+    {:ok, pid} = CircuitBreaker.start_link({id, %{}})
     state = :sys.replace_state(pid, &%{&1 | state: :half_open})
 
     Snapshot.put(%Snapshot{

@@ -41,7 +41,8 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     end
   end
 
-  setup do
+  setup ctx do
+    if ctx[:cooldown_ms], do: Lasso.Test.CircuitBreakerHelper.put_cooldown(ctx.cooldown_ms)
     chain = 800_000_000 + rem(System.unique_integer([:positive]), 100_000_000)
     hold = start_supervised!({Agent, fn -> false end})
     previous = Application.get_env(:lasso, :http_client)
@@ -93,6 +94,8 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     %{chain: chain, a: hd(upstreams), hold: hold}
   end
 
+  # A three-second cooldown leaves room for the open-circuit checks on a slow runner.
+  @tag cooldown_ms: 3_000
   test "refused connections stop leading traffic and recover promptly after repeated probation",
        ctx do
     assert %{"result" => "a"} = rpc(ctx.chain)
@@ -119,14 +122,16 @@ defmodule Lasso.ConnectCircuitHTTPTest do
     # All three requests must actually attempt the refused endpoint.
     for _ <- 1..3, do: assert_receive(:connect_a, 1_000)
     remaining = CircuitBreaker.get_recovery_time_remaining(breaker)
-    assert remaining > 0 and remaining <= 1_050
+    assert remaining > 0 and remaining <= 3_150
 
-    for _ <- 1..20, do: assert(rpc(ctx.chain)["result"] == "b")
+    # A few requests well inside the cooldown show the open circuit is routed around.
+    for _ <- 1..5, do: assert(rpc(ctx.chain)["result"] == "b")
     assert CircuitBreaker.get_state(breaker).state == :open
     refute_receive :connect_a, 0
 
-    # Forced requests exercise the same leased probation used by head polls.
-    for expected <- [2_000, 4_000, 4_000] do
+    # Forced requests exercise the same half-open lease used by head polls. Every failed
+    # half-open attempt reopens for the same cooldown.
+    for expected <- [3_000, 3_000, 3_000] do
       Eventually.assert_eventually(
         fn -> CircuitBreaker.get_state(breaker).state == :half_open end,
         timeout: 5_000
