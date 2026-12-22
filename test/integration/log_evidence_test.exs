@@ -379,6 +379,47 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "one profile's invented block never refuses another profile's honest empty answer", %{
+    chain: chain
+  } do
+    other = other_profile(chain)
+    add_upstreams(chain, [{"x", [], invented(:absent_log)}], nil, other)
+    add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
+    await_head(chain)
+
+    get_logs(chain, %{"address" => @absent}, "/rpc/profile/#{other}/priority/#{chain}")
+    assert_verdict({:contradicted, :missing}, :same_source)
+    calls()
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, :independent)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+  end
+
+  test "one profile's invented empty bloom never proves another profile's false empty", %{
+    chain: chain
+  } do
+    other = other_profile(chain)
+    add_upstreams(chain, [{"x", [], invented(:empty_bloom)}], nil, other)
+    add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
+    await_head(chain)
+
+    get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :missing}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "a wide range is served unchanged as unverified", %{chain: chain} do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
 
@@ -435,6 +476,50 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  defp other_profile(chain) do
+    profile = "log-evidence-other-#{chain}"
+    :ok = ChainHelper.put_chain(profile, chain, %{display_name: "Log evidence", providers: []})
+
+    on_exit(fn ->
+      Lasso.ProfileChainSupervisor.stop_profile_chain(profile, chain)
+      ChainHelper.remove_chain(profile, chain)
+    end)
+
+    profile
+  end
+
+  # A self-consistent block at the fixture's height that no chain produced: its header hashes
+  # to the hash it claims and its receipts rebuild its receipts root.
+  defp invented(:empty_bloom),
+    do: invented(%{"logsBloom" => "0x" <> String.duplicate("00", 256)}, block()["receipts"])
+
+  defp invented(:absent_log) do
+    receipts = block()["receipts"]
+    index = Enum.find_index(receipts, &(&1["logs"] != []))
+
+    receipts =
+      List.update_at(receipts, index, fn receipt ->
+        Map.update!(receipt, "logs", fn [log | logs] -> [%{log | "address" => @absent} | logs] end)
+      end)
+
+    {:ok, root} = Lasso.RPC.LogProof.receipts_root(receipts)
+
+    invented(
+      %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
+      receipts
+    )
+  end
+
+  defp invented(changes, receipts) do
+    header = Map.merge(block()["header"], changes)
+    {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
+    header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))
+    {:verified, _block} = Lasso.RPC.LogProof.verify_block(header, receipts)
+    %{"header" => header, "receipts" => receipts}
+  end
+
+  defp hash_hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
+
   defp block, do: fixture(@block_path)
   defp other_block, do: fixture(@other_block_path)
 
@@ -456,7 +541,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     expected() ++ [Map.put(last, "logIndex", hex(length(all_logs()) + 5))]
   end
 
-  defp add_upstreams(chain, upstreams, head \\ nil) do
+  defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
     head = hex(head || number() + 0x100)
 
     for {{name, logs, evidence}, priority} <- Enum.with_index(upstreams, 1) do
@@ -481,6 +566,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
       assert {:ok, ^name} =
                Providers.add_provider(
+                 profile,
                  chain,
                  %{
                    id: name,

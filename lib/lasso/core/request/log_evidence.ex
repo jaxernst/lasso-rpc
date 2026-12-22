@@ -12,7 +12,9 @@ defmodule Lasso.RPC.LogEvidence do
   Receipts are read only when a waiting filter's bloom admits the block, or when an answer has
   rows while the header is still out. Fetches run outside the request's send budget, each read
   with its method's ordinary timeout. Verified headers and blocks are cached per chain by hash,
-  within `cache_bytes/0` for the node, so later reads of the block take no further call.
+  within `cache_bytes/0` for the node, so later reads of the block take no further call. A fetch,
+  and the hint from a block number to its hash, belong to the request's profile: one profile's
+  providers never decide which block another profile's request is checked against.
 
   An accepted answer waits for missing evidence at most `wait_ms/0` in all per request, and
   never past the request deadline less `delivery_reserve_us/0`. Late, failed or unreadable
@@ -75,8 +77,11 @@ defmodule Lasso.RPC.LogEvidence do
   @spec start(plan(), map()) :: plan()
   def start(nil, %{ctx: %{method: "eth_getLogs"} = ctx, channel: %Channel{} = channel} = walk) do
     case LogEvidence.coverage(ctx.params) do
-      {:covered, selectors, filter} -> begin(ctx.chain_id, selectors, filter, channel, walk.rest)
-      {:uncovered, _reason} = uncovered -> uncovered
+      {:covered, selectors, filter} ->
+        begin({ctx.chain_id, channel.profile}, selectors, filter, channel, walk.rest)
+
+      {:uncovered, _reason} = uncovered ->
+        uncovered
     end
   rescue
     error ->
@@ -162,7 +167,7 @@ defmodule Lasso.RPC.LogEvidence do
     )
   end
 
-  defp begin(chain_id, selectors, filter, channel, rest) do
+  defp begin(scope, selectors, filter, channel, rest) do
     plan = %{
       selectors: selectors,
       filter: filter,
@@ -176,15 +181,15 @@ defmodule Lasso.RPC.LogEvidence do
     }
 
     Enum.reduce(selectors, plan, fn selector, plan ->
-      case cached(chain_id, selector, filter) do
+      case cached(scope, selector, filter) do
         {:settled, evidence} -> put_result(plan, selector, evidence)
-        :missing -> fetch(plan, chain_id, selector, {channel, rest})
+        :missing -> fetch(plan, scope, selector, {channel, rest})
       end
     end)
   end
 
-  defp cached(chain_id, selector, filter) do
-    case cached_evidence(chain_id, selector) do
+  defp cached(scope, selector, filter) do
+    case cached_evidence(scope, selector) do
       {:verified, _block} = verified ->
         {:settled, verified}
 
@@ -202,17 +207,17 @@ defmodule Lasso.RPC.LogEvidence do
     do: %{plan | results: Map.put(plan.results, selector, evidence)}
 
   # A block another request is already fetching is joined; otherwise a new fetch claims it.
-  defp fetch(plan, chain_id, selector, candidates) do
+  defp fetch(plan, scope, selector, candidates) do
     subscriber = {plan.alias, plan.filter}
 
-    case owner(chain_id, selector) do
+    case owner(scope, selector) do
       pid when is_pid(pid) ->
         send(pid, {:join, subscriber})
-        joined(plan, chain_id, selector, pid)
+        joined(plan, scope, selector, pid)
 
       nil ->
         if claim_fetch() do
-          pid = spawn(fn -> own(chain_id, selector, subscriber, candidates) end)
+          pid = spawn(fn -> own(scope, selector, subscriber, candidates) end)
           %{plan | fetchers: Map.put(plan.fetchers, selector, pid)}
         else
           put_result(plan, selector, {:unverified, :evidence_busy})
@@ -221,17 +226,17 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # A fetch that finished between the claim lookup and the join has already cached its block.
-  defp joined(plan, chain_id, selector, pid) do
+  defp joined(plan, scope, selector, pid) do
     plan = %{plan | fetchers: Map.put(plan.fetchers, selector, pid)}
 
-    case cached(chain_id, selector, plan.filter) do
+    case cached(scope, selector, plan.filter) do
       {:settled, evidence} -> put_result(plan, selector, evidence)
       :missing -> plan
     end
   end
 
-  defp owner(chain_id, selector) do
-    key = {chain_id, :claim, selector}
+  defp owner(scope, selector) do
+    key = {scope, :claim, selector}
 
     case :ets.lookup(@table, key) do
       [{^key, pid}] ->
@@ -252,28 +257,28 @@ defmodule Lasso.RPC.LogEvidence do
   # One process owns each block's fetch. It outlives the requests that wait for it, so a late
   # block still reaches the cache, and it releases its claim and the node's fetch slot exactly
   # once. A claim whose owner died is taken over by the next request that finds it.
-  defp own(chain_id, selector, subscriber, candidates) do
-    claimed(chain_id, selector, subscriber, candidates, 2)
+  defp own(scope, selector, subscriber, candidates) do
+    claimed(scope, selector, subscriber, candidates, 2)
   after
     release_fetch()
   end
 
-  defp claimed(chain_id, selector, subscriber, candidates, tries) do
-    key = {chain_id, :claim, selector}
+  defp claimed(scope, selector, subscriber, candidates, tries) do
+    key = {scope, :claim, selector}
 
     if :ets.insert_new(@table, {key, self()}) do
       try do
-        run(chain_id, selector, subscriber, candidates)
+        run(scope, selector, subscriber, candidates)
       after
         :ets.delete_object(@table, {key, self()})
       end
     else
-      case owner(chain_id, selector) do
+      case owner(scope, selector) do
         pid when is_pid(pid) ->
           send(pid, {:join, subscriber})
 
         nil when tries > 1 ->
-          claimed(chain_id, selector, subscriber, candidates, tries - 1)
+          claimed(scope, selector, subscriber, candidates, tries - 1)
 
         nil ->
           deliver([subscriber], selector, {:unverified, :evidence_busy})
@@ -281,7 +286,7 @@ defmodule Lasso.RPC.LogEvidence do
     end
   end
 
-  defp run(chain_id, selector, subscriber, {channel, rest}) do
+  defp run(scope, selector, subscriber, {channel, rest}) do
     timeout_ms = max(timeout_ms("eth_getBlockByNumber"), timeout_ms("eth_getBlockReceipts"))
     until_us = now_us() + (2 * timeout_ms + 1_000) * 1_000
     fetch = %{selector: selector, subscribers: [subscriber], header: nil}
@@ -292,7 +297,8 @@ defmodule Lasso.RPC.LogEvidence do
 
         fetch
         |> Map.merge(%{
-          chain_id: chain_id,
+          chain_id: elem(scope, 0),
+          scope: scope,
           route: route,
           timeout_ms: timeout_ms,
           receipts: :idle,
@@ -339,7 +345,7 @@ defmodule Lasso.RPC.LogEvidence do
   defp read_done(fetch, :header, {:ok, json}) do
     with {:verified, header} <- LogProof.verify_header(json),
          true <- LogEvidence.names?(fetch.selector, header) do
-      put_header(fetch.chain_id, header)
+      put_header(fetch.scope, fetch.selector, header)
       deliver(fetch.subscribers, fetch.selector, {:header, header})
       fetch = maybe_receipts(%{fetch | header: {header, json}}, fetch.subscribers, header)
 
@@ -583,13 +589,16 @@ defmodule Lasso.RPC.LogEvidence do
       )
   end
 
-  # The cache holds verified headers and blocks by hash, and a hint from each number to the
-  # hash of the last verified header at it. A block's content never changes under its hash, so
-  # a reorg only moves a hint. Entries leave oldest first once the node's total passes the bound.
-  defp cached_evidence(chain_id, {:hash, hash}), do: cached_hash(chain_id, hash)
+  # The cache holds verified headers and blocks by hash, shared by the chain's profiles because
+  # a hash proves its content, and a hint from each number read to the hash of the header the
+  # profile's own route returned at it. A hint, and a fetch claim, belong to the profile whose
+  # route supplied them: a header proves only its own hash, so one profile's provider never
+  # names the block at a height for another profile. A reorg only moves a hint. Entries leave
+  # oldest first once the node's total passes the bound.
+  defp cached_evidence({chain_id, _profile}, {:hash, hash}), do: cached_hash(chain_id, hash)
 
-  defp cached_evidence(chain_id, {:number, number}) do
-    case lookup({chain_id, :number, number}) do
+  defp cached_evidence({chain_id, _profile} = scope, {:number, number}) do
+    case lookup({scope, :number, number}) do
       {:ok, hash} -> cached_hash(chain_id, hash)
       :none -> nil
     end
@@ -612,9 +621,13 @@ defmodule Lasso.RPC.LogEvidence do
     ArgumentError -> :none
   end
 
-  defp put_header(chain_id, %{hash: hash, number: number} = header) do
+  defp put_header({chain_id, _profile} = scope, selector, %{hash: hash} = header) do
     put({chain_id, :header, hash}, header)
-    put({chain_id, :number, number}, hash)
+
+    case selector do
+      {:number, number} -> put({scope, :number, number}, hash)
+      {:hash, _hash} -> :ok
+    end
   end
 
   defp put_block(chain_id, {:verified, %{hash: hash} = block}),
