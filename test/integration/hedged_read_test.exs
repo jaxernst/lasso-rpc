@@ -62,7 +62,11 @@ defmodule Lasso.Integration.HedgedReadTest do
   test "a sole provider keeps the whole deadline without a hedge", %{chain: chain} do
     setup_providers([%{id: "only", priority: 10, behavior: answers_after("only", 500)}])
 
-    assert %{"result" => "0x1"} = rpc(chain, "eth_getBalance", @balance)
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert [%{"outcome" => "success", "role" => nil}] = attempts(response)
+    assert elapsed_ms >= 500
     assert calls("only") == 1
   end
 
@@ -133,6 +137,10 @@ defmodule Lasso.Integration.HedgedReadTest do
     end)
     |> Enum.take_while(& &1)
     |> length()
+  end
+
+  defp attempts(response) do
+    Enum.map(response["lasso_meta"]["attempted_channels"], &Map.put_new(&1, "role", nil))
   end
 
   defp timed(fun) do

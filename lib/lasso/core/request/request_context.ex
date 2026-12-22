@@ -372,14 +372,15 @@ defmodule Lasso.RPC.RequestContext do
   def runner_raced(
         %{request: request} = ctx,
         %{route: {:some, route}, identity: identity, certainty: certainty},
-        entry
+        entry,
+        position
       ) do
     entry = Map.put(entry, :channel, identity)
 
     attempts =
-      case request.attempted_channels do
-        [] -> [entry]
-        attempts -> List.insert_at(attempts, -2, entry)
+      case {request.attempted_channels, position} do
+        {[_ | _] = attempts, :before_last} -> List.insert_at(attempts, -2, entry)
+        {attempts, _position} -> attempts ++ [entry]
       end
 
     request = %{

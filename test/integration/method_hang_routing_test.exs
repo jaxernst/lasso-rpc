@@ -13,6 +13,10 @@ defmodule Lasso.Integration.MethodHangRoutingTest do
   @endpoint LassoWeb.Endpoint
   @call [%{"to" => "0x0000000000000000000000000000000000000001", "data" => "0x"}, "latest"]
 
+  # The hang lasts 3 s. A warm hedge point is four times the node's measured latency, so a loaded
+  # machine can push it past the 200 ms floor.
+  @answered_within_ms 1_000
+
   defmodule Upstream do
     import Plug.Conn
     def init(opts), do: opts
@@ -91,7 +95,7 @@ defmodule Lasso.Integration.MethodHangRoutingTest do
 
       {elapsed_ms, response} = timed(fn -> rpc(chain, "balanced-fast", "eth_call", @call) end)
       assert %{"result" => "0x1"} = response
-      assert elapsed_ms < 500
+      assert elapsed_ms < @answered_within_ms
     end
   end
 
@@ -135,7 +139,7 @@ defmodule Lasso.Integration.MethodHangRoutingTest do
   defp assert_hedged_call(chain) do
     {elapsed_ms, response} = timed(fn -> rpc(chain, "priority", "eth_call", @call) end)
     assert %{"result" => "0x1"} = response
-    assert elapsed_ms < 500
+    assert elapsed_ms < @answered_within_ms
     assert attempts(response) == [{"first", "overtaken", nil}, {"second", "success", "hedge"}]
   end
 
