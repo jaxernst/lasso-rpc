@@ -225,7 +225,7 @@ defmodule Lasso.RPC.RequestRunner do
     case Shell.take_candidate(source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
         if role == :hedge and racing?(state, channel) do
-          walk = %{walk | ctx: ctx, source: rest, rest: rest, passed_over: held}
+          walk = %{walk | ctx: ctx, source: rest, passed_over: held}
           walk = Shell.effect({:restore, channel}, walk)
           refuse(%{state | walk: walk}, id, binding, {:route, :instance_racing})
         else
@@ -238,7 +238,6 @@ defmodule Lasso.RPC.RequestRunner do
                 | ctx: ctx,
                   channel: channel,
                   source: rest,
-                  rest: rest,
                   passed_over: held
               },
               fallback: nil
@@ -265,8 +264,11 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
+      # Beside an attempt in flight the walk keeps its candidates, so the next pop after that
+      # attempt starts where the serial walk would.
       {nil, rest, ctx, held} ->
-        state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
+        source = if beside?, do: walk.source, else: rest
+        state = %{state | walk: %{walk | ctx: ctx, source: source, passed_over: held}}
         no_candidate(state, id, role, binding, beside? and Shell.held_at_skip?(rest))
     end
   end
@@ -366,7 +368,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp racing?(%{runs: runs}, %Channel{instance_id: instance}),
     do: Enum.any?(runs, fn {_id, run} -> run.fields.channel.instance_id == instance end)
 
-  defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, role, binding) do
+  defp gate(%{walk: %{ctx: ctx, channel: channel, source: rest}} = state, id, role, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
          Shell.learned_method_refused?(ctx, channel) and
          not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
@@ -759,7 +761,7 @@ defmodule Lasso.RPC.RequestRunner do
             failure_evidence(state, observed, report.details)
           end
 
-        ordered = Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx})
+        ordered = Shell.effect(:order_source, %{walk | ctx: state.walk.ctx})
         {steer, ordered} = Shell.missing_steer(ordered, attempt.kind, report.recovery, observed)
         walk = if steer == %{}, do: state.walk, else: ordered
 
@@ -789,7 +791,7 @@ defmodule Lasso.RPC.RequestRunner do
         ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
         {category, code} = Request.attempt_error_summary(report.rejection)
 
-        {%{walk | ctx: ctx, source: walk.rest, passed_over: []}, :retry,
+        {%{walk | ctx: ctx, passed_over: []}, :retry,
          %{outcome: :error, category: category, code: code, exhaustion_category: category}}
       else
         {walk, :stop, %{outcome: :success, category: nil, code: nil}}

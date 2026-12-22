@@ -589,7 +589,6 @@ defmodule Lasso.RPC.RequestPipeline do
       passed_over: [],
       guard: caller_guard,
       channel: nil,
-      rest: nil,
       receipt: nil,
       identity: nil,
       attempt_deadline_us: nil,
@@ -666,15 +665,15 @@ defmodule Lasso.RPC.RequestPipeline do
 
     if ordered == [] or ordered == channels,
       do: walk,
-      else: %{walk | rest: prepend(tail, ordered)}
+      else: %{walk | source: prepend(tail, ordered)}
   end
 
   # A candidate a hedge may not take stays next in the walk.
-  def effect({:restore, channel}, %{source: source, rest: rest} = walk),
-    do: %{walk | source: prepend(source, [channel]), rest: prepend(rest, [channel])}
+  def effect({:restore, channel}, %{source: source} = walk),
+    do: %{walk | source: prepend(source, [channel])}
 
-  def effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
-    do: %{walk | rest: order_siblings(rest, ctx)}
+  def effect(:order_source, %{source: source, ctx: ctx} = walk),
+    do: %{walk | source: order_siblings(source, ctx)}
 
   def effect({:commit_attempt, credential}, %{attempt: attempt, channel: channel} = walk) do
     ctx = commit_attempt_context(walk.ctx, channel, attempt.outcome, attempt.projection)
@@ -693,14 +692,14 @@ defmodule Lasso.RPC.RequestPipeline do
     %{walk | source: passed_over, passed_over: []}
   end
 
-  def effect(:demote, %{ctx: ctx, channel: channel, rest: rest} = walk) do
+  def effect(:demote, %{ctx: ctx, channel: channel, source: source} = walk) do
     Lasso.RPC.ProviderKnowledge.AppliedEffects.record_exclusion(channel.profile, %{
       route: {channel.instance_id, channel.transport},
       kind: :method_refusal,
       dimension: Lasso.RPC.BoundedIdentifier.encode(ctx.method)
     })
 
-    %{walk | source: rest ++ [channel]}
+    %{walk | source: source ++ [channel]}
   end
 
   def effect(:log_exhaustion, %{ctx: ctx} = walk) do
@@ -735,8 +734,8 @@ defmodule Lasso.RPC.RequestPipeline do
 
   def missing_steer(walk, _kind, _recovery, _observed), do: {%{}, walk}
 
-  defp missing_heads(%{rest: rest, ctx: ctx, attempt: attempt} = walk, count) do
-    {channels, tail} = steer_window(rest, ctx, count, [])
+  defp missing_heads(%{source: source, ctx: ctx, attempt: attempt} = walk, count) do
+    {channels, tail} = steer_window(source, ctx, count, [])
 
     evidence =
       Enum.with_index(channels, fn channel, index ->
@@ -763,7 +762,7 @@ defmodule Lasso.RPC.RequestPipeline do
         }
     }
 
-    cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
+    cursor = cap_recovery_cursor(walk.source, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
     case alternate(cursor, ctx, walk.guard, MapSet.new(routes)) do
@@ -945,10 +944,10 @@ defmodule Lasso.RPC.RequestPipeline do
     do: CircuitBreaker.owner({instance_id, transport})
 
   @doc "The admitted channel's dispatch inputs, once its chain identity holds."
-  def reservation(%{channel: channel, ctx: ctx, rest: rest}) do
+  def reservation(%{channel: channel, ctx: ctx, source: source}) do
     with :ok <- check_chain_identity(channel, ctx) do
       {:ok, {channel.instance_id, channel.transport}, RequestContext.since_start_us(ctx),
-       fallback_availability(rest, ctx)}
+       fallback_availability(source, ctx)}
     end
   end
 
@@ -1673,7 +1672,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
     head =
       if MissingBlock.candidate?(ctx, outcome),
-        do: MissingBlock.capture(ctx, channel, walk.rest)
+        do: MissingBlock.capture(ctx, channel, walk.source)
 
     ctx = MissingBlock.observe(ctx, channel, outcome, head)
     recovery = recovery_evidence(attempt.decision, ctx, head, channel)
@@ -1802,9 +1801,9 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc "The candidates a failed attempt leaves, without its provider after a method rejection."
-  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, rest: rest}) do
+  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, source: source}) do
     {reason, _latency_ms} = owner_error(outcome)
-    maybe_exclude_provider_for_method_not_found(rest, channel, reason)
+    maybe_exclude_provider_for_method_not_found(source, channel, reason)
   end
 
   defp owner_error(%{result: result, fact: fact}),
