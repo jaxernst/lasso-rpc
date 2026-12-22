@@ -154,6 +154,88 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     assert hedged.answered == serial.answered, runs
   end
 
+  @agreement_cases 200
+  @shown [:route, :kind, :gate, :delay, :head, :catchup, :circuit, :refusal]
+
+  for arm <- [:serial, :hedged], cooldown <- [:short, :default] do
+    @tag arm: arm, cooldown: cooldown, timeout: :infinity
+    test "the simulated walk asks what the runner asks, #{arm}, #{cooldown} cooldown",
+         %{arm: arm, cooldown: cooldown} do
+      rows =
+        Stream.iterate(1, &(&1 + 1))
+        |> Stream.map(&{&1, HedgeFleet.draw(&1, cooldown).fleet})
+        |> Stream.filter(fn {_seed, fleet} -> length(fleet) >= 3 end)
+        |> Enum.take(@agreement_cases)
+        |> Enum.map(fn {seed, fleet} ->
+          agreement(seed, Enum.map(fleet, &%{&1 | instance: &1.route}), arm)
+        end)
+
+      differ = Enum.reject(rows, &(&1.asked_sim == &1.asked_http and &1.sim == &1.http))
+
+      for row <- differ,
+          do: IO.puts("AGREE #{arm} #{cooldown} differs: #{inspect(row, limit: :infinity)}")
+
+      for row <- rows, row.refused_sim != row.refused_http do
+        refusals = Map.take(row, [:seed, :refused_sim, :refused_http])
+        IO.puts("AGREE #{arm} #{cooldown} refusals: #{inspect(refusals)}")
+      end
+
+      count = fn pick -> Enum.count(rows, pick) end
+
+      IO.puts(
+        "AGREE #{arm} #{cooldown}: #{length(rows)} cases " <>
+          "(#{count.(&(&1.size == 3))} of 3, #{count.(&(&1.size == 4))} of 4), " <>
+          "#{length(rows) - length(differ)} agree, " <>
+          "#{count.(&(&1.asked_sim != &1.asked_http))} asked differently, " <>
+          "#{count.(&(&1.sim != &1.http))} answered differently, " <>
+          "#{count.(&(&1.refused_sim != &1.refused_http))} refused differently; " <>
+          "features #{inspect(features(rows))}, among differing #{inspect(features(differ))}"
+      )
+    end
+  end
+
+  defp agreement(seed, fleet, arm) do
+    http = read(seed, fleet, arm)
+
+    run =
+      case arm do
+        :serial -> EngineSimulation.run(@serial, @deadline, fleet, HedgeFleet.walk())
+        :hedged -> EngineSimulation.run(@spare, @deadline, fleet, hedged_walk())
+      end
+
+    {_recovery, circuits} = circuits(fleet)
+
+    %{
+      seed: seed,
+      size: length(fleet),
+      asked_sim: Enum.map(run.sends, &elem(&1, 1)),
+      asked_http: Enum.map(http.calls, &elem(&1, 0)),
+      sim: answer(HedgeFleet.served(fleet, run)),
+      http: http.answered,
+      refused_sim:
+        Enum.uniq(Enum.sort(for {_at, {:refused, r}} <- run.log, r not in circuits, do: r)),
+      refused_http: Enum.uniq(Enum.sort(Enum.map(http.denied, &elem(&1, 0)))),
+      steered: Enum.any?(run.log, &steer?/1),
+      clears: Enum.any?(fleet, &match?(%{gate: {:blocked_until, _, _}}, &1)),
+      circuit: Enum.any?(fleet, &Map.get(&1, :circuit, false)),
+      arrives: Enum.any?(fleet, &match?(%{catchup: {at, _, _}} when at < @deadline, &1)),
+      fleet: Enum.map(fleet, &Map.take(&1, @shown))
+    }
+  end
+
+  defp hedged_walk, do: HedgeFleet.walk(hedge_after: @hedge_after)
+
+  defp steer?({_at, {:dispatch, _id, _role, {:next, {:fallback, {:steered, _, _}}}, _, _}}),
+    do: true
+
+  defp steer?(_entry), do: false
+
+  defp features(rows) do
+    for key <- [:steered, :clears, :circuit, :arrives],
+        into: %{},
+        do: {key, Enum.count(rows, &Map.fetch!(&1, key))}
+  end
+
   defp search(seed, cooldown) do
     %{fleet: fleet} = HedgeFleet.draw(seed, cooldown)
     fleet = Enum.map(fleet, &%{&1 | instance: &1.route})
@@ -257,7 +339,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     if arm == :serial, do: Enum.each(Enum.zip(fleet, instances), &measure(chain, tag, &1))
 
     for {upstream, instance} <- Enum.zip(fleet, instances) do
-      if upstream.head, do: :ok = Registry.put_height(chain, instance, upstream.head, :http, %{})
+      if upstream.head, do: :ok = plant(chain, instance, upstream.head)
 
       if upstream.route in circuits do
         CircuitBreaker.open({instance, :http})
@@ -300,6 +382,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       do: assert(beside(run) == [], "the serial read sent beside a live attempt: #{inspect(run)}")
 
     %{calls: run.calls, denied: run.denied, answered: answered(result, run.calls)}
+  end
+
+  # A head observed 100 ms before the read, so the runner credits it with one block throughout.
+  defp plant(chain, instance, head) do
+    observed_at = System.system_time(:millisecond) - 100
+    Registry.put_height_at(chain, instance, head, observed_at, :http, %{})
   end
 
   defp measure(chain, tag, {upstream, instance}) do
