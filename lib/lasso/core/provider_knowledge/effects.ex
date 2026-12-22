@@ -334,7 +334,10 @@ defmodule Lasso.RPC.ProviderKnowledge.Effects do
         requirement: requirement_source(head.requirement),
         target_height: HeadSuitability.target_height(head),
         band: head.band,
-        cadence: %{source: head.cadence.source, block_time_ms: head.cadence.block_time_ms},
+        cadence: %{
+          source: head.cadence.source,
+          credit_block_time_ms: head.cadence.credit_block_time_ms
+        },
         evidence: Enum.take(evidence, @max_head_evidence),
         omitted_evidence: max(length(evidence) - @max_head_evidence, 0),
         order_scope: :materialized_candidates,

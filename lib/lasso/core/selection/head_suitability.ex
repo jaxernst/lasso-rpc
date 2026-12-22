@@ -21,10 +21,11 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     moving-head verdict;
   - for a fixed height, `:supports` needs fresh evidence at or above it, and
     `:against` needs fresh evidence that stays short of it even when credited
-    with the blocks the chain could have produced since it was observed, at the
-    fastest cadence the chain has shown, or at twice the configured rate until
-    cadence is measured; without either, an exact request height uses the
-    observed height while a recovery height remains unknown. A request height
+    with the blocks the chain could have produced since it was observed, at
+    twice the rate measured across the scope's upstreams (`HeadCadence`), or at
+    twice the configured rate until cadence is measured; without either, an
+    exact request height uses the observed height while a recovery height
+    remains unknown. A request height
     above a route's observation gets no credit while its upstream's round lag,
     as above, exceeds the band and the observation stays more than the band
     below the height that round says it should have reached: such a route is
@@ -247,8 +248,8 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   def reference_refusal(snapshot, policy, height, observed_at_ms, instance) do
     band = HeadComparison.agreement_blocks(policy)
-    # The configured rate, never the measured one: the fastest measured window may be the
-    # answering upstream's own burst, which only independent agreement may widen the band for.
+    # The configured rate: this bound follows a measured cadence only through the response
+    # band, which needs independent upstreams whose windows agree.
     cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
 
     credit = fn reported_at_ms ->

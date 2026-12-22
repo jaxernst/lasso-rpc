@@ -120,10 +120,18 @@ moving-head reads keep strategy order even when another profile observes the
 same upstreams, and so do unobserved and stale routes. A read at a fixed block,
 in any profile, defers a route whose fresh observation stays short of that
 block even after crediting the blocks the chain could have produced since.
-The credit runs at the fastest block time the profile's upstreams have shown
-over the last five minutes, measured from windows of at least 10 s in which a
-route's head advanced, once eight such windows span 30 s. Until then it runs at
-twice the rate `block_time_ms` gives, 12 s when unset. Measuring keeps a chain
+The credit is a block per half the chain's block time. Until the block time is
+measured that is half of `block_time_ms` (6 s when unset). It is measured from
+windows of at least 10 s in which a route's head advanced, over the last five
+minutes, once eight such windows from at least two upstreams span 30 s. Each
+upstream's block time is the median of its windows and the chain's is the
+median across upstreams, taking the slower value when the count is even. So no
+single upstream can make the credit larger: a node catching up after an outage,
+a load-balanced endpoint that reports a lower backend's head and then a higher
+one, or a bogus height jump moves only its own value. The cost is that one
+upstream advancing slower than the chain, such as a node falling behind, makes
+the credit smaller when only two upstreams are measured, and a profile that
+observes only one upstream keeps the configured rate. Measuring keeps a chain
 that runs faster than its configured or default `block_time_ms` from deferring
 fresh routes behind an unobserved one for blocks they already have. In the
 first half minute or so after a start, before the measurement, a fresh route on

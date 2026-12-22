@@ -779,7 +779,9 @@ The HTTP fact carries any qualified profile references captured before that
 poll began. Each fact also keeps up to eight of its route's latest
 head-advance windows, each at least 10 s long, and a profile's snapshot
 resolves the chain's cadence from its upstreams' windows of the last five
-minutes. Removing the final profile reference to an upstream clears its
+minutes: the median across upstreams of each upstream's median window, once
+two or more upstreams have windows. A head read copies only the fact, not its
+windows. Removing the final profile reference to an upstream clears its
 retained facts; a profile reload does not leave a removed upstream voting.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
@@ -815,12 +817,13 @@ that judged its profile found its upstream more than the agreement band behind
 that round's mark; passive observations never change that verdict. For a
 numeric block, a route is deferred when its fresh observation stays short of
 the block even after crediting the blocks the chain could have produced since,
-at the fastest block time the snapshot's cadence measured, or at twice the
+at twice the rate of the snapshot's measured cadence, or at twice the
 configured rate until it has measured one. The measured rate keeps a chain
 faster than its `block_time_ms` from deferring fresh routes behind unobserved
-ones; the response bound for answers above the reference still credits at the
-configured rate, since the fastest window may be the answering upstream's own
-burst. A route whose round lag exceeds the band and whose observation stays
+ones, and its medians keep one upstream's burst from raising it. The response
+bound for answers above the reference still credits at the configured rate; it
+follows a measured cadence only through a response band that independent
+upstreams agree on. A route whose round lag exceeds the band and whose observation stays
 more than the band below the height that round said it should have reached gets
 no credit.
 A route fresh at the qualified reference height on a different hash is

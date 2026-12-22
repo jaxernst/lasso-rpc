@@ -412,7 +412,7 @@ defmodule Lasso.RPC.ProviderKnowledge.Decision do
 
   defp valid_cadence?(nil), do: true
 
-  defp valid_cadence?(%{source: source, block_time_ms: block_time_ms}),
+  defp valid_cadence?(%{source: source, credit_block_time_ms: block_time_ms}),
     do: source in [:measured, :seed, :unknown] and optional_count?(block_time_ms)
 
   defp valid_cadence?(_cadence), do: false

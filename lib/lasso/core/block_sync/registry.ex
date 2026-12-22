@@ -37,9 +37,6 @@ defmodule Lasso.BlockSync.Registry do
   @cache_retries 4
   @observation_retries 4
 
-  # Enough head-advance windows for one route to measure the chain's cadence by itself.
-  @route_cadence_windows 8
-
   @typedoc """
   An upstream's lag in blocks behind its scope's mark in a head round, the
   height it would have had to answer with to trail that mark by nothing (its
@@ -234,10 +231,15 @@ defmodule Lasso.BlockSync.Registry do
   def get_observation(chain_id, provider_id, transport)
       when is_integer(chain_id) and chain_id > 0 and is_binary(provider_id) and
              transport in [:http, :ws] do
-    case :ets.lookup(@table, {:head_observation, chain_id, provider_id, transport}) do
-      [{_key, {%HeadObservation{} = observation, _cadence}}] -> {:ok, observation}
-      [{_key, %HeadObservation{} = observation}] -> {:ok, observation}
-      [] -> {:error, :not_found}
+    key = {:head_observation, chain_id, provider_id, transport}
+
+    # Copies only the observation, not the cadence windows stored beside it.
+    case :ets.select(@table, [
+           {{key, {:"$1", :_}}, [], [:"$1"]},
+           {{key, :"$1"}, [{:is_map, :"$1"}], [:"$1"]}
+         ]) do
+      [%HeadObservation{} = observation] -> {:ok, observation}
+      _missing -> {:error, :not_found}
     end
   end
 
@@ -672,8 +674,7 @@ defmodule Lasso.BlockSync.Registry do
 
   defp sample_cadence(cadence, observation) do
     route = {observation.instance_id, observation.transport}
-    cadence = HeadCadence.observe(cadence, route, observation.height, observation.observed_at_ms)
-    %{cadence | samples: Enum.take(cadence.samples, @route_cadence_windows)}
+    HeadCadence.observe(cadence, route, observation.height, observation.observed_at_ms)
   end
 
   defp refresh_scope_cache(chain_id, instance_id) do

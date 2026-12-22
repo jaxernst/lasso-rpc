@@ -6,17 +6,25 @@ defmodule Lasso.Observations.HeadCadence do
   between two observations of the same upstream transport and the blocks it
   gained. Elapsed time over blocks gained across the retained samples is the
   measured block time. The per-sample rates, weighted by blocks, give its
-  descriptive percentile spread. Negative inference separately credits the
-  fastest retained sample so acceleration cannot be hidden by older windows.
+  descriptive percentile spread.
 
-  The measurement qualifies only with enough samples over enough time. Until
-  then the configured seed applies, and without a seed cadence stays unknown.
-  Nothing here adapts routing tolerances; the band is the caller's.
+  Credit runs at twice the chain's rate, as it does for the seed. That rate is
+  the upper median, across upstreams, of each upstream's upper-median window,
+  so no single upstream can make it faster: a catch-up burst, a load-balanced
+  backend that reports a lower head and then a higher one, or a bogus jump
+  moves only its own upstream's value. With two upstreams the slower one sets
+  the rate.
+
+  The measurement qualifies only with enough samples over enough time from at
+  least two upstreams. Until then the configured seed applies, and without a
+  seed cadence stays unknown. Nothing here adapts routing tolerances; the band
+  is the caller's.
   """
 
   @window_ms 10_000
   @max_sample_ms 300_000
   @min_samples 8
+  @min_upstreams 2
   @min_elapsed_ms 30_000
   @stall_intervals 4
   @stall_floor_ms 2_000
@@ -66,7 +74,8 @@ defmodule Lasso.Observations.HeadCadence do
   observation anchors it; a later, higher observation at least one window
   after the anchor becomes a sample and re-anchors the route. A lower
   observation, or one more than the longest plausible sample after the
-  anchor, only re-anchors.
+  anchor, only re-anchors. The state keeps as many of its latest samples as a
+  measurement needs.
   """
   @spec observe(samples(), route(), non_neg_integer(), integer()) :: samples()
   def observe(%{anchors: anchors, samples: samples} = state, route, height, at_ms)
@@ -95,7 +104,7 @@ defmodule Lasso.Observations.HeadCadence do
         %{
           state
           | anchors: Map.put(anchors, route, anchor),
-            samples: [sample | samples]
+            samples: Enum.take([sample | samples], @min_samples)
         }
 
       %{height: anchored_height, at_ms: anchored_at}
@@ -137,11 +146,17 @@ defmodule Lasso.Observations.HeadCadence do
 
     blocks = samples |> Enum.map(& &1.blocks) |> Enum.sum()
 
+    upstream_rates =
+      samples
+      |> Enum.group_by(&upstream(&1.route), &(&1.elapsed_ms / &1.blocks))
+      |> Enum.map(fn {_upstream, rates} -> upper_median(rates) end)
+
     expires_at_ms =
       samples |> Enum.map(&(&1.at_ms + @max_sample_ms + 1)) |> Enum.min(fn -> nil end)
 
     cond do
-      length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 ->
+      length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 and
+          length(upstream_rates) >= @min_upstreams ->
         rates = samples |> Enum.map(&{&1.elapsed_ms / &1.blocks, &1.blocks}) |> Enum.sort()
         low_ms = rates |> weighted_percentile(blocks, 0.1) |> ceil_ms()
 
@@ -149,7 +164,7 @@ defmodule Lasso.Observations.HeadCadence do
           source: :measured,
           expires_at_ms: expires_at_ms,
           block_time_ms: max(div(elapsed_ms + blocks - 1, blocks), 1),
-          credit_block_time_ms: rates |> hd() |> elem(0) |> ceil_ms(),
+          credit_block_time_ms: max(div(ceil_ms(upper_median(upstream_rates)), 2), 1),
           low_ms: low_ms,
           high_ms: rates |> weighted_percentile(blocks, 0.9) |> ceil_ms(),
           samples: length(samples),
@@ -229,6 +244,11 @@ defmodule Lasso.Observations.HeadCadence do
   end
 
   defp fallback(_seed_ms), do: %__MODULE__{}
+
+  defp upstream({instance, _transport}), do: instance
+  defp upstream(route), do: route
+
+  defp upper_median(values), do: values |> Enum.sort() |> Enum.at(div(length(values), 2))
 
   defp weighted_percentile(rates, total, quantile) do
     target = total * quantile

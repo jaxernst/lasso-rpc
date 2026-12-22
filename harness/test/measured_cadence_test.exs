@@ -9,9 +9,9 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
   @reads 20
 
   # Head polls every second give each upstream a head-advance window every ten seconds or so,
-  # and eight windows spanning 30 s measure the cadence: three upstreams have them within
-  # about 35 s of their first poll.
-  @measured_after_ms 40_000
+  # and eight windows from two or more upstreams spanning 30 s measure the cadence: three
+  # upstreams have them about 30 s after their first poll.
+  @measure_timeout_ms 60_000
 
   # The chain makes a block every 200 ms and the profile leaves `block_time_ms` unset, so until
   # the cadence is measured an observation is credited a block per 6 s. Three upstreams are
@@ -19,7 +19,7 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
   # so it is never observed. Each read asks for the newest block, half a block after it
   # appears. Credited at the configured rate, the polled upstreams' heads stay short of it and
   # the unobserved reserve goes first; credited at the measured cadence, they cover it.
-  @tag timeout: 90_000
+  @tag timeout: 120_000
   test "an unobserved reserve does not serve new blocks once the cadence is measured" do
     started = System.monotonic_time(:millisecond)
     head = fn -> @genesis + div(System.monotonic_time(:millisecond) - started, @block_ms) end
@@ -41,30 +41,25 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
 
       try do
         Settle.identified(fleets)
-        Process.sleep(@measured_after_ms)
+        measured!(tenant, head)
 
-        served =
-          for _read <- 1..@reads do
-            height = next_block(started)
-            params = [hex(height), false]
+        for _read <- 1..@reads do
+          height = next_block(started)
+          params = [hex(height), false]
 
-            {response, sent} =
-              Settle.closed(
-                fn -> Rpc.call(Tenant.credentials(tenant), "eth_getBlockByNumber", params) end,
-                fleets,
-                %{method: "eth_getBlockByNumber", params: params}
-              )
+          {response, sent} =
+            Settle.closed(
+              fn -> Rpc.call(Tenant.credentials(tenant), "eth_getBlockByNumber", params) end,
+              fleets,
+              %{method: "eth_getBlockByNumber", params: params}
+            )
 
-            assert response.status == 200
-            assert get_in(response.body, ["result", "number"]) == hex(height)
-            # Sends are listed in fleet order and the reserve is last, so it heads the list only
-            # when it alone received the read, not when a hedge copied a polled upstream's read.
-            assert [first | _] = Enum.map(sent, & &1.fleet)
-            first
-          end
-
-        reserve_served = Enum.count(served, &(&1 == reserve.name))
-        assert reserve_served <= 1, "the reserve served #{reserve_served} of #{@reads} reads"
+          assert response.status == 200
+          assert get_in(response.body, ["result", "number"]) == hex(height)
+          names = Enum.map(sent, & &1.fleet)
+          assert names != [], "block #{height} reached no upstream"
+          refute reserve.name in names, "block #{height} reached #{inspect(names)}"
+        end
       after
         Tenant.close!(tenant)
       end
@@ -72,6 +67,39 @@ defmodule Lasso.Harness.MeasuredCadenceTest do
       Enum.each(fleets, &Fleet.stop/1)
     end
   end
+
+  # A read of a block far above the chain's head is beyond every polled upstream's credit, so
+  # head suitability moves the unobserved reserve first and explains that order with the
+  # cadence it credited. Probes repeat, a second apart, until that cadence is measured. The
+  # reserve answers them, so it has latency evidence and draws no stale-route hedge later.
+  defp measured!(tenant, head) do
+    meta = %{rpc_url: Tenant.credentials(tenant).rpc_url <> "?include_meta=body"}
+
+    Settle.await(
+      "the head polls measure the chain's cadence",
+      fn ->
+        response = Rpc.call(meta, "eth_getBlockByNumber", [hex(head.() + 100_000), false])
+        sources = cadence_sources(response.body["lasso_meta"])
+
+        if "measured" in sources do
+          {:ok, :measured}
+        else
+          Process.sleep(1_000)
+          sources
+        end
+      end,
+      @measure_timeout_ms
+    )
+  end
+
+  defp cadence_sources(%{"cadence" => %{"source" => source}} = meta),
+    do: [source | cadence_sources(Map.delete(meta, "cadence"))]
+
+  defp cadence_sources(meta) when is_map(meta),
+    do: Enum.flat_map(Map.values(meta), &cadence_sources/1)
+
+  defp cadence_sources(meta) when is_list(meta), do: Enum.flat_map(meta, &cadence_sources/1)
+  defp cadence_sources(_value), do: []
 
   # Sleeps to the middle of the next block and returns that block's number.
   defp next_block(started) do

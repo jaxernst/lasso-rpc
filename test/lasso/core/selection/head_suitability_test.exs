@@ -63,39 +63,73 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
            )
   end
 
-  # A 200 ms chain whose profile leaves `block_time_ms` unset, so the seed credits a block per
-  # 6 s. Upstreams a, b and c each advanced 50 blocks in every 10 s window and were last
-  # observed at 10,200 a second ago; the reserve was never observed. Each vector is the windows
-  # observed per upstream, then the cadence source, then a requested height and the verdict for
-  # upstream a. Four windows each measure a 200 ms cadence, which credits five blocks to a
-  # second-old observation; one window each measures nothing, and the seed credits one.
-  for {windows, source, vectors} <- [
-        {4, :measured,
+  # Observation histories, oldest first, as {ms before the capture, height}. On a 200 ms chain
+  # an upstream advances 50 blocks in each 10 s window; on a 12 s chain, one block in each 12 s
+  # window. Every history ends with an observation a second before the capture. The profile
+  # leaves `block_time_ms` unset, so its seed credits a block per 6 s. Upstream d is never
+  # observed.
+  @fast for window <- 4..0//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}
+  @fast_alone for window <- 8..0//-1, do: {1_000 + 10_000 * window, 10_200 - 50 * window}
+  @slow for window <- 4..0//-1, do: {1_000 + 12_000 * window, 1_004 - window}
+
+  # Each vector is a history per upstream, the cadence source and credited block time the
+  # capture holds, and verdicts for upstream a at requested heights. Credit runs at twice the
+  # rate measured across upstreams, so a 200 ms chain credits a block per 100 ms; a second-old
+  # observation is credited ten blocks. On the 12 s chain, upstream c alone shows a fast window:
+  # it catches up ten blocks in one poll, flaps to a lower backend and back, or jumps a million
+  # blocks. None of them raises the credit for a.
+  for {name, histories, source, credit_ms, verdicts} <- [
+        {"a measured 200 ms chain", %{"a" => @fast, "b" => @fast, "c" => @fast}, :measured,
+         100,
          [
-           {10_205, {0, :unknown, :within_credit}},
-           {10_206, {2, :against, :below_height}}
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
          ]},
-        {1, :seed,
+        {"an unmeasured chain",
+         %{"a" => Enum.take(@fast, -2), "b" => Enum.take(@fast, -2), "c" => Enum.take(@fast, -2)},
+         :seed, 6_000,
          [
            {10_201, {0, :unknown, :within_credit}},
            {10_202, {2, :against, :below_height}}
+         ]},
+        {"one upstream's windows alone", %{"a" => @fast_alone}, :seed, 6_000,
+         [
+           {10_201, {0, :unknown, :within_credit}},
+           {10_202, {2, :against, :below_height}}
+         ]},
+        {"a catch-up burst from one upstream",
+         %{"a" => @slow, "b" => @slow, "c" => [{13_000, 994}, {1_000, 1_004}]}, :measured, 6_000,
+         [
+           {1_005, {0, :unknown, :within_credit}},
+           {1_006, {2, :against, :below_height}}
+         ]},
+        {"a load-balanced upstream flapping to a lower backend",
+         %{"a" => @slow, "b" => @slow, "c" => [{25_000, 1_002}, {14_000, 995}, {1_000, 1_004}]},
+         :measured, 6_000,
+         [
+           {1_005, {0, :unknown, :within_credit}},
+           {1_006, {2, :against, :below_height}}
+         ]},
+        {"a bogus height jump from one upstream",
+         %{"a" => @slow, "b" => @slow, "c" => [{13_000, 1_003}, {1_000, 1_001_003}]}, :measured,
+         6_000,
+         [
+           {1_005, {0, :unknown, :within_credit}},
+           {1_006, {2, :against, :below_height}}
          ]}
       ] do
-    test "#{windows} windows per upstream credit observations at the #{source} cadence", %{
-      chain: chain
-    } do
+    test "fixed-height credit after #{name}", %{chain: chain} do
       now = System.system_time(:millisecond)
       plan = head_plan(chain)
       on_exit(fn -> Registry.clear_chain(chain) end)
 
-      for instance <- ~w(a b c), window <- unquote(windows)..0//-1 do
-        report = observation(chain, instance, 10_200 - 50 * window, now - 1_000 - 10_000 * window)
-        assert :ok = Registry.put_observation(report)
+      for {instance, history} <- unquote(Macro.escape(histories)), {ago, height} <- history do
+        Registry.put_observation(observation(chain, instance, height, now - ago))
       end
 
       {:ok, snapshot} = Registry.get_head_snapshot(plan.head_scope, plan.generation, now)
 
-      for {height, verdict} <- unquote(Macro.escape(vectors)) do
+      for {height, verdict} <- unquote(Macro.escape(verdicts)) do
         head =
           HeadSuitability.capture(
             plan,
@@ -106,16 +140,17 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
             now
           )
 
-        assert head.cadence.source == unquote(source)
+        assert {head.cadence.source, head.cadence.credit_block_time_ms} ==
+                 {unquote(source), unquote(credit_ms)}
+
         assert HeadSuitability.classify(head, {"a", :http}) == verdict
-        unobserved = HeadSuitability.classify(head, {"reserve", :http})
-        assert unobserved == {0, :unknown, :no_observation}
+        assert HeadSuitability.classify(head, {"d", :http}) == {0, :unknown, :no_observation}
       end
     end
   end
 
   defp head_plan(chain) do
-    instances = ~w(a b c reserve)
+    instances = ~w(a b c d)
 
     %RoutingPlan{
       profile: "head-suitability",
