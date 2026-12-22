@@ -310,7 +310,8 @@ defmodule Lasso.Test.EngineSimulation do
   defp check_gate(sim, id, binding, %{gate: {:blocked_until, _, _}} = upstream),
     do: check_gate(sim, id, binding, %{upstream | gate: gate(sim, upstream)})
 
-  defp check_gate(sim, id, binding, %{gate: {:blocked, reason}}) do
+  defp check_gate(sim, id, binding, %{gate: {:blocked, reason}} = upstream) do
+    sim = refused(sim, upstream)
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, reason, nil}})
   end
 
@@ -331,10 +332,10 @@ defmodule Lasso.Test.EngineSimulation do
   defp check_gate(sim, id, binding, %{activation: :stale}),
     do: enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
 
-  defp check_gate(sim, id, binding, %{refusal: {:budget, delay}}),
+  defp check_gate(sim, id, binding, %{refusal: {:budget, delay}} = upstream),
     do:
       enqueue(
-        sim,
+        refused(sim, upstream),
         sim.now,
         {:result, id,
          {:predispatch, binding, {:quota, :upstream_request_budget_exhausted}, delay}}
@@ -423,6 +424,8 @@ defmodule Lasso.Test.EngineSimulation do
     do: %{upstream | head: head, result: result}
 
   defp arrived(_sim, upstream), do: upstream
+
+  defp refused(sim, upstream), do: note(sim, {:refused, upstream.route, sim.in_flight != []})
 
   defp enqueue(sim, at, event), do: %{sim | events: sim.events ++ [{at, event}]}
   defp note(sim, entry), do: %{sim | log: [{sim.now, entry} | sim.log]}
