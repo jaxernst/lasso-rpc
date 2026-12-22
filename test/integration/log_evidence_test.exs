@@ -14,6 +14,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
   @fixtures Path.expand("../lasso_core/log_proof", __DIR__)
   @block_path Path.join(@fixtures, "arbitrum_535543687.json.gz")
   @other_block_path Path.join(@fixtures, "arbitrum_535535424.json.gz")
+  @pair_path Path.expand("../fixtures/log_evidence_arbitrum_535545763_pair.json.gz", __DIR__)
+  @external_resource @pair_path
   @external_resource @block_path
   @external_resource @other_block_path
 
@@ -50,6 +52,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
 
     defp logs_for({:by_address, logs}, [filter]), do: Map.fetch!(logs, filter["address"])
+    defp logs_for({:by_block, logs}, [filter]), do: Map.fetch!(logs, filter["fromBlock"])
     defp logs_for(logs, _params), do: logs
 
     defp evidence(conn, request, {:slow, ms, block}, part) do
@@ -68,6 +71,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
             error: %{code: -32_000, message: "header not found"}
           })
         )
+
+    defp evidence(conn, request, {:blocks, blocks}, part),
+      do: evidence(conn, request, Map.fetch!(blocks, hd(request["params"])), part)
 
     defp evidence(conn, _request, :server_error, _part), do: send_resp(conn, 500, "unavailable")
 
@@ -469,6 +475,99 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert_verdict({:contradicted, :missing}, :independent)
   end
 
+  test "a two-block range is checked against both blocks", %{chain: chain} do
+    [first, second] = pair()
+    honest = first["logs"] ++ second["logs"]
+    evidence = {:blocks, pair_blocks()}
+    add_upstreams(chain, [{"a", honest, evidence}, {"b", honest, evidence}], pair_head())
+
+    assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 2
+           }
+  end
+
+  test "a two-block answer altered in its second block is refused", %{chain: chain} do
+    [first, second] = pair()
+    honest = first["logs"] ++ second["logs"]
+    altered = List.update_at(honest, -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
+
+    add_upstreams(
+      chain,
+      [{"a", altered, {:blocks, pair_blocks()}}, {"b", honest, {:blocks, pair_blocks()}}],
+      pair_head()
+    )
+
+    assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
+    assert_verdict({:contradicted, :altered}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 2
+           }
+  end
+
+  test "a claim left by a dead fetcher is taken over", %{chain: chain} do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    dead = spawn(fn -> :ok end)
+    ref = Process.monitor(dead)
+    assert_receive {:DOWN, ^ref, :process, ^dead, _reason}
+    :ets.insert(:lasso_log_evidence, {{{chain, "public"}, :claim, {:number, number()}}, dead})
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "the cache gives up its oldest blocks at the byte bound", %{chain: chain} do
+    [_first, small] = pair()
+    blocks = Map.put(pair_blocks(), block()["header"]["number"], block())
+    logs = {:by_block, Map.new(blocks, fn {number, block} -> {number, block["logs"]} end)}
+
+    add_upstreams(
+      chain,
+      [{"a", logs, {:blocks, blocks}}, {"b", logs, {:blocks, blocks}}],
+      pair_head()
+    )
+
+    source = Providers.Catalog.lookup_instance_id("public", chain, "b")
+    bound = cached_bytes(block(), source) + div(cached_block_bytes(small, source), 2)
+    assert cached_bytes(small, source) <= bound
+    Application.put_env(:lasso, :log_evidence_cache_bytes, bound)
+    on_exit(fn -> Application.delete_env(:lasso, :log_evidence_cache_bytes) end)
+
+    read = fn block ->
+      number = block["header"]["number"]
+      get_logs(chain, %{"fromBlock" => number, "toBlock" => number}, nil, false)
+      calls()
+    end
+
+    evidence = fn ->
+      %{
+        {"a", "eth_getLogs"} => 1,
+        {"b", "eth_getBlockByNumber"} => 1,
+        {"b", "eth_getBlockReceipts"} => 1
+      }
+    end
+
+    assert read.(small) == evidence.()
+    assert read.(block()) == evidence.()
+    assert read.(block()) == %{{"a", "eth_getLogs"} => 1}
+    assert read.(small) == evidence.()
+  end
+
   test "a wide range is served unchanged as unverified", %{chain: chain} do
     add_upstreams(chain, [{"a", bad(:omitted), block()}, {"b", expected(), block()}])
 
@@ -568,6 +667,32 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp hash_hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
+
+  defp pair, do: fixture(@pair_path)["blocks"]
+  defp pair_blocks, do: Map.new(pair(), &{&1["header"]["number"], &1})
+  defp pair_head, do: pair_number(List.last(pair())) + 0x100
+
+  defp pair_number(block),
+    do: String.to_integer(String.trim_leading(block["header"]["number"], "0x"), 16)
+
+  defp pair_filter do
+    [first, second] = pair()
+    %{"fromBlock" => first["header"]["number"], "toBlock" => second["header"]["number"]}
+  end
+
+  # What the cache holds for one verified block read by number: its header and block, each
+  # with the upstream that supplied it, and the number's hint to its hash.
+  defp cached_bytes(block, source) do
+    {:verified, header} = Lasso.RPC.LogProof.verify_header(block["header"])
+
+    :erlang.external_size({source, header}) + :erlang.external_size(header.hash) +
+      cached_block_bytes(block, source)
+  end
+
+  defp cached_block_bytes(block, source) do
+    {:verified, verified} = Lasso.RPC.LogProof.verify_block(block["header"], block["receipts"])
+    :erlang.external_size({source, verified})
+  end
 
   defp block, do: fixture(@block_path)
   defp other_block, do: fixture(@other_block_path)

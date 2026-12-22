@@ -74,9 +74,12 @@ defmodule Lasso.RPC.LogEvidence do
   @spec enabled?() :: boolean()
   def enabled?, do: Application.get_env(:lasso, :log_evidence, true) != false
 
-  @doc "The most the node's cache of verified headers and blocks holds, in bytes."
+  @doc """
+  The most the node's cache of verified headers and blocks holds, in bytes: 64 MB unless the
+  `:lasso, :log_evidence_cache_bytes` application setting says otherwise.
+  """
   @spec cache_bytes() :: pos_integer()
-  def cache_bytes, do: @cache_bytes
+  def cache_bytes, do: Application.get_env(:lasso, :log_evidence_cache_bytes, @cache_bytes)
 
   @doc """
   Starts the evidence for a client's logs request as it sends its first attempt, unless the
@@ -689,16 +692,18 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Each evicting writer takes its own oldest entry, so concurrent writers never count a byte
   # twice, and an entry rewritten since is left to its newer sequence number.
-  defp evict(total) when total <= @cache_bytes, do: :ok
+  defp evict(total), do: evict(total, cache_bytes())
 
-  defp evict(_total) do
+  defp evict(total, bound) when total <= bound, do: :ok
+
+  defp evict(_total, bound) do
     with seq when is_integer(seq) <- :ets.first(@order),
          [{^seq, key, bytes}] <- :ets.take(@order, seq) do
       :ets.select_delete(@table, [{{key, seq, :_}, [], [true]}])
-      evict(:ets.update_counter(@table, :bytes, {2, -bytes}))
+      evict(:ets.update_counter(@table, :bytes, {2, -bytes}), bound)
     else
       :"$end_of_table" -> :ok
-      [] -> evict(:ets.update_counter(@table, :bytes, {2, 0}))
+      [] -> evict(:ets.update_counter(@table, :bytes, {2, 0}), bound)
     end
   end
 
