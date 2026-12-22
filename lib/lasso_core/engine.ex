@@ -55,15 +55,18 @@ defmodule LassoCore.Engine do
 
   A `:budgeted` policy lets two attempts race. The runner arms each sent
   attempt's hedge point and delivers `:timeout` there; with one attempt pending,
-  no stop, a send left and time left, that dispatches a `:hedge`. A refused hedge
-  walks on to the next candidate as another hedge. A fallback failure while
-  another attempt is pending dispatches its `:retry` beside it, and any other
-  failure waits for the pending attempt. The first accepted result or
-  definitive error finishes and cancels the other attempt as `:winner`.
+  no stop, a send left and time left, that dispatches a `:hedge`. A fallback
+  failure while another attempt is pending dispatches its `:retry` beside it,
+  and any other failure waits for the pending attempt. A dispatch refused beside
+  a pending attempt walks on in its own role; one refused for a reason that
+  names no cursor action, such as `{:route, :instance_racing}`, waits for the
+  pending attempt. The first accepted result or definitive error finishes and
+  cancels the other attempt as `:winner`.
 
-  `hedge_send: :spare` lets the first hedge add one send to `max_sends`. A hedge
-  spends a send the serial walk would have kept for the candidate a missing
-  block steers it to; the spare send gives that candidate its turn.
+  `hedge_send: :spare` lets the first hedge dispatched add one send to
+  `max_sends`, whether or not that hedge is sent. A hedge spends a send the
+  serial walk would have kept for the candidate a missing block steers it to;
+  the spare send gives that candidate its turn.
   """
 
   alias LassoCore.Budget
@@ -107,6 +110,7 @@ defmodule LassoCore.Engine do
       next_id: 1,
       sends: 0,
       binding: :next,
+      role: :none,
       original: :none,
       last_failure: :none,
       preferred_error: :none,
@@ -394,13 +398,13 @@ defmodule LassoCore.Engine do
 
   defp advance(%{pending: []} = state, _now_us), do: dispatch(state, :retry)
 
-  # Beside a pending attempt, a fallback failure retries, a refused hedge walks on and any
-  # other failure waits.
-  defp advance(%{hedge: :budgeted, binding: {:next, action}} = state, now_us) do
+  # Beside a pending attempt, a fallback failure retries, a refused dispatch walks on in its
+  # own role and any other failure waits.
+  defp advance(%{hedge: :budgeted, binding: {:next, action}, role: role} = state, now_us) do
     cond do
       not second_send?(state, now_us) -> {state, []}
       match?({:fallback, _}, action) -> dispatch(state, :retry)
-      true -> dispatch(state, :hedge)
+      true -> dispatch(state, role)
     end
   end
 
@@ -432,7 +436,8 @@ defmodule LassoCore.Engine do
            state,
          role
        ) do
-    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1, binding: :next}
+    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1}
+    state = %{state | binding: :next, role: role}
     {state, [{:dispatch, id, role, binding, :request, deadline}]}
   end
 

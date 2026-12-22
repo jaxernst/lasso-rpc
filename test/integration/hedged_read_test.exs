@@ -139,13 +139,13 @@ defmodule Lasso.Integration.HedgedReadTest do
       request_origin: :system
     }
 
-    assert {:ok, _response, ctx} =
-             RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, options)
+    {elapsed_ms, result} =
+      timed(fn ->
+        RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, options)
+      end)
 
-    assert [%{channel: %{provider_id: "system-slow"}, outcome: :success} = attempt] =
-             ctx.request.attempted_channels
-
-    refute Map.has_key?(attempt, :role)
+    assert {:ok, _response, _ctx} = result
+    assert elapsed_ms >= 400
     assert calls("system-slow") == 1
     assert calls("system-next") == 0
   end

@@ -18,9 +18,6 @@
                  200,fallback_available,unmeasured],
  {ok,none}}.
 {hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
-                 1200,fallback_available,unpredictable],
- {ok,none}}.
-{hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 1,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},
                  1200,no_fallback,unmeasured],
  {ok,none}}.
 {hedge_after_ms,[#{deadline_us => 2000000,original_timeout_ms => 2000,execution_safety => replay_safe,classified_by => registry,execution_nonce => <<"n">>,dispatch_limit => 3,dispatch_count => 3,candidate_admission_limit => 16,candidate_admission_count => 0,dispatched_channels => []},

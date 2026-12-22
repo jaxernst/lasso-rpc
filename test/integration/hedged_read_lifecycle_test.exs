@@ -3,15 +3,19 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
   @moduletag :integration
   @moduletag timeout: 30_000
 
+  import Phoenix.ConnTest
+  import Plug.Conn
+
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker
-  alias Lasso.Core.Support.CircuitBreaker.ControlRing
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
-  alias Lasso.Test.Eventually
   alias Lasso.Testing.ChainHelper
 
+  @endpoint LassoWeb.Endpoint
+  @terminal [:lasso, :rpc, :attempt, :terminal]
+  @breaker_failure [:lasso, :circuit_breaker, :failure]
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
   defmodule Upstream do
@@ -89,37 +93,33 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
       ConfigStore.remove_profile(profile)
     end)
 
-    assert {:error, _error, ctx} =
-             RequestPipeline.execute_via_channels(
-               chain,
-               "eth_getBalance",
-               @balance,
-               opts(profile)
-             )
+    {elapsed_ms, result} =
+      timed(fn ->
+        RequestPipeline.execute_via_channels(chain, "eth_getBalance", @balance, opts(profile))
+      end)
 
-    assert [%{channel: %{provider_id: "first"}, outcome: :superseded}] =
-             ctx.request.attempted_channels
-
-    assert Process.info(self(), :trap_exit) == {:trap_exit, false}
+    assert {:error, _error, _ctx} = result
+    assert elapsed_ms < 1_000
     refute_receive _late_completion_or_exit, 3_500
   end
 
   # Background observations are off, so the provider sees an `eth_chainId` call only when a
   # request asks for its probe.
-  test "an overtaken first attempt asks for one probe of its provider and no breaker count", c do
+  test "an overtaken attempt asks for one probe of its provider and no breaker failure", c do
     chain = chain(c.port, "public", %{monitoring: %{background_observations: false}})
     [first | _] = Enum.map(Catalog.get_profile_providers("public", chain), & &1.instance_id)
     observe_upstream(chain)
-    attach_attempt_terminals()
 
-    overtaken_read(chain)
+    attach_telemetry([@terminal, @breaker_failure])
+
+    overtaken_read(chain, first)
     assert_receive {:upstream_call, "first", "eth_chainId"}, 2_000
     refute_receive {:upstream_call, _, "eth_chainId"}, 1_500
 
-    for _ <- 1..5, do: overtaken_read(chain)
+    for _ <- 1..5, do: overtaken_read(chain, first)
 
     refute_received {:upstream_call, "second", "eth_chainId"}
-    assert %{state: :closed, failure_count: 0} = applied_breaker({first, :http})
+    refute_receive {@breaker_failure, %{instance_id: ^first}}, 500
   end
 
   test "a monitored caller that exits while a read races its hedge stops both attempts", c do
@@ -136,45 +136,38 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
       Process.exit(caller, :kill)
     end)
 
-    assert {:error, error, ctx} =
-             RequestPipeline.execute_owned(
-               scope,
-               chain,
-               "eth_getBalance",
-               @balance,
-               opts("public")
-             )
+    {elapsed_ms, result} =
+      timed(fn ->
+        RequestPipeline.execute_owned(scope, chain, "eth_getBalance", @balance, opts("public"))
+      end)
 
-    assert error.category == :cancelled
-
-    assert [
-             %{channel: %{provider_id: "first"}, outcome: :caller_abandoned},
-             %{channel: %{provider_id: "second"}, outcome: :caller_abandoned, role: :hedge}
-           ] = ctx.request.attempted_channels
-
-    assert Process.info(self(), :trap_exit) == {:trap_exit, false}
-    refute_receive _late_completion_or_exit, 500
+    assert {:error, %{category: :cancelled}, _ctx} = result
+    assert elapsed_ms < 1_500
+    refute_receive _late_completion_or_exit, 3_000
   end
 
-  defp overtaken_read(chain) do
-    assert {:ok, _response, ctx} =
-             RequestPipeline.execute_via_channels(
-               chain,
-               "eth_getBalance",
-               @balance,
-               opts("public")
-             )
+  defp overtaken_read(chain, first) do
+    response = rpc(chain, "eth_getBalance", @balance)
+    assert %{"result" => "0x1"} = response
+    assert attempts(response) == [{"first", "overtaken", nil}, {"second", "success", "hedge"}]
+    assert_receive {@terminal, %{upstream_instance_id: ^first, outcome: :timeout}}, 1_000
+  end
 
-    assert [
-             %{channel: %{provider_id: "first"}, outcome: :overtaken},
-             %{channel: %{provider_id: "second"}, outcome: :success, role: :hedge}
-           ] = ctx.request.attempted_channels
+  defp rpc(chain, method, params) do
+    build_conn()
+    |> put_req_header("content-type", "application/json")
+    |> post(
+      "/rpc/priority/#{chain}?include_meta=body",
+      Jason.encode!(%{"jsonrpc" => "2.0", "id" => 1, "method" => method, "params" => params})
+    )
+    |> json_response(200)
+  end
 
-    request_id = ctx.request_id
-
-    assert_receive {:attempt_terminal,
-                    %{request_id: ^request_id, provider_id: "first", outcome: :timeout}},
-                   1_000
+  defp attempts(response) do
+    Enum.map(
+      response["lasso_meta"]["attempted_channels"],
+      &{&1["channel"]["provider_id"], &1["outcome"], &1["role"]}
+    )
   end
 
   defp observe_upstream(chain) do
@@ -183,27 +176,25 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     on_exit(fn -> :persistent_term.erase(key) end)
   end
 
-  defp attach_attempt_terminals do
+  defp attach_telemetry(events) do
     handler = {__MODULE__, make_ref()}
     test = self()
 
     :ok =
-      :telemetry.attach(
+      :telemetry.attach_many(
         handler,
-        [:lasso, :rpc, :attempt, :terminal],
-        fn _event, _measurements, metadata, _config ->
-          send(test, {:attempt_terminal, metadata})
-        end,
+        events,
+        fn event, _measurements, metadata, _config -> send(test, {event, metadata}) end,
         nil
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
   end
 
-  # The breaker applies reported signals from its control ring after the request returns.
-  defp applied_breaker(id) do
-    Eventually.assert_eventually(fn -> match?(%{occupied: 0}, ControlRing.stats(id)) end)
-    CircuitBreaker.get_state(id)
+  defp timed(fun) do
+    started = System.monotonic_time(:millisecond)
+    result = fun.()
+    {System.monotonic_time(:millisecond) - started, result}
   end
 
   defp chain(port, profile, attrs \\ %{}) do

@@ -541,35 +541,42 @@ methods and subscriptions, runs one attempt at a time. A read at a block number 
 for `eth_call`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and
 `eth_getStorageAt`: these report a missing block as a `block_not_available` error, which steers
 the next send past candidates known to lag rather than holding an answer. The runner grants
-these five `hedge_send: :spare`: the first hedge raises the Engine's `max_sends` and the
-request's dispatch limit (`LassoCore.Budget.spare_hedge_send/1`) by one, so when every provider
-lacks the block such a read makes four upstream calls where a serial read makes three. Every
-other read, hedged or not, keeps its cap of three. With the spare, a race loses no answer the
-serial walk would serve and serves none later. It can return an error later, because it waits
-for an attempt still in flight that could answer; with nothing in flight the error returns at
-once, and never past the request deadline. Block and receipt reads at a block number stay
-serial.
-`eth_getLogs` and trace reads, whose cost follows their params, never hedge at any block
-selector, a tag or block hash included. When a sent attempt has a fallback candidate and a send
-left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
-times the route's recent latency over its successful answers
-(`AttemptProjection.success_latency/5`), no sooner than 200 ms, or 200 ms for an unmeasured
-route, and none when it would not come before the attempt's own timeout. If the attempt is still the only one in flight at its hedge point, the runner delivers
-`:timeout` there and the Engine dispatches a `:hedge` to the next candidate, so at most two
-attempts race. A candidate on the upstream instance already in flight, over either transport,
-is skipped. A refused hedge walks on to the next candidate; a fallback failure while the
-other attempt is pending sends the next candidate beside it; any other failure waits for the
-pending attempt. The first accepted answer or definitive error finishes, and the other attempt
-is stopped: an attempt sent after the winner is cancelled as `:superseded` and leaves no
-routing evidence, and an attempt sent before it was overtaken and closes as a deadline at that
-moment, the same evidence a cut-off attempt records. Cut before its own deadline, it gives the
-breaker nothing, since another route answered first, but asks `ProbeCoordinator` for the probe
-its timeout would have: a route that stopped answering still opens its circuit when two probes
-time out, and a slow route that answers its probes stays. Past its own deadline it counts as the
-timeout it was. An attempt whose completion was already queued when it was stopped keeps that
-completion. The request's attempt ledger marks a hedge with `role: :hedge`, records a kept
-completion as its success or error, and otherwise records the loser's outcome as `:overtaken`,
-`:superseded` or the caller's exit.
+these five `hedge_send: :spare`: the first hedge the Engine dispatches raises its `max_sends`
+by one (`LassoCore.Budget.spare_hedge_send/1`), whether or not that hedge is sent, and the
+runner sets the request's dispatch limit to the Engine's cap after every step. When every
+provider lacks the block such a read makes four upstream calls where a serial read makes three.
+Every other request keeps its own cap. With the spare, a race loses no answer the serial walk
+would serve and serves none later, across the fleets the enumeration below covers. It can
+return an error later, because it waits for an attempt still in flight that could answer; with
+nothing in flight the error returns at once, and never past the request deadline. Block and
+receipt reads at a block number stay serial. `eth_getLogs` and trace reads, whose cost follows
+their params, never hedge at any block selector, a tag or block hash included.
+
+When a sent attempt has a fallback candidate and a send left,
+`LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four times the route's recent
+latency over its successful answers (`AttemptProjection.success_latency/5`), no sooner than
+200 ms, or 200 ms for an unmeasured route, and none when it would not come before the attempt's
+own timeout. If the attempt is still the only one in flight at its hedge point, the runner
+delivers `:timeout` there and the Engine dispatches a `:hedge` to the next candidate, so at most
+two attempts race. A hedge goes to another upstream instance than the attempt in flight,
+whatever the transport: the runner sets aside a candidate on that instance and returns it to
+the front of the walk when an attempt ends, and a hedge left with only such candidates is
+refused as `{:route, :instance_racing}` and waits for the attempt in flight. A retry walks the
+candidates the serial walk would, so it may reach the other transport of an instance a hedge
+is still racing on. A dispatch refused at a gate walks on to the next candidate in its own
+role; a fallback failure while the other attempt is pending sends the next candidate beside
+it; any other failure waits for the pending attempt. The first accepted answer or definitive
+error finishes, so a hedge's revert settles the request even while the first attempt could
+still answer, and the other attempt is stopped: an attempt sent after the winner is cancelled
+as `:superseded` and leaves no routing evidence, and an attempt sent before it was overtaken
+and closes as a deadline at that moment, the same evidence a cut-off attempt records. Cut
+before its own deadline, it gives the breaker nothing, since another route answered first, but
+asks `ProbeCoordinator` for the probe its timeout would have: a route that stopped answering
+still opens its circuit when two probes time out, and a slow route that answers its probes
+stays. Past its own deadline it counts as the timeout it was. An attempt whose completion was
+already queued when it was stopped keeps that completion. The request's attempt ledger marks a
+hedge with `role: :hedge`, records a kept completion as its success or error, and otherwise
+records the loser's outcome as `:overtaken`, `:superseded` or the caller's exit.
 The runner owns raced attempts itself: `RequestPipeline.start_candidate/1` starts one with
 `RequestOwner.start/4`, `RequestOwner.await/3` returns whichever attempt ends first or the hedge
 point, and `RequestOwner.stop/2` ends a loser. Each attempt keeps the transport task, cutoff and
@@ -1491,7 +1498,8 @@ refuses it.
   pending and a hedge starts only beside one.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
   for a read at a block number, each answering, reporting the block missing, failing or hanging
-  before or after the hedge point, with its head known as reached, below the block or unknown. It
+  before or after the hedge point, with its head known as reached, below the block or unknown,
+  and every fleet of two or three again with each pair as the two transports of one instance. It
   runs each fleet serially and hedged with the spare send and fails on any answer the hedged walk
   loses or serves later than the serial walk, an error returned more than 560 ms after the
   serial walk's (the largest delay the enumeration shows today, pinned against regression rather

@@ -28,7 +28,7 @@ defmodule LassoCore.Budget do
   @type transport :: :http | :ws
   @type endpoint_key :: {String.t(), transport()}
   @type fallback :: :fallback_available | :no_fallback
-  @type route_latency :: {:measured, pos_integer()} | :unmeasured | :unpredictable
+  @type route_latency :: {:measured, pos_integer()} | :unmeasured
   @type dispatch_refusal :: :deadline_exhausted | :dispatch_budget_exhausted | :duplicate_dispatch
 
   @type t :: %{
@@ -163,8 +163,8 @@ defmodule LassoCore.Budget do
   @doc """
   When a reserved replay-safe attempt with a fallback and a send left starts a second
   attempt beside it, in milliseconds: four times its route's mean latency, given in
-  microseconds, and no sooner than 200 ms, or at that floor when the route is unmeasured. A read whose cost follows its own params is `:unpredictable` and never hedges,
-  and neither does an attempt whose timeout comes first.
+  microseconds, and no sooner than 200 ms, or at that floor when the route is unmeasured. An
+  attempt whose timeout comes first never hedges.
   """
   @spec hedge_after_ms(t(), pos_integer(), fallback(), route_latency()) ::
           {:some, pos_integer()} | :none
@@ -174,7 +174,7 @@ defmodule LassoCore.Budget do
         :fallback_available,
         latency
       )
-      when count < limit and latency != :unpredictable do
+      when count < limit do
     after_ms =
       case latency do
         {:measured, mean_us} ->
@@ -205,7 +205,7 @@ defmodule LassoCore.Budget do
     end
   end
 
-  @doc "Add the one send a hedged read granted a spare may spend once its first hedge is sent."
+  @doc "Add the one send a read granted a spare may spend once its first hedge is dispatched."
   @spec spare_hedge_send(budget) :: budget
         when budget: %{required(:dispatch_limit) => pos_integer(), optional(atom()) => term()}
   def spare_hedge_send(%{dispatch_limit: limit} = budget),

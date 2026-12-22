@@ -54,3 +54,27 @@ One of the fixed workload keys that isolates client attempt evidence from system
 Client evidence is authoritative for adaptive client routing. Fresh system evidence may order an
 otherwise unqualified client fallback, but it cannot qualify the route.
 _Avoid_: Dynamic method bucket, shared default workload
+
+**Hedge**:
+A second upstream attempt for the same client request, started beside one still in flight when
+that attempt reaches its hedge point. It goes to a different endpoint than the attempt it races,
+over any transport. The first usable success or definitive error settles the client request. A
+stale-route hedge is different: a system copy of a read that measures an upstream lacking latency
+evidence and never answers the client.
+_Avoid_: Retry, failover, speculative request
+
+**Hedge point**:
+The moment a lone upstream attempt starts a hedge: four times its route's recent latency over
+usable successes, no sooner than 200 ms, and only before the attempt's own timeout.
+_Avoid_: Hedge delay, attempt timeout
+
+**Overtaken attempt**:
+An upstream attempt sent before the one that settled the client request, stopped when that one
+settled. Its attempt evidence is censored at the moment it stopped, as a cut-off attempt's is; it
+adds nothing to its breaker and asks for one probe.
+_Avoid_: Cancelled attempt, hedge loser
+
+**Superseded attempt**:
+An upstream attempt sent after the one that settled the client request, cancelled when that one
+settled. It leaves no routing evidence.
+_Avoid_: Overtaken attempt, hedge loser

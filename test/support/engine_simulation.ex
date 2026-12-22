@@ -23,6 +23,8 @@ defmodule Lasso.Test.EngineSimulation do
       timer: deadline,
       hedge_after: Keyword.get(options, :hedge_after),
       in_flight: [],
+      instances: %{},
+      deferred: [],
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -62,9 +64,13 @@ defmodule Lasso.Test.EngineSimulation do
   defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
   defp hedge_point(_sim), do: nil
 
-  # Like the runner, a missing block's head window is read from the cursor as the report lands.
-  defp deliver(sim, {:report, id, upstream}),
-    do: deliver(sim, {:result, id, evidence(upstream.result, upstream, sim)})
+  # Like the runner, candidates a hedge passed over return to the cursor as an attempt ends, and
+  # a missing block's head window is read from the cursor as the report lands.
+  defp deliver(sim, {:report, id, upstream}) do
+    in_flight = List.keydelete(sim.in_flight, id, 0)
+    sim = %{sim | in_flight: in_flight, cursor: sim.deferred ++ sim.cursor, deferred: []}
+    deliver(sim, {:result, id, evidence(upstream.result, upstream, sim)})
+  end
 
   defp deliver(sim, {:result, id, _} = event),
     do: step(%{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}, event)
@@ -84,8 +90,8 @@ defmodule Lasso.Test.EngineSimulation do
   defp apply_command({:cancel, id, _}, sim),
     do: %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
 
-  defp apply_command({:dispatch, id, _, binding, :request, deadline}, sim) do
-    dispatch(move(sim, binding), id, binding, deadline)
+  defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim) do
+    dispatch(move(sim, binding), id, role, binding, deadline)
   end
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
@@ -119,12 +125,32 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp move(sim, _binding), do: sim
 
-  defp dispatch(%{cursor: []} = sim, id, binding, _deadline) do
+  defp dispatch(%{cursor: [], deferred: [_ | _]} = sim, id, _role, binding, _deadline) do
+    refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
+    enqueue(sim, sim.now, {:result, id, refusal})
+  end
+
+  defp dispatch(%{cursor: []} = sim, id, _role, binding, _deadline) do
     passed_over = if sim.passed_over == [], do: nil, else: :passed_over
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
   end
 
-  defp dispatch(%{cursor: [upstream | rest]} = sim, id, binding, deadline) do
+  # Like the runner, a hedge passes over a candidate on an instance an attempt is racing on.
+  defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
+    if role == :hedge and racing?(sim, upstream) do
+      sim = %{sim | cursor: rest, deferred: sim.deferred ++ [upstream]}
+      dispatch(sim, id, role, binding, deadline)
+    else
+      take(sim, id, binding, deadline)
+    end
+  end
+
+  defp racing?(sim, upstream),
+    do: Enum.any?(sim.in_flight, fn {id, _} -> sim.instances[id] == instance(upstream) end)
+
+  defp instance(upstream), do: Map.get(upstream, :instance, upstream.route)
+
+  defp take(%{cursor: [upstream | rest]} = sim, id, binding, deadline) do
     sim = %{
       sim
       | cursor: rest,
@@ -236,7 +262,8 @@ defmodule Lasso.Test.EngineSimulation do
     sim = %{
       sim
       | sends: [{id, upstream.route} | sim.sends],
-        in_flight: sim.in_flight ++ [{id, hedge_at}]
+        in_flight: sim.in_flight ++ [{id, hedge_at}],
+        instances: Map.put(sim.instances, id, instance(upstream))
     }
 
     sim = note(sim, {:sent, id, upstream.route})
