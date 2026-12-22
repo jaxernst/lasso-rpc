@@ -305,6 +305,11 @@ defmodule LassoCore.LogProofTest do
 
         assert n == length(indexes)
       end
+
+      rows = Enum.map(block.logs, &row(block, &1))
+      padded = %{"fromBlock" => "0x09", "toBlock" => "0x9"}
+      assert {:matched, %{logs: 4}} = LogProof.compare([block], padded, rows)
+      assert {:contradicted, :missing, %{missing: 4}} = LogProof.compare([block], padded, [])
     end
 
     test "filters a client could read another way are unverified", %{block: block} do
@@ -323,7 +328,6 @@ defmodule LassoCore.LogProofTest do
         {%{"blockHash" => hash, "limit" => 5}, :unsupported_filter},
         {%{}, :moving_bound},
         {%{"fromBlock" => "0x9", "toBlock" => "latest"}, :moving_bound},
-        {%{"fromBlock" => "0x09", "toBlock" => "0x9"}, :missing_proof},
         {%{"fromBlock" => 9, "toBlock" => "0x9"}, :malformed_filter},
         {%{"fromBlock" => "0xa", "toBlock" => "0x9"}, :invalid_range},
         {%{"fromBlock" => "0x8", "toBlock" => "0x9"}, :missing_proof},
