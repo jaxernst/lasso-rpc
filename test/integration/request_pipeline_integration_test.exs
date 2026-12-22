@@ -696,6 +696,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
 
   describe "circuit breaker coordination" do
     test "fails over when circuit breaker is open", %{chain: chain} do
+      hold_open_cooldown()
       profile = "public"
 
       # Setup primary and backup providers
@@ -733,6 +734,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     end
 
     test "opens circuit breaker after repeated failures", %{chain: chain} do
+      hold_open_cooldown()
       profile = "public"
 
       # Setup provider that always fails
@@ -786,6 +788,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     end
 
     test "circuit breaker respects recovery timeout", %{chain: chain} do
+      hold_open_cooldown()
       profile = "public"
 
       # Setup provider with intermittent failures
@@ -1817,6 +1820,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
          %{
            chain: chain
          } do
+      hold_open_cooldown()
       primary_profile = "public"
       secondary_profile = "testnet"
       provider_id = "shared_network"
@@ -2126,6 +2130,7 @@ defmodule Lasso.RPC.RequestPipelineIntegrationTest do
     end
 
     test "system requests close in the fixed system evidence partition", %{chain: chain} do
+      hold_open_cooldown()
       setup_providers([%{id: "closed", priority: 10, behavior: :healthy}])
       breaker_id = {Catalog.lookup_instance_id("public", chain, "closed"), :http}
       :ok = CircuitBreaker.open(breaker_id)

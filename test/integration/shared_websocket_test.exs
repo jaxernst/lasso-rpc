@@ -408,6 +408,7 @@ defmodule Lasso.SharedWebSocketTest do
 
     Application.put_env(:lasso, :circuit_breaker,
       failure_threshold: 2,
+      recovery_timeout: 60_000,
       category_thresholds: thresholds
     )
 
