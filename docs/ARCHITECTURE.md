@@ -814,18 +814,18 @@ itself, a match on it waits for one header at that number from the quickest othe
 evidence reads order them, within the same wait: a header naming another hash holds the answer
 (`sources_disagree`) with the block, its source and the hint kept, so only a match on another
 upstream's evidence replaces it. A header naming the block only guards against a block the
-answering upstream planted, and the match keeps its `same_source` basis. What the header said,
-or that none came, is kept for the profile, height and hash for five seconds, and requests in
-that time, including those that arrive while it is read, take it instead of asking, so such a
-block costs about one header per five seconds. So for up to five seconds after a reorg a match
-can still stand on the replaced block, a real block proven for its own hash and reported with
-`canonicality` unverified; a new block at the height has another hash and is asked about afresh.
-With no header in time, or no other route to read, as for a pinned request, the match stands as
-`same_source`, as does
-one on a block the answering upstream supplied for this request or an earlier attempt of it, or
-one the request names by hash: no other upstream vouched for the block. Pins and exclusions scope only the fetches a request
-starts: a pinned request can join a fetch, or use a hint, that another of its profile's routes
-supplied.
+answering upstream planted, and the match keeps its `same_source` basis. What the header said is
+kept for the profile, height and hash for five seconds, as is a missing header when the request
+had at least half the wait to hear it; requests in that time, including those that arrive while
+it is read, take it instead of asking, so such a block costs about one header per five seconds.
+So for up to five seconds after a reorg a match can still stand on the replaced block, a real
+block proven for its own hash and reported with `canonicality` unverified; a new block at the
+height has another hash and is asked about afresh. With no header in time, or no other route to
+read, as for a pinned request, the match stands as `same_source`, as does one on a block the
+answering upstream supplied for this request or an earlier attempt of it, or one the request
+names by hash: no other upstream vouched for the block. Pins and exclusions scope only the
+fetches a request starts: a pinned request can join a fetch, or use a hint, that another of its
+profile's routes supplied.
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer

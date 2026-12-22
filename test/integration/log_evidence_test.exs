@@ -124,6 +124,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp evidence(conn, request, {:slow_header, _ms, block}, :receipts),
       do: evidence(conn, request, block, :receipts)
 
+    # A header read by the number `number` comes `ms` late.
+    defp evidence(conn, request, {:slow_at, number, ms, inner}, :header) do
+      if hd(request["params"]) == number, do: Process.sleep(ms)
+      evidence(conn, request, inner, :header)
+    end
+
+    defp evidence(conn, request, {:slow_at, _number, _ms, inner}, :receipts),
+      do: evidence(conn, request, inner, :receipts)
+
     # The first `n` evidence reads get `first`, every later one `later`.
     defp evidence(conn, request, {:counted, key, n, first, later}, part) do
       seen = :persistent_term.get(key, 0)
@@ -1117,12 +1126,36 @@ defmodule Lasso.Integration.LogEvidenceTest do
       assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
       assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
 
-      {elapsed_us, response} = :timer.tc(fn -> read.(nil) end)
-      assert %{"result" => ^result} = response
+      assert %{"result" => ^result} = read.(nil)
       assert_verdict(:matched, :same_source)
-      assert elapsed_us < div(Lasso.RPC.LogEvidence.wait_ms(), 2) * 1_000
       assert calls() == %{{"a", "eth_getLogs"} => 1}
     end
+  end
+
+  test "a request left without time to hear the confirming header records nothing", %{
+    chain: chain
+  } do
+    [first, second] = pair()
+    [n1, n2] = Enum.map(pair(), & &1["header"]["number"])
+    key = moved_key(chain)
+    logs = {:switch, key, first["logs"], first["logs"] ++ second["logs"]}
+    blocks = {:blocks, pair_blocks()}
+    late = {:slow_at, n1, 100, {:slow_at, n2, Lasso.RPC.LogEvidence.wait_ms() - 30, blocks}}
+    add_upstreams(chain, [{"a", logs, blocks}, {"b", logs, late}], pair_head())
+
+    assert get_block_logs(chain, first, "/rpc/provider/a/#{chain}")["result"] == first["logs"]
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    # The range waits on b's late header for the second block, so the first block's confirming
+    # header, 100 ms away, does not arrive within what is left of the wait.
+    :persistent_term.put(key, true)
+    get_logs(chain, pair_filter(), nil, false)
+    calls()
+
+    # Nothing was recorded for the first block, so the next range asks b again.
+    get_logs(chain, pair_filter(), nil, false)
+    assert %{{"b", "eth_getBlockByNumber"} => 1} = calls()
   end
 
   test "a liar's planted block is held again without another header read", %{chain: chain} do

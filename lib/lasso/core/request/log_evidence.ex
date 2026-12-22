@@ -885,13 +885,18 @@ defmodule Lasso.RPC.LogEvidence do
 
   # One header per profile, height and hash every five seconds: the request that asks records
   # `:none` before it reads and the outcome after, and every other request takes what is recorded.
-  # A request with no wait left asks nothing and records nothing.
+  # A header that arrives is always recorded, but `:none` only by a request with at least half the
+  # wait, so one left without time to hear the header cannot stand for others.
   defp vouch(plan, {selector, hash} = block, channel, until_us) do
     with true <- until_us > now_us(),
          nil <- LogEvidence.vouched(Cache.vouched(plan.scope, selector), hash, now_us()) do
-      Cache.put_vouched(plan.scope, selector, {hash, :none, now_us()})
+      full? = until_us - now_us() >= @wait_ms * 500
+      if full?, do: Cache.put_vouched(plan.scope, selector, {hash, :none, now_us()})
       outcome = compare(plan, block, other_route(plan, block, channel, until_us), until_us)
-      Cache.put_vouched(plan.scope, selector, {hash, outcome, now_us()})
+
+      if full? or outcome != :none,
+        do: Cache.put_vouched(plan.scope, selector, {hash, outcome, now_us()})
+
       outcome
     end
   end
