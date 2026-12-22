@@ -52,6 +52,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Security
 
 - mint is 1.12.0, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
+- Plug is 1.21.0, which fixes EEF-CVE-2026-155471: `Plug.Upload` created its temporary directory so that other local users could read uploaded files. Request size limits are unchanged; the generic 413 body on non-RPC paths now reads `Content Too Large`.
 
 ### Fixed
 
