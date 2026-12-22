@@ -6,16 +6,17 @@ defmodule Lasso.Test.HedgeFleet do
 
   Each case draws two to four candidates. Each answers, finds the block missing, fails, hangs,
   reverts, returns a definitive error or gets the block during the read, after a random delay,
-  with its head known as reached, below the block or not at all. A candidate's circuit may be
-  open, a send-time refusal may clear during the read, or its quota may refuse it, and two
-  candidates may share an upstream instance. With the `:short` cooldown an open circuit clears
-  during the read; with `:default` it stays open.
+  with its head known as reached, one block short, two blocks short or not at all. Only a head
+  two short counts as below the block, since the runner credits an observation with a block.
+  A candidate's circuit may be open, a send-time refusal may clear during the read, or its
+  quota may refuse it, and two candidates may share an upstream instance. With the `:short`
+  cooldown an open circuit clears during the read; with `:default` it stays open.
   """
 
   @height 100
   @behaviours [answer: 2, missing: 2, fail: 2, hang: 2, terminal: 1, revert: 1, catchup: 1]
   @gates [open: 10, circuit: 3, clears: 5, quota: 2]
-  @heads [@height, @height - 1, nil]
+  @heads [@height, @height - 1, @height - 2, nil]
 
   def height, do: @height
 
@@ -164,7 +165,7 @@ defmodule Lasso.Test.HedgeFleet do
 
     upstream =
       if kind == :catchup,
-        do: Map.put(%{upstream | head: @height - 1}, :catchup, catchup(route)),
+        do: Map.put(%{upstream | head: @height - :rand.uniform(2)}, :catchup, catchup(route)),
         else: upstream
 
     gate(upstream, pick(@gates), cooldown)

@@ -48,9 +48,17 @@ defmodule Lasso.Test.EngineSimulation do
   defp head_order(fleet, nil), do: fleet
 
   defp head_order(fleet, height) do
-    {below, rest} = Enum.split_with(fleet, &(is_integer(&1.head) and &1.head < height))
+    {below, rest} = Enum.split_with(fleet, &(head(&1.head, height) == :below_height))
     rest ++ below
   end
+
+  # As the runner judges a head observed before the read: it credits the observation with at
+  # least one block the chain may have made since, so only a head two or more blocks short of
+  # the height is known below it.
+  defp head(nil, _height), do: :unknown
+  defp head(observed, height) when observed >= height, do: :reached_height
+  defp head(observed, height) when observed + 1 < height, do: :below_height
+  defp head(_observed, _height), do: :unknown
 
   defp drain(%{timer: nil, events: []} = sim), do: sim
 
@@ -380,14 +388,7 @@ defmodule Lasso.Test.EngineSimulation do
       sim.cursor
       |> Enum.take(8)
       |> Enum.with_index(fn upstream, index ->
-        status =
-          case arrived(sim, upstream).head do
-            nil -> :unknown
-            observed when observed < height -> :below_height
-            _ -> :reached_height
-          end
-
-        {status, index}
+        {head(arrived(sim, upstream).head, height), index}
       end)
 
     {:failure, route, :block_not_available, :fallback, %{head_window: {method, heads}}}

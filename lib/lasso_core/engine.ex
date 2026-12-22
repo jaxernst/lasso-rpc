@@ -582,7 +582,8 @@ defmodule LassoCore.Engine do
       end
 
     hedge = if state.hedge_result == :running, do: [state.hedge_id], else: []
-    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, :lists.sort(pending ++ hedge))
+    ids = :lists.sort(fn left, right -> left <= right end, pending ++ hedge)
+    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, ids)
 
     {%{state | phase: :done, pending: []},
      cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}]}
