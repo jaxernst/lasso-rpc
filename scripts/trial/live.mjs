@@ -13,9 +13,10 @@ import { Recorder, READ_ONLY_METHODS, forwarded } from "./live/proxy.mjs";
 import { SCORING, validateSummary } from "./live/score.mjs";
 import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
-import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan } from "./live/faults.mjs";
-import { exposureReport, phaseReport, scoreHeadPoll } from "./live/injected-report.mjs";
+import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, isHeadRead, parseSpec, roundPlan } from "./live/faults.mjs";
+import { scoreInjected } from "./live/injected-report.mjs";
 import { DAILY_RUN, untilDailyGuard } from "./live/daily-guard.mjs";
+import { DEFAULT_UPSTREAMS, LEFT_OUT, UPSTREAMS, VIEM_CONFIG, configString, frozenConfigs, runConfigs } from "./live/candidates.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
 const REPO = path.resolve(KIT, "../..");
@@ -85,58 +86,6 @@ Exit status: 0 when the run completes, whatever the verdicts; 1 when execution f
 written); 2 for bad arguments or a plan that does not match --expect-plan; 3 when a hold file or
 the daily-run guard stopped the run or kept it from starting.`;
 
-// Public keyless upstreams from config/profiles/public.yml, with the Lasso provider settings that
-// profile ships for each.
-const UPSTREAMS = {
-  publicnode: {
-    url: "https://ethereum-rpc.publicnode.com", label: "PublicNode",
-    lasso: `      - id: "ethereum_publicnode"
-        name: "PublicNode Ethereum"
-        priority: 3
-        url: "{{url}}"
-        capabilities:
-          unsupported_categories: [debug, trace, txpool, eip4844, filters]
-          limits:
-            history_from: {age: 128}
-          error_rules:
-            - code: -32701
-              category: capability_violation
-            - message_contains: "pruned"
-              category: requires_archival`,
-  },
-  blockpi: {
-    url: "https://ethereum.public.blockpi.network/v1/rpc/public", label: "BlockPI",
-    lasso: `      - id: "ethereum_blockpi"
-        name: "BlockPI Ethereum"
-        priority: 7
-        url: "{{url}}"
-        capabilities:
-          limits:
-            max_block_range: 1024`,
-  },
-  drpc: {
-    url: "https://eth.drpc.org", label: "dRPC",
-    lasso: `      - id: "ethereum_drpc"
-        name: "dRPC Ethereum"
-        priority: 2
-        url: "{{url}}"
-        capabilities:
-          limits:
-            max_block_range: 10000
-          error_rules:
-            - code: 30
-              message_contains: "timeout on the free tier"
-              category: rate_limit
-            - code: 30
-              category: rate_limit
-            - code: 35
-              category: capability_violation`,
-  },
-};
-const DEFAULT_UPSTREAMS = ["publicnode", "blockpi"];
-const LEFT_OUT = {
-  drpc: "eth.drpc.org failed the TLS handshake from the run host with both Node and curl on 2026-12-21, so it is not a default upstream",
-};
 // Bounds that apply whenever real upstreams are used.
 const REAL_LIMITS = { gapMs: [400, 10_000], maxDispatches: [100, 6000], stopAfterRateLimits: [1, 20] };
 const BLOCK_WAIT_MS = 60_000;
@@ -377,105 +326,8 @@ async function viemModule() {
   return { viem, mainnet: chains.mainnet, version: installed, integrity: entry.integrity, lockSha256: fileSha(path.join(src, "package-lock.json")) };
 }
 
-// ---------- candidate configuration ----------
-const LASSO_PUBLIC = `---
-name: Public RPC
-slug: public
----
-# Lasso requires a public profile at startup. This one names an unused chain on a closed local port.
-chains:
-  placeholder:
-    chain_id: 999999999
-    providers:
-      - id: "unused_local"
-        url: "http://127.0.0.1:{{closed}}"
-`;
-// The ethereum chain settings from config/profiles/public.yml, without WebSocket (the recording
-// proxy is HTTP only, as are the other candidates).
-function lassoProfile(urls, upstreams) {
-  const providers = upstreams.map((u) => UPSTREAMS[u]?.lasso.replace("{{url}}", urls[u]) ?? `      - id: "${u}"\n        url: "${urls[u]}"`).join("\n\n");
-  return `---
-name: Live trial
-slug: trial
----
-chains:
-  ethereum:
-    chain_id: 1
-    name: "Ethereum Mainnet"
-    block_time_ms: 12000
-    monitoring:
-      probe_interval_ms: 12000
-      lag_alert_threshold_blocks: 5
-    providers:
-${providers}
-`;
-}
-
-// eRPC's recommended starting point (docs.erpc.cloud/config/example, 0.7.0): network-scope
-// timeout, retry and p70 hedge; upstream-scope retry and circuit breaker; in-memory cache.
-function erpcConfig(port, urls, upstreams) {
-  const ups = upstreams.map((u) => `      - id: ${u}\n        endpoint: ${urls[u]}\n        evm:\n          chainId: 1`).join("\n");
-  return `logLevel: warn
-server:
-  listenV4: true
-  httpHostV4: 127.0.0.1
-  httpPortV4: ${port}
-  waitAfterShutdown: 0s
-metrics:
-  enabled: false
-database:
-  evmJsonRpcCache:
-    connectors:
-      - id: hot
-        driver: memory
-    policies:
-      - connector: hot
-        finality: finalized
-      - connector: hot
-        finality: unfinalized
-        ttl: 5s
-projects:
-  - id: main
-    upstreams:
-${ups}
-    networkDefaults:
-      failsafe:
-        - matchMethod: "*"
-          timeout:
-            duration: 30s
-          retry:
-            maxAttempts: 3
-          hedge:
-            delay:
-              quantile: 0.7
-              min: 100ms
-              max: 2s
-            maxCount: 1
-    upstreamDefaults:
-      failsafe:
-        - matchMethod: "*"
-          retry:
-            maxAttempts: 1
-          circuitBreaker:
-            failureThresholdCount: 20
-            failureThresholdCapacity: 80
-            halfOpenAfter: 5m
-            successThresholdCount: 8
-    networks:
-      - architecture: evm
-        evm:
-          chainId: 1
-        alias: ethereum
-`;
-}
-
 const REFERENCE_METHOD = "pinned reads: every eligible upstream, through an unfaulted proxy tag after the round, must return identical bytes at the round's block";
 const HEAD_REFERENCE = "head reads: stale when below the highest head any upstream really returned through the proxy by the time the answer came back, minus headStaleBlocks";
-
-// viem fallback over the upstreams in configured order, ranked by viem's own latency and stability
-// sampling. One retry of the whole fallback chain and a 1 s per-attempt timeout, so a failover still
-// fits inside the tightest workload deadline.
-const VIEM_CONFIG = { rank: true, retryCount: 1, retryDelay: 50, attemptTimeoutMs: 1000 };
 
 function httpClient(url) {
   let id = 0;
@@ -521,7 +373,7 @@ async function main() {
   const schedule = injected ? expandSchedule(o.spec, APPS, o.upstreams) : null;
   const startedAt = new Date();
   const loadAtStart = os.loadavg().map((x) => Math.round(x * 10) / 10);
-  const runnerShas = Object.fromEntries(["live.mjs", "live/apps.mjs", "live/proxy.mjs", "live/score.mjs", "live/evidence.mjs", "live/faults.mjs", "live/injected-report.mjs", "live/daily-guard.mjs", "live/pins.json", "live/viem/package-lock.json"].map((f) => [f, fileSha(path.join(KIT, f))]));
+  const runnerShas = Object.fromEntries(["live.mjs", "live/apps.mjs", "live/proxy.mjs", "live/score.mjs", "live/evidence.mjs", "live/faults.mjs", "live/injected-report.mjs", "live/daily-guard.mjs", "live/candidates.mjs", "live/pins.json", "live/viem/package-lock.json"].map((f) => [f, fileSha(path.join(KIT, f))]));
   const git = (...args) => { try { return execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8" }).trim(); } catch { return null; } };
   const gitSha = git("rev-parse", "HEAD");
   const trialStatus = git("status", "--porcelain", "--", "scripts/trial");
@@ -541,14 +393,9 @@ async function main() {
   // the configs even if it later fails eligibility.
   const frozen = {};
   const freeze = (name, text) => { fs.writeFileSync(path.join(runDir, "frozen", name), text); frozen[name] = sha256(text); };
-  const placeholders = Object.fromEntries(o.upstreams.map((u) => [u, `{{proxy:${u}}}`]));
   const deadlinesMs = Object.fromEntries(APPS.map((a) => [a.id, a.deadlineMs]));
-  if (o.candidates.includes("lasso")) {
-    freeze("lasso-trial.yml", lassoProfile(placeholders, o.upstreams));
-    freeze("lasso-public.yml", LASSO_PUBLIC);
-  }
-  if (o.candidates.includes("erpc")) freeze("erpc.yaml", erpcConfig("{{port}}", placeholders, o.upstreams));
-  if (o.candidates.includes("viem")) freeze("viem.json", JSON.stringify({ transport: "fallback", order: o.upstreams, ...VIEM_CONFIG }, null, 2) + "\n");
+  const configs = frozenConfigs(o.candidates, o.upstreams);
+  for (const [name, text] of Object.entries(configs)) freeze(name, text);
   const scoringCode = ["live/score.mjs", "live/evidence.mjs", "live/apps.mjs", ...(injected ? ["live/faults.mjs", "live/injected-report.mjs"] : [])];
   freeze("scoring.json", JSON.stringify({ ...SCORING, deadlinesMs, ...(injected ? { headStaleBlocks: o.spec.headStaleBlocks, headReference: HEAD_REFERENCE } : {}), code: Object.fromEntries(scoringCode.map((f) => [f, runnerShas[f]])) }, null, 2) + "\n");
   freeze("workloads.json", JSON.stringify(APPS.map((a) => ({ id: a.id, label: a.label, source: a.source, deadlineMs: a.deadlineMs, actions: a.actions.map((stages) => materialize(stages, "{block}")) })), null, 2) + "\n");
@@ -575,7 +422,6 @@ async function main() {
     return 2;
   }
   if (o.planOnly) { console.log(frozenSha256); return 0; }
-  const configString = (...names) => names.map((n) => `${n} sha256:${frozen[n]}`).join(", ");
 
   // Upstreams: real endpoints, or local mocks. The second mock is slower and answers every 7th
   // read wrongly; a mock slug starting with "dead" points at a closed port, and one starting with
@@ -629,13 +475,7 @@ async function main() {
     if (o.candidates.includes("viem")) viemPkg = await viemModule();
     const releaseInfo = release && { version: release.version, archive: release.archive, sha256: release.sha256, source: release.source, bind: release.bind };
     const ports = { lasso: await freePort(), lassoClosed: await freePort(), erpc: await freePort() };
-    const runConfig = (name, text) => fs.writeFileSync(path.join(runDir, "run-config", name), text);
-    const withProxies = (text, tag) => o.upstreams.reduce((t, u) => t.replaceAll(`{{proxy:${u}}}`, proxied[tag][u]), text);
-    if (release) {
-      runConfig("lasso-trial.yml", withProxies(lassoProfile(placeholders, o.upstreams), "lasso"));
-      runConfig("lasso-public.yml", LASSO_PUBLIC.replace("{{closed}}", ports.lassoClosed));
-    }
-    if (erpc) runConfig("erpc.yaml", withProxies(erpcConfig(ports.erpc, placeholders, o.upstreams), "erpc"));
+    for (const [name, text] of Object.entries(runConfigs(configs, { proxied, ports }))) fs.writeFileSync(path.join(runDir, "run-config", name), text);
 
     // Eligibility: each upstream must answer chain id 1, a head, and a pinned state read.
     const eligibility = [];
@@ -858,32 +698,8 @@ async function main() {
     let scored, primary = null, injectedFields = {};
     if (!injected) scored = scoreRun({ workloads: workloadDefs, candidates, records, references: refs, lines, measureStartMs, measureEndMs, plannedRounds: o.rounds, counters, facts });
     else {
-      // Planned rounds that never started are scheduled, never-sent actions, with their place in
-      // the round. Each read carries its own outcome for the exposure report: head reads by the
-      // staleness rule, the rest by the references.
-      const ran = new Set(records.map((r) => r.round));
-      for (let round = 1; round <= o.rounds; round++) {
-        if (ran.has(round)) continue;
-        for (const { app, a, seq } of roundPlan(APPS, round)) for (const c of candidates) records.push({ round, block: null, workload: app.id, action: a, seq, candidate: c, sent: false });
-      }
-      for (const r of records) for (const q of r.requests ?? []) {
-        if (r.workload === HEAD_POLL.id) q.outcome = q.error ? "error" : q.head === undefined ? "wrong" : headOutcome(q, injector.realHeads, o.spec.headStaleBlocks);
-        else q.outcome = q.error ? "error" : refs[q.key]?.agreed ? (q.sha === refs[q.key].sha ? "correct" : "wrong") : "unverifiable";
-      }
-      const calls = lines.map((d) => (d.absorbed ? { ...d, absorbed: undefined } : d));
-      const score = (recs, startMs, endMs) => {
-        const out = scoreRun({ workloads: workloadDefs, candidates, records: recs, references: refs, lines: calls, measureStartMs: startMs, measureEndMs: endMs, plannedRounds: 0, counters, facts });
-        return scoreHeadPoll(out, { workload: workloadDefs.find((w) => w.id === HEAD_POLL.id), candidates });
-      };
-      // Verdicts cover the first faulted phase, measured from its first round's start to the next
-      // round's; every phase is described in `phases`.
-      primary = schedule.phases.find((p) => p.faults > 0);
-      const inPrimary = new Set(primary.rounds);
-      const roundStart = (r) => injector.roundAt.find((x) => x.round === r)?.t;
-      const all = score(records, measureStartMs, measureEndMs);
-      scored = score(records.filter((r) => inPrimary.has(r.round)), roundStart(primary.rounds[0]) ?? measureEndMs, roundStart(primary.rounds.at(-1) + 1) ?? measureEndMs);
-      scored.breakdown = all.breakdown;
-      scored.actions = all.actions;
+      scored = scoreInjected({ workloads: workloadDefs, candidates, records, references: refs, lines, measureStartMs, measureEndMs, counters, facts, schedule, roundStarts: injector.roundAt, planned: injector.planned, headStaleBlocks: o.spec.headStaleBlocks });
+      primary = scored.primary;
       const kinds = {}, skips = {};
       for (const d of lines) {
         if (!d.fault) continue;
@@ -905,8 +721,8 @@ async function main() {
           controls: ["viem", "erpc", ...o.upstreams.map((u) => `direct-${u}`)].filter((c) => candidates.includes(c)),
         },
         faults: { spec: o.spec.id, faulted: o.faulted, seed: o.spec.seed, scheduleSha256: frozen["schedule.json"], scheduledCells: schedule.cells.length, appliedDispatches: kinds, skippedDispatches: skips, realThrottles: readLines(path.join(runDir, "throttles.ndjson")).length },
-        phases: phaseReport({ schedule, candidates, workloads: APPS.map((a) => a.id), actions: all.actions, lines, roundAt: injector.roundAt }),
-        exposure: exposureReport({ schedule, candidates, actions: all.actions, lines, planned: injector.planned, deadlines: deadlinesMs }),
+        phases: scored.phases,
+        exposure: scored.exposure,
         forwardedCalls: lines.filter((d) => forwarded(d) && candidates.includes(d.tag)).length,
         overheadCalls: Object.fromEntries(["eligibility", "reference"].map((tag) => [tag, { attempts: lines.filter((d) => d.tag === tag).length, forwarded: lines.filter((d) => d.tag === tag && forwarded(d)).length }])),
       };
@@ -914,11 +730,12 @@ async function main() {
     fs.writeFileSync(path.join(runDir, "outcomes.ndjson"), scored.actions.map((a) => JSON.stringify({ round: a.round, workload: a.workload, action: a.action, ...(a.seq !== undefined ? { seq: a.seq } : {}), candidate: a.candidate, outcome: a.outcome, latencyMs: a.latencyExactMs ?? null, attempts: a.attempts, limiterWaitMs: a.limiterWaitMs }) + "\n").join(""));
 
     const cand = (id) => {
-      if (id === "lasso") return { id, label: "Lasso, default route", version: PINS.lasso.version, config: configString("lasso-trial.yml", "lasso-public.yml") };
-      if (id === "erpc") return { id, label: "eRPC, recommended failsafe config", version: PINS.erpc.version, config: configString("erpc.yaml") };
-      if (id === "viem") return { id, label: "viem fallback transport, ranked", version: PINS.viem.version, config: configString("viem.json") };
+      const config = configString(id, configs, { mock: o.mock });
+      if (id === "lasso") return { id, label: "Lasso, default route", version: PINS.lasso.version, config };
+      if (id === "erpc") return { id, label: "eRPC, recommended failsafe config", version: PINS.erpc.version, config };
+      if (id === "viem") return { id, label: "viem fallback transport, ranked", version: PINS.viem.version, config };
       const slug = id.slice(7);
-      return { id, label: `${UPSTREAMS[slug]?.label ?? slug} alone`, version: o.mock ? "local mock" : "public endpoint", config: o.mock ? "local mock upstream" : `client posts straight to ${UPSTREAMS[slug].url}` };
+      return { id, label: `${UPSTREAMS[slug]?.label ?? slug} alone`, version: o.mock ? "local mock" : "public endpoint", config };
     };
     const candidateRows = candidates.map((id) => ({ ...cand(id), setupCalls: scored.breakdown[id].setup, teardownCalls: scored.breakdown[id].teardown, totalCalls: scored.breakdown[id].total, bypass: scored.bypass[id] }));
     const region = o.region ?? process.env.LIVE_REGION ?? "unspecified";
@@ -950,7 +767,7 @@ async function main() {
       upstreams: upstreamFacts,
       leftOut: o.mock ? [] : Object.entries(LEFT_OUT).filter(([u]) => !o.upstreams.includes(u)).map(([slug, reason]) => ({ slug, url: UPSTREAMS[slug].url, reason })),
       frozen, frozenSha256, caps, rateCeilings, refusedDispatches: refused, blockedMethods: blocked, heldRequests: held, rateLimits, throttles, stopReason,
-      crossCheck: scored.crossCheck, bypass: scored.bypass, ...(injected ? { injectorRounds: injector.roundAt } : {}),
+      crossCheck: scored.crossCheck, bypass: scored.bypass, ...(injected ? { roundStarts: injector.roundAt, plannedReads: injector.planned } : {}),
       measureStartMs: Number.isFinite(measureStartMs) ? measureStartMs : null, measureEndMs,
       measureWindowMs: Number.isFinite(measureStartMs) ? Math.round(measureEndMs - measureStartMs) : 0,
     };

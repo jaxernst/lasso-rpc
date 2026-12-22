@@ -167,6 +167,7 @@ export function loadRun(runDir) {
   const records = readLines(path.join(runDir, "requests.ndjson")).filter((r) => r.round >= 1);
   let { measureStartMs, measureEndMs } = provenance;
   let boundary = "provenance";
+  if (measureStartMs === null) measureStartMs = Infinity;
   if (measureStartMs === undefined) {
     const heads = dispatches.filter((d) => d.tag === "reference" && d.items.some((i) => i.method === "eth_blockNumber")).map((d) => d.t).sort((a, b) => a - b);
     const groups = [];
@@ -181,5 +182,9 @@ export function loadRun(runDir) {
     stopReason: provenance.stopReason, upstreams: provenance.upstreams, heldRequests: provenance.heldRequests, blockedMethods: provenance.blockedMethods,
     pilot: summary.pilot, host: { loadAverage: provenance.loadAverage, cpus: provenance.cpus },
   };
-  return { provenance, summary, workloads, lines, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, facts, plannedRounds: summary.rounds?.planned ?? 0 };
+  const frozen = (f) => JSON.parse(fs.readFileSync(path.join(runDir, "frozen", f), "utf8"));
+  const injected = summary.kind === "injected"
+    ? { schedule: frozen("schedule.json"), headStaleBlocks: frozen("scoring.json").headStaleBlocks, roundStarts: provenance.roundStarts, planned: provenance.plannedReads }
+    : {};
+  return { provenance, summary, workloads, lines, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, facts, plannedRounds: summary.rounds?.planned ?? 0, ...injected };
 }

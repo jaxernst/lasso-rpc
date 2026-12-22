@@ -290,12 +290,13 @@ export class Recorder {
       const text = await r.text();
       let json = null;
       try { json = JSON.parse(text); } catch {}
+      const doneMs = this.clock();
       entry.status = r.status;
-      entry.ms = this.clock() - startMs;
+      entry.ms = doneMs - startMs;
       entry.bytes = text.length;
       if (json && !Array.isArray(json) && json.error) entry.rpcError = { code: json.error.code, message: String(json.error.message).slice(0, 160) };
-      const head = this.faults?.observe({ slug, parsed, json, t: this.clock() });
-      if (head !== undefined) entry.head = head;
+      const head = this.faults?.observe({ slug, parsed, json, t: doneMs });
+      if (head !== undefined) Object.assign(entry, { head, headAt: doneMs });
       if (isRateLimited(r.status, json)) {
         entry.rateLimited = true;
         this.#throttled(tag, slug, r, text);

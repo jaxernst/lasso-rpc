@@ -5,9 +5,50 @@
 // fault absorbed.
 import { tally, callBreakdown, actionOutcome } from "./score.mjs";
 import { forwarded } from "./proxy.mjs";
-import { workloadResult } from "./evidence.mjs";
+import { scoreRun, workloadResult } from "./evidence.mjs";
+import { HEAD_POLL, headOutcome, roundPlan } from "./faults.mjs";
 
 export const isCall = (d) => forwarded(d) || Boolean(d.absorbed);
+
+// The heads upstreams really returned through the proxy, from the dispatch log.
+export const realHeadsOf = (lines) => lines.filter((d) => d.headAt !== undefined).map((d) => ({ t: d.headAt, head: d.head, up: d.up }));
+
+// Scores an injected run from its recorded evidence alone, so the live run and a rescore of its
+// directory give the same result. Planned rounds that never started become never-sent actions with
+// their place in the round. Each read gets its own outcome: head-poll reads by the staleness rule,
+// the rest by the references. A call a fault absorbed counts as the candidate's call. Verdicts
+// cover the first faulted phase, measured from its first round's start to the next round's;
+// `phases` and `exposure` describe every phase.
+export function scoreInjected({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, counters, facts, schedule, roundStarts, planned, headStaleBlocks }) {
+  const recs = records.map((r) => ({ ...r, ...(r.requests ? { requests: r.requests.map((q) => ({ ...q })) } : {}) }));
+  const ran = new Set(recs.map((r) => r.round));
+  for (let round = 1; round <= schedule.rounds; round++) {
+    if (ran.has(round)) continue;
+    for (const { app, a, seq } of roundPlan(workloads, round)) for (const c of candidates) recs.push({ round, block: null, workload: app.id, action: a, seq, candidate: c, sent: false });
+  }
+  const realHeads = realHeadsOf(lines);
+  for (const r of recs) for (const q of r.requests ?? []) {
+    if (r.workload === HEAD_POLL.id) q.outcome = q.error ? "error" : q.head === undefined ? "wrong" : headOutcome(q, realHeads, headStaleBlocks);
+    else q.outcome = q.error ? "error" : references[q.key]?.agreed ? (q.sha === references[q.key].sha ? "correct" : "wrong") : "unverifiable";
+  }
+  const calls = lines.map((d) => (d.absorbed ? { ...d, absorbed: undefined } : d));
+  const headPoll = workloads.find((w) => w.id === HEAD_POLL.id);
+  const score = (subset, startMs, endMs) => scoreHeadPoll(
+    scoreRun({ workloads, candidates, records: subset, references, lines: calls, measureStartMs: startMs, measureEndMs: endMs, plannedRounds: 0, counters, facts }),
+    { workload: headPoll, candidates },
+  );
+  const primary = schedule.phases.find((p) => p.faults > 0);
+  const inPrimary = new Set(primary.rounds);
+  const roundStart = (r) => roundStarts.find((x) => x.round === r)?.t;
+  const all = score(recs, measureStartMs, measureEndMs);
+  const fault = score(recs.filter((r) => inPrimary.has(r.round)), roundStart(primary.rounds[0]) ?? measureEndMs, roundStart(primary.rounds.at(-1) + 1) ?? measureEndMs);
+  const deadlines = Object.fromEntries(workloads.map((w) => [w.id, w.deadlineMs]));
+  return {
+    ...fault, primary, breakdown: all.breakdown, actions: all.actions, crossCheck: all.crossCheck, bypass: all.bypass,
+    phases: phaseReport({ schedule, candidates, workloads: workloads.map((w) => w.id), actions: all.actions, lines, roundAt: roundStarts }),
+    exposure: exposureReport({ schedule, candidates, actions: all.actions, lines, planned, deadlines }),
+  };
+}
 
 // Rescores the head-poll workload of a scoreRun result. Its reads have no reference agreement; each
 // read's own outcome comes from the head staleness rule, and an action is unverifiable when any of

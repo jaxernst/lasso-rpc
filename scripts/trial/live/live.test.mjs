@@ -1,4 +1,5 @@
 import test from "node:test";
+import crypto from "node:crypto";
 import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
@@ -6,7 +7,8 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { actionOutcome, apportion, callBreakdown, directionalPossible, holm, requestOutcome, signTest, tally, validateSummary, verdict } from "./score.mjs";
-import { loadRun, runGaps, scoreRun } from "./evidence.mjs";
+import { limiterDelayCounts, limiterGaps, loadRun, runGaps, scoreRun } from "./evidence.mjs";
+import { CONFIG_FILES, configString, frozenConfigs, runConfigs } from "./candidates.mjs";
 import { Recorder, WindowLimiter, forwarded, isRateLimited, peakPerSecond, replayWindow, retryAfterSeconds } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { aggregate3, encode, requestKey } from "./apps.mjs";
@@ -476,6 +478,105 @@ test("a limiter delay on an action that was late, wrong or an error voids its wo
     assert.deepEqual(counts(unverifiable, "erpc"), [1, 0, 640.5]);
   }
   for (const scenario of ["late", "wrong", "useful", "abandoned", "outside", "unverifiable"]) assert.deepEqual(rescore(scenario).workloads, live(scenario).workloads, scenario);
+});
+
+test("daily rows and verdicts are what the per-workload scoring at 612adc34a produced", () => {
+  // The per-workload block of scoreRun as it stood at 612adc34a, verbatim, fed the same scored
+  // actions, breakdown and gaps.
+  const before = (scored, { workloads, candidates, facts }) => {
+    const load = facts.host?.loadAverage;
+    const hostNote = load ? `host load average (1, 5, 15 min) ${load.start.join(", ")} at start and ${load.end.join(", ")} at end on ${facts.host.cpus} cores` : "";
+    return workloads.map((w) => {
+      const actionsByCandidate = Object.fromEntries(candidates.map((c) => [c, scored.actions.filter((a) => a.workload === w.id && a.candidate === c)]));
+      const limiter = Object.fromEntries(candidates.map((c) => [c, limiterDelayCounts(actionsByCandidate[c])]));
+      const rows = candidates.map((c) => {
+        const t = tally(actionsByCandidate[c]);
+        const b = scored.breakdown[c].perWorkload[w.id];
+        return {
+          candidate: c, total: t.total, useful: t.useful, late: t.late, wrong: t.wrong, errors: t.errors, p50Ms: t.p50Ms, p95Ms: t.p95Ms,
+          calls: b.request + b.retry + b.hedge + b.probe,
+          scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
+          usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, ...limiter[c], callsBreakdown: b,
+        };
+      });
+      const v = verdict(rows, actionsByCandidate, [...scored.gaps, ...limiterGaps(limiter)], undefined, hostNote);
+      return { id: w.id, label: w.label, source: w.source, deadlineMs: w.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, comparisons: v.comparisons, results: rows };
+    });
+  };
+  const holder = (n) => "0x" + String(n).repeat(40);
+  const workloads = [
+    { id: "wallet", label: "wallet", source: "s", deadlineMs: 300, actions: [[[{ method: "eth_getBalance", params: [holder(1), "{block}"] }]], [[{ method: "eth_getBalance", params: [holder(2), "{block}"] }]]] },
+    { id: "dex", label: "dex", source: "s", deadlineMs: 800, actions: [[[{ method: "eth_getBalance", params: [holder(3), "{block}"] }], [{ method: "eth_getBalance", params: [holder(4), "{block}"] }]]] },
+  ];
+  const candidates = ["lasso", "erpc", "viem", "direct-a"];
+  const records = [], references = {}, lines = [];
+  for (let round = 1; round <= 10; round++) {
+    const block = "0x" + (200 + round).toString(16);
+    let slot = 0;
+    for (const w of workloads) for (const [action, stages] of w.actions.entries()) {
+      const keys = stages.flat().map((r) => requestKey(r.method, [r.params[0], block]));
+      for (const k of keys) references[k] = round === 4 && w.id === "dex" ? { key: k, agreed: false } : { key: k, agreed: true, sha: "a" };
+      for (const [ci, candidate] of candidates.entries()) {
+        const schedAt = round * 10_000 + slot++ * 50;
+        if (round === 10 && ci === 3) { records.push({ round, block, workload: w.id, action, candidate, scheduledMs: schedAt, sent: false }); continue; }
+        const slow = (round + ci) % 5 === 0 ? 900 : 0;
+        const wrong = candidate === "viem" && round % 3 === 0;
+        const error = candidate === "direct-a" && round % 4 === 0;
+        const latency = 40 + 17 * ci + round + slow;
+        const requests = keys.map((key, i) => ({ method: "eth_getBalance", key, sentAt: schedAt + i * 5, doneAt: schedAt + latency, sha: error ? null : wrong ? "b" : "a", error: error ? "boom" : null }));
+        records.push({ round, block, workload: w.id, action, candidate, sent: true, scheduledMs: schedAt, schedAt, doneAt: schedAt + latency, latencyMs: latency, requests });
+        for (const q of requests) {
+          const paced = ci === 1 && round % 2 === 0 ? { paced: true, queuedMs: 120.5 } : {};
+          lines.push({ t: q.sentAt, sentAt: q.sentAt + (paced.queuedMs ?? 0), ...paced, tag: candidate, up: "a", items: [{ method: q.method, key: q.key }], batch: false, status: 200 });
+          if (candidate === "erpc" && round % 3 === 1) lines.push({ t: q.sentAt + 2, sentAt: q.sentAt + 2, tag: candidate, up: "b", items: [{ method: q.method, key: q.key }], batch: false, status: 200 });
+        }
+        if (round % 2) lines.push({ t: schedAt + 1, sentAt: schedAt + 1, tag: candidate, up: "a", items: [{ method: "eth_blockNumber", key: requestKey("eth_blockNumber", []) }], batch: false, status: 200 });
+      }
+    }
+  }
+  const facts = { stopReason: null, upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }], heldRequests: {}, blockedMethods: {}, pilot: false, host: { cpus: 8, loadAverage: { start: [1.2, 1, 0.9], end: [2.1, 1.4, 1] } } };
+  const input = { workloads, candidates, records, references, lines, measureStartMs: 5000, measureEndMs: 120_000, plannedRounds: 11, counters: null, facts };
+  const scored = scoreRun(input);
+  assert.deepEqual(scored.workloads, before(scored, input));
+  assert.ok(scored.workloads.some((w) => w.results.some((r) => r.limiterDelayed > 0 && r.wrong + r.late + r.errors > 0)), "the fixture exercises limiter, wrong, late and error rows");
+  assert.ok(scored.workloads.every((w) => w.results.every((r) => r.neverSent > 0)), "and never-sent actions");
+});
+
+test("a candidate's config string depends only on its settings, never on ports, proxy addresses or run directories", () => {
+  const ups = ["publicnode", "blockpi"];
+  const candidates = ["lasso", "erpc", "viem", "direct-publicnode", "direct-blockpi"];
+  const strings = (files) => Object.fromEntries(candidates.map((c) => [c, configString(c, files)]));
+  const a = frozenConfigs(candidates, ups), b = frozenConfigs(candidates, ups);
+  assert.deepEqual(strings(a), strings(b));
+  // Two runs on different ports and proxy addresses start from different files...
+  const proxied = (base) => Object.fromEntries(["lasso", "erpc"].map((tag, i) => [tag, Object.fromEntries(ups.map((u, j) => [u, `http://127.0.0.1:${base + 10 * i + j}`]))]));
+  const run1 = runConfigs(a, { proxied: proxied(41000), ports: { erpc: 4100, lassoClosed: 4101 } });
+  const run2 = runConfigs(b, { proxied: proxied(52000), ports: { erpc: 5200, lassoClosed: 5201 } });
+  for (const name of ["lasso-trial.yml", "lasso-public.yml", "erpc.yaml"]) {
+    assert.notEqual(run1[name], run2[name], name);
+    assert.doesNotMatch(run1[name], /\{\{/, `${name} has every placeholder filled`);
+  }
+  assert.match(run1["erpc.yaml"], /httpPortV4: 4100\n/);
+  assert.match(run1["lasso-trial.yml"], /url: "http:\/\/127\.0\.0\.1:41000"/);
+  // ...yet hash to the same strings, in the settled format.
+  const sha = (text) => crypto.createHash("sha256").update(text).digest("hex");
+  assert.deepEqual(strings(a), {
+    lasso: `lasso-trial.yml sha256:${sha(a["lasso-trial.yml"])}, lasso-public.yml sha256:${sha(a["lasso-public.yml"])}`,
+    erpc: `erpc.yaml sha256:${sha(a["erpc.yaml"])}`, viem: `viem.json sha256:${sha(a["viem.json"])}`,
+    "direct-publicnode": "client posts straight to https://ethereum-rpc.publicnode.com",
+    "direct-blockpi": "client posts straight to https://ethereum.public.blockpi.network/v1/rpc/public",
+  });
+  for (const c of Object.keys(CONFIG_FILES)) assert.match(strings(a)[c], /^([a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})(, [a-z0-9][a-z0-9._-]* sha256:[0-9a-f]{64})*$/);
+  for (const f of Object.values(a)) assert.doesNotMatch(f, /127\.0\.0\.1|localhost|\/Users\/|\/home\/|\/tmp\//);
+  // A real setting changes the string: the upstream order changes every router's, and dropping an
+  // upstream changes them again.
+  const reordered = strings(frozenConfigs(candidates, ["blockpi", "publicnode"]));
+  const fewer = strings(frozenConfigs(candidates, ["publicnode"]));
+  for (const c of ["lasso", "erpc", "viem"]) {
+    assert.notEqual(reordered[c], strings(a)[c], c);
+    assert.notEqual(fewer[c], strings(a)[c], c);
+  }
+  assert.equal(reordered["direct-publicnode"], strings(a)["direct-publicnode"]);
 });
 
 test("schema validation rejects outcomes that do not add up", () => {

@@ -169,7 +169,7 @@ export function isHeadRead(method, params) {
 const headKey = (method, params) => (isBlockNumberCall(method, params) ? `eth_call|${MULTICALL3}|${GET_BLOCK_NUMBER}|${params?.[1] ?? "latest"}` : `${method}|${JSON.stringify(params ?? [])}`);
 
 // Is the candidate's head answer stale? Judged against the highest head any upstream really
-// returned through the proxy by the time the answer came back.
+// returned through the proxy by the time the answer came back. `realHeads` are { t, head }.
 export function headOutcome(answer, realHeads, staleBlocks) {
   if (answer.error || answer.head === undefined) return null;
   let ref = -Infinity;
@@ -188,7 +188,6 @@ export class FaultInjector {
     this.planned = [];
     this.ordinals = new Map();
     this.heads = {};
-    this.realHeads = [];
     this.history = new Map();
   }
 
@@ -258,10 +257,7 @@ export class FaultInjector {
   observe({ slug, parsed, json, t }) {
     if (!parsed || Array.isArray(parsed) || !json || Array.isArray(json) || !("result" in json) || !isHeadRead(parsed.method, parsed.params)) return undefined;
     const head = answerHead(parsed.method, parsed.params, json.result);
-    if (head !== undefined) {
-      this.heads[slug] = Math.max(this.heads[slug] ?? -Infinity, head);
-      this.realHeads.push({ t, head, up: slug });
-    }
+    if (head !== undefined) this.heads[slug] = Math.max(this.heads[slug] ?? -Infinity, head);
     const atHead = head ?? this.heads[slug];
     if (atHead === undefined) return head;
     const key = `${slug}|${headKey(parsed.method, parsed.params)}`;

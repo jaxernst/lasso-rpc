@@ -10,7 +10,8 @@ import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHe
 import { Recorder, forwarded } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { actionOutcome, validateSummary } from "./score.mjs";
-import { exposureReport, splitsOf } from "./injected-report.mjs";
+import { exposureReport, scoreInjected, splitsOf } from "./injected-report.mjs";
+import { loadRun } from "./evidence.mjs";
 import { untilDailyGuard } from "./daily-guard.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
@@ -153,11 +154,12 @@ test("a lagged head read replays a real earlier reply from the same upstream, an
   // The other upstream's history is never used for this one.
   assert.equal(ask({ id: 2, ...req }, "blockpi").log, undefined);
   // The stale answer is judged against the highest real head seen by the time it came back.
-  assert.equal(headOutcome({ head: 101, doneAt: 95 }, injector.realHeads, 2), "wrong");
-  assert.equal(headOutcome({ head: 198, doneAt: 95 }, injector.realHeads, 2), "correct");
-  assert.equal(headOutcome({ head: 198, doneAt: 59.9 }, injector.realHeads, 2), "correct");
-  assert.equal(headOutcome({ head: 1, doneAt: 5 }, injector.realHeads, 2), "unverifiable");
-  assert.equal(headOutcome({ error: "x", doneAt: 95 }, injector.realHeads, 2), null);
+  const realHeads = [[10, 100], [20, 101], [30, 102], [40, 103], [50, 104], [60, 200]].map(([t, head]) => ({ t, head }));
+  assert.equal(headOutcome({ head: 101, doneAt: 95 }, realHeads, 2), "wrong");
+  assert.equal(headOutcome({ head: 198, doneAt: 95 }, realHeads, 2), "correct");
+  assert.equal(headOutcome({ head: 101, doneAt: 59.9 }, realHeads, 2), "correct");
+  assert.equal(headOutcome({ head: 1, doneAt: 5 }, realHeads, 2), "unverifiable");
+  assert.equal(headOutcome({ error: "x", doneAt: 95 }, realHeads, 2), null);
 });
 
 test("pinned reads are never lagged", () => {
@@ -410,6 +412,76 @@ test("a fault answered within the same millisecond still counts as exposure, and
   assert.deepEqual([res.exposedReads, res.silentError, res.recovered, res.recoveredLate, res.unexercisedReads], [3, 1, 1, 1, 0]);
   assert.equal(actionOutcome(["correct"], reads[1].doneAt - reads[1].scheduledMs, deadline), "useful");
   assert.equal(actionOutcome(["correct"], reads[2].doneAt - reads[2].scheduledMs, deadline), "late");
+});
+
+test("live scoring and a rescore of the run directory give the same injected result, head-poll included", () => {
+  const holder = "0x" + "11".repeat(20);
+  const workloads = [
+    { id: "w", label: "w", source: "s", deadlineMs: 100, actions: [[[{ method: "eth_getBalance", params: [holder, "{block}"] }]]] },
+    { id: HEAD_POLL.id, label: "head", source: "s", deadlineMs: HEAD_POLL.deadlineMs, actions: [[[{ method: "eth_call", params: [{ to: "0xca11", data: "0x42cbb15c" }, "latest"] }]]] },
+  ];
+  const candidates = ["lasso", "direct-u1"];
+  const ups = ["u1", "u2"];
+  const spec = parseSpec({ ...SPEC, headPoll: true, phases: [
+    { name: "control", rounds: 1 }, { name: "fault", rounds: 2, faults: [{ kind: "lag", blocks: 4 }] }, { name: "recovery", rounds: 1 },
+  ] }, { upstreams: ups, faulted: "u1" });
+  const schedule = expandSchedule(spec, workloads, ups);
+  const records = [], references = {}, lines = [], planned = [], roundStarts = [{ round: 0, t: 0 }];
+  // Rounds 1 to 3 ran; round 4 never started.
+  for (let round = 1; round <= 3; round++) {
+    const block = "0x" + (100 + round).toString(16);
+    const best = 1000 + 10 * round;
+    roundStarts.push({ round, t: round * 1000 - 100 });
+    lines.push({ t: round * 1000 - 90, sentAt: round * 1000 - 90, tag: "reference", up: "u2", items: [{ method: "eth_blockNumber", key: requestKey("eth_blockNumber", []) }], batch: false, status: 200, ms: 3, head: best, headAt: round * 1000 - 87 });
+    for (const { app, a, seq } of roundPlan(workloads, round)) {
+      const method = app.id === "w" ? "eth_getBalance" : "eth_call";
+      const key = app.id === "w" ? requestKey(method, [holder, block]) : requestKey(method, [{ to: "0xca11", data: "0x42cbb15c" + block.slice(2) }, "latest"]);
+      if (app.id === "w") references[key] = { round, block, key, agreed: true, sha: "ok" };
+      planned.push({ round, seq, reads: [{ key, attributable: true }] });
+      for (const [ci, candidate] of candidates.entries()) {
+        const schedAt = round * 1000 + seq * 40 + ci * 20;
+        const stale = candidate === "direct-u1" && app.id === HEAD_POLL.id && round !== 1;
+        const doneAt = schedAt + (stale ? 0.4 : 12.25);
+        const answer = app.id === "w" ? { sha: candidate === "direct-u1" && round === 2 ? "bad" : "ok" } : { sha: "h", head: stale ? best - 5 : best };
+        records.push({ round, block, workload: app.id, action: a, seq, candidate, scheduledMs: schedAt, sent: true, schedAt, doneAt, latencyMs: Math.round(doneAt - schedAt),
+          requests: [{ method, key, sentAt: schedAt + 0.1, doneAt, sentLagMs: 0, ms: Math.round(doneAt - schedAt), bytes: 66, error: null, ...answer }] });
+        const at = { round, seq, via: "key" };
+        if (stale) lines.push({ t: schedAt + 0.2, tag: candidate, up: "u1", items: [{ method, key }], at, absorbed: true, ms: 0.1, fault: { id: "fault.0", kind: "lag", applied: true, replayHead: best - 5, currentHead: best, bestHead: best, replayAgeMs: 24000 }, status: 200 });
+        else lines.push({ t: schedAt + 0.2, sentAt: schedAt + 0.2, tag: candidate, up: ci ? "u1" : "u2", items: [{ method, key }], at, batch: false, status: 200, ms: 10 });
+      }
+    }
+  }
+  const counters = Object.fromEntries(candidates.map((c) => [c, lines.filter((d) => d.tag === c).length]));
+  const facts = { stopReason: null, upstreams: ups.map((slug) => ({ slug, eligible: true, url: "local mock" })), heldRequests: {}, blockedMethods: {}, pilot: false, host: { cpus: 8, loadAverage: { start: [1, 1, 1], end: [2, 2, 2] } } };
+  const measureStartMs = 800, measureEndMs = 4200;
+  const live = scoreInjected({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, counters, facts, schedule, roundStarts, planned, headStaleBlocks: 2 });
+
+  // The run directory as the live run writes it.
+  const dir = scratch();
+  const ndjson = (rows) => rows.map((r) => JSON.stringify(r) + "\n").join("");
+  fs.mkdirSync(path.join(dir, "frozen"));
+  fs.writeFileSync(path.join(dir, "frozen/workloads.json"), JSON.stringify(workloads));
+  fs.writeFileSync(path.join(dir, "frozen/schedule.json"), JSON.stringify(schedule));
+  fs.writeFileSync(path.join(dir, "frozen/scoring.json"), JSON.stringify({ headStaleBlocks: 2 }));
+  fs.writeFileSync(path.join(dir, "calls.ndjson"), ndjson(lines));
+  fs.writeFileSync(path.join(dir, "requests.ndjson"), ndjson(records));
+  fs.writeFileSync(path.join(dir, "references.ndjson"), ndjson(Object.values(references)));
+  fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ kind: "injected", pilot: false, candidates: candidates.map((id) => ({ id })), rounds: { planned: 4, completed: 3 } }));
+  fs.writeFileSync(path.join(dir, "provenance.json"), JSON.stringify({
+    measureStartMs, measureEndMs, stopReason: null, upstreams: facts.upstreams, heldRequests: {}, blockedMethods: {}, loadAverage: facts.host.loadAverage, cpus: 8,
+    crossCheck: live.crossCheck, roundStarts, plannedReads: planned,
+  }));
+  const rescored = scoreInjected(loadRun(dir));
+  for (const k of ["workloads", "actions", "phases", "exposure", "crossCheck", "bypass"]) assert.deepEqual(rescored[k], live[k], k);
+
+  // The head-poll verdict is judged by the staleness rule over the fault phase, not dropped as unverifiable.
+  const head = live.workloads.find((w) => w.id === HEAD_POLL.id).results;
+  assert.deepEqual(head.map((r) => [r.candidate, r.useful, r.wrong, r.unverifiable, r.neverSent]), [["lasso", 2, 0, 0, 0], ["direct-u1", 0, 2, 0, 0]]);
+  assert.deepEqual(live.workloads.find((w) => w.id === "w").results.map((r) => [r.candidate, r.useful, r.wrong]), [["lasso", 2, 0], ["direct-u1", 1, 1]]);
+  assert.ok(Object.values(live.crossCheck).every((c) => c.ok), JSON.stringify(live.crossCheck));
+  assert.equal(live.actions.filter((a) => a.round === 4 && a.outcome === "neverSent").length, 2 * workloads.length);
+  const lag = live.exposure.find((e) => e.kind === "lag").segments[0].results.find((r) => r.candidate === "direct-u1");
+  assert.deepEqual([lag.exposedReads, lag.silentError], [2, 2]);
 });
 
 test("the daily run and its 30-minute guard on each side are off limits, every day", () => {
