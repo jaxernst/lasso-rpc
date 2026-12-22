@@ -663,7 +663,8 @@ defmodule LassoCore.LogProof do
   defp read_rows(_rows, _acc), do: {:unverified, :malformed_answer}
 
   defp read_row(row) when is_map(row) do
-    with {:ok, hash} <- sized(Map.get(row, "blockHash"), 32),
+    with :ok <- exact_keys(row),
+         {:ok, hash} <- sized(Map.get(row, "blockHash"), 32),
          {:ok, number} <- number(Map.get(row, "blockNumber")),
          {:ok, position} <- number(Map.get(row, "transactionIndex")),
          {:ok, index} <- number(Map.get(row, "logIndex")),
@@ -678,6 +679,13 @@ defmodule LassoCore.LogProof do
   end
 
   defp read_row(_row), do: :error
+
+  # A key a case-insensitive client takes for a field the proof reads, beside or instead of its
+  # exact spelling, leaves the row unreadable.
+  defp exact_keys(row),
+    do: if(:lists.any(&aliased?/1, Map.keys(row)), do: :error, else: :ok)
+
+  defp aliased?(key), do: LogFilter.alias_of(key) != nil
 
   defp row_topics([topic | rest], acc) do
     case sized(topic, 32) do

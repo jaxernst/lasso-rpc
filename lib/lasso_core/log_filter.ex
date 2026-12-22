@@ -15,14 +15,31 @@ defmodule LassoCore.LogFilter do
   @positions 4
   @unknown_addresses 1_024
   @unknown_topics 128
-  @exact ["address", "topics", "fromBlock", "toBlock", "blockHash", "blockNumber"]
+  @exact [
+    "address",
+    "topics",
+    "data",
+    "fromBlock",
+    "toBlock",
+    "blockHash",
+    "blockNumber",
+    "transactionIndex",
+    "transactionHash",
+    "logIndex",
+    "removed"
+  ]
   @folded %{
     "address" => "address",
     "topics" => "topics",
+    "data" => "data",
     "fromblock" => "fromBlock",
     "toblock" => "toBlock",
     "blockhash" => "blockHash",
-    "blocknumber" => "blockNumber"
+    "blocknumber" => "blockNumber",
+    "transactionindex" => "transactionIndex",
+    "transactionhash" => "transactionHash",
+    "logindex" => "logIndex",
+    "removed" => "removed"
   }
   @tags [nil, "latest", "pending", "safe", "finalized", "earliest"]
 
@@ -75,10 +92,10 @@ defmodule LassoCore.LogFilter do
   @spec alias_of(term()) :: binary() | nil
   def alias_of(key) when key in @exact, do: nil
 
-  # Every name starts with one of these bytes and, casefolded from any spelling, fits in 13.
+  # Every name starts with one of these bytes and, casefolded from any spelling, fits in 4 to 17.
   def alias_of(<<first, _::binary>> = key)
-      when first in [?a, ?A, ?t, ?T, ?b, ?B, ?f, ?F] and byte_size(key) >= 6 and
-             byte_size(key) <= 13,
+      when first in [?a, ?A, ?t, ?T, ?d, ?D, ?f, ?F, ?b, ?B, ?l, ?L, ?r, ?R] and
+             byte_size(key) >= 4 and byte_size(key) <= 17,
       do: Map.get(@folded, :string.casefold(key))
 
   def alias_of(_key), do: nil

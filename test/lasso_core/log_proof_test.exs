@@ -114,6 +114,58 @@ defmodule LassoCore.LogProofTest do
         assert {:contradicted, _, _} = LogProof.compare([block], narrow, [alien])
       end
 
+      test "a row a client could read otherwise than the proof is unreadable", ctx do
+        %{header: header, logs: logs, block: block} = ctx
+        whole = %{"blockHash" => header["hash"]}
+        k = div(length(logs), 2)
+        row = Enum.at(logs, k)
+
+        recased =
+          for field <-
+                ~w(address topics data blockNumber blockHash transactionIndex logIndex removed transactionHash),
+              spelling <- [String.upcase(field), String.capitalize(field)],
+              spelling != field,
+              do: Map.put(row, spelling, Map.get(row, field, false))
+
+        odd = [
+          Map.put(row, "data", "0xz"),
+          Map.update!(row, "data", fn "0x" <> hex -> "0X" <> hex end),
+          Map.put(row, "blockHash", nil),
+          Map.put(row, "logIndex", 5),
+          Map.put(row, "removed", "false"),
+          Map.update!(row, "topics", fn [topic | rest] -> [[topic] | rest] end),
+          Map.update!(row, "topics", fn [topic | rest] -> [topic <> "00" | rest] end)
+        ]
+
+        for changed <- recased ++ odd do
+          assert {:unverified, :malformed_answer} =
+                   LogProof.compare([block], whole, List.replace_at(logs, k, changed)),
+                 inspect(changed)
+        end
+      end
+
+      test "spellings every client reads alike match, and a removed log is altered", ctx do
+        %{header: header, logs: logs, block: block} = ctx
+        whole = %{"blockHash" => header["hash"]}
+        k = div(length(logs), 2)
+        row = Enum.at(logs, k)
+
+        alike = [
+          Map.put(row, "blockTimestamp", "0x1"),
+          Map.update!(row, "data", fn "0x" <> hex -> "0x" <> String.upcase(hex) end),
+          Map.update!(row, "address", fn "0x" <> hex -> "0X" <> hex end),
+          Map.update!(row, "blockNumber", fn "0x" <> hex -> "0x00" <> hex end)
+        ]
+
+        for changed <- alike do
+          assert {:matched, _} =
+                   LogProof.compare([block], whole, List.replace_at(logs, k, changed))
+        end
+
+        removed = List.replace_at(logs, k, Map.put(row, "removed", true))
+        assert {:contradicted, :altered, _} = LogProof.compare([block], whole, removed)
+      end
+
       test "receipts that lie with the answer fail their root", ctx do
         %{header: header, receipts: receipts, logs: logs} = ctx
         k = div(length(logs), 2)
