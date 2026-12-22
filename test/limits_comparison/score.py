@@ -327,7 +327,7 @@ def report(data_dir, out=sys.stdout):
     outcomes = [v for _, v in verdicts]
     side = side_totals(agg)
     if not verified:
-        write("none: the isolation check did not pass")
+        write("C does not earn it; the fix is B′ (isolation check failed)")
     else:
         scored = any(run["mode"] in ("burst", "steady") for run in runs.values())
         for line in verdict(outcomes, SCORED_PAIRS if scored else len(outcomes), side):
