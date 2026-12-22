@@ -53,15 +53,18 @@ export function limiterWaits(actions, dispatches) {
   });
 }
 
-// Per candidate in one workload: actions the limiter delayed, those of them that were late, wrong
-// or an error, and the longest wait. An unverifiable action is dropped for every candidate, so a
+// Per candidate in one workload: actions the limiter delayed and the longest wait on any of them,
+// and those that were late, wrong or an error with the longest wait on those. An unverifiable action is dropped for every candidate, so a
 // delay on one cannot change a verdict.
 export function limiterDelayCounts(actions) {
   const delayed = actions.filter((a) => a.limiterWaitMs !== null && a.limiterWaitMs !== undefined);
+  const notUseful = delayed.filter((a) => ["late", "wrong", "error"].includes(a.outcome));
+  const longest = (list) => list.reduce((max, a) => Math.max(max, a.limiterWaitMs), 0);
   return {
     limiterDelayed: delayed.length,
-    limiterDelayedNotUseful: delayed.filter((a) => ["late", "wrong", "error"].includes(a.outcome)).length,
-    limiterMaxWaitMs: delayed.reduce((max, a) => Math.max(max, a.limiterWaitMs), 0),
+    limiterMaxWaitMs: longest(delayed),
+    limiterDelayedNotUseful: notUseful.length,
+    limiterMaxWaitNotUsefulMs: longest(notUseful),
   };
 }
 
@@ -70,7 +73,7 @@ export function limiterDelayCounts(actions) {
 // unverifiable actions are reported and void nothing.
 export function limiterGaps(countsByCandidate) {
   const hit = Object.entries(countsByCandidate).filter(([, n]) => n.limiterDelayedNotUseful > 0);
-  return hit.length ? [`the rate limiter delayed actions that were not useful (${hit.map(([c, n]) => `${c} ${n.limiterDelayedNotUseful}, longest wait ${n.limiterMaxWaitMs} ms`).join("; ")})`] : [];
+  return hit.length ? [`the rate limiter delayed actions that were not useful (${hit.map(([c, n]) => `${c} ${n.limiterDelayedNotUseful}, longest wait on those ${n.limiterMaxWaitNotUsefulMs} ms`).join("; ")})`] : [];
 }
 
 // Scores every scheduled action. `records` has one entry per round, workload, action and

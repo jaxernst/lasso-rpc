@@ -35,7 +35,7 @@ export function retryAfterSeconds(header, nowMs = Date.now()) {
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 
 // Whether a calls.ndjson line is a request the proxy forwarded upstream.
-export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.halted && !d.abandoned;
+export const forwarded = (d) => !d.refused && !d.held && !d.blocked && !d.halted && !d.abandoned && !d.closed;
 
 // The most requests in any one-second window, from events of { at, n } in milliseconds.
 export function peakPerSecond(events) {
@@ -49,9 +49,6 @@ export function peakPerSecond(events) {
   return peak;
 }
 
-// A first-in, first-out cap on requests per sliding one-second window: a send at time t counts
-// against every window that holds t, so no window of 1000 ms carries more than `perSecond`. A batch
-// counts once per element; one larger than the cap goes out alone into an empty window.
 // Milliseconds from `now` until n more requests fit a window of at most `cap`, given earlier sends
 // of { at, n }; 0 when they fit already.
 export function windowWaitMs(sent, n, now, cap) {
@@ -79,6 +76,10 @@ export function replayWindow(arrivals, cap) {
   });
 }
 
+// A first-in, first-out cap on requests per sliding one-second window: a send at time t counts
+// against every window that holds t, so no window of 1000 ms carries more than `perSecond`. A batch
+// counts once per element; one larger than the cap goes out alone into an empty window. Only a
+// granted request takes a place in the window.
 export class WindowLimiter {
   constructor(perSecond, clock) {
     this.cap = perSecond;
@@ -86,31 +87,50 @@ export class WindowLimiter {
     this.sent = [];
     this.waiting = 0;
     this.tail = Promise.resolve();
+    this.closed = false;
+    this.stopped = new Promise((resolve) => { this.stop = resolve; });
   }
 
-  // Resolves to { at, waited } once n requests may go out at `at`. `waited` is true only when the
-  // limiter held this request: the window was full, or earlier requests were already waiting.
   waitMs(n, now) {
     while (this.sent.length && now - this.sent[0].at >= 1000) this.sent.shift();
     return windowWaitMs(this.sent, n, now, this.cap);
   }
 
-  take(n) {
+  // Resolves to { at, waited, dropped } once n requests may go out at `at`. `waited` is true only
+  // when the limiter held this request: the window was full, or earlier requests were already
+  // waiting. A queued request whose sender is `gone` before its grant, or that is still queued at
+  // close, is dropped without a place in the window.
+  take(n, gone = () => false) {
     const now = this.clock();
-    if (this.waiting === 0 && this.waitMs(n, now) === 0) {
+    if (this.waiting === 0 && !this.closed && this.waitMs(n, now) === 0) {
       this.sent.push({ at: now, n });
-      return Promise.resolve({ at: now, waited: false });
+      return Promise.resolve({ at: now, waited: false, dropped: false });
     }
     this.waiting++;
     const turn = this.tail.then(async () => {
-      for (let ms = this.waitMs(n, this.clock()); ms > 0; ms = this.waitMs(n, this.clock())) await sleep(ms);
+      for (;;) {
+        if (this.closed || gone()) {
+          this.waiting--;
+          return { at: this.clock(), waited: true, dropped: true };
+        }
+        const ms = this.waitMs(n, this.clock());
+        if (ms <= 0) break;
+        await Promise.race([sleep(ms), this.stopped]);
+      }
       const at = this.clock();
       this.sent.push({ at, n });
       this.waiting--;
-      return { at, waited: true };
+      return { at, waited: true, dropped: false };
     });
     this.tail = turn;
     return turn;
+  }
+
+  // Drops every queued request and resolves once the queue is empty.
+  close() {
+    this.closed = true;
+    this.stop();
+    return this.tail;
   }
 }
 
@@ -127,6 +147,7 @@ export class Recorder {
     this.holdFile = null;
     this.holdSeenMs = null;
     this.ceilings = ceilings;
+    this.closed = false;
     this.limiters = {};
     this.sent = {};
     this.paced = {};
@@ -184,7 +205,7 @@ export class Recorder {
     }
     let gone = false;
     res.on("close", () => { if (!res.writableFinished) gone = true; });
-    const { at: sentAt, waited } = await this.limiters[slug].take(items.length);
+    const { at: sentAt, waited, dropped } = await this.limiters[slug].take(items.length, () => gone);
     const queuedMs = Math.round((sentAt - startMs) * 10) / 10;
     const pacing = waited ? { queuedMs, paced: true } : {};
     if (waited) {
@@ -194,6 +215,10 @@ export class Recorder {
     if (gone) {
       this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, abandoned: true });
       return;
+    }
+    if (dropped) {
+      this.#write({ t: startMs, sentAt, tag, up: slug, items, ...pacing, closed: true });
+      return reply(res, 503, id, "live trial proxy is closing");
     }
     const hold = this.heldBy();
     if (hold) {
@@ -255,13 +280,18 @@ export class Recorder {
     } else this.retryAfterS[slug] = Math.max(this.retryAfterS[slug] ?? 0, asked);
     this.pausedUntil[slug] = Math.max(this.pausedUntil[slug] ?? 0, this.clock() + pauseS * 1000);
     const headers = Object.fromEntries([...r.headers].filter(([k]) => /^(retry-after|x?-?ratelimit|content-type)/i.test(k)));
-    fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
+    if (!this.closed) fs.writeSync(this.throttleLog, JSON.stringify({ t: this.clock(), tag, up: slug, status: r.status, headers, body: this.sanitize(text.slice(0, 500)), retryAfterS: asked, pauseS }) + "\n");
   }
 
-  #write(entry) { fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }
+  #write(entry) { if (!this.closed) fs.writeSync(this.log, JSON.stringify(entry) + "\n"); }
 
+  // Drops queued requests (each logged as closed), stops the listeners, then closes the logs; a
+  // handler that finishes later writes nothing.
   async close() {
+    await Promise.all(Object.values(this.limiters).map((l) => l.close()));
+    await new Promise((resolve) => setImmediate(resolve));
     await Promise.all(this.servers.map((s) => new Promise((resolve) => { s.closeAllConnections?.(); s.close(resolve); })));
+    this.closed = true;
     fs.closeSync(this.log);
     fs.closeSync(this.throttleLog);
   }
