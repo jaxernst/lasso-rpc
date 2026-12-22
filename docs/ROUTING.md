@@ -196,10 +196,14 @@ resource class (state, proofs, traces, blocks, receipts or logs), so an
 `eth_call` refusal and an `eth_getBalance` refusal at the same depth describe the
 same pruned state. Hints need a qualified request age plus fresh failure
 witnesses; head lag, empty results and zero values do not establish missing
-history. A recognized pruned-state refusal (such as geth's `missing trie node`)
-to a replay-safe state, proof or trace read of a block below the accepted head
-does not spend the read's dispatch budget, so the read can reach an archive
-behind several full nodes; the deadline and the admission cap still bound it.
+history. A success older than 30 minutes still vetoes a deeper refusal, so a
+route refused twice by chance keeps what it served; nine fresh refusals from
+distinct requests, all deeper than every success of the last 30 minutes,
+overrule it, so a window that shrank is learned again. A recognized pruned-state
+refusal (such as geth's `missing trie node`) to a replay-safe state, proof or
+trace read of a block below the accepted head does not spend the read's dispatch
+budget, so the read can reach an archive behind several full nodes; the deadline
+and the admission cap still bound it.
 Block, receipt and log reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.

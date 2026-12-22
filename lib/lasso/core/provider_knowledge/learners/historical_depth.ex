@@ -13,6 +13,11 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
   @version 4
   @retention_ms :timer.hours(24 * 30)
   @freshness_ms :timer.minutes(30)
+  # Successes older than the freshness window still veto fresh refusals, so a
+  # sparse rotating route refused twice by chance keeps what it served. Nine
+  # surviving refusals from distinct requests, all deeper than every fresh
+  # success, overrule them, so a window that shrank is learned again.
+  @overruling_refusals 9
   @max_state_bytes 16_384
   @enforce_keys [:key, :epoch, :bracket]
   defstruct @enforce_keys ++ [:method, :observed_at_ms, :hint, :memory, classification: :unknown]
@@ -260,25 +265,29 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
     age_bound = supported(age_failures, &elem(&1, 2), :asc)
     height_bound = supported(height_failures, &(elem(&1, 4) |> elem(0)), :desc)
 
-    age_monotone? =
-      is_map(age_bound) and
-        Enum.all?(successes, fn {_, _, age, _, _} ->
-          is_integer(age) and Enum.all?(age_failures, &(age < elem(&1, 2)))
-        end)
+    below_age = &age_below?(&1, age_failures)
+    below_height = &height_below?(&1, height_failures)
+    recent = Enum.filter(successes, &(now_ms - elem(&1, 0) < @freshness_ms))
 
-    height_monotone? =
-      is_map(height_bound) and
-        Enum.all?(successes, fn {_, _, _, _, height} ->
-          not is_nil(height) and
-            Enum.all?(height_failures, &(elem(elem(&1, 4), 1) < elem(height, 0)))
-        end)
-
-    {coordinate, bound} =
+    {coordinate, bound, counted, witnesses} =
       cond do
-        age_monotone? -> {:age, age_bound}
-        height_monotone? -> {:height, height_bound}
-        length(fresh) >= 2 -> {:non_monotone, nil}
-        true -> {:unknown, nil}
+        monotone?(age_bound, successes, below_age) ->
+          {:age, age_bound, successes, 2}
+
+        monotone?(height_bound, successes, below_height) ->
+          {:height, height_bound, successes, 2}
+
+        overruled?(age_bound, age_failures, recent, below_age) ->
+          {:age, age_bound, recent, @overruling_refusals}
+
+        overruled?(height_bound, height_failures, recent, below_height) ->
+          {:height, height_bound, recent, @overruling_refusals}
+
+        length(fresh) >= 2 ->
+          {:non_monotone, nil, successes, 2}
+
+        true ->
+          {:unknown, nil, successes, 2}
       end
 
     {_, _, resource} = state.key
@@ -293,9 +302,9 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
           method: method,
           value: bound.value,
           support: %{
-            largest_success: maximum_age(successes),
+            largest_success: maximum_age(counted),
             smallest_failure: bound.value,
-            distinct_failure_requests: 2,
+            distinct_failure_requests: witnesses,
             failure_window_ms: bound.latest_at_ms - bound.earliest_at_ms
           },
           learner: __MODULE__,
@@ -364,6 +373,21 @@ defmodule Lasso.RPC.ProviderKnowledge.Learners.HistoricalDepth do
         retained_until_ms: latest + @retention_ms
       }
     end
+  end
+
+  defp age_below?({_, _, age, _, _}, failures) do
+    is_integer(age) and Enum.all?(failures, &(age < elem(&1, 2)))
+  end
+
+  defp height_below?({_, _, _, _, height}, failures) do
+    not is_nil(height) and Enum.all?(failures, &(elem(elem(&1, 4), 1) < elem(height, 0)))
+  end
+
+  defp monotone?(bound, successes, below?), do: is_map(bound) and Enum.all?(successes, below?)
+
+  defp overruled?(bound, failures, recent, below?) do
+    length(Enum.uniq_by(failures, &elem(&1, 3))) >= @overruling_refusals and
+      monotone?(bound, recent, below?)
   end
 
   defp supported(rows, value, direction) do

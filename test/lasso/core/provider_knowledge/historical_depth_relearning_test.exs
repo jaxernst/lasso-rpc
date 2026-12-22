@@ -97,7 +97,7 @@ defmodule Lasso.RPC.ProviderKnowledge.HistoricalDepthRelearningTest do
     nine = observe(eight, 8 * @minute, :archival, 5_000)
 
     assert hint(eight, 8 * @minute) == nil
-    assert %{value: 5_000} = hint(nine, 9 * @minute)
+    assert %{value: 5_000, support: %{distinct_failure_requests: 9}} = hint(nine, 9 * @minute)
   end
 
   test "a wrong hint defers without excluding, and the next success retracts it" do
