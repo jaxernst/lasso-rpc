@@ -33,8 +33,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   use Lasso.Test.LassoIntegrationCase
 
   alias Lasso.BlockSync.Registry
-  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Core.Support.CircuitBreaker
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
   alias Lasso.RPC.RoutingEvidence.Workload
