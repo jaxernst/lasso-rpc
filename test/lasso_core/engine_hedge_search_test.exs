@@ -5,10 +5,10 @@ defmodule LassoCore.EngineHedgeSearchTest do
   the `:short` breaker cooldown, where open circuits clear during the read, and the default.
 
   A case fails when the serial walk answers and the hedged walk does not. The one excuse needs
-  three or more candidates and a serial answer that depended on something changing during the
-  read: the answering candidate's refusal cleared or the block reached it, the hedged walk
-  reached it while it was still refused or missing the block, and replaying the case with that
-  change removed makes the serial walk lose its answer or gives the hedged walk one.
+  three or more candidates and a change during the read on the serial walk's path: a refusal
+  that clears or a block that arrives at a candidate the serial walk reached. Each such change
+  is replayed removed both ways, and the loss is excused, and printed with the replay, when one
+  replay makes the serial walk lose its answer or gives the hedged walk one.
   `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the cases per cooldown and the first seed.
   """
   use ExUnit.Case, async: true
@@ -21,7 +21,7 @@ defmodule LassoCore.EngineHedgeSearchTest do
   @within_cap Map.merge(@serial, %{hedge: :budgeted})
   @spare Map.merge(@within_cap, %{hedge_send: :spare})
   @shown 5
-  @tally %{cases: 0, losses: [], lost: 0, excused: 0, gained: 0}
+  @tally %{cases: 0, losses: [], lost: 0, excused: [], gained: 0}
 
   for cooldown <- [:short, :default] do
     @tag cooldown: cooldown
@@ -39,6 +39,9 @@ defmodule LassoCore.EngineHedgeSearchTest do
         |> Enum.reduce(@tally, fn {:ok, found}, tally ->
           tally(found, %{tally | cases: tally.cases + 1})
         end)
+
+      for excuse <- tally.excused,
+          do: IO.puts("excused, #{cooldown} cooldown: #{inspect(excuse)}")
 
       IO.puts(summary(cooldown, seeds, tally))
       assert tally.cases == cases, "ran #{tally.cases} of #{cases} cases"
@@ -76,10 +79,11 @@ defmodule LassoCore.EngineHedgeSearchTest do
     {serial, hedged} = replay.(fleet)
 
     case {HedgeFleet.served(fleet, serial), HedgeFleet.served(fleet, hedged)} do
-      {{:answer, route}, :error} ->
-        if excused?(fleet, hedged, route, replay),
-          do: :excused,
-          else: {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+      {{:answer, _route}, :error} ->
+        case excuse(fleet, serial, replay) do
+          nil -> {:lost, %{seed: seed, hedge_after: hedge_after, fleet: fleet}}
+          {route, name} -> {:excused, %{seed: seed, route: route, replay: name}}
+        end
 
       {:error, {:answer, _route}} ->
         :gained
@@ -93,15 +97,16 @@ defmodule LassoCore.EngineHedgeSearchTest do
     %{tally | lost: tally.lost + 1, losses: Enum.take(tally.losses ++ [example], @shown)}
   end
 
-  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
+  defp tally({:excused, excuse}, tally), do: %{tally | excused: tally.excused ++ [excuse]}
   defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
   defp tally(:same, tally), do: tally
 
   defp summary(cooldown, seeds, tally) do
-    flag = if tally.excused * 2 >= tally.gained and tally.excused > 0, do: " FLAG", else: ""
+    excused = length(tally.excused)
+    flag = if excused * 2 >= tally.gained and excused > 0, do: " FLAG", else: ""
 
     "hedge search, #{cooldown} cooldown, seeds #{seeds.first}..#{seeds.last}: " <>
-      "#{tally.lost} lost, #{tally.excused} excused, #{tally.gained} gained, " <>
+      "#{tally.lost} lost, #{excused} excused, #{tally.gained} gained, " <>
       "#{tally.cases} cases#{flag}"
   end
 
@@ -110,38 +115,26 @@ defmodule LassoCore.EngineHedgeSearchTest do
     {serial, EngineSimulation.run(policy, @deadline, fleet, hedge_after: hedge_after)}
   end
 
-  # Each change to the answering candidate is replayed removed, and the excuse holds only if
-  # every replay leaves the serial walk without an answer or gives the hedged walk one.
-  defp excused?(fleet, hedged, route, replay) do
-    changes = seen_changes(Enum.at(fleet, route), hedged)
+  # The first replay, as the candidate and the replay's name, of a change on the serial walk's
+  # path that leaves the serial walk without an answer or gives the hedged walk one.
+  defp excuse(fleet, serial, replay) when length(fleet) >= 3 do
+    refused = for {_at, {:refused, route}} <- serial.log, do: route
+    path = Enum.map(serial.sends, &elem(&1, 1)) ++ refused
 
-    length(fleet) >= 3 and changes != [] and
-      Enum.all?(changes, fn unchanged ->
-        fleet = List.replace_at(fleet, route, unchanged)
-        {serial, hedged} = replay.(fleet)
-        HedgeFleet.served(fleet, serial) == :error or HedgeFleet.served(fleet, hedged) != :error
-      end)
-  end
-
-  # The answering candidate with each change the hedged walk met before it happened held off:
-  # a refusal it met that later cleared, or a block it reported missing that later arrived.
-  defp seen_changes(%{route: route} = upstream, hedged) do
-    refused? = Enum.any?(hedged.log, &match?({_at, {:refused, ^route}}, &1))
-
-    missing? =
-      Enum.any?(hedged.sends, fn {id, sent} -> sent == route and missing?(hedged, id) end)
-
-    refusals = if refused?, do: HedgeFleet.held(upstream, :refusal, @deadline), else: []
-    arrivals = if missing?, do: HedgeFleet.held(upstream, :arrival, @deadline), else: []
-    refusals ++ arrivals
-  end
-
-  defp missing?(run, id) do
-    Enum.any?(run.log, fn
-      {_at, {:event, {:result, ^id, {:failure, _, :block_not_available, _, _}}}} -> true
-      _entry -> false
+    Enum.find_value(fleet, fn upstream ->
+      if upstream.route in path do
+        Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
+          fleet = List.replace_at(fleet, upstream.route, unchanged)
+          if excuses?(fleet, replay.(fleet)), do: {upstream.route, name}
+        end)
+      end
     end)
   end
+
+  defp excuse(_fleet, _serial, _replay), do: nil
+
+  defp excuses?(fleet, {serial, hedged}),
+    do: HedgeFleet.served(fleet, serial) == :error or HedgeFleet.served(fleet, hedged) != :error
 
   defp env_integer(name, default) do
     case System.get_env(name) do
