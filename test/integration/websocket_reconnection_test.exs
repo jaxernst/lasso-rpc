@@ -218,7 +218,6 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
 
       assert metadata.attempt == 1
       assert measurements.delay_ms == 0
-      assert measurements.jitter_ms == 0
 
       cleanup_connection(endpoint)
     end
@@ -251,8 +250,6 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       assert meta1.attempt == 1
       # First attempt is immediate
       assert m1.delay_ms == 0
-      # No jitter on first attempt
-      assert m1.jitter_ms == 0
 
       cleanup_connection(endpoint)
     end
@@ -282,14 +279,12 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       # First attempt - immediate (no jitter)
       {:ok, measurements, _} = TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
-      # First attempt should have no jitter (it's immediate)
-      assert measurements.jitter_ms == 0
       assert measurements.delay_ms == 0
 
       cleanup_connection(endpoint)
     end
 
-    test "caps delay at 10 seconds and spreads waits from half to all of it", %{chain: chain} do
+    test "caps delay at 10 seconds and spreads waits from 6 to 10 seconds", %{chain: chain} do
       {:ok, _} = start_supervised(TestSupport.FailureInjector)
 
       # A 15 s interval puts the second reconnect past the 10 s cap. The LassoCore.Reconnect
@@ -298,8 +293,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       waits =
         for n <- 1..5 do
           measurements = capped_second_reconnect(chain, "cap#{n}")
-          assert measurements.delay_ms in 5_000..10_000
-          assert measurements.jitter_ms == 10_000 - measurements.delay_ms
+          assert measurements.delay_ms in 6_000..10_000
           measurements.delay_ms
         end
 

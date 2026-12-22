@@ -8,21 +8,25 @@ defmodule LassoCore.Breaker do
 
   @type phase :: :closed | :open | :half_open
   @type mode :: :shared | :dedicated
-  @type retry_hint :: {:some, non_neg_integer()} | :none
+  @type admission :: :half_open | :closed | :unleased
 
   @doc """
-  Whether a retriable failure counts against a breaker in `phase`. A breaker shared across
-  profiles counts only provider-wide failures: a server or network error always, an
-  authentication refusal never, a timeout only when it ends a half-open trial, and anything
-  else as the error marks itself.
+  Whether a retriable failure counts against a breaker, given how its attempt was admitted:
+  under the half-open lease, while closed, or reported with no lease, as a WebSocket
+  connection reports its own connects and drops. A breaker shared across profiles counts only
+  provider-wide failures: a server or network error always, an authentication refusal never,
+  and anything else as the error marks itself. A timeout counts only for a half-open attempt.
+  Elsewhere it shows only that the provider was slower than one attempt's share of one
+  request's budget; but the lease admits one attempt at a time, so a neutral half-open timeout
+  would let callers wait on the same hanging provider one after another.
   """
-  @spec counts?(mode(), phase(), atom(), boolean()) :: boolean()
+  @spec counts?(mode(), admission(), atom(), boolean()) :: boolean()
   def counts?(:shared, :half_open, :timeout, _marked), do: true
-  def counts?(:shared, _phase, :server_error, _marked), do: true
-  def counts?(:shared, _phase, :network_error, _marked), do: true
-  def counts?(:shared, _phase, :timeout, _marked), do: false
-  def counts?(:shared, _phase, :auth_error, _marked), do: false
-  def counts?(_mode, _phase, _category, marked), do: marked
+  def counts?(:shared, _admission, :server_error, _marked), do: true
+  def counts?(:shared, _admission, :network_error, _marked), do: true
+  def counts?(:shared, _admission, :timeout, _marked), do: false
+  def counts?(:shared, _admission, :auth_error, _marked), do: false
+  def counts?(_mode, _admission, _category, marked), do: marked
 
   @doc """
   How many successes close the breaker: one after an opening by a rate limit or a failed
@@ -65,14 +69,6 @@ defmodule LassoCore.Breaker do
 
   def failure(:half_open, failures, _threshold), do: {:reopen, failures + 1}
   def failure(_phase, failures, _threshold), do: {:count, failures + 1}
-
-  @doc """
-  How long a breaker stays open after it opens or a trial fails: a rate limit's retry hint in
-  full, otherwise the configured cooldown, the same for every opening.
-  """
-  @spec cooldown(atom(), retry_hint(), non_neg_integer()) :: non_neg_integer()
-  def cooldown(:rate_limit, {:some, retry_after_ms}, _base), do: retry_after_ms
-  def cooldown(_category, _retry_hint, base), do: base
 
   @doc """
   The upper bound of a delay's jitter draw: a twentieth of the delay, divided toward zero, and

@@ -23,11 +23,10 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   When a circuit opens, a `recovery_deadline_ms` (monotonic timestamp) is set
   one cooldown ahead (`recovery_timeout`, 1 s by default, plus jitter). Both
   proactive timer recovery and traffic-triggered recovery are gated by this
-  deadline, and additional failures while open do not extend it. A failed
-  half-open trial, including one that times out, reopens the circuit for the
-  same cooldown, so a provider that stays down takes at most one trial per
-  cooldown from this breaker. A rate-limit error with a retry-after hint waits
-  the full hint instead.
+  deadline, and additional failures while open do not extend it. A counted
+  failure of a half-open attempt, including one that times out, reopens the
+  circuit for the same cooldown, so a provider that stays down takes at most
+  one half-open attempt per cooldown from this breaker.
 
   ## Snapshot Write-Through
 
@@ -62,7 +61,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     :instance_id,
     :transport,
     :failure_threshold,
-    :base_recovery_timeout,
+    :recovery_timeout,
     :success_threshold,
     :category_thresholds,
     :state,
@@ -77,7 +76,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     last_open_error: nil,
     consecutive_open_count: 0,
     recovery_deadline_ms: nil,
-    effective_recovery_delay: nil,
     recovery_timer_gen: 0,
     transition_generation: 0,
     process_epoch: nil,
@@ -97,7 +95,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           instance_id: String.t(),
           transport: transport(),
           failure_threshold: non_neg_integer(),
-          base_recovery_timeout: non_neg_integer(),
+          recovery_timeout: non_neg_integer(),
           success_threshold: non_neg_integer(),
           state: breaker_state(),
           failure_count: non_neg_integer(),
@@ -105,7 +103,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           success_count: non_neg_integer(),
           config: map(),
           recovery_deadline_ms: integer() | nil,
-          effective_recovery_delay: non_neg_integer() | nil,
           recovery_timer_gen: non_neg_integer(),
           transition_generation: non_neg_integer(),
           shared_mode: boolean()
@@ -594,7 +591,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
       instance_id: instance_id,
       transport: transport,
       failure_threshold: Map.get(config, :failure_threshold, 5),
-      base_recovery_timeout: Map.get(config, :recovery_timeout, 1_000),
+      recovery_timeout: Map.get(config, :recovery_timeout, 1_000),
       success_threshold: Map.get(config, :success_threshold, 2),
       category_thresholds: category_thresholds,
       half_open_max_inflight: half_open_max_inflight,
@@ -707,7 +704,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_call({:report_external_sync, outcome}, _from, state) do
-    new_state = apply_result(outcome, state)
+    new_state = apply_result(outcome, state, :unleased)
     {:reply, new_state.state, new_state}
   end
 
@@ -753,14 +750,14 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   @impl true
   def handle_cast({:report_external, outcome}, state) do
-    new_state = apply_result(outcome, state)
+    new_state = apply_result(outcome, state, :unleased)
     {:noreply, new_state}
   end
 
   @impl true
   def handle_cast(:open, state) do
     cancel_recovery_timer(state.recovery_timer_ref)
-    delay = state.base_recovery_timeout
+    delay = state.recovery_timeout
     delay_with_jitter = add_jitter(delay)
     new_gen = state.recovery_timer_gen + 1
     now = System.monotonic_time(:millisecond)
@@ -774,8 +771,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         recovery_timer_ref: timer_ref,
         recovery_timer_gen: new_gen,
         transition_generation: state.transition_generation + 1,
-        recovery_deadline_ms: now + delay_with_jitter,
-        effective_recovery_delay: delay
+        recovery_deadline_ms: now + delay_with_jitter
     }
 
     write_ets_state(new_state)
@@ -809,7 +805,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         last_open_error: nil,
         consecutive_open_count: 0,
         recovery_deadline_ms: nil,
-        effective_recovery_delay: nil,
         transition_generation: state.transition_generation + 1,
         control_health: :healthy
     }
@@ -963,7 +958,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     }
   end
 
-  # Runs only once the probation lease is held, so a busy lease leaves the recovery timer and
+  # Runs only once the half-open lease is held, so a busy lease leaves the recovery timer and
   # the pending dropped failure in place for the next caller.
   defp commit_exceptional_generation(%{state: :half_open}), do: :ok
 
@@ -1123,7 +1118,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
           true ->
             result
             |> normalize_transport_result()
-            |> apply_result(state_without_attempt)
+            |> apply_result(state_without_attempt, :half_open)
             |> release_half_open_attempt(attempt)
         end
 
@@ -1432,7 +1427,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   defp apply_control_signal(:neutral, state, _generation, _epoch), do: state
 
   defp apply_control_signal(:success, state, _generation, _epoch) do
-    apply_result({:ok, :control_success}, state)
+    apply_result({:ok, :control_success}, state, :closed)
   end
 
   defp apply_control_signal({:failure, category, breaker_penalty?}, state, _generation, _epoch) do
@@ -1443,16 +1438,16 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         breaker_penalty?: breaker_penalty?
       )
 
-    apply_result({:error, error}, state)
+    apply_result({:error, error}, state, :closed)
   end
 
-  defp apply_result(result, state) do
+  defp apply_result(result, state, admission) do
     case result do
       {:ok, _value} ->
         handle_success(state)
 
       {:error, %JError{retriable?: true} = reason} ->
-        if counts_against_breaker?(reason, state),
+        if counts_against_breaker?(reason, state, admission),
           do: handle_failure(reason, state),
           else: state
 
@@ -1466,7 +1461,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             transport: state.transport
           )
 
-        if jerr.retriable? and counts_against_breaker?(jerr, state),
+        if jerr.retriable? and counts_against_breaker?(jerr, state, admission),
           do: handle_failure(jerr, state),
           else: state
 
@@ -1487,9 +1482,13 @@ defmodule Lasso.Core.Support.CircuitBreaker do
     end
   end
 
-  defp counts_against_breaker?(%JError{category: category, breaker_penalty?: marked}, state) do
+  defp counts_against_breaker?(
+         %JError{category: category, breaker_penalty?: marked},
+         state,
+         admission
+       ) do
     mode = if state.shared_mode == true, do: :shared, else: :dedicated
-    Breaker.counts?(mode, state.state, category, marked not in [nil, false])
+    Breaker.counts?(mode, admission, category, marked not in [nil, false])
   end
 
   defp handle_success(state) do
@@ -1556,7 +1555,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         last_open_error: nil,
         consecutive_open_count: 0,
         recovery_deadline_ms: nil,
-        effective_recovery_delay: nil,
         transition_generation: state.transition_generation + 1,
         control_health: :healthy
     }
@@ -1577,7 +1575,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
   defp handle_failure(%JError{category: error_category} = error, state) do
     current_time = System.monotonic_time(:millisecond)
-    retry_hint = retry_hint(error)
 
     threshold =
       Breaker.failure_threshold(
@@ -1586,7 +1583,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
         state.failure_threshold
       )
 
-    cooldown = Breaker.cooldown(error_category, retry_hint, state.base_recovery_timeout)
+    cooldown = state.recovery_timeout
 
     case Breaker.failure(state.state, state.failure_count, threshold) do
       {:open, new_failure_count} ->
@@ -1605,7 +1602,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             recovery_timer_gen: new_gen,
             transition_generation: state.transition_generation + 1,
             recovery_deadline_ms: current_time + delay_with_jitter,
-            effective_recovery_delay: cooldown,
             last_open_error: extract_error_info(error)
         }
 
@@ -1645,7 +1641,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
             recovery_timer_gen: new_gen,
             transition_generation: state.transition_generation + 1,
             recovery_deadline_ms: now + delay_with_jitter,
-            effective_recovery_delay: cooldown,
             last_open_error: extract_error_info(error),
             consecutive_open_count: new_consecutive_open_count,
             opened_by_category: error_category
@@ -1891,19 +1886,6 @@ defmodule Lasso.Core.Support.CircuitBreaker do
   end
 
   defp truncate_error_message(other), do: inspect(other) |> truncate_error_message()
-
-  defp extract_retry_after(%JError{data: data}) when is_map(data) do
-    Map.get(data, :retry_after_ms) || Map.get(data, "retry_after_ms")
-  end
-
-  defp extract_retry_after(_), do: nil
-
-  defp retry_hint(error) do
-    case extract_retry_after(error) do
-      hint when hint in [nil, false] -> :none
-      retry_after_ms -> {:some, retry_after_ms}
-    end
-  end
 
   defp extract_error_info(%JError{code: code, category: category, message: msg}) do
     %{
