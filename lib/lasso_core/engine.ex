@@ -424,7 +424,8 @@ defmodule LassoCore.Engine do
   defp hedge?(_state), do: false
 
   defp hedge(%{next_id: id, sends: sends, deadline_us: deadline} = state) do
-    cap = if state.hedge_send == :spare, do: spare(state.max_sends), else: state.max_sends
+    %{hedge_send: send, max_sends: max} = state
+    cap = if send == :spare, do: spare(max), else: max
     state = %{state | next_id: id + 1, sends: sends + 1, max_sends: cap, hedged: true}
     state = %{state | hedge_id: id, hedge_result: :running}
     {state, [{:dispatch, id, :hedge, :next, :request, deadline}]}
@@ -581,7 +582,8 @@ defmodule LassoCore.Engine do
           {other, other}
       end
 
-    hedge = if state.hedge_result == :running, do: [state.hedge_id], else: []
+    %{hedge_id: hedge_id, hedge_result: hedge_result} = state
+    hedge = if hedge_result == :running, do: [hedge_id], else: []
     ids = :lists.sort(fn left, right -> left <= right end, pending ++ hedge)
     cancels = :lists.map(fn id -> {:cancel, id, cancel} end, ids)
 

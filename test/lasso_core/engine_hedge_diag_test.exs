@@ -51,7 +51,10 @@ defmodule LassoCore.EngineHedgeDiagTest do
     later = for r <- results, by.(r.hedged), answered.(r.serial), not by.(r.serial), do: r
 
     sooner =
-      for r <- results, by.(r.hedged), by.(r.serial), elem(r.hedged, 1) < elem(r.serial, 1),
+      for r <- results,
+          by.(r.hedged),
+          by.(r.serial),
+          elem(r.hedged, 1) < elem(r.serial, 1),
           do: elem(r.serial, 1) - elem(r.hedged, 1)
 
     behind = for r <- later, do: elem(r.serial, 1) - elem(r.hedged, 1)
