@@ -2,9 +2,17 @@ defmodule Lasso.Fleet.ControlSupervisor do
   @moduledoc false
   use GenServer
 
-  @spec child_spec({atom(), [Supervisor.child_spec() | module() | {module(), term()}]}) ::
+  @fleet_event [:lasso, :fleet, :configuration_unavailable]
+
+  @type children :: [Supervisor.child_spec() | module() | {module(), term()}]
+
+  # A subtree that cannot start at boot fails boot. Once running, an exited subtree
+  # restarts after a backoff of 1 s doubling to 30 s, emitting `event` before each wait.
+  @spec child_spec({atom(), children()} | {atom(), children(), :telemetry.event_name()}) ::
           Supervisor.child_spec()
-  def child_spec({name, _} = opts) do
+  def child_spec({name, children}), do: child_spec({name, children, @fleet_event})
+
+  def child_spec({name, _, _} = opts) do
     %{id: name, start: {__MODULE__, :start_link, [opts]}, type: :supervisor}
   end
 
@@ -46,15 +54,12 @@ defmodule Lasso.Fleet.ControlSupervisor do
     :ok
   end
 
-  defp start_subtree({name, children}),
+  defp start_subtree({name, children, _}),
     do: Supervisor.start_link(children, name: name, strategy: :one_for_one)
 
-  defp schedule({name, _} = opts, failures) do
+  defp schedule({name, _, event} = opts, failures) do
     delay = min(1_000 * Integer.pow(2, min(failures, 5)), 30_000)
-
-    :telemetry.execute([:lasso, :fleet, :configuration_unavailable], %{retry_ms: delay}, %{
-      subtree: name
-    })
+    :telemetry.execute(event, %{retry_ms: delay}, %{subtree: name})
 
     Process.send_after(self(), :restart, delay)
     {opts, nil, now(), failures + 1}
