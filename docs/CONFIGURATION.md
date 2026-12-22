@@ -97,6 +97,22 @@ verdict and keeps normal admission behavior until observed. This is protection
 against observed misconfiguration, not mandatory verification before first use.
 HTTP observations do not establish the identity of a separate WebSocket URL.
 
+A provider that switches to a different chain while Lasso is running is caught
+at its next identity probe: the scheduled one every `chain_identity_interval_ms`
+(30 minutes by default), or sooner if a routed request to it times out and
+schedules one. Until then Lasso keeps routing to it, and its head is compared
+like any other. In a profile with two head-observing upstreams, a taller wrong
+chain sets the mark the other is measured against, so Lasso treats the right
+provider as behind and can send `latest` reads to the wrong chain. With three or
+more, a head more than the agreement band (at most 20 blocks) above their lower
+median cannot set the mark. A rejection stops only the provider's HTTP route and
+HTTP head polls; a WebSocket route and its `newHeads` head carry on. The harm can
+outlast the window: a client that read the wrong chain's higher `latest` may keep
+waiting for that height after the provider is rejected, until the client
+restarts. A shorter `chain_identity_interval_ms` narrows the scheduled window at
+the cost of one `eth_chainId` call per upstream per interval: 48 a day at the
+default, 288 a day at 5 minutes, plus any probes that request timeouts schedule.
+
 ### Monitoring
 
 Controls probe frequency and the dashboard lag status threshold. Shared upstreams use the shortest configured probe interval across profiles; HTTP polling slows while WebSocket block updates are active.

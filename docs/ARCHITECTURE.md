@@ -848,7 +848,10 @@ stale fact, missing poll reference, wrong scope, or unqualified snapshot is
 qualified majority is also unknown to operators. For its lag component, any eligible
 transport means synced; all assessable transports must lag before it reports
 lagging. Circuit, rate-limit, and connection states still affect overall
-provider status.
+provider status. The Prometheus head lag gauge reports the round lag selection
+uses for the moving head, so it does not depend on a qualified reference: with
+two upstreams that disagree, the snapshot is ambiguous but each round still
+measures the lower one's lag.
 
 Declared age limits use a fresh, qualified head from the request's own profile.
 An uncorroborated, ambiguous, missing, or stale head leaves the age unknown.
