@@ -1413,11 +1413,13 @@ refuses it.
 
 ### scripts/check
 
-`scripts/check` is the local and CI gate; CI runs `scripts/check --full`. It runs the
+`scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
 cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
-suites, the harness and the distribution tests.
+suites, the harness and the distribution tests. CI runs each part of `--full`
+(`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the
+harness across runners with `mix test --partitions`.
 
 `scripts/request-cost` serves read, failover, batch and WebSocket request shapes through the
 harness on one scheduler and counts reductions and allocated words per request. `--check` compares each

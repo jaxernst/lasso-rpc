@@ -1,0 +1,30 @@
+name: Set up Lasso
+description: Installs Erlang, Elixir, Node and Foundry, restores deps and _build, and fetches deps.
+inputs:
+  cache:
+    description: Cache name. Jobs that build the same things share one; a new one starts from the check cache.
+    required: true
+runs:
+  using: composite
+  steps:
+    - uses: erlef/setup-beam@v1
+      with:
+        elixir-version: "1.18.4"
+        otp-version: "28.0.4"
+        version-type: strict
+    - uses: actions/cache@v4
+      with:
+        path: |
+          deps
+          _build
+          priv/plts
+        key: ${{ runner.os }}-${{ inputs.cache }}-28.0.4-1.18.4-${{ hashFiles('mix.lock') }}
+        restore-keys: ${{ runner.os }}-check-28.0.4-1.18.4-${{ hashFiles('mix.lock') }}
+    - uses: actions/setup-node@v4
+      with:
+        node-version: "22"
+    - uses: foundry-rs/foundry-toolchain@v1
+      with:
+        version: v1.4.4
+    - run: mix deps.get
+      shell: bash
