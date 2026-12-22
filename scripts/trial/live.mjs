@@ -691,13 +691,15 @@ async function main() {
 
     // Stop the candidates before reading the log, so every dispatch is in it.
     await Promise.all(children.map((c) => stop(c)));
+    // Counters are read after close, which logs every dispatch still in flight, so a request that
+    // arrives while the run winds down is in both the counters and the log.
+    recorderOpen = false;
+    await recorder.close();
     // A call a fault absorbed is still the candidate's call: it reached the proxy and was answered,
     // held or dropped there instead of upstream.
     const counters = Object.fromEntries(candidates.map((c) => [c, (recorder.counts[c] ?? 0) + (recorder.absorbed[c] ?? 0)]));
     const { refused, blocked, held, rateLimits } = recorder;
     const rateCeilings = Object.fromEntries(Object.entries(recorder.rateReport()).map(([u, r]) => [u, { ...r, ...PINS.rateCeilings[o.mock ? "mock" : u], batchCounting: "per element" }]));
-    recorderOpen = false;
-    await recorder.close();
     const lines = readLines(path.join(runDir, "calls.ndjson"));
 
     // Score. The facts are the ones provenance keeps, so a rescore names the same gaps.
