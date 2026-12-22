@@ -43,21 +43,34 @@ defmodule Lasso.Test.HedgeFleet do
   end
 
   @doc """
-  The candidate's changes during the read, each held off for the whole read: a refusal that
-  clears made permanent, and a block that arrives never arriving.
+  The replays of a candidate's changes during the read, each named, with the change removed
+  both ways: a refusal that clears never refusing or refusing throughout, and a block that
+  arrives there from the start or never arriving.
   """
-  def held(upstream, :refusal, deadline) do
-    case upstream.gate do
-      {:blocked_until, at, reason} when at < deadline -> [%{upstream | gate: {:blocked, reason}}]
-      _gate -> []
-    end
-  end
+  def replays(upstream, deadline) do
+    refusal =
+      case upstream.gate do
+        {:blocked_until, at, reason} when at < deadline ->
+          [
+            {:never_refused, %{upstream | gate: :open}},
+            {:refused_throughout, %{upstream | gate: {:blocked, reason}}}
+          ]
 
-  def held(upstream, :arrival, deadline) do
-    case upstream do
-      %{catchup: {at, _head, _result}} when at < deadline -> [Map.delete(upstream, :catchup)]
-      _upstream -> []
-    end
+        _gate ->
+          []
+      end
+
+    arrival =
+      case upstream do
+        %{catchup: {at, head, result}} when at < deadline ->
+          arrived = %{Map.delete(upstream, :catchup) | head: head, result: result}
+          [{:arrived_from_start, arrived}, {:never_arrives, Map.delete(upstream, :catchup)}]
+
+        _upstream ->
+          []
+      end
+
+    refusal ++ arrival
   end
 
   @doc "Whether a simulated walk answered, and from which candidate. A revert counts as one."

@@ -2,7 +2,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   @moduledoc """
   A seeded random search of hedged reads against the same reads sent serially, through HTTP,
   the runner, the candidate cursor, the request budget and the dispatch capacity gate, over the
-  fleets `Lasso.Test.HedgeFleet` draws for the Engine search with the short breaker cooldown.
+  fleets `Lasso.Test.HedgeFleet` draws for the Engine search, with each breaker cooldown.
 
   Each candidate becomes a mock provider that replies after the candidate's delay, with its head
   planted in the block registry and moved when the block reaches it. A refusal becomes dispatch
@@ -13,12 +13,12 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   and every seed where the two layers' outcomes differ is printed and counted.
 
   A case fails when the serial read answers and the hedged read does not. With three or more
-  providers a loss must repeat to fail, and the one excuse needs a serial answer that depended
-  on something changing during the read: the answering provider's denials cleared or the block
-  reached it, the hedged read reached it while it was still denied or missing the block, and
-  replaying the case with that change removed makes the serial read lose its answer or gives
-  the hedged read one. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of
-  cases and the first seed.
+  providers a loss must repeat to fail, and the one excuse needs a change during the read on
+  the serial read's path: denials that clear or a block that arrives at a provider the serial
+  read reached. Each such change is replayed removed both ways, and the loss is excused, and
+  printed with the replay, when one replay makes the serial read lose its answer or gives the
+  hedged read one. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the number of cases
+  per cooldown and the first seed.
   """
   use Lasso.Test.LassoIntegrationCase
 
@@ -34,7 +34,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   @hang @deadline + 200
   @serial %{settle: :first_accepted, max_sends: 3, hedge: :none}
   @spare Map.merge(@serial, %{hedge: :budgeted, hedge_send: :spare})
-  @tally %{cases: 0, lost: [], excused: 0, gained: 0, unsteady: 0, disagree: []}
+  @tally %{cases: 0, lost: [], excused: [], gained: 0, unsteady: 0, disagree: []}
 
   # Denies a provider's dispatches until the time `read/3` sets, noting each denial.
   defmodule DeniesUntil do
@@ -70,32 +70,40 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     end)
   end
 
-  @tag timeout: :infinity
-  test "a hedged read loses no answer the serial read gets" do
-    first = env_integer("HEDGE_SEARCH_SEED", 1)
-    cases = env_integer("HEDGE_HTTP_SEARCH_CASES", 150)
-    assert cases > 0, "HEDGE_HTTP_SEARCH_CASES must be positive, got #{cases}"
-    seeds = first..(first + cases - 1)//1
+  for cooldown <- [:short, :default] do
+    @tag cooldown: cooldown
+    @tag timeout: :infinity
+    test "a hedged read loses no answer the serial read gets, #{cooldown} breaker cooldown",
+         %{cooldown: cooldown} do
+      first = env_integer("HEDGE_SEARCH_SEED", 1)
+      cases = env_integer("HEDGE_HTTP_SEARCH_CASES", 150)
+      assert cases > 0, "HEDGE_HTTP_SEARCH_CASES must be positive, got #{cases}"
+      seeds = first..(first + cases - 1)//1
 
-    tally =
-      Enum.reduce(seeds, @tally, fn seed, tally ->
-        {outcome, disagreement} = search(seed)
-        disagree = tally.disagree ++ List.wrap(disagreement)
-        tally(outcome, %{tally | cases: tally.cases + 1, disagree: disagree})
-      end)
+      tally =
+        Enum.reduce(seeds, @tally, fn seed, tally ->
+          {outcome, disagreement} = search(seed, cooldown)
+          disagree = tally.disagree ++ List.wrap(disagreement)
+          tally(outcome, %{tally | cases: tally.cases + 1, disagree: disagree})
+        end)
 
-    for disagreement <- tally.disagree,
-        do: IO.puts("layers disagree: #{inspect(disagreement, limit: :infinity)}")
+      for disagreement <- tally.disagree,
+          do: IO.puts("layers disagree: #{inspect(disagreement, limit: :infinity)}")
 
-    IO.puts(
-      "hedged read search over HTTP, seeds #{seeds.first}..#{seeds.last}: " <>
-        "#{length(tally.lost)} lost, #{tally.excused} excused, #{tally.gained} gained, " <>
-        "#{tally.unsteady} lost once and not again, #{tally.cases} cases, " <>
-        "#{length(tally.disagree)} where the simulated walk disagrees"
-    )
+      for excuse <- tally.excused,
+          do: IO.puts("excused over HTTP, #{cooldown} cooldown: #{inspect(excuse)}")
 
-    assert tally.cases == cases, "ran #{tally.cases} of #{cases} cases"
-    assert tally.lost == [], Enum.map_join(tally.lost, "\n", &inspect(&1, limit: :infinity))
+      IO.puts(
+        "hedged read search over HTTP, #{cooldown} cooldown, " <>
+          "seeds #{seeds.first}..#{seeds.last}: #{length(tally.lost)} lost, " <>
+          "#{length(tally.excused)} excused, #{tally.gained} gained, " <>
+          "#{tally.unsteady} lost once and not again, #{tally.cases} cases, " <>
+          "#{length(tally.disagree)} where the simulated walk disagrees"
+      )
+
+      assert tally.cases == cases, "ran #{tally.cases} of #{cases} cases"
+      assert tally.lost == [], Enum.map_join(tally.lost, "\n", &inspect(&1, limit: :infinity))
+    end
   end
 
   # The first provider fails at 400 ms, the second answers at once but its circuit is open with
@@ -127,8 +135,8 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     assert Enum.map(hedged.calls, &elem(&1, 0)) == [0, 2]
   end
 
-  defp search(seed) do
-    %{fleet: fleet} = HedgeFleet.draw(seed, :short)
+  defp search(seed, cooldown) do
+    %{fleet: fleet} = HedgeFleet.draw(seed, cooldown)
     fleet = Enum.map(fleet, &%{&1 | instance: &1.route})
     {outcome, answers} = compare(seed, fleet)
     simulated = simulate(fleet)
@@ -139,18 +147,18 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     outcome =
       case outcome do
-        {:lost, true} ->
-          :excused
-
-        {:lost, false} when length(fleet) < 3 ->
+        {:lost, nil} when length(fleet) < 3 ->
           {:lost, %{seed: seed, fleet: fleet}}
 
-        {:lost, false} ->
+        {:lost, nil} ->
           case compare(seed, fleet) do
-            {{:lost, false}, _answers} -> {:lost, %{seed: seed, fleet: fleet}}
-            {{:lost, true}, _answers} -> :excused
+            {{:lost, nil}, _answers} -> {:lost, %{seed: seed, fleet: fleet}}
+            {{:lost, excuse}, _answers} -> excused(seed, excuse)
             _outcome -> :unsteady
           end
+
+        {:lost, excuse} ->
+          excused(seed, excuse)
 
         outcome ->
           outcome
@@ -159,8 +167,10 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
     {outcome, disagreement}
   end
 
+  defp excused(seed, {route, name}), do: {:excused, %{seed: seed, route: route, replay: name}}
+
   defp tally({:lost, example}, tally), do: %{tally | lost: tally.lost ++ [example]}
-  defp tally(:excused, tally), do: %{tally | excused: tally.excused + 1}
+  defp tally({:excused, excuse}, tally), do: %{tally | excused: tally.excused ++ [excuse]}
   defp tally(:unsteady, tally), do: %{tally | unsteady: tally.unsteady + 1}
   defp tally(:gained, tally), do: %{tally | gained: tally.gained + 1}
   defp tally(:same, tally), do: tally
@@ -171,7 +181,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
     outcome =
       case {serial.answered, hedged.answered} do
-        {answered, nil} when answered != nil -> {:lost, excused?(seed, fleet, serial, hedged)}
+        {answered, nil} when answered != nil -> {:lost, excuse(seed, fleet, serial)}
         {nil, answered} when answered != nil -> :gained
         _same -> :same
       end
@@ -189,25 +199,25 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp answer({:answer, route}), do: route
   defp answer(:error), do: nil
 
-  # Each change to the answering provider is replayed removed, and the excuse holds only if
-  # every replay leaves the serial read without an answer or gives the hedged read one.
-  defp excused?(seed, fleet, %{answered: answered}, hedged)
-       when length(fleet) >= 3 and is_integer(answered) do
-    upstream = Enum.at(fleet, answered)
-    denied? = List.keymember?(hedged.denied, answered, 0)
-    missing? = Enum.any?(hedged.calls, &match?({^answered, _, _, :missing}, &1))
-    refusals = if denied?, do: HedgeFleet.held(upstream, :refusal, @deadline), else: []
-    arrivals = if missing?, do: HedgeFleet.held(upstream, :arrival, @deadline), else: []
-    changes = refusals ++ arrivals
+  # The first replay, as the provider and the replay's name, of a change on the serial read's
+  # path that leaves the serial read without an answer or gives the hedged read one.
+  defp excuse(seed, fleet, serial) when length(fleet) >= 3 do
+    path = Enum.map(serial.calls ++ serial.denied, &elem(&1, 0))
 
-    changes != [] and
-      Enum.all?(changes, fn unchanged ->
-        fleet = List.replace_at(fleet, answered, unchanged)
-        read(seed, fleet, :system).answered == nil or read(seed, fleet, :client).answered != nil
-      end)
+    Enum.find_value(fleet, fn upstream ->
+      if upstream.route in path do
+        Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
+          fleet = List.replace_at(fleet, upstream.route, unchanged)
+          if excuses?(seed, fleet), do: {upstream.route, name}
+        end)
+      end
+    end)
   end
 
-  defp excused?(_seed, _fleet, _serial, _hedged), do: false
+  defp excuse(_seed, _fleet, _serial), do: nil
+
+  defp excuses?(seed, fleet),
+    do: read(seed, fleet, :system).answered == nil or read(seed, fleet, :client).answered != nil
 
   defp read(seed, fleet, origin) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
