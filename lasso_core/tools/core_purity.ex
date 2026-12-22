@@ -32,6 +32,7 @@ defmodule LassoCore.Purity do
   """
 
   @namespace "Elixir.LassoCore."
+  @project Path.expand("..", __DIR__)
   @folders ["lib/lasso_core/"]
 
   @language [
@@ -262,8 +263,9 @@ defmodule LassoCore.Purity do
   @doc "Whether a module belongs to the request core."
   def core?(module), do: String.starts_with?(Atom.to_string(module), @namespace)
 
-  @doc "Whether a source file lives in the core folder."
-  def core_file?(file), do: String.starts_with?(Path.relative_to_cwd(file), @folders)
+  @doc "Whether a source file lives in the core folder of this project."
+  def core_file?(file),
+    do: String.starts_with?(Path.relative_to(Path.expand(file), @project), @folders)
 
   @doc false
   def source_files do

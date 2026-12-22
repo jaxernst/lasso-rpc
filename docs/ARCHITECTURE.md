@@ -1516,17 +1516,18 @@ WebSocket batches run one item at a time in a socket-owned batch worker using th
 
 ### Purity
 
-The request core lives in `lib/lasso_core/`, under the `LassoCore.` namespace, in the same
-application as the OTP shell. `LassoCore.Purity` (`tools/core_purity.ex`) is a compiler
-tracer, enabled in `mix.exs`, that lets a core module call only other core modules and a
+The request core lives in `lasso_core/lib/lasso_core/`, under the `LassoCore.` namespace, in
+the `lasso_core` Mix project that the OTP shell takes as a path dependency.
+`LassoCore.Purity` (`lasso_core/tools/core_purity.ex`) is a compiler tracer, enabled in
+`lasso_core/mix.exs`, that lets a core module call only other core modules and a
 fixed list of functions. Clocks, processes, ETS, persistent terms, configuration, logging,
 telemetry, randomness, atom creation, term-order sorting and open protocol conversion are not
 on the list, so a clock reaches the core only as an integer argument. A core module may not
 call a function value, call a module known only at runtime, or dispatch on a protocol, so it
 can neither call nor dispatch on its inputs. `Mix.Tasks.Compile.CorePurity` checks the compiled
-modules as well, and requires each file in `lib/lasso_core/` to hold one module. A violation
-fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the build
-refuses it.
+modules as well, and requires each file in `lasso_core/lib/lasso_core/` to hold one module. A
+violation fails the build; `test/lasso_core/purity_test.exs` plants each kind and checks the
+build refuses it.
 
 ### Engine evidence
 
@@ -1546,7 +1547,7 @@ refuses it.
 
 `scripts/check` is the local and CI gate. It runs the
 format check, the test compile with warnings as errors, a check that no compile-connected
-cycle runs through `lib/lasso_core/`, Credo, the `test/lasso_core` suite and
+cycle runs through `lasso_core/`, Credo, the `test/lasso_core` suite and
 `scripts/request-cost --check`. `--full` adds the dev compile, Dialyzer, the full and tagged
 suites, the harness and the distribution tests. CI runs each part of `--full`
 (`--part static|suite|tagged|harness`) as its own job and splits the tagged suites and the

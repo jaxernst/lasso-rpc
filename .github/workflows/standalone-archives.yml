@@ -16,6 +16,7 @@ on:
       - rel/**
       - mix.exs
       - mix.lock
+      - lasso_core/mix.exs
   # Runs on main keep the runtime cache that pull requests restore from.
   push:
     branches: [main]
@@ -25,6 +26,7 @@ on:
       - rel/**
       - mix.exs
       - mix.lock
+      - lasso_core/mix.exs
 
 permissions:
   contents: read

@@ -1,5 +1,3 @@
-Code.require_file("tools/core_purity.ex", __DIR__)
-
 defmodule Lasso.MixProject do
   use Mix.Project
 
@@ -11,8 +9,6 @@ defmodule Lasso.MixProject do
       start_permanent: Mix.env() == :prod,
       listeners: [Phoenix.CodeReloader],
       elixirc_paths: elixirc_paths(Mix.env()),
-      elixirc_options: [tracers: [LassoCore.Purity]],
-      compilers: Mix.compilers() ++ [:core_purity],
       test_paths:
         if(System.get_env("LASSO_TEST_HARNESS") == "1", do: ["harness/test"], else: ["test"]),
       releases: releases(),
@@ -78,6 +74,7 @@ defmodule Lasso.MixProject do
   # Run "mix help deps" to learn about dependencies.
   defp deps do
     [
+      {:lasso_core, path: "lasso_core"},
       {:ex_keccak, "~> 0.7"},
       {:rustler, "~> 0.36.2", runtime: false},
       {:credo, "~> 1.7", only: [:dev, :test], runtime: false},
@@ -121,6 +118,9 @@ defmodule Lasso.MixProject do
     [
       plt_core_path: "priv/plts/core.plt",
       plt_local_path: "priv/plts/local.plt",
+      # The core builds as a path dependency; analyze it with the shell instead of the PLT.
+      plt_ignore_apps: [:lasso_core],
+      paths: for(app <- ["lasso", "lasso_core"], do: "_build/#{Mix.env()}/lib/#{app}/ebin"),
       ignore_warnings: ".dialyzer_ignore.exs",
       list_unused_filters: true
     ]

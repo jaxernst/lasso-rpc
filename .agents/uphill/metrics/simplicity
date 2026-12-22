@@ -7,7 +7,7 @@ out="${UPHILL_METRICS:-/dev/stdout}"
 lines() {
   git ls-files -z -- "$@" | xargs -0 cat | wc -l | tr -d ' '
 }
-echo "loc core $(lines 'lib/lasso_core/*.ex')" >>"$out"
+echo "loc core $(lines 'lasso_core/lib/lasso_core/*.ex')" >>"$out"
 echo "loc request-shell $(lines 'lib/lasso/core/request/*.ex' 'lib/lasso_web/controllers/rpc_controller*.ex' 'lib/lasso_web/controllers/rpc_controller/*.ex' 'lib/lasso_web/sockets/rpc_socket*.ex' 'lib/lasso_web/sockets/rpc_socket/*.ex')" >>"$out"
 echo "locked-deps $(grep -c '^  "' mix.lock)" >>"$out"
 

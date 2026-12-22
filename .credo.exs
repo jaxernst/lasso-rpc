@@ -4,7 +4,8 @@
       name: "default",
       files: %{
         included: [
-          "lib/"
+          "lib/",
+          "lasso_core/lib/"
         ],
         excluded: [
           ~r"/_build/",
