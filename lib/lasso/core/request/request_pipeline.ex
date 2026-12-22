@@ -2062,7 +2062,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
       {:close, :deadline_exhausted} ->
         render_selected_error(
-          deadline_error(ctx, {:bounded, :deadline_exhausted}, nil),
+          advised_error(ctx, {:bounded, :deadline_exhausted}, nil),
           %{ctx | public_response_attempt: nil}
         )
     end
@@ -2071,15 +2071,11 @@ defmodule Lasso.RPC.RequestPipeline do
   defp render_selected_error(jerr, ctx) do
     jerr =
       if Request.deadline_advice?(RequestContext.terminal_reason(ctx), jerr.category),
-        do: deadline_error(ctx, {:held, :given, :as_is}, jerr),
+        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
         else: jerr
 
     render_runner_error(jerr, ctx)
   end
-
-  # A read the deadline ends after history refusals alone answers with the last refusal.
-  defp deadline_error(%{history_refusal: %JError{} = refusal}, _advice, _held), do: refusal
-  defp deadline_error(ctx, advice, held), do: advised_error(ctx, advice, held)
 
   defp render_runner_error(jerr, ctx) do
     previous = ctx.last_attempt_error
@@ -2171,6 +2167,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
+
+  # A read the deadline ends after history refusals alone answers with the last refusal.
+  defp render_error({:bounded, :deadline_exhausted}, %{history_refusal: %JError{} = refusal}, _),
+    do: refusal
+
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
   defp render_error(:budget_exhausted, ctx, _given) do
