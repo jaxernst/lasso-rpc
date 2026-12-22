@@ -12,7 +12,7 @@ import { startMockUpstream } from "./mock-upstream.mjs";
 import { SCORING, actionOutcome, validateSummary } from "./score.mjs";
 import { exposureReport, scoreInjected, splitsOf } from "./injected-report.mjs";
 import { loadRun } from "./evidence.mjs";
-import { untilDailyGuard } from "./daily-guard.mjs";
+import { describeDailyGuards, untilDailyGuard } from "./daily-guard.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-faults-"));
@@ -742,15 +742,26 @@ test("a router that rewrites latest to a block number escapes the fault, so the 
   assert.doesNotMatch(w.reason, /(lasso|direct-u1) sent \d+ workload dispatches/);
 });
 
-test("the daily run and its 30-minute guard on each side are off limits, every day", () => {
+test("both daily runs and their guards are off limits, every day", () => {
   const at = (iso) => Date.parse(`2026-12-21T${iso}Z`);
+  // The laptop daily run at 02:20 for 6 min, 30 min on each side.
   assert.equal(untilDailyGuard(at("01:49:59")), 1000);
   assert.equal(untilDailyGuard(at("01:50:00")), 0);
   assert.equal(untilDailyGuard(at("02:23:00")), 0);
   assert.equal(untilDailyGuard(at("02:55:59.999")), 0);
-  assert.equal(untilDailyGuard(at("02:56:00")), (23 * 60 - 6) * 60_000);
+  assert.equal(untilDailyGuard(at("02:56:00")), 131 * 60_000);
+  // The Actions cron at 05:37, from 30 min before to 90 min after.
+  assert.equal(untilDailyGuard(at("05:06:59")), 1000);
+  assert.equal(untilDailyGuard(at("05:07:00")), 0);
+  assert.equal(untilDailyGuard(at("06:30:00")), 0);
+  assert.equal(untilDailyGuard(at("07:06:59.999")), 0);
+  assert.equal(untilDailyGuard(at("07:07:00")), (18 * 60 + 43) * 60_000);
+  // Across midnight, and the evening window 03:05 to 04:50 UTC stays clear of both.
   assert.equal(untilDailyGuard(at("00:00:00")), 110 * 60_000);
   assert.equal(untilDailyGuard(at("23:59:00")), 111 * 60_000);
+  assert.equal(untilDailyGuard(at("03:05:00")), 122 * 60_000);
+  assert.equal(untilDailyGuard(at("04:50:00")), 17 * 60_000);
+  assert.equal(describeDailyGuards(), "01:50 to 02:56 UTC (laptop daily run at 02:20) and 05:07 to 07:07 UTC (actions daily run at 05:37)");
 });
 
 const SUMMARY = () => ({

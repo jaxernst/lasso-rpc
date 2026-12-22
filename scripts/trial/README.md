@@ -484,7 +484,7 @@ scripts/trial/live.sh --mode injected --faults <spec.json> --faulted <upstream>
 `--mode injected` puts a fault injector in the recording proxy. A run plays one spec with one upstream in the faulted position. The spec (fields in `live/faults.mjs`) lists phases, typically a healthy control, the fault and a recovery, each with its rounds and the faults it schedules:
 
 - `stall`: hold a read, then forward it after `answerAfterMs`, or drop it at `stallCapMs` when `answerAfterMs` is not set.
-- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`. The schedule fixes which reads are delayed; each hold's length is drawn when the read arrives, per candidate, read and upstream, so hold lengths are not in the frozen schedule.
+- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`. The schedule fixes which reads are delayed; each hold's length is drawn when the read arrives, from the spec's seed, the read and the candidate's count of dispatches for that read on that upstream, so hold lengths are not in the frozen schedule.
 - `429`: answer locally with 429 and `Retry-After: retryAfterS`.
 - `lag`: answer a head read with a real earlier reply from the same upstream at least `blocks` behind. It needs `headPoll: true`, which adds a head-polling workload judged by a staleness rule (`headStaleBlocks`, default 2).
 
@@ -494,7 +494,7 @@ Each fault can be limited to a range of action positions (`actions`), a probabil
 - A workload dispatch to the faulted upstream during the fault phase that no scheduled fault could be tied to (a request a router rewrote, keys of several actions, or a mixed batch) makes that phase's verdicts inconclusive. `faults.untiedToFault` in the summary counts them per candidate.
 - Verdicts cover the first faulted phase. The summary's `phases` reports every phase with its onset and recurring bursts apart, and `exposure` judges each read one action owns, per fault and candidate: exposed (with recovered, failed or silently wrong), avoided, or unexercised.
 - Injected runs never write daily history: they refuse `ROUTING_PROOF_OUTPUT` and `ROUTING_PROOF_DIR`, and take their rounds from the spec instead of `--rounds`.
-- Against real upstreams an injected run refuses to start inside the daily run's slot, 02:20 UTC for 6 minutes with 30 minutes on each side, and stops sending if the slot begins (exit 3).
+- Against real upstreams an injected run refuses to start inside either daily run's guarded slot, and stops sending if one begins (exit 3): the laptop daily run at 02:20 UTC, guarded from 01:50 to 02:56 UTC, and the Daily comparison workflow's cron at 05:37 UTC, guarded from 05:07 to 07:07 UTC because its jobs may take 50 minutes and a scheduled start can be late.
 - `--plan-only` freezes the configs, workloads, scoring and schedule, prints the plan's sha256 and sends nothing. `--expect-plan <sha256>` refuses to send (exit 2) unless the frozen plan has that hash.
 
 `live/faults/stall-10s.json` is a ready spec: 3 control rounds, then 8 rounds in which the faulted upstream holds every app read for 10 s, the client's give-up time, before forwarding it, then 3 recovery rounds. These run it on local mocks, which all answer alike, with each mock faulted in each upstream order:

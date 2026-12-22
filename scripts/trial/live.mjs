@@ -15,7 +15,7 @@ import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
 import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, isHeadRead, parseSpec, roundPlan, stallMethod } from "./live/faults.mjs";
 import { scoreInjected } from "./live/injected-report.mjs";
-import { DAILY_RUN, untilDailyGuard } from "./live/daily-guard.mjs";
+import { DAILY_RUNS, describeDailyGuards, untilDailyGuard } from "./live/daily-guard.mjs";
 import { DEFAULT_UPSTREAMS, LEFT_OUT, UPSTREAMS, VIEM_CONFIG, configString, frozenConfigs, runConfigs } from "./live/candidates.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -58,8 +58,9 @@ Injected faults (kind "injected", never daily history):
   --mode injected         Put a fault injector in the recording proxy. Needs --faults and --faulted;
                           rounds come from the spec's phases. Refuses ROUTING_PROOF_OUTPUT and
                           ROUTING_PROOF_DIR. Against real upstreams it refuses to start, and stops
-                          sending, inside the daily run's guarded slot (${DAILY_RUN.startUtc} UTC for ${DAILY_RUN.minutes} min, widened by
-                          ${DAILY_RUN.guardMinutes} min on each side).
+                          sending, inside a daily run's guarded slot:
+                          ${describeDailyGuards(DAILY_RUNS.slice(0, 1))} and
+                          ${describeDailyGuards(DAILY_RUNS.slice(1))}.
   --faults FILE           Fault spec (see live/faults.mjs): phases, each with rounds and faults keyed
                           by action and upstream.
   --faulted SLUG          The upstream in the faulted position for this run.
@@ -173,7 +174,7 @@ const fileSha = (f) => sha256(fs.readFileSync(f));
 const readLines = (f) => fs.readFileSync(f, "utf8").split("\n").filter(Boolean).map((l) => JSON.parse(l));
 const heldBy = () => HOLD_FILES.find((f) => fs.existsSync(f)) ?? null;
 const DAILY_GUARD = Symbol("daily-run guard");
-const DAILY_SPAN = `${DAILY_RUN.startUtc} UTC for ${DAILY_RUN.minutes} min, with ${DAILY_RUN.guardMinutes} min either side`;
+const DAILY_SPAN = describeDailyGuards();
 
 // Absolute paths kept out of evidence, longest first, each under its real path too.
 const redactions = [];
@@ -365,13 +366,13 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   const say = (msg) => console.log(`${new Date().toISOString().slice(11, 19)} ${msg}`);
   const injected = o.mode === "injected";
-  // An injected run against real upstreams stays out of the daily run's guarded slot: it does not
-  // start inside it and stops sending when it begins, which counts as a time overrun.
+  // An injected run against real upstreams stays out of every daily run's guarded slot: it does not
+  // start inside one and stops sending when one begins, which counts as a time overrun.
   const stopBy = () => heldBy() ?? (injected && !o.mock && untilDailyGuard(Date.now()) === 0 ? DAILY_GUARD : null);
-  const holdText = (h) => (h === DAILY_GUARD ? `the daily run's guarded slot (${DAILY_SPAN}) began, a time overrun` : `hold file ${sanitize(h)} appeared`);
+  const holdText = (h) => (h === DAILY_GUARD ? `a daily run's guarded slot began (${DAILY_SPAN}), a time overrun` : `hold file ${sanitize(h)} appeared`);
   const holdAtStart = o.planOnly ? null : stopBy();
   if (holdAtStart) {
-    console.error(holdAtStart === DAILY_GUARD ? `inside the daily run's guarded slot (${DAILY_SPAN}), so nothing was sent` : `hold file ${sanitize(holdAtStart)} exists, so nothing was sent; run again once it is gone`);
+    console.error(holdAtStart === DAILY_GUARD ? `inside a daily run's guarded slot (${DAILY_SPAN}), so nothing was sent` : `hold file ${sanitize(holdAtStart)} exists, so nothing was sent; run again once it is gone`);
     return 3;
   }
   const scope = injected ? (o.mock ? "injected-mock" : "injected") : o.pilot ? "pilot" : o.mock ? "mock" : "daily";
@@ -409,7 +410,7 @@ async function main() {
     gapMs: o.gapMs, maxClientActionsPerSecond: Math.round(10_000 / o.gapMs) / 10, maxDispatches: o.maxDispatches,
     stopAfterRateLimits: o.stopAfterRateLimits, rounds: o.rounds, methodsAllowed: READ_ONLY_METHODS,
     rateCeilings: Object.fromEntries(o.upstreams.map((u) => [u, { perSecond: PINS.rateCeilings[o.mock ? "mock" : u].perSecond }])),
-    ...(injected && !o.mock ? { dailyRunGuard: DAILY_RUN } : {}),
+    ...(injected && !o.mock ? { dailyRunGuards: DAILY_RUNS } : {}),
   };
   if (injected) {
     freeze("faults.json", JSON.stringify({ ...o.spec, faulted: o.faulted }, null, 2) + "\n");
@@ -763,7 +764,7 @@ async function main() {
         "Swapping --upstreams changes the order viem and eRPC try upstreams. Lasso picks by measured speed: its default strategy draws a latency-weighted random order, and random draws break ties, not list order, so swapping hardly changes Lasso.",
         `Verdicts and workload totals cover the ${primary.name} phase (rounds ${primary.rounds[0]}-${primary.rounds.at(-1)}), measured from its first round's start to the next round's, under the same scoring as every other run; head-poll actions are judged by the head staleness rule (${HEAD_REFERENCE}). phases lists every phase with its onset, recurring-burst and later actions apart and two-layer call cost; the control and recovery phases are descriptive only. The fault phase starts on a warm system: its onset is the first fault onset (warm system) and its later bursts are recurring bursts.`,
         `exposure judges each read one action owns, per fault and candidate. Exposed: a dispatch for it met the fault before the read completed; then useful is a recovery, late a late recovery, an error a failure, and a wrong answer a silent error. Avoided: before completing, it was forwarded only to a healthy upstream, no dispatch of its key went to the faulted one, and this candidate had already met the fault earlier in the phase; wrong answers there are listed apart. Anything else, a read never sent, sent only in a mixed batch, or sent to the faulted upstream only after it completed, is unexercised and supports no claim. Lag is unexercised when the upstream has no earlier head to replay.`,
-        ...(o.mock ? [] : [`The run does not start inside the daily run's guarded slot (${DAILY_SPAN}) and stops sending when it begins.`]),
+        ...(o.mock ? [] : [`The run does not start inside a daily run's guarded slot (${DAILY_SPAN}) and stops sending when one begins.`]),
       ] : []),
       `Every request to an upstream, from any candidate, the eligibility check or the reference reads, and including probes, retries, hedges and each element of a batch, passes one first-in, first-out limiter per upstream that allows at most that upstream's ceiling in live/pins.json in any sliding one-second window. The window is measured at the proxy when the limiter grants a send, not at the upstream, so differences in connection setup or network delay can let the upstream count more than the ceiling in its own second. Until shutdown the limiter delays a send and never drops one its sender still waits for; a request whose sender gives up while it waits never goes upstream and frees its place in the window, and requests still queued at shutdown are dropped and logged as closed. A dispatch it held carries paced and queuedMs in calls.ndjson, and the summary reports each upstream's busiest one-second window. Because the limiter is shared, one candidate's traffic can delay another's requests to the same upstream, so it can affect latency fairness between candidates; latency runs from the scheduled send time and includes any wait. Each result row counts the actions the limiter delayed (limiterDelayed), those of them that were late, wrong or an error (limiterDelayedNotUseful), and the longest wait on each set, including requests a router gave up on while they waited; a workload in which the limiter delayed any late, wrong or error action, for any candidate, is inconclusive.`,
     ].join(" ");
