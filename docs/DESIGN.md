@@ -19,7 +19,7 @@ A pull request that changes a frozen contract below (the three laws, the four do
 
 ## 2. Three universal laws
 
-Every execution (unary, batched, cached, hedged, quorum, split logs, transaction broadcast or subscription) obeys these laws without exception, and deterministic simulation checks them on every seed.
+Every execution (unary, batched, cached, hedged, quorum, split logs, transaction broadcast or subscription) obeys these laws without exception. The target is deterministic simulation that checks them on every seed; [§7](#7-engineering-constraints) says which simulations run today.
 
 1. **Authority and isolation.** No request or sub-request reaches an endpoint outside its authorized `(profile, audience, pin, declared_limits, live_revocation)` envelope. A strategy never widens routing config. Private-audience payloads (signed transactions, private simulations and confirmations) touch only private-relay endpoints, and credentials never cross between scopes.
 2. **Bounded execution, no leaks.** Every operation ends within its deadline, attempt cap and byte cap, cancels its losing work, and releases every lease, socket and worker exactly once, across disconnects, timeouts, crashes and config reloads.
