@@ -1084,7 +1084,7 @@ defmodule LassoCore.Classify do
 
   def history_refusal?(_code, _message, _data), do: false
 
-  @doc "Whether a logs error is exactly a client's pruned-history refusal, by code and message."
+  @doc "Whether a logs error is exactly a client's pruned-history or an old-block window refusal."
   @spec logs_history_refusal?(map()) :: boolean()
   def logs_history_refusal?(%{code: code, message: message} = error)
       when is_binary(message) and byte_size(message) <= 512 do

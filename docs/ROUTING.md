@@ -200,11 +200,14 @@ history. A recognized pruned-history refusal (such as geth's `missing trie node`
 to a replay-safe state, proof, trace or log read whose lowest named block is below
 the accepted head does not spend the read's dispatch budget, so the read can reach an archive
 behind several full nodes; the deadline and the admission cap still bound it.
-For `eth_getLogs` only an exact client refusal counts:
-code `4444` with geth's or reth's `pruned history unavailable` text, or `-32000`
-with Erigon's `old data not available due to pruning` text, matched with case.
-The read then skips that provider's other transports, so while the head reference
-is qualified each provider that refuses for history is asked at most once.
+For `eth_getLogs` only an exact client refusal or an old-block window refusal
+counts. The client refusals are code `4444` with geth's or reth's
+`pruned history unavailable` text, or `-32000` with Erigon's
+`old data not available due to pruning` text, matched with case against the whole
+message. The read then skips that provider's other transports, so while the head
+reference is qualified each provider that refuses for history is asked at most
+once. Other failures skip nothing, so a provider that times out over HTTP can
+still be asked over WebSocket.
 Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.

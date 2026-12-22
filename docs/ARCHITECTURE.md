@@ -564,7 +564,9 @@ only an exact client refusal or old-block window refusal
 range and plan limits that an archive would not lift. A history refusal also removes that
 provider's other channels from the walk, so while the head reference is qualified each provider
 that refuses for history is asked at most once; one provider reachable over HTTP and WebSocket
-would otherwise refuse twice and use two of the cursor's channels. Other failures exclude nothing,
+would otherwise refuse twice and use two of the cursor's channels. A state read's refusal that
+is also `:block_not_available` takes the steered missing-block path, which rebuilds the remaining
+candidates without this exclusion. Other failures exclude nothing,
 so a provider that times out over HTTP can still be asked over WebSocket within the three sends.
 The exclusion is by provider id, while upstream identity is per instance, so every instance
 configured under that provider id is skipped. With the head reference lapsed,
