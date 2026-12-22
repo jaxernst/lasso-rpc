@@ -27,9 +27,10 @@ defmodule Lasso.RPC.RequestPipeline do
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.AdmissionReceipt
   alias Lasso.Core.Support.{CredentialHealth, LogRangeLimit}
+  alias Lasso.Core.Transport.UpstreamAdmission
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Observability.Tracing
-  alias Lasso.Providers.{CandidateListing, ChainIdentity, ProbeCoordinator}
+  alias Lasso.Providers.{CandidateListing, Catalog, ChainIdentity, ProbeCoordinator}
 
   alias Lasso.RPC.{
     AttemptIdentity,
@@ -984,6 +985,26 @@ defmodule Lasso.RPC.RequestPipeline do
         projection: Selection.projection(ctx.routing_capture)
       }
     end)
+  end
+
+  @doc """
+  Whether the channel's upstream request budget has a token now, read without taking one: the
+  send still takes its token, and a send can find it gone if another request took it first.
+  """
+  def request_budget(%{channel: channel}) do
+    if UpstreamAdmission.budget_open?(budget_handle(channel)),
+      do: :ok,
+      else: {:deny, 0, :upstream_request_budget}
+  end
+
+  defp budget_handle(%Channel{transport: :http, raw_channel: %{request_config: config}}),
+    do: Map.get(config, :request_budget_handle)
+
+  defp budget_handle(%Channel{instance_id: instance}) do
+    case Catalog.get_instance(instance) do
+      {:ok, config} -> Map.get(config, :request_budget_handle)
+      _missing -> nil
+    end
   end
 
   @doc """

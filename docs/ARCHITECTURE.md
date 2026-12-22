@@ -580,11 +580,14 @@ checked again there. That is its turn: a refusal or skip from then on drops it, 
 walk does, even beside an attempt sent since, so each candidate is passed over at most once
 per read. The cursor keeps a skipped candidate in place (`RequestPipeline.beside/2`, given
 the routes whose turn has come); the runner keeps one refused after the pop. One refused
-before its attempt is activated, by its breaker, the dispatch capacity or a stale receipt,
-gives back its candidate admission (`Budget.return_candidate/1`), so the admission limit of
-16 counts it once, as the serial walk would. An attempt the upstream request budget refuses
-was activated, and the admission count numbers activated attempts, so it keeps its admission
-and that candidate counts twice toward the limit. When only kept
+before its attempt is activated, by its breaker, its upstream request budget, the dispatch
+capacity or a stale receipt, gives back its candidate admission
+(`Budget.return_candidate/1`), so the admission limit of 16 counts it once, as the serial
+walk would. A candidate that would be kept has its request budget read before activation
+without taking a token (`RequestPipeline.request_budget/1`); the send still takes it. If
+another request takes the last token between that read and the send, the refusal comes after
+activation, and since the admission count numbers activated attempts, that candidate keeps
+its admission and counts twice toward the limit. When only kept
 candidates remain, the send waits for the attempt in flight as `{:route, :refused_beside}`,
 unless a hedge set aside to go back is ready, which goes first. A send with nothing else in
 flight drops a refused candidate, as the serial walk does. A chain-identity rejection and a
