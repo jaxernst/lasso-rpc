@@ -23,8 +23,9 @@ defmodule LassoCore.LogProof do
   `compare/3` judges an answer against bound blocks that cover every block of its request,
   with Geth's filter semantics. A filter whose meaning differs between clients (a null or
   empty list of topic alternatives), a moving bound or a block without a bound proof leaves
-  the answer unverified. A row naming a block hash other than the proof's for its height is a
-  different block, which may be an honest fork, and is reported apart from contradictions.
+  the answer unverified. In a range, a row naming a block hash other than the proof's for its
+  height is a different block, which may be an honest fork, and is reported apart from
+  contradictions. A request by block hash admits rows from that block only.
   `bloom_values/1` and `bloom/2` say whether a bound header's bloom rules a filter out.
   """
 
@@ -756,7 +757,8 @@ defmodule LassoCore.LogProof do
     {{hash, index}, {number, position, address, topics, data, false}, label}
   end
 
-  defp within?({:hash, _hash}, _number), do: true
+  # A request that names its block admits no other, so such a row is an extra, not a fork.
+  defp within?({:hash, _hash}, _number), do: false
   defp within?({:range, from, to}, number), do: number >= from and number <= to
 
   defp tally(expected, answer, blocks) do

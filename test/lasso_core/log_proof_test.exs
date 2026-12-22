@@ -24,6 +24,7 @@ defmodule LassoCore.LogProofTest do
       setup do
         fixture = @path |> File.read!() |> :zlib.gunzip() |> Jason.decode!()
         {:verified, block} = Shell.verify_block(fixture["header"], fixture["receipts"])
+
         %{
           header: fixture["header"],
           receipts: fixture["receipts"],
@@ -227,14 +228,14 @@ defmodule LassoCore.LogProofTest do
         end
       end
 
-      test "a row from another block of the same height is a different block", ctx do
+      test "a row from another block is a fork in a range, never under a block hash", ctx do
         %{header: header, logs: logs, block: block} = ctx
         other = List.update_at(logs, 0, &Map.put(&1, "blockHash", @other_hash))
         number = header["number"]
         range = %{"fromBlock" => number, "toBlock" => number}
         assert {:different_block, %{rows: 1}} = LogProof.compare([block], range, other)
 
-        assert {:different_block, %{rows: 1}} =
+        assert {:contradicted, :missing, %{missing: 1, extra: 1}} =
                  LogProof.compare([block], %{"blockHash" => header["hash"]}, other)
 
         assert {:unverified, :missing_proof} =

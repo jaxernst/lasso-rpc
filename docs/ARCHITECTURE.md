@@ -630,8 +630,8 @@ hashes. `Lasso.RPC.LogProof` hashes them and hands the results back for the deci
 
 `compare/3` reads the filter with Geth's semantics and needs one bound block for each
 selected height. It returns `:matched`, `:contradicted` with `:missing`, `:altered`,
-`:extra` or `:order`, `:different_block` when a row names another hash at a covered
-height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
+`:extra` or `:order`, `:different_block` when a row in a range names another hash at a
+covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
 are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
 never convicts. A bound header is not shown to be canonical. A header's bloom can rule a
