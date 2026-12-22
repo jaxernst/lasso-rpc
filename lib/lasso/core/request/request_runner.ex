@@ -364,7 +364,7 @@ defmodule Lasso.RPC.RequestRunner do
             {release(mixed(state)), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
-            state = note_history(state, refused?, attempt.error, observed)
+            state = note_history(state, refused?, attempt.error)
             failure_evidence(state, observed, refused?)
           end
 
@@ -468,27 +468,13 @@ defmodule Lasso.RPC.RequestRunner do
   defp fallback_source(walk, false), do: Shell.fallback_source(walk)
 
   # Keeps the last history refusal while every failure is one, so a read the deadline ends
-  # answers with it. An attempt given all the request's remaining time and cut off by the
-  # deadline is not another failure.
-  defp note_history(%{walk: %{ctx: ctx} = walk} = state, refused?, error, observed) do
-    marker =
-      cond do
-        ctx.history_refusal == :mixed -> :mixed
-        refused? -> error
-        deadline_cut?(walk, observed) -> ctx.history_refusal
-        true -> :mixed
-      end
-
+  # answers with it. Any other failure, an attempt the deadline cut off included, ends that.
+  defp note_history(%{walk: %{ctx: ctx} = walk} = state, refused?, error) do
+    marker = if refused? and ctx.history_refusal != :mixed, do: error, else: :mixed
     %{state | walk: %{walk | ctx: %{ctx | history_refusal: marker}}}
   end
 
-  defp mixed(state), do: note_history(state, false, nil, %{})
-
-  defp deadline_cut?(%{attempt_deadline_us: cutoff} = walk, %{ending: Ending.deadline()})
-       when is_integer(cutoff),
-       do: cutoff >= RequestContext.deadline_us(walk.ctx)
-
-  defp deadline_cut?(_walk, _observed), do: false
+  defp mixed(state), do: note_history(state, false, nil)
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 

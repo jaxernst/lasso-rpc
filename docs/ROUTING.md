@@ -204,8 +204,8 @@ For `eth_getLogs` and `eth_getFilterLogs` only an exact client refusal counts:
 code `4444` with geth's or reth's `pruned history unavailable` text, or `-32000`
 with Erigon's `old data not available due to pruning` text, matched with case.
 The read then skips that provider's other transports, so while the head reference
-is qualified it asks each provider at most once, and a read the deadline ends after only such refusals returns the last
-one. Block and receipt reads keep spending the budget. Span
+is qualified it asks each provider at most once, and a read the deadline ends between attempts, after only such refusals,
+returns the last one. Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
 

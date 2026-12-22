@@ -325,7 +325,7 @@ defmodule Lasso.LogsPrunedRefusalTest do
            inspect(called)
   end
 
-  test "a read the deadline ends after only history refusals returns the refusal", %{
+  test "slow refusals with the deadline cutting the next one keep the deadline error", %{
     chain: chain
   } do
     put_logs_timeout(1_000)
@@ -337,9 +337,26 @@ defmodule Lasso.LogsPrunedRefusalTest do
     add_upstream(chain, "archive", 7, :serve)
     await_reference_head(chain)
 
-    {_status, %{code: code, message: message}} = @pruned
     response = rpc(chain, "eth_getLogs", @old_logs)
-    assert %{"error" => %{"code" => ^code, "message" => ^message}} = response, inspect(response)
+
+    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
+           inspect(response)
+  end
+
+  test "a refusal then a hung archive cut by the deadline keeps the deadline error", %{
+    chain: chain
+  } do
+    put_logs_timeout(1_000)
+    refusing = add_upstream(chain, "full", 1, @pruned)
+    archive = add_upstream(chain, "archive", 2, {:sleep, 5_000})
+    await_reference_head(chain)
+
+    response = rpc(chain, "eth_getLogs", @old_logs)
+
+    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
+           inspect(response)
+
+    assert drain_calls() == [refusing, archive]
   end
 
   test "a read the deadline ends after a timeout and history refusals keeps the deadline error",

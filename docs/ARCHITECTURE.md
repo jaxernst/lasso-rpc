@@ -566,8 +566,10 @@ refuse twice and use two of the cursor's channels. The exclusion is by provider 
 identity is per instance, so every instance configured under that provider id is skipped. With the
 head reference lapsed, `before_reference?` is false, nothing is excluded and the read stops at three
 sends, as before. When the deadline ends a read whose every failure was a history refusal, the read answers
-with the last refusal instead of `deadline_exhausted`, so a caller sees why the read failed; any
-other failure in the read keeps the deadline error.
+with the last refusal instead of `deadline_exhausted`, so a caller sees why the read failed. Any
+other failure keeps the deadline error, and an attempt the deadline cuts off, an attempt released
+unsent at the deadline and a breaker admission wait that times out each count as one, so the
+refusal is returned only when the deadline falls between attempts.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
