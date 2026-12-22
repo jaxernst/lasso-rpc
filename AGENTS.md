@@ -11,7 +11,7 @@ Lasso routes EVM JSON-RPC across execution nodes, RPC providers and private rela
 
 ## Check your work
 
-Run `scripts/check` before you push. CI runs `scripts/check --full`, which adds the integration, database and Anvil tests. A failing step names what to fix.
+Run `scripts/check` before you push. CI runs the parts of `scripts/check --full` as parallel jobs, adding the full suite, the integration, database and Anvil tests and the harness. A failing step names what to fix.
 
 Follow the [Uphill rules](.agents/uphill/rules.md): @.agents/uphill/rules.md
 
