@@ -22,11 +22,10 @@ defmodule Lasso.RPC.RequestRunner do
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried.
-  @held [:unsettled_block, :unconfirmed, :sources_disagree]
+  @held [:unconfirmed, :sources_disagree]
 
-  # Unverified verdicts on an answer that holds every log the evidence has, or that no check
-  # judged, so a held answer gives way to it.
-  @complete [:beyond_receipts, :bloom_only, :disabled]
+  # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
+  @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
 
   def run(walk) do
     case Shell.prepare(walk) do
@@ -405,12 +404,12 @@ defmodule Lasso.RPC.RequestRunner do
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
   # answer needs no missing-block recovery; a contradicted one fails over. When the request has
-  # no head policy and no null recovery, an answer the evidence shows missing logs at a block
-  # near the head, or at a block whose hash a fresh header did not confirm, is held while the
-  # request's other candidates are tried. It gives way to an alternate that matches the
-  # evidence, holds every log the evidence has, or was not checked. During a missing-block
-  # recovery, an alternate that contradicts the evidence, or is missing the same logs, gives way
-  # to the held original.
+  # no head policy and no null recovery, an answer whose own header did not confirm the
+  # evidence's block is held while the request's other candidates are tried. It gives way to an
+  # alternate that matches the evidence or holds every log it has, or that was not checked. When
+  # the held answer's header named another block, only evidence the alternate did not supply
+  # itself can show it complete. During a missing-block recovery, an alternate that contradicts
+  # the evidence, or is missing the same logs, gives way to the held original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
@@ -419,9 +418,13 @@ defmodule Lasso.RPC.RequestRunner do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
+    disputed? = match?(%{finding: %{verdict: {:unverified, :sources_disagree}}}, state.held_logs)
+    trusted? = finding.basis == :independent or not disputed?
+
     case {state.held_logs, state.recovery, finding.verdict} do
-      {%{}, _recovery, :matched} -> {state, %{report | recovery: nil}}
-      {%{}, _recovery, {:unverified, r}} when r in @complete -> {state, %{report | recovery: nil}}
+      {%{}, _, found} when found in @complete and trusted? -> {state, %{report | recovery: nil}}
+      {%{}, _recovery, {:unverified, :disabled}} -> {state, %{report | recovery: nil}}
+      {%{}, _recovery, :matched} -> {:contradicted, :sources_disagree, state}
       {%{}, _recovery, {_tag, reason}} -> {:contradicted, reason, state}
       {nil, {_, _}, {:contradicted, _reason}} -> {:unproven, state}
       {nil, {_, _}, {:unverified, reason}} when reason in @held -> {:unproven, state}
@@ -708,9 +711,7 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
-  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
-    %{walk: walk, evidence: plan} = state
-    LogEvidence.forget(plan)
+  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
     if reply == {:stopped, :caller_gone} or caller_gone?(walk) do

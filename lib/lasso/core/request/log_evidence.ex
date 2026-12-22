@@ -19,10 +19,11 @@ defmodule Lasso.RPC.LogEvidence do
   `delivery_reserve_us/0`. Missing or unreadable evidence leaves it unchanged and unverified.
   Within that wait, rows in a block proven only by its bloom get its receipts from a further
   fetch, and a verdict that rests on one source's block of a numbered height is confirmed by a
-  header read now: from the answering route, or, when that route cannot be used, from one that
-  is neither the source nor the answering one. The same hash convicts; another hash drops the
-  profile's hint at that height and leaves the answer unverified. Only a contradiction rejects
-  the answer, which then fails over like a typed head-policy rejection.
+  header read now, at any height: from the answering route, or, when that route cannot be used,
+  from one that is neither the source nor the answering one. The same hash convicts; another
+  hash, or none in time, leaves the answer unverified, and another hash also drops the
+  profile's hint at that height. Only a contradiction rejects the answer, which then fails over
+  like a typed head-policy rejection.
   """
 
   require Logger
@@ -133,10 +134,9 @@ defmodule Lasso.RPC.LogEvidence do
         {:ok, rows} ->
           until_us = wait_until(plan, ctx, started_us)
           plan = await(plan, until_us)
-          head = head(ctx.chain_id)
-          verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows, head)
-          {verdict, plan} = prove_rows(verdict, plan, rows, head, until_us)
-          {confirm(verdict, plan, rows, head, walk.channel, until_us), plan}
+          verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
+          {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
+          {confirm(verdict, plan, rows, walk.channel, until_us), plan}
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, plan}
@@ -156,19 +156,6 @@ defmodule Lasso.RPC.LogEvidence do
   defp verify(plan, _walk), do: {unverified(:unreadable_answer), plan}
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
-
-  @doc """
-  Drops the profile's hint at each numbered block of a request that ends by serving an answer
-  no other bore out. After a short reorg the hint can name an orphaned block, which would hold
-  every honest answer for that height until the block settles.
-  """
-  @spec forget(plan()) :: :ok
-  def forget(%{scope: scope, selectors: selectors}) do
-    for {:number, number} <- selectors, do: Cache.drop_hint(scope, number)
-    :ok
-  end
-
-  def forget(_plan), do: :ok
 
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
@@ -570,8 +557,8 @@ defmodule Lasso.RPC.LogEvidence do
     min(started_us + budget_us, RequestContext.deadline_us(ctx) - @delivery_reserve_us)
   end
 
-  defp confirm(verdict, plan, rows, head, channel, until_us) do
-    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows, head) do
+  defp confirm(verdict, plan, rows, channel, until_us) do
+    case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->
         verdict
 
@@ -583,11 +570,11 @@ defmodule Lasso.RPC.LogEvidence do
   # Rows in a block proven only by its bloom need its receipts, which an empty bloom excludes even
   # for a filter that admits every log, so the block is fetched again for every log within the
   # same wait, and keeps its bloom when they do not arrive in time.
-  defp prove_rows({:unverified, :bloom_only} = verdict, plan, rows, head, until_us) do
+  defp prove_rows({:unverified, :bloom_only} = verdict, plan, rows, until_us) do
     if until_us > now_us() do
       proving = for {_selector, {:ruled_out, _}} = entry <- plan.results, into: %{}, do: entry
       plan = %{plan | results: Map.drop(plan.results, Map.keys(proving)), proving: proving}
-      plan = proving |> Map.keys() |> Enum.reduce(plan, &fetch(&2, &1, :all, head))
+      plan = proving |> Map.keys() |> Enum.reduce(plan, &fetch(&2, &1, :all, :none))
       plan = await(plan, until_us)
 
       results =
@@ -596,13 +583,13 @@ defmodule Lasso.RPC.LogEvidence do
         end)
 
       plan = %{plan | results: results, proving: %{}}
-      {LogEvidence.judge(plan.selectors, results, plan.filter, rows, head), plan}
+      {LogEvidence.judge(plan.selectors, results, plan.filter, rows), plan}
     else
       {verdict, plan}
     end
   end
 
-  defp prove_rows(verdict, plan, _rows, _head, _until_us), do: {verdict, plan}
+  defp prove_rows(verdict, plan, _rows, _until_us), do: {verdict, plan}
 
   # One header read now, from the answering route, or when it cannot be used from one that is
   # neither the evidence's source nor the answering route. A header naming another hash never

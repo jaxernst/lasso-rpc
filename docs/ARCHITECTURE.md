@@ -746,36 +746,37 @@ outside their receipts, and leave the answer unverified (`beyond_receipts`) unle
 the answer contradicts the evidence. Otherwise `LogProof.compare` judges the whole answer
 against every requested block. Evidence for a numbered block never convicts an answer on its
 source's word alone when the answer names no row in that block, or names another block there.
-Missing logs in a numbered block the answer left empty, and rows naming another hash at a
-requested height, convict only 64 or more blocks below the chain's consensus height, and only
-when one header read during the request reports the evidence's hash. That header comes from the
-answering upstream, whose own block then shows its answer wrong, or, when its route cannot be
-used, from a route that is neither the answering upstream nor the evidence's source. The read
-gets the rest of the answer's wait. A header naming another hash leaves the answer unverified
-(`sources_disagree`), never becomes the profile's hint, and drops the hint at its height; no
-header in time leaves it `unconfirmed`. A contradiction (an omitted, altered, extra or
+At any height, such an answer is convicted only when one header read during the request reports
+the evidence's hash. That header comes from the answering upstream, whose own block then shows
+its answer wrong, or, when its route cannot be used, from a route that is neither the answering
+upstream nor the evidence's source. The read gets the rest of the answer's wait. A header naming
+another hash leaves the answer unverified (`sources_disagree`), never becomes the profile's
+hint, and drops the hint at its height; no header in time leaves it `unconfirmed`, as with a
+provider that has not reached the block yet. A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
-`-32000 Upstream logs contradict block evidence`. When the request has no head policy and no
-null recovery, an answer that is `unsettled_block` (missing logs in a numbered block it left
-empty nearer the head), `unconfirmed` or `sources_disagree` is held, unreleased, and the
-request's other candidates are tried within its pins, deadline and send budget. The first
-alternate that matches the evidence is served, as is one that holds every log the evidence has
+`-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
+block whose logs each one left out. When the request has no head policy and no null recovery, an
+`unconfirmed` or `sources_disagree` answer is held, unreleased, and the request's other
+candidates are tried within its pins, deadline and send budget. The first alternate that
+matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. When the walk ends any other way, the held answer is served unverified
-and the profile's hint at its numbered blocks is dropped, since after a short reorg the hint can
-name an orphaned block. It is never an error, so a provider that is behind and answers `[]` is replaced when an honest one is
-available. Outside a hold, late, failed or unreadable evidence, a crash, or a full node leaves
-the answer's bytes unchanged and unverified. A matched answer skips missing-block recovery.
-Neither the check nor a gap in evidence reports to the answering upstream's breaker. Setting
-`:lasso, :log_evidence` to `false` also leaves a request already running unverified
+and the walk goes on. A `sources_disagree` hold gives way only to an alternate whose evidence
+another upstream instance supplied, so a provider whose answer matches a block it invented
+itself never replaces it. When the walk ends any other way, the held answer is served
+unverified, never an error, so a provider that is behind and answers `[]` is replaced when an
+honest one is available. Outside a hold, late, failed or unreadable evidence, a crash, or a full
+node leaves the answer's bytes unchanged and unverified. A matched answer skips missing-block
+recovery. Neither the check nor a gap in evidence reports to the answering upstream's breaker.
+Setting `:lasso, :log_evidence` to `false` also leaves a request already running unverified
 (`disabled`); its fetches finish for the cache. Each check emits `[:lasso, :rpc, :log_evidence]`
 with its verdict, reason, evidence basis and wait, and each evidence read emits
 `[:lasso, :rpc, :log_evidence, :read]` once, with its method and provider. The basis says whose
 headers the verdict rests on: `:same_source` when any block's evidence, fetched or cached, came
 from the answering upstream, `:independent` when it all came from other upstream instances, and
-`:none` without evidence. The request keeps the verdict, basis and verified block hashes for
-client log metadata.
+`:none` without evidence. `:independent` means another upstream instance vouched for the block,
+not that the block is canonical: two upstreams that invent the same block vouch for each other.
+The request keeps the verdict, basis and verified block hashes for client log metadata.
 
 ### Transport Implementations
 

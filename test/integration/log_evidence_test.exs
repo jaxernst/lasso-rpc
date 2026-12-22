@@ -188,9 +188,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  test "a false empty answer below the settled depth is refused", %{chain: chain} do
-    add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
-    await_head(chain)
+  test "a false empty answer is refused when the provider's own header names the block", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() + 2)
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
@@ -209,7 +210,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     chain: chain
   } do
     add_upstreams(chain, [{"a", [], block()}, {"x", [], invented(:absent_log)}])
-    await_head(chain)
     read = &get_logs(chain, %{"address" => @absent}, "/rpc/provider/#{&1}/#{chain}")
 
     assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = read.("x")
@@ -279,8 +279,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"b", [], block()}
     ])
 
-    await_head(chain)
-
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict({:contradicted, :missing}, :same_source)
@@ -297,6 +295,31 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
+  test "a liar's logs matching its own invented block never replace an honest answer", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [
+      {"a", [], block()},
+      {"b", forged_rows(), invented(:absent_log)},
+      {"c", [], block()}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict(:matched, :same_source)
+    assert_verdict({:unverified, :sources_disagree}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1
+           }
+  end
+
   test "two keys that agree on a wrong block never refuse an honest empty answer", %{
     chain: chain
   } do
@@ -305,8 +328,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"k1", [], invented(:absent_log)},
       {"k2", [], invented(:absent_log)}
     ])
-
-    await_head(chain)
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict({:unverified, :sources_disagree}, :independent)
@@ -324,9 +345,8 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "a provider behind at a settled height is replaced by an honest one", %{chain: chain} do
+  test "a provider behind is held and replaced by an honest one", %{chain: chain} do
     add_upstreams(chain, [{"a", [], :null}, {"b", expected(), block()}])
-    await_head(chain)
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
@@ -344,7 +364,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   test "a poll above the known head reads one header", %{chain: chain} do
     add_upstreams(chain, [{"a", [], :null}, {"b", [], :null}])
-    await_head(chain)
+    await_head(chain, number())
     future = hex(number() + 0x200)
 
     assert %{"result" => []} =
@@ -362,11 +382,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict({:contradicted, :missing}, :independent)
     assert_verdict(:matched, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
@@ -377,7 +398,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     chain: chain
   } do
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
-    await_head(chain)
 
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict(:matched, :independent)
@@ -594,7 +614,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
   } do
     forked = Enum.map(expected(), &Map.put(&1, "blockHash", @fork))
     add_upstreams(chain, [{"a", forked, block()}, {"b", expected(), block()}])
-    await_head(chain)
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
@@ -621,12 +640,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
       {"c", [], block()}
     ])
 
-    await_head(chain)
-
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
+    assert %{"result" => ^forked} = get_logs(chain, %{"address" => @wanted})
     assert_verdict({:unverified, :sources_disagree}, :independent)
     assert_verdict(:matched, :same_source)
+    assert_verdict({:contradicted, :missing}, :independent)
     calls()
 
     response = get_logs(chain, %{"address" => @wanted}, "/rpc/provider/c/#{chain}")
@@ -653,91 +670,75 @@ defmodule Lasso.Integration.LogEvidenceTest do
            }
   end
 
-  test "a false empty near the head is replaced by a candidate that matches", %{chain: chain} do
-    add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}], number() + 2)
-
-    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
-    assert result == expected()
-    assert_verdict({:unverified, :unsettled_block}, :independent)
-    assert_verdict(:matched, :same_source)
-
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
-           }
-  end
-
   test "a held false empty gives way to an answer with a row past the last receipt", %{
     chain: chain
   } do
     past = %{"transactionIndex" => hex(length(block()["receipts"])), "logIndex" => hex(10_000)}
     longer = expected() ++ [Map.merge(List.last(expected()), past)]
-    add_upstreams(chain, [{"a", [], block()}, {"b", longer, block()}], number() + 2)
+    add_upstreams(chain, [{"a", [], :null}, {"b", longer, block()}])
 
     assert %{"result" => ^longer} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict({:unverified, :unconfirmed}, :independent)
     assert_verdict({:unverified, :beyond_receipts}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
            }
   end
 
-  test "when no candidate matches near the head the held answer is served", %{chain: chain} do
-    add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}], number() + 2)
+  test "a lone provider's false empty near the head is refused by its own header", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], block()}], number() + 2)
 
-    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
-    assert_verdict({:unverified, :unsettled_block}, :independent)
-    assert_verdict({:unverified, :unsettled_block}, :same_source)
-
-    assert calls() == %{
-             {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
-           }
-
-    # No answer bore the block out, so the next request asks again which block is there.
-    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
+    response = get_logs(chain, %{"address" => @wanted})
+    assert %{"error" => %{"message" => "Upstream logs contradict block evidence"}} = response
+    assert_verdict({:contradicted, :missing}, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
-             {"b", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1
+             {"a", "eth_getBlockByNumber"} => 2,
+             {"a", "eth_getBlockReceipts"} => 1
            }
   end
 
-  test "a false empty near the head reaches an honest third provider", %{chain: chain} do
-    add_upstreams(
-      chain,
-      [{"a", [], block()}, {"b", [], block()}, {"c", expected(), block()}],
-      number() + 2
-    )
+  test "a single provider with no header near the head serves its empty answer unverified", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", [], :null}], number() + 2)
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict({:unverified, :evidence_unavailable}, :none)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
+  end
+
+  test "false empties from two providers reach an honest third", %{chain: chain} do
+    add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}, {"c", expected(), block()}])
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict({:unverified, :unsettled_block}, :independent)
-    assert_verdict({:unverified, :unsettled_block}, :same_source)
+    assert_verdict({:contradicted, :missing}, :independent)
+    assert_verdict({:contradicted, :missing}, :same_source)
     assert_verdict(:matched, :independent)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
-             {"c", "eth_getLogs"} => 1,
-             {"b", "eth_getBlockByNumber"} => 1,
-             {"b", "eth_getBlockReceipts"} => 1
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getLogs"} => 1
            }
   end
 
-  test "a false empty near the head is caught with the block already cached", %{chain: chain} do
+  test "a false empty is caught with the block already cached", %{chain: chain} do
     a = {:by_address, %{nil => all_logs(), @wanted => []}}
     b = {:by_address, %{nil => all_logs(), @wanted => expected()}}
-    add_upstreams(chain, [{"a", a, block()}, {"b", b, block()}], number() + 2)
+    add_upstreams(chain, [{"a", a, block()}, {"b", b, block()}])
 
     assert %{"result" => result} = get_logs(chain, %{})
     assert result == all_logs()
@@ -746,14 +747,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
     assert result == expected()
-    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict({:contradicted, :missing}, :independent)
     assert_verdict(:matched, :same_source)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getLogs"} => 1}
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1
+           }
   end
 
-  test "a provider behind the head that returns only the older block is replaced", %{
-    chain: chain
-  } do
+  test "a provider that returns only the older block of a range is refused", %{chain: chain} do
     [first, second] = pair()
     honest = first["logs"] ++ second["logs"]
     evidence = {:blocks, pair_blocks()}
@@ -761,11 +765,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
     add_upstreams(chain, [{"a", first["logs"], evidence}, {"b", honest, evidence}], head)
 
     assert %{"result" => ^honest} = get_logs(chain, pair_filter(), nil, false)
-    assert_verdict({:unverified, :unsettled_block}, :independent)
+    assert_verdict({:contradicted, :missing}, :independent)
     assert_verdict(:matched, :same_source)
 
     assert calls() == %{
              {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
              {"b", "eth_getBlockReceipts"} => 2
@@ -797,7 +802,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     other = other_profile(chain)
     add_upstreams(chain, [{"x", [], invented(:absent_log)}], nil, other)
     add_upstreams(chain, [{"a", [], block()}, {"b", [], block()}])
-    await_head(chain)
 
     get_logs(chain, %{"address" => @absent}, "/rpc/profile/#{other}/priority/#{chain}")
     assert_verdict({:contradicted, :missing}, :same_source)
@@ -834,7 +838,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
     other = other_profile(chain)
     add_upstreams(chain, [{"x", [], invented(:empty_bloom)}], nil, other)
     add_upstreams(chain, [{"a", [], block()}, {"b", expected(), block()}])
-    await_head(chain)
 
     get_logs(chain, %{"address" => @wanted}, "/rpc/profile/#{other}/priority/#{chain}")
     assert_verdict(:matched, :same_source)
@@ -1058,9 +1061,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
-  defp await_head(chain, target \\ nil, attempts \\ 100) do
-    target = target || number() + LassoCore.LogEvidence.settle_depth()
-
+  defp await_head(chain, target, attempts \\ 100) do
     case ChainState.consensus_height(chain) do
       {:ok, height} when height >= target ->
         :ok
@@ -1114,6 +1115,14 @@ defmodule Lasso.Integration.LogEvidenceTest do
     header = Map.put(header, "hash", hash_hex(ExKeccak.hash_256(encoded)))
     {:verified, _block} = Lasso.RPC.LogProof.verify_block(header, receipts)
     %{"header" => header, "receipts" => receipts}
+  end
+
+  # The rows a provider would answer for @absent from the block `invented(:absent_log)` describes.
+  defp forged_rows do
+    %{"header" => header, "receipts" => receipts} = invented(:absent_log)
+
+    for receipt <- receipts, log <- receipt["logs"], log["address"] == @absent,
+        do: Map.put(log, "blockHash", header["hash"])
   end
 
   defp hash_hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
