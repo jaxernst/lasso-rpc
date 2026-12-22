@@ -8,6 +8,7 @@ defmodule Lasso.Test.Harness.Chain do
 
   @genesis 10_000
   @block_ms 200
+  @emitter "0x" <> String.duplicate("e1", 20)
 
   def start, do: System.monotonic_time(:millisecond)
 
@@ -16,14 +17,44 @@ defmodule Lasso.Test.Harness.Chain do
   @doc "The chain's newest block."
   def head(started), do: @genesis + div(System.monotonic_time(:millisecond) - started, @block_ms)
 
+  @doc "The one contract that logs: an event in every block. Every other address logs nothing."
+  def emitter, do: @emitter
+
+  @doc "The emitter's log in block `height`."
+  def log(height) do
+    %{
+      "address" => @emitter,
+      "blockNumber" => hex(height),
+      "blockHash" => hash(height),
+      "transactionHash" => hash(height),
+      "transactionIndex" => "0x0",
+      "logIndex" => "0x0",
+      "data" => "0x",
+      "topics" => [],
+      "removed" => false
+    }
+  end
+
   @doc """
   Scripts a fleet to report `reported.()` as its head and to serve every block up to
-  `have.()`, answering null above it.
+  `have.()`, answering null above it. Its log reads cover only the blocks it has, so a range
+  above them is empty.
   """
   def serve(fleet, reported, have) do
     answer = fn _request -> {:answer, hex(reported.())} end
     Fleet.script(fleet, "eth_blockNumber", [], {:respond, answer})
     Fleet.script(fleet, "eth_getBlockByNumber", [], {:respond, &block(&1, have.())})
+    Fleet.script(fleet, "eth_getLogs", [], {:respond, &logs(&1, have.())})
+  end
+
+  @doc "Waits until a fleet has answered `count` more head polls."
+  def polled!(fleet, count) do
+    seen = polls(fleet)
+
+    Settle.await("#{fleet.name} answers #{count} more head polls", fn ->
+      polled = polls(fleet) - seen
+      if polled >= count, do: {:ok, polled}, else: polled
+    end)
   end
 
   @doc """
@@ -79,6 +110,28 @@ defmodule Lasso.Test.Harness.Chain do
     {height, names}
   end
 
+  @doc """
+  Reads the logs `address` emitted in block `height`, asserts the read succeeded, and returns
+  the logs with the fleets the read reached, one entry per send.
+  """
+  def read_logs!(tenant, fleets, height, address) do
+    filter = %{"fromBlock" => hex(height), "toBlock" => hex(height), "address" => address}
+    cursors = Enum.map(fleets, &length(Fleet.drain(&1)))
+    response = Rpc.call(Tenant.credentials(tenant), "eth_getLogs", [filter])
+
+    names =
+      fleets
+      |> Enum.zip(cursors)
+      |> Enum.flat_map(fn {fleet, cursor} -> fleet |> Fleet.drain() |> Enum.drop(cursor) end)
+      |> Enum.filter(&(&1.request["method"] == "eth_getLogs"))
+      |> Enum.map(& &1.fleet)
+
+    assert response.status == 200
+    assert %{"result" => logs} = response.body, inspect(response.body)
+    assert names != [], "the logs of block #{height} reached no upstream"
+    {logs, names}
+  end
+
   def hex(height), do: "0x" <> String.downcase(Integer.to_string(height, 16))
 
   defp sources(%{"cadence" => %{"source" => source}} = meta),
@@ -108,6 +161,18 @@ defmodule Lasso.Test.Harness.Chain do
        }
      )}
   end
+
+  defp logs(%{"params" => [%{"fromBlock" => from, "toBlock" => to} = filter]}, have) do
+    logs =
+      if filter["address"] == @emitter,
+        do: Enum.map(number(from)..min(number(to), have)//1, &log/1),
+        else: []
+
+    {:answer, logs}
+  end
+
+  defp polls(fleet),
+    do: fleet |> Fleet.drain() |> Enum.count(&(&1.request["method"] == "eth_blockNumber"))
 
   defp number("0x" <> digits), do: String.to_integer(digits, 16)
 

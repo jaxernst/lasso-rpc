@@ -8,15 +8,15 @@
 {answer_check,[<<"eth_getLogs">>],{ok,empty_array}}.
 {answer_check,[<<"eth_getBlockByNumber">>],{ok,null_result}}.
 {missing,[success,<<"eth_getLogs">>,none,true,
-          {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30}},
-                        {observation,{<<"peer">>,http},true,{some,30}}],
+          {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30},false},
+                        {observation,{<<"peer">>,http},true,{some,30},false}],
                        2},
                  {<<"leaf-route">>,ws}}}],
          {ok,false}}.
 {assess,[system,true,true,success,<<"eth_getLogs">>,
          {some,10},
          false,
-         {some,{{head,[{observation,{<<"leaf-route">>,http},false,{some,12}}],
+         {some,{{head,[{observation,{<<"leaf-route">>,http},false,{some,12},false}],
                       2},
                 {<<"leaf-route">>,http}}}],
         {ok,ordinary}}.
@@ -28,24 +28,24 @@
 {assess,[client,false,false,block_not_available,<<"eth_getLogs">>,
          {some,10},
          false,
-         {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30}},
-                       {observation,{<<"peer">>,http},true,{some,30}}],
+         {some,{{head,[{observation,{<<"leaf-route">>,ws},true,{some,30},false},
+                       {observation,{<<"peer">>,http},true,{some,30},false}],
                       2},
                 {<<"leaf-route">>,http}}}],
         {ok,{recover,10,[{<<"peer">>,http}]}}}.
 {assess,[client,false,false,success,<<"eth_getBalance">>,
          {some,10},
          false,
-         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
-                       {observation,{<<"peer">>,http},true,{some,10}}],
+         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8},false},
+                       {observation,{<<"peer">>,http},true,{some,10},false}],
                       2},
                 {<<"leaf-route">>,http}}}],
         {ok,ordinary}}.
 {assess,[client,false,false,success,<<"eth_getLogs">>,
          {some,10},
          true,
-         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
-                       {observation,{<<"peer">>,http},true,{some,10}}],
+         {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8},false},
+                       {observation,{<<"peer">>,http},true,{some,10},false}],
                       2},
                 {<<"leaf-route">>,http}}}],
         {ok,{recover,10,[{<<"peer">>,http}]}}}.
@@ -54,22 +54,22 @@
 {missing,[success,<<"eth_getLogs">>,
           {some,8},
           true,
-          {some,{{head,[{observation,{<<"peer">>,http},true,{some,11}}],2},
+          {some,{{head,[{observation,{<<"peer">>,http},true,{some,11},false}],2},
                  {<<"leaf-route">>,http}}}],
          {ok,false}}.
 {missing,[success,<<"eth_getLogs">>,
           {some,8},
           true,
-          {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8}},
-                        {observation,{<<"peer">>,http},true,{some,10}}],
+          {some,{{head,[{observation,{<<"leaf-route">>,http},true,{some,8},false},
+                        {observation,{<<"peer">>,http},true,{some,10},false}],
                        2},
                  {<<"leaf-route">>,http}}}],
          {ok,false}}.
 {missing,[success,<<"eth_getLogs">>,
           {some,8},
           true,
-          {some,{{head,[{observation,{<<"leaf-route">>,http},false,none},
-                        {observation,{<<"peer">>,http},true,{some,10}}],
+          {some,{{head,[{observation,{<<"leaf-route">>,http},false,none,false},
+                        {observation,{<<"peer">>,http},true,{some,10},false}],
                        2},
                  {<<"leaf-route">>,ws}}}],
          {ok,true}}.
@@ -82,8 +82,8 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,{recover,10,[{<<"peer">>,http}]}}}.
@@ -93,8 +93,8 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,ordinary}}.
@@ -104,8 +104,8 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,ordinary}}.
@@ -115,8 +115,8 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,{recover,10,[{<<"peer">>,http}]}}}.
@@ -126,8 +126,8 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,ordinary}}.
@@ -137,14 +137,63 @@
       {some,10},
       {some,
           {{head,
-               [{observation,{<<"answering">>,http},true,{some,8}},
-                {observation,{<<"peer">>,http},true,{some,10}}],
+               [{observation,{<<"answering">>,http},true,{some,8},false},
+                {observation,{<<"peer">>,http},true,{some,10},false}],
                2},
            {<<"answering">>,http}}}}],
     {ok,ordinary}}.
 {assess_answer,[{success,null},
                 {<<"eth_getBlockByNumber">>,client,false,{some,10},none}],
                {ok,{declined,no_fresh_evidence}}}.
+
+
+%% A credited route that answers null may retry once on the next candidate of another
+%% instance, with no route showing the block.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
+    {ok,{recover,10,{other_than,<<"answering">>}}}}.
+{assess_answer,[{success,null},{<<"eth_getBlockReceipts">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
+    {ok,{recover,10,{other_than,<<"answering">>}}}}.
+
+%% Empty logs from a credited route are missing, and retry the same way.
+{missing,[success,<<"eth_getLogs">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
+    {ok,true}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
+    {ok,{recover,10,{other_than,<<"answering">>}}}}.
+
+%% A peer whose fresh head reached the block takes the retry over the next candidate.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true},{observation,{<<"peer">>,http},true,{some,10},false}],2},{<<"answering">>,http}}}}],
+    {ok,{recover,10,[{<<"peer">>,http}]}}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true},{observation,{<<"peer">>,http},true,{some,10},false}],2},{<<"answering">>,http}}}}],
+    {ok,{recover,10,[{<<"peer">>,http}]}}}.
+
+%% A route whose head reached the block, even one selection credited, or that selection did not
+%% credit, keeps its answer without evidence; logs with entries and a credited peer start nothing.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},true}],2},{<<"answering">>,http}}}}],
+    {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},true}],2},{<<"answering">>,http}}}}],
+    {ok,ordinary}}.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},false}],2},{<<"answering">>,http}}}}],
+    {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,10},false}],2},{<<"answering">>,http}}}}],
+    {ok,ordinary}}.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},false}],2},{<<"answering">>,http}}}}],
+    {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},false}],2},{<<"answering">>,http}}}}],
+    {ok,ordinary}}.
+{assess_answer,[{success,other},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}}],
+    {ok,ordinary}}.
+{assess_answer,[{success,null},{<<"eth_getBlockByNumber">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},false},{observation,{<<"peer">>,http},true,{some,9},true}],2},{<<"answering">>,http}}}}],
+    {ok,{declined,no_fresh_evidence}}}.
+{assess_answer,[{success,empty_array},{<<"eth_getLogs">>,client,false,{some,10},{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},false},{observation,{<<"peer">>,http},true,{some,9},true}],2},{<<"answering">>,http}}}}],
+    {ok,ordinary}}.
+
+%% Head policy, a system request or a running recovery keeps a credited answer as it is.
+{assess,[client,true,false,success,<<"eth_getBlockByNumber">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
+    {ok,ordinary}}.
+{assess,[system,false,false,success,<<"eth_getBlockByNumber">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
+    {ok,ordinary}}.
+{assess,[client,false,true,success,<<"eth_getBlockByNumber">>,{some,10},true,{some,{{head,[{observation,{<<"answering">>,http},true,{some,8},true}],2},{<<"answering">>,http}}}],
+    {ok,ordinary}}.
 
 %% A missing-block error changes only the order of known laggards in the observed window.
 {steer,[<<"eth_getBalance">>,[{below_height,0},{unknown,1},{reached_height,2},{below_height,3},{unknown,4}]],

@@ -44,6 +44,22 @@ keep their order. A valid `null` block or empty logs answer can use the
 separate one-send missing-block recovery. An upstream error leaves that
 allowance available.
 
+That recovery sends to another upstream whose fresh head reached the block, or,
+for empty logs, to a peer whose head shows the answering route missed it. When
+no route has that evidence and the answering route went first only on age
+credit, with its fresh head below the block, the one send goes to the next
+candidate from another upstream: nothing showed that the answering route had
+the block. A route whose fresh head reached the block, or that was not
+credited, keeps its answer without evidence. The retry's block or logs replace
+the original answer; a `null`, an error or an unavailable candidate leaves it.
+The rule cannot turn logs into an empty list, since it starts only from an
+empty one. Its cost is an extra send for an answer that was already correct,
+whenever the answering route's last observation trails the block and no
+observed route has reported it: a read of the newest block's logs from a
+contract that emitted none, or a poll for a block the chain has not made yet.
+A client that polls each second for the next block of a 12 s chain makes about
+eleven such polls a block, each now two sends.
+
 ## Declared capabilities
 
 An operator's capability declaration is a fact about the provider. A provider
@@ -137,8 +153,12 @@ profile that observes one upstream, it sets the rate alone. One jump leaves its
 median in place; an upstream that misreports in most of its windows can make
 the credit large enough that a route is not deferred for a block it lacks,
 which a profile observing one upstream applies only to that upstream: the
-others have no observation to credit. The credit only orders routes, so it
-never refuses or fails a read. An upstream joining or leaving moves the median
+others have no observation to credit. The credit only orders routes and refuses
+no read. A route that goes first on credit alone and lacks the block answers
+`null` or empty logs, and the missing-block recovery above retries that once on
+the next candidate from another upstream. The read still gets that answer when
+the next candidate lacks the block too, or when the request has no send left.
+An upstream joining or leaving moves the median
 without a return to the configured rate. Upstreams are counted by instance, so
 two instances behind one backend or one shared WebSocket count as two, the
 same limit as two endpoints on one vendor cluster in [block regression

@@ -33,7 +33,7 @@ Specific behaviors are opt-in contracts owned by a rule or workflow, each with i
 |---|---|
 | `TxBroadcast` | Signed transactions are nonce-idempotent. Private-audience sends stay on private relays. "already known" and "nonce too low" become success only when exact submitted-hash evidence shows the transaction landed; otherwise the upstream error is returned. Unknown stateful methods default to one attempt with no hedge, fallback or redirect. |
 | `Cache & Coalesce` | Identical in-flight reads under an equivalent routing envelope share one upstream call, and each caller is still authorized and limited on its own. Finalized-only cache entries require canonical finality evidence. |
-| `HeadGuard` & `MissingBlock` | A monotonic head floor updated in one atomic local decision, two-node burst corroboration, and fresh-peer recovery for lagging `null` or `[]` answers. |
+| `HeadGuard` & `MissingBlock` | A monotonic head floor updated in one atomic local decision, two-node burst corroboration, and fresh-peer recovery for lagging `null` or `[]` answers, or one retry on the next candidate when the answering route went first only on age credit. |
 | `Hedge` & `Quorum` | Latency-triggered hedging to a distinct operator within a hedge budget. K-of-N distinct-operator agreement on block-hash-pinned reads, returning `:verification_failed` on disagreement in strict mode. |
 | `LogSplitter` | Adaptive `eth_getLogs` range splitting with learned span caps, byte caps, per-slice provenance and cross-slice block-hash consistency. |
 | `Subscription` | `newHeads` and `logs` failover with hash-anchored backfill, retractions before additions across reorgs, and explicit `:gap_unrecoverable` termination. |

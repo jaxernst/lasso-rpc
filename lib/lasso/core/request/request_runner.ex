@@ -73,7 +73,7 @@ defmodule Lasso.RPC.RequestRunner do
     execute(command, state)
   end
 
-  defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
+  defp execute({:dispatch, id, _, {:next, {:recover, target}} = binding, :request, cap}, state) do
     %{walk: %{ctx: %{request: request} = ctx}} = state
     budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
 
@@ -82,7 +82,7 @@ defmodule Lasso.RPC.RequestRunner do
       | recovery: {id, :alternate_unavailable}
     }
 
-    case Shell.recover_missing(routes, state.walk) do
+    case Shell.recover_missing(target, state.walk) do
       {:ok, walk} ->
         candidate(skipped(%{state | walk: walk}), id, binding)
 

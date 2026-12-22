@@ -21,18 +21,22 @@ defmodule Lasso.RPC.MissingBlock do
 
   def candidate?(_ctx, _outcome), do: false
 
-  @doc "Records the first ordinary answer and first missing answer independently of retries."
-  @spec observe(map(), map(), map(), HeadSuitability.t() | nil) :: map()
-  def observe(ctx, channel, outcome, head) do
+  @doc """
+  Records the first ordinary answer and first missing answer independently of retries.
+  `selection` is the capture that ordered the answering route's selection phase.
+  """
+  @spec observe(map(), map(), map(), HeadSuitability.t() | nil, HeadSuitability.t() | nil) ::
+          map()
+  def observe(ctx, channel, outcome, head, selection) do
     case height(ctx) do
       nil -> ctx
-      height -> observe_answer(ctx, channel, outcome, head, height)
+      height -> observe_answer(ctx, channel, outcome, {head, selection}, height)
     end
   end
 
-  defp observe_answer(ctx, channel, outcome, head, height) do
+  defp observe_answer(ctx, channel, outcome, {head, selection}, height) do
     answer = answer(outcome)
-    missing? = missing?(ctx, answer, head, channel)
+    missing? = missing?(ctx, answer, head, selection, channel)
     metadata = metadata(ctx, channel)
 
     census =
@@ -66,6 +70,11 @@ defmodule Lasso.RPC.MissingBlock do
       do: to
 
   def height(_ctx), do: nil
+
+  @doc "The capture that ordered a candidate cursor's selection phase."
+  @spec selection(term()) :: HeadSuitability.t() | nil
+  def selection(%CandidateCursor{} = cursor), do: CandidateCursor.head_suitability(cursor)
+  def selection(_source), do: nil
 
   @doc "Reads fresh evidence in the current phase's scope, including pinned-provider requests."
   @spec capture(map(), map(), term()) :: HeadSuitability.t() | nil
@@ -105,22 +114,24 @@ defmodule Lasso.RPC.MissingBlock do
     do: Recovery.missing(kind(answer), method, :none, checked?(method, answer), :none)
 
   @doc "Whether an answer reports a missing block, with the phase's head evidence."
-  @spec missing?(map(), term(), HeadSuitability.t() | nil, map()) :: boolean()
-  def missing?(%{method: method} = ctx, answer, head, channel) do
+  @spec missing?(map(), term(), HeadSuitability.t() | nil, HeadSuitability.t() | nil, map()) ::
+          boolean()
+  def missing?(%{method: method} = ctx, answer, head, selection, channel) do
     Recovery.missing(
       kind(answer),
       method,
       known_height(ctx),
       checked?(method, answer),
-      core_head(head, channel)
+      core_head(head, selection, channel)
     )
   end
 
   @doc "The numeric selector and scoped evidence for the recovery decision."
-  @spec recovery_evidence(map(), HeadSuitability.t() | nil, map()) ::
+  @spec recovery_evidence(map(), HeadSuitability.t() | nil, HeadSuitability.t() | nil, map()) ::
           {{:some, non_neg_integer()} | :none,
            {:some, {Recovery.head(), LassoCore.Budget.endpoint_key()}} | :none}
-  def recovery_evidence(ctx, head, channel), do: {known_height(ctx), core_head(head, channel)}
+  def recovery_evidence(ctx, head, selection, channel),
+    do: {known_height(ctx), core_head(head, selection, channel)}
 
   defp kind({:ok, %Success{}}), do: :success
   defp kind({:error, %Error{category: :block_not_available}}), do: :block_not_available
@@ -143,28 +154,35 @@ defmodule Lasso.RPC.MissingBlock do
 
   defp checked?(_method, _answer), do: false
 
-  defp core_head(%HeadSuitability{} = head, channel),
-    do: {:some, {core_head(head), {channel.instance_id, channel.transport}}}
+  defp core_head(%HeadSuitability{} = head, selection, channel),
+    do: {:some, {core_head(head, selection), {channel.instance_id, channel.transport}}}
 
-  defp core_head(_head, _channel), do: :none
+  defp core_head(_head, _selection, _channel), do: :none
 
-  defp core_head(%HeadSuitability{evidence: evidence, band: band}) do
-    observations = for {route, observed} <- evidence, do: observation(route, observed)
+  defp core_head(%HeadSuitability{evidence: evidence, band: band}, selection) do
+    observations = for {route, observed} <- evidence, do: observation(selection, route, observed)
     Recovery.head(observations: observations, band: band)
   end
 
-  defp observation(route, %{} = observed) do
+  defp observation(selection, route, %{} = observed) do
     height = Map.get(observed, :height)
 
     Recovery.observation(
       route: route,
       fresh?: Map.get(observed, :fresh?) == true,
-      height: if(is_integer(height), do: {:some, height}, else: :none)
+      height: if(is_integer(height), do: {:some, height}, else: :none),
+      credited?: credited?(selection, route)
     )
   end
 
-  defp observation(route, _unavailable),
+  defp observation(_selection, route, _unavailable),
     do: Recovery.observation(route: route, fresh?: false, height: :none)
+
+  # Selection ranked the route on age credit alone, never on evidence that it had the block.
+  defp credited?(%HeadSuitability{} = selection, route),
+    do: HeadSuitability.assess(selection, route) == {:unknown, :within_credit}
+
+  defp credited?(_selection, _route), do: false
 
   defp empty_logs?("eth_getLogs", {:ok, %Success{} = result}),
     do: Success.empty_array_result?(result)

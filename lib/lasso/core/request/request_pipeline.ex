@@ -730,7 +730,7 @@ defmodule Lasso.RPC.RequestPipeline do
   end
 
   @doc false
-  def recover_missing(routes, %{attempt: attempt, ctx: ctx} = walk) do
+  def recover_missing(target, %{attempt: attempt, ctx: ctx} = walk) do
     %{
       outcome: %{fact: fact},
       decision: {:ok, result},
@@ -749,7 +749,7 @@ defmodule Lasso.RPC.RequestPipeline do
     cursor = cap_recovery_cursor(walk.rest, RequestContext.deadline_us(ctx))
     ctx = RequestContext.add_upstream_latency(ctx, fact_latency_ms(fact))
 
-    case alternate(cursor, ctx, walk.guard, MapSet.new(routes)) do
+    case alternate(cursor, ctx, walk.guard, recovery_target(target)) do
       {%Channel{} = alternate, _rest, ctx} ->
         :ok = NullRecovery.decision(ctx, :proposed)
         {:ok, %{walk | ctx: ctx, source: {alternate, []}, passed_over: []}}
@@ -1605,8 +1605,9 @@ defmodule Lasso.RPC.RequestPipeline do
       if MissingBlock.candidate?(ctx, outcome),
         do: MissingBlock.capture(ctx, channel, walk.rest)
 
-    ctx = MissingBlock.observe(ctx, channel, outcome, head)
-    recovery = recovery_evidence(attempt.decision, ctx, head, channel)
+    selection = MissingBlock.selection(walk.rest)
+    ctx = MissingBlock.observe(ctx, channel, outcome, head, selection)
+    recovery = recovery_evidence(attempt.decision, ctx, {head, selection}, channel)
     walk = %{walk | ctx: ctx}
 
     walk =
@@ -1621,11 +1622,11 @@ defmodule Lasso.RPC.RequestPipeline do
   defp recovery_evidence(
          {:ok, %Success{result_shape: shape}},
          %{null_recovery: nil} = ctx,
-         head,
+         {head, selection},
          channel
        )
        when shape in [:null, :empty_array] do
-    {height, evidence} = MissingBlock.recovery_evidence(ctx, head, channel)
+    {height, evidence} = MissingBlock.recovery_evidence(ctx, head, selection, channel)
     {ctx.method, ctx.opts.request_origin, not is_nil(ctx.head_policy), height, evidence}
   end
 
@@ -1636,7 +1637,7 @@ defmodule Lasso.RPC.RequestPipeline do
            head_policy: nil,
            null_recovery: nil
          } = ctx,
-         head,
+         {head, _selection},
          _channel
        )
        when not is_nil(head),
@@ -1888,12 +1889,22 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp steer_window([], _ctx, _count, channels), do: {Enum.reverse(channels), []}
 
-  defp alternate(cursor, ctx, guard, routes) do
+  # A recovery goes to the routes its evidence names, or to the next candidate of another
+  # instance when the answering route was credited and no route has that evidence.
+  defp recovery_target({:other_than, instance_id}),
+    do: fn channel -> channel.instance_id != instance_id end
+
+  defp recovery_target(routes) do
+    routes = MapSet.new(routes)
+    fn channel -> MapSet.member?(routes, {channel.instance_id, channel.transport}) end
+  end
+
+  defp alternate(cursor, ctx, guard, target?) do
     case next_candidate(cursor, ctx, guard, []) do
       {%Channel{} = channel, rest, ctx, _held} ->
-        if MapSet.member?(routes, {channel.instance_id, channel.transport}),
+        if target?.(channel),
           do: {channel, rest, ctx},
-          else: alternate(rest, ctx, guard, routes)
+          else: alternate(rest, ctx, guard, target?)
 
       {nil, rest, ctx, _held} ->
         {nil, rest, ctx}
