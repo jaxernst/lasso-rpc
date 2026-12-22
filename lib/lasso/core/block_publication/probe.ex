@@ -87,7 +87,7 @@ defmodule Lasso.BlockPublication.Probe do
 
   defp execution_locator(ctx) do
     route = ctx.executed_channel
-    profile = ctx.opts.profile
+    profile = ctx.routing_profile || ctx.opts.profile
 
     # Observability identifiers may be hashed; execution needs the catalog's ID.
     with %{generation: generation} = snapshot <- Catalog.snapshot(),
