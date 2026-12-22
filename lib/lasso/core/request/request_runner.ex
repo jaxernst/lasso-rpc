@@ -212,7 +212,6 @@ defmodule Lasso.RPC.RequestRunner do
         refuse(skipped(state), id, binding, {:route, :declared})
 
       {:error, reason} ->
-        state = if reason == :admission_timeout, do: mixed(state), else: state
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
     end
   end
@@ -361,10 +360,9 @@ defmodule Lasso.RPC.RequestRunner do
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
-            {release(mixed(state)), %{budget_effect: :release}}
+            {release(state), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
-            state = note_history(state, refused?, attempt.error)
             failure_evidence(state, observed, refused?)
           end
 
@@ -459,22 +457,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp history_refusal?(_ctx, _observed, _details), do: false
 
   # Logs reads accept only exact client refusals; broad wording would free range limits.
-  defp history_wording?(method, details) when method in ["eth_getLogs", "eth_getFilterLogs"],
-    do: Classify.logs_history_refusal?(details)
+  defp history_wording?("eth_getLogs", details), do: Classify.logs_history_refusal?(details)
 
   defp history_wording?(_method, details), do: Classify.constraint_kind(details) == :archival
 
   defp fallback_source(walk, true), do: Shell.history_fallback_source(walk)
   defp fallback_source(walk, false), do: Shell.fallback_source(walk)
-
-  # Keeps the last history refusal while every failure is one, so a read the deadline ends
-  # answers with it. Any other failure, an attempt the deadline cut off included, ends that.
-  defp note_history(%{walk: %{ctx: ctx} = walk} = state, refused?, error) do
-    marker = if refused? and ctx.history_refusal != :mixed, do: error, else: :mixed
-    %{state | walk: %{walk | ctx: %{ctx | history_refusal: marker}}}
-  end
-
-  defp mixed(state), do: note_history(state, false, nil)
 
   defp failure_evidence(state, _observed, true), do: excluded(state)
 

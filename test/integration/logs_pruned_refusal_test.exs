@@ -57,11 +57,6 @@ defmodule Lasso.LogsPrunedRefusalTest do
       reply(conn, 200, request, %{result: []})
     end
 
-    defp answer(conn, request, {:slow, ms, {status, error}}) do
-      Process.sleep(ms)
-      reply(conn, status, request, %{error: error})
-    end
-
     defp answer(conn, request, {status, error}), do: reply(conn, status, request, %{error: error})
 
     defp reply(conn, status, request, payload) do
@@ -325,24 +320,6 @@ defmodule Lasso.LogsPrunedRefusalTest do
            inspect(called)
   end
 
-  test "slow refusals with the deadline cutting the next one keep the deadline error", %{
-    chain: chain
-  } do
-    put_logs_timeout(1_000)
-
-    for priority <- 1..6 do
-      add_upstream(chain, "slow-#{priority}", priority, {:slow, 300, @pruned})
-    end
-
-    add_upstream(chain, "archive", 7, :serve)
-    await_reference_head(chain)
-
-    response = rpc(chain, "eth_getLogs", @old_logs)
-
-    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
-           inspect(response)
-  end
-
   test "a refusal then a hung archive cut by the deadline keeps the deadline error", %{
     chain: chain
   } do
@@ -359,24 +336,6 @@ defmodule Lasso.LogsPrunedRefusalTest do
     assert drain_calls() == [refusing, archive]
   end
 
-  test "a read the deadline ends after a timeout and history refusals keeps the deadline error",
-       %{chain: chain} do
-    put_logs_timeout(1_500)
-    add_upstream(chain, "hung", 1, {:sleep, 5_000})
-
-    for priority <- 2..7 do
-      add_upstream(chain, "slow-#{priority}", priority, {:slow, 300, @pruned})
-    end
-
-    add_upstream(chain, "archive", 8, :serve)
-    await_reference_head(chain)
-
-    response = rpc(chain, "eth_getLogs", @old_logs)
-
-    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
-           inspect(response)
-  end
-
   # Learned cutoffs defer full nodes without removing them, so repeated reads still ask each.
   for nodes <- [3, 6, 10] do
     test "with #{nodes} pruned nodes and no archive every old logs read asks each node once", %{
@@ -384,18 +343,17 @@ defmodule Lasso.LogsPrunedRefusalTest do
     } do
       nodes = unquote(nodes)
 
-      for priority <- 1..nodes do
-        add_upstream(chain, "full-#{priority}", priority, @pruned)
-      end
+      ids =
+        for priority <- 1..nodes do
+          add_upstream(chain, "full-#{priority}", priority, @pruned)
+        end
 
       await_reference_head(chain)
       {_status, %{message: message}} = @pruned
 
-      for read <- 1..4 do
+      for _read <- 1..4 do
         assert %{"error" => %{"message" => ^message}} = rpc(chain, "eth_getLogs", @old_logs)
-        sends = length(drain_calls())
-        IO.puts("#{nodes} pruned nodes, no archive, read #{read}: #{sends} sends")
-        assert sends == nodes
+        assert Enum.sort(drain_calls()) == Enum.sort(ids)
       end
     end
   end

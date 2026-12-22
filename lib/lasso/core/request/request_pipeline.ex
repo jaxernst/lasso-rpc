@@ -2167,11 +2167,6 @@ defmodule Lasso.RPC.RequestPipeline do
 
   defp render_error({:held, :log_range, _retry}, ctx, _given), do: ctx.log_range_error
   defp render_error({:held, :given, _retry}, _ctx, given), do: given
-
-  # A read the deadline ends after history refusals alone answers with the last refusal.
-  defp render_error({:bounded, :deadline_exhausted}, %{history_refusal: %JError{} = refusal}, _),
-    do: retry_flag(refusal, :not_retriable)
-
   defp render_error({:bounded, reason}, _ctx, _given), do: bounded_error(reason)
 
   defp render_error(:budget_exhausted, ctx, _given) do

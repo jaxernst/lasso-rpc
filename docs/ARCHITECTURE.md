@@ -553,23 +553,26 @@ send it reserved. A route or quota refusal moves to the next candidate without s
 attempt or recording an upstream failure; a request refusal (caller gone, deadline or budget)
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
-the send cap by one, up to 16: an upstream history refusal on a read of prunable history (state,
-proofs, traces or logs below the accepted head), a quota answer to a registered transaction send, or
-a `-32601` answer to `eth_sendRawTransaction`. Logs are included because an old logs read behind
-three shallow upstreams used to fail at the send cap even when an archive upstream could answer.
-Block and receipt reads stay out until a case shows they need it. A logs read counts only an exact
-client refusal (`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also
-appears in range and plan limits that an archive would not lift. A history refusal also removes
-that provider's other channels from the walk, so while the head reference is qualified an old read
-asks each provider at most once; one provider reachable over HTTP and WebSocket would otherwise
-refuse twice and use two of the cursor's channels. The exclusion is by provider id, while upstream
-identity is per instance, so every instance configured under that provider id is skipped. With the
-head reference lapsed, `before_reference?` is false, nothing is excluded and the read stops at three
-sends, as before. When the deadline ends a read whose every failure was a history refusal, the read answers
-with the last refusal instead of `deadline_exhausted`, so a caller sees why the read failed. Any
-other failure keeps the deadline error, and an attempt the deadline cuts off, an attempt released
-unsent at the deadline and a breaker admission wait that times out each count as one, so the
-refusal is returned only when the deadline falls between attempts.
+the send cap by one, up to 16: an upstream history refusal on a read of prunable history
+(state, proofs, traces or logs below the accepted head), a quota answer to a registered
+transaction send, or a `-32601` answer to `eth_sendRawTransaction`. Logs are included because
+an old logs read behind three shallow upstreams used to fail at the send cap even when an archive
+upstream could answer.
+Block and receipt reads stay out until a case shows they need it. An `eth_getLogs` read counts
+only an exact client refusal or old-block window refusal
+(`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also appears in
+range and plan limits that an archive would not lift. A history refusal also removes that
+provider's other channels from the walk, so while the head reference is qualified each provider
+that refuses for history is asked at most once; one provider reachable over HTTP and WebSocket
+would otherwise refuse twice and use two of the cursor's channels. Other failures exclude nothing,
+so a provider that times out over HTTP can still be asked over WebSocket within the three sends.
+The exclusion is by provider id, while upstream identity is per instance, so every instance
+configured under that provider id is skipped. With the head reference lapsed,
+`before_reference?` is false, nothing is excluded and the read stops at three sends.
+Learned historical depth defers refusing providers without removing them, so an old read no
+provider can serve costs one send per refusing provider on every read, not three. A read whose
+refusals are slow can run out its deadline before its candidates and answer `deadline_exhausted`
+rather than the last refusal.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
