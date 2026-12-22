@@ -113,7 +113,7 @@ defmodule Lasso.RPC.Transport.WebSocket.ClientTest do
   test "fails closed when the resolver rejects any answer set" do
     server = start_server(self())
 
-    assert {:error, {:network_error, "blocked answer"}} =
+    assert {:error, {:local_capacity_rejection, :dial_refused}} =
              Client.start_link(
                "ws://blocked.example.test:#{server.port}/rpc",
                Handler,
