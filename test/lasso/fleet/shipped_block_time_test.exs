@@ -79,12 +79,6 @@ defmodule Lasso.FleetShippedBlockTimeTest do
     assert HeadEvidence.policy(31_337, nil).block_time_ms == 12_000
   end
 
-  test "client observation freshness for an unset chain stays at the 12 s value" do
-    assert HeadEvidence.policy(@shipped, nil).reference_freshness_ms == 30_000
-    assert HeadEvidence.reference_freshness_ms(nil) == 48_000
-    assert HeadEvidence.reference_freshness_ms(250) == 30_000
-  end
-
   test "the chain registry reports shipped block times, and host-only values never reach routing" do
     assert {:ok, %{name: "arbitrum", block_time_ms: 250}} = ChainRegistry.lookup(@shipped)
     assert ChainRegistry.block_time_ms_for(@shipped) == 250

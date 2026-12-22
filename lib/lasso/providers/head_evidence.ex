@@ -105,15 +105,9 @@ defmodule Lasso.Providers.HeadEvidence do
 
     %HeadComparison.Policy{
       block_time_ms: block_time_ms,
-      reference_freshness_ms: reference_freshness_ms(block_time_ms),
+      reference_freshness_ms:
+        max(@default_freshness_ms, min(block_time_ms * 4, @max_freshness_ms)),
       agreement_window_ms: @agreement_window_ms
     }
   end
-
-  @doc false
-  @spec reference_freshness_ms(integer() | nil) :: pos_integer()
-  def reference_freshness_ms(block_time_ms) when is_integer(block_time_ms) and block_time_ms > 0,
-    do: max(@default_freshness_ms, min(block_time_ms * 4, @max_freshness_ms))
-
-  def reference_freshness_ms(_unset), do: reference_freshness_ms(@default_block_time_ms)
 end

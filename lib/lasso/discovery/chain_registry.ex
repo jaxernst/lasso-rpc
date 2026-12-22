@@ -21,24 +21,22 @@ defmodule Lasso.Discovery.ChainRegistry do
     |> YamlElixir.read_from_string!()
     |> Map.fetch!("chains")
 
+  shipped_ids = for {_name, %{"chain_id" => id}} <- shipped_chains, do: id
+
+  case Enum.uniq(shipped_ids -- Enum.uniq(shipped_ids)) do
+    [] ->
+      :ok
+
+    duplicates ->
+      raise ArgumentError,
+            "config/profiles/public.yml lists chain_id #{Enum.join(duplicates, ", ")} more than once"
+  end
+
   shipped_block_times =
-    for {name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
+    for {_name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
         is_integer(ms) and ms > 0,
-        reduce: %{} do
-      times ->
-        case times do
-          %{^id => ^ms} ->
-            times
-
-          %{^id => other} ->
-            raise ArgumentError,
-                  "config/profiles/public.yml gives chain_id #{id} two block times, #{other} and " <>
-                    "#{ms} (chain #{name}); set one value"
-
-          _ ->
-            Map.put(times, id, ms)
-        end
-    end
+        into: %{},
+        do: {id, ms}
 
   @shipped_block_times shipped_block_times
 
@@ -57,7 +55,7 @@ defmodule Lasso.Discovery.ChainRegistry do
     42_431 => 1_000
   }
 
-  for {_name, %{"chain_id" => id}} <- shipped_chains, Map.has_key?(@host_block_times, id) do
+  for id <- shipped_ids, Map.has_key?(@host_block_times, id) do
     raise ArgumentError,
           "chain_id #{id} is in config/profiles/public.yml, so remove it from the " <>
             "registry's host-only block times"
@@ -182,6 +180,20 @@ defmodule Lasso.Discovery.ChainRegistry do
       is_testnet: true
     }
   }
+
+  # Every chain the registry names has a block time on exactly one list: shipped in
+  # `public.yml`, or host-only above.
+  for id <- Map.keys(@chains),
+      Map.has_key?(@shipped_block_times, id) == Map.has_key?(@host_block_times, id) do
+    raise ArgumentError,
+          "registry chain_id #{id} needs a block time in config/profiles/public.yml or in the " <>
+            "registry's host-only block times, not both or neither"
+  end
+
+  for id <- Map.keys(@host_block_times), not Map.has_key?(@chains, id) do
+    raise ArgumentError,
+          "host-only block time for chain_id #{id}, which the registry does not name"
+  end
 
   @spec known_ids() :: [pos_integer()]
   def known_ids, do: Map.keys(@chains)

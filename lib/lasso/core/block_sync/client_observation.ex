@@ -11,11 +11,10 @@ defmodule Lasso.BlockSync.ClientObservation do
 
   alias Lasso.BlockSync.{Registry, Worker}
   alias Lasso.Cluster.Topology
-  alias Lasso.Config.ConfigStore
   alias Lasso.Core.ProjectionDispatcher
   alias Lasso.JSONRPC.Quantity
   alias Lasso.Observations.{HeadObservation, HeadSnapshot}
-  alias Lasso.Providers.{Catalog, HeadEvidence}
+  alias Lasso.Providers.Catalog
   alias Lasso.RPC.{PreparedRequest, Response.Success}
 
   @dispatcher Lasso.ExecutionProjectionDispatcher
@@ -199,20 +198,9 @@ defmodule Lasso.BlockSync.ClientObservation do
           observed_at_ms: observed_at_ms,
           origin_member_id: Topology.self_node_id(),
           poll_references: references,
-          attributes: %{
-            collection: :client,
-            evidence_freshness_ms: evidence_freshness_ms(profile, chain_id)
-          }
+          attributes: %{collection: :client}
         })
       )
-    end
-  end
-
-  # Observation freshness follows the profile's own block_time_ms, never the shipped value.
-  defp evidence_freshness_ms(profile, chain_id) do
-    case ConfigStore.get_chain(profile, chain_id) do
-      {:ok, chain} -> HeadEvidence.reference_freshness_ms(chain.block_time_ms)
-      {:error, :not_found} -> HeadEvidence.reference_freshness_ms(nil)
     end
   end
 end

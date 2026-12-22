@@ -87,6 +87,23 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
     assert credited(@unknown, nil) == {12_000, true}
   end
 
+  # With one upstream there are no heads to compare, so the warning would only be noise.
+  @tag timeout: 60_000
+  test "an unknown chain with one upstream logs no warning" do
+    fleet = Fleet.start!(self(), "block-time-single")
+
+    try do
+      {tenant, log} =
+        ExUnit.CaptureLog.with_log([level: :warning], fn -> Tenant.open!([fleet]) end)
+
+      Tenant.close!(tenant)
+      assert tenant.chain_id == @unknown
+      refute log =~ "Chain #{@unknown} in profile #{tenant.profile} sets no block_time_ms"
+    after
+      Fleet.stop(fleet)
+    end
+  end
+
   # The block time the head decision credits for a profile on `chain_id`, and whether loading
   # the profile logged the warning naming `block_time_ms`.
   defp credited(chain_id, block_time_ms) do
