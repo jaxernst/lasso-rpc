@@ -153,33 +153,39 @@ refused 21 "$(attempt 21)" "days/$day.json was already stored" "a later attempt 
 [[ -z $(git --git-dir="$bare" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
 ok "every commit only adds files"
 
-# Someone else moves the branch between store.sh's clone and its push: a post-checkout hook in the
-# clone's template adds a commit to the remote. Once, the store retries and lands on top of it;
+# Someone else moves the branch between store.sh's clone and its push: a git wrapper first in PATH
+# adds a commit to the remote just before each push. Once, the store retries and lands on top of it;
 # every time, it fails. Either way the other commit stays.
-hook() {
-  mkdir -p "$work/template/hooks"
-  cat > "$work/template/hooks/post-checkout" <<EOF
+real_git=$(command -v git)
+race() {
+  mkdir -p "$work/racebin"
+  cat > "$work/racebin/git" <<EOF
 #!/bin/sh
-[ -e "$work/moved-once" ] && [ "$1" = once ] && exit 0
-touch "$work/moved-once"
-new=\$(git --git-dir="$bare" commit-tree -p $branch -m other "$branch^{tree}")
-git --git-dir="$bare" update-ref refs/heads/$branch "\$new"
-echo "\$new" > "$work/moved"
+for arg; do
+  [ "\$arg" = push ] || continue
+  [ -e "$work/moved-once" ] && [ $1 = once ] && break
+  touch "$work/moved-once"
+  new=\$("$real_git" --git-dir="$bare" commit-tree -p $branch -m other "$branch^{tree}")
+  "$real_git" --git-dir="$bare" update-ref refs/heads/$branch "\$new"
+  echo "\$new" > "$work/moved"
+  break
+done
+exec "$real_git" "\$@"
 EOF
-  chmod +x "$work/template/hooks/post-checkout"
+  chmod +x "$work/racebin/git"
 }
-hook once
+race once
 code=0
-GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=30 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 30 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+PATH="$work/racebin:$PATH" GITHUB_RUN_ID=30 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 30 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
 [[ $code == 3 ]] || fail "a store raced once did not succeed on its retry (exit $code): $(cat "$work/out")"
 grep -q "retrying once" "$work/out" || fail "the raced store did not retry"
 git --git-dir="$bare" merge-base --is-ancestor "$(cat "$work/moved")" "$branch" || fail "the retry overwrote the other commit"
 ok "a store raced once retries from a fresh clone and keeps the other commit"
 
 rm -f "$work/moved-once"
-hook always
+race always
 code=0
-GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=31 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 31 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+PATH="$work/racebin:$PATH" GITHUB_RUN_ID=31 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 31 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
 [[ $code == 1 ]] || fail "a store raced twice did not fail (exit $code): $(cat "$work/out")"
 grep -q "nothing was overwritten" "$work/out" || fail "the failed store does not say so"
 [[ $(git --git-dir="$bare" rev-parse "$branch") == "$(cat "$work/moved")" ]] || fail "the moved branch was overwritten"
