@@ -427,6 +427,85 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 2, {"b", "eth_getBlockByNumber"} => 1}
   end
 
+  test "a slow independent source is passed over once its time is known", %{chain: chain} do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:blocks, pair_blocks()}
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, {:slow, 1_500, evidence}}])
+
+    {elapsed_us, response} = :timer.tc(fn -> get_block_logs(chain, first) end)
+    assert response["result"] == first["logs"]
+    assert_verdict({:unverified, :evidence_late}, :none)
+    assert elapsed_us < (Lasso.RPC.LogEvidence.wait_ms() + 750) * 1_000
+
+    # The fetch goes on after the answer: b runs out of route time, then a supplies the block.
+    assert_receive {:upstream, "a", "eth_getBlockReceipts"}, 5_000
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1
+           }
+
+    {elapsed_us, response} = :timer.tc(fn -> get_block_logs(chain, second) end)
+    assert response["result"] == second["logs"]
+    assert_verdict(:matched, :same_source)
+    assert elapsed_us < Lasso.RPC.LogEvidence.wait_ms() * 1_000
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a slow second source is passed over for a quick third", %{chain: chain} do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:blocks, pair_blocks()}
+
+    add_upstreams(chain, [
+      {"a", logs, evidence},
+      {"b", logs, {:slow, 1_500, evidence}},
+      {"c", logs, evidence}
+    ])
+
+    assert get_block_logs(chain, first)["result"] == first["logs"]
+    assert_verdict({:unverified, :evidence_late}, :none)
+    assert_receive {:upstream, "c", "eth_getBlockReceipts"}, 5_000
+    calls()
+
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 1,
+             {"c", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a quick answering source never displaces an independent one", %{chain: chain} do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:blocks, pair_blocks()}
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}])
+
+    assert get_block_logs(chain, first, "/rpc/provider/a/#{chain}")["result"] == first["logs"]
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "a block read after a route switch is credited to the route that supplied it", %{
     chain: chain
   } do
@@ -1162,6 +1241,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   defp pair_number(block),
     do: String.to_integer(String.trim_leading(block["header"]["number"], "0x"), 16)
+
+  defp pair_logs, do: {:by_block, Map.new(pair_blocks(), fn {n, block} -> {n, block["logs"]} end)}
+
+  defp get_block_logs(chain, block, path \\ nil) do
+    number = block["header"]["number"]
+    get_logs(chain, %{"fromBlock" => number, "toBlock" => number}, path, false)
+  end
 
   defp pair_filter do
     [first, second] = pair()

@@ -7,9 +7,11 @@ defmodule Lasso.RPC.LogEvidence do
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
   joined by other requests while younger than `wait_ms/0`. It reads the header, then the
   receipts when a waiting filter's bloom admits the block, unless the node holds the block under
-  that hash. Reads are system reads pinned to the request's next candidates, other upstream
-  instances first, never to a route with a declared request budget or a refusal of an evidence
-  method, and outside the send budget. One route's reads get at most 2 s in total. When they
+  that hash. Reads are system reads pinned to the request's next candidates, never to a route
+  with a declared request budget or a refusal of an evidence method, and outside the send
+  budget. Other upstream instances that were recently quick, or are not yet timed, go first; then
+  the rest by their last time, as `LassoCore.LogEvidence.source_order/3` decides. One route's
+  reads get at most 2 s in total, and the time they took is kept per profile and instance. When they
   fail or their evidence does not verify, the fetch reads one more route, except for a numbered
   block above the known head, so a poll for a block that does not exist yet costs one header
   read. `Lasso.RPC.LogEvidence.Cache` keeps what verifies. A fetch belongs to the request's
@@ -328,7 +330,9 @@ defmodule Lasso.RPC.LogEvidence do
       reads: %{}
     }
 
-    case routes(channel, rest, now_us() + @wait_ms * 1_000) do
+    routes = by_speed(scope, routes(channel, rest, now_us() + @wait_ms * 1_000), channel)
+
+    case routes do
       [route | spare] -> collect(use_route(%{fetch | spare: Enum.take(spare, spares)}, route))
       [] -> finish(fetch, {:unverified, :no_evidence_route})
     end
@@ -370,10 +374,49 @@ defmodule Lasso.RPC.LogEvidence do
 
   # A route that fails, runs out of time or returns evidence that does not verify gives way to
   # the spare, if the fetch has one.
-  defp next_route(%{spare: [route]} = fetch, {:unverified, _reason}),
-    do: collect(use_route(%{fetch | spare: []}, route))
+  defp next_route(%{spare: [route]} = fetch, {:unverified, _reason} = evidence) do
+    time_route(fetch, evidence)
+    collect(use_route(%{fetch | spare: []}, route))
+  end
 
-  defp next_route(fetch, evidence), do: finish(fetch, evidence)
+  defp next_route(fetch, evidence) do
+    time_route(fetch, evidence)
+    finish(fetch, evidence)
+  end
+
+  # How long the route took orders later fetches in the scope. A header alone, a block the node
+  # already held or a route out of time can only show it slow; a failure says nothing of speed.
+  defp time_route(%{receipts: receipts} = fetch, evidence) do
+    ms = div(now_us() - fetch.until_us, 1_000) + @route_ms
+
+    speed =
+      case evidence do
+        {:verified, _block} when receipts -> LogEvidence.speed(:block, ms)
+        {kind, _value} when kind in [:verified, :header] -> LogEvidence.speed(:header, ms)
+        {:unverified, :evidence_late} -> LogEvidence.speed(:header, ms)
+        _failure -> nil
+      end
+
+    key = {fetch.scope, :speed, fetch.route.instance_id}
+    if speed, do: :ets.insert(@table, {key, speed, now_us()})
+  end
+
+  # Independent routes recently quick or not yet timed come first, as `LogEvidence.source_order/3`
+  # decides from each route's last time in the scope.
+  defp by_speed(scope, routes, answering) do
+    timed =
+      for route <- routes do
+        key = {scope, :speed, route.instance_id}
+
+        case :ets.lookup(@table, key) do
+          [{^key, ms, at_us}] -> {route.instance_id, {ms, at_us}}
+          [] -> {route.instance_id, nil}
+        end
+      end
+
+    order = LogEvidence.source_order(timed, answering.instance_id, now_us())
+    for id <- order, route <- routes, route.instance_id == id, do: route
+  end
 
   # A block the node already holds under the verified header's hash needs no receipts read; it
   # stays credited to the route that named the hash.
@@ -417,8 +460,10 @@ defmodule Lasso.RPC.LogEvidence do
       else: fetch
   end
 
+  # A read outlasts its route, whose bound stops it, so a route out of time is told apart from
+  # one whose read failed.
   defp start_read(fetch, kind) do
-    timeout_ms = max(div(fetch.until_us - now_us(), 1_000), 1)
+    timeout_ms = 2 * @route_ms
     {pid, ref} = spawn_read(fetch.route, fetch.chain_id, kind, fetch.selector, timeout_ms)
     %{fetch | reads: Map.put(fetch.reads, ref, {kind, pid})}
   end

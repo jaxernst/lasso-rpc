@@ -234,6 +234,39 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  describe "source_order/3" do
+    @now 1_000_000_000
+    @stale @now - 300_000_001
+
+    for {label, routes, expected} <- [
+          {"unknown independent routes in request order, the answering one last",
+           [{"b", nil}, {"c", nil}, {"a", nil}], ~w(b c a)},
+          {"a quick independent route before the answering one",
+           [{"b", {60, @now}}, {"a", {20, @now}}], ~w(b a)},
+          {"an unknown answering route before a slow independent one",
+           [{"b", {700, @now}}, {"a", nil}], ~w(a b)},
+          {"a quick third before a slow second",
+           [{"b", {700, @now}}, {"c", {40, @now}}, {"a", nil}], ~w(c a b)},
+          {"the fastest known route when no independent one is quick",
+           [{"b", {900, @now}}, {"c", {400, @now}}, {"a", {600, @now}}], ~w(c a b)},
+          {"a time older than five minutes as unknown", [{"b", {700, @stale}}, {"a", nil}],
+           ~w(b a)},
+          {"a route at 150 ms as quick", [{"b", {150, @now}}, {"a", nil}], ~w(b a)}
+        ] do
+      test "puts #{label}" do
+        assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==
+                 unquote(expected)
+      end
+    end
+  end
+
+  test "speed/2 keeps a block's time, and a header's only when it is slow" do
+    assert LogEvidence.speed(:block, 20) == 20
+    assert LogEvidence.speed(:block, 700) == 700
+    assert LogEvidence.speed(:header, 20) == nil
+    assert LogEvidence.speed(:header, 700) == 700
+  end
+
   test "settled?/2 waits for every requested block", ctx do
     first = {:number, ctx.number}
     second = {:number, ctx.number + 1}

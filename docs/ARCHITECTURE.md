@@ -705,9 +705,17 @@ one fetch process, claimed per chain, profile and block in ETS. A request wantin
 its fetch while the fetch is younger than 500 ms and watches the fetch's process; an older fetch
 is left to fill the cache and the request reports `evidence_late` without waiting on it, as it
 does at once when a fetch it joined ends without evidence for it. A claim whose process died is
-taken over by the next request that finds it. The fetch orders the request's next three
-candidates and the attempt's own route, one route per upstream instance, other instances first,
-opening a channel no request has used yet for at most 500 ms. It skips a route that refuses
+taken over by the next request that finds it. The fetch takes the request's next three
+candidates and the attempt's own route, one route per upstream instance, opening a channel no
+request has used yet for at most 500 ms, and orders them by how long each instance's last
+evidence took in the profile (`LassoCore.LogEvidence.source_order/3`). Other instances that took
+at most 150 ms, or have no time younger than five minutes, come first in the request's order;
+then the rest, fastest first, with an untimed answering route before any route known to be
+slow. A completed header and receipts read records its time; a header alone, a block the node
+already held, or a route out of time records its time only when it is over 150 ms, since
+receipts are the slow part; a failure records nothing. A slow independent source therefore costs
+the full wait once, and later blocks read the answering route's own evidence, which judges its
+answer `same_source` and a later candidate's answer independently. It skips a route that refuses
 `eth_getBlockByNumber`, `eth_getBlockByHash` or `eth_getBlockReceipts`, by declaration or as
 learned for system reads, and any provider with a declared `request_budget` in every role, the
 answering one included, by the same rule (`UpstreamAdmission.declared?/1`) that keeps stale
