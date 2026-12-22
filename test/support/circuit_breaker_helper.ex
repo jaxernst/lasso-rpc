@@ -115,6 +115,27 @@ defmodule Lasso.Test.CircuitBreakerHelper do
     transition(breaker_id, &CircuitBreaker.close/1)
   end
 
+  @doc """
+  Gives every breaker that starts after this call a `recovery_timeout` of `cooldown_ms`, so a
+  test can hold a circuit open while it inspects it. The previous setting returns when the test
+  exits. Call it before the test starts its providers.
+  """
+  @spec hold_open_cooldown(pos_integer()) :: :ok
+  def hold_open_cooldown(cooldown_ms \\ 60_000) do
+    previous = Application.get_env(:lasso, :circuit_breaker)
+
+    config = Map.put(Map.new(previous || []), :recovery_timeout, cooldown_ms)
+    Application.put_env(:lasso, :circuit_breaker, config)
+
+    ExUnit.Callbacks.on_exit(fn ->
+      if previous,
+        do: Application.put_env(:lasso, :circuit_breaker, previous),
+        else: Application.delete_env(:lasso, :circuit_breaker)
+    end)
+
+    :ok
+  end
+
   @spec force_open(CircuitBreaker.breaker_id()) :: :ok
   def force_open(breaker_id) do
     transition(breaker_id, &CircuitBreaker.open/1)

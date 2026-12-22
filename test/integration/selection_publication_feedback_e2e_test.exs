@@ -290,6 +290,7 @@ defmodule Lasso.RPC.SelectionPublicationFeedbackE2ETest do
     chain: chain
   } do
     RequestTerminals.trace()
+    hold_open_cooldown()
     setup_providers([%{id: "closed-route", background_observations: false}])
     instance = Catalog.lookup_instance_id("public", chain, "closed-route")
     breaker = {instance, :http}
