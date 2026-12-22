@@ -9,12 +9,13 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   which hedges, and once as a system read, which walks serially, each on a fresh chain.
 
   A case fails when the serial read answers and the hedged read does not, twice in a row,
-  unless the loss is a known limit. The timing limit: the hedged read was denied a provider with
-  no call in flight, the serial read sent to that provider after its denials cleared, and the
-  serial answer came from it or from a provider after it. The block-arrival limit: the serial
-  answer came from a provider the block reached during the read, which the hedged read asked
-  before the block reached it. `HEDGE_HTTP_SEARCH_CASES` and
-  `HEDGE_SEARCH_SEED` set the number of cases and the first seed.
+  unless the fleet has three or more providers and the loss is a known limit. The timing limit:
+  the hedged read was denied a provider with no call in flight, the serial read sent to that
+  provider after its denials cleared, and the serial answer came from it or from a provider
+  after it. The block-arrival limit: the serial answer came from a provider the hedged read
+  asked, which reported the block missing, and the block reached it after that call. With two
+  providers a single loss fails. `HEDGE_HTTP_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the
+  number of cases and the first seed.
   """
   use Lasso.Test.LassoIntegrationCase
 
@@ -88,6 +89,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       {:lost, limit} when limit in [:timing, :arrival] ->
         limit
 
+      {:lost, false} when length(fleet) < 3 ->
+        {:lost, %{seed: seed, fleet: fleet}}
+
       {:lost, false} ->
         if compare(seed, fleet) == {:lost, false},
           do: {:lost, %{seed: seed, fleet: fleet}},
@@ -118,14 +122,15 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   defp limit(fleet, serial, hedged) do
     cond do
+      length(fleet) < 3 -> false
       timing?(fleet, serial, hedged) -> :timing
       arrival?(fleet, serial, hedged) -> :arrival
       true -> false
     end
   end
 
-  # The block-arrival limit: the serial answer came from a provider catching up, whose call from
-  # the hedged read found the block missing.
+  # The block-arrival limit: the serial answer came from a provider catching up, which reported
+  # the block missing to a call from the hedged read because the block reached it after that.
   defp arrival?(fleet, %{answered: answered}, hedged) when is_integer(answered) do
     match?(%{behaviour: {{:catchup, _}, _}}, Enum.at(fleet, answered)) and
       Enum.any?(hedged.calls, &match?({^answered, _, _, false}, &1))
@@ -153,7 +158,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   defp read(seed, fleet, origin) do
     chain = 1_000_000_000 + System.unique_integer([:positive, :monotonic])
     tag = "search-#{seed}-#{origin}-#{System.unique_integer([:positive])}"
-    started = :atomics.new(1, [:signed])
+    started = :atomics.new(1, signed: true)
     observer = self()
 
     specs =
