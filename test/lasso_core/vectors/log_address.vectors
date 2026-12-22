@@ -24,14 +24,15 @@
                                                   <<"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz">>]}]],
         {ok,unchecked}}.
 {filter,[<<"eth_getLogs">>,[#{<<"address">> => 7}]],{ok,unchecked}}.
-{filter,[<<"eth_getBalance">>,[<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,<<"latest">>]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[<<"0xaaaa">>]],{ok,unchecked}}.
+{filter,[<<"eth_getBalance">>,[<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,<<"latest">>]],{ok,none}}.
 {bytes,[<<"0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa">>],{ok,<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>}}.
 {bytes,[<<"0xaaaa">>],{ok,error}}.
-{verdict,[{only,#{<<1:160>> => true}},{#{},true}],{ok,clean}}.
-{verdict,[{only,#{<<1:160>> => true}},{#{<<1:160>> => <<1:160>>},true}],{ok,clean}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{},true}],{ok,matched}}.
+{verdict,[{only,#{<<1:160>> => true}},{#{<<1:160>> => <<1:160>>},true}],{ok,matched}}.
 {verdict,[{only,#{<<1:160>> => true}},{#{<<1:160>> => <<1:160>>},false}],{ok,unverified}}.
 {verdict,[{only,#{<<1:160>> => true}},{#{<<2:160>> => <<2:160>>},true}],{ok,foreign}}.
 {verdict,[{only,#{<<1:160>> => true}},{#{<<2:160>> => <<2:160>>},false}],{ok,foreign}}.
 {verdict,[{only,#{<<1:160>> => true}},unreadable],{ok,unverified}}.
-{verdict,[any,unreadable],{ok,clean}}.
+{verdict,[any,unreadable],{ok,unrestricted}}.
 {verdict,[unchecked,{#{},true}],{ok,unverified}}.

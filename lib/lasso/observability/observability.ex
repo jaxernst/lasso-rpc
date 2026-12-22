@@ -35,7 +35,8 @@ defmodule Lasso.RPC.Observability do
       strategy: to_string(facts[:strategy]),
       transport: to_string(facts[:transport] || facts[:ingress_transport]),
       candidate_providers: format_candidate_providers(facts[:candidate_providers]),
-      circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown)
+      circuit_breaker_state: to_string(facts[:circuit_breaker_state] || :unknown),
+      log_check: log_check(facts[:log_address_check])
     })
     |> Enum.reject(fn {_key, value} -> is_nil(value) end)
     |> Map.new()
@@ -55,6 +56,18 @@ defmodule Lasso.RPC.Observability do
     else
       {:ok, encoded}
     end
+  end
+
+  # Lasso checks only which contracts a log answer names, never its completeness or contents.
+  defp log_check(nil), do: nil
+
+  defp log_check(membership) do
+    %{
+      address_membership: membership,
+      completeness: :unverified,
+      log_contents: :unverified,
+      canonicality: :unverified
+    }
   end
 
   defp format_candidate_providers(providers) when is_list(providers), do: providers

@@ -2,6 +2,7 @@ defmodule Lasso.Integration.LogAddressFilterTest do
   use ExUnit.Case, async: false
 
   alias Lasso.Providers
+  alias Lasso.RPC.Transport.WebSocket.Client
   alias Lasso.Testing.ChainHelper
 
   @moduletag :integration
@@ -34,6 +35,20 @@ defmodule Lasso.Integration.LogAddressFilterTest do
     defp reply(conn, request, result),
       do:
         send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
+  end
+
+  defmodule Socket do
+    def handle_connect(_connection, owner), do: {:ok, owner}
+    def handle_cast({:send, payload}, owner), do: {:reply, {:text, Jason.encode!(payload)}, owner}
+    def handle_info(_message, owner), do: {:ok, owner}
+    def handle_disconnect(_reason, owner), do: {:ok, owner}
+
+    def handle_frame({:text, body}, owner) do
+      send(owner, {:frame, Jason.decode!(body)})
+      {:ok, owner}
+    end
+
+    def handle_frame(_frame, owner), do: {:ok, owner}
   end
 
   setup do
@@ -147,6 +162,260 @@ defmodule Lasso.Integration.LogAddressFilterTest do
       assert_receive {:get_logs, "a", _}
       refute_received {:get_logs, "b", _}
     end
+  end
+
+  describe "client metadata" do
+    for {label, filter, served, membership} <- [
+          {"logs inside the filter", %{"address" => @wanted}, [{:wanted, 0, "11"}], "matched"},
+          {"an empty result", %{"address" => [@wanted]}, [], "matched"},
+          {"a filter without addresses", %{}, [{:foreign, 0, "21"}], "unrestricted"},
+          {"a log without an address", %{"address" => @wanted}, :no_address, "unverified"},
+          {"ambiguous address keys", %{"address" => @wanted, "ADDRESS" => @foreign},
+           [{:foreign, 0, "21"}], "unverified"}
+        ] do
+      test "#{label} reports #{membership} address membership on headers and body", %{
+        chain: chain
+      } do
+        add_upstreams(chain, [{"a", 1, served(unquote(Macro.escape(served)))}])
+        filter = unquote(Macro.escape(filter))
+
+        for mode <- ["headers", "body"] do
+          {response, header} = get_logs_meta(chain, filter, mode)
+          meta = if mode == "body", do: response["lasso_meta"], else: header
+
+          assert meta["log_check"] == log_check(unquote(membership))
+          assert response["result"] == served(unquote(Macro.escape(served)))
+          refute_body_free(meta)
+        end
+      end
+    end
+
+    test "a refused primary lends nothing to the fallback that answers", %{chain: chain} do
+      add_upstreams(chain, [
+        {"a", 1, [log(@wanted, 0, "11"), log(@foreign, 1, "21")]},
+        {"b", 2, served(:no_address)}
+      ])
+
+      {response, _} = get_logs_meta(chain, %{"address" => @wanted}, "body")
+      assert response["result"] == served(:no_address)
+      assert response["lasso_meta"]["selected_provider"]["id"] == "b"
+      assert response["lasso_meta"]["log_check"] == log_check("unverified")
+      refute_body_free(response["lasso_meta"])
+    end
+
+    test "other methods and requests without metadata carry no log check", %{chain: chain} do
+      logs = [log(@wanted, 0, "11")]
+      add_upstreams(chain, [{"a", 1, logs}])
+
+      {response, _} = rpc(chain, balance_request(1), "body")
+      assert response["result"] == "0x100"
+      refute Map.has_key?(response["lasso_meta"], "log_check")
+
+      {response, headers} = rpc(chain, logs_request(1, %{"address" => @wanted}), nil)
+      assert response == %{"jsonrpc" => "2.0", "id" => 1, "result" => logs}
+      refute List.keymember?(headers, "x-lasso-meta", 0)
+    end
+
+    test "each batch item reports its own check", %{chain: chain} do
+      add_upstreams(chain, [{"a", 1, [log(@wanted, 0, "11")]}])
+
+      batch = [
+        logs_request(1, %{"address" => @wanted}),
+        logs_request(2, %{}),
+        logs_request(3, %{"address" => @wanted, "Address" => @wanted}),
+        balance_request(4)
+      ]
+
+      expected = [log_check("matched"), log_check("unrestricted"), log_check("unverified"), nil]
+
+      {items, _} = rpc(chain, batch, "body")
+      items = Enum.sort_by(items, & &1["id"])
+      assert Enum.map(items, & &1["lasso_meta"]["log_check"]) == expected
+
+      # Four items' metadata exceeds the header limit, so headers mode carries two.
+      {_items, headers} = rpc(chain, [hd(batch), List.last(batch)], "headers")
+      {_, encoded} = List.keyfind(headers, "x-lasso-meta", 0)
+      metas = encoded |> Base.url_decode64!(padding: false) |> Jason.decode!()
+      assert Enum.map(metas, & &1["log_check"]) == [hd(expected), List.last(expected)]
+      Enum.each(metas, &refute_body_free/1)
+    end
+
+    test "a WebSocket notification reports the check", %{chain: chain} do
+      add_upstreams(chain, [{"a", 1, [log(@wanted, 0, "11")]}])
+      port = LassoWeb.Endpoint.config(:http)[:port]
+      url = "ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}"
+      assert {:ok, socket} = Client.start_link(url, Socket, self())
+
+      for {id, filter, membership} <- [
+            {7, %{"address" => @wanted}, "matched"},
+            {8, %{"ADDRESS" => @wanted}, "unverified"}
+          ] do
+        Client.cast(socket, {:send, Map.put(logs_request(id, filter), "lasso_meta", "notify")})
+        assert_receive {:frame, %{"id" => ^id, "result" => [_]}}, 5_000
+        assert_receive {:frame, %{"method" => "lasso_meta", "params" => meta}}, 5_000
+        assert meta["log_check"] == log_check(membership)
+        refute_body_free(meta)
+      end
+
+      GenServer.stop(socket)
+    end
+  end
+
+  describe "host reply rewrite and outcome" do
+    setup do
+      previous =
+        for key <- [:reply_callback, :outcome_callback, :observability],
+            do: {key, Application.fetch_env(:lasso, key)}
+
+      on_exit(fn ->
+        for {key, value} <- previous do
+          case value do
+            {:ok, value} -> Application.put_env(:lasso, key, value)
+            :error -> Application.delete_env(:lasso, key)
+          end
+        end
+      end)
+
+      :ok
+    end
+
+    test "the Outcome records the served reply's check and stays body-free", %{chain: chain} do
+      test_pid = self()
+      Application.put_env(:lasso, :outcome_callback, &send(test_pid, {:outcome, &1}))
+      add_upstreams(chain, [{"a", 1, [log(@wanted, 0, "11")]}])
+
+      {_response, _} = rpc(chain, logs_request(1, %{"address" => @wanted}), nil)
+      assert_receive {:outcome, %{method: "eth_getLogs"} = outcome}, 5_000
+      assert outcome.log_address_check == :matched
+      refute_body_free(inspect(outcome))
+
+      {_response, _} = rpc(chain, balance_request(2), nil)
+      assert_receive {:outcome, %{method: "eth_getBalance"} = outcome}, 5_000
+      refute Map.has_key?(outcome, :log_address_check)
+    end
+
+    test "a host-rewritten answer is unverified and a host-built error has no check", %{
+      chain: chain
+    } do
+      add_upstreams(chain, [{"a", 1, [log(@wanted, 0, "11")]}])
+
+      Application.put_env(:lasso, :reply_callback, fn
+        {:ok, _served}, %{method: "eth_getLogs", request_id: 2} ->
+          {:error, %Lasso.JSONRPC.Error{code: -32_000, message: "withheld"}}
+
+        {:ok, _served}, %{method: "eth_getLogs"} ->
+          {:ok, []}
+
+        reply, _context ->
+          reply
+      end)
+
+      for mode <- ["headers", "body"] do
+        {response, header} = get_logs_meta(chain, %{"address" => @wanted}, mode)
+        meta = if mode == "body", do: response["lasso_meta"], else: header
+        assert response["result"] == []
+        assert meta["log_check"] == log_check("unverified")
+      end
+
+      {response, _} = rpc(chain, logs_request(2, %{"address" => @wanted}), "body")
+      assert response["error"]["message"] == "withheld"
+      refute Map.has_key?(response["lasso_meta"], "log_check")
+
+      {items, _} = rpc(chain, [logs_request(1, %{"address" => @wanted})], "body")
+      assert [%{"result" => [], "lasso_meta" => %{"log_check" => check}}] = items
+      assert check == log_check("unverified")
+
+      port = LassoWeb.Endpoint.config(:http)[:port]
+      url = "ws://127.0.0.1:#{port}/ws/rpc/priority/#{chain}"
+      assert {:ok, socket} = Client.start_link(url, Socket, self())
+      request = &Map.put(logs_request(&1, %{"address" => @wanted}), "lasso_meta", "notify")
+
+      Client.cast(socket, {:send, request.(7)})
+      assert_receive {:frame, %{"id" => 7, "result" => []}}, 5_000
+      assert_receive {:frame, %{"method" => "lasso_meta", "params" => meta}}, 5_000
+      assert meta["log_check"] == log_check("unverified")
+
+      Client.cast(socket, {:send, [request.(8)]})
+      assert_receive {:frame, [%{"id" => 8, "result" => []}]}, 5_000
+      assert_receive {:frame, %{"method" => "lasso_meta", "params" => meta}}, 5_000
+      assert meta["log_check"] == log_check("unverified")
+
+      GenServer.stop(socket)
+    end
+
+    test "metadata too large for a header leaves the answer unchanged", %{chain: chain} do
+      Application.put_env(:lasso, :observability, max_meta_header_bytes: 64)
+      logs = [log(@wanted, 0, "11")]
+      add_upstreams(chain, [{"a", 1, logs}])
+
+      {response, headers} = rpc(chain, logs_request(1, %{"address" => @wanted}), "headers")
+      assert response == %{"jsonrpc" => "2.0", "id" => 1, "result" => logs}
+      refute List.keymember?(headers, "x-lasso-meta", 0)
+      assert List.keymember?(headers, "x-lasso-request-id", 0)
+    end
+  end
+
+  defp log_check(membership) do
+    %{
+      "address_membership" => membership,
+      "completeness" => "unverified",
+      "log_contents" => "unverified",
+      "canonicality" => "unverified"
+    }
+  end
+
+  defp refute_body_free(meta) when is_binary(meta) do
+    encoded = String.downcase(meta)
+
+    for address <- [@wanted, @other_wanted, @foreign] do
+      refute String.contains?(encoded, String.trim_leading(address, "0x"))
+    end
+
+    refute String.contains?(encoded, "0x" <> String.duplicate("11", 32))
+  end
+
+  defp refute_body_free(meta), do: refute_body_free(Jason.encode!(meta))
+
+  defp served(:no_address), do: [Map.delete(log(@wanted, 0, "11"), "address")]
+  defp served(reply), do: logs(reply)
+
+  defp logs_request(id, filter) do
+    filter = Map.merge(%{"fromBlock" => "0x1f4", "toBlock" => "0x1f4"}, filter)
+    %{jsonrpc: "2.0", id: id, method: "eth_getLogs", params: [filter]}
+  end
+
+  defp balance_request(id) do
+    params = ["0x" <> String.duplicate("0", 40), "latest"]
+    %{jsonrpc: "2.0", id: id, method: "eth_getBalance", params: params}
+  end
+
+  defp get_logs_meta(chain, filter, mode) do
+    {response, headers} = rpc(chain, logs_request(1, filter), mode)
+
+    header =
+      case List.keyfind(headers, "x-lasso-meta", 0) do
+        {_, encoded} -> encoded |> Base.url_decode64!(padding: false) |> Jason.decode!()
+        nil -> nil
+      end
+
+    {response, header}
+  end
+
+  defp rpc(chain, request, mode) do
+    port = LassoWeb.Endpoint.config(:http)[:port]
+    query = if mode, do: "?include_meta=#{mode}", else: ""
+
+    {:ok, response} =
+      Finch.build(
+        :post,
+        "http://127.0.0.1:#{port}/rpc/priority/#{chain}#{query}",
+        [{"content-type", "application/json"}],
+        Jason.encode!(request)
+      )
+      |> Finch.request(Lasso.Finch)
+
+    assert response.status == 200
+    {Jason.decode!(response.body), response.headers}
   end
 
   defp logs(reply) do

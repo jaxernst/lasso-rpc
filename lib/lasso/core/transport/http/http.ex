@@ -206,7 +206,7 @@ defmodule Lasso.RPC.Transports.HTTP do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
 
-    log_filter = Map.get(channel, :log_filter, :any)
+    log_filter = Map.get(channel, :log_filter, :none)
 
     {validation, validated_at_us} =
       case UpstreamResponse.parse_unary(raw_bytes, LogAddressCheck.limit(log_filter)) do

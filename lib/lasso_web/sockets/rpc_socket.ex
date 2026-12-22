@@ -835,9 +835,9 @@ defmodule LassoWeb.RPCSocket do
   defp as_reply(result), do: result
 
   defp handle_forwarded_result({:ok, frame, %{batch_items: items}}, _item, state) do
-    Enum.each(items, fn %{outcome: outcome, respond?: respond?, meta: meta} ->
+    Enum.each(items, fn %{outcome: outcome, meta_outcome: projected, respond?: respond?} = item ->
       RequestOutcome.publish(outcome)
-      maybe_enqueue_metadata(if(respond?, do: meta), outcome)
+      maybe_enqueue_metadata(if(respond?, do: item.meta), projected)
     end)
 
     if frame.raw_bytes, do: {:push, {:text, frame.raw_bytes}, state}, else: {:ok, state}
@@ -872,13 +872,9 @@ defmodule LassoWeb.RPCSocket do
     {result, state} = apply_subscription_result(result, state)
     outcome = note_context_outcome(:local_success, nil, updated_ctx, item[:profile])
 
-    if item.respond? do
-      frame = reply_frame(result, outcome, item.id, state)
-      maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
-      {:push, frame, state}
-    else
-      {:ok, state}
-    end
+    if item.respond?,
+      do: reply_with_metadata(result, outcome, item, state),
+      else: {:ok, state}
   after
     Capacity.release(result, :websocket_sent)
   end
@@ -886,13 +882,9 @@ defmodule LassoWeb.RPCSocket do
   defp handle_forwarded_result({:error, reason, updated_ctx}, item, state) do
     outcome = note_context_outcome(:local_error, reason, updated_ctx, item[:profile])
 
-    if item.respond? do
-      frame = reason |> JError.from() |> reply_frame(outcome, item.id, state)
-      maybe_enqueue_metadata(item.lasso_meta_mode, outcome)
-      {:push, frame, state}
-    else
-      {:ok, state}
-    end
+    if item.respond?,
+      do: reply_with_metadata(JError.from(reason), outcome, item, state),
+      else: {:ok, state}
   after
     Capacity.release(reason, :websocket_error_consumed)
   end
@@ -900,6 +892,18 @@ defmodule LassoWeb.RPCSocket do
   defp handle_forwarded_result(_invalid_result, item, state) do
     state = maybe_record_orphaned_subscription(state, item)
     owner_down_response(item, state, :result_unavailable)
+  end
+
+  # The notified metadata describes the reply the client receives once the callback has run.
+  defp reply_with_metadata(reply, outcome, item, state) do
+    projected = ReplyProjection.project(reply, outcome, item.id, state.requested_profile)
+
+    maybe_enqueue_metadata(
+      item.lasso_meta_mode,
+      RequestOutcome.projected(outcome, reply, projected)
+    )
+
+    {:push, frame(projected, item.id), state}
   end
 
   defp reply_frame(reply, outcome, id, state),

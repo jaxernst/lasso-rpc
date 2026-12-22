@@ -10,7 +10,7 @@ defmodule Lasso.RPC.PreparedRequest do
   alias Lasso.Core.Transport.UpstreamResponse
 
   @enforce_keys [:transport_id, :client_id, :method, :encoded]
-  defstruct @enforce_keys ++ [log_filter: :any]
+  defstruct @enforce_keys ++ [log_filter: :none]
 
   @type t :: %__MODULE__{
           transport_id: String.t(),
@@ -66,7 +66,7 @@ defmodule Lasso.RPC.PreparedRequest do
   end
 
   def log_filter("eth_getLogs", _params), do: :unchecked
-  def log_filter(_method, _params), do: :any
+  def log_filter(_method, _params), do: :none
 
   defp address_alias?(key) when is_atom(key), do: address_alias?(Atom.to_string(key))
   defp address_alias?(key), do: LassoCore.LogAddress.address_alias?(key)

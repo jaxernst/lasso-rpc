@@ -30,7 +30,15 @@ defmodule Lasso.RPC.Response.Success do
   """
 
   @enforce_keys [:id, :jsonrpc, :raw_bytes]
-  defstruct [:id, :jsonrpc, :raw_bytes, :result_offset, :capacity_lease, :result_shape]
+  defstruct [
+    :id,
+    :jsonrpc,
+    :raw_bytes,
+    :result_offset,
+    :capacity_lease,
+    :result_shape,
+    :log_address_check
+  ]
 
   alias Lasso.Core.Transport.{UpstreamAdmission, UpstreamResponse}
 
@@ -42,6 +50,7 @@ defmodule Lasso.RPC.Response.Success do
           raw_bytes: binary(),
           result_offset: non_neg_integer() | nil,
           result_shape: :null | :empty_array | :other | nil,
+          log_address_check: :matched | :unrestricted | :unverified | nil,
           capacity_lease: Lasso.Core.Transport.UpstreamAdmission.Lease.t() | nil
         }
 
