@@ -171,7 +171,7 @@ defmodule Lasso.Integration.WebSocketFailureScenarioTest do
 
   defp start_connection_with_cb(endpoint) do
     # Start circuit breaker for the endpoint
-    circuit_breaker_config = %{failure_threshold: 5, recovery_timeout: 200, success_threshold: 1}
+    circuit_breaker_config = %{failure_threshold: 5, recovery_timeout: 200}
     instance_id = resolve_instance_id(endpoint)
 
     {:ok, _cb_pid} =

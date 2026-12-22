@@ -348,6 +348,7 @@ defmodule Lasso.RPC.AttemptEvidenceIntegrationTest do
   end
 
   test "circuit rejection emits one request terminal and no attempt", %{chain: chain} do
+    hold_open_cooldown()
     setup_providers([%{id: "open", priority: 10, behavior: :healthy, profile: "public"}])
     instance_id = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "open")
     CircuitBreakerHelper.force_open({instance_id, :http})

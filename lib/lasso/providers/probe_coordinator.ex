@@ -212,10 +212,10 @@ defmodule Lasso.Providers.ProbeCoordinator do
     end
   end
 
-  # Request timeouts leave a shared circuit alone and ask for a probe instead, because a probe's
-  # budget is the same for every profile sharing the route. Only the probe-timeout streak reaches
-  # the breaker, and only to open a circuit that is not already open, so a timeout fails a half-open
-  # trial but leaves an open circuit's recovery deadline in place. Any other outcome shows the
+  # A request timeout on a closed circuit does not count toward opening it and asks for a probe
+  # instead, because a probe's budget is the same for every profile sharing the route. The
+  # probe-timeout streak opens a circuit that is not already open, so it fails a half-open trial
+  # but leaves an open circuit's recovery deadline in place. Any other outcome shows the
   # upstream answered and ends the streak; a local refusal sent nothing and leaves it.
   defp probe_timeouts(inst, :refused), do: inst.probe_timeouts
 

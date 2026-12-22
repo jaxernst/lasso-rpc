@@ -981,7 +981,10 @@ stale fact, missing poll reference, wrong scope, or unqualified snapshot is
 qualified majority is also unknown to operators. For its lag component, any eligible
 transport means synced; all assessable transports must lag before it reports
 lagging. Circuit, rate-limit, and connection states still affect overall
-provider status.
+provider status. The Prometheus head lag gauge reports the round lag selection
+uses for the moving head, so it does not depend on a qualified reference: with
+two upstreams that disagree, the snapshot is ambiguous but each round still
+measures the lower one's lag.
 
 Declared age limits use a fresh, qualified head from the request's own profile.
 An uncorroborated, ambiguous, missing, or stale head leaves the age unknown.
@@ -1089,32 +1092,126 @@ failures say the same thing about each of them.
 
 - **:closed** → **:open**: After `failure_threshold` consecutive failures
 - **:open** → **:half_open**: After `recovery_timeout`
-- **:half_open** → **:closed**: After `success_threshold` consecutive successes
-- **:half_open** → **:open**: On any failure
+- **:half_open** → **:closed**: On one successful half-open attempt
+- **:half_open** → **:open**: On any counted failure of a half-open attempt, including a
+  timeout
+
+The cooldown is `recovery_timeout`, 1 second by default, plus up to 5% jitter. It
+is the same after every open and every failed half-open attempt. Half-open admits
+one attempt at a time under its lease, from a client request or a head poll, so a
+provider that stays down takes about one attempt per cooldown from each breaker on
+each node, and one breaker serves every profile that shares the upstream. When
+every candidate's circuit is open, the request is refused with the shortest
+remaining cooldown; the next request after it expires makes the half-open attempt,
+so the next eligible request after the cooldown can test recovery.
+An open that interrupts a half-open attempt, such as a probe timeout, drops that
+attempt's report as stale, and its lease gives way to the next half-open attempt.
+The interrupted attempt still runs to its own deadline, so the upstream can see
+more than one attempt in flight for that long, and only the newest one's report
+counts.
 
 Proven pre-send HTTP connection failures open the circuit after three failures.
-Their cooldown starts at 1 second and doubles on failed probation up to 4 seconds,
-plus jitter. The existing single half-open lease limits probation traffic; one
-successful leased HTTP attempt closes a connection-class circuit. A free
-connection probation lease keeps the route at its normal priority position so
-ordinary requests can recover it even with background observations disabled.
-Other failure classes retain their normal cooldown and success threshold.
-A request timeout is neutral to the circuit, because it shows only that a
-provider was slower than that attempt's share of one request's budget. It asks
-the probe coordinator to probe the instance instead. The coordinator runs one
+While a connection-class circuit is half-open with its lease free, the route keeps
+its normal priority position, so ordinary requests can recover it even with
+background observations disabled. Rate limits
+never open a circuit. Until its `Retry-After` expires, a rate-limited
+provider ranks after every provider that is not rate-limited, and it still serves
+when no other route remains.
+
+A closed-state request timeout is neutral to the circuit, because it shows only
+that a provider was slower than that attempt's share of one request's budget. It
+asks the probe coordinator to probe the instance instead. The coordinator runs one
 probe of an instance at a time and counts consecutive probe timeouts; at two it
 opens the HTTP circuit, so an upstream that accepts requests and never answers
 leaves the route. A probe success resets only that count. Probes never close a
-circuit or count toward its probation, and no other probe outcome reaches the
-breaker. Routed request and head-poll outcomes drive circuit recovery.
+circuit or count toward its recovery, and no other probe outcome reaches the
+breaker. Routed request outcomes drive circuit recovery, and those include head
+polls and the other system requests sent through the request pipeline.
+
+A half-open attempt's timeout counts, and reopens the circuit. The lease admits
+one attempt at a time, so a neutral timeout would hand the lease straight to the
+next caller, and callers would wait on the same hanging upstream one after
+another. Counting it holds a hanging provider to one waiting caller per cooldown,
+and every other caller gets the fast refusal. Timeouts reported outside a
+half-open attempt, such as a WebSocket connection's own, stay neutral.
+
+One successful half-open attempt closes the circuit, whatever opened it. The lease
+admits one attempt at a time for every profile that shares the breaker, and
+attempts come from callers with different budgets. A rule that needed two
+successes in a row would let any attempt whose budget cannot fit a recovered but
+slow provider reopen the circuit and start the count again, so that provider
+would stay out of service for as long as short-budget callers kept arriving. One
+success cannot be undone that way. The cost falls on callers whose budget is
+shorter than that provider's latency: once the circuit is closed, such a caller
+spends its attempt's share of the budget there and fails unless another provider
+answers in time, where an open circuit would have refused it at once.
+Closed-state timeouts are neutral, so those callers do not reopen the circuit. The
+probe coordinator's `eth_chainId` success still never closes a circuit, because
+that answer says little about whether the provider can serve reads.
+
+System requests must still close a circuit. While a peer's circuit is closed and
+not rate-limited, a half-open HTTP route ranks behind it
+(`Lasso.RPC.Selection.CandidateCursor`, `LassoCore.Rank`), so client requests
+reach the half-open route only when that peer fails; the exception is a
+connection-class route with its lease free. Without head-poll closes, a recovered
+provider would stay out of service for as long as its peer stayed healthy, and on
+`/priority` the operator's first choice would not come back.
+
+One success is a thin signal, and a provider that answers it and then misbehaves
+makes the circuit flap:
+
+- **Fails after one success.** The circuit closes and callers send it attempts
+  until failures reopen it. Each time failures reopen the circuit, at least five
+  server-error attempts or three connection-failure attempts have failed. Attempts
+  already in flight can add further failures. When client traffic reaches the
+  half-open route, the next attempt closes it again a cooldown later, so a cycle
+  takes about one second; beside a healthy peer the cycle is the head poll
+  interval, as below.
+- **Fails reads while head polls succeed.** A head poll that finds the circuit
+  half-open closes it, failed reads reopen it, and client requests skip the
+  half-open route until the next poll. If each successful head poll closes the
+  circuit and enough reads fail to reopen it before the next poll, the five-error
+  threshold costs at least 25 failed attempts per minute at a 12-second interval
+  (the default for an unknown block time), 60 at 5 seconds (the floor of the
+  default interval), and 300 at 1 second (a configured `http_heads_interval_ms`).
+  The three-failure threshold gives 15, 36, and 180 respectively under the same
+  conditions. A connection-class route with a free lease can also recover through
+  client traffic between polls.
+- **Hangs after one success.** Closed-state timeouts are neutral, so callers wait
+  out their attempt's share of the budget on it until two consecutive probe
+  timeouts reopen the circuit. An upstream that keeps answering `eth_chainId`
+  while it hangs on reads is never reopened that way.
+
+A failed read on a failover route goes on to the next provider. If the next
+provider answers within the remaining budget, the caller sees the added latency
+rather than the failure. A request pinned to one provider gets the
+failure, and so does a method Lasso sends only once: `eth_subscribe`,
+`eth_unsubscribe`, and methods outside its registry (`LassoCore.MethodKind`,
+`LassoCore.Budget`). `eth_sendRawTransaction` and the other registered send
+methods fail over.
+
+A WebSocket reconnects on the same backoff whether or not its circuit is open:
+none for the first reconnect after a drop, then `reconnect_interval` times the
+reconnects already tried, at most 10 seconds, with each wait drawn between three
+fifths of that delay and the full delay (`LassoCore.Reconnect`). An attempt that
+comes due while the circuit is open is skipped and the next one scheduled. At the
+cap a socket whose upstream stays down waits 6 to 10 seconds between attempts,
+at most 10 a minute. At the cap, the next reconnect is scheduled within 10
+seconds. With a `recovery_timeout` under about 5.7 seconds, so that the cooldown
+and its 5% jitter end within 6 seconds, the circuit is no longer open when that
+reconnect comes due; a longer cooldown can skip attempts and add waits.
+Resubscription requires a successful connection, and a fresh circuit open or the
+rate-limited wait can still delay it. The cap applies to any `reconnect_interval`, so an interval
+above 10 seconds waits at most 10. The draw spreads sockets that lost the same
+upstream across two fifths of the delay. A rate-limited reconnect waits at least
+30 seconds.
 
 ### Configuration
 
 ```elixir
 config :lasso, :circuit_breaker,
   failure_threshold: 5,
-  success_threshold: 2,
-  recovery_timeout: 30_000
+  recovery_timeout: 1_000
 ```
 
 ### Integration

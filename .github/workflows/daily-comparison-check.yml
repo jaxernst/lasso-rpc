@@ -25,7 +25,7 @@ concurrency:
   cancel-in-progress: true
 
 env:
-  RUNNER_SHA: 612adc34abcf87dfef2230163491169eb6a728c3
+  RUNNER_SHA: 9d5ac5e9cc6e73e495ede03048b9057a0c6fa51e
   CANDIDATES: lasso,erpc,viem,direct-mock1,direct-mock2
 
 jobs:

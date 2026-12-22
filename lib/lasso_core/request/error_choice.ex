@@ -84,14 +84,15 @@ defmodule LassoCore.Request.ErrorChoice do
 
   @doc """
   What the generic exhaustion says about the earliest recovery: none known, a positive wait in
-  milliseconds with its whole seconds rounded down, or a wait that is not a positive integer.
+  milliseconds with its seconds rounded up, so the stated wait is never shorter than the real
+  one, or a wait that is not a positive integer.
   """
   @spec recovery_wait(term()) ::
           :unknown | {:retry_after, pos_integer(), non_neg_integer()} | :invalid
   def recovery_wait(nil), do: :unknown
 
   def recovery_wait(wait_ms) when is_integer(wait_ms) and wait_ms > 0,
-    do: {:retry_after, wait_ms, div(wait_ms, 1_000)}
+    do: {:retry_after, wait_ms, div(wait_ms + 999, 1_000)}
 
   def recovery_wait(_wait_ms), do: :invalid
 

@@ -836,7 +836,7 @@
     {
       "id": 13,
       "title": "Fresh evidence and eligible alternatives",
-      "description": "1 means fresh lag evidence is available; 0 means absent/expired observation. This is evidence availability, not full routing eligibility. Missing series means route/node unavailable.",
+      "description": "1 means the provider has a fresh head observation; 0 means absent/expired observation. This is evidence availability, not full routing eligibility. Missing series means route/node unavailable.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
@@ -903,7 +903,7 @@
     {
       "id": 14,
       "title": "Head lag — blocks",
-      "description": "Routing's own per-transport assessment against each route's routing plan: its head scope and compiled freshness. Missing samples mean routing cannot assess that transport, not zero lag; Fresh evidence shows coverage.",
+      "description": "Blocks behind the latest head round's mark: the lag routing defers moving-head reads by. Missing samples mean no fresh measurement for that transport, not zero lag; Fresh evidence shows coverage.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
