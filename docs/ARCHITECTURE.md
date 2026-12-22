@@ -1042,9 +1042,13 @@ upstream connection. It is a function of the hostname that returns
 calls it, whatever the send (routed requests, block polls, identity probes,
 config connectivity checks and discovery), and so does every upstream WebSocket
 connection. It runs on the send path, while a send waits for its connection, so
-it must only read local state and return promptly. A send that times out
-waiting for the resolver is charged as an upstream timeout, for a hostname and
-an IP literal alike. Set it before Lasso starts: HTTP pools
+it must only read local state and return promptly. A send whose connect
+timeout or deadline passes while the resolver is still answering dialed
+nothing, so it is refused like a refused resolution and charges no upstream,
+for a hostname and an IP literal alike. A request whose own deadline ends
+first, such as a 3 s head poll, still ends as a deadline: it leaves the breaker
+alone, but block sync counts it as a failed poll, so a resolver that keeps
+stalling can mark the provider's head tracking degraded. Set it before Lasso starts: HTTP pools
 take it up at boot. It requires OTP's default `inet` socket backend, and Lasso
 refuses to start with a resolver set under the `socket` backend. Unset,
 addresses resolve as usual. A host that replaces `:http_client` dials whatever

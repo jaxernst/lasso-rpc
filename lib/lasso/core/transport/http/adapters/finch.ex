@@ -401,6 +401,8 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
   # deadline, before Finch's own receive timeout, so the checkout is discarded.
   # The wait ends at or after the absolute deadline, so an attempt silent until
   # its cutoff is stamped as ending there, which the attempt owner judges a deadline.
+  # A checkout still waiting on the origin resolver at the deadline dialed nothing,
+  # so it ends as a refused dial rather than an upstream timeout.
   defp stream_with_deadline(
          request,
          finch_name,
@@ -459,9 +461,10 @@ defmodule Lasso.RPC.Transport.HTTP.Client.Finch do
         :erlang.raise(kind, reason, stacktrace)
 
       nil ->
+        reason = if Dial.resolving?(task.pid), do: :dial_refused, else: :timeout
         _ = Task.shutdown(task, :brutal_kill)
         DispatchTracker.merge_attempt(context, AttemptProtocol.dispatch_state(context))
-        {:error, Finch.TransportError.exception(reason: :timeout), initial}
+        {:error, Finch.TransportError.exception(reason: reason), initial}
     end
   end
 

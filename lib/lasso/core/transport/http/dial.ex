@@ -12,24 +12,36 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
   `permit_literal/1` before every send to one: the literal is dialed only when the
   resolver's current answer contains its address.
 
-  The resolver runs on the send path, so it must return promptly. A send that times out
-  waiting for the resolver is charged as an upstream timeout, for a hostname and a
-  literal alike.
+  The resolver runs on the send path, so it should return promptly. A send whose connect
+  timeout or deadline passes while the resolver is still answering dialed nothing, so it is
+  refused like a refused resolution, for a hostname and a literal alike.
   """
 
   alias Lasso.Core.Transport.OriginResolver
 
+  @resolving_key :lasso_dial_resolving
+
   @doc false
-  @spec getaddrs(charlist(), term()) :: {:ok, [:inet.ip_address()]} | {:error, :dial_refused}
-  def getaddrs(hostname, _timer) do
+  @spec getaddrs(charlist(), reference() | false | nil) ::
+          {:ok, [:inet.ip_address()]} | {:error, :dial_refused}
+  def getaddrs(hostname, timer) do
     resolver =
       Application.get_env(:lasso, :custom_origin_resolver, &OriginResolver.resolve_addresses/1)
 
-    case OriginResolver.resolve(to_string(hostname), resolver) do
-      {:ok, addresses} -> {:ok, addresses}
+    Process.put(@resolving_key, true)
+    answer = OriginResolver.resolve(to_string(hostname), resolver)
+    Process.delete(@resolving_key)
+
+    case answer do
+      {:ok, addresses} -> if expired?(timer), do: {:error, :dial_refused}, else: {:ok, addresses}
       {:error, _reason} -> {:error, :dial_refused}
     end
   end
+
+  @doc "Whether `pid` is waiting on the resolver for a dial."
+  @spec resolving?(pid()) :: boolean()
+  def resolving?(pid) when is_pid(pid),
+    do: match?({_item, true}, :erlang.process_info(pid, {:dictionary, @resolving_key}))
 
   @doc false
   @spec literal?(String.t()) :: boolean()
@@ -61,4 +73,8 @@ defmodule Lasso.Core.Transport.HTTP.Dial do
 
   def connect(address, port, options, timeout),
     do: :inet_tcp.connect(address, port, options, timeout)
+
+  # `gen_tcp` passes its connect timer, `false` when it has none; a literal check passes nil.
+  defp expired?(timer) when is_reference(timer), do: :erlang.read_timer(timer) == false
+  defp expired?(_timer), do: false
 end
