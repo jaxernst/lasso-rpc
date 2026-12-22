@@ -3,6 +3,8 @@ defmodule Lasso.Supervisor do
 
   use Supervisor
 
+  @observer_event [:lasso, :observability, :observer_unavailable]
+
   alias Lasso.Core.Support.CircuitBreaker.Storage, as: CircuitBreakerStorage
 
   @doc "Starts the engine and attaches its default telemetry handlers."
@@ -88,13 +90,6 @@ defmodule Lasso.Supervisor do
       # Uses default :pg adapter for distributed clustering across BEAM nodes
       {Phoenix.PubSub, name: Lasso.PubSub},
 
-      # Start libcluster supervisor for node discovery (if configured)
-      {Cluster.Supervisor,
-       [
-         Application.get_env(:libcluster, :topologies, []),
-         [name: Lasso.ClusterSupervisor]
-       ]},
-
       # Task supervisor for async operations (needed by Topology)
       {Task.Supervisor, name: Lasso.TaskSupervisor},
 
@@ -110,18 +105,12 @@ defmodule Lasso.Supervisor do
       # Bound payload-bearing internal WebSocket mailboxes before enqueue.
       Lasso.Core.Streaming.Ingress,
 
-      # Cluster topology - single source of truth for cluster membership
-      Lasso.Cluster.Topology,
-
-      # Start Telemetry supervisor for metrics and monitoring
-      Lasso.Telemetry,
-      Lasso.Observability.Prometheus,
-
-      # Error classification sample store (attaches to telemetry)
-      Lasso.Core.Support.ErrorClassificationStore,
-
-      # Sustained upstream credential failures from terminal attempts.
-      Lasso.Core.Support.CredentialHealth,
+      # Work routing never reads. Each observer spends its own restart budget, and an
+      # exhausted observer restarts after a delay, so its crashes never restart the engine,
+      # the listener or another observer.
+      {Lasso.Fleet.ControlSupervisor,
+       {Lasso.Observability.Supervisor, Enum.map(observer_children(), &isolated_observer/1),
+        @observer_event}},
 
       # Dispatch truth is boot-critical for tracked HTTP attempts.
       Lasso.Core.Transport.HTTP.DispatchTracker,
@@ -140,9 +129,6 @@ defmodule Lasso.Supervisor do
 
       # Start benchmark store for performance metrics
       Lasso.Benchmarking.BenchmarkStore,
-
-      # Start benchmark persistence for historical data
-      Lasso.Benchmarking.Persistence,
       {Lasso.Core.ProjectionDispatcher,
        name: Lasso.ExecutionProjectionDispatcher,
        lanes:
@@ -151,9 +137,6 @@ defmodule Lasso.Supervisor do
              head_observations: Lasso.BlockSync.ClientObservation.lane_options(),
              learned_feedback: Lasso.RPC.ProviderKnowledge.lane_options()
            ]},
-
-      # Start process registry for centralized process management
-      {Lasso.Core.Support.ProcessRegistry, name: Lasso.Core.Support.ProcessRegistry},
 
       # Add a local Registry for dynamic process names (high-cardinality)
       {Registry, keys: :unique, name: Lasso.Registry, partitions: System.schedulers_online()},
@@ -198,6 +181,43 @@ defmodule Lasso.Supervisor do
       Lasso.BlockPublication.Supervisor,
       Lasso.RPC.HeadRecovery
     ]
+  end
+
+  defp observer_children do
+    [
+      # Start libcluster supervisor for node discovery (if configured)
+      {Cluster.Supervisor,
+       [
+         Application.get_env(:libcluster, :topologies, []),
+         [name: Lasso.ClusterSupervisor]
+       ]},
+
+      # Cluster topology - single source of truth for cluster membership
+      Lasso.Cluster.Topology,
+
+      # Start Telemetry supervisor for metrics and monitoring
+      Lasso.Telemetry,
+      Lasso.Observability.Prometheus,
+
+      # Error classification sample store (attaches to telemetry)
+      Lasso.Core.Support.ErrorClassificationStore,
+
+      # Sustained upstream credential failures from terminal attempts.
+      Lasso.Core.Support.CredentialHealth,
+
+      # Start benchmark persistence for historical data
+      Lasso.Benchmarking.Persistence,
+
+      # Start process registry for centralized process management
+      {Lasso.Core.Support.ProcessRegistry, name: Lasso.Core.Support.ProcessRegistry}
+    ]
+  end
+
+  defp isolated_observer(child) do
+    %{id: id} = Supervisor.child_spec(child, [])
+    # A fixed list of observers, so this creates one atom per observer at boot.
+    # credo:disable-for-next-line Credo.Check.Warning.UnsafeToAtom
+    {Lasso.Fleet.ControlSupervisor, {Module.concat(id, Observer), [child], @observer_event}}
   end
 
   defp publication_storage_children do

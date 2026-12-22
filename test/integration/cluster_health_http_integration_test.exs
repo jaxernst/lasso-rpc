@@ -57,7 +57,7 @@ defmodule LassoWeb.ClusterHealthHTTPIntegrationTest do
 
   test "missing topology remains visible as unavailable for configured clusters" do
     Application.put_env(:lasso, :expected_cluster_nodes, 4)
-    :ok = Supervisor.terminate_child(Lasso.Supervisor, Lasso.Cluster.Topology)
+    :ok = Supervisor.terminate_child(Lasso.Cluster.Topology.Observer, Lasso.Cluster.Topology)
 
     try do
       response = build_conn() |> get("/api/health") |> json_response(200)
@@ -68,7 +68,7 @@ defmodule LassoWeb.ClusterHealthHTTPIntegrationTest do
       assert response["cluster"]["nodes_total"] == 4
       assert is_nil(response["cluster"]["snapshot_age_ms"])
     after
-      {:ok, _} = Supervisor.restart_child(Lasso.Supervisor, Lasso.Cluster.Topology)
+      {:ok, _} = Supervisor.restart_child(Lasso.Cluster.Topology.Observer, Lasso.Cluster.Topology)
     end
   end
 end

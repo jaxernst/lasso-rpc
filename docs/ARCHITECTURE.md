@@ -208,11 +208,14 @@ Lasso.Application (:rest_for_one)
 ├── Lasso.Supervisor (:one_for_one, also started directly by hosts)
 │   ├── Phoenix.PubSub
 │   ├── Finch (HTTP pool)
-│   ├── Cluster.Supervisor (libcluster node discovery)
 │   ├── Task.Supervisor (async operations)
-│   ├── Lasso.Cluster.Topology (cluster membership & health)
+│   ├── ControlSupervisor (observers)
+│   │   └── Observability.Supervisor, one ControlSupervisor per observer
+│   │       ├── Cluster.Supervisor (libcluster node discovery)
+│   │       ├── Lasso.Cluster.Topology (cluster membership & health)
+│   │       ├── Telemetry, Prometheus, ErrorClassificationStore, CredentialHealth
+│   │       └── Lasso.Benchmarking.Persistence
 │   ├── Lasso.Benchmarking.BenchmarkStore
-│   ├── Lasso.Benchmarking.Persistence
 │   ├── Lasso.Providers.InstanceDynamicSupervisor
 │   │   ├── InstanceSupervisor {instance_id}
 │   │   │   └── CircuitBreaker {instance_id, :http}
@@ -261,6 +264,13 @@ A source can wait for acknowledgement of the withdrawals pending at its commit. 
 has a deadline, and later commits add no work to it.
 
 The source and Publisher have separate restart budgets outside the routing workers' budget.
+So do the observers: cluster discovery, metrics export, evidence stores and snapshot
+persistence. Routing never reads them, so their crashes cannot restart the engine or the
+listener after it. Each observer restarts on its own budget, so a crash loop in one, such
+as the metrics exporter, leaves the others running. An observer that cannot start at boot
+still fails boot. One that exits after it was running restarts after a delay of 1 s
+doubling to 30 s, and each wait emits `[:lasso, :observability, :observer_unavailable]`
+rather than the fleet configuration signal.
 The engine supervisor owns the ETS read views for immutable config and catalog rows.
 A persistent-term pointer selects one publication and supplies its routing plans. Requests
 retain only the entries they use, including the selected chain’s plan.
