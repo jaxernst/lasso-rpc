@@ -86,12 +86,12 @@ jobs:
 
   harness:
     if: github.event_name != 'workflow_dispatch'
-    name: Harness (${{ matrix.partition }}/4)
+    name: Harness (${{ matrix.partition }}/6)
     runs-on: ubuntu-26.04
     strategy:
       fail-fast: false
       matrix:
-        partition: [1, 2, 3, 4]
+        partition: [1, 2, 3, 4, 5, 6]
     env:
       MIX_TEST_PARTITION: ${{ matrix.partition }}
     steps:
@@ -99,7 +99,7 @@ jobs:
       - uses: ./.github/actions/setup
         with:
           cache: test
-      - run: scripts/check --part harness --partitions 4 --slowest-modules 10
+      - run: scripts/check --part harness --partitions 6 --slowest-modules 10
 
   docker:
     if: github.event_name != 'workflow_dispatch'
