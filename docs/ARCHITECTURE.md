@@ -797,7 +797,8 @@ reference freshness window is bounded from the head-comparison block time
 (30–60 seconds): the profile's `block_time_ms`, else the value
 `config/profiles/public.yml` ships for the chain ID, read when Lasso is built,
 else 12 s. The head policy's floor lifetime uses the same block time. Head
-polling and observation freshness read only the profile's own value. The
+polling, observation freshness and the head policy's maximum head age read only
+the profile's own value. The
 agreement window is 2 seconds. These are local observations, not fork finality or
 fleet-wide consensus.
 

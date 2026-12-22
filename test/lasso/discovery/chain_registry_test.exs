@@ -24,6 +24,9 @@ defmodule Lasso.Discovery.ChainRegistryTest do
     assert host_ids -- ChainRegistry.known_ids() == [],
            "host-only chain the registry does not name"
 
+    assert shipped_ids -- ChainRegistry.known_ids() == [],
+           "public.yml ships a chain the registry does not name"
+
     for id <- ChainRegistry.known_ids() do
       shipped? = is_integer(ChainRegistry.shipped_block_time_ms(id))
       host? = id in host_ids
@@ -34,6 +37,14 @@ defmodule Lasso.Discovery.ChainRegistryTest do
 
       refute host? and id in shipped_ids, "chain_id #{id} is shipped and also host-only"
     end
+  end
+
+  test "head comparison takes an explicit block_time_ms, else the shipped value, else 12 s" do
+    assert HeadEvidence.block_time_ms(42_161, nil) == {:shipped, 250}
+    assert HeadEvidence.block_time_ms(42_161, 2_000) == {:configured, 2_000}
+    assert HeadEvidence.block_time_ms(31_337, nil) == {:default, 12_000}
+    assert HeadEvidence.policy(42_161, 2_000).block_time_ms == 2_000
+    assert HeadEvidence.policy(31_337, nil).block_time_ms == 12_000
   end
 
   test "lookups report shipped block times, and host-only values never reach routing" do

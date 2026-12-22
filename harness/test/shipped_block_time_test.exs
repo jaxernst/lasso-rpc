@@ -88,11 +88,12 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
   end
 
   # The warning is logged when a profile's chain is first published. Publishing another profile
-  # does not repeat it, and a chain with one upstream has no heads to compare, so it gets none.
+  # does not repeat it, a chain with one upstream has no heads to compare, so it gets none, and
+  # changing the chain's configuration logs it again.
   @tag timeout: 60_000
-  test "the unset-chain warning is logged once per profile and never for one upstream" do
-    fleets = Enum.map(~w(first second single), &Fleet.start!(self(), "block-time-#{&1}"))
-    [first, second, single] = fleets
+  test "the unset-chain warning is logged per published chain configuration, never for one upstream" do
+    fleets = Enum.map(~w(first second single extra), &Fleet.start!(self(), "block-time-#{&1}"))
+    [first, second, single, extra] = fleets
 
     try do
       {pair, pair_log} =
@@ -107,6 +108,13 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
         assert pair_log =~ warning(pair)
         refute lone_log =~ warning(pair)
         refute lone_log =~ warning(lone)
+
+        replace_log =
+          ExUnit.CaptureLog.capture_log([level: :warning], fn ->
+            Tenant.replace!(pair, [first, second, extra])
+          end)
+
+        assert replace_log =~ warning(pair)
       after
         Tenant.close!(pair)
       end
