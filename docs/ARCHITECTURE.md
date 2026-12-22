@@ -566,8 +566,8 @@ provider's other channels from the walk, so each provider that refuses for histo
 most once; one provider reachable over HTTP and WebSocket would otherwise refuse twice and use
 two of the cursor's channels. A state read's refusal that is also `:block_not_available` takes
 the steered missing-block path, which rebuilds the remaining candidates without this exclusion.
-Other failures exclude nothing, so a provider that times out over HTTP can still be asked over
-WebSocket within the three sends. The exclusion is by provider id, while upstream identity is per
+An HTTP timeout leaves the provider's WebSocket channel eligible if the read still has send
+budget. The exclusion is by provider id, while upstream identity is per
 instance, so every instance configured under that provider id is skipped. Without a qualified
 head, a height-based read keeps its ordinary send cap. A block-hash read still qualifies.
 Learned historical depth moves shallow providers later in the walk. If every provider refuses,

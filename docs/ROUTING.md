@@ -208,8 +208,8 @@ client errors are code `4444` with geth's or reth's
 `pruned history unavailable` text, or `-32000` with Erigon's
 `old data not available due to pruning` text, matched with case against the whole
 message. The read then skips that provider's other transports, so each provider
-that refuses for history is asked at most once. Other failures skip nothing, so a
-provider that times out over HTTP can still be asked over WebSocket.
+that refuses for history is asked at most once. An HTTP timeout leaves the
+provider's WebSocket channel eligible if the read still has send budget.
 Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
