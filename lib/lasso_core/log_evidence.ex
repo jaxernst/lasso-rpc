@@ -26,6 +26,9 @@ defmodule LassoCore.LogEvidence do
   @alike_ms 50
   @quick_ttl_us 3_600_000_000
   @retry_ttl_us 300_000_000
+  # A confirmed hash stands this long, so a hot block costs one header per interval and a reorg
+  # leaves a match on the replaced block standing no longer.
+  @vouch_ttl_us 5_000_000
 
   # The upstream's own doing: an error answer, an unreadable one, a header for another block,
   # or evidence that does not hash to what it claims. A format Lasso cannot read fails on every
@@ -187,6 +190,14 @@ defmodule LassoCore.LogEvidence do
   end
 
   def kept_time(_last, :failed, _now_us), do: :failed
+
+  @doc """
+  Whether another route's header, remembered as `{hash, at_us}`, still confirms the block with
+  this hash: for five seconds after it named that hash.
+  """
+  @spec vouched?({binary(), integer()} | nil, binary(), integer()) :: boolean()
+  def vouched?({hash, at_us}, hash, now_us), do: now_us - at_us <= @vouch_ttl_us
+  def vouched?(_vouched, _hash, _now_us), do: false
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()

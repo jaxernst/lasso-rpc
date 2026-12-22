@@ -68,6 +68,20 @@ defmodule Lasso.RPC.LogEvidence.Cache do
     end
   end
 
+  @doc "Remembers when another route's header named a block at the scope's height."
+  @spec put_vouched(scope(), LassoCore.LogEvidence.selector(), binary(), integer()) :: :ok
+  def put_vouched(scope, {:number, number}, hash, at_us),
+    do: put({scope, :vouched, number}, {hash, at_us})
+
+  @doc "The hash another route's header last named at the scope's height, and when, or `nil`."
+  @spec vouched(scope(), LassoCore.LogEvidence.selector()) :: {binary(), integer()} | nil
+  def vouched(scope, {:number, number}) do
+    case lookup({scope, :vouched, number}) do
+      {:ok, vouched} -> vouched
+      :none -> nil
+    end
+  end
+
   @doc "Forgets the scope's hint at a height, so the next read there fetches its header again."
   @spec drop_hint(scope(), non_neg_integer()) :: :ok
   def drop_hint(scope, number) do

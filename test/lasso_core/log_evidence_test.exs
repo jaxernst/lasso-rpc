@@ -382,6 +382,14 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  test "vouched?/3 holds a confirmed hash for five seconds" do
+    now = 1_000_000_000
+    assert LogEvidence.vouched?({"h", now - 5_000_000}, "h", now)
+    refute LogEvidence.vouched?({"h", now - 5_000_001}, "h", now)
+    refute LogEvidence.vouched?({"h", now}, "other", now)
+    refute LogEvidence.vouched?(nil, "h", now)
+  end
+
   test "spare?/2 reads a second route unless every route's last read failed" do
     now = 1_000_000_000
     stale = now - 300_000_001

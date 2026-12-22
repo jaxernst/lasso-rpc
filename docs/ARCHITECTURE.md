@@ -815,8 +815,11 @@ evidence reads order them, within the same wait, in one of the node's fetch slot
 naming another hash holds the answer (`sources_disagree`) with the block, its source and the
 hint kept, so only a match on another upstream's evidence replaces it. A header naming the block
 only guards against a block the answering upstream planted: the match keeps its `same_source`
-basis. Each such request reads the header again, since a header read earlier says nothing after
-a reorg. An error, a header that does not verify, or none in time when at least half
+basis. A header naming the block is remembered for the profile and height for five seconds,
+so a hot block costs at most one such header per five seconds; for up to five seconds after a
+reorg, a match can still stand on the replaced block, a real block proven for its own hash, which
+the finding names with `canonicality` unverified. An invented block is never remembered, since no
+honest header names it. An error, a header that does not verify, or none in time when at least half
 the wait was left counts as that route's failed read for five minutes; a null header, as from a
 provider behind, counts as neither. With no header, no other route whose last read did not fail,
 as for a pinned request, or no free fetch slot, the match stands as `same_source`, as does

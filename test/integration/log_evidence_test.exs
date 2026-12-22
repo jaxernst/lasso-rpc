@@ -1072,6 +1072,26 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == %{{"a", "eth_getLogs"} => 1}
   end
 
+  test "a remembered block another route's header named is not asked about again soon", %{
+    chain: chain
+  } do
+    add_upstreams(chain, [{"a", expected(), block()}, {"b", expected(), block()}])
+    read = &get_logs(chain, %{"address" => @wanted}, &1)
+
+    assert %{"result" => result} = read.("/rpc/provider/a/#{chain}")
+    assert_verdict(:matched, :same_source)
+    calls()
+
+    # a answers on the block it supplied, so b's header must name it.
+    assert %{"result" => ^result} = read.(nil)
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"b", "eth_getBlockByNumber"} => 1}
+
+    assert %{"result" => ^result} = read.(nil)
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
   for {label, slow?} <- [{"fails", false}, {"is slow", true}] do
     test "a second route whose header read #{label} is not asked on the next request", %{
       chain: chain

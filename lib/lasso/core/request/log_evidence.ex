@@ -875,6 +875,7 @@ defmodule Lasso.RPC.LogEvidence do
           Map.get(plan.sources, selector) == channel.instance_id,
           {kind, %{hash: hash}} when kind in [:verified, :ruled_out] <-
             [Map.get(plan.results, selector)],
+          not LogEvidence.vouched?(Cache.vouched(plan.scope, selector), hash, now_us()),
           do: {selector, hash}
 
     disputed? = fn block -> vouch(plan, block, channel, until_us) == :other end
@@ -887,7 +888,7 @@ defmodule Lasso.RPC.LogEvidence do
   # The header comes from the quickest other route whose last read did not fail, in a free fetch
   # slot. An error counts as the route's failed read, as does a late header when the read had at
   # least half the wait, so that a short remaining wait never marks a route failed.
-  defp vouch(plan, {selector, _hash} = block, channel, until_us) do
+  defp vouch(plan, {selector, hash} = block, channel, until_us) do
     with %Channel{} = route <- other_route(plan, block, channel, until_us),
          true <- until_us > now_us(),
          key = {plan.scope, :speed, route.instance_id},
@@ -896,6 +897,7 @@ defmodule Lasso.RPC.LogEvidence do
       full? = until_us - now_us() >= @wait_ms * 500
       read = try(do: header_at(route, plan, selector, until_us), after: release_fetch())
       outcome = named(read, block)
+      if outcome == :same, do: Cache.put_vouched(plan.scope, selector, hash, now_us())
 
       if outcome == :failed and (full? or read != {:error, :evidence_late}),
         do: :ets.insert(@table, {key, :failed, now_us()})
