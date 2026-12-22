@@ -12,6 +12,24 @@ defmodule Lasso.Integration.HedgedReadTest do
   @endpoint LassoWeb.Endpoint
   @balance ["0x0000000000000000000000000000000000000001", "latest"]
 
+  # Denies a provider's first dispatch, then admits every later one.
+  defmodule DeniesOnce do
+    def acquire(:dispatch, %{provider_id: provider_id}) do
+      case :persistent_term.get({__MODULE__, provider_id}, nil) do
+        nil ->
+          {:ok, nil}
+
+        denied ->
+          if :atomics.add_get(denied, 1, 1) == 1,
+            do: {:deny, 100, :test_capacity},
+            else: {:ok, nil}
+      end
+    end
+
+    def acquire(_kind, _facts), do: {:ok, nil}
+    def release(_lease), do: :ok
+  end
+
   test "a read stuck on its first provider is answered by a hedge to the next", %{chain: chain} do
     setup_providers([
       %{id: "stuck", priority: 10, behavior: answers_after("stuck", 3_000)},
@@ -183,6 +201,67 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert elapsed_ms >= 1_100
     assert calls("reopen-first") == 1
     assert calls("reopen-next") == 1
+  end
+
+  # The hedge finds the block missing on its provider, which gets the block soon after, and the
+  # retry beside the first attempt passes over a provider whose circuit is open. When the first
+  # attempt fails, the hedge's provider is asked again rather than wait behind the open circuit.
+  test "a hedge ready to be asked again goes before a provider kept for its open circuit",
+       %{chain: chain} do
+    setup_providers([
+      %{id: "kept-first", priority: 10, behavior: lacks_block_after("kept-first", 400)},
+      %{id: "kept-return", priority: 20, behavior: lacks_block_once("kept-return")},
+      %{id: "kept-open", priority: 30, behavior: answers_after("kept-open", 0)},
+      %{id: "kept-hangs", priority: 40, behavior: answers_after("kept-hangs", 3_000)}
+    ])
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "kept-open")
+    Lasso.Core.Support.CircuitBreaker.open({instance, :http})
+    assert Lasso.Core.Support.CircuitBreaker.get_state({instance, :http}).state == :open
+
+    {elapsed_ms, response} =
+      timed(fn ->
+        rpc(chain, "eth_getBalance", ["0x0000000000000000000000000000000000000001", "0x1"])
+      end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "kept-return"
+    assert elapsed_ms < 1_000
+    assert calls("kept-first") == 1
+    assert calls("kept-return") == 2
+    assert calls("kept-open") == 0
+    assert calls("kept-hangs") == 1
+  end
+
+  # The hedge's provider has no dispatch capacity at the hedge point and has it again when the
+  # first attempt fails, where the serial walk sends to it.
+  test "a hedge keeps a provider whose dispatch capacity denies it", %{chain: chain} do
+    denied = :atomics.new(1, [])
+    :persistent_term.put({DeniesOnce, "capacity-next"}, denied)
+    original = Application.get_env(:lasso, :provider_capacity)
+    Application.put_env(:lasso, :provider_capacity, DeniesOnce)
+
+    on_exit(fn ->
+      :persistent_term.erase({DeniesOnce, "capacity-next"})
+
+      if original,
+        do: Application.put_env(:lasso, :provider_capacity, original),
+        else: Application.delete_env(:lasso, :provider_capacity)
+    end)
+
+    setup_providers([
+      %{id: "capacity-first", priority: 10, behavior: lacks_block_after("capacity-first", 400)},
+      %{id: "capacity-next", priority: 20, behavior: answers_after("capacity-next", 0)}
+    ])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "capacity-next"
+    assert elapsed_ms >= 400
+    assert :atomics.get(denied, 1) == 2
+    assert calls("capacity-first") == 1
+    assert calls("capacity-next") == 1
   end
 
   test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do

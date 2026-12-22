@@ -17,7 +17,7 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
     import Plug.Conn
     def init(opts), do: opts
 
-    # "first" finds the block missing after 600 ms and "second" at once; "third" answers.
+    # "first" finds the block missing after 900 ms and "second" at once; "third" answers.
     def call(conn, _opts) do
       {:ok, bytes, conn} = read_body(conn)
       request = Jason.decode!(bytes)
@@ -37,7 +37,7 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
             %{result: "0x64"}
 
           {"eth_getBalance", "first"} ->
-            Process.sleep(600)
+            Process.sleep(900)
             %{error: %{code: -32_000, message: "header not found"}}
 
           {"eth_getBalance", "second"} ->
@@ -67,11 +67,12 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
   end
 
   # The retry sent beside the first attempt finds the third provider's request budget spent. The
-  # budget refills before the first attempt ends, where the serial walk would send to it, so the
-  # retry waits for the first attempt and leaves the third provider next.
-  test "a retry beside an attempt in flight waits on a provider its request budget refuses", c do
+  # budget refills 500 ms after the drain, before the first attempt ends at 900 ms, where the
+  # serial walk would send to it, so the retry keeps the third provider for the walk's next turn.
+  test "a retry beside an attempt in flight keeps a provider its request budget refuses", c do
     chain = chain(c.port)
     observe_upstream(chain)
+    observe_budget_refusals(Catalog.lookup_instance_id("public", chain, "third"))
 
     assert %{"result" => "0x1"} = rpc("/rpc/provider/third/#{chain}", "eth_getBalance", @pinned)
     response = rpc("/rpc/priority/#{chain}", "eth_getBalance", @pinned)
@@ -79,6 +80,27 @@ defmodule Lasso.Integration.HedgedReadRefusalTest do
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "third"
     assert balance_calls() == %{"first" => 1, "second" => 1, "third" => 2}
+    assert_received {:budget_refused, _instance}
+    refute_received {:budget_refused, _instance}
+  end
+
+  defp observe_budget_refusals(instance) do
+    handler = {__MODULE__, make_ref()}
+    observer = self()
+
+    :ok =
+      :telemetry.attach(
+        handler,
+        [:lasso, :upstream_admission, :rejected],
+        fn _event, _measurements, metadata, _config ->
+          if metadata.reason == :upstream_request_budget and
+               metadata.upstream_instance_id == instance,
+             do: send(observer, {:budget_refused, instance})
+        end,
+        nil
+      )
+
+    on_exit(fn -> :telemetry.detach(handler) end)
   end
 
   defp balance_calls do

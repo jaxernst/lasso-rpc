@@ -61,6 +61,7 @@ defmodule Lasso.RPC.RequestRunner do
       set_aside: [],
       returned: [],
       return: nil,
+      kept: [],
       last_completed: nil,
       trap: nil
     }
@@ -217,8 +218,9 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(%{walk: walk, runs: runs} = state, id, role, binding) do
-    beside? = role == :hedge or map_size(runs) > 0
+  defp candidate(state, id, role, binding) do
+    beside? = beside?(state, role)
+    %{walk: walk} = state = unkeep(state)
     source = Shell.beside(walk.source, beside?)
 
     case Shell.take_candidate(source, walk.ctx, walk.guard, walk.passed_over) do
@@ -264,25 +266,25 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
-      # A send beside an attempt in flight keeps the candidates the cursor skips, such as one
-      # whose circuit is open, because the circuit may close before the serial walk reaches it.
-      # With only those left, the send waits for the attempt in flight.
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
-
-        if beside? and Shell.kept_skipped?(rest),
-          do: refuse(state, id, binding, {:route, :refused_beside}),
-          else: no_candidate(state, id, role, binding)
+        kept? = beside? and (state.kept != [] or Shell.kept_skipped?(rest))
+        no_candidate(state, id, role, binding, kept?)
     end
   end
 
-  defp no_candidate(%{walk: walk} = state, id, role, binding) do
+  # A walk left with only kept candidates waits for the attempt in flight, unless a set-aside
+  # hedge is ready to go back.
+  defp no_candidate(%{walk: walk} = state, id, role, binding, kept?) do
     case returning(state) do
       {:ready, channel, set_aside} ->
         walk = %{walk | source: {channel, walk.source}}
         return = {channel.instance_id, channel.transport}
         state = %{state | walk: walk, set_aside: set_aside, return: return}
         candidate(state, id, role, binding)
+
+      _not_ready when kept? ->
+        refuse(state, id, binding, {:route, :refused_beside})
 
       :waiting ->
         refuse(state, id, binding, {:route, :hedge_returning})
@@ -309,6 +311,32 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp set_aside(state, _role, _channel, _steer), do: state
+
+  defp beside?(state, role), do: role == :hedge or map_size(state.runs) > 0
+
+  # While another attempt is in flight, only a provider's own answer or failure takes it out of
+  # the walk. A send it refuses, or the cursor's skip of its open circuit, passes it over and
+  # keeps it: the walk tries the next candidate, and the provider goes back to the front of the
+  # walk once every attempt then in flight has ended, where the serial walk would reach it. A
+  # returned hedge goes back among the set-aside candidates.
+  defp keep(%{runs: runs, return: return} = state, channel, id, binding) do
+    entry = {channel, Map.keys(runs)}
+
+    state =
+      if return == {channel.instance_id, channel.transport},
+        do: %{state | set_aside: state.set_aside ++ [entry]},
+        else: %{state | kept: state.kept ++ [entry]}
+
+    refuse(state, id, binding, {:route, :walk_on})
+  end
+
+  defp unkeep(%{kept: kept, runs: runs, walk: walk} = state) do
+    ended? = fn {_channel, raced} -> not Enum.any?(raced, &is_map_key(runs, &1)) end
+    {back, kept} = Enum.split_with(kept, ended?)
+
+    walk = List.foldr(back, walk, &Shell.effect({:restore, elem(&1, 0)}, &2))
+    %{state | kept: kept, walk: walk}
+  end
 
   defp returning(%{set_aside: set_aside, runs: runs, returned: returned} = state) do
     ready =
@@ -356,8 +384,8 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp validate(%{walk: walk, runs: runs} = state, id, role, binding) do
-    beside? = role == :hedge or map_size(runs) > 0
+  defp validate(%{walk: walk} = state, id, role, binding) do
+    beside? = beside?(state, role)
 
     case Shell.admit(walk, state.bypass?) do
       {:ok, walk} ->
@@ -369,11 +397,8 @@ defmodule Lasso.RPC.RequestRunner do
       {:rejected, :declared} ->
         refuse(skipped(state), id, binding, {:route, :declared})
 
-      # A breaker that refuses a send beside an attempt in flight may admit the serial walk's
-      # later send, so the send leaves the candidate next and waits for that attempt.
       {:error, _reason} when beside? ->
-        walk = Shell.effect({:restore, walk.channel}, walk)
-        refuse(%{state | walk: walk}, id, binding, {:route, :refused_beside})
+        keep(state, walk.channel, id, binding)
 
       {:error, reason} ->
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
@@ -387,6 +412,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp breaker_reason(reason), do: reason
 
   defp reserve(%{walk: %{ctx: ctx} = walk, return: return} = state, id, role, binding) do
+    beside? = beside?(state, role)
+
     with {:ok, route, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <- reserve_send(ctx.request.budget, route, now, fallback, return),
          {:ok, lease} <- Shell.dispatch_capacity(state.capacity_adapter, walk) do
@@ -395,6 +422,9 @@ defmodule Lasso.RPC.RequestRunner do
       deadline = Budget.attempt_deadline_us(budget, now, timeout)
       activate(state, id, role, binding, {deadline, hedge_at}, lease)
     else
+      {:deny, _retry, _reason} when beside? ->
+        keep(%{state | walk: Shell.effect(:abandon_receipt, walk)}, walk.channel, id, binding)
+
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
         refuse(skipped(%{state | walk: walk}, reason), id, binding, {:route, :walk_on})
@@ -438,7 +468,10 @@ defmodule Lasso.RPC.RequestRunner do
 
       {:error, walk} ->
         refused = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
-        refuse(skipped(refused, :breaker_receipt_stale), id, binding, {:route, :walk_on})
+
+        if beside?(state, role),
+          do: keep(refused, walk.channel, id, binding),
+          else: refuse(skipped(refused, :breaker_receipt_stale), id, binding, {:route, :walk_on})
     end
   end
 
@@ -670,14 +703,12 @@ defmodule Lasso.RPC.RequestRunner do
         state = recovered(release(state), :alternate_failed)
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
-
-        beside? = report.role == :hedge or map_size(state.runs) > 0
+        beside? = beside?(state, report.role)
 
         case report.refusal do
           {:refused, delay, elapsed} when beside? ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
-            restored = Shell.effect({:restore, walk.channel}, %{state.walk | ctx: ctx})
-            refuse(%{state | walk: restored}, id, binding, {:route, :refused_beside})
+            keep(%{state | walk: %{state.walk | ctx: ctx}}, walk.channel, id, binding)
 
           {:refused, delay, elapsed} ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
@@ -690,7 +721,10 @@ defmodule Lasso.RPC.RequestRunner do
               delay
             )
 
-          _ ->
+          _refusal when beside? ->
+            keep(state, walk.channel, id, binding)
+
+          _refusal ->
             refuse(state, id, binding, {:route, {:attempt_refused, :unsent}})
         end
 
