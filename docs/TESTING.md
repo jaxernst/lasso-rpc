@@ -109,8 +109,10 @@ exclusions, so `--include integration` also runs integration tests tagged
 ## Other CI checks
 
 CI separately runs compilation with warnings as errors, formatting, Credo,
-Dialyzer, dependency auditing, container publication guard tests, and Docker
-build/boot checks. The main local commands are:
+Dialyzer, container publication guard tests, and Docker build/boot checks. The
+dependency audit (`mix hex.audit`) runs daily and on pull requests that change
+`mix.lock`; a failing daily audit opens or comments on a "Dependency audit is
+failing" issue, and the next passing run closes it. The main local commands are:
 
 ```bash
 mix compile --warnings-as-errors
