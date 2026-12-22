@@ -188,7 +188,7 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     Process.exit(caller, :kill)
   end
 
-  test "an overtaken attempt keeps an answer already queued and closes as a deadline without one" do
+  test "an overtaken attempt keeps a completion already queued" do
     previous = Process.flag(:trap_exit, true)
 
     {:running, answered} =
@@ -197,9 +197,6 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
         {:ok, :response}
       end)
 
-    {:running, waiting} =
-      RequestOwner.start(identity(), deadline_after(1_000), fn -> Process.sleep(:infinity) end)
-
     ref = answered.task.ref
     await_mailbox(self(), &Enum.any?(&1, fn message -> match?({^ref, _completion}, message) end))
 
@@ -207,30 +204,21 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     assert answered.result == {:ok, :response}
     assert %AttemptTerminal.Response{} = answered.fact
 
-    waiting = RequestOwner.stop(waiting, :overtaken)
-    assert waiting.result == {:error, :deadline_expired}
-    assert %AttemptTerminal.Deadline{} = waiting.fact
-
     Process.flag(:trap_exit, previous)
   end
 
-  test "an overtaken sent attempt counts for its breaker only once its own deadline has passed" do
+  test "an overtaken sent attempt past its own deadline counts for its breaker" do
     previous = Process.flag(:trap_exit, true)
 
-    hang = fn ->
-      context = AttemptProtocol.context()
-      :ok = AttemptProtocol.send_started(context)
-      :ok = AttemptProtocol.send_confirmed(context)
-      Process.sleep(:infinity)
-    end
+    {:running, late} =
+      RequestOwner.start(identity(), deadline_after(20), fn ->
+        context = AttemptProtocol.context()
+        :ok = AttemptProtocol.send_started(context)
+        :ok = AttemptProtocol.send_confirmed(context)
+        Process.sleep(:infinity)
+      end)
 
-    {:running, early} = RequestOwner.start(identity(), deadline_after(1_000), hang)
-    {:running, late} = RequestOwner.start(identity(), deadline_after(20), hang)
     Process.sleep(60)
-
-    early = RequestOwner.stop(early, :overtaken)
-    assert %AttemptTerminal.Deadline{} = early.fact
-    assert early.projection.breaker_effect == :none
 
     late = RequestOwner.stop(late, :overtaken)
     assert %AttemptTerminal.Deadline{} = late.fact

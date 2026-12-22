@@ -669,6 +669,12 @@ defmodule Lasso.RPC.RequestPipeline do
       else: %{walk | rest: prepend(tail, ordered)}
   end
 
+  def effect({:restore, []}, walk), do: walk
+
+  # Candidates a hedge passed over return to the front of the walk once an attempt ends.
+  def effect({:restore, channels}, %{source: source, rest: rest} = walk),
+    do: %{walk | source: prepend(source, channels), rest: prepend(rest, channels)}
+
   def effect(:order_rest, %{rest: rest, ctx: ctx} = walk),
     do: %{walk | rest: order_siblings(rest, ctx)}
 
@@ -948,24 +954,17 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @doc """
-  The walk's route latency for hedging: unpredictable for logs and trace reads, whose cost
-  follows their own params, and otherwise the route's latency over its recent answers.
-  """
+  @doc "The walk's route latency for hedging: the route's latency over its recent answers."
   def route_latency(%{channel: channel, ctx: ctx}) do
-    if Workload.family(ctx.method) in [:logs, :trace] do
-      :unpredictable
-    else
-      case AttemptProjection.success_latency(
-             ctx.routing_profile || ctx.opts.profile,
-             ctx.chain_id,
-             channel.instance_id,
-             channel.transport,
-             Workload.for_request(ctx.opts.request_origin, ctx.method)
-           ) do
-        {:measured, _us} = measured -> measured
-        :none -> :unmeasured
-      end
+    case AttemptProjection.success_latency(
+           ctx.routing_profile || ctx.opts.profile,
+           ctx.chain_id,
+           channel.instance_id,
+           channel.transport,
+           Workload.for_request(ctx.opts.request_origin, ctx.method)
+         ) do
+      {:measured, _us} = measured -> measured
+      :none -> :unmeasured
     end
   end
 

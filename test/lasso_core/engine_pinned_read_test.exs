@@ -6,7 +6,9 @@ defmodule LassoCore.EnginePinnedReadTest do
   block missing, fails, or hangs, landing before or after the hedge point, and the runner
   knows its head as reached, below the block, or not at all. A missing block arrives as a
   `block_not_available` failure whose head window steers the next send. The hedged walk's
-  first hedge adds one send, as the runner grants a pinned state read.
+  first hedge adds one send, as the runner grants a pinned state read. Fleets of two or three
+  candidates are enumerated again with each pair of them as the two transports of one upstream
+  instance, which a hedge passes over while the other is in flight.
   """
   use ExUnit.Case, async: true
 
@@ -37,7 +39,7 @@ defmodule LassoCore.EnginePinnedReadTest do
   @shown 12
 
   test "hedging a pinned read loses no answer, serves none later and bounds a later error" do
-    comparisons = for fleet <- fleets(4), do: compare(fleet)
+    comparisons = for fleet <- fleets(4) ++ shared_instance_fleets(3), do: compare(fleet)
 
     lost =
       for {fleet, {:answer, _, _} = serial, {:error, _, _} = hedged, _} <- comparisons,
@@ -90,6 +92,15 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "a hedge passes over the other transport of the instance in flight, left for the retry" do
+    fleet = [{:missing_slow, :reached, :shared}, {:answer_fast, :reached, :shared}]
+
+    for {_policy, run} <- runs(fleet) do
+      assert {%{reply: {:attempt, _}}, 420} = finish(run)
+      assert [{1, 0}, {_, 1}] = run.sends
+    end
+  end
+
   test "a missing block steers the retry past a candidate known to lag" do
     fleet = [{:missing_fast, :below}, {:hang, :below}, {:answer_fast, :reached}]
 
@@ -108,6 +119,16 @@ defmodule LassoCore.EnginePinnedReadTest do
       end)
     end)
   end
+
+  defp shared_instance_fleets(size) do
+    for fleet <- fleets(size),
+        first <- 0..(length(fleet) - 2)//1,
+        second <- (first + 1)..(length(fleet) - 1)//1 do
+      fleet |> List.update_at(first, &shared/1) |> List.update_at(second, &shared/1)
+    end
+  end
+
+  defp shared({behaviour, head}), do: {behaviour, head, :shared}
 
   defp compare(fleet) do
     [serial: serial, hedged: hedged] = runs(fleet)
@@ -140,6 +161,9 @@ defmodule LassoCore.EnginePinnedReadTest do
     ]
   end
 
+  defp upstream({{behaviour, head, :shared}, route}),
+    do: %{upstream({{behaviour, head}, route}) | instance: :shared}
+
   defp upstream({{behaviour, head}, route}) do
     {result, delay} =
       case Keyword.fetch!(@behaviours, behaviour) do
@@ -151,6 +175,7 @@ defmodule LassoCore.EnginePinnedReadTest do
 
     %{
       route: route,
+      instance: route,
       gate: :open,
       result: result,
       delay: delay,
@@ -159,10 +184,8 @@ defmodule LassoCore.EnginePinnedReadTest do
     }
   end
 
-  defp behaviour(fleet, route) do
-    {behaviour, _head} = Enum.at(fleet, route)
-    Keyword.fetch!(@behaviours, behaviour)
-  end
+  defp behaviour(fleet, route),
+    do: Keyword.fetch!(@behaviours, elem(Enum.at(fleet, route), 0))
 
   defp served(run) do
     case finish(run) do

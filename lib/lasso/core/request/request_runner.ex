@@ -59,8 +59,7 @@ defmodule Lasso.RPC.RequestRunner do
       bypass?: false,
       runs: %{},
       last_completed: nil,
-      hedges: [],
-      hedge_send: policy.hedge_send,
+      deferred: [],
       trap: nil
     }
 
@@ -128,8 +127,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp step(state, event) do
     now = System.monotonic_time(:microsecond)
     {engine, commands} = Engine.step(state.engine, event, now, div(now, 1_000))
-    execute_commands(commands, %{state | engine: engine})
+    execute_commands(commands, dispatch_limit(%{state | engine: engine}))
   end
+
+  # The request may dispatch as many sends as the Engine's cap allows, a hedge's spare included.
+  defp dispatch_limit(%{engine: %{max_sends: cap}, walk: %{ctx: %{request: request}}} = state),
+    do: request(state, %{request | budget: %{request.budget | dispatch_limit: cap}})
 
   defp execute_commands([], %{runs: runs} = state) when map_size(runs) > 0, do: await(state)
 
@@ -137,20 +140,12 @@ defmodule Lasso.RPC.RequestRunner do
   defp execute_commands([{:cancel, id, reason} | commands], state),
     do: execute_commands(commands, cancel_run(state, id, reason))
 
-  defp execute_commands([{:dispatch, id, :hedge, _, _, _} = command], state),
-    do: execute(command, spare_hedge_send(%{state | hedges: [id | state.hedges]}))
-
   defp execute_commands([command], state), do: execute(command, state)
 
-  # The dispatch limit takes the spare send when the Engine's cap does, at the first hedge.
-  defp spare_hedge_send(%{hedge_send: :spare, walk: %{ctx: %{request: request}}} = state) do
-    state = request(state, %{request | budget: Budget.spare_hedge_send(request.budget)})
-    %{state | hedge_send: :within_cap}
-  end
-
-  defp spare_hedge_send(state), do: state
-
-  defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
+  defp execute(
+         {:dispatch, id, role, {:next, {:recover, routes}} = binding, :request, cap},
+         state
+       ) do
     %{walk: %{ctx: %{request: request} = ctx}} = state
     budget = Budget.cap_deadline(request.budget, cap - ctx.started_at_us)
 
@@ -161,7 +156,7 @@ defmodule Lasso.RPC.RequestRunner do
 
     case Shell.recover_missing(routes, state.walk) do
       {:ok, walk} ->
-        candidate(skipped(%{state | walk: walk}), id, binding)
+        candidate(skipped(%{state | walk: walk}), id, role, binding)
 
       {:refused, refusal, walk} ->
         walk = Shell.effect({:release_answer, :held, :profile_not_found}, walk)
@@ -172,14 +167,14 @@ defmodule Lasso.RPC.RequestRunner do
     end
   end
 
-  defp execute({:dispatch, id, _, {:next, {:fallback, _}} = binding, :request, _}, state),
-    do: candidate(action(state, binding), id, binding)
+  defp execute({:dispatch, id, role, {:next, {:fallback, _}} = binding, :request, _}, state),
+    do: candidate(action(state, binding), id, role, binding)
 
-  defp execute({:dispatch, id, _, binding, :request, _}, %{walk: walk} = state) do
+  defp execute({:dispatch, id, role, binding, :request, _}, %{walk: walk} = state) do
     case Shell.caller_and_deadline(walk.ctx, walk.guard) do
       :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
       :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
-      :ok -> candidate(action(state, binding), id, binding)
+      :ok -> candidate(action(state, binding), id, role, binding)
     end
   end
 
@@ -220,7 +215,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(%{walk: walk} = state, id, binding) do
+  defp candidate(%{walk: walk} = state, id, role, binding) do
     case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
         ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
@@ -238,13 +233,13 @@ defmodule Lasso.RPC.RequestRunner do
             fallback: nil
         }
 
-        if racing?(state, channel) do
-          refuse(state, id, binding, {:route, :walk_on})
+        if role == :hedge and racing?(state, channel) do
+          candidate(%{state | deferred: state.deferred ++ [channel]}, id, role, binding)
         else
           case Shell.caller_and_deadline(ctx, walk.guard) do
             :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
             :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
-            :ok -> gate(state, id, binding)
+            :ok -> gate(state, id, role, binding)
           end
         end
 
@@ -265,31 +260,39 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
         retry = if held == [], do: nil, else: :passed_over
-        refuse(state, id, binding, :no_candidate, retry)
+
+        if state.deferred == [],
+          do: refuse(state, id, binding, :no_candidate, retry),
+          else: refuse(state, id, binding, {:route, :instance_racing})
     end
   end
 
-  # A second attempt goes to another upstream instance, whatever its transport.
+  # A hedge goes to another upstream instance, whatever its transport. A candidate it passes
+  # for that reason returns to the walk when an attempt ends, so a retry walks the candidates
+  # the serial walk would; a hedge left with only such candidates waits for the racing attempt.
   defp racing?(%{runs: runs}, %Channel{instance_id: instance}),
     do: Enum.any?(runs, fn {_id, run} -> run.fields.channel.instance_id == instance end)
 
-  defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, binding) do
+  defp gate(%{walk: %{ctx: ctx, channel: channel, rest: rest}} = state, id, role, binding) do
     if ctx.opts.provider_override == nil and is_list(rest) and
          Shell.learned_method_refused?(ctx, channel) and
          not Enum.all?(rest, &Shell.learned_method_refused?(ctx, &1)) do
       refuse(state, id, binding, {:route, :demote})
     else
       case Budget.admit_candidate(ctx.request.budget, RequestContext.since_start_us(ctx)) do
-        {:ok, budget} -> validate(request(state, %{ctx.request | budget: budget}), id, binding)
-        {:error, reason} -> refuse(state, id, binding, {:request, reason})
+        {:ok, budget} ->
+          validate(request(state, %{ctx.request | budget: budget}), id, role, binding)
+
+        {:error, reason} ->
+          refuse(state, id, binding, {:request, reason})
       end
     end
   end
 
-  defp validate(%{walk: walk} = state, id, binding) do
+  defp validate(%{walk: walk} = state, id, role, binding) do
     case Shell.admit(walk, state.bypass?) do
       {:ok, walk} ->
-        reserve(%{state | walk: walk}, id, binding)
+        reserve(%{state | walk: walk}, id, role, binding)
 
       {:rejected, :observed} ->
         refuse(skipped(state), id, binding, {:route, :pass_over})
@@ -308,7 +311,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp breaker_reason(:unidentified), do: nil
   defp breaker_reason(reason), do: reason
 
-  defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, binding) do
+  defp reserve(%{walk: %{ctx: ctx} = walk} = state, id, role, binding) do
     with {:ok, {instance, transport}, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <-
            Budget.reserve_dispatch(ctx.request.budget, instance, transport, now, fallback),
@@ -316,7 +319,7 @@ defmodule Lasso.RPC.RequestRunner do
       state = request(state, %{ctx.request | budget: budget})
       hedge_at = hedge_at(state, budget, timeout, fallback, now)
       deadline = Budget.attempt_deadline_us(budget, now, timeout)
-      activate(state, id, binding, {deadline, hedge_at}, lease)
+      activate(state, id, role, binding, {deadline, hedge_at}, lease)
     else
       {:error, :chain_identity_rejected = reason} ->
         walk = Shell.effect(:log_identity_rejection, Shell.effect(:abandon_receipt, walk))
@@ -348,10 +351,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp hedge_at(_state, _budget, _timeout, _fallback, _now), do: :none
 
-  defp activate(state, id, binding, {deadline, hedge_at}, lease) do
+  defp activate(state, id, role, binding, {deadline, hedge_at}, lease) do
     case prepare_send(state, deadline, lease) do
       {:ok, prepared} ->
-        send_attempt(prepared, id, binding, lease, hedge_at)
+        send_attempt(prepared, id, role, binding, lease, hedge_at)
 
       {:error, walk} ->
         refused = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
@@ -382,18 +385,19 @@ defmodule Lasso.RPC.RequestRunner do
     ProviderCapacity.release(lease)
   end
 
-  defp send_attempt(%{walk: walk, runs: runs} = state, id, binding, lease, :none)
+  defp send_attempt(%{walk: walk, runs: runs} = state, id, role, binding, lease, :none)
        when map_size(runs) == 0 do
     {observed, report, walk} = dispatch(walk, lease)
-    sent(%{state | walk: walk}, id, binding, observed, report)
+    sent(%{state | walk: walk}, id, binding, observed, Map.put(report, :role, role))
   end
 
-  defp send_attempt(%{walk: walk} = state, id, binding, lease, hedge_at) do
+  defp send_attempt(%{walk: walk} = state, id, role, binding, lease, hedge_at) do
     state = trap(state)
     state = runs(state, state.runs)
 
     run = %{
       lease: lease,
+      role: role,
       binding: binding,
       hedge_at: hedge_at,
       fields: Map.take(walk, @attempt_fields),
@@ -448,9 +452,10 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp completed(state, id, run, outcome) do
     ProviderCapacity.release(run.lease)
+    state = %{state | walk: Shell.effect({:restore, state.deferred}, state.walk), deferred: []}
     {observed, report, walk} = Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
     state = untrap(%{state | walk: walk, last_completed: id})
-    sent(state, id, run.binding, observed, report)
+    sent(state, id, run.binding, observed, Map.put(report, :role, run.role))
   end
 
   # An attempt sent before the one that settled the request was overtaken and records a
@@ -472,7 +477,7 @@ defmodule Lasso.RPC.RequestRunner do
           Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
 
         :ok = probe_overtaken(stop, observed, walk)
-        entry = Map.merge(raced_entry(observed, stop), role(state, id))
+        entry = Map.merge(raced_entry(observed, stop), role(run.role))
         position = if reason == :winner, do: :before_last, else: :last
         ctx = RequestContext.runner_raced(state.walk.ctx, observed, entry, position)
         untrap(%{state | walk: %{state.walk | ctx: ctx}})
@@ -521,7 +526,8 @@ defmodule Lasso.RPC.RequestRunner do
   defp stop_reason(:winner, id, settled) when is_integer(settled) and id < settled, do: :overtaken
   defp stop_reason(:winner, _id, _settled), do: :superseded
 
-  defp role(%{hedges: hedges}, id), do: if(id in hedges, do: %{role: :hedge}, else: %{})
+  defp role(:hedge), do: %{role: :hedge}
+  defp role(_role), do: %{}
 
   # Racing attempts run in linked transport tasks, so exits are trapped from the first race
   # until the last racing attempt ends.
@@ -606,7 +612,8 @@ defmodule Lasso.RPC.RequestRunner do
         rejected(state, id, observed, report)
 
       report.disposition == :ok ->
-        state = record(state, id, observed, %{outcome: :success, category: nil, code: nil})
+        success = %{outcome: :success, category: nil, code: nil}
+        state = record(state, report.role, observed, success)
         state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
 
         # A head-policy or alternate answer is held until the caller is known to still be waiting.
@@ -630,7 +637,7 @@ defmodule Lasso.RPC.RequestRunner do
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
           else
-            state = record_failure(state, id, observed, attempt, translation)
+            state = record_failure(state, report.role, observed, attempt, translation)
             failure_evidence(state, observed, report.details)
           end
 
@@ -673,7 +680,7 @@ defmodule Lasso.RPC.RequestRunner do
     state = %{state | walk: walk, attempts: Map.put(state.attempts, id, attempt)}
 
     step(
-      record(state, id, observed, summary),
+      record(state, report.role, observed, summary),
       {:result, id, {:rejected_stale, observed.route, {:typed, disposition}}}
     )
   end
@@ -777,14 +784,14 @@ defmodule Lasso.RPC.RequestRunner do
         {:result, id, {:failure, route, attempt.error.category, attempt.kind, evidence}}
       )
 
-  defp record_failure(state, id, observed, attempt, translation) do
+  defp record_failure(state, role, observed, attempt, translation) do
     {category, code} =
       case attempt.translation do
         {:capability_refusal, error} -> {error.category, error.code}
         _ -> Request.attempt_error_summary(observed.error)
       end
 
-    record(state, id, observed, %{
+    record(state, role, observed, %{
       outcome: :error,
       category: category,
       code: code,
@@ -793,8 +800,8 @@ defmodule Lasso.RPC.RequestRunner do
     })
   end
 
-  defp record(%{walk: walk} = state, id, observed, attempt) do
-    attempt = Map.merge(attempt, role(state, id))
+  defp record(%{walk: walk} = state, role, observed, attempt) do
+    attempt = Map.merge(attempt, role(role))
     %{state | walk: %{walk | ctx: RequestContext.runner_attempt(walk.ctx, observed, attempt)}}
   end
 

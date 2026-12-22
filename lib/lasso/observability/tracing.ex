@@ -76,6 +76,10 @@ defmodule Lasso.Observability.Tracing do
 
       try do
         {span, fun.()}
+      catch
+        kind, reason ->
+          Span.end_span(span)
+          :erlang.raise(kind, reason, __STACKTRACE__)
       after
         Tracer.set_current_span(parent)
       end

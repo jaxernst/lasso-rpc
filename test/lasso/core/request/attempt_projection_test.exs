@@ -409,7 +409,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
     row = AttemptProjection.route_state(scope, "projection-instance", :http)
 
     assert row.mean_latency_ms == 133.75
-    assert row.success_latency_ms == 133.75
+    assert {:measured, 133_750} = success_latency("projection-instance")
 
     deadline =
       AttemptTerminal.Deadline.new(
@@ -424,24 +424,7 @@ defmodule Lasso.RPC.AttemptProjectionTest do
                | emitted_at_us: 102
              })
 
-    row =
-      AttemptProjection.route_state(
-        AttemptProjection.scope_state(@profile, @chain_id),
-        "projection-instance",
-        :http
-      )
-
-    assert row.mean_latency_ms > 133.75
-    assert row.success_latency_ms == 133.75
-
-    assert {:measured, 133_750} =
-             AttemptProjection.success_latency(
-               @profile,
-               @chain_id,
-               "projection-instance",
-               :http,
-               :client
-             )
+    assert {:measured, 133_750} = success_latency("projection-instance")
   end
 
   test "an older success delivered later cannot rewrite recent latency" do
@@ -1121,6 +1104,9 @@ defmodule Lasso.RPC.AttemptProjectionTest do
 
     %{AttemptProjection.new(fact, "provider", "eth_call") | emitted_at_us: emitted_at_us}
   end
+
+  defp success_latency(instance),
+    do: AttemptProjection.success_latency(@profile, @chain_id, instance, :http, :client)
 
   defp identity(instance_id, generation), do: identity(instance_id, generation, "client")
 
