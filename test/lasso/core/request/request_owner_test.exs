@@ -188,6 +188,32 @@ defmodule Lasso.Core.Request.RequestOwnerTest do
     Process.exit(caller, :kill)
   end
 
+  test "an overtaken attempt keeps an answer already queued and closes as a deadline without one" do
+    previous = Process.flag(:trap_exit, true)
+
+    {:running, answered} =
+      RequestOwner.start(identity(), deadline_after(1_000), fn ->
+        success_terminal(AttemptProtocol.context())
+        {:ok, :response}
+      end)
+
+    {:running, waiting} =
+      RequestOwner.start(identity(), deadline_after(1_000), fn -> Process.sleep(:infinity) end)
+
+    ref = answered.task.ref
+    await_mailbox(self(), &Enum.any?(&1, fn message -> match?({^ref, _completion}, message) end))
+
+    answered = RequestOwner.stop(answered, :overtaken)
+    assert answered.result == {:ok, :response}
+    assert %AttemptTerminal.Response{} = answered.fact
+
+    waiting = RequestOwner.stop(waiting, :overtaken)
+    assert waiting.result == {:error, :deadline_expired}
+    assert %AttemptTerminal.Deadline{} = waiting.fact
+
+    Process.flag(:trap_exit, previous)
+  end
+
   test "the task result and terminal fact settle as one completion" do
     outcome =
       RequestOwner.execute(identity(), deadline_after(100), fn ->

@@ -23,6 +23,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   @attempt_fields [:channel, :receipt, :identity, :attempt_deadline_us, :attempt]
   @attempt_context [:selected_provider, :circuit_breaker_state]
+  @race {__MODULE__, :race}
 
   def run(walk) do
     case Shell.prepare(walk) do
@@ -61,12 +62,31 @@ defmodule Lasso.RPC.RequestRunner do
       trap: nil
     }
 
-    result = step(state, {:start, %{}, [], %{}})
+    result = race(state)
     StaleHedge.maybe_start(remaining, result)
     result
   end
 
   defp selected(observation, walk), do: Shell.finish(observation, walk)
+
+  # Shell code that raises mid-race still stops every racing attempt and restores exit trapping.
+  defp race(state) do
+    step(state, {:start, %{}, [], %{}})
+  after
+    abandon_race(Process.delete(@race))
+  end
+
+  defp abandon_race(nil), do: :ok
+
+  defp abandon_race({trap, runs}) do
+    Enum.each(runs, fn {_id, run} ->
+      outcome = Shell.ended_candidate(run.span, RequestOwner.stop(run.owned, :superseded))
+      ProviderCapacity.release(run.lease)
+      Capacity.release(outcome.result, :hedge_lost)
+    end)
+
+    Process.flag(:trap_exit, trap)
+  end
 
   # Reads whose answer the runner holds or rewrites (head policy, missing-block recovery)
   # stay serial.
@@ -196,7 +216,8 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_refused, refusal}, ctx, _held} ->
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
-            {walk, _attempts} = retire_runner_error(%{walk | ctx: ctx}, state.attempts)
+            state = stop_runs(%{state | walk: %{walk | ctx: ctx}})
+            {walk, _attempts} = retire_runner_error(state.walk, state.attempts)
             Shell.finish({:capture_refused, refusal}, walk)
 
           closed ->
@@ -346,7 +367,7 @@ defmodule Lasso.RPC.RequestRunner do
     case Shell.start_candidate(walk) do
       {:running, owned, span} ->
         run = Map.merge(run, %{owned: owned, span: span})
-        await(%{state | runs: Map.put(state.runs, id, run)})
+        await(runs(state, Map.put(state.runs, id, run)))
 
       {:ended, outcome} ->
         completed(state, id, run, outcome)
@@ -361,7 +382,7 @@ defmodule Lasso.RPC.RequestRunner do
     case RequestOwner.await(owned, hedge_at(runs), state.trap) do
       {:ended, id, outcome} ->
         {run, runs} = Map.pop!(runs, id)
-        completed(%{state | runs: runs}, id, run, Shell.ended_candidate(run.span, outcome))
+        completed(runs(state, runs), id, run, Shell.ended_candidate(run.span, outcome))
 
       :caller_gone ->
         step(state, {:abort, :caller_gone})
@@ -389,8 +410,9 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # An attempt sent before the one that settled the request was overtaken and records a
-  # deadline at this moment; a later one, or any at the caller's exit, is cancelled. Its
-  # response bytes are released, since the request is served by another attempt or by no one.
+  # deadline at this moment, censored so its breaker counts nothing; a later one, or any at the
+  # caller's exit, is cancelled. Its response bytes are released, since the request is served by
+  # another attempt or by no one.
   defp cancel_run(state, id, reason) do
     case Map.pop(state.runs, id) do
       {nil, _runs} ->
@@ -398,7 +420,8 @@ defmodule Lasso.RPC.RequestRunner do
 
       {run, runs} ->
         stop = stop_reason(reason, id, state.last_completed)
-        outcome = Shell.ended_candidate(run.span, RequestOwner.stop(run.owned, stop))
+        outcome = run.owned |> RequestOwner.stop(stop) |> censored(reason)
+        outcome = Shell.ended_candidate(run.span, outcome)
         ProviderCapacity.release(run.lease)
         Capacity.release(outcome.result, :hedge_lost)
 
@@ -406,10 +429,22 @@ defmodule Lasso.RPC.RequestRunner do
           Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
 
         entry = Map.merge(%{outcome: stop, category: nil, code: nil}, role(state, id))
-        ctx = RequestContext.runner_raced(state.walk.ctx, observed, entry)
-        untrap(%{state | runs: runs, walk: %{state.walk | ctx: ctx}})
+        position = if reason == :winner, do: :before_last, else: :last
+        ctx = RequestContext.runner_raced(state.walk.ctx, observed, entry, position)
+        untrap(runs(%{state | walk: %{state.walk | ctx: ctx}}, runs))
     end
   end
+
+  defp stop_runs(%{runs: runs} = state),
+    do: Enum.reduce(Map.keys(runs), state, &cancel_run(&2, &1, :revoked))
+
+  defp censored(
+         %{result: {:error, :deadline_expired}, projection: projection} = outcome,
+         :winner
+       ),
+       do: %{outcome | projection: %{projection | breaker_effect: :none}}
+
+  defp censored(outcome, _reason), do: outcome
 
   defp stop_reason(:caller, _id, _settled) do
     if RequestOwner.shutdown_requested?(), do: :owner_shutdown, else: :caller_abandoned
@@ -427,19 +462,25 @@ defmodule Lasso.RPC.RequestRunner do
   defp trap(%{trap: nil} = state), do: %{state | trap: Process.flag(:trap_exit, true)}
   defp trap(state), do: state
 
+  defp runs(state, runs) do
+    Process.put(@race, {state.trap, runs})
+    %{state | runs: runs}
+  end
+
   defp untrap(%{runs: runs, trap: trap} = state) when map_size(runs) == 0 and is_boolean(trap) do
+    Process.delete(@race)
     Process.flag(:trap_exit, trap)
-    unless trap, do: drain_exits()
+    unless trap, do: propagate_exits()
     %{state | trap: nil}
   end
 
   defp untrap(state), do: state
 
-  defp drain_exits do
+  # A linked exit that arrived while exits were trapped takes effect once the race is over.
+  defp propagate_exits do
     receive do
-      {:EXIT, _pid, reason} ->
-        _ = RequestOwner.linked_exit(reason)
-        drain_exits()
+      {:EXIT, _pid, :normal} -> propagate_exits()
+      {:EXIT, _pid, reason} -> exit(reason)
     after
       0 -> :ok
     end

@@ -133,14 +133,21 @@ defmodule Lasso.Core.Request.RequestOwner do
   end
 
   @doc """
-  Ends a running attempt from `start/4` and returns its outcome. `:overtaken` closes it as a
-  deadline at this moment, as when another attempt answered first; the other reasons cancel it.
+  Ends a running attempt from `start/4` and returns its outcome. A completion already queued
+  is kept. Otherwise `:overtaken` closes the attempt as a deadline at this moment, as when
+  another attempt answered first, and the other reasons cancel it.
   """
   @spec stop(map(), :overtaken | :superseded | :caller_abandoned | :owner_shutdown) ::
           Outcome.t()
   def stop(attempt, :overtaken) do
-    cut_us = min(now_us(), attempt.reducer.deadline_us)
-    finish(close_deadline(%{attempt | reducer: %{attempt.reducer | deadline_us: cut_us}}))
+    case drain_queued(attempt) do
+      %{committed: _} = ended ->
+        finish(ended)
+
+      running ->
+        cut_us = min(now_us(), running.reducer.deadline_us)
+        finish(close_deadline(%{running | reducer: %{running.reducer | deadline_us: cut_us}}))
+    end
   end
 
   def stop(attempt, reason) when reason in [:superseded, :caller_abandoned, :owner_shutdown],
@@ -331,22 +338,24 @@ defmodule Lasso.Core.Request.RequestOwner do
   end
 
   defp cancel(state, reason) do
-    marker = make_ref()
-    send(self(), {:request_owner_drain, state.attempt_ref, marker})
-    state = close_authorization(state)
-    state = drain_until_marker(state, marker)
+    case drain_queued(state) do
+      %{committed: _} = committed ->
+        committed
 
-    case Map.fetch(state, :committed) do
-      {:ok, _committed} ->
-        state
-
-      :error ->
+      state ->
         end_attempt(
           state,
           System.monotonic_time(:microsecond),
           {:cancel, reason, state.gate_snapshot.certainty, state.reducer.started_us}
         )
     end
+  end
+
+  defp drain_queued(state) do
+    marker = make_ref()
+    send(self(), {:request_owner_drain, state.attempt_ref, marker})
+    state = close_authorization(state)
+    drain_until_marker(state, marker)
   end
 
   defp drain_until_marker(state, marker) do
