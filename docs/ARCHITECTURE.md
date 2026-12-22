@@ -762,8 +762,9 @@ empty nearer the head), `unconfirmed` or `sources_disagree` is held, unreleased,
 request's other candidates are tried within its pins, deadline and send budget. The first
 alternate that matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. When the walk ends any other way, the held answer is served unverified,
-never an error, so a provider that is behind and answers `[]` is replaced when an honest one is
+and the walk goes on. When the walk ends any other way, the held answer is served unverified
+and the profile's hint at its numbered blocks is dropped, since after a short reorg the hint can
+name an orphaned block. It is never an error, so a provider that is behind and answers `[]` is replaced when an honest one is
 available. Outside a hold, late, failed or unreadable evidence, a crash, or a full node leaves
 the answer's bytes unchanged and unverified. A matched answer skips missing-block recovery.
 Neither the check nor a gap in evidence reports to the answering upstream's breaker. Setting

@@ -157,6 +157,19 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp unverified(reason), do: LogEvidence.finding({:unverified, reason}, [], %{}, %{}, nil)
 
+  @doc """
+  Drops the profile's hint at each numbered block of a request that ends by serving an answer
+  no other bore out. After a short reorg the hint can name an orphaned block, which would hold
+  every honest answer for that height until the block settles.
+  """
+  @spec forget(plan()) :: :ok
+  def forget(%{scope: scope, selectors: selectors}) do
+    for {:number, number} <- selectors, do: Cache.drop_hint(scope, number)
+    :ok
+  end
+
+  def forget(_plan), do: :ok
+
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
   def close(%{alias: alias, owners: owners}) when is_reference(alias) do
@@ -612,7 +625,7 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   defp confirming_route(plan, selector, channel, until_us) do
-    if usable?(channel) do
+    if usable?(channel, ["eth_getBlockByNumber"]) do
       channel
     else
       {first, rest} = plan.candidates
@@ -670,11 +683,10 @@ defmodule Lasso.RPC.LogEvidence do
   defp peek(_source, _until_us, _n, acc), do: Enum.reverse(acc)
 
   # A provider with a declared request budget is never read for evidence, whatever its role,
-  # nor one that refuses a method the evidence needs, by declaration or as learned for system
-  # reads.
-  defp usable?(%Channel{} = channel) do
+  # nor one that refuses a method the read needs, by declaration or as learned for system reads.
+  defp usable?(%Channel{} = channel, methods \\ @methods) do
     not UpstreamAdmission.declared?(channel.template_provider_config) and
-      Enum.all?(@methods, fn method ->
+      Enum.all?(methods, fn method ->
         AdapterFilter.method_supported?(channel, method) and
           Effects.method_refusal(channel, method, Workload.for_request(:system, method)) == nil
       end)

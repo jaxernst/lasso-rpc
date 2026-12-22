@@ -701,6 +701,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1
            }
+
+    # No answer bore the block out, so the next request asks again which block is there.
+    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
   end
 
   test "a false empty near the head reaches an honest third provider", %{chain: chain} do

@@ -708,7 +708,9 @@ defmodule Lasso.RPC.RequestRunner do
     finish({:attempt, id}, ending, state)
   end
 
-  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}, walk: walk}) do
+  defp finish(reply, _ending, %{held_logs: %{attempt: original, finding: finding}} = state) do
+    %{walk: walk, evidence: plan} = state
+    LogEvidence.forget(plan)
     walk = %{walk | attempt: original, ctx: %{walk.ctx | log_evidence: finding}}
 
     if reply == {:stopped, :caller_gone} or caller_gone?(walk) do
