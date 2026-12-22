@@ -100,6 +100,15 @@ defmodule Lasso.Test.HedgeFleet do
     refusal ++ arrival
   end
 
+  @doc "When the change a replay removes happens during the read."
+  def changed_at(%{gate: {:blocked_until, at, _reason}}, name)
+      when name in [:never_refused, :refused_throughout],
+      do: at
+
+  def changed_at(%{catchup: {at, _head, _result}}, name)
+      when name in [:arrived_from_start, :never_arrives],
+      do: at
+
   @doc "Whether a simulated walk answered, and from which candidate. A revert counts as one."
   def served(fleet, run) do
     [finish] = for {_at, {:finish, finish}} <- run.log, do: finish
