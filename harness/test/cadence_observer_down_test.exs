@@ -28,8 +28,7 @@ defmodule Lasso.Harness.CadenceObserverDownTest do
       tenant =
         Tenant.open!(fleets,
           chain: %{"monitoring" => %{"http_heads_interval_ms" => 1_000}},
-          providers:
-            Map.new([down, surviving], &{&1.name, %{"background_observations" => true}})
+          providers: Map.new([down, surviving], &{&1.name, %{"background_observations" => true}})
         )
 
       try do
