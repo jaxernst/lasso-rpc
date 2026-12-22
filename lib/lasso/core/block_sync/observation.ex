@@ -49,7 +49,10 @@ defmodule Lasso.BlockSync.Observation do
     end
   end
 
-  @doc "Reads a matching stored transport using the captured route freshness window."
+  @doc """
+  Reads a matching stored transport using the captured route freshness window. A block
+  header older than that window is left out, even while the height is fresh.
+  """
   @spec read_transport(pos_integer(), String.t(), :http | :ws, integer(), pos_integer()) ::
           {:ok, t()} | {:error, :not_found | {:stale, t()}}
   def read_transport(chain_id, instance_id, transport, now_ms, compiled_freshness_ms)
@@ -57,6 +60,9 @@ defmodule Lasso.BlockSync.Observation do
              compiled_freshness_ms > 0 do
     case Registry.get_observation(chain_id, instance_id, transport) do
       {:ok, %HeadObservation{} = fact} ->
+        window_ms = effective_stale_after_ms(fact, compiled_freshness_ms)
+        fact = HeadObservation.current_header(fact, now_ms, window_ms)
+
         classify_transport(
           fact.height,
           fact.observed_at_ms,

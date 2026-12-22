@@ -586,7 +586,11 @@ defmodule Lasso.BlockSync.Registry do
              previous.height,
              publication
            ) do
-          replacement = retain_references(publication, observation, previous)
+          replacement =
+            publication
+            |> retain_references(observation, previous)
+            |> confirm_height(previous)
+
           updated = {key, {replacement, sample_cadence(cadence, replacement)}}
 
           case :ets.select_replace(@table, [{current, [], [{:const, updated}]}]) do
@@ -617,6 +621,43 @@ defmodule Lasso.BlockSync.Registry do
     do: %{observation | poll_references: previous.poll_references}
 
   defp retain_references(:full, observation, _previous), do: observation
+
+  # A later report at the stored height confirms that height. It keeps the window its
+  # collector earned and, unless it carries a hash of its own, the block's header with the
+  # time that header was observed. Readers age the header on that clock, not the height's.
+  defp confirm_height(
+         %HeadObservation{height: height} = observation,
+         %HeadObservation{height: height} = previous
+       ) do
+    window = Map.take(previous.attributes, [:stale_after_ms])
+
+    keep_header(
+      %{
+        observation
+        | sample_interval_ms: observation.sample_interval_ms || previous.sample_interval_ms,
+          attributes: Map.merge(window, observation.attributes)
+      },
+      previous
+    )
+  end
+
+  defp confirm_height(observation, _previous), do: observation
+
+  defp keep_header(
+         %HeadObservation{block_hash: nil} = observation,
+         %HeadObservation{block_hash: hash} = previous
+       )
+       when is_binary(hash) do
+    %{
+      observation
+      | block_hash: hash,
+        parent_hash: previous.parent_hash,
+        block_timestamp: previous.block_timestamp,
+        header_observed_at_ms: HeadObservation.header_observed_at_ms(previous)
+    }
+  end
+
+  defp keep_header(observation, _previous), do: observation
 
   defp observation_and_cadence(%HeadObservation{} = observation),
     do: {observation, HeadCadence.empty()}
