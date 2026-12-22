@@ -6,10 +6,12 @@
 // action's place in the round (`seq`, identical for every candidate) and upstream, never by
 // candidate or by observed performance, and is frozen with sha256 before the first request.
 //
-// A dispatch meets a scheduled fault only when its request key belongs to exactly one action, so
-// every candidate's dispatches for an action, retries and hedges included, meet the same fault
-// whenever they arrive. Anything else (probes and background polls, a key several actions or
-// rounds share, a batch spanning actions) is unattributed: forwarded untouched and counted apart.
+// A dispatch meets a scheduled fault only when every request in it carries a key that belongs to
+// the same single action, so every candidate's dispatches for an action, retries and hedges
+// included, meet the same fault whenever they arrive. Anything else is unattributed, forwarded
+// untouched and counted apart with its reason: probes and health checks (so health checks to a
+// faulted upstream still succeed), a key several actions or rounds share, and any batch that mixes
+// such a request with an attributable one.
 //
 // Faults only hold, delay or refuse locally. A held dispatch is forwarded once on release, or never
 // if the candidate gave up or the stall has no answer. A lagged head read is answered with a real
@@ -184,6 +186,7 @@ export class FaultInjector {
     this.cells = new Map(schedule.cells.map((c) => [`${c.round}|${c.seq}|${c.upstream}`, c.faults]));
     this.keys = new Map();
     this.roundAt = [];
+    this.planned = [];
     this.ordinals = new Map();
     this.heads = {};
     this.realHeads = [];
@@ -197,22 +200,24 @@ export class FaultInjector {
     const owners = new Map();
     for (const { seq, keys } of actions) for (const k of new Set(keys)) if (k) owners.set(k, [...(owners.get(k) ?? []), seq]);
     for (const [k, seqs] of owners) this.keys.set(k, seqs.length === 1 && !this.keys.has(k) ? { round, seq: seqs[0] } : { shared: true });
+    for (const { seq, keys } of actions) this.planned.push({ round, seq, reads: [...new Set(keys)].map((key) => ({ key, attributable: Boolean(key) && !this.keys.get(key).shared })) });
   }
 
   // The one action a dispatch serves, or why there is none.
   locate(tag, items) {
     if (this.exempt.has(tag)) return null;
-    const found = new Map();
-    let reason = "no-workload-key";
+    const found = new Map(), reasons = new Set();
     for (const { key } of items) {
-      if (!key) continue;
-      const owned = this.keys.get(key);
-      if (!owned) reason = "unknown-key";
-      else if (owned.shared) reason = "shared-key";
+      const owned = key ? this.keys.get(key) : null;
+      if (!key) reasons.add("no-workload-key");
+      else if (!owned) reasons.add("unknown-key");
+      else if (owned.shared) reasons.add("shared-key");
       else found.set(`${owned.round}|${owned.seq}`, owned);
     }
-    if (found.size === 1) return { ...found.values().next().value, via: "key" };
-    return { unattributed: found.size > 1 ? "several-actions" : reason };
+    if (found.size === 1 && !reasons.size) return { ...found.values().next().value, via: "key" };
+    if (found.size > 1) return { unattributed: "several-actions" };
+    if (found.size === 1) return { unattributed: "mixed-batch" };
+    return { unattributed: reasons.size === 1 ? [...reasons][0] : "mixed-batch" };
   }
 
   // What to do with one candidate dispatch. Returns null (forward untouched) or a decision with
@@ -234,7 +239,7 @@ export class FaultInjector {
         const replay = single ? this.replay(slug, parsed, f.blocks, t) : null;
         if (!replay) { skipped ??= { ...log, applied: false, skip: single ? "unexercised-no-history" : "pinned" }; continue; }
         const body = JSON.stringify({ ...replay.json, id: parsed.id ?? null });
-        return { at, log: { ...log, applied: true, replayHead: replay.head, currentHead: this.heads[slug], replayAgeMs: replay.ageMs }, holdMs: 0, respond: { status: 200, headers: {}, body } };
+        return { at, log: { ...log, applied: true, replayHead: replay.head, currentHead: this.heads[slug], bestHead: Math.max(...Object.values(this.heads)), replayAgeMs: replay.ageMs }, holdMs: 0, respond: { status: 200, headers: {}, body } };
       }
       if (f.kind === "delay") {
         const holdMs = f.ms + Math.floor(unit(this.spec.seed, at.round, at.seq, slug, f.id, ordinal) * (f.jitterMs + 1));

@@ -62,12 +62,17 @@ Environment:
                           and --out is not needed.
   LASSO_ARCHIVE           Path to a local Lasso ${PINS.lasso.version} archive; it must match the pinned sha256.
   LIVE_CACHE              Where downloads and the viem install are kept (default scripts/trial/results/.cache).
-  LIVE_HOLD_FILE          While this file exists, nothing is sent to a real endpoint: the run refuses
-                          to start, and stops if it appears. Required with --mode injected.
+  LIVE_HOLD_FILE          One path, or several separated by ":". Unset, nothing is checked. Every
+                          forward to an upstream (held and delayed sends when released, eligibility
+                          probes and reference reads included) first checks that none of them exists.
+                          One that exists at start: the run sends nothing and exits 3. One that
+                          appears mid-run: sending stops, the summary is written as an early stop
+                          with inconclusive verdicts, and the run exits 3. The same in every mode.
 
 Exit status: 0 when the run completes, whatever the verdicts; 1 when execution fails (a candidate
 does not start, the runner crashes, or the summary cannot be written); 2 for bad arguments or a
-plan that does not match --expect-plan; 3 when LIVE_HOLD_FILE exists at start.`;
+plan that does not match --expect-plan; 3 when a LIVE_HOLD_FILE path exists at start or appears
+during the run.`;
 
 // Public keyless upstreams from config/profiles/public.yml, with the Lasso provider settings that
 // profile ships for each.
@@ -154,7 +159,6 @@ function parseArgs(argv) {
   if (injected) {
     for (const v of ["ROUTING_PROOF_OUTPUT", "ROUTING_PROOF_DIR"]) if (process.env[v]) usage(`injected runs never write daily history; unset ${v}`);
     if (o.rounds) usage("injected runs take their rounds from the spec's phases");
-    if (!o.mock && !o.planOnly && !process.env.LIVE_HOLD_FILE) usage("injected runs against real endpoints need LIVE_HOLD_FILE");
   }
   if (o.chain !== "ethereum") usage("only --chain ethereum is supported");
   o.upstreams ??= o.mock ? ["mock1", "mock2"] : DEFAULT_UPSTREAMS;
@@ -179,13 +183,17 @@ function parseArgs(argv) {
 }
 function usage(msg) { console.error(`${msg}\n\n${HELP}`); process.exit(2); }
 class Refusal extends Error { constructor(message, exitCode) { super(message); this.exitCode = exitCode; } }
-const holdFile = () => process.env.LIVE_HOLD_FILE && fs.existsSync(process.env.LIVE_HOLD_FILE) ? `hold file ${process.env.LIVE_HOLD_FILE} exists` : null;
+const holdFile = () => {
+  const found = (process.env.LIVE_HOLD_FILE ?? "").split(":").find((p) => p && fs.existsSync(p));
+  return found ? `hold file ${found} exists` : null;
+};
 function positive(v, name) { const n = Number(v); if (!Number.isInteger(n) || n < 1) usage(`${name} must be a positive integer`); return n; }
 function nonNegative(v, name) { const n = Number(v); if (!Number.isFinite(n) || n < 0) usage(`${name} must be a number >= 0`); return n; }
 
 // ---------- small helpers ----------
 const t0 = performance.now();
-const clock = () => Math.round((performance.now() - t0) * 10) / 10;
+// Unrounded, and shared with the proxy, so a dispatch and the answer it produced always compare in order.
+const clock = () => performance.now() - t0;
 const sleep = (ms) => new Promise((r) => setTimeout(r, Math.max(0, ms)));
 const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 const fileSha = (f) => sha256(fs.readFileSync(f));
@@ -413,7 +421,7 @@ async function main() {
   const o = parseArgs(process.argv.slice(2));
   const injected = o.mode === "injected";
   const scope = injected ? (o.mock ? "injected-mock" : "injected") : o.pilot ? "pilot" : o.mock ? "mock" : "daily";
-  if (!o.mock && !o.planOnly && holdFile()) throw new Refusal(`refusing to send real traffic: ${holdFile()}`, 3);
+  if (!o.planOnly && holdFile()) throw new Refusal(`refusing to send anything: ${holdFile()}`, 3);
   const APPS = injected && o.spec.headPoll ? [...BASE_APPS, HEAD_POLL] : BASE_APPS;
   const schedule = injected ? expandSchedule(o.spec, APPS, o.upstreams) : null;
   const startedAt = new Date();
@@ -447,7 +455,7 @@ async function main() {
   const injector = injected ? new FaultInjector({ spec: o.spec, schedule }) : null;
   const recorder = new Recorder({
     logFile: path.join(runDir, "calls.ndjson"), throttleFile: path.join(runDir, "throttles.ndjson"), maxDispatches: o.maxDispatches, clock,
-    faults: injector, guard: o.mock ? () => null : holdFile,
+    faults: injector, guard: holdFile,
   });
   const proxied = {};
   for (const tag of [...o.candidates, "eligibility", "reference"]) {
@@ -614,10 +622,11 @@ async function main() {
       }
     };
     let stopReason = null;
+    // A hold file overrides any other reason, since it may be what made a read fail.
     const checkStop = () => {
+      if (recorder.haltReason) stopReason = `halted: ${recorder.haltReason}`;
       if (stopReason) return true;
       if (recorder.total >= o.maxDispatches) stopReason = `dispatch budget of ${o.maxDispatches} spent`;
-      if (recorder.haltReason) stopReason = `halted: ${recorder.haltReason}`;
       for (const [u, n] of Object.entries(recorder.rateLimits)) if (n >= o.stopAfterRateLimits) stopReason = `upstream ${u} asked to slow down ${n} times`;
       for (const [u, s] of Object.entries(recorder.retryAfterS)) if (s > 60) stopReason = `upstream ${u} asked for a ${s} s pause`;
       return Boolean(stopReason);
@@ -667,20 +676,20 @@ async function main() {
     let roundsDone = 0, rateLimitsSeen = 0, backoffs = 0;
     if (runnable) {
       say("warm-up round (not scored)");
-      try { await runRound(0, 1); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; }
+      try { await runRound(0, 1); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; checkStop(); }
       measureStartMs = clock();
       for (let round = 1; round <= o.rounds && !checkStop(); round++) {
         let block, done;
-        try { ({ block, done } = await runRound(round, Infinity)); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; break; }
+        try { ({ block, done } = await runRound(round, Infinity)); } catch (e) { stopReason = `could not read upstream heads: ${sanitize(e.message)}`; checkStop(); break; }
         const refs = await references(done);
         for (const [key, ref] of Object.entries(refs)) fs.writeSync(refLog, JSON.stringify({ round, block, key, ...ref }) + "\n");
         for (const d of done) {
           const deadlineMs = APPS.find((a) => a.id === d.workload).deadlineMs;
           const outcomes = d.answers.map((a) => (injector && headOutcome(a, injector.realHeads, o.spec.headStaleBlocks)) ?? requestOutcome(a, refs[a.key]));
           const latencyMs = Math.round(d.doneMs - d.scheduledMs);
-          const outcome = actionOutcome(outcomes, latencyMs, deadlineMs);
-          const record = { round, block, workload: d.workload, action: d.action, seq: d.seq, candidate: d.candidate, scheduledMs: d.scheduledMs, latencyMs, outcome,
-            requests: d.answers.map((a, i) => ({ method: a.method, key: a.key, sentLagMs: Math.round(a.sentMs - d.scheduledMs), ms: Math.round(a.ms), bytes: a.bytes, sha: a.sha, error: a.error, outcome: outcomes[i], ...(a.head !== undefined ? { head: a.head } : {}) })) };
+          const outcome = actionOutcome(outcomes, d.doneMs - d.scheduledMs, deadlineMs);
+          const record = { round, block, workload: d.workload, action: d.action, seq: d.seq, candidate: d.candidate, scheduledMs: d.scheduledMs, latencyMs, outcome, doneAt: d.doneMs,
+            requests: d.answers.map((a, i) => ({ method: a.method, key: a.key, sentLagMs: Math.round(a.sentMs - d.scheduledMs), ms: Math.round(a.ms), bytes: a.bytes, sha: a.sha, error: a.error, outcome: outcomes[i], ...(a.head !== undefined ? { head: a.head } : {}), sentAt: a.sentMs, doneAt: a.sentMs + a.ms })) };
           actions.push(record);
           fs.writeSync(reqLog, JSON.stringify(record) + "\n");
           for (const a of d.answers) sends[d.candidate].push({ key: a.key, workload: d.workload });
@@ -727,6 +736,7 @@ async function main() {
     const callGaps = candidates.filter((c) => !crossCheck[c].ok).map((c) => `${c} call counts disagree (counter ${crossCheck[c].proxyCounter}, log ${crossCheck[c].logLines}, categorized ${crossCheck[c].categorized}, forwarded ${crossCheck[c].forwardedCounter} vs ${crossCheck[c].forwardedLines} logged)`);
     if (forwardedLogged !== forwardedTotal) callGaps.push(`forwarded calls disagree (counter ${forwardedTotal}, log ${forwardedLogged})`);
     const runGaps = [...gaps, ...callGaps];
+    if (recorder.haltReason) stopReason = `halted: ${recorder.haltReason}`;
     if (stopReason) runGaps.push(`run stopped early: ${stopReason}`);
     // An injected run's verdicts cover its first faulted phase; the other phases are in `phases`.
     const primary = injected ? schedule.phases.find((p) => p.faults > 0) : null;
@@ -769,7 +779,9 @@ async function main() {
       `Configs and scoring are frozen with sha256 before the first request. Read-only methods, at most ${caps.maxClientActionsPerSecond} client actions per second, at most ${o.maxDispatches} upstream dispatches, stop after ${o.stopAfterRateLimits} rate-limit answers from one upstream; a real 429 with Retry-After pauses every send to that upstream for the full pause.`,
       ...(injected ? [
         `Injected faults: the recording proxy holds, delays or answers locally according to a schedule keyed by round, action and upstream, frozen with sha256 before the first request and identical for every candidate. A held request is forwarded at most once, never when the candidate gave up; a lagged head read is a real earlier reply from the same upstream, and pinned reads are never lagged.`,
-        `Verdicts and workload totals cover the ${primary.name} phase (rounds ${primary.rounds[0]}-${primary.rounds.at(-1)}); phases lists every phase with first-burst splits and two-layer call cost, and exposure lists, per fault, how often each candidate avoided the faulted upstream, recovered after meeting the fault, failed, or answered wrongly. ${HEAD_REFERENCE}.`,
+        `Faults touch only requests that one app action owns. Health checks, probes and reads several actions share pass through untouched and are counted, so health checks to the faulted upstream still succeed during a fault; a provider-wide outage is a separate scenario. A batch whose reads do not all belong to one action is left wholly untouched and its reason recorded.`,
+        `Verdicts and workload totals cover the ${primary.name} phase (rounds ${primary.rounds[0]}-${primary.rounds.at(-1)}); phases lists every phase with its onset, recurring-burst and later actions apart and two-layer call cost; the other phases are too short for a verdict and are descriptive only. The fault phase starts on a warm system: its onset is the first fault onset (warm system), its later bursts are recurring bursts, and neither is a cold start.`,
+        `exposure judges each read one action owns, per fault and candidate. Exposed: a dispatch for it met the fault before the read completed; then useful is a recovery, late a late recovery, an error a failure, and a wrong answer a silent error. Avoided: before completing, it went only to a healthy upstream, after this candidate had already met the fault in the phase; wrong answers there are listed apart. Anything else, a read never sent, sent only in a mixed batch, or sent to the faulted upstream only after it completed, is unexercised and supports no claim. Lag is unexercised when the upstream has no earlier head to replay. ${HEAD_REFERENCE}.`,
         `calls counts candidate dispatches to the proxy, including those a fault absorbed; forwarded counts what reached the real upstreams.`,
       ] : []),
     ].join(" ");
@@ -817,7 +829,7 @@ async function main() {
         },
         faults: { spec: o.spec.id, faulted: o.faulted, seed: o.spec.seed, scheduleSha256: frozen["schedule.json"], scheduledCells: schedule.cells.length, appliedDispatches: kinds, skippedDispatches: skips, realThrottles: recorder.realThrottles },
         phases: phaseReport({ schedule, candidates, workloads: workloadIds, actions, dispatches, roundAt: injector.roundAt }),
-        exposure: exposureReport({ schedule, candidates, actions, dispatches }),
+        exposure: exposureReport({ schedule, candidates, actions, dispatches, planned: injector.planned, deadlines: Object.fromEntries(APPS.map((a) => [a.id, a.deadlineMs])) }),
       };
     })() : {};
 
@@ -842,6 +854,8 @@ async function main() {
     sanitizeTree(runDir);
     for (const w of workloads) say(`${w.id}: ${w.verdict}. ${w.reason}`);
     say(`summary ${sanitize(target ?? path.join(runDir, "summary.json"))}`);
+    if (recorder.haltReason) { console.error(`stopped early: ${recorder.haltReason}`); return 3; }
+    return 0;
   } catch (e) {
     await cleanup();
     throw e;
@@ -863,7 +877,7 @@ function sanitizeTree(dir) {
 }
 
 // viem's ranking loop never ends on its own, so the run exits explicitly.
-main().then(() => process.exit(0), (e) => {
+main().then((code) => process.exit(code ?? 0), (e) => {
   console.error(e instanceof Refusal ? e.message : `live run failed: ${sanitize(e.stack ?? e.message)}`);
   process.exit(e.exitCode ?? 1);
 });

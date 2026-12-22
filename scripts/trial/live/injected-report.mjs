@@ -1,6 +1,6 @@
 // Reports for an injected run, as pure functions over the recorded actions, the proxy's dispatch
-// log and the frozen schedule: outcomes by phase with first-burst splits, call cost at both layers
-// by phase, and what each candidate did about each scheduled fault.
+// log and the frozen schedule: outcomes by phase with onset and recurring-burst splits, call cost
+// at both layers by phase, and what each candidate did about each scheduled fault, read by read.
 import { tally, callBreakdown } from "./score.mjs";
 
 // Tail latency is descriptive only below this much evidence per candidate and condition.
@@ -21,12 +21,22 @@ export function outcomeRow(candidate, actions, scheduled) {
   };
 }
 
-const splitsOf = (phase, actionsPerRound) => {
+// The first actions of a phase's first round are its onset: in a fault phase, the first fault
+// onset on a warm system (candidates have run since warm-up). The first actions of its later rounds
+// are recurring bursts. Nothing here is a cold start.
+export function splitsOf(phase, actionsPerRound) {
   const k = Math.min(phase.firstBurstActions, actionsPerRound);
-  const all = { name: "all", has: () => true, seqs: actionsPerRound };
-  if (!k || k >= actionsPerRound) return [all];
-  return [all, { name: "first-burst", has: (s) => s < k, seqs: k }, { name: "after-first-burst", has: (s) => s >= k, seqs: actionsPerRound - k }];
-};
+  const all = { name: "all", label: `every action of the ${phase.name} phase`, has: () => true, scheduled: phase.rounds.length * actionsPerRound };
+  if (!k) return [all];
+  const first = phase.rounds[0];
+  const onset = phase.faults ? "first fault onset (warm system)" : `first ${phase.name} round, first ${k} actions (warm system)`;
+  return [
+    all,
+    { name: "onset", label: `${onset}: round ${first}, actions 0-${k - 1}`, has: (r, s) => r === first && s < k, scheduled: k },
+    { name: "recurring-bursts", label: `recurring bursts: actions 0-${k - 1} of the later ${phase.name} rounds`, has: (r, s) => r !== first && s < k, scheduled: (phase.rounds.length - 1) * k },
+    { name: "after-bursts", label: `actions ${k} and later of every ${phase.name} round`, has: (_, s) => s >= k, scheduled: phase.rounds.length * (actionsPerRound - k) },
+  ];
+}
 
 // Two-layer call cost for one candidate's dispatches: what it sent to the proxy, what reached the
 // real upstreams, why the rest did not, and how many no scheduled fault could be tied to.
@@ -60,8 +70,8 @@ export function phaseReport({ schedule, candidates, workloads, actions, dispatch
     const rounds = new Set(phase.rounds);
     const inPhase = actions.filter((a) => rounds.has(a.round));
     const splits = splitsOf(phase, schedule.actionsPerRound).map((split) => ({
-      name: split.name,
-      results: candidates.map((c) => outcomeRow(c, inPhase.filter((a) => a.candidate === c && split.has(a.seq)), phase.rounds.length * split.seqs)),
+      name: split.name, label: split.label,
+      results: candidates.map((c) => outcomeRow(c, inPhase.filter((a) => a.candidate === c && split.has(a.round, a.seq)), split.scheduled)),
     }));
     const calls = Object.fromEntries(candidates.map((c) => {
       const lines = dispatches.filter((d) => d.tag === c && rounds.has(roundOf(d, roundAt)));
@@ -75,16 +85,68 @@ export function phaseReport({ schedule, candidates, workloads, actions, dispatch
   });
 }
 
-// For each scheduled fault and candidate, every scheduled cell lands in exactly one bucket, and
-// only observed exposure supports a claim:
-//   exposed: the proxy saw a dispatch for that action meet the fault on the faulted upstream;
-//     a correct answer is a recovery, an error a failure, a wrong answer a silent error.
-//   avoided: no dispatch for that action reached the faulted upstream, after this candidate had
-//     already met this fault earlier in the phase; scored the same way.
-//   unexercised: neither, including a dispatch the fault could not apply to (a lag with no earlier
-//     head to replay). Its outcomes are listed but support no claim.
-export function exposureReport({ schedule, candidates, actions, dispatches }) {
+const quantiles = (xs) => {
+  if (!xs.length) return null;
+  const v = [...xs].sort((a, b) => a - b);
+  const at = (p) => v[Math.min(v.length - 1, Math.ceil(p * v.length) - 1)];
+  return { n: v.length, min: v[0], p50: at(0.5), p90: at(0.9), max: v.at(-1) };
+};
+
+// How stale the lag fault's replays really were: blocks behind the faulted upstream's own head and
+// behind the best head any upstream had shown, and the replayed reply's age.
+export function lagStats(dispatches, faultId) {
+  const replays = dispatches.filter((d) => d.fault?.id === faultId && d.fault.kind === "lag" && d.fault.applied);
+  const stats = (lines) => ({
+    replays: lines.length,
+    blocksBehindOwnHead: quantiles(lines.map((d) => d.fault.currentHead - d.fault.replayHead)),
+    blocksBehindBestHead: quantiles(lines.map((d) => d.fault.bestHead - d.fault.replayHead)),
+    replayAgeMs: quantiles(lines.map((d) => d.fault.replayAgeMs).filter((x) => typeof x === "number")),
+  });
+  const group = (by) => Object.fromEntries([...new Set(replays.map(by))].map((k) => [k, stats(replays.filter((d) => by(d) === k))]));
+  const unexercised = dispatches.filter((d) => d.fault?.id === faultId && d.fault.skip === "unexercised-no-history");
+  return { all: stats(replays), byUpstream: group((d) => d.up), byCandidate: group((d) => d.tag), unexercisedDispatches: unexercised.length };
+}
+
+// What each candidate did about one scheduled fault, judged read by read on the runner's unrounded
+// clock, which the proxy shares. Only reads that one action owns are judged; a read never sent, or
+// sent only inside a mixed batch, is unexercised.
+//   exposed: a dispatch for the read met the fault on the faulted upstream before the read
+//     completed. Correct within the deadline is a recovery, correct but late a late recovery, an
+//     error a failure, a wrong answer a silent error.
+//   avoided: before the read completed it went to a healthy upstream and never to the faulted one,
+//     after this candidate had already met this fault earlier in the phase.
+//   unexercised: anything else, including a dispatch after the read completed and a lag with no
+//     earlier head to replay. Its outcomes, wrong answers included, are listed but support no claim.
+function judge({ cells, id, candidate, actionAt, linesAt, readsAt, deadlines, firstHit, phaseOf }) {
+  const buckets = { exposed: zero(), avoided: zero(), unexercised: zero() };
+  for (const cell of cells) {
+    const action = actionAt.get(`${candidate}|${cell.round}|${cell.seq}`);
+    const met = firstHit.get(phaseOf.get(cell.round));
+    for (const read of readsAt.get(`${cell.round}|${cell.seq}`) ?? []) {
+      const rec = action?.requests.find((r) => r.key === read.key);
+      if (!rec) { buckets.unexercised.neverSent++; continue; }
+      const outcome = rec.outcome === "correct" ? (rec.doneAt - action.scheduledMs <= deadlines[cell.workload] ? "useful" : "late") : rec.outcome;
+      const before = (linesAt.get(`${candidate}|${cell.round}|${cell.seq}`) ?? []).filter((d) => d.t <= rec.doneAt && d.items.some((i) => i.key === read.key));
+      const toFaulted = before.filter((d) => d.up === cell.upstream);
+      const exposed = toFaulted.some((d) => d.fault?.id === id && d.fault.applied);
+      const rerouted = !toFaulted.length && before.length > 0;
+      const bucket = exposed ? "exposed" : rerouted && met !== undefined && met < action.scheduledMs ? "avoided" : "unexercised";
+      buckets[bucket][outcome]++;
+    }
+  }
+  const reads = (b) => Object.values(b).reduce((x, y) => x + y, 0);
+  return {
+    candidate, status: reads(buckets.exposed) ? "exercised" : "unexercised",
+    exposedReads: reads(buckets.exposed), avoidedReads: reads(buckets.avoided), unexercisedReads: reads(buckets.unexercised),
+    recovered: buckets.exposed.useful, recoveredLate: buckets.exposed.late, failed: buckets.exposed.error, silentError: buckets.exposed.wrong,
+    avoided: buckets.avoided.useful, avoidedLate: buckets.avoided.late, avoidedButWrong: buckets.avoided.wrong, avoidedButFailed: buckets.avoided.error,
+    buckets,
+  };
+}
+
+export function exposureReport({ schedule, candidates, actions, dispatches, planned, deadlines }) {
   const actionAt = new Map(actions.map((a) => [`${a.candidate}|${a.round}|${a.seq}`, a]));
+  const readsAt = new Map(planned.map((p) => [`${p.round}|${p.seq}`, p.reads.filter((r) => r.attributable)]));
   const linesAt = new Map();
   for (const d of dispatches) {
     if (!d.at) continue;
@@ -101,34 +163,31 @@ export function exposureReport({ schedule, candidates, actions, dispatches }) {
     }
   }
   const phaseOf = new Map(schedule.phases.flatMap((p) => p.rounds.map((r) => [r, p.name])));
-  return [...byFault.values()].map(({ id, kind, params, cells }) => ({
-    id, kind, params, scheduledCells: cells.length, windows: new Set(cells.map((c) => c.round)).size,
-    upstreams: [...new Set(cells.map((c) => c.upstream))],
-    results: candidates.map((c) => {
-      const hits = dispatches.filter((d) => d.tag === c && d.fault?.id === id && d.fault.applied);
-      const firstHit = new Map();
-      for (const d of hits) { const p = phaseOf.get(d.at.round); if (!firstHit.has(p) || d.t < firstHit.get(p)) firstHit.set(p, d.t); }
-      const buckets = { exposed: zero(), avoided: zero(), unexercised: zero() };
-      for (const cell of cells) {
-        const lines = (linesAt.get(`${c}|${cell.round}|${cell.seq}`) ?? []).filter((d) => d.up === cell.upstream);
-        const action = actionAt.get(`${c}|${cell.round}|${cell.seq}`);
-        const met = firstHit.get(phaseOf.get(cell.round));
-        const bucket = lines.some((d) => d.fault?.id === id && d.fault.applied) ? "exposed"
-          : !lines.length && action && met !== undefined && met < action.scheduledMs ? "avoided" : "unexercised";
-        buckets[bucket][action?.outcome ?? "neverSent"]++;
+  const phaseByName = new Map(schedule.phases.map((p) => [p.name, p]));
+  return [...byFault.values()].map(({ id, kind, params, cells }) => {
+    const phase = phaseByName.get(id.split(".")[0]);
+    const firstHits = new Map(candidates.map((c) => {
+      const first = new Map();
+      for (const d of dispatches) {
+        if (d.tag !== c || d.fault?.id !== id || !d.fault.applied) continue;
+        const p = phaseOf.get(d.at.round);
+        if (!first.has(p) || d.t < first.get(p)) first.set(p, d.t);
       }
-      const cellsIn = (b) => Object.values(b).reduce((x, y) => x + y, 0);
-      const exposedCells = cellsIn(buckets.exposed);
+      return [c, first];
+    }));
+    const segments = splitsOf(phase, schedule.actionsPerRound).map((split) => {
+      const mine = cells.filter((c) => split.has(c.round, c.seq));
       return {
-        candidate: c, status: exposedCells ? "exercised" : "unexercised",
-        exposedCells, avoidedCells: cellsIn(buckets.avoided), unexercisedCells: cellsIn(buckets.unexercised),
-        recovered: buckets.exposed.useful + buckets.exposed.late, recoveredOnTime: buckets.exposed.useful,
-        avoided: buckets.avoided.useful + buckets.avoided.late,
-        failed: buckets.exposed.error + buckets.avoided.error,
-        silentError: buckets.exposed.wrong + buckets.avoided.wrong,
-        dispatchesIntoFault: hits.length,
-        buckets,
+        name: split.name, label: split.label, scheduledCells: mine.length, windows: new Set(mine.map((c) => c.round)).size,
+        results: candidates.map((c) => judge({ cells: mine, id, candidate: c, actionAt, linesAt, readsAt, deadlines, firstHit: firstHits.get(c), phaseOf })),
       };
-    }),
-  }));
+    }).filter((s) => s.scheduledCells);
+    return {
+      id, kind, params, scheduledCells: cells.length, windows: new Set(cells.map((c) => c.round)).size,
+      upstreams: [...new Set(cells.map((c) => c.upstream))],
+      dispatchesIntoFault: Object.fromEntries(candidates.map((c) => [c, dispatches.filter((d) => d.tag === c && d.fault?.id === id && d.fault.applied).length])),
+      ...(kind === "lag" ? { lag: lagStats(dispatches, id) } : {}),
+      segments,
+    };
+  });
 }

@@ -3,14 +3,14 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { APPS, materialize, requestKey } from "./apps.mjs";
 import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256 } from "./faults.mjs";
 import { Recorder } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
-import { validateSummary } from "./score.mjs";
-import { exposureReport } from "./injected-report.mjs";
+import { actionOutcome, validateSummary } from "./score.mjs";
+import { exposureReport, splitsOf } from "./injected-report.mjs";
 
 const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
 const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-faults-"));
@@ -87,7 +87,9 @@ test("a dispatch meets a fault only through a request key one action owns", () =
   assert.deepEqual(ask("lasso", ["shared"]), { unattributed: "shared-key" });
   assert.deepEqual(ask("lasso", [null]), { unattributed: "no-workload-key" });
   assert.deepEqual(ask("lasso", ["k0", "k5"]), { unattributed: "several-actions" });
-  assert.equal(ask("lasso", ["k0", null]).log.kind, "stall");
+  // A batch is touched only when every read in it belongs to the same one action.
+  assert.deepEqual(ask("lasso", ["k0", null]), { unattributed: "mixed-batch" });
+  assert.deepEqual(ask("lasso", ["k0", "shared"]), { unattributed: "mixed-batch" });
   // A key an earlier round already owned belongs to neither round.
   injector.beginRound(3, [{ seq: 0, keys: ["k0"] }], 1);
   assert.deepEqual(ask("lasso", ["k0"]), { unattributed: "shared-key" });
@@ -185,12 +187,16 @@ test("a stalled dispatch never reaches the upstream, a delayed one reaches it on
   await assert.rejects(post(url, call(1), abort.signal));
   const delayed = await post(url, call(2)).then((r) => r.json());
   assert.ok(delayed.result);
+  const mixed = await post(url, [call(1), { jsonrpc: "2.0", id: 2, method: "eth_chainId" }]).then((r) => r.json());
+  assert.equal(mixed.length, 2);
   await rec.close();
   await mock.close();
-  const log = lines(path.join(dir, "calls.ndjson"));
-  assert.equal(rec.counts.erpc, 3);
-  assert.equal(rec.forwarded.erpc, 1);
-  assert.equal(rec.total, 1);
+  const all = lines(path.join(dir, "calls.ndjson"));
+  assert.deepEqual(all.filter((d) => d.unattributed).map((d) => [d.unattributed, d.fwd, d.fault]), [["mixed-batch", true, undefined]]);
+  const log = all.filter((d) => !d.unattributed);
+  assert.equal(rec.counts.erpc, 4);
+  assert.equal(rec.forwarded.erpc, 2);
+  assert.equal(rec.total, 2);
   assert.deepEqual(log.map((d) => `${d.fault.kind}:${d.fwd}`).sort(), ["delay:true", "stall:false", "stall:false"]);
   assert.equal(log.filter((d) => d.fault.kind === "stall" && d.error === "stalled, connection dropped").length, 1);
   assert.equal(log.filter((d) => d.fault.kind === "stall" && d.cancelled).length, 1);
@@ -302,28 +308,85 @@ test("the guard refuses every forward while it holds", async () => {
   await mock.close();
 });
 
-test("only observed exposure supports recovery, avoidance or a silent error", () => {
+test("only exposure before a read completes supports recovery, failure or a silent error", () => {
+  const rounds = [1, 2, 3, 4, 5, 6, 7, 8];
   const schedule = {
-    phases: [{ name: "fault", rounds: [1, 2, 3] }],
-    cells: [1, 2, 3].map((round) => ({ round, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] })),
+    actionsPerRound: 2,
+    phases: [{ name: "fault", rounds, firstBurstActions: 1, faults: 1 }],
+    cells: rounds.map((round) => ({ round, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] })),
   };
-  const act = (candidate, round, outcome) => ({ candidate, round, seq: 0, outcome, scheduledMs: round * 100 });
+  const planned = rounds.map((round) => ({ round, seq: 0, reads: [{ key: `r${round}`, attributable: true }, { key: "shared", attributable: false }] }));
+  const act = (candidate, round, ms, outcome) => ({ candidate, round, seq: 0, scheduledMs: round * 100, requests: [{ key: `r${round}`, sentAt: round * 100, doneAt: round * 100 + ms, outcome }] });
   const at = (round) => ({ round, seq: 0, via: "key" });
-  const hit = (tag, round) => ({ tag, up: "u1", t: round * 100 + 5, at: at(round), fault: { id: "fault.0", kind: "stall", applied: true } });
-  const actions = [act("a", 1, "error"), act("a", 2, "useful"), act("a", 3, "late"), act("b", 1, "useful"), act("b", 2, "useful"), act("b", 3, "wrong")];
-  const dispatches = [
-    hit("a", 1), { tag: "a", up: "u2", t: 205, at: at(2) }, hit("a", 3), { tag: "a", up: "u2", t: 305, at: at(3) },
-    { tag: "b", up: "u2", t: 105, at: at(1) }, { tag: "b", up: "u2", t: 205, at: at(2) }, { tag: "b", up: "u1", t: 305, at: at(3), fault: { id: "fault.0", kind: "stall", applied: false } },
+  const send = (tag, round, up, dt, fault) => ({ tag, up, t: round * 100 + dt, at: at(round), items: [{ key: `r${round}` }], ...(fault ? { fault: { id: "fault.0", kind: "stall", applied: true } } : {}) });
+  const actions = [
+    act("a", 1, 60, "correct"), // met the stall, then answered in time: a recovery
+    act("a", 2, 150, "correct"), // met the stall, answered after the deadline: a late recovery
+    act("a", 3, 40, "correct"), // went only to the healthy upstream after meeting the fault: avoided
+    act("a", 4, 40, "wrong"), // avoided, but wrong: visible, never a silent error
+    act("a", 5, 40, "correct"), // sent only inside a mixed batch: unexercised
+    // round 6: never sent
+    act("a", 7, 20, "error"), // the faulted dispatch came after the read completed: unexercised
+    act("a", 8, 40, "wrong"), // met the stall and answered wrong: a silent error
+    act("b", 3, 40, "correct"), // never met the fault: going elsewhere is no avoidance
   ];
-  const [r] = exposureReport({ schedule, candidates: ["a", "b"], actions, dispatches });
-  const [a, b] = r.results;
-  assert.deepEqual([a.status, a.exposedCells, a.avoidedCells, a.unexercisedCells], ["exercised", 2, 1, 0]);
-  assert.deepEqual([a.failed, a.recovered, a.recoveredOnTime, a.avoided], [1, 1, 0, 1]);
-  // b never met the fault: not contacting the faulted upstream is no avoidance, and its wrong
-  // answer is no silent error.
-  assert.deepEqual([b.status, b.exposedCells, b.avoidedCells, b.unexercisedCells, b.avoided, b.silentError], ["unexercised", 0, 0, 3, 0, 0]);
-  assert.equal(b.buckets.unexercised.wrong, 1);
-  assert.equal(r.windows, 3);
+  const dispatches = [
+    send("a", 1, "u1", 5, true), send("a", 1, "u2", 30),
+    send("a", 2, "u1", 5, true), send("a", 2, "u2", 120),
+    send("a", 3, "u2", 5), send("a", 4, "u2", 5),
+    { tag: "a", up: "u2", t: 505, unattributed: "mixed-batch", items: [{ key: "r5" }, { key: null }] },
+    send("a", 7, "u1", 50, true),
+    send("a", 8, "u1", 5, true), send("a", 8, "u2", 20),
+    send("b", 3, "u2", 5),
+  ];
+  const [r] = exposureReport({ schedule, candidates: ["a", "b"], actions, dispatches, planned, deadlines: { w: 100 } });
+  const [all, onset, recurring] = r.segments;
+  assert.deepEqual(r.segments.map((x) => x.name), ["all", "onset", "recurring-bursts"]);
+  assert.match(onset.label, /^first fault onset \(warm system\)/);
+  assert.match(recurring.label, /^recurring bursts/);
+  assert.ok(r.segments.every((x) => !/cold/i.test(x.label)));
+  const [a, b] = all.results;
+  assert.deepEqual([a.exposedReads, a.avoidedReads, a.unexercisedReads], [3, 2, 3]);
+  assert.deepEqual([a.recovered, a.recoveredLate, a.failed, a.silentError], [1, 1, 0, 1]);
+  assert.deepEqual([a.avoided, a.avoidedButWrong], [1, 1]);
+  assert.deepEqual([a.buckets.unexercised.neverSent, a.buckets.unexercised.useful, a.buckets.unexercised.error], [1, 1, 1]);
+  assert.deepEqual([b.status, b.avoidedReads, b.unexercisedReads, b.buckets.unexercised.neverSent], ["unexercised", 0, 8, 7]);
+  assert.deepEqual([onset.results[0].recovered, onset.results[0].exposedReads], [1, 1]);
+  assert.equal(recurring.results[0].exposedReads, 2);
+  assert.equal(r.windows, 8);
+});
+
+test("phases split their onset from recurring bursts and never call either a cold start", () => {
+  const names = (p) => splitsOf(p, 6).map((x) => `${x.name}:${x.scheduled}`);
+  assert.deepEqual(names({ name: "fault", rounds: [4, 5, 6], firstBurstActions: 3, faults: 1 }), ["all:18", "onset:3", "recurring-bursts:6", "after-bursts:9"]);
+  assert.deepEqual(names({ name: "control", rounds: [1], firstBurstActions: 0, faults: 0 }), ["all:6"]);
+  const labels = splitsOf({ name: "fault", rounds: [4, 5], firstBurstActions: 2, faults: 1 }, 6).map((x) => x.label);
+  assert.match(labels[1], /^first fault onset \(warm system\): round 4, actions 0-1$/);
+  assert.ok(labels.every((l) => !/cold/i.test(l)));
+});
+
+test("a fault answered within the same millisecond still counts as exposure, and deadlines match the action scorer", () => {
+  const schedule = {
+    actionsPerRound: 1,
+    phases: [{ name: "fault", rounds: [1], firstBurstActions: 0, faults: 1 }],
+    cells: [0, 1, 2].map((seq) => ({ round: 1, seq, workload: "head-poll", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "lag" }] })),
+  };
+  const planned = [0, 1, 2].map((seq) => ({ round: 1, seq, reads: [{ key: `h${seq}`, attributable: true }] }));
+  const deadline = 1000;
+  // Seq 0 is answered locally 0.15 ms after the client sent it, inside the millisecond the
+  // dispatch reached the proxy. Seq 1 finishes exactly on the deadline, seq 2 0.3 ms after it.
+  const reads = [
+    { seq: 0, scheduledMs: 3106, sentAt: 3106.98, doneAt: 3107.13, dispatchAt: 3107.03, outcome: "wrong" },
+    { seq: 1, scheduledMs: 4000, sentAt: 4000, doneAt: 5000, dispatchAt: 4000.4, outcome: "correct" },
+    { seq: 2, scheduledMs: 6000, sentAt: 6000, doneAt: 7000.3, dispatchAt: 6000.4, outcome: "correct" },
+  ];
+  const actions = reads.map((r) => ({ candidate: "direct-u1", round: 1, seq: r.seq, scheduledMs: r.scheduledMs, requests: [{ key: `h${r.seq}`, sentAt: r.sentAt, doneAt: r.doneAt, outcome: r.outcome }] }));
+  const dispatches = reads.map((r) => ({ tag: "direct-u1", up: "u1", t: r.dispatchAt, at: { round: 1, seq: r.seq, via: "key" }, items: [{ key: `h${r.seq}` }], fault: { id: "fault.0", kind: "lag", applied: true } }));
+  const [r] = exposureReport({ schedule, candidates: ["direct-u1"], actions, dispatches, planned, deadlines: { "head-poll": deadline } });
+  const res = r.segments[0].results[0];
+  assert.deepEqual([res.exposedReads, res.silentError, res.recovered, res.recoveredLate, res.unexercisedReads], [3, 1, 1, 1, 0]);
+  assert.equal(actionOutcome(["correct"], reads[1].doneAt - reads[1].scheduledMs, deadline), "useful");
+  assert.equal(actionOutcome(["correct"], reads[2].doneAt - reads[2].scheduledMs, deadline), "late");
 });
 
 const SUMMARY = () => ({
@@ -360,7 +423,7 @@ test("an injected summary needs a scenario with stable conditions, controls and 
   }
 });
 
-test("injected runs refuse daily history and need a hold file for real endpoints", () => {
+test("injected runs refuse daily history", () => {
   const spec = writeSpec(SPEC);
   const target = path.join(scratch(), "proof/summary.json");
   const base = ["--mode", "injected", "--faults", spec, "--faulted", "mock1", "--mock", "--out", path.join(scratch(), "run")];
@@ -371,20 +434,41 @@ test("injected runs refuse daily history and need a hold file for real endpoints
   const dir = run(base, { ROUTING_PROOF_DIR: scratch() });
   assert.equal(dir.status, 2);
   assert.match(dir.stderr, /unset ROUTING_PROOF_DIR/);
-  const real = run(["--mode", "injected", "--faults", writeSpec(SPEC), "--faulted", "publicnode", "--out", path.join(scratch(), "run")]);
-  assert.equal(real.status, 2);
-  assert.match(real.stderr, /need LIVE_HOLD_FILE/);
   assert.equal(run(["--mode", "injected", "--faults", spec, "--mock", "--out", scratch()]).status, 2);
 });
 
-test("nothing real is sent while the hold file exists", () => {
+test("nothing is sent while any LIVE_HOLD_FILE path exists, in either mode", () => {
   const hold = path.join(scratch(), "STAGE_RUNNING");
   fs.writeFileSync(hold, "");
+  const list = `${path.join(scratch(), "absent")}:${hold}`;
+  for (const args of [["--candidates", "direct-publicnode", "--upstreams", "publicnode"], ["--mode", "injected", "--faults", writeSpec(SPEC), "--faulted", "publicnode"]]) {
+    const out = path.join(scratch(), "run");
+    const r = run([...args, "--out", out], { LIVE_HOLD_FILE: list });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /refusing to send anything: hold file .*STAGE_RUNNING exists/);
+    assert.equal(fs.existsSync(out), false);
+  }
+});
+
+test("a hold file that appears mid-run stops every forward, writes an early-stop summary and exits 3", async () => {
+  const hold = path.join(scratch(), "STAGE_RUNNING");
   const out = path.join(scratch(), "run");
-  const r = run(["--candidates", "direct-publicnode", "--upstreams", "publicnode", "--out", out], { LIVE_HOLD_FILE: hold });
-  assert.equal(r.status, 3);
-  assert.match(r.stderr, /refusing to send real traffic: hold file .* exists/);
-  assert.equal(fs.existsSync(out), false);
+  const clean = { ...process.env };
+  for (const v of ["ROUTING_PROOF_OUTPUT", "ROUTING_PROOF_DIR"]) delete clean[v];
+  const child = spawn(process.execPath, [LIVE, "--mock", "--rounds", "40", "--gap-ms", "20", "--out", out], { env: { ...clean, LIVE_HOLD_FILE: `${path.join(scratch(), "absent")}:${hold}` } });
+  let stderr = "";
+  child.stderr.on("data", (b) => { stderr += b; });
+  child.stdout.on("data", (b) => { if (/round 2\//.test(String(b)) && !fs.existsSync(hold)) fs.writeFileSync(hold, ""); });
+  const code = await new Promise((resolve) => child.on("exit", resolve));
+  assert.equal(code, 3, stderr);
+  const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
+  assert.match(summary.stopReason, /halted: hold file .*STAGE_RUNNING exists/);
+  assert.ok(summary.rounds.completed < 40);
+  assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive"));
+  const calls = lines(path.join(out, "calls.ndjson")).sort((x, y) => x.t - y.t);
+  const firstHalt = calls.findIndex((d) => d.local === "halted");
+  assert.ok(firstHalt >= 0);
+  assert.ok(calls.slice(firstHalt).every((d) => !d.fwd));
 });
 
 test("the frozen plan is the same on every machine and run, and --expect-plan holds a run to it", () => {
@@ -418,23 +502,38 @@ test("an injected mock run completes with a valid scenario summary, fault eviden
   assert.equal(summary.scenario.id, "stall-first-burst.mock1-faulted");
   assert.deepEqual(summary.scenario.controls, ["direct-mock1", "direct-mock2"]);
   assert.deepEqual(summary.phases.map((p) => p.name), ["control", "fault", "recovery"]);
-  assert.deepEqual(summary.phases[1].splits.map((s) => s.name), ["all", "first-burst", "after-first-burst"]);
+  assert.deepEqual(summary.phases[1].splits.map((s) => s.name), ["all", "onset", "recurring-bursts", "after-bursts"]);
+  assert.match(summary.methodology, /health checks to the faulted upstream still succeed/);
   assert.ok(summary.workloads.some((w) => w.id === "head-poll"));
+  const result = (fault, c) => fault.segments[0].results.find((x) => x.candidate === c);
   const stall = summary.exposure.find((e) => e.kind === "stall");
-  const direct1 = stall.results.find((x) => x.candidate === "direct-mock1");
-  const direct2 = stall.results.find((x) => x.candidate === "direct-mock2");
-  assert.equal(direct1.exposedCells, stall.scheduledCells);
-  assert.equal(direct1.recovered, 0);
-  assert.equal(direct1.failed, stall.scheduledCells);
+  const direct1 = result(stall, "direct-mock1");
+  const direct2 = result(stall, "direct-mock2");
+  assert.ok(direct1.exposedReads > 0);
+  assert.equal(direct1.exposedReads, direct1.failed);
+  assert.equal(direct1.recovered + direct1.recoveredLate + direct1.avoidedReads, 0);
   // The other direct client never meets the fault, so it neither avoids nor recovers from it.
-  assert.deepEqual([direct2.status, direct2.unexercisedCells, direct2.avoided], ["unexercised", stall.scheduledCells, 0]);
-  // A lagged head-poll is a genuine earlier head, so every exposure is a stale answer; a cell with
+  assert.deepEqual([direct2.status, direct2.exposedReads, direct2.avoidedReads], ["unexercised", 0, 0]);
+  assert.deepEqual(stall.segments.map((x) => x.name), ["all", "onset", "recurring-bursts"]);
+  // A lagged head-poll is a genuine earlier head, so every exposure is a stale answer; a read with
   // no earlier head to replay stays unexercised.
   const lag = summary.exposure.find((e) => e.kind === "lag");
-  const lag1 = lag.results.find((x) => x.candidate === "direct-mock1");
-  assert.equal(lag1.exposedCells + lag1.unexercisedCells, lag.scheduledCells);
-  assert.deepEqual([lag1.silentError, lag1.recovered], [lag1.exposedCells, 0]);
-  assert.equal(lag.results.find((x) => x.candidate === "direct-mock2").status, "unexercised");
+  const lag1 = result(lag, "direct-mock1");
+  assert.ok(lag1.exposedReads > 0);
+  assert.deepEqual([lag1.silentError, lag1.recovered], [lag1.exposedReads, 0]);
+  assert.equal(result(lag, "direct-mock2").status, "unexercised");
+  assert.ok(lag.lag.all.replays > 0);
+  assert.ok(lag.lag.byUpstream.mock1.blocksBehindOwnHead.min >= 2);
+  assert.ok(lag.lag.byCandidate["direct-mock1"].replays > 0);
+  // A direct client never retries, so every attributable read a fault met is an exposed read.
+  const calls0 = lines(path.join(out, "calls.ndjson"));
+  const cells = JSON.parse(fs.readFileSync(path.join(out, "frozen/schedule.json"), "utf8")).cells;
+  for (const fault of summary.exposure) {
+    const judged = new Set(cells.filter((c) => c.faults.some((f) => f.id === fault.id) && (fault.kind !== "lag" || c.workload === "head-poll")).map((c) => `${c.round}|${c.seq}`));
+    const hit = new Set(calls0.filter((d) => d.tag === "direct-mock1" && d.fault?.id === fault.id && d.fault.applied && judged.has(`${d.at.round}|${d.at.seq}`))
+      .flatMap((d) => d.items.map((i) => `${d.at.round}|${d.at.seq}|${i.key}`)));
+    assert.equal(result(fault, "direct-mock1").exposedReads, hit.size, fault.id);
+  }
   const provenance = JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8"));
   assert.ok(Object.values(provenance.crossCheck).every((c) => c.ok), JSON.stringify(provenance.crossCheck));
   assert.equal(provenance.forwarded.total, provenance.forwarded.logged);
