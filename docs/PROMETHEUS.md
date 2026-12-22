@@ -65,7 +65,7 @@ or subscription keys.
 | `lasso_provider_info` | Configured route to physical-instance mapping | profile, chain, provider, instance_id |
 | `lasso_provider_transport_configured` | Whether HTTP/WS is configured | profile, chain, provider, transport |
 | `lasso_provider_head_observed` | Routing can assess head lag on at least one transport (1/0) | profile, chain, provider |
-| `lasso_provider_head_lag_blocks` | Blocks behind, as routing assesses the route against its routing plan | profile, chain, provider, transport |
+| `lasso_provider_head_lag_blocks` | Blocks behind the latest head round's mark, the lag routing defers moving-head reads by | profile, chain, provider, transport |
 | `lasso_websocket_connections_total` | Physical connection/disconnection events; no active subscription count | chain, instance_id, event; route filters use provider_info |
 | `lasso_subscription_events_total` / `lasso_subscription_recovery_duration_seconds` | Failover, reorg repair, drops and slow-consumer termination | available profile/chain/provider, kind/reason |
 | `lasso_stream_budget_bytes` / `_messages` / `_owners` | Continuity reservations and queued deliveries | kind where applicable |
@@ -117,16 +117,21 @@ series carry provider and method but are biased under load;
 drop counters measure observer admission losses, not upstream sampling or
 dispatcher drops.
 
-Head lag is routing's own per-transport assessment: each route is compared against
-its routing plan's head scope with that transport's compiled freshness, the same
-evidence selection uses. HTTP observations count only with a fresh poll reference
-for the scope. A transport routing cannot assess has no sample, so compare
+Head lag is the lag routing judges moving-head reads by. Each head round asks every
+upstream on a chain for its head at once. Its mark is the highest height, leaving out
+an outlier above the lower median when three or more upstreams answer, and an
+upstream's lag is the mark less its own height, less the whole blocks the chain's
+`block_time_ms` fits between their answers. Both of an upstream's transports report
+the lag its upstream last measured, while that transport's own head observation is
+fresh and the measurement is no older than the observation's freshness window. A
+round needs answers from at least two of a profile's observing upstreams, so a
+profile with one upstream, or with background observations off, has no head lag.
+A transport with no sample has no fresh measurement, so compare
 `lasso_provider_head_observed` with configured routes to see lag coverage.
 
 A fresh head observation does not prove routing eligibility: identity, circuit,
 method capability, lag policy and request range must still permit dispatch.
-Scrapes read routing's valid cached head snapshots; cold or expired snapshots
-are omitted. Missing head lag means no fresh evidence, not zero lag. Disabled WS
+Missing head lag means no fresh evidence, not zero lag. Disabled WS
 transports have no circuit snapshot; consult `lasso_provider_transport_configured` before
 interpreting missing circuit-admission samples as a failure.
 
@@ -152,15 +157,29 @@ A still-open circuit is reduced redundancy even when client service is healthy.
 
 ### One upstream falls behind the head
 
-`lasso_provider_head_lag_blocks` reports how many blocks behind each provider is, per
-transport, as routing assesses it. `lasso_provider_head_observed` is 0 while routing
-has no head evidence for a provider. A provider whose lag stays above its peers is
-falling behind. Routing prefers fresh alternatives, so client success can stay
-healthy and the lagging provider can receive little or no traffic while it lags.
-That is containment, not recovery: recovery is its lag returning to its peers'.
+`lasso_provider_head_lag_blocks` reports how many blocks behind the latest head
+round's mark each provider is, per transport. It compares the provider's own
+height with its peers', so a provider whose head freezes while it keeps answering
+shows a lag that grows by about one block per block time. Routing prefers fresh
+alternatives, so client success can stay healthy and the lagging provider can
+receive little or no traffic while it lags. That is containment, not recovery:
+recovery is its lag returning to 0. Alert on the lag with a `for:` duration:
 
 ```promql
-max by (profile, chain, provider) (lasso_provider_head_lag_blocks)
+max by (profile, chain, provider) (lasso_provider_head_lag_blocks) > 2
+```
+
+A round runs once per head poll interval, which defaults to twice the block time
+and at least 5 s. On a 2 s chain the lag passes 2 within two rounds of a freeze,
+so this rule with `for: 10s` fires about 20 s after it, or one round later when a
+round misses an answer and keeps the last lag. The lag returns to 0 at the first
+round after the provider catches up. A provider that stops answering
+keeps its last lag until that measurement is older than its observation's
+freshness window, then has no sample and `lasso_provider_head_observed` drops to
+0. On a profile with at least two observing upstreams, alert on that too:
+
+```promql
+lasso_provider_head_observed == 0
 ```
 
 ### Latency climbs under load

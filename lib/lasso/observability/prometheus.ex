@@ -6,7 +6,7 @@ defmodule Lasso.Observability.Prometheus do
   unfamiliar method is folded into `other`; exhausted slots are counted rather
   than allocating more series on the request path. Circuit and head gauges are
   read from current local state when scraped. Head lag is routing's own
-  per-transport assessment against each route's routing plan.
+  per-transport round lag: what its moving-head reads are judged by.
 
   Exact per-route request totals come from `Lasso.RPC.RequestAggregate`, which
   counts every request before detail sampling; the duration histogram and the
@@ -16,12 +16,11 @@ defmodule Lasso.Observability.Prometheus do
 
   use GenServer
 
-  alias Lasso.BlockSync.Observation
-  alias Lasso.BlockSync.Registry, as: BlockRegistry
   alias Lasso.Config.ConfigStore
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.Snapshot
   alias Lasso.Providers.Catalog
+  alias Lasso.RPC.Selection.HeadSuitability
 
   alias Lasso.Observability.{
     MetricsScope,
@@ -170,10 +169,13 @@ defmodule Lasso.Observability.Prometheus do
     route_scan = routes()
     chain_scan = chains()
     routes = Enum.take(route_scan, @max_routes)
+    head_lags = head_lags(routes)
 
     {circuit_lines, lag_lines} =
-      Enum.reduce(routes, {[], []}, fn route, {circuits, lags} ->
-        {route_circuits, route_lag} = route_samples(route)
+      Enum.reduce(routes, {[], []}, fn {profile, chain, _provider} = route, {circuits, lags} ->
+        {route_circuits, route_lag} =
+          route_samples(route, Map.fetch!(head_lags, {profile, chain}))
+
         {route_circuits ++ circuits, route_lag ++ lags}
       end)
 
@@ -191,7 +193,7 @@ defmodule Lasso.Observability.Prometheus do
        ] ++
        Enum.reverse(circuit_lines) ++
        [
-         "# HELP lasso_provider_head_lag_blocks Fresh provider blocks behind local consensus",
+         "# HELP lasso_provider_head_lag_blocks Blocks behind the latest head round's mark",
          "# TYPE lasso_provider_head_lag_blocks gauge"
        ] ++
        Enum.reverse(lag_lines) ++
@@ -352,7 +354,7 @@ defmodule Lasso.Observability.Prometheus do
     |> Enum.take(@max_routes + 1)
   end
 
-  defp route_samples({profile, chain, provider}) do
+  defp route_samples({profile, chain, provider}, head_lags) do
     instance_id = Catalog.lookup_instance_id(profile, chain, provider)
 
     circuits =
@@ -370,7 +372,7 @@ defmodule Lasso.Observability.Prometheus do
 
     lag =
       for transport <- [:http, :ws],
-          {:ok, blocks} <- [blocks_behind(profile, chain, instance_id, transport)] do
+          {:ok, blocks} <- [Map.fetch(head_lags, {instance_id, transport})] do
         sample("lasso_provider_head_lag_blocks", blocks,
           profile: profile,
           chain: chain,
@@ -383,32 +385,18 @@ defmodule Lasso.Observability.Prometheus do
     {circuits ++ evidence, lag}
   end
 
-  # Routing reports lag as the signed offset from the reference, so an upstream behind it is negative.
-  defp blocks_behind(profile, chain, instance_id, transport) when is_binary(instance_id) do
+  # The round lag routing judges each route's moving-head reads by, per profile and chain.
+  defp head_lags(routes) do
+    catalog = Catalog.snapshot()
     now_ms = System.system_time(:millisecond)
 
-    with %{} = catalog <- Catalog.snapshot(),
-         {:ok, plan} <- Catalog.get_routing_plan(catalog, profile, chain),
-         true <- instance_id in plan.head_scope.instance_ids,
-         %{} = route <- Enum.find(plan.providers, &(&1.instance_id == instance_id)),
-         {:ok, snapshot} <- BlockRegistry.get_cached_head_snapshot(plan.head_scope),
-         %{status: status, lag: lag} when status in [:eligible, :lagging] and is_integer(lag) <-
-           Observation.assess_transport(
-             chain,
-             instance_id,
-             transport,
-             snapshot,
-             0,
-             now_ms,
-             get_in(route, [:head_freshness_ms, transport])
-           ) do
-      {:ok, max(-lag, 0)}
-    else
-      _unassessable -> :unknown
+    for {profile, chain, _provider} <- Enum.uniq_by(routes, &Tuple.delete_at(&1, 2)), into: %{} do
+      case catalog && Catalog.get_routing_plan(catalog, profile, chain) do
+        {:ok, plan} -> {{profile, chain}, HeadSuitability.round_lags(plan, now_ms)}
+        _unrouted -> {{profile, chain}, %{}}
+      end
     end
   end
-
-  defp blocks_behind(_profile, _chain, _instance_id, _transport), do: :unknown
 
   defp circuit_state(id, transport) when is_binary(id) do
     case Snapshot.lookup(CircuitBreaker.owner({id, transport})) do

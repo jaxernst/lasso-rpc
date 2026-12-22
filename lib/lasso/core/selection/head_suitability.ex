@@ -177,6 +177,18 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     }
   end
 
+  @doc """
+  The round lag each route's moving-head reads are judged by, for routes whose own
+  observation and round lag are both fresh. Other routes are left out.
+  """
+  @spec round_lags(RoutingPlan.t(), integer()) :: %{route() => non_neg_integer()}
+  def round_lags(%RoutingPlan{} = plan, now_ms) do
+    for {route, %{fresh?: true, round_lag: %{lag: lag}}} <-
+          route_heads(plan, Registry.get_head_lags(plan.head_scope), now_ms),
+        into: %{},
+        do: {route, lag}
+  end
+
   # Freshness is the observation layer's verdict, which honours an
   # observation's own longer window such as a slow HTTP poll interval. A
   # route's round lag expires on the same window.
