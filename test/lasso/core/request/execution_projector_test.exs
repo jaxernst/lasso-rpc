@@ -101,6 +101,15 @@ defmodule Lasso.RPC.ExecutionProjectorTest do
     end
   end
 
+  test "a log filter mismatch fails over without a breaker effect" do
+    project = &ExecutionProjector.project(AttemptTerminal.InvalidResponse.new(&1, &2, 1))
+    mismatch = project.(identity(:replay_safe), :log_filter_mismatch)
+    malformed = project.(identity(:replay_safe), :invalid_json)
+
+    assert malformed.breaker_effect == :failure
+    assert mismatch == %{malformed | breaker_effect: :none}
+  end
+
   test "unsupported projector versions fail explicitly" do
     assert_raise ArgumentError, ~r/unsupported projector version/, fn ->
       ExecutionProjector.project(
