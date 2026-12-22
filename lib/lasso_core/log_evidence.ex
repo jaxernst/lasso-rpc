@@ -91,10 +91,14 @@ defmodule LassoCore.LogEvidence do
         ) :: [term()]
   def source_order(routes, answering, now_us) do
     timed = :lists.map(fn {id, last} -> {id, recent(last, now_us)} end, routes)
-    in_tier = fn tier -> :lists.filter(fn route -> tier(route, answering) == tier end, timed) end
-    order = in_tier.(:quick) ++ in_tier.(:unknown) ++ :lists.sort(&faster?/2, in_tier.(:rest))
-    :lists.map(fn {id, _ms} -> id end, order)
+    quick = in_tier(timed, answering, :quick)
+    unknown = in_tier(timed, answering, :unknown)
+    rest = :lists.sort(&faster?/2, in_tier(timed, answering, :rest))
+    :lists.map(fn {id, _ms} -> id end, quick ++ unknown ++ rest)
   end
+
+  defp in_tier(routes, answering, tier),
+    do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
 
   defp recent({ms, at_us}, now_us) when now_us - at_us <= @speed_ttl_us, do: ms
   defp recent(_last, _now_us), do: nil
