@@ -61,7 +61,10 @@ defmodule LassoCore.Engine do
   a pending attempt walks on in its own role; one refused for a reason that
   names no cursor action, such as `{:route, :instance_racing}`, waits for the
   pending attempt. The first accepted result or definitive error finishes and
-  cancels the other attempt as `:winner`.
+  cancels the other attempt as `:winner`, except a non-revert terminal error from
+  the later of two pending attempts: it waits for the earlier one, answers at the
+  deadline if that attempt never ends, and ranks as a definitive error while the
+  walk goes on if that attempt fails.
 
   `hedge_send: :spare` lets the first hedge dispatched add one send to
   `max_sends`, whether or not that hedge is sent. A hedge spends a send the
@@ -214,6 +217,16 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
+  # A non-revert terminal error from the later of two racing attempts waits while the earlier
+  # one could still answer, since the serial walk would reach that answer first. It is the
+  # answer at the deadline. If the earlier attempt fails too, the walk goes on as the serial
+  # walk would, with the held error ranked as definitive.
+  defp record(%{pending: [earlier]} = state, id, {:failure, _, category, :terminal, _}, _now_us)
+       when earlier < id and category != :execution_revert do
+    %{preferred_error: preferred} = state = hold_error(state, id, category)
+    {%{state | stop_dispatch: {:terminal, id}, preferred_error: held(preferred, id)}, []}
+  end
+
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
@@ -328,6 +341,9 @@ defmodule LassoCore.Engine do
         advance(%{state | binding: {:next, {:recover, routes}}}, now_us)
     end
   end
+
+  defp advance(%{pending: [], stop_dispatch: {:terminal, _}} = state, now_us),
+    do: advance(%{state | stop_dispatch: :none}, now_us)
 
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
@@ -468,6 +484,9 @@ defmodule LassoCore.Engine do
     rejected = category == :method_not_found and rejected != false
     %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
   end
+
+  defp held({rank, _, _} = preferred, _id) when rank >= 2, do: preferred
+  defp held(_preferred, id), do: {2, id, nil}
 
   # A profile rule can make a shared instance's error definitive for that profile
   # while the shared classification still allows fallback.

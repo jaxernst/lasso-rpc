@@ -569,9 +569,13 @@ walk would, so it may reach the other transport of an instance an attempt is sti
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
 ends. A dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
-failure waits for the pending attempt. The first accepted answer or definitive
-error finishes, so a hedge's revert settles the request even while the first attempt could
-still answer, and the other attempt is stopped: an attempt sent after the winner is cancelled
+failure waits for the pending attempt. The first accepted answer or revert finishes, so a
+hedge's revert settles the request even while the first attempt could still answer. Any other
+definitive error from the later of two racing attempts waits while the earlier one is in
+flight, since the serial walk would take the earlier attempt's answer first. It answers at the
+deadline if that attempt never ends, and if that attempt fails too, the walk goes on as the
+serial walk would, with the held error ranked as definitive (step 3 below). When a request
+finishes, the other attempt is stopped: an attempt sent after the winner is cancelled
 as `:superseded` and leaves no routing evidence, and an attempt sent before it was overtaken
 and closes as a deadline at that moment, the same evidence a cut-off attempt records. Cut
 before its own deadline, it gives the breaker nothing, since another route answered first, but
@@ -638,7 +642,8 @@ state read at a block number also raises it by one at its first hedge (see Hedge
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
 evidence}`. A failure that is not eligible for fallback, such as a non-retriable
-application or revert error, finishes the request at once with its own error. A
+application or revert error, finishes the request at once with its own error, except beside an
+earlier hedged attempt still in flight (see Hedged reads). A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
@@ -1491,14 +1496,15 @@ refuses it.
   pending and a hedge starts only beside one.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
   for a read at a block number, each answering, reporting the block missing, failing or hanging
-  before or after the hedge point, with its head known as reached, below the block or unknown,
-  and every such fleet again with each pair as the two transports of one instance. It runs each
-  fleet serially and hedged with the spare send, and the fleets that never steer serially and
-  hedged within the cap, and fails on any answer the hedged walk loses or serves later than the
-  serial walk, an error returned more than 560 ms after the serial walk's (the largest delay the
-  enumeration shows today, pinned against regression rather than promised), an error returned
-  with nothing in flight or past the deadline, a send past the cap, and a hedge sent to an
-  instance already in flight beside it.
+  before or after the hedge point, or returning a revert or another definitive error before it,
+  with its head known as reached, below the block or unknown, and every such fleet again with
+  each pair as the two transports of one instance. It runs each fleet serially and hedged with
+  the spare send, and the fleets that never steer serially and hedged within the cap, and fails
+  on any answer the hedged walk loses or serves later than the serial walk (a revert counts as
+  an answer), an error returned more than 580 ms after the serial walk's (the model's maximum,
+  pinned against regression rather than promised), an error returned with nothing in flight or
+  past the deadline, a send past the cap, and a hedge sent to an instance already in flight
+  beside it.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The
