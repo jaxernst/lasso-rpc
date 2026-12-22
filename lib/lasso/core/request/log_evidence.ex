@@ -156,23 +156,6 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp finding(verdict, basis, blocks), do: %{verdict: verdict, basis: basis, blocks: blocks}
 
-  @doc """
-  The recovery evidence for an empty answer that verified block evidence shows to be missing
-  logs at a block near the head: the highest such height and the evidence route, when that
-  route is another upstream instance than the answering one.
-  """
-  @spec gap(plan(), Channel.t()) ::
-          {:log_gap, non_neg_integer(), [LassoCore.Budget.endpoint_key()]} | nil
-  def gap(%{route: {instance_id, _transport} = route, selectors: selectors}, %Channel{} = channel)
-      when instance_id != channel.instance_id do
-    case for({:number, number} <- selectors, do: number) do
-      [] -> nil
-      numbers -> {:log_gap, Enum.max(numbers), [route]}
-    end
-  end
-
-  def gap(_plan, _channel), do: nil
-
   @doc "Stops delivery of evidence the request no longer waits for."
   @spec close(plan()) :: :ok
   def close(%{alias: alias}) when is_reference(alias) do

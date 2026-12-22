@@ -713,10 +713,11 @@ unverified. A contradiction (an omitted, altered, extra or reordered row) releas
 and fails over like a typed head-policy rejection, within the request's pins, deadline and
 send budget, and exhaustion answers `-32000 Upstream logs contradict block evidence`. Missing
 logs in a numbered block that the answer left empty convict only 64 or more blocks below the
-chain's consensus height. Nearer the head, an empty client answer starts the missing-block
-recovery on the evidence route, one extra send; its alternate is served only when it does not
-contradict the evidence and is not missing the same logs, and otherwise the original empty
-answer is served. A matched empty answer skips missing-block recovery. Neither the check nor a
+chain's consensus height. Nearer the head, the answer is held, unreleased, and the request's
+other candidates are tried within its pins, deadline and send budget. The first alternate that
+matches the evidence is served; one that does not is released and the walk goes on. When the
+walk ends any other way, the held answer is served unverified, never an error. A matched
+answer skips missing-block recovery. Neither the check nor a
 gap in evidence reports to the answering upstream's breaker. Each check emits
 `[:lasso, :rpc, :log_evidence]` with its verdict, reason, evidence basis, wait and evidence
 calls. The basis says whose headers the verdict rests on: `:same_source` when any block's
