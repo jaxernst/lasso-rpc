@@ -195,7 +195,11 @@ export class Recorder {
     this.limiters[slug] ??= new WindowLimiter(ceiling.perSecond, this.clock);
     this.sent[slug] ??= [];
     const server = http.createServer((req, res) => {
-      const handler = this.#handle(tag, slug, url, req, res);
+      // A handler that throws must not end the run; a dispatch it counted still gets its line at close.
+      const handler = this.#handle(tag, slug, url, req, res).catch((e) => {
+        console.error(`live trial proxy: a ${tag} request to ${slug} failed in the proxy: ${e.message}`);
+        if (!res.destroyed) res.destroy();
+      });
       this.handlers.add(handler);
       handler.finally(() => this.handlers.delete(handler));
     });
@@ -284,8 +288,15 @@ export class Recorder {
       entry.rateLimited = true;
       this.#throttled(tag, slug, r, text);
     }
+    if (!res.destroyed) {
+      try {
+        res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
+      } catch (e) {
+        entry.replyError = String(e.code ?? e.message).slice(0, 120);
+        res.destroy();
+      }
+    }
     this.#write(entry);
-    if (!res.destroyed) res.writeHead(r.status, { "content-type": r.headers.get("content-type") ?? "application/json" }).end(text);
   }
 
   // Pauses every sender to `slug` for as long as it asked, or with doubling backoff when it gave no

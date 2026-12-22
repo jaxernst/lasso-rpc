@@ -1,6 +1,7 @@
 import test from "node:test";
 import assert from "node:assert/strict";
 import fs from "node:fs";
+import net from "node:net";
 import os from "node:os";
 import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
@@ -404,6 +405,33 @@ test("closing the recorder with requests in flight upstream logs every one it co
     await mock.close();
   }
   assert.deepEqual(unhandled, [], "closing with requests in flight throws nothing");
+});
+
+test("a client that drops in the middle of its body does not end the run", async () => {
+  const unhandled = [];
+  const onUnhandled = (e) => unhandled.push(e);
+  process.on("unhandledRejection", onUnhandled);
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const dir = scratch();
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 100, clock: () => performance.now(), ceilings: { up: { perSecond: 100 } } });
+  try {
+    const url = new URL(await recorder.listen("viem", "up", mock.url));
+    await new Promise((resolve) => {
+      const socket = net.connect(Number(url.port), url.hostname, () => {
+        socket.write("POST / HTTP/1.1\r\nHost: x\r\nContent-Type: application/json\r\nContent-Length: 100\r\n\r\n{\"jsonrpc\"");
+        setTimeout(() => { socket.destroy(); resolve(); }, 50);
+      });
+    });
+    await new Promise((r) => setTimeout(r, 200));
+    const answer = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_chainId", params: [] }) }).then((r) => r.json());
+    assert.equal(answer.result, "0x1");
+    assert.equal(recorder.counts.viem, 1);
+  } finally {
+    await recorder.close();
+    process.off("unhandledRejection", onUnhandled);
+    await mock.close();
+  }
+  assert.deepEqual(unhandled, [], "a dropped client throws nothing");
 });
 
 test("a limiter delay on an action that was late, wrong or an error voids its workload, live and on rescore", () => {
