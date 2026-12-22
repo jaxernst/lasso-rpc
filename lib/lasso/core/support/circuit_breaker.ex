@@ -1058,7 +1058,7 @@ defmodule Lasso.Core.Support.CircuitBreaker do
 
     case :ets.lookup(Storage.lease_table(), breaker_id) do
       [{^breaker_id, %{generation: generation, epoch: epoch} = held}]
-      when {generation, epoch} != current ->
+      when {generation, epoch} == current ->
         :ets.select_replace(
           Storage.lease_table(),
           [{{breaker_id, held}, [], [{:const, {breaker_id, lease}}]}]
