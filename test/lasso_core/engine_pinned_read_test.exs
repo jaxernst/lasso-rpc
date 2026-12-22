@@ -44,6 +44,17 @@ defmodule LassoCore.EnginePinnedReadTest do
     terminal_slow: {:terminal, 400},
     method_missing_fast: {:method_missing, 20}
   ]
+  # A first attempt cut off at its share of the deadline, a slow revert, refusals before a send
+  # that last or clear, and a refusal that raises the cap.
+  @refusals [
+    fail_cutoff: {:fail, 600},
+    revert_slow: {:revert, 400},
+    breaker_open: {:refused, {:blocked, {:route, :walk_on}}},
+    quota_refused: {:refused, :quota},
+    cooling_down: {:refused, {:blocked_until, 300, {:route, :walk_on}}},
+    history_refused: {:excluded, 20}
+  ]
+  @every @behaviours ++ @refusals
   @heads [reached: @height, below: @height - 1, unknown: nil]
   @shown 12
 
@@ -55,6 +66,14 @@ defmodule LassoCore.EnginePinnedReadTest do
   test "hedging a read within its cap loses no answer and serves none later" do
     unsteered = Keyword.drop(@behaviours, [:missing_fast, :missing_slow])
     assert_hedging(@within_cap, candidates(unsteered, Keyword.take(@heads, [:reached])))
+  end
+
+  @tag timeout: 600_000
+  test "hedging through refusals, cut-offs and excluded sends loses no answer" do
+    assert_hedging(@spare, candidates(@every, @heads), 3)
+
+    unsteered = Keyword.drop(@every, [:missing_fast, :missing_slow])
+    assert_hedging(@within_cap, candidates(unsteered, Keyword.take(@heads, [:reached])), 3)
   end
 
   test "a hedged pinned read serves only a candidate that answered" do
@@ -152,6 +171,45 @@ defmodule LassoCore.EnginePinnedReadTest do
     end
   end
 
+  test "the first attempt's definitive error replaces a hedge's held one" do
+    fleet = [{:terminal_slow, :reached}, {:method_missing_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      assert {%{reply: {:held, 1, :as_is}}, 400} = finish(run(policy, fleet))
+    end
+  end
+
+  test "an unsteered walk returns the definitive error of the earliest candidate sent" do
+    fleet = [{:fail_slow, :reached}, {:terminal_slow, :reached}, {:terminal_fast, :reached}]
+
+    for policy <- [@spare, @within_cap] do
+      assert {%{reply: {:held, 2, :as_is}}, 600} = finish(run(policy, fleet))
+    end
+  end
+
+  test "a later hedge's definitive error leaves the held one in place" do
+    fleet = [
+      {:fail_slow, :reached},
+      {:terminal_fast, :reached},
+      {:hang, :reached},
+      {:terminal_fast, :reached}
+    ]
+
+    for policy <- [@spare, @within_cap] do
+      assert {%{reply: {:held, 2, :as_is}, ending: :deadline}, @deadline} =
+               finish(run(policy, fleet))
+    end
+  end
+
+  test "a hedge a cooling-down candidate refuses waits, and the retry is answered there" do
+    fleet = [{:fail_slow, :reached}, {:cooling_down, :reached}]
+
+    for {_policy, run} <- runs(fleet) ++ runs(fleet, @within_cap) do
+      assert {%{reply: {:attempt, _}}, 420} = finish(run)
+      assert [{1, 0}, {_, 1}] = run.sends
+    end
+  end
+
   test "a released hold lets the walk hedge again" do
     fleet = [
       {:fail_slow, :reached},
@@ -207,9 +265,9 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   # The serial walk never hedges, so one serial run serves a fleet and its shared-instance
   # variants. Only the first few violations of each kind are kept.
-  defp assert_hedging(policy, candidates) do
+  defp assert_hedging(policy, candidates, size \\ 4) do
     {total, found} =
-      Enum.reduce(fleets(candidates, 4), {0, %{}}, fn fleet, acc ->
+      Enum.reduce(fleets(candidates, size), {0, %{}}, fn fleet, acc ->
         serial = served(fleet, run(@serial, fleet))
 
         Enum.reduce([fleet | shared_instance(fleet)], acc, fn variant, {total, found} ->
@@ -231,7 +289,9 @@ defmodule LassoCore.EnginePinnedReadTest do
       {"errors later than serial past the pin", later?(serial, hedged, :error, @later_error_pin)},
       {"errors held idle or past the deadline", held?(hedged, ending)},
       {"definitive errors dropped", dropped?(hedged, ending)},
-      {"sends past the cap", ending.sends > @max_sends + spare},
+      {"definitive errors from another candidate than serial's",
+       unsteered?(fleet) and another?(serial, hedged)},
+      {"sends past the cap", ending.sends > @max_sends + spare + ending.excluded},
       {"hedges sent to an instance already in flight",
        Enum.any?(ending.hedges, fn {route, beside} ->
          Enum.any?(beside, &(instance(fleet, &1) == instance(fleet, route)))
@@ -252,8 +312,20 @@ defmodule LassoCore.EnginePinnedReadTest do
   defp dropped?({:error, {:local, _}, _}, ending), do: ending.definitive?
   defp dropped?(_hedged, _ending), do: false
 
+  # Until a missing block steers the walk, its sends follow the serial walk's order, so the
+  # definitive error it returns is the one the serial walk reaches first.
+  defp unsteered?(fleet), do: not Enum.any?(fleet, &match?({:missing, _}, behaviour(&1)))
+
+  defp another?({:error, {:definitive, _} = error, _}, {:error, hedged, _}), do: hedged != error
+  defp another?(_serial, _hedged), do: false
+
   defp definitive?({_, {:event, {:result, _, {:failure, _, _, :terminal, _}}}}), do: true
   defp definitive?(_entry), do: false
+
+  defp excluded?({_, {:event, {:result, _, {:failure, _, _, _, %{budget_effect: :exclude}}}}}),
+    do: true
+
+  defp excluded?(_entry), do: false
 
   defp keep({label, example}, found) do
     Map.update(found, label, {1, [example]}, fn {count, shown} ->
@@ -262,8 +334,8 @@ defmodule LassoCore.EnginePinnedReadTest do
   end
 
   # Whether the walk finished at the deadline with nothing left in flight, how many attempts it
-  # sent, whether one of them was a hedge, whether one returned a definitive error, and the
-  # routes in flight as each hedge was sent.
+  # sent, whether one of them was a hedge, whether one returned a definitive error, how many
+  # refusals raised the cap, and the routes in flight as each hedge was sent.
   defp ending(run) do
     {before, _} = Enum.split_while(run.log, fn {_, entry} -> not match?({:finish, _}, entry) end)
 
@@ -277,6 +349,7 @@ defmodule LassoCore.EnginePinnedReadTest do
       sends: length(run.sends),
       hedged?: Enum.any?(before, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1)),
       definitive?: Enum.any?(before, &definitive?/1),
+      excluded: Enum.count(before, &excluded?/1),
       hedges: hedges(run.log)
     }
   end
@@ -329,17 +402,19 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   defp upstream({{behaviour, head}, route}) do
     {result, delay} =
-      case Keyword.fetch!(@behaviours, behaviour) do
+      case Keyword.fetch!(@every, behaviour) do
         {:answer, delay} -> {{:ok, route}, delay}
         {:missing, delay} -> {{:failure, route, :block_not_available, :fallback, %{}}, delay}
         {:fail, delay} -> {{:failure, route, :network_error, :fallback, %{}}, delay}
         {:revert, delay} -> {{:failure, route, :execution_revert, :terminal, %{}}, delay}
         {:terminal, delay} -> {{:failure, route, :invalid_params, :terminal, %{}}, delay}
         {:method_missing, delay} -> {{:failure, route, :method_not_found, :terminal, %{}}, delay}
+        {:excluded, delay} -> {{:failure, route, :pruned, :fallback, excluded()}, delay}
+        {:refused, _} -> {{:ok, route}, 20}
         :hang -> {:hang, 0}
       end
 
-    %{
+    upstream = %{
       route: route,
       instance: route,
       gate: :open,
@@ -348,10 +423,18 @@ defmodule LassoCore.EnginePinnedReadTest do
       head: Keyword.fetch!(@heads, head),
       steer: {"eth_call", @height}
     }
+
+    case Keyword.fetch!(@every, behaviour) do
+      {:refused, :quota} -> Map.put(upstream, :refusal, {:budget, 1_000})
+      {:refused, gate} -> %{upstream | gate: gate}
+      _other -> upstream
+    end
   end
 
-  defp behaviour(fleet, route),
-    do: Keyword.fetch!(@behaviours, elem(Enum.at(fleet, route), 0))
+  defp excluded, do: %{budget_effect: :exclude}
+
+  defp behaviour(fleet, route), do: behaviour(Enum.at(fleet, route))
+  defp behaviour(candidate), do: Keyword.fetch!(@every, elem(candidate, 0))
 
   defp served(fleet, run) do
     case finish(run) do
@@ -362,8 +445,14 @@ defmodule LassoCore.EnginePinnedReadTest do
         route = route(run, id)
 
         case behaviour(fleet, route) do
-          {:revert, _} -> {:answer, route, at}
-          _other -> {:error, reply, at}
+          {:revert, _} ->
+            {:answer, route, at}
+
+          {kind, _} when kind in [:terminal, :method_missing] ->
+            {:error, {:definitive, route}, at}
+
+          _other ->
+            {:error, reply, at}
         end
 
       {%{reply: reply}, at} ->

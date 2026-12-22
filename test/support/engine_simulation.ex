@@ -128,15 +128,35 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, and leaves it next in the cursor.
+  # racing on, or one its breaker or quota refuses, and leaves it next in the cursor.
   defp dispatch(%{cursor: [upstream | _]} = sim, id, role, binding, deadline) do
-    if role == :hedge and racing?(sim, upstream) do
-      refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
-      enqueue(sim, sim.now, {:result, id, refusal})
-    else
-      take(sim, id, binding, deadline)
+    cond do
+      role == :hedge and racing?(sim, upstream) ->
+        refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
+
+      role == :hedge and sim.now < deadline and refused?(sim, upstream) ->
+        refusal = {:predispatch, binding, {:route, :hedge_refused}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
+
+      true ->
+        take(sim, id, binding, deadline)
     end
   end
+
+  defp refused?(sim, upstream) do
+    case gate(sim, upstream) do
+      {:blocked, {:route, :walk_on}} -> true
+      _gate -> match?({:budget, _}, Map.get(upstream, :refusal))
+    end
+  end
+
+  # A gate blocked until a time opens then.
+  defp gate(%{now: now}, %{gate: {:blocked_until, at, reason}}) when now < at,
+    do: {:blocked, reason}
+
+  defp gate(_sim, %{gate: {:blocked_until, _, _}}), do: :open
+  defp gate(_sim, upstream), do: upstream.gate
 
   defp racing?(sim, upstream),
     do: Enum.any?(sim.in_flight, fn {id, _} -> sim.instances[id] == instance(upstream) end)
@@ -202,6 +222,9 @@ defmodule Lasso.Test.EngineSimulation do
         check_gate(sim, id, binding, %{sim.current | params: :ok, gate: gate, refused?: false})
     end
   end
+
+  defp check_gate(sim, id, binding, %{gate: {:blocked_until, _, _}} = upstream),
+    do: check_gate(sim, id, binding, %{upstream | gate: gate(sim, upstream)})
 
   defp check_gate(sim, id, binding, %{gate: {:blocked, reason}}) do
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, reason, nil}})
