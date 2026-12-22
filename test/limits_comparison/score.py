@@ -470,6 +470,15 @@ def stale_report(agg, write):
                  ", ".join(str(d) for d in declared)))
     else:
         write("C declared no W10k limit in these runs")
+    orders = next((e.get("orders", []) for e in agg["events"] if e.get("type") == "orders"), [])
+    # Every route serves age 950 and C excludes only W1k and E there, so C sends a 950 read to
+    # W10k only when W10k comes before D1, R, U_A and U_B.
+    reachable = [o["seed"] for o in orders if o["topology"] == "t_few"
+                 and all(o["order"].index("w10k") < o["order"].index(n)
+                         for n in ("d1", "r", "ua", "ub"))]
+    write("W10k is C's first route for age-950 reads, so C can meet the stale window, in seeds %s "
+          "of those whose orders were recorded (%s)"
+          % (reachable or "none", sorted(o["seed"] for o in orders if o["topology"] == "t_few")))
     total = {arm: new_metrics() for arm in SIDE_ARMS}
     for mode, by_arm in sorted(cells.items()):
         seeds = sorted({r["seed"] for r in stale_runs.values() if r["mode"] == mode})

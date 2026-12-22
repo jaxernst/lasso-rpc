@@ -1243,7 +1243,7 @@ defmodule Lasso.LimitsComparison.Harness do
     if failures != [], do: raise("harness self-test failed: #{inspect(failures)}")
     :ok = Watch.start(out)
     specs = specs(mode, side?, stale?, replicas)
-    seeds = specs |> Enum.map(& &1.seed) |> Enum.uniq()
+    seeds = Enum.uniq(Enum.to_list(1..5) ++ Enum.map(specs, & &1.seed))
     Out.write(out, :events, %{type: "orders", orders: Run.orders(seeds)})
 
     runs =
