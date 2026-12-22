@@ -94,11 +94,13 @@
       "rateCeilings": {
         "publicnode": {
           "perSecond": 20,
+          "setBy": "pins.json",
           "source": null,
           "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is a conservative default above the busiest second recorded in earlier runs, 16 requests with no 429."
         },
         "blockpi": {
           "perSecond": 10,
+          "setBy": "pins.json",
           "source": "https://blockpi.io/blog/important-update-request-rate-changes-for-blockpi-services-dc0bc993c73e",
           "reason": "BlockPI's published public-tier limit is 10 requests per second."
         }
@@ -198,41 +200,49 @@
       "rateCeilings": {
         "publicnode": {
           "perSecond": 20,
+          "setBy": "pins.json",
           "source": null,
           "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is the default live/pins.json sets from Ethereum runs, whose busiest second was 16 requests with no 429; this chain's endpoint has no recorded history, and the expected peak below stays well under it."
         },
         "bloxroute": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "tenderly": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "sentio": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "pocket": {
           "perSecond": 5,
+          "setBy": "public profile",
           "source": "config/profiles/public.yml base_pocket",
           "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
         },
         "drpc": {
           "perSecond": 5,
+          "setBy": "public profile",
           "source": "config/profiles/public.yml base_drpc",
           "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
         },
         "blockreq": {
           "perSecond": 5,
+          "setBy": "public profile",
           "source": "config/profiles/public.yml base_blockreq",
           "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
         },
         "thirdweb": {
           "perSecond": 2,
+          "setBy": "public profile",
           "source": "config/profiles/public.yml base_thirdweb",
           "reason": "The rate limit Lasso's public profile ships for this keyless endpoint."
         }
@@ -337,31 +347,37 @@
       "rateCeilings": {
         "publicnode": {
           "perSecond": 20,
+          "setBy": "pins.json",
           "source": null,
           "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is the default live/pins.json sets from Ethereum runs, whose busiest second was 16 requests with no 429; this chain's endpoint has no recorded history, and the expected peak below stays well under it."
         },
         "thirdweb": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "blast": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "tenderly": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "nodies": {
           "perSecond": 10,
+          "setBy": "fallback",
           "source": null,
-          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative default live/pins.json gives dRPC."
+          "reason": "No published keyless limit is recorded for this endpoint. 10 per second is the conservative fallback, the default live/pins.json gives dRPC."
         },
         "drpc": {
           "perSecond": 10,
+          "setBy": "pins.json",
           "source": "https://docs.drpc.org/howitworks/ratelimiting",
           "reason": "dRPC publishes its free-tier limit in compute units per minute per IP, not requests; 10 per second is a conservative default that is not converted from those units."
         }
@@ -490,10 +506,20 @@
     "test": "exact two-sided sign test over matched windows with a nonzero sign; actions and serial rounds are never treated as independent windows",
     "multiplicity": "Holm step-down over the chain's four rivals; significant when the adjusted p is strictly under alpha, compared before rounding",
     "alpha": 0.05,
-    "verdicts": "loss when any rival is significantly ahead; win when Lasso is significantly ahead of all four; tie when each rival is significantly behind or matched Lasso's useful outcome on every paired action; otherwise inconclusive. A zero net difference alone is inconclusive",
+    "verdicts": "loss when any rival is significantly ahead in the main test; win when Lasso is significantly ahead of all four in both the main and the worst-case test; tie when each rival is either significantly behind in both tests or matched Lasso's useful outcome on every paired verified action; otherwise inconclusive. A zero net difference alone is inconclusive",
     "gaps": "every planned action is counted; missing windows, partial windows (stopped early or short of planned rounds), planned-short windows and windows excluded for a configuration change or a failed proxy integrity check are listed apart",
-    "limiter": "the rate-limiter gap carries over from the per-window scorer: if, in any matched window, the limiter delayed a late, wrong or error action of any candidate in a workload, that chain and workload's series verdict is inconclusive, with the comparisons still reported and the windows listed",
+    "missingEvidence": {
+      "affected": "a window is affected for a Lasso-rival pair when the rate limiter delayed a late, wrong or error action of that rival in the workload; when it delayed one of Lasso's, or a provider's 429 stopped the window or held its requests, the window is affected for all four pairs (every workload, for a 429)",
+      "mainTest": "affected windows are left out for that pair and do not count toward the floor: the smallest n with rivals x 2^(1 - n) under alpha, eight with four rivals",
+      "worstCase": "the test is rerun with every affected window counted against Lasso; a win must hold in both tests, otherwise the verdict is inconclusive",
+      "loss": "a loss stands on the main test alone",
+      "tie": "a tie needs identical useful outcomes on every paired verified action, affected windows included",
+      "shown": "affected windows with their raw paired counts and reasons, and both test results for every rival",
+      "notRun": "a window that never ran, or that a host failure, a hold file or its slot closing cut short, is left out without the worst-case step and listed as missing or partial",
+      "singleWindow": "a single window keeps the per-window scorer's rule: a limiter-delayed late, wrong or error action makes that workload inconclusive"
+    },
     "sensitivity": "the same test over windows clustered by UTC day; a comparison whose day-clustered direction differs from the window-level one is flagged unstable",
     "losses": "every window in which a rival had more useful actions than Lasso is listed, whatever the verdict"
-  }
+  },
+  "rateCeilingRule": "each upstream's perSecond ceiling records setBy: pins.json, public profile (the lower of the two when both give one) or fallback (10 per second); a run records setBy \"plan\" with the plan's basis as planSetBy"
 }

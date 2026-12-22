@@ -5,7 +5,7 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { analyzeSeries, planCandidates } from "./field-analysis.mjs";
+import { analyzeSeries, planCandidates, providerThrottle, windowFloor } from "./field-analysis.mjs";
 import { validateSchedule, freezeSchedule, scheduleRunnable, UNFROZEN } from "./field.mjs";
 
 const HERE = path.dirname(fileURLToPath(import.meta.url));
@@ -34,7 +34,7 @@ function seriesPlan() {
 
 // Scored actions for one window. `useful(candidate, workload, round, action)` says whether an action
 // was useful; every other verified action is late.
-function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = "fixed", stopReason = null, limiterDelayed = {} }) {
+function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = "fixed", stopReason = null, heldRequests = {}, limiterDelayed = {} }) {
   const actions = [];
   const sizes = { "recent-logs": 2, "historical-item-recent": 1 };
   for (let round = 1; round <= rounds; round++) {
@@ -47,7 +47,7 @@ function windowRun(plan, w, { rounds, completed = rounds, useful, fingerprint = 
       }
     }
   }
-  return { actions, gaps: [], limiterDelayed, stopReason, completedRounds: completed, fingerprint, startedLateS: 0 };
+  return { actions, gaps: [], limiterDelayed, throttle: providerThrottle({ stopReason, heldRequests }), stopReason, completedRounds: completed, fingerprint, startedLateS: 0 };
 }
 
 test("the series schedule is validated before anything runs", () => {
@@ -116,7 +116,7 @@ test("a 28-window mock series: signs per window, Holm over rivals, gaps kept, lo
   const out = analyzeSeries({ plan, runs, notes });
 
   assert.deepEqual(out.gaps.missing.map((g) => [g.window, g.reason]), [[11, "no run recorded"], [12, "no run recorded"], [20, "stopped by host hold"]]);
-  assert.deepEqual(out.gaps.partial.map((g) => [g.window, g.completedRounds, g.plannedRounds]), [[5, 2, 4]]);
+  assert.deepEqual(out.gaps.partial.map((g) => [g.window, g.completedRounds, g.plannedRounds, g.counted, g.affects]), [[5, 2, 4, true, "every pair"]], "a window a provider's pause stopped is counted, affected for every pair");
   assert.deepEqual(out.gaps.plannedShort.map((g) => [g.window, g.plannedRounds, g.of]), [[7, 2, 4]]);
   assert.deepEqual(out.gaps.excluded.map((g) => g.window), [9]);
   assert.equal(out.windows.length, 28);
@@ -127,7 +127,9 @@ test("a 28-window mock series: signs per window, Holm over rivals, gaps kept, lo
   assert.equal(logs.verdict, "tie");
   assert.deepEqual(logs.winners, ["lasso", "viem", "direct-sentio"]);
   const erpcLogs = logs.comparisons.find((c) => c.rival === "erpc");
-  assert.deepEqual([erpcLogs.ahead, erpcLogs.behind, erpcLogs.direction], [24, 0, "lasso-ahead"]);
+  assert.deepEqual([erpcLogs.main.ahead, erpcLogs.main.behind, erpcLogs.main.direction], [23, 0, "lasso-ahead"]);
+  assert.deepEqual([erpcLogs.worstCase.ahead, erpcLogs.worstCase.behind, erpcLogs.worstCase.direction], [23, 1, "lasso-ahead"]);
+  assert.deepEqual(logs.affected.map((a) => [a.window, a.pairs]), [[5, "all"]]);
   assert.equal(logs.losses.length, 0);
   assert.deepEqual(logs.unstable, []);
 
@@ -141,9 +143,9 @@ test("a 28-window mock series: signs per window, Holm over rivals, gaps kept, lo
   assert.equal(item.verdict, "loss");
   assert.ok(item.winners.includes("direct-sentio"));
   const erpcItem = item.comparisons.find((c) => c.rival === "erpc");
-  assert.deepEqual([erpcItem.ahead, erpcItem.behind, erpcItem.direction], [12, 12, "none"]);
+  assert.deepEqual([erpcItem.main.ahead, erpcItem.main.behind, erpcItem.main.direction], [11, 12, "none"]);
   const erpcDays = item.dayClustered.comparisons.find((c) => c.rival === "erpc");
-  assert.equal(erpcDays.direction, "rival-ahead");
+  assert.equal(erpcDays.main.direction, "rival-ahead");
   assert.deepEqual(item.unstable, [{ rival: "erpc", windows: "none", days: "rival-ahead" }]);
   assert.equal(item.losses.filter((l) => l.rival === "direct-sentio").length, 24, "every window direct-sentio won is listed");
   assert.equal(item.losses.filter((l) => l.rival === "erpc").length, 12);
@@ -159,31 +161,94 @@ test("a zero net difference is inconclusive, not a tie", () => {
   }
   const logs = analyzeSeries({ plan, runs }).chains.base.workloads[0];
   const viem = logs.comparisons.find((c) => c.rival === "viem");
-  assert.deepEqual([viem.ahead, viem.behind, viem.zero, viem.identical], [0, 0, 28, false]);
+  assert.deepEqual([viem.main.ahead, viem.main.behind, viem.main.zero, viem.identical], [0, 0, 28, false]);
   assert.equal(logs.verdict, "loss", "the others, who never miss, are ahead of Lasso");
   const tied = new Map([...runs].map(([k, r]) => [k, { ...r, actions: r.actions.map((a) => ({ ...a, outcome: a.candidate === "viem" || a.candidate === "lasso" ? "useful" : a.outcome })) }]));
   const viemOnly = analyzeSeries({ plan, runs: tied }).chains.base.workloads[0].comparisons.find((c) => c.rival === "viem");
   assert.equal(viemOnly.identical, true);
 });
 
-test("a limiter-delayed late, wrong or error action in any matched window makes the workload inconclusive", () => {
+// A full series in which every rival misses one recent-logs action per window that Lasso answers
+// usefully, so Lasso is ahead of all four in every window. `extra(w)` adds options per window.
+function aheadSeries(extra = () => ({}), useful = (c, wl, round, action) => c === "lasso" || !(round === 1 && action === 0)) {
   const plan = seriesPlan();
   delete plan.schedule.windows[6].plannedShort;
-  const useful = (c, wl, round, action) => !((c === "erpc" || c === "direct-publicnode") && round === 1 && action === 0);
   const runs = new Map();
   for (const w of plan.schedule.windows) {
-    const limiterDelayed = w.id === 4 ? { "recent-logs": { erpc: { actions: 1, longestWaitMs: 180 } } } : {};
-    runs.set(`${w.id}|base`, windowRun(plan, w, { rounds: 4, useful, limiterDelayed }));
+    const opts = extra(w);
+    if (opts === null) continue;
+    runs.set(`${w.id}|base`, windowRun(plan, w, { rounds: 4, useful, ...opts }));
   }
-  const [logs, item] = analyzeSeries({ plan, runs }).chains.base.workloads;
+  return { plan, runs };
+}
+const delayedFor = (candidate) => ({ limiterDelayed: { "recent-logs": { [candidate]: { actions: 1, longestWaitMs: 180 } } } });
+const logsOf = (out) => out.chains.base.workloads.find((w) => w.id === "recent-logs");
+const rival = (wl, r) => wl.comparisons.find((c) => c.rival === r);
+
+test("the window floor is the smallest n with rivals x 2^(1 - n) under alpha", () => {
+  assert.equal(windowFloor(4), 8);
+  assert.equal(windowFloor(1), 6);
+});
+
+test("a win that survives the worst case stands, with the affected window shown", () => {
+  const { plan, runs } = aheadSeries((w) => (w.id === 4 ? delayedFor("erpc") : {}));
+  const logs = logsOf(analyzeSeries({ plan, runs }));
+  assert.equal(logs.verdict, "win", logs.reason);
+  const erpc = rival(logs, "erpc");
+  assert.deepEqual([erpc.main.units, erpc.main.ahead, erpc.worstCase.ahead, erpc.worstCase.behind], [27, 27, 27, 1]);
+  assert.equal(rival(logs, "viem").main.units, 28, "only the erpc pair is affected");
+  assert.deepEqual(logs.affected.map((a) => [a.window, a.pairs, a.counts.erpc.lassoOnly]), [[4, ["erpc"], 1]]);
+  assert.match(logs.affected[0].reasons[0], /rate limiter delayed 1 erpc action/);
+});
+
+test("a win that does not hold when affected windows count against Lasso is inconclusive", () => {
+  const { plan, runs } = aheadSeries((w) => (w.id <= 10 ? delayedFor("erpc") : {}));
+  const logs = logsOf(analyzeSeries({ plan, runs }));
+  const erpc = rival(logs, "erpc");
+  assert.deepEqual([erpc.main.units, erpc.main.direction], [18, "lasso-ahead"]);
+  assert.deepEqual([erpc.worstCase.ahead, erpc.worstCase.behind, erpc.worstCase.direction], [18, 10, "none"]);
   assert.equal(logs.verdict, "inconclusive");
-  assert.deepEqual(logs.winners, []);
-  assert.match(logs.reason, /rate limiter delayed actions that were not useful in windows 4$/);
-  assert.deepEqual(logs.limiterDelayed, [{ window: 4, candidates: { erpc: { actions: 1, longestWaitMs: 180 } } }]);
-  assert.equal(logs.dayClustered.verdict, "inconclusive");
-  assert.equal(logs.comparisons.find((c) => c.rival === "erpc").direction, "lasso-ahead", "the comparisons stay visible");
-  assert.equal(item.reason, null, "another workload in the same window is not affected");
-  assert.notEqual(item.verdict, "inconclusive");
+  assert.match(logs.reason, /ahead of erpc only while affected windows are left out/);
+});
+
+test("a loss stands on the main test even with an affected window", () => {
+  // Lasso misses one action a window; direct-sentio never misses. Lasso's own delayed action in
+  // window 3 affects every pair.
+  const useful = (c, wl, round, action) => !(c === "lasso" && round === 1 && action === 0);
+  const { plan, runs } = aheadSeries((w) => (w.id === 3 ? delayedFor("lasso") : {}), useful);
+  const logs = logsOf(analyzeSeries({ plan, runs }));
+  assert.equal(logs.verdict, "loss");
+  assert.ok(logs.winners.includes("direct-sentio"));
+  assert.equal(rival(logs, "direct-sentio").main.units, 27);
+  assert.deepEqual(logs.affected.map((a) => [a.window, a.pairs]), [[3, "all"]]);
+  assert.equal(logs.losses.filter((l) => l.rival === "direct-sentio").length, 28, "the affected window's loss is still listed");
+});
+
+test("a window a provider's 429 held is affected for every pair in every workload", () => {
+  const { plan, runs } = aheadSeries((w) => (w.id === 6 ? { heldRequests: { publicnode: 3 } } : {}));
+  const out = analyzeSeries({ plan, runs });
+  for (const wl of out.chains.base.workloads) {
+    assert.deepEqual(wl.affected.map((a) => [a.window, a.pairs]), [[6, "all"]], wl.id);
+    assert.match(wl.affected[0].reasons[0], /held after a 429 from publicnode \(3\)/);
+    for (const c of wl.comparisons) assert.deepEqual([c.main.units, c.worstCase.units, c.worstCase.behind], [27, 28, 1], `${wl.id} ${c.rival}`);
+  }
+  assert.equal(logsOf(out).verdict, "win");
+  assert.equal(out.windows.find((w) => w.id === 6).chains[0].status, "complete");
+  assert.deepEqual(out.gaps.partial, []);
+});
+
+test("a missing window and one a hold file cut short are listed, not worst-cased", () => {
+  const { plan, runs } = aheadSeries((w) => (w.id === 10 ? null : w.id === 11 ? { completed: 2, stopReason: "hold file <hold> appeared" } : {}));
+  const out = analyzeSeries({ plan, runs, notes: new Map([["10|base", "host asleep"]]) });
+  assert.deepEqual(out.gaps.missing.map((g) => [g.window, g.reason]), [[10, "host asleep"]]);
+  assert.deepEqual(out.gaps.partial.map((g) => [g.window, g.counted]), [[11, false]]);
+  const logs = logsOf(out);
+  assert.equal(logs.windowsMatched, 26);
+  assert.deepEqual(logs.affected, []);
+  const erpc = rival(logs, "erpc");
+  assert.deepEqual([erpc.main.units, erpc.worstCase.units, erpc.worstCase.behind], [26, 26, 0]);
+  assert.equal(logs.verdict, "win");
+  assert.equal(logs.counts.lasso.notRecorded, 4 * 2, "the missing window's planned actions are counted");
 });
 
 test("the analysis reads a series directory: a window outside its slot is refused, a run window scored, the rest missing", () => {

@@ -81,14 +81,21 @@ export function lassoChainSettings(chain) {
 // The window limit the proxy holds one upstream to when no plan names one, in live/pins.json's
 // form: requests in any sliding one-second window, each batch element counted. The lower of the
 // provider's entry in live/pins.json and the limit Lasso's public profile ships for the endpoint,
-// or a conservative default when neither gives one.
+// or a conservative fallback when neither gives one. `setBy` names which of the three it is.
 export const DEFAULT_PER_SECOND = 10;
 export function defaultCeiling(chain, slug) {
   const known = [];
   const pinned = JSON.parse(fs.readFileSync(path.join(HERE, "pins.json"), "utf8")).rateCeilings[slug];
-  if (pinned) known.push({ perSecond: pinned.perSecond, source: pinned.source, reason: pinned.reason });
+  if (pinned) known.push({ perSecond: pinned.perSecond, setBy: "pins.json", source: pinned.source, reason: pinned.reason });
   const { id, limits } = upstreamInfo(chain, slug);
-  if (limits.requestsPerSecond) known.push({ perSecond: limits.requestsPerSecond, source: `config/profiles/public.yml ${id}`, reason: "The rate limit Lasso's public profile ships for this keyless endpoint." });
-  if (!known.length) return { perSecond: DEFAULT_PER_SECOND, source: null, reason: `No published keyless limit is recorded for this endpoint. ${DEFAULT_PER_SECOND} per second is the conservative default live/pins.json gives dRPC.` };
+  if (limits.requestsPerSecond) known.push({ perSecond: limits.requestsPerSecond, setBy: "public profile", source: `config/profiles/public.yml ${id}`, reason: "The rate limit Lasso's public profile ships for this keyless endpoint." });
+  if (!known.length) return { perSecond: DEFAULT_PER_SECOND, setBy: "fallback", source: null, reason: `No published keyless limit is recorded for this endpoint. ${DEFAULT_PER_SECOND} per second is the conservative fallback, the default live/pins.json gives dRPC.` };
   return known.reduce((low, c) => (c.perSecond < low.perSecond ? c : low));
+}
+
+// The ceiling a run holds `slug` to: the plan's entry when it names one, marked as set by the plan
+// with the plan's own basis kept as planSetBy, else the default above.
+export function ceilingFor(chain, slug, planned) {
+  const entry = planned?.[slug];
+  return entry ? { ...entry, setBy: "plan", planSetBy: entry.setBy ?? null } : defaultCeiling(chain, slug);
 }

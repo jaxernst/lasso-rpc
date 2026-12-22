@@ -10,7 +10,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath, pathToFileURL } from "node:url";
-import { CHAINS, upstreamInfo, defaultCeiling } from "./chains.mjs";
+import { CHAINS, upstreamInfo, ceilingFor } from "./chains.mjs";
 import { Recorder, FIELD_METHODS, forwarded } from "./proxy.mjs";
 import { checkHeader, checkReceipts, provenAccount } from "./verify.mjs";
 import { HOLD_EXIT, heldBy, ProviderHolds } from "./guard.mjs";
@@ -143,7 +143,7 @@ async function cli(argv) {
   const out = arg("--out");
   fs.mkdirSync(out ? path.dirname(out) : cache, { recursive: true });
   const logDir = fs.mkdtempSync(out ? `${out}.` : path.join(cache, "eligibility-"));
-  const ceilings = Object.fromEntries(slugs.map((s) => [s, field.rateCeilings?.[s] ?? defaultCeiling(chain, s)]));
+  const ceilings = Object.fromEntries(slugs.map((s) => [s, ceilingFor(chain, s, field.rateCeilings)]));
   const recorder = new Recorder({
     logFile: path.join(logDir, "calls.ndjson"), throttleFile: path.join(logDir, "throttles.ndjson"), maxDispatches: 50 * slugs.length,
     clock: () => performance.now(), methods: FIELD_METHODS, holds: new ProviderHolds(path.join(cache, "holds.json")), heldBy, ceilings, chain,

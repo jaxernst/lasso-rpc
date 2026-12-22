@@ -12,7 +12,7 @@ import { keccak256 } from "./keccak.mjs";
 import { headerHash, checkHeader, checkParentChain, checkReceipts, orderedTrieRoot, bloomAdmits, provenAccount, canonical, logsMatching } from "./verify.mjs";
 import { mockChain } from "./mock-chain.mjs";
 import { referenceBuilder } from "./reference.mjs";
-import { lassoProvider, upstreamInfo, CHAINS } from "./chains.mjs";
+import { lassoProvider, upstreamInfo, CHAINS, defaultCeiling, ceilingFor } from "./chains.mjs";
 import { probeChain, selectUpstreams, isArchiveRefusal } from "./eligibility.mjs";
 import { validateSummary, validateScenario } from "./score.mjs";
 import { fieldWorkloads, scenario } from "./field.mjs";
@@ -186,6 +186,20 @@ test("split log checks report conflicts apart from the receipt-backed reference"
   assert.deepEqual(err.conflicts.map((c) => [c.slug, c.kind]), [["b", "error"]]);
 });
 
+test("a default ceiling is the lower of pins.json and the public profile, else 10, and names what set it", () => {
+  const set = (chain, slug) => { const c = defaultCeiling(chain, slug); return [c.perSecond, c.setBy]; };
+  assert.deepEqual(set("ethereum", "blockpi"), [10, "pins.json"]);
+  assert.deepEqual(set("base", "drpc"), [5, "public profile"], "the profile's 5 is lower than pins.json's 10");
+  assert.deepEqual(set("arbitrum", "nodies"), [10, "fallback"]);
+  for (const [chain, c] of Object.entries(PLAN.chains)) {
+    for (const [slug, entry] of Object.entries(c.rateCeilings)) {
+      const d = defaultCeiling(chain, slug);
+      assert.deepEqual([entry.perSecond, entry.setBy, entry.source], [d.perSecond, d.setBy, d.source], `the plan's ${chain} ${slug} ceiling is the default`);
+    }
+  }
+  assert.deepEqual([ceilingFor("base", "sentio", PLAN.chains.base.rateCeilings).setBy, ceilingFor("base", "sentio", PLAN.chains.base.rateCeilings).planSetBy], ["plan", "fallback"]);
+});
+
 test("a plan mock run with --plan-ceilings holds each upstream to the plan's window limit and reports its source", () => {
   const out = path.join(scratch(), "run");
   const r = run(["--mock", "--plan-ceilings", "--plan", testPlan(), "--chain", "base", "--workloads", "recent-logs", "--rounds", "1", "--gap-ms", "5", "--out", out]);
@@ -194,7 +208,7 @@ test("a plan mock run with --plan-ceilings holds each upstream to the plan's win
   const planned = PLAN.chains.base.rateCeilings;
   for (const u of [...PLAN.chains.base.upstreams.use, ...PLAN.chains.base.upstreams.witnesses]) {
     const got = summary.rateCeilings[u];
-    assert.deepEqual([got.perSecond, got.source], [planned[u].perSecond, planned[u].source], u);
+    assert.deepEqual([got.perSecond, got.source, got.setBy, got.planSetBy], [planned[u].perSecond, planned[u].source, "plan", planned[u].setBy], u);
     assert.ok(got.maxObservedPerSecond <= got.perSecond, JSON.stringify(got));
     assert.equal(summary.caps.rateCeilings[u].perSecond, planned[u].perSecond);
   }

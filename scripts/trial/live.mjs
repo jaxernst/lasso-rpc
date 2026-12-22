@@ -15,7 +15,7 @@ import { SCORING, validateSummary } from "./live/score.mjs";
 import { scoreRun } from "./live/evidence.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
 import { mockChain } from "./live/mock-chain.mjs";
-import { CHAINS, upstreamInfo, lassoProvider, lassoChainSettings, defaultCeiling } from "./live/chains.mjs";
+import { CHAINS, upstreamInfo, lassoProvider, lassoChainSettings, ceilingFor } from "./live/chains.mjs";
 import { probeChain } from "./live/eligibility.mjs";
 import { referenceBuilder, TIERS } from "./live/reference.mjs";
 import { fieldWorkloads, prepareRound, scenario as fieldScenario, fieldDetail, markFirstBurst, validateSchedule, scheduleRunnable, plannedRounds } from "./live/field.mjs";
@@ -96,9 +96,10 @@ Environment:
                           (default scripts/trial/results/.cache).
 
 Every request to an upstream, from candidates, eligibility, preparation and reference reads alike,
-counting each batch element, passes that upstream's window limiter: at most its ceiling (the
-plan's, else live/pins.json, else the public profile's limit, else 10) in any sliding one-second
-window. No request reaches an upstream inside a Retry-After it asked for.
+counting each batch element, passes that upstream's window limiter: at most its ceiling in any
+sliding one-second window. The ceiling is the plan's, else the lower of live/pins.json and the
+public profile's limit, else 10; the summary's rateCeilings names which set it (setBy). No request
+reaches an upstream inside a Retry-After it asked for.
 
 Exit status: 0 when the run completes, whatever the verdicts; 1 when execution fails or is refused
 (a candidate does not start or listens beyond loopback, the runner crashes, or the summary cannot be
@@ -170,10 +171,11 @@ function parseArgs(argv) {
     if (!o.mock) { try { upstreamInfo(o.chain, u); } catch { usage(`unknown upstream ${u} on ${o.chain}`); } }
   }
   o.ceilings = {};
+  const mockCeiling = { ...PINS.rateCeilings.mock, setBy: "pins.json" };
   for (const u of [...o.upstreams, ...o.witnesses]) {
-    if (o.mock && !o.planCeilings) o.ceilings[u] = PINS.rateCeilings.mock;
-    else if (planned) o.ceilings[u] = planned.rateCeilings?.[u] ?? (o.mock ? PINS.rateCeilings.mock : usage(`plan ${o.plan.id} names no rate ceiling for ${u} on ${o.chain}`));
-    else o.ceilings[u] = defaultCeiling(o.chain, u);
+    if (o.mock && !(o.planCeilings && planned.rateCeilings?.[u])) o.ceilings[u] = mockCeiling;
+    else if (planned && !planned.rateCeilings?.[u]) usage(`plan ${o.plan.id} names no rate ceiling for ${u} on ${o.chain}`);
+    else o.ceilings[u] = ceilingFor(o.chain, u, planned?.rateCeilings);
   }
   o.candidates ??= [...(o.mock ? [] : ["lasso", "erpc", "viem"]), ...o.upstreams.map((u) => `direct-${u}`)];
   for (const c of o.candidates) {
