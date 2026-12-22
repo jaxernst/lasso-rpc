@@ -151,6 +151,68 @@ defmodule Lasso.Integration.HedgedReadTest do
   # The serial walk reaches the open provider only after the first attempt ends, so the hedge
   # waits there rather than go past it, and the read is answered by the first provider, as the
   # serial read is.
+  test "a hedge waits at a provider whose circuit is open, with a 4 s method timeout", %{chain: chain} do
+    original = Application.get_env(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, %{"eth_getBalance" => 4_000})
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :method_timeouts, original),
+        else: Application.delete_env(:lasso, :method_timeouts)
+    end)
+
+    setup_providers([
+      %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 1_200)},
+      %{id: "open-circuit", priority: 20, behavior: answers_after("open-circuit", 0)},
+      %{id: "open-next", priority: 30, behavior: answers_after("open-next", 0)}
+    ])
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "open-circuit")
+    breaker = {instance, :http}
+    Lasso.Core.Support.CircuitBreaker.open(breaker)
+    assert Lasso.Core.Support.CircuitBreaker.get_state(breaker).state == :open
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+    IO.puts("HOLD DIAG open timeout=#{inspect(Lasso.Config.MethodPolicy.timeout_for("eth_getBalance"))} elapsed=#{elapsed_ms} attempts=#{inspect(response["lasso_meta"]["attempted_channels"], limit: :infinity)}")
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "open-slow"
+    assert elapsed_ms >= 1_200
+    assert calls("open-slow") == 1
+    assert calls("open-circuit") == 0
+    assert calls("open-next") == 0
+  end
+
+  test "a hedge waits at a provider whose dispatch capacity denies it, with a 4 s method timeout", %{chain: chain} do
+    original = Application.get_env(:lasso, :method_timeouts)
+    Application.put_env(:lasso, :method_timeouts, %{"eth_getBalance" => 4_000})
+
+    on_exit(fn ->
+      if original,
+        do: Application.put_env(:lasso, :method_timeouts, original),
+        else: Application.delete_env(:lasso, :method_timeouts)
+    end)
+
+    %{"limited" => denied} = deny_dispatch(%{"limited" => 1_000})
+
+    setup_providers([
+      %{id: "limited-slow", priority: 10, behavior: answers_after("limited-slow", 1_200)},
+      %{id: "limited", priority: 20, behavior: answers_after("limited", 0)},
+      %{id: "limited-next", priority: 30, behavior: answers_after("limited-next", 0)}
+    ])
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+    IO.puts("HOLD DIAG capacity timeout=#{inspect(Lasso.Config.MethodPolicy.timeout_for("eth_getBalance"))} elapsed=#{elapsed_ms} attempts=#{inspect(response["lasso_meta"]["attempted_channels"], limit: :infinity)}")
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "limited-slow"
+    assert elapsed_ms >= 1_200
+    assert :atomics.get(denied, 1) == 1
+    assert calls("limited-slow") == 1
+    assert calls("limited") == 0
+    assert calls("limited-next") == 0
+  end
+
   test "a hedge waits at a provider whose circuit is open", %{chain: chain} do
     setup_providers([
       %{id: "open-slow", priority: 10, behavior: answers_after("open-slow", 1_200)},
@@ -164,6 +226,7 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert Lasso.Core.Support.CircuitBreaker.get_state(breaker).state == :open
 
     {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+    IO.puts("HOLD DIAG open timeout=#{inspect(Lasso.Config.MethodPolicy.timeout_for("eth_getBalance"))} elapsed=#{elapsed_ms} attempts=#{inspect(response["lasso_meta"]["attempted_channels"], limit: :infinity)}")
 
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "open-slow"
@@ -185,6 +248,7 @@ defmodule Lasso.Integration.HedgedReadTest do
     ])
 
     {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+    IO.puts("HOLD DIAG capacity timeout=#{inspect(Lasso.Config.MethodPolicy.timeout_for("eth_getBalance"))} elapsed=#{elapsed_ms} attempts=#{inspect(response["lasso_meta"]["attempted_channels"], limit: :infinity)}")
 
     assert %{"result" => "0x1"} = response
     assert response["lasso_meta"]["selected_provider"]["id"] == "limited-slow"
