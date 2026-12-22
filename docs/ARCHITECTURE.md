@@ -554,10 +554,9 @@ attempt or recording an upstream failure; a request refusal (caller gone, deadli
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: an upstream history refusal on a read of prunable history
-(state, proofs, traces or logs selected by block hash, or whose lowest fixed block is below the
-qualified head), a quota answer to a registered transaction send, or a `-32601` answer to
-`eth_sendRawTransaction`. Logs are included because an old logs read behind three shallow
-upstreams used to fail at the send cap even when an archive upstream could answer. Block and
+(state, proofs, traces or logs selected by block hash or by a fixed block), a quota answer
+to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`. Logs
+are included because an old logs read behind three shallow upstreams used to fail at the send cap even when an archive upstream could answer. Block and
 receipt reads stay out until a case shows they need it. For `eth_getLogs`, only a recognized
 execution-client pruned-history error or an exact old-block-window refusal earns an extra send
 (`LassoCore.Classify.logs_history_refusal?/1`), because broad history wording also appears in
@@ -568,14 +567,26 @@ two of the cursor's channels. A state read's refusal that is also `:block_not_av
 the steered missing-block path, which rebuilds the remaining candidates without this exclusion.
 An HTTP timeout leaves the provider's WebSocket channel eligible if the read still has send
 budget. The exclusion is by provider id, while upstream identity is per
-instance, so every instance configured under that provider id is skipped. Without a qualified
-head, a height-based read keeps its ordinary send cap. A block-hash read still qualifies.
+instance, so every instance configured under that provider id is skipped.
 Learned historical depth moves shallow providers later in the walk. If every provider refuses,
 an old logs read can still send once per provider ID it reaches, until its deadline expires or
 the cursor's `@max_channel_candidates` limit of 10 channels runs out; only a catalog change that
 rebuilds the cursor mid-read takes it further, to the 16 sends `@max_candidate_admissions`
 allows. A read whose refusals are slow can run out its deadline before its candidates and answer
 a deadline error rather than the last refusal.
+
+How much the read must show depends on the refusal's wording. An exact refusal, one of the
+old-block window refusals in `LassoCore.Classify.history_refusal?/3` or a client text in
+`LassoCore.Classify.logs_history_refusal?/1`, qualifies on any fixed block, with or without a
+usable head reference. Broad wording, such as geth's `missing trie node` or anything else that
+makes `LassoCore.Classify.constraint_kind/1` answer `:archival`, still needs a block hash or a
+lowest fixed block below the qualified head: a syncing node can say those words about a recent
+block it has not reached, and the reference check tells the two apart. An exact refusal names
+the block as older than the provider's own window, so the block exists; if the claim is wrong,
+the read spends one extra send, never a wrong answer. The reference is missing just after start
+and while upstream heads disagree, which is when an old read behind full nodes most needs the
+extra sends. A moving tag, `safe` and `finalized` included, has no fixed block and keeps the
+ordinary send cap.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,

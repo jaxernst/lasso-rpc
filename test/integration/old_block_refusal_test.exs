@@ -55,6 +55,9 @@ defmodule Lasso.OldBlockRefusalTest do
         method == "eth_chainId" ->
           reply(conn, 200, request, %{result: "0x" <> Integer.to_string(opts[:chain], 16)})
 
+        method == "eth_blockNumber" ->
+          head(conn, request, opts[:head])
+
         method in ["eth_getLogs", "eth_getBalance"] ->
           age = if old?(request["params"]), do: :old, else: :recent
           send(opts[:observer], {:called, opts[:name], method, age})
@@ -68,6 +71,14 @@ defmodule Lasso.OldBlockRefusalTest do
           reply(conn, 200, request, %{result: "0x1312d00"})
       end
     end
+
+    defp head(conn, request, :slow) do
+      Process.sleep(10_000)
+      head(conn, request, 0x1312D00)
+    end
+
+    defp head(conn, request, height),
+      do: reply(conn, 200, request, %{result: "0x" <> Integer.to_string(height, 16)})
 
     defp old?([%{"fromBlock" => "0x7b"}]), do: true
     defp old?([_address, "0x7b"]), do: true
@@ -237,14 +248,88 @@ defmodule Lasso.OldBlockRefusalTest do
     assert length(response["lasso_meta"]["attempted_channels"]) == 5, inspect(response)
   end
 
-  defp add_upstream(chain, name, priority, refusal) do
+  # Without a usable head reference, only an exact refusal leaves the send cap.
+  @head_states [
+    {"before any head is known", :slow},
+    {"while upstream heads disagree", :disagreeing}
+  ]
+
+  for {state, head} <- @head_states,
+      shape <- [:keyless_window, :recent_only, :state_window],
+      {method, params} <- @old_reads do
+    test "#{method} #{state} passes three #{shape} refusals to reach the archive", %{
+      chain: chain
+    } do
+      {method, params, head} = {unquote(method), unquote(Macro.escape(params)), unquote(head)}
+      refusal = Map.fetch!(@refusals, unquote(shape))
+
+      refusers =
+        for priority <- 1..3 do
+          add_upstream(chain, "pruned-#{priority}", priority, refusal, head_at(head, priority))
+        end
+
+      archive = add_upstream(chain, "archive", 4, nil, head_at(head, 4))
+      await_head(chain, head)
+
+      response = rpc(chain, method, params)
+      assert Map.has_key?(response, "result"), inspect(response)
+      assert Enum.sort(drain_old_calls(method)) == Enum.sort(refusers ++ [archive])
+      assert length(response["lasso_meta"]["attempted_channels"]) == 4, inspect(response)
+    end
+  end
+
+  test "broad history wording before any head is known spends a send and stops at three", %{
+    chain: chain
+  } do
+    refusal = {200, %{code: -32_000, message: "missing trie node 0x1234 (path )"}}
+
+    refusers =
+      for priority <- 1..3 do
+        add_upstream(chain, "pruned-#{priority}", priority, refusal, :slow)
+      end
+
+    archive = add_upstream(chain, "archive", 4, nil, :slow)
+
+    response = rpc(chain, "eth_getBalance", [@address, @old])
+    assert %{"error" => _} = response, inspect(response)
+    assert Enum.sort(drain_old_calls("eth_getBalance")) == Enum.sort(refusers)
+    refute_receive {:called, ^archive, _method, _age}, 200
+    assert length(response["lasso_meta"]["attempted_channels"]) == 3, inspect(response)
+  end
+
+  defp head_at(:slow, _priority), do: :slow
+  defp head_at(:disagreeing, priority), do: 0x1312D00 + priority * 1_000
+
+  defp await_head(_chain, :slow), do: :ok
+
+  defp await_head(chain, :disagreeing) do
+    Lasso.Test.Eventually.assert_eventually(
+      fn ->
+        match?(
+          {:ok, %{qualification: :ambiguous, voter_count: 4}},
+          Lasso.Providers.HeadEvidence.snapshot("public", chain)
+        )
+      end,
+      timeout: 30_000
+    )
+  end
+
+  defp drain_old_calls(method) do
+    receive do
+      {:called, name, ^method, :old} -> [name | drain_old_calls(method)]
+    after
+      0 -> []
+    end
+  end
+
+  defp add_upstream(chain, name, priority, refusal, head \\ 0x1312D00) do
     id = "#{name}-#{chain}"
     ref = {__MODULE__, chain, name}
 
     {:ok, _} =
       Plug.Cowboy.http(
         Upstream,
-        [chain: chain, name: id, refusal: refusal, observer: self()],
+        [chain: chain, name: id, refusal: refusal, head: head, observer: self()],
         ref: ref,
         port: 0
       )

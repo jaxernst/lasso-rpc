@@ -200,9 +200,13 @@ history. A recognized pruned-history refusal (such as geth's `missing trie node`
 to a replay-safe state, proof, trace or log read selected by block hash, or whose
 lowest fixed block is below the qualified head, does not spend the read's dispatch
 budget, so the read can reach an archive behind several full nodes; the deadline,
-the cursor's 10-channel limit and the admission cap still bound it. Without a
-qualified head, a height-based read keeps its ordinary send cap; a block-hash read
-still qualifies. For `eth_getLogs`, only a recognized execution-client
+the cursor's 10-channel limit and the admission cap still bound it. An exact
+refusal, an old-block-window refusal or one of the client texts below, qualifies on
+any fixed block even without a qualified head, since a wrong one costs one send and
+never a wrong answer. Broad wording such as `missing trie node` keeps the reference
+check, because a syncing node can say it about a recent block; without a qualified
+head such a height-based read keeps its ordinary send cap. A moving tag, `safe` and
+`finalized` included, never qualifies. For `eth_getLogs`, only a recognized execution-client
 pruned-history error or an exact old-block-window refusal earns an extra send. The
 client errors are code `4444` with geth's or reth's
 `pruned history unavailable` text, or `-32000` with Erigon's
