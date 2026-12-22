@@ -200,7 +200,9 @@ history. A recognized pruned-history refusal (such as geth's `missing trie node`
 to a replay-safe state, proof, trace or log read whose lowest named block is below
 the accepted head does not spend the read's dispatch budget, so the read can reach an archive
 behind several full nodes; the deadline and the admission cap still bound it.
-Block and receipt reads keep spending the budget. Span
+The read then skips that provider's other transports, so it asks each provider at
+most once, and a read the deadline ends after only such refusals returns the last
+one. Block and receipt reads keep spending the budget. Span
 learning uses numeric block ranges and explicit block-span failures; result-volume
 limits and mixed or ambiguous wording do not establish a span boundary.
 

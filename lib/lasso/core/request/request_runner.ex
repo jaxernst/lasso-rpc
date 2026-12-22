@@ -138,7 +138,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(%{walk: walk} = state, {:next, {:fallback, {:steered, order, decision}}}) do
     walk = Shell.effect({:steer_missing, order, decision}, walk)
-    %{state | walk: %{walk | source: Shell.fallback_source(walk)}}
+    %{state | walk: %{walk | source: Shell.fallback_source(walk, false)}}
   end
 
   defp action(state, _binding), do: state
@@ -356,13 +356,15 @@ defmodule Lasso.RPC.RequestRunner do
 
       true ->
         {attempt, translation} = failure(walk, observed, report.details)
+        refused? = history_refusal?(walk.ctx, observed, report.details)
 
         {state, evidence} =
           if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
             {release(state), %{budget_effect: :release}}
           else
             state = record_failure(state, observed, attempt, translation)
-            failure_evidence(state, observed, report.details)
+            state = note_history(state, refused?, attempt.error, observed)
+            failure_evidence(state, observed, refused?)
           end
 
         ordered = Shell.effect(:order_rest, %{walk | ctx: state.walk.ctx})
@@ -373,7 +375,7 @@ defmodule Lasso.RPC.RequestRunner do
           state
           | attempts: Map.put(state.attempts, id, attempt),
             fallback: if(attempt.kind == :fallback, do: id),
-            walk: %{walk | source: Shell.fallback_source(ordered), passed_over: []}
+            walk: %{walk | source: Shell.fallback_source(ordered, refused?), passed_over: []}
         }
 
         state = alternate_failed(state, attempt)
@@ -446,17 +448,37 @@ defmodule Lasso.RPC.RequestRunner do
     {Map.merge(attempt, %{error: error, kind: kind}), evidence}
   end
 
-  defp failure_evidence(
-         %{walk: %{ctx: %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx}} = state,
+  defp history_refusal?(
+         %{request: %{budget: %{execution_safety: :replay_safe}}} = ctx,
          %{ending: Ending.response(kind: :application_error)},
          %{} = details
-       ) do
-    if Classify.constraint_kind(details) == :archival and Shell.prunable_history_read?(ctx),
-      do: excluded(state),
-      else: {state, %{}}
+       ),
+       do: Classify.constraint_kind(details) == :archival and Shell.prunable_history_read?(ctx)
+
+  defp history_refusal?(_ctx, _observed, _details), do: false
+
+  # Keeps the last history refusal while every failure is one, so a read the deadline ends
+  # answers with it. An attempt the request deadline cut off is not another failure.
+  defp note_history(%{walk: %{ctx: ctx} = walk} = state, refused?, error, observed) do
+    marker =
+      cond do
+        ctx.history_refusal == :mixed -> :mixed
+        refused? -> error
+        deadline_cut?(walk, observed) -> ctx.history_refusal
+        true -> :mixed
+      end
+
+    %{state | walk: %{walk | ctx: %{ctx | history_refusal: marker}}}
   end
 
-  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, _details) do
+  defp deadline_cut?(walk, %{ending: Ending.deadline()}),
+    do: Shell.caller_and_deadline(walk.ctx, walk.guard) == :deadline_exhausted
+
+  defp deadline_cut?(_walk, _observed), do: false
+
+  defp failure_evidence(state, _observed, true), do: excluded(state)
+
+  defp failure_evidence(%{walk: %{ctx: ctx}} = state, %{ending: ending}, false) do
     if SignedSend.refused?(ctx, ending), do: excluded(state), else: {state, %{}}
   end
 

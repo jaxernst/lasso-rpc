@@ -1732,8 +1732,14 @@ defmodule Lasso.RPC.RequestPipeline do
     end
   end
 
-  @doc "The candidates a failed attempt leaves, without its provider after a method rejection."
-  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, rest: rest}) do
+  @doc """
+  The candidates a failed attempt leaves, without its provider after a method rejection or a
+  history refusal, so an old read asks each provider once.
+  """
+  def fallback_source(%{attempt: %{channel: channel}, rest: rest}, true),
+    do: exclude_provider(rest, channel)
+
+  def fallback_source(%{attempt: %{outcome: outcome, channel: channel}, rest: rest}, false) do
     {reason, _latency_ms} = owner_error(outcome)
     maybe_exclude_provider_for_method_not_found(rest, channel, reason)
   end
@@ -2058,7 +2064,7 @@ defmodule Lasso.RPC.RequestPipeline do
 
       {:close, :deadline_exhausted} ->
         render_selected_error(
-          advised_error(ctx, {:bounded, :deadline_exhausted}, nil),
+          deadline_error(ctx, {:bounded, :deadline_exhausted}, nil),
           %{ctx | public_response_attempt: nil}
         )
     end
@@ -2067,11 +2073,15 @@ defmodule Lasso.RPC.RequestPipeline do
   defp render_selected_error(jerr, ctx) do
     jerr =
       if Request.deadline_advice?(RequestContext.terminal_reason(ctx), jerr.category),
-        do: advised_error(ctx, {:held, :given, :as_is}, jerr),
+        do: deadline_error(ctx, {:held, :given, :as_is}, jerr),
         else: jerr
 
     render_runner_error(jerr, ctx)
   end
+
+  # A read the deadline ends after history refusals alone answers with the last refusal.
+  defp deadline_error(%{history_refusal: %JError{} = refusal}, _advice, _held), do: refusal
+  defp deadline_error(ctx, advice, held), do: advised_error(ctx, advice, held)
 
   defp render_runner_error(jerr, ctx) do
     previous = ctx.last_attempt_error
@@ -2552,15 +2562,17 @@ defmodule Lasso.RPC.RequestPipeline do
           candidates()
   defp maybe_exclude_provider_for_method_not_found(rest_channels, channel, %JError{
          category: :method_not_found
-       }) do
-    case rest_channels do
-      %CandidateCursor{} = cursor -> CandidateCursor.exclude_provider(cursor, channel.provider_id)
-      channels -> Enum.reject(channels, &(&1.provider_id == channel.provider_id))
-    end
-  end
+       }),
+       do: exclude_provider(rest_channels, channel)
 
   defp maybe_exclude_provider_for_method_not_found(rest_channels, _channel, _reason),
     do: rest_channels
+
+  defp exclude_provider(%CandidateCursor{} = cursor, channel),
+    do: CandidateCursor.exclude_provider(cursor, channel.provider_id)
+
+  defp exclude_provider(channels, channel),
+    do: Enum.reject(channels, &(&1.provider_id == channel.provider_id))
 
   defp deduplicate_attempted_instances(channels, ctx) do
     Enum.reject(channels, fn channel ->

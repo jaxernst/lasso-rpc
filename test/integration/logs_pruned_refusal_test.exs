@@ -39,6 +39,11 @@ defmodule Lasso.LogsPrunedRefusalTest do
       reply(conn, 200, request, %{result: []})
     end
 
+    defp answer(conn, request, {:slow, ms, {status, error}}) do
+      Process.sleep(ms)
+      reply(conn, status, request, %{error: error})
+    end
+
     defp answer(conn, request, {status, error}), do: reply(conn, status, request, %{error: error})
 
     defp reply(conn, status, request, payload) do
@@ -48,6 +53,34 @@ defmodule Lasso.LogsPrunedRefusalTest do
         Jason.encode!(Map.merge(payload, %{jsonrpc: "2.0", id: request["id"]}))
       )
     end
+  end
+
+  defmodule WSUpstream do
+    def init(req, state), do: {:cowboy_websocket, req, state}
+    def websocket_init(state), do: {:ok, state}
+
+    def websocket_handle({:text, raw}, state) do
+      request = Jason.decode!(raw)
+      payload = Map.merge(answer(request, state), %{jsonrpc: "2.0", id: request["id"]})
+      {:reply, {:text, Jason.encode!(payload)}, state}
+    end
+
+    def websocket_handle(_frame, state), do: {:ok, state}
+    def websocket_info(_message, state), do: {:ok, state}
+
+    defp answer(%{"method" => "eth_chainId"}, state),
+      do: %{result: "0x" <> Integer.to_string(state.chain, 16)}
+
+    defp answer(%{"method" => "eth_subscribe"}, _state), do: %{result: "0x1"}
+    defp answer(%{"method" => "eth_unsubscribe"}, _state), do: %{result: true}
+
+    defp answer(%{"method" => "eth_getLogs"}, state) do
+      send(state.observer, {:called, state.name <> ":ws"})
+      {_status, error} = state.reply
+      %{error: error}
+    end
+
+    defp answer(_request, _state), do: %{result: "0x1312d00"}
   end
 
   setup do
@@ -174,17 +207,112 @@ defmodule Lasso.LogsPrunedRefusalTest do
     assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
     assert drain_calls() == refusers ++ [archive]
 
-    walks =
-      Enum.reduce_while(1..8, [], fn _read, walks ->
+    {outcome, walks} =
+      Enum.reduce_while(1..8, {:walked, []}, fn _read, {:walked, walks} ->
         assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
 
         case drain_calls() do
-          [^archive] -> {:halt, :archive_first}
-          called -> {:cont, [called | walks]}
+          [^archive] -> {:halt, {:archive_first, walks}}
+          called -> {:cont, {:walked, [called | walks]}}
         end
       end)
 
-    assert walks == :archive_first, inspect(Enum.reverse(walks))
+    assert outcome == :archive_first, inspect(Enum.reverse(walks))
+  end
+
+  test "dual-transport full nodes each refuse once before the archive answers", %{chain: chain} do
+    previous = Application.get_env(:lasso, :ws_client_module)
+    Application.put_env(:lasso, :ws_client_module, Lasso.RPC.Transport.WebSocket.Client)
+    on_exit(fn -> Application.put_env(:lasso, :ws_client_module, previous) end)
+
+    refusers =
+      for priority <- 1..5 do
+        add_dual_upstream(chain, "full-#{priority}", priority, @pruned)
+      end
+
+    archive = add_upstream(chain, "archive", 6, :serve)
+    await_reference_head(chain)
+    # Lets each full node's upstream socket connect, so both transports are candidates.
+    Process.sleep(1_500)
+
+    assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
+    called = drain_calls()
+
+    assert Enum.map(called, &String.trim_trailing(&1, ":ws")) == refusers ++ [archive],
+           inspect(called)
+  end
+
+  test "a read the deadline ends after only history refusals returns the refusal", %{
+    chain: chain
+  } do
+    put_logs_timeout(1_000)
+
+    for priority <- 1..6 do
+      add_upstream(chain, "slow-#{priority}", priority, {:slow, 300, @pruned})
+    end
+
+    add_upstream(chain, "archive", 7, :serve)
+    await_reference_head(chain)
+
+    {_status, %{message: message}} = @pruned
+    response = rpc(chain, "eth_getLogs", @old_logs)
+    assert %{"error" => %{"code" => -32_000, "message" => ^message}} = response, inspect(response)
+  end
+
+  test "a read the deadline ends after a timeout and history refusals keeps the deadline error",
+       %{chain: chain} do
+    put_logs_timeout(1_500)
+    add_upstream(chain, "hung", 1, {:sleep, 5_000})
+
+    for priority <- 2..7 do
+      add_upstream(chain, "slow-#{priority}", priority, {:slow, 300, @pruned})
+    end
+
+    add_upstream(chain, "archive", 8, :serve)
+    await_reference_head(chain)
+
+    response = rpc(chain, "eth_getLogs", @old_logs)
+
+    assert %{"error" => %{"data" => %{"reason" => "deadline_exhausted"}}} = response,
+           inspect(response)
+  end
+
+  for nodes <- [6, 10] do
+    test "with #{nodes} pruned nodes and no archive an old logs read asks each node once", %{
+      chain: chain
+    } do
+      nodes = unquote(nodes)
+
+      for priority <- 1..nodes do
+        add_upstream(chain, "full-#{priority}", priority, @pruned)
+      end
+
+      await_reference_head(chain)
+      {_status, %{message: message}} = @pruned
+
+      for read <- 1..3 do
+        assert %{"error" => %{"message" => ^message}} = rpc(chain, "eth_getLogs", @old_logs)
+        sends = length(drain_calls())
+        IO.puts("#{nodes} pruned nodes, no archive, read #{read}: #{sends} sends")
+        assert sends <= nodes
+      end
+    end
+  end
+
+  defp put_logs_timeout(ms) do
+    previous = Application.get_env(:lasso, :method_timeouts, %{})
+    Application.put_env(:lasso, :method_timeouts, Map.put(previous, "eth_getLogs", ms))
+    on_exit(fn -> Application.put_env(:lasso, :method_timeouts, previous) end)
+  end
+
+  defp add_dual_upstream(chain, name, priority, reply) do
+    ref = {__MODULE__, :ws, chain, name}
+    state = %{chain: chain, name: "#{name}-#{chain}", reply: reply, observer: self()}
+    dispatch = :cowboy_router.compile([{:_, [{"/", WSUpstream, state}]}])
+    {:ok, _} = :cowboy.start_clear(ref, [{:port, 0}], %{env: %{dispatch: dispatch}})
+    on_exit(fn -> :cowboy.stop_listener(ref) end)
+    ws_url = "ws://127.0.0.1:#{:ranch.get_port(ref)}/"
+    add_upstream(chain, name, priority, reply, %{ws_url: ws_url})
   end
 
   defp drain_calls do
@@ -208,7 +336,7 @@ defmodule Lasso.LogsPrunedRefusalTest do
     )
   end
 
-  defp add_upstream(chain, name, priority, reply) do
+  defp add_upstream(chain, name, priority, reply, endpoints \\ %{}) do
     id = "#{name}-#{chain}"
     ref = {__MODULE__, chain, name}
 
@@ -225,12 +353,12 @@ defmodule Lasso.LogsPrunedRefusalTest do
     assert {:ok, ^id} =
              Providers.add_provider(
                chain,
-               %{
+               Map.merge(endpoints, %{
                  id: id,
                  name: name,
                  priority: priority,
                  url: "http://127.0.0.1:#{:ranch.get_port(ref)}"
-               },
+               }),
                validate: false
              )
 

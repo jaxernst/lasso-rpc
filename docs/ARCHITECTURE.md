@@ -557,7 +557,12 @@ the send cap by one, up to 16: an upstream history refusal on a read of prunable
 proofs, traces or logs below the accepted head), a quota answer to a registered transaction send, or
 a `-32601` answer to `eth_sendRawTransaction`. Logs are included because an old logs read behind
 three shallow upstreams used to fail at the send cap even when an archive upstream could answer.
-Block and receipt reads stay out until a case shows they need it.
+Block and receipt reads stay out until a case shows they need it. A history refusal also removes
+that provider's other channels from the walk, so an old read asks each provider at most once; one
+provider reachable over HTTP and WebSocket would otherwise refuse twice and use two of the cursor's
+channels. When the deadline ends a read whose every failure was a history refusal, the read answers
+with the last refusal instead of `deadline_exhausted`, so a caller sees why the read failed; any
+other failure in the read keeps the deadline error.
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
