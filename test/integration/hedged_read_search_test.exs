@@ -33,6 +33,7 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   use Lasso.Test.LassoIntegrationCase
 
   alias Lasso.BlockSync.Registry
+  alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Providers.Catalog
   alias Lasso.RPC.{AttemptIdentity, AttemptProjection, AttemptTerminal}
@@ -347,6 +348,9 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
       end
     end
 
+    for {upstream, instance} <- Enum.zip(fleet, instances),
+        do: assert_warm(chain, "#{tag}-#{upstream.route}", instance)
+
     now = System.monotonic_time(:millisecond)
 
     for %{route: route} = upstream <- fleet,
@@ -440,6 +444,14 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
 
   defp cutoff(0, started), do: started + div((@deadline - started) * @first_share, 100)
   defp cutoff(_n, _started), do: @deadline
+
+  # A running node has every provider's HTTP channel open before a read, and the steer looks
+  # ahead only through open channels.
+  defp assert_warm(chain, provider_id, instance) do
+    assert [{_key, %{instance_id: ^instance}}] =
+             :ets.lookup(:transport_channel_cache, {"public", chain, provider_id, :http}),
+           "#{provider_id} starts the read without an open HTTP channel"
+  end
 
   defp instance(chain, tag, upstream),
     do: Catalog.lookup_instance_id("public", chain, "#{tag}-#{upstream.route}")
@@ -567,19 +579,25 @@ defmodule Lasso.Integration.HedgedReadSearchTest do
   end
 
   defp reply({:ok, _route}), do: {:ok, {:ok, "0x1"}}
-  defp reply(:hang), do: {:hang, {:error, %{code: -32_000, message: "internal error"}}}
+  defp reply(:hang), do: {:hang, wire_error(-32_000, "internal error")}
 
   defp reply({:failure, _route, :block_not_available, _, _}),
-    do: {:missing, {:error, %{code: -32_000, message: "header not found"}}}
+    do: {:missing, wire_error(-32_000, "header not found")}
 
   defp reply({:failure, _route, :network_error, _, _}),
-    do: {:fail, {:error, %{code: -32_000, message: "internal error"}}}
+    do: {:fail, wire_error(-32_000, "internal error")}
 
   defp reply({:failure, _route, :execution_revert, _, _}),
-    do: {:revert, {:error, %{code: 3, message: "execution reverted", data: "0x"}}}
+    do: {:revert, wire_error(3, "execution reverted", "0x")}
 
   defp reply({:failure, _route, :invalid_params, _, _}),
-    do: {:terminal, {:error, %{code: -32_602, message: "invalid params"}}}
+    do: {:terminal, wire_error(-32_602, "invalid params")}
+
+  # The error the HTTP transport makes of a JSON-RPC error body, which the mock passes through.
+  defp wire_error(code, message, data \\ nil) do
+    body = %{"error" => %{"code" => code, "message" => message, "data" => data}}
+    {:error, JError.from(body, transport: :http)}
+  end
 
   defp env_integer(name, default) do
     case System.get_env(name) do
