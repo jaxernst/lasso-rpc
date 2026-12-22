@@ -7,12 +7,15 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.15.0] - 2026-12-22
+
 ### Added
 
 - `LassoWeb.RPCSocket.close/3` and a delivery refusal `{:close, reason, opts}` take `code:`, a sendable WebSocket close code, and `frame:`, one text frame the client receives before the CLOSE frame. Without options a host close is unchanged: code 1008 and no frame.
 - The trial kit gives every result a verdict. Runs without a spec are labeled exploratory. A qualification spec in `scripts/trial/qualify/` (`QUALIFY=<name>`) declares its required scenarios, candidates, comparison arms, repeats and checks, and the run passes, fails or reports incomplete with a list of the missing evidence. Results record the kit commit, Lasso build, scenario definition, seed and settings. They report answered requests, JSON-RPC results and wrong results separately, and count all observed upstream calls, including monitoring. Endpoint URLs and commands are left out of `results.json` and `tables.md`. The new C1 scenario is a negative control that omits one known log.
 - The trial kit scores synthetic workloads: `node scripts/trial/workload.mjs run <spec>` reports the share of scheduled latest-state reads answered fresh, correct and within the spec's deadline, with every upstream call, client and background, counted against one allowance and checked against a receipt the mock upstreams write. Three pinned specs ship: `latest-reads` (healthy, lagging, bursty-block, stalled, outage and intermittent-hang cases, plus a read-rate sweep), `hang-and-lag` and `rotating-lag`. The kit gains sticky `fallback-last` clients with a chosen first upstream and attempt timeout, and scenarios can set their own block pattern.
 - The trial kit's `latest-reads-v2` workload binds each balance, nonce and call answer to its read's input as well as its block, and credits only the exact answer for the input the schedule gave the read, so an answer delivered to another read at the same block scores as wrong. A run whose mocks answered with the block alone is inconclusive under it. `latest-reads` and its results are unchanged.
+- The trial kit's `scripts/trial/live.sh` runs Lasso and your current setup against public mainnet upstreams through one recording proxy, on app workloads pinned to agreed blocks, and writes a schema-checked `summary.json` with the raw evidence, frozen configs and provenance. See [Live mainnet comparison](scripts/trial/README.md#live-mainnet-comparison).
 - Fleet sources can publish profiles with opaque host scopes and resolve slugs within those scopes.
 - `RequestOptions.exclude_providers` lists providers a request may not reach, for a read that must be served by a different provider than one already seen. Selection, failover and declared refusals skip them, and the route is never widened. A strict pin to an excluded provider is refused before dispatch with `-32602` and `reason: provider_excluded`, and excluding every provider returns the usual no-eligible-provider error. Neither sends upstream.
 - `Lasso.Diagnostics.drain_projections/1` waits, within a timeout, until no execution projection lane on the node holds queued work, so a test or an operator can wait for projection without polling. Lanes still drop facts on expiry, sink failure or restart, so an empty queue does not mean every fact was applied. `Lasso.Core.ProjectionDispatcher.lanes/2` lists a dispatcher's lanes by sink class.
@@ -26,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
-- Lasso now checks `eth_getLogs` replies against the requested filter during response validation: contract addresses, topic positions, numeric block bounds and block hash. A confirmed mismatch rejects the entire reply. If the existing routing policy and send budget allow another attempt, Lasso tries another provider. Otherwise the caller gets an error. Ambiguous filters, tag bounds and unreadable rows never reject; a reply value that left a constraint unchecked emits an `:unverified` telemetry event. See [Log filter check](docs/ARCHITECTURE.md#log-filter-check) for limits.
+- Lasso now checks `eth_getLogs` replies against the requested filter during response validation: contract addresses, topic positions, numeric block bounds and block hash. A confirmed mismatch rejects the entire reply. If the existing routing policy and send budget allow another attempt, Lasso tries another provider. Otherwise the caller gets an error. A rejected reply counts against that provider's circuit breaker like any invalid upstream response. Ambiguous filters, tag bounds and unreadable rows never reject. A rejection emits `[:lasso, :upstream, :log_filter_check]` as `:mismatch`, and a reply value that left a constraint unchecked emits it as `:unverified`. See [Log filter check](docs/ARCHITECTURE.md#log-filter-check) for limits.
 - Opt-in client metadata for a successful `eth_getLogs` answer now includes `log_check`. Its `filter_match` field is `matched`, `partial` or `unverified`, taken from the check on the reply Lasso served; an answer the reply callback replaced is `unverified`. Its `completeness`, `log_contents` and `canonicality` fields are always `unverified`. The terminal Outcome records the served reply's verdict as `log_filter_check`.
 - A physical socket connects only once the committed publication holds it. A request pinned to one provider that can use only WebSocket waits within its deadline for a committed socket's first connect instead of being refused, and a pinned request that can also use HTTP goes over HTTP. Unpinned selection still considers only connected sockets.
 - A stream backfill excludes a failed source only while its provider ID still names the instance that failed, so a replacement under that ID is selectable, and a source withdrawn mid-run leaves the range waiting for a current source within the recovery deadline.
@@ -51,7 +54,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Security
 
-- mint is 1.12.0, hpax 1.1.1 and decimal 3.2.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
+- mint is 1.12.0, hpax 1.1.1, decimal 3.2.1, Phoenix LiveView 1.1.36 and Postgrex 0.23.1, which fix their published advisories. The mint fix restores the hostname check for TLS chains that end at an end-entity certificate in the trust store.
 
 ### Fixed
 
@@ -60,6 +63,12 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - `GET /api/metrics/:chain` lists every configured provider in `providers`, including one with no retained call, with its current circuit states, `head_lag` and `blocks_behind`. A removed provider is no longer listed there, though the chain totals still count its retained calls.
 - The trial kit's workload scorer treats a log line cut mid-write as incomplete evidence and marks the run inconclusive, where it used to stop with an error.
 - Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream.
+- A provider whose head is measured more than the agreement band behind its peers is deferred for blocks above its newest observed head, instead of being credited up to the requested block by observation age and answering `null` or empty logs for a block its peers have.
+- An `eth_blockNumber` answer at the stored height keeps the stored block hash and its freshness window, so a provider on a minority block is no longer tried first again after a height-only report.
+- A crash loop in an observer (cluster discovery, topology, telemetry polling, Prometheus, benchmark persistence and similar) restarts only that observer after a backoff. It can no longer exhaust the engine's restart budget and restart the HTTP endpoint.
+- `bin/lasso --help`, `-h` and `help` list Lasso's own commands (`start`, `check-config`, `reload`, `version`) and the docs location, then exit 0.
+- The dashboard's Provider Details no longer shows a "Failures: N/5 threshold" line that could disagree with the circuit breaker state shown beside it.
+- The trial kit's default port block starts at 24000, below the Linux and macOS ephemeral port ranges.
 
 ## [0.14.0] - 2026-12-11
 
@@ -924,7 +933,8 @@ With no host hook configured, routing, replies and wire bytes are unchanged.
 - Credo and Dialyzer static analysis
 - Comprehensive test suite (unit + integration)
 
-[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...HEAD
+[Unreleased]: https://github.com/jaxernst/lasso-rpc/compare/v0.15.0...HEAD
+[0.15.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.14.0...v0.15.0
 [0.14.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.13.0...v0.14.0
 [0.13.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.12.0...v0.13.0
 [0.12.0]: https://github.com/jaxernst/lasso-rpc/compare/v0.11.0...v0.12.0
