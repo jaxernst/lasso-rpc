@@ -12,12 +12,11 @@ defmodule LassoCore.LogEvidence do
   request names. The answer is then compared with every requested block at once. A bloom only
   confirms an empty answer: rows in a block whose only evidence is its header leave the answer
   unverified, as do rows past the block's last receipt, which its receipts root does not
-  commit. Rows naming another hash at a requested height are a possible honest fork and leave
-  the answer unverified; `fork/4` names the settled block whose evidence such rows dispute, so
-  a second source can decide it. Logs missing from a numbered block the answer returned no
-  rows for are unverified until that block sits `settle_depth/0` blocks below the known head,
-  since nearer the head the answering upstream may hold another block at that height; below it,
-  `vacant/4` names the blocks whose hash a header read now must confirm before they convict.
+  commit. Rows naming another hash at a requested height are a possible honest fork, and logs
+  missing from a numbered block the answer returned no rows for may come from another block at
+  that height: both leave the answer unverified until the block sits `settle_depth/0` blocks
+  below the known head. Below it, `to_confirm/6` names the blocks whose hash a header read now
+  must report before the answer is refused, and `confirmed/2` gives the verdict once it has.
   Only a contradiction rejects the answer.
   """
 
@@ -108,30 +107,75 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
-  The numbered blocks, with their evidence's hash, that hold a log the filter selects while the
-  answer has no row at their height. The answer names no block there, so its missing logs
-  convict only once a header read now reports the evidence's hash.
+  The numbered blocks, with their evidence's hash, whose hash a header read now must report
+  before the verdict refuses the answer. For missing logs they are the blocks the answer has no
+  row in while their evidence holds a log the filter selects, since such an answer names no
+  block there. For rows naming another block they are the settled blocks where rows do. Any
+  other verdict, and a block the answer's own rows tie to the evidence's hash, needs none.
   """
-  @spec vacant([selector()], %{optional(selector()) => evidence()}, map(), term()) ::
-          [{selector(), <<_::256>>}]
-  def vacant(selectors, evidence, filter, rows) when is_list(rows) do
+  @spec to_confirm(
+          verdict(),
+          [selector()],
+          %{optional(selector()) => evidence()},
+          map(),
+          term(),
+          term()
+        ) :: [{selector(), <<_::256>>}]
+  def to_confirm(verdict, selectors, evidence, filter, rows, head) when is_list(rows) do
     :lists.flatmap(
-      fn selector ->
-        case {selector, Map.get(evidence, selector)} do
-          {{:number, number}, {:verified, %{hash: hash} = block}} ->
-            if LogProof.selects?(block, filter) and not row_at?(rows, number),
-              do: [{selector, hash}],
-              else: []
+      fn
+        {:number, number} = selector ->
+          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows, head}) do
+            nil -> []
+            hash -> [{selector, hash}]
+          end
 
-          _other ->
-            []
-        end
+        {:hash, _hash} ->
+          []
       end,
       selectors
     )
   end
 
-  def vacant(_selectors, _evidence, _filter, _rows), do: []
+  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows, _head), do: []
+
+  defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
+    {filter, rows, _head} = answer
+    if LogProof.selects?(block, filter) and not row_at?(rows, number), do: hash
+  end
+
+  defp dispute({:unverified, :different_block}, evidence, number, {_filter, rows, head}) do
+    hash = evidence_hash(evidence)
+    if hash != nil and settled_height?(number, head) and names_other?(rows, number, hash),
+      do: hash
+  end
+
+  defp dispute(_verdict, _evidence, _number, _answer), do: nil
+
+  defp names_other?(rows, number, hash) do
+    :lists.any(
+      fn row -> row_number(row) == {:ok, number} and other_hash?(row_hash(row), hash) end,
+      rows
+    )
+  end
+
+  @doc """
+  The verdict once each block `to_confirm/6` named was read again: `:same` when the header names
+  the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
+  every block agreeing refuses the answer; otherwise it is unverified and held while other
+  upstreams are tried.
+  """
+  @spec confirmed(verdict(), [:same | :other | :none]) :: verdict()
+  def confirmed(verdict, outcomes) do
+    cond do
+      :lists.member(:other, outcomes) -> {:unverified, :sources_disagree}
+      :lists.all(fn outcome -> outcome == :same end, outcomes) -> convicted(verdict)
+      true -> {:unverified, :unconfirmed}
+    end
+  end
+
+  defp convicted({:unverified, :different_block}), do: {:contradicted, :different_block}
+  defp convicted(verdict), do: verdict
 
   # The rows the evidence commits, and why any other row leaves the answer unverified: a block
   # proven only by its header's bloom commits no row, and verified receipts commit none past
@@ -218,40 +262,6 @@ defmodule LassoCore.LogEvidence do
 
   def facts(%{basis: basis, blocks: blocks}),
     do: %{completeness: :unverified, log_contents: :unverified, basis: basis, blocks: blocks}
-
-  @doc """
-  The first numbered block at a settled height whose evidence the answer's rows dispute, with
-  the evidence's hash: a row there names another block. Only such a block can convict an answer
-  for naming another hash, and only once a second source reports the evidence's block.
-  """
-  @spec fork([selector()], %{optional(selector()) => evidence()}, term(), term()) ::
-          {:ok, selector(), <<_::256>>} | :none
-  def fork(selectors, evidence, rows, head) when is_list(rows) do
-    case :lists.filter(fn selector -> forked?(selector, evidence, rows, head) end, selectors) do
-      [selector | _rest] -> {:ok, selector, evidence_hash(Map.get(evidence, selector))}
-      [] -> :none
-    end
-  end
-
-  def fork(_selectors, _evidence, _rows, _head), do: :none
-
-  defp forked?({:number, number} = selector, evidence, rows, head) do
-    case evidence_hash(Map.get(evidence, selector)) do
-      nil ->
-        false
-
-      hash ->
-        settled_height?(number, head) and
-          :lists.any(
-            fn row ->
-              row_number(row) == {:ok, number} and other_hash?(row_hash(row), hash)
-            end,
-            rows
-          )
-    end
-  end
-
-  defp forked?({:hash, _hash}, _evidence, _rows, _head), do: false
 
   defp other_hash?({:ok, named}, hash), do: named != hash
   defp other_hash?(:error, _hash), do: false

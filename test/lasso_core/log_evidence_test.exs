@@ -218,42 +218,72 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  test "fork/4 names only a settled block whose evidence rows dispute", ctx do
-    selector = {:number, ctx.number}
-    forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
-    evidence = %{selector => {:verified, ctx.block}}
-    hash = ctx.block.hash
-    settled = {:some, ctx.number + LogEvidence.settle_depth()}
+  describe "to_confirm/6" do
+    test "names a settled block whose evidence rows naming another block dispute", ctx do
+      selector = {:number, ctx.number}
+      forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
+      evidence = %{selector => {:verified, ctx.block}}
+      hash = ctx.block.hash
+      settled = {:some, ctx.number + LogEvidence.settle_depth()}
+      verdict = {:unverified, :different_block}
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, ctx.filter, &2, &3)
 
-    assert {:ok, ^selector, ^hash} = LogEvidence.fork([selector], evidence, forked, settled)
-    assert :none = LogEvidence.fork([selector], evidence, forked, {:some, ctx.number + 1})
-    assert :none = LogEvidence.fork([selector], evidence, forked, :none)
-    assert :none = LogEvidence.fork([selector], evidence, ctx.logs, settled)
-    assert :none = LogEvidence.fork([selector], %{}, forked, settled)
+      assert [{^selector, ^hash}] = confirm.(evidence, forked, settled)
+      assert [] = confirm.(evidence, forked, {:some, ctx.number + 1})
+      assert [] = confirm.(evidence, forked, :none)
+      assert [] = confirm.(evidence, ctx.logs, settled)
+      assert [] = confirm.(%{}, forked, settled)
 
-    by_hash = {:hash, hash}
+      by_hash = {:hash, hash}
 
-    assert :none =
-             LogEvidence.fork([by_hash], %{by_hash => {:verified, ctx.block}}, forked, settled)
+      assert [] =
+               LogEvidence.to_confirm(
+                 verdict,
+                 [by_hash],
+                 %{by_hash => {:verified, ctx.block}},
+                 ctx.filter,
+                 forked,
+                 settled
+               )
+    end
+
+    test "names a numbered block the answer left empty where the evidence selects a log", ctx do
+      selector = {:number, ctx.number}
+      evidence = %{selector => {:verified, ctx.block}}
+      hash = ctx.block.hash
+      absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
+      verdict = {:contradicted, :missing}
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, &2, &3, :none)
+
+      assert [{^selector, ^hash}] = confirm.(evidence, ctx.filter, [])
+      assert [] = confirm.(evidence, ctx.filter, Enum.drop(ctx.logs, 1))
+      assert [] = confirm.(evidence, absent, [])
+      assert [] = confirm.(%{selector => {:ruled_out, ctx.header}}, ctx.filter, [])
+
+      for other <- [:matched, {:contradicted, :altered}, {:unverified, :evidence_late}] do
+        assert [] = LogEvidence.to_confirm(other, [selector], evidence, ctx.filter, [], :none)
+      end
+
+      by_hash = {:hash, hash}
+      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
+
+      assert [] =
+               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, [], :none)
+    end
   end
 
-  test "vacant/4 names a numbered block the answer left empty where the evidence selects a log",
-       ctx do
-    selector = {:number, ctx.number}
-    evidence = %{selector => {:verified, ctx.block}}
-    hash = ctx.block.hash
-    absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
+  test "confirmed/2 refuses only when every fresh header names the evidence's hash" do
+    missing = {:contradicted, :missing}
+    fork = {:unverified, :different_block}
 
-    assert [{^selector, ^hash}] = LogEvidence.vacant([selector], evidence, ctx.filter, [])
-    assert [] = LogEvidence.vacant([selector], evidence, ctx.filter, Enum.drop(ctx.logs, 1))
-    assert [] = LogEvidence.vacant([selector], evidence, absent, [])
+    assert ^missing = LogEvidence.confirmed(missing, [:same, :same])
+    assert {:contradicted, :different_block} = LogEvidence.confirmed(fork, [:same])
 
-    ruled_out = %{selector => {:ruled_out, ctx.header}}
-    assert [] = LogEvidence.vacant([selector], ruled_out, ctx.filter, [])
-
-    by_hash = {:hash, hash}
-    by_hash_evidence = %{by_hash => {:verified, ctx.block}}
-    assert [] = LogEvidence.vacant([by_hash], by_hash_evidence, ctx.filter, [])
+    for verdict <- [missing, fork] do
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:same, :other])
+      assert {:unverified, :sources_disagree} = LogEvidence.confirmed(verdict, [:none, :other])
+      assert {:unverified, :unconfirmed} = LogEvidence.confirmed(verdict, [:same, :none])
+    end
   end
 
   test "settled?/2 waits for every requested block", ctx do
