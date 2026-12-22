@@ -48,6 +48,10 @@ defmodule LassoWeb.RPC.BatchResult do
 
   defp normalize({:ok, response, context}, _id), do: {response, context}
   defp normalize({:ok, value}, id), do: {success(value, id), nil}
+
+  defp normalize({:error, :response_handoff_failed, _context}, id),
+    do: normalize({:error, :response_handoff_failed}, id)
+
   defp normalize({:error, error, context}, id), do: {error_response(error, id), context}
   defp normalize({:error, %JError{} = error}, id), do: {error_response(error, id), nil}
   defp normalize({:error, reason}, id), do: {error_response(owner_error(reason), id), nil}

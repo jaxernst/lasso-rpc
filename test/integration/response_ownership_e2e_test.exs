@@ -332,7 +332,9 @@ defmodule Lasso.BackgroundResponseOwnershipE2ETest do
         Process.exit(worker, :kill)
         assert_receive {:DOWN, ^monitor, :process, ^worker, :killed}
         await(fn -> UpstreamAdmission.stats().response_bytes == baseline end)
-        assert {:error, :response_handoff_failed} = Response.Capacity.accept(result, worker, ref)
+
+        assert {:error, :response_handoff_failed, %{outcome: %{served_provider: "primary"}}} =
+                 Response.Capacity.accept(result, worker, ref)
       end
 
       await(fn -> UpstreamAdmission.stats().response_bytes == baseline end)

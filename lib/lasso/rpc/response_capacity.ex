@@ -48,7 +48,12 @@ defmodule Lasso.RPC.Response.Capacity do
     :ok
   end
 
-  @doc "Adopts delivered bytes before acknowledging the worker and serializing."
+  @doc """
+  Adopts delivered bytes before acknowledging the worker and serializing.
+
+  When the bytes cannot be adopted, the completed result's context is kept so the
+  consumer can record the error it delivers instead.
+  """
   @spec accept(term(), pid(), reference()) :: term()
   def accept(result, sender, ref) do
     result =
@@ -58,7 +63,7 @@ defmodule Lasso.RPC.Response.Capacity do
 
         {:error, _} ->
           release(result, :handoff_failed)
-          {:error, :response_handoff_failed}
+          {:error, :response_handoff_failed, elem(result, 2)}
       end
 
     send(sender, {:response_capacity_received, ref})

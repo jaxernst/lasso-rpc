@@ -53,6 +53,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- A WebSocket batch whose owner exits after the batch settles but before the socket adopts its reply bytes still answers each item with the bounded `-32000` owner error, but each item's Outcome now keeps `served_provider`, `attempts` and `upstream_kind`, and the reply callback is no longer called a second time for each item.
 - The trial kit's workload scorer treats a log line cut mid-write as incomplete evidence and marks the run inconclusive, where it used to stop with an error.
 - Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream.
 
