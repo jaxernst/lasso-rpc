@@ -8,6 +8,7 @@ defmodule Lasso.RPC.RequestRunner do
   alias Lasso.RPC.{
     Channel,
     ExecutionEnding,
+    LogEvidence,
     MissingBlock,
     NullRecovery,
     ProviderCapacity,
@@ -50,6 +51,7 @@ defmodule Lasso.RPC.RequestRunner do
       capacity_adapter: ProviderCapacity.configured(),
       fallback: nil,
       recovery: nil,
+      evidence: nil,
       bypass?: false
     }
 
@@ -107,6 +109,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp execute({:finish, %{reply: reply, sends: sends, ending: ending}}, %{walk: walk} = state) do
+    :ok = LogEvidence.close(state.evidence)
     dispatches = RequestContext.dispatch_count(walk.ctx)
 
     if dispatches != sends do
@@ -286,6 +289,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp send_attempt(%{walk: walk} = state, id, binding, lease) do
+    state = %{state | evidence: LogEvidence.start(state.evidence, walk)}
     {observed, report, walk} = dispatch(walk, lease)
     ctx = RequestContext.runner_report(walk.ctx, observed.certainty, report.refused_vendor_groups)
 
@@ -337,21 +341,10 @@ defmodule Lasso.RPC.RequestRunner do
         rejected(state, id, observed, report)
 
       report.disposition == :ok ->
-        state = record(state, observed, %{outcome: :success, category: nil, code: nil})
-        state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
-
-        # A head-policy or alternate answer is held until the caller is known to still be waiting.
-        if (walk.ctx.head_policy || state.recovery) &&
-             Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
-          walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
-          step(%{state | walk: walk}, {:abort, :caller_gone})
-        else
-          result =
-            if report.recovery,
-              do: {:missing_block, route, report.answer, report.recovery},
-              else: {:ok, route}
-
-          step(alternate_null(state, report.answer), {:result, id, result})
+        case verify_logs(state, report) do
+          {:contradicted, reason, state} -> contradicted(state, id, observed, reason)
+          {:unproven, state} -> unproven(state, id, route, observed)
+          {state, report} -> accepted(state, id, route, observed, report)
         end
 
       true ->
@@ -380,6 +373,104 @@ defmodule Lasso.RPC.RequestRunner do
         evidence = evidence |> Map.merge(translation) |> Map.merge(steer)
         report_failure(state, id, route, attempt, evidence)
     end
+  end
+
+  defp accepted(%{walk: walk} = state, id, route, observed, report) do
+    state = record(state, observed, %{outcome: :success, category: nil, code: nil})
+    state = %{state | attempts: Map.put(state.attempts, id, walk.attempt)}
+
+    # A head-policy or alternate answer is held until the caller is known to still be waiting.
+    if (walk.ctx.head_policy || state.recovery) &&
+         Shell.caller_and_deadline(walk.ctx, walk.guard) == :caller_abandoned do
+      walk = Shell.effect({:release_answer, :qualified, :caller_abandoned}, state.walk)
+      step(%{state | walk: walk}, {:abort, :caller_gone})
+    else
+      result =
+        if report.recovery,
+          do: {:missing_block, route, report.answer, report.recovery},
+          else: {:ok, route}
+
+      step(alternate_null(state, report.answer), {:result, id, result})
+    end
+  end
+
+  # A logs answer is judged against its block evidence before the request accepts it. A matched
+  # empty answer needs no missing-block recovery; a contradicted one fails over. An empty answer
+  # that the evidence shows missing logs near the head recovers on the evidence route. A
+  # recovery's alternate that contradicts the evidence, or is missing the same logs, gives way
+  # to the held original.
+  defp verify_logs(
+         %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
+         report
+       )
+       when not is_nil(plan) do
+    {verdict, plan} = LogEvidence.check(plan, walk)
+    state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: verdict}}}
+
+    case {state.recovery, verdict} do
+      {{_, _}, {:contradicted, _reason}} -> {:unproven, state}
+      {{_, _}, {:unverified, :unsettled_block}} -> {:unproven, state}
+      {{_, _}, _verdict} -> {state, report}
+      {nil, {:contradicted, reason}} -> {:contradicted, reason, state}
+      {nil, :matched} -> {state, %{report | recovery: nil}}
+      {nil, {:unverified, :unsettled_block}} -> {state, log_gap(state, plan, report)}
+      {nil, _unverified} -> {state, report}
+    end
+  end
+
+  defp verify_logs(state, report), do: {state, report}
+
+  # Verified evidence of the gap outweighs the head evidence a plain empty answer recovers on.
+  defp log_gap(%{walk: %{ctx: ctx, channel: channel}}, plan, report) do
+    with %{opts: %{request_origin: :client}, head_policy: nil, null_recovery: nil} <- ctx,
+         {:success, :empty_array} <- report.answer,
+         {:log_gap, _height, _routes} = gap <- LogEvidence.gap(plan, channel) do
+      %{report | recovery: gap}
+    else
+      _no_gap -> report
+    end
+  end
+
+  # The alternate is released and the engine restores the held original, as for a null one.
+  defp unproven(state, id, route, observed) do
+    state = record(state, observed, %{outcome: :success, category: nil, code: nil})
+    state = %{state | attempts: Map.put(state.attempts, id, state.walk.attempt)}
+    walk = Shell.effect({:release_answer, :qualified, :log_recovery_unproven}, state.walk)
+    walk = Shell.effect(:note_alternate_latency, walk)
+    state = recovered(%{state | walk: walk}, :alternate_unproven)
+    step(state, {:result, id, {:missing_block, route, {:success, :null}, :none}})
+  end
+
+  # A contradicted answer is released and retried like a typed head-policy rejection, so it keeps
+  # the request's pins, deadline and send budget, and exhaustion answers with its error.
+  defp contradicted(state, id, observed, reason) do
+    walk = Shell.effect({:release_answer, :attempt, :log_evidence_contradicted}, state.walk)
+    error = LogEvidence.contradiction_error(walk.channel, reason)
+    attempt = %{walk.attempt | outcome: %{walk.attempt.outcome | result: nil}}
+    attempt = Map.merge(attempt, %{error: error, kind: :head_rejected})
+    %{outcome: %{fact: fact}, channel: channel} = walk.attempt
+    latency_ms = fact |> ExecutionEnding.from_fact() |> Ending.latency_ms()
+
+    ctx = %{
+      RequestContext.add_upstream_latency(walk.ctx, latency_ms)
+      | last_attempt_error: %{error | transport: channel.transport}
+    }
+
+    ctx = %{ctx | request: %{ctx.request | retries: ctx.request.retries + 1}}
+    walk = %{walk | ctx: ctx, source: walk.rest, passed_over: []}
+    state = %{state | walk: walk, attempts: Map.put(state.attempts, id, attempt)}
+
+    summary = %{
+      outcome: :error,
+      category: :provider_error,
+      code: -32_000,
+      exhaustion_category: :provider_error
+    }
+
+    step(
+      record(state, observed, summary),
+      {:result, id, {:rejected_stale, observed.route, {:typed, :retry}}}
+    )
   end
 
   # A stale head retries with its typed error held for exhaustion; a publication refusal stops.

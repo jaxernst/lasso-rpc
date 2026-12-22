@@ -17,7 +17,12 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
           id: "history_reader",
           priority: 2,
           background_observations: false,
-          behavior: {:conditional, fn "eth_getLogs", _, _ -> {:ok, []} end}
+          behavior:
+            {:conditional,
+             fn
+               "eth_getLogs", _, _ -> {:ok, []}
+               _block_read, _, _ -> {:ok, nil}
+             end}
         }
       ])
 
@@ -157,10 +162,13 @@ defmodule Lasso.Integration.GetLogsRetainedHistoryTest do
       capabilities: capabilities,
       behavior:
         {:conditional,
-         fn "eth_getLogs", _, _ ->
-           send(observer, {:refused, id})
+         fn
+           "eth_getLogs", _, _ ->
+             send(observer, {:refused, id})
+             {:error, refusal}
 
-           {:error, refusal}
+           _block_read, _, _ ->
+             {:ok, nil}
          end}
     }
   end

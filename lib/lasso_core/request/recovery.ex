@@ -142,12 +142,20 @@ defmodule LassoCore.Request.Recovery do
   @type evidence ::
           {binary(), :client | :system, boolean(), {:some, non_neg_integer()} | :none,
            {:some, {head(), Budget.endpoint_key()}} | :none}
+          | {:log_gap, non_neg_integer(), [Budget.endpoint_key()]}
 
-  @doc "Assesses a qualified success using its shape and captured head evidence."
+  @doc """
+  Assesses a qualified success using its shape and captured head evidence. An empty logs
+  answer that verified block evidence shows to be missing logs recovers on the route that
+  supplied the evidence.
+  """
   @spec assess_answer(term(), evidence() | :none) ::
           :ordinary
           | {:declined, :no_fresh_evidence}
           | {:recover, integer(), [Budget.endpoint_key()]}
+  def assess_answer({:success, :empty_array}, {:log_gap, height, routes}),
+    do: recovery(height, routes)
+
   def assess_answer({:success, shape}, {method, origin, head_policy?, height, head}) do
     checked? = answer_check(method) == shape_check(shape)
     assess(origin, head_policy?, false, :success, method, height, checked?, head)

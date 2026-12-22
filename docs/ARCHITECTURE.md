@@ -629,9 +629,9 @@ error has no `log_check`, while the Outcome keeps the served reply's verdict.
 ### Log proofs
 
 `LassoCore.LogProof` decides whether an `eth_getLogs` answer omits, adds, reorders or
-alters logs, given block headers and receipts. No request path calls it yet. A header is
-bound when its fields hash to its own `hash`, and its receipts when they rebuild its
-`receiptsRoot`. The bound block keeps its hash, number and ordered logs, with transaction
+alters logs, given block headers and receipts. `Lasso.RPC.LogEvidence` calls it on the
+request path. A header is bound when its fields hash to its own `hash`, and its receipts
+when they rebuild its `receiptsRoot`. The bound block keeps its hash, number and ordered logs, with transaction
 and log indexes derived from receipt order. Unknown header fields, unknown receipt types,
 pre-Byzantium receipts, malformed hex and a wrong root leave the block unverified with a
 named reason.
@@ -648,6 +648,46 @@ empty list of topic alternatives and missing proofs are unverified. Transaction 
 are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
 never convicts. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
+
+### Log evidence check
+
+`Lasso.RPC.LogEvidence` checks an `eth_getLogs` answer against block evidence before the
+runner accepts it, through `Lasso.RPC.LogProof`. `LassoCore.LogEvidence` decides coverage and
+the verdict. A request is covered when its filter names one `blockHash`, or numeric
+`fromBlock` and `toBlock` at most two blocks apart, and `LogProof` can read its criteria. Any
+other filter is served as before and reported unverified.
+
+When the request sends its first logs attempt, each covered block missing from the cache gets
+one fetch process, claimed per chain and block in ETS, which every request wanting that block
+joins while it runs. A claim whose process died is taken over by the next request that finds
+it. The fetch picks the first of the request's next three candidates from another upstream
+instance, or the attempt's own route when none remains, skipping a route with a declared
+request budget or one that refuses `eth_getBlockByNumber`, `eth_getBlockByHash` or
+`eth_getBlockReceipts`. It reads the header first, as a system request pinned to that route,
+outside the request's send budget. A verified header counts only for the block the request
+names, by hash or number, and only then is its bloom read. Receipts are read as soon as the
+header shows that any waiting filter's bloom admits the block, or when an answer has rows
+while the header is still out. A node runs at most 32 fetches. Verified headers and blocks
+are cached by hash, with a number-to-hash hint that a later verified header replaces, and
+evicted oldest first past 64 MB for the node.
+
+An accepted answer waits for missing evidence at most 500 ms per request, and never closer
+than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
+for its block, and refutes rows that name that block's hash, without receipts. Otherwise
+`LogProof.compare` judges the whole answer against every requested block. Rows naming another
+hash at a requested height are a possible fork and leave the answer unverified. Late, failed
+or unreadable evidence, a crash, or a full node leaves the answer's bytes unchanged and
+unverified. A contradiction (an omitted, altered, extra or reordered row) releases the answer
+and fails over like a typed head-policy rejection, within the request's pins, deadline and
+send budget, and exhaustion answers `-32000 Upstream logs contradict block evidence`. Missing
+logs in a numbered block that the answer left empty convict only 64 or more blocks below the
+chain's consensus height. Nearer the head, an empty client answer starts the missing-block
+recovery on the evidence route, one extra send; its alternate is served only when it does not
+contradict the evidence and is not missing the same logs, and otherwise the original empty
+answer is served. A matched empty answer skips missing-block recovery. Neither the check nor a
+gap in evidence reports to the answering upstream's breaker. Each check emits
+`[:lasso, :rpc, :log_evidence]` with its verdict, reason, evidence basis (`:independent`,
+`:same_source`, `:cache` or `:none`), wait and evidence calls.
 
 ### Transport Implementations
 
