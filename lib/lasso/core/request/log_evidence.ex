@@ -61,6 +61,8 @@ defmodule Lasso.RPC.LogEvidence do
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
   # Verdicts on which the answer and the evidence disagree without either being shown wrong.
   @disputed [:sources_disagree, :transaction_hash_mismatch]
+  # Verdicts on a re-read block that leave the answer unsettled, so the old evidence stays.
+  @unsettled [:unconfirmed | @disputed]
 
   @type plan :: map() | {:uncovered, atom()} | nil
 
@@ -728,7 +730,7 @@ defmodule Lasso.RPC.LogEvidence do
         {again, plan} = prove_rows(again, plan, rows, until_us)
 
         case confirm(again, plan, rows, channel, until_us) do
-          {{:unverified, reason}, plan} when reason in @disputed ->
+          {{:unverified, reason}, plan} when reason in @unsettled ->
             {verdict, restore(plan, stale, kept)}
 
           settled ->

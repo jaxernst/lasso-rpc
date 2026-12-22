@@ -85,6 +85,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp evidence(conn, request, {:switch, key, before, later}, part),
       do: evidence(conn, request, switched(key, before, later), part)
 
+    # The first `n` evidence reads get `first`, every later one `later`.
+    defp evidence(conn, request, {:counted, key, n, first, later}, part) do
+      seen = :persistent_term.get(key, 0)
+      :persistent_term.put(key, seen + 1)
+      evidence(conn, request, if(seen < n, do: first, else: later), part)
+    end
+
     # The upstream moves to another block at the height once it has served the header.
     defp evidence(conn, request, {:moved, block, _other}, :header),
       do: evidence(conn, request, block, :header)
@@ -335,6 +342,32 @@ defmodule Lasso.Integration.LogEvidenceTest do
     :persistent_term.put(key, true)
     assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
     assert_verdict({:unverified, :sources_disagree}, :same_source)
+    assert_verdict(:matched, :independent)
+  end
+
+  test "a liar's block read again never replaces an honest answer when no header confirms it", %{
+    chain: chain
+  } do
+    key = moved_key(chain)
+    reads = moved_key({chain, :reads})
+    before = invented(:empty_bloom)
+    liar = invented(:moved_log)
+    honest = {:counted, reads, 1, block(), {:slow, 1_500, block()}}
+
+    add_upstreams(chain, [
+      {"a", {:switch, key, [], expected()}, {:switch, key, before, honest}},
+      {"x", {:switch, key, [], rows_of(liar, @wanted)}, {:switch, key, before, liar}}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, [:same_source, :independent])
+
+    :persistent_term.put(key, true)
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :sources_disagree}, [:same_source, :independent])
+    assert_receive {:verdict, _, %{verdict: :unverified, reason: reason}}, 2_000
+    assert reason in [:unconfirmed, :sources_disagree]
   end
 
   test "an honest answer still wins when its upstream supplied the second read", %{chain: chain} do
@@ -1643,6 +1676,34 @@ defmodule Lasso.Integration.LogEvidenceTest do
     )
   end
 
+  # The block with its last @wanted log moved to @absent, so its @wanted rows miss that log.
+  defp invented(:moved_log) do
+    receipts = block()["receipts"]
+
+    index =
+      Enum.find_index(Enum.reverse(receipts), fn receipt ->
+        Enum.any?(receipt["logs"], &(String.downcase(&1["address"]) == @wanted))
+      end)
+
+    receipts =
+      List.update_at(receipts, length(receipts) - 1 - index, fn receipt ->
+        Map.update!(receipt, "logs", fn logs ->
+          position =
+            length(logs) - 1 -
+              Enum.find_index(Enum.reverse(logs), &(String.downcase(&1["address"]) == @wanted))
+
+          List.update_at(logs, position, &%{&1 | "address" => @absent})
+        end)
+      end)
+
+    {:ok, root} = Lasso.RPC.LogProof.receipts_root(receipts)
+
+    invented(
+      %{"receiptsRoot" => hash_hex(root), "logsBloom" => "0x" <> String.duplicate("ff", 256)},
+      receipts
+    )
+  end
+
   defp invented(changes, receipts) do
     header = Map.merge(block()["header"], changes)
     {:ok, encoded, _claim} = LassoCore.LogProof.header(header)
@@ -1652,12 +1713,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   # The rows a provider would answer for @absent from the block `invented(:absent_log)` describes.
-  defp forged_rows do
-    %{"header" => header, "receipts" => receipts} = invented(:absent_log)
+  defp forged_rows, do: rows_of(invented(:absent_log), @absent)
 
+  # The rows a provider would answer for `address` from `block`.
+  defp rows_of(%{"header" => header, "receipts" => receipts}, address) do
     for receipt <- receipts,
         log <- receipt["logs"],
-        log["address"] == @absent,
+        String.downcase(log["address"]) == address,
         do: Map.put(log, "blockHash", header["hash"])
   end
 
