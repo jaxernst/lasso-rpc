@@ -1,102 +1,186 @@
 #!/usr/bin/env bash
-# Checks store.sh against a local bare repository: the branch is created on first use, the first
-# accepted attempt for a day wins, later ones and failed ones are kept as attempts, the day is never
-# changed, and history only ever gains files.
+# Checks store.sh against a local bare repository: only allow-listed files are stored, provider error
+# text never is, each acceptance rule refuses on its own, the first accepted attempt for a day wins,
+# a refused attempt keeps only run.json and checks.json, history only gains files, and a push over a
+# moved branch is retried once and never forced.
 # Usage: store.test.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
 store="$here/store.sh"
 work=$(mktemp -d)
 trap 'rm -rf "$work"' EXIT
-remote="file://$work/data.git"
+bare=$work/data.git
+remote="file://$bare"
 branch=data
 sha=0123456789abcdef0123456789abcdef01234567
-git init -q --bare "$work/data.git"
+secret=node7.provider.example
+git init -q --bare "$bare"
 
 fail() { echo "not ok: $1" >&2; exit 1; }
 ok() { echo "ok: $1"; }
 
-# An attempt as run.sh leaves it, with a summary of the given kind and scope started now.
+# A clean attempt as run.sh leaves it: a valid live daily run, with provider text naming $secret in
+# every field that can carry it, and files that must never be stored. AT overrides startedAt.
 attempt() {
-  local dir=$work/attempt-$1 kind=$2 scope=$3 exit=${4:-0} now run
+  local dir=$work/attempt-$1 kind=${2:-live} scope=${3:-daily} now at run d
   now=$(date -u +%Y-%m-%dT%H:%M:%SZ)
-  run="$(tr -d ':-' <<< "$now")-$scope"
-  mkdir -p "$dir/evidence/$run"
+  at=${AT:-${now%Z}.123Z}
+  run="$(sed -E 's/[-:]//g; s/\.[0-9]+Z$/Z/' <<< "$at")-daily"
+  d=$dir/evidence/$run
+  mkdir -p "$d/frozen" "$d/logs" "$d/lasso-data"
   echo "$now" > "$dir/started-at"
   echo "$now" > "$dir/finished-at"
-  echo "runner output" > "$dir/runner.log"
-  jq -n --argjson exit "$exit" '{runnerExit: $exit, loopbackOnly: true, listeners: []}' > "$dir/checks.json"
-  jq -n --arg kind "$kind" --arg scope "$scope" --arg sha "$sha" --arg at "${now%Z}.123Z" \
-    '{schema: 1, kind: $kind, scope: $scope, gitSha: $sha, startedAt: $at, finishedAt: $at}' > "$dir/evidence/$run/summary.json"
+  echo "runner output naming $secret" > "$dir/runner.log"
+  echo '{"finished": true, "runnerExit": 0, "stoppedBy": null, "samples": 5, "loopbackOnly": true, "listeners": [{"class": "loopback", "process": "node"}]}' > "$dir/checks.json"
+  local reason="eth_chainId: -32603 upstream at $secret refused"
+  jq -n --arg kind "$kind" --arg scope "$scope" --arg sha "$sha" --arg at "$at" --arg reason "$reason" '{
+    schema: 1, kind: $kind, scope: $scope, gitSha: $sha, startedAt: $at, finishedAt: $at,
+    upstreams: [{slug: "a", eligible: false, reason: $reason}, {slug: "b", eligible: true}],
+    workloads: [{id: "w", verdict: "inconclusive", reason: "upstream a was not eligible: \($reason). Useful: 1/1"}]
+  }' > "$d/summary.json"
+  jq -n --arg reason "$reason" '{upstreams: [{slug: "a", eligible: false, reason: $reason}, {slug: "b", eligible: true}], stopReason: null}' > "$d/provenance.json"
+  echo '[]' > "$d/frozen/workloads.json"
+  echo '{}' > "$d/frozen/plan.json"
+  printf '%s  workloads.json\n%s  plan.json\n' aaaa bbbb > "$d/frozen/SHA256SUMS"
+  echo "unlisted" > "$d/frozen/unlisted.yml"
+  echo "{\"t\": 1.5, \"tag\": \"lasso\", \"rpcError\": {\"code\": -32000, \"message\": \"header not found at $secret\"}}" > "$d/calls.ndjson"
+  echo "{\"round\": 1, \"requests\": [{\"error\": \"rpc -32000: header not found at $secret\"}, {\"error\": null}]}" > "$d/requests.ndjson"
+  echo "{\"key\": \"k\", \"agreed\": false, \"answers\": [\"0xab\", {\"error\": \"eth_call: -32000 reverted at $secret\"}]}" > "$d/references.ndjson"
+  echo '{"round": 1, "outcome": "useful"}' > "$d/outcomes.ndjson"
+  jq -nc --arg body "{\"error\": {\"code\": 429, \"message\": \"slow down, $secret\"}}" '{t: 2, status: 429, headers: {"retry-after": "1"}, body: $body}' > "$d/throttles.ndjson"
+  for f in warmup.ndjson extra.txt future.ndjson erl_crash.dump logs/lasso.log lasso-data/state; do echo "$secret" > "$d/$f"; done
   echo "$dir"
 }
+# The attempt's run directory.
+rundir() { echo "$1"/evidence/*/; }
 record() {
   local code=0
   GITHUB_RUN_ID=$1 GITHUB_RUN_ATTEMPT=0 "$store" record "$2" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
   echo "$code"
 }
-tree() { git --git-dir="$work/data.git" ls-tree -r --name-only "$branch"; }
+tree() { git --git-dir="$bare" ls-tree -r --name-only "$branch"; }
+show() { git --git-dir="$bare" show "$branch:$1"; }
+# The files a refused attempt stored, relative to attempts/<id>/.
+attempt_files() { tree | sed -n "s#^attempts/[^/]*-run$1-0/##p" | sort | tr '\n' ' '; }
+# Records attempt $2 as run $1 and expects a refusal with a reason matching $3 and only run.json and
+# checks.json stored.
+refused() {
+  local code
+  code=$(record "$1" "$2")
+  [[ $code == 3 ]] || fail "$4: expected a refusal, got exit $code: $(cat "$work/out")"
+  grep -q -- "$3" "$work/out" || fail "$4: the reason does not say \"$3\": $(cat "$work/out")"
+  [[ $(attempt_files "$1") == "checks.json run.json " || ( $(attempt_files "$1") == "run.json " && ! -f "$2/checks.json" ) ]] ||
+    fail "$4: stored more than run.json and checks.json: $(attempt_files "$1")"
+  ok "$4"
+}
 day=$(date -u +%F)
 
-"$store" taken "$remote" "$branch" "$day" && fail "a missing branch reports the day as taken"
-ok "a missing branch leaves the day free"
+code=0; "$store" taken "$remote" "$branch" "$day" || code=$?
+[[ $code == 1 ]] || fail "a missing branch did not report the day free (exit $code)"
+code=0; "$store" taken "file://$work/nowhere.git" "$branch" "$day" 2> /dev/null || code=$?
+[[ $code == 4 ]] || fail "an unreadable remote did not report an error (exit $code)"
+ok "taken: a missing branch leaves the day free and an unreadable remote is an error"
 
-[[ $(record 1 "$(attempt 1 mock mock)") == 3 ]] || fail "a mock attempt was not refused: $(cat "$work/out")"
+refused 1 "$(attempt 1 mock mock)" 'summary kind is "mock"' "a mock attempt is refused"
 tree | grep -qx README.md || fail "the new branch has no README"
-tree | grep -q '^attempts/[^/]*-run1-0/evidence/[^/]*-mock/summary.json$' || fail "the refused attempt kept no evidence"
-tree | grep -q '^days/' && fail "a mock attempt became a day"
-ok "the first attempt creates the branch and a refused attempt is kept"
 
-[[ $(record 2 "$(attempt 2 live daily 1)") == 3 ]] || fail "a failed runner was accepted"
-grep -q "the runner exited 1" "$work/out" || fail "the failed runner's reason is missing"
-ok "a failed runner is kept as a refused attempt"
+a=$(attempt 2); jq '.runnerExit = 1' "$a/checks.json" > "$work/c" && mv "$work/c" "$a/checks.json"
+refused 2 "$a" "the runner exited 1" "a runner that exited 1 is refused"
+mkdir "$work/attempt-3"
+refused 3 "$work/attempt-3" "run.sh did not run" "an attempt where run.sh never ran is refused"
+mkdir "$work/attempt-4"; echo failure > "$work/attempt-4/compare-result"
+refused 4 "$work/attempt-4" "the compare job ended as failure" "an attempt lost with its compare job is refused"
+a=$(attempt 5); echo '{"finished": false}' > "$a/checks.json"
+refused 5 "$a" "run.sh was stopped before it recorded" "an attempt whose run.sh was killed is refused"
+a=$(attempt 6); jq '.runnerExit = 143 | .stoppedBy = "TERM"' "$a/checks.json" > "$work/c" && mv "$work/c" "$a/checks.json"
+refused 6 "$a" "stopped by SIGTERM" "a run stopped by a timeout is refused"
+a=$(attempt 7); echo '{"finished": true, "runnerExit": null, "missingTools": ["ss"]}' > "$a/checks.json"
+refused 7 "$a" "missing on the runner: ss" "a runner without ss is refused"
+a=$(attempt 8); jq '.samples = 0' "$a/checks.json" > "$work/c" && mv "$work/c" "$a/checks.json"
+refused 8 "$a" "ss took no listener sample" "a run with no ss sample is refused"
+a=$(attempt 9); jq '.loopbackOnly = false' "$a/checks.json" > "$work/c" && mv "$work/c" "$a/checks.json"
+refused 9 "$a" "a listener was not on loopback" "a listener beyond loopback is refused"
+a=$(attempt 10); mkdir -p "$(rundir "$a")release/lasso"
+refused 10 "$a" "cleanup did not finish" "a run that left release/ is refused"
+a=$(attempt 11); jq --arg s 1111111111111111111111111111111111111111 '.gitSha = $s' "$(rundir "$a")summary.json" > "$work/s" && mv "$work/s" "$(rundir "$a")summary.json"
+refused 11 "$a" "not the pinned runner commit" "a summary from another commit is refused"
+a=$(AT=2001-01-01T00:00:00.000Z attempt 12)
+refused 12 "$a" "summary times fall outside this attempt" "a summary started outside the attempt is refused"
+a=$(attempt 13); mv "$(rundir "$a")" "$a/evidence/other-daily"
+refused 13 "$a" "not named after the summary startedAt" "a misnamed run directory is refused"
+a=$(attempt 14); cp -R "$(rundir "$a")" "$a/evidence/second-daily"
+refused 14 "$a" "2 run directories with a summary.json" "two summaries are refused"
+a=$(attempt 15); jq '.pad = ("x" * 530000)' "$(rundir "$a")summary.json" > "$work/s" && mv "$work/s" "$(rundir "$a")summary.json"
+refused 15 "$a" "over 512 KiB" "a summary over 512 KiB is refused"
+a=$(attempt 16); rm "$(rundir "$a")calls.ndjson"
+refused 16 "$a" "the evidence lacks calls.ndjson" "evidence a rescore needs is required"
+tree | grep -q '^days/' && fail "a refused attempt became a day"
 
-mkdir "$work/attempt-7"
-[[ $(record 7 "$work/attempt-7") == 3 ]] || fail "an attempt whose runner never started was not kept: $(cat "$work/out")"
-grep -q "the runner did not run" "$work/out" || fail "the never-started attempt's reason is missing"
-ok "an attempt whose runner never started is kept as a refused attempt"
-
-big=$(attempt 6 live daily)
-summary=$(echo "$big"/evidence/*/summary.json)
-jq '.pad = ("x" * 530000)' "$summary" > "$work/big.json"
-mv "$work/big.json" "$summary"
-[[ $(record 6 "$big") == 3 ]] || fail "a summary over 512 KiB was not refused: $(cat "$work/out")"
-grep -q "over 512 KiB" "$work/out" || fail "the oversized summary's reason is missing"
-ok "a summary over 512 KiB is kept as a refused attempt"
-
-[[ $(record 3 "$(attempt 3 live daily)") == 0 ]] || fail "a live daily attempt was refused: $(cat "$work/out")"
-tree | grep -qx "days/$day.json" || fail "the accepted day has no summary"
-run=$(tree | sed -n 's#^days/evidence/\([^/]*\)/summary.json$#\1#p')
-[[ $run == "$(git --git-dir="$work/data.git" show "$branch:days/$day.json" | jq -r '.startedAt | gsub("[-:]"; "") | sub("\\.[0-9]+Z$"; "Z")')-daily" ]] || fail "the evidence is not named after the summary's startedAt"
-[[ $(git --git-dir="$work/data.git" rev-parse "$branch:days/$day.json") == $(git --git-dir="$work/data.git" rev-parse "$branch:days/evidence/$run/summary.json") ]] || fail "the day's summary differs from its evidence"
-for f in run.json runner.log checks.json; do tree | grep -qx "days/evidence/$run/$f" || fail "the day's evidence has no $f"; done
-[[ $(git --git-dir="$work/data.git" show "$branch:days/evidence/$run/run.json" | jq -r .outcome) == accepted ]] || fail "run.json does not say accepted"
+a=$(attempt 20)
+[[ $(record 20 "$a") == 0 ]] || fail "a valid live daily attempt was refused: $(cat "$work/out")"
+run=$(basename "$(rundir "$a")")
+want="days/$day.json
+days/evidence/$run/calls.ndjson
+days/evidence/$run/checks.json
+days/evidence/$run/frozen/SHA256SUMS
+days/evidence/$run/frozen/plan.json
+days/evidence/$run/frozen/workloads.json
+days/evidence/$run/outcomes.ndjson
+days/evidence/$run/provenance.json
+days/evidence/$run/references.ndjson
+days/evidence/$run/requests.ndjson
+days/evidence/$run/run.json
+days/evidence/$run/throttles.ndjson"
+[[ $(tree | grep '^days/' | sort) == "$want" ]] || fail "the accepted day stored other files than the allow-list: $(tree | grep '^days/')"
+[[ $(show "days/evidence/$run/run.json" | jq -r .outcome) == accepted ]] || fail "run.json does not say accepted"
 "$store" taken "$remote" "$branch" "$day" || fail "the stored day is reported free"
-ok "the first live daily attempt becomes days/<day>.json with its evidence at days/evidence/<run>/"
+ok "an accepted day stores exactly the allow-listed files"
 
-before=$(git --git-dir="$work/data.git" rev-parse "$branch:days")
-[[ $(record 4 "$(attempt 4 live daily)") == 3 ]] || fail "a second attempt for the day was accepted"
-grep -q "was already stored" "$work/out" || fail "the second attempt does not say the day was stored"
-[[ $(git --git-dir="$work/data.git" rev-parse "$branch:days") == "$before" ]] || fail "the stored day changed"
-tree | grep -q '^attempts/.*-run4-0/run.json$' || fail "the second attempt was not kept"
-ok "a later attempt for a stored day is kept apart and the day is unchanged"
+[[ -z $(git --git-dir="$bare" grep -l "$secret" "$branch" || true) ]] || fail "provider text reached the branch: $(git --git-dir="$bare" grep -l "$secret" "$branch")"
+show "days/evidence/$run/calls.ndjson" | jq -e '.rpcError == {code: -32000, category: "server_error"}' > /dev/null || fail "calls.ndjson rpcError is not code and category"
+show "days/evidence/$run/requests.ndjson" | jq -e '.requests == [{error: "rpc -32000 (server_error)"}, {error: null}]' > /dev/null || fail "requests.ndjson errors are not code and category"
+show "days/evidence/$run/throttles.ndjson" | jq -e '.body == {code: 429, category: "rate_limited"}' > /dev/null || fail "throttles.ndjson body is not code and category"
+reason=$(show "days/evidence/$run/provenance.json" | jq -r '.upstreams[0].reason')
+[[ $reason == "eth_chainId: -32603 (internal_error)" ]] || fail "the eligibility reason was not redacted: $reason"
+show "days/$day.json" | jq -e --arg r "$reason" '.upstreams[0].reason == $r and .workloads[0].reason == "upstream a was not eligible: \($r). Useful: 1/1"' > /dev/null ||
+  fail "the summary's reasons were not rewritten like provenance"
+ok "provider error text is replaced by code and category everywhere, consistently"
 
-[[ -z $(git --git-dir="$work/data.git" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
-[[ $(git --git-dir="$work/data.git" rev-list --count "$branch") == 6 ]] || fail "expected six commits"
+before=$(git --git-dir="$bare" rev-parse "$branch:days")
+refused 21 "$(attempt 21)" "days/$day.json was already stored" "a later attempt for a stored day is refused"
+[[ $(git --git-dir="$bare" rev-parse "$branch:days") == "$before" ]] || fail "the stored day changed"
+
+[[ -z $(git --git-dir="$bare" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
 ok "every commit only adds files"
 
-# Someone else moves the branch between store.sh's clone and its push: a post-checkout hook in
-# the clone's template moves it. A force push would overwrite the move; the push must fail instead.
-git clone -q "$remote" "$work/other" 2>/dev/null
-git -C "$work/other" -c user.name=t -c user.email=t@t commit -q --allow-empty -m other
-moved=$(git -C "$work/other" rev-parse HEAD)
-git -C "$work/other" push -q origin "HEAD:refs/heads/elsewhere"
-mkdir -p "$work/template/hooks"
-printf '#!/bin/sh\ngit --git-dir="%s" update-ref refs/heads/%s %s\n' "$work/data.git" "$branch" "$moved" > "$work/template/hooks/post-checkout"
-chmod +x "$work/template/hooks/post-checkout"
+# Someone else moves the branch between store.sh's clone and its push: a post-checkout hook in the
+# clone's template adds a commit to the remote. Once, the store retries and lands on top of it;
+# every time, it fails. Either way the other commit stays.
+hook() {
+  mkdir -p "$work/template/hooks"
+  cat > "$work/template/hooks/post-checkout" <<EOF
+#!/bin/sh
+[ -e "$work/moved-once" ] && [ "$1" = once ] && exit 0
+touch "$work/moved-once"
+new=\$(git --git-dir="$bare" commit-tree -p $branch -m other "$branch^{tree}")
+git --git-dir="$bare" update-ref refs/heads/$branch "\$new"
+echo "\$new" > "$work/moved"
+EOF
+  chmod +x "$work/template/hooks/post-checkout"
+}
+hook once
 code=0
-GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=5 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 5 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
-[[ $code == 1 ]] || fail "a push over a moved branch did not fail (exit $code): $(cat "$work/out")"
-grep -q "nothing was overwritten" "$work/out" || fail "the refused push does not say so"
-[[ $(git --git-dir="$work/data.git" rev-parse "$branch") == "$moved" ]] || fail "the moved branch was overwritten"
-ok "a push over a moved branch fails without overwriting it"
+GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=30 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 30 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+[[ $code == 3 ]] || fail "a store raced once did not succeed on its retry (exit $code): $(cat "$work/out")"
+grep -q "retrying once" "$work/out" || fail "the raced store did not retry"
+git --git-dir="$bare" merge-base --is-ancestor "$(cat "$work/moved")" "$branch" || fail "the retry overwrote the other commit"
+ok "a store raced once retries from a fresh clone and keeps the other commit"
+
+rm -f "$work/moved-once"
+hook always
+code=0
+GIT_TEMPLATE_DIR=$work/template GITHUB_RUN_ID=31 GITHUB_RUN_ATTEMPT=0 "$store" record "$(attempt 31 mock mock)" "$remote" "$branch" "$sha" > "$work/out" 2>&1 || code=$?
+[[ $code == 1 ]] || fail "a store raced twice did not fail (exit $code): $(cat "$work/out")"
+grep -q "nothing was overwritten" "$work/out" || fail "the failed store does not say so"
+[[ $(git --git-dir="$bare" rev-parse "$branch") == "$(cat "$work/moved")" ]] || fail "the moved branch was overwritten"
+ok "a store raced twice fails without overwriting the branch"
