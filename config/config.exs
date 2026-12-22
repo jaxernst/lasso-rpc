@@ -24,6 +24,10 @@ config :lasso, :block_publication_repo, Lasso.BlockPublication.Repo
 config :lasso, LassoWeb.Endpoint,
   url: [host: "localhost"],
   adapter: Phoenix.Endpoint.Cowboy2Adapter,
+  # How long a kept-alive connection waits for its next request. Cowboy's 5 s default
+  # equals Node's agent timeout, so a Node client could send on a socket as it closed.
+  # 65 s outlasts common clients and 60 s load balancers, so they close first.
+  http: [protocol_options: [request_timeout: 65_000]],
   render_errors: [
     formats: [json: LassoWeb.ErrorJSON],
     layout: false
