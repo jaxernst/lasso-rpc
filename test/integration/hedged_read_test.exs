@@ -130,6 +130,28 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("late-hedge") == 2
   end
 
+  test "a hedge passes a provider whose circuit is open", %{chain: chain} do
+    setup_providers([
+      %{id: "open-hangs", priority: 10, behavior: answers_after("open-hangs", 3_000)},
+      %{id: "open-circuit", priority: 20, behavior: answers_after("open-circuit", 0)},
+      %{id: "open-next", priority: 30, behavior: answers_after("open-next", 0)}
+    ])
+
+    instance = Lasso.Providers.Catalog.lookup_instance_id("public", chain, "open-circuit")
+    breaker = {instance, :http}
+    Lasso.Core.Support.CircuitBreaker.open(breaker)
+    assert Lasso.Core.Support.CircuitBreaker.get_state(breaker).state == :open
+
+    {elapsed_ms, response} = timed(fn -> rpc(chain, "eth_getBalance", @balance) end)
+
+    assert %{"result" => "0x1"} = response
+    assert response["lasso_meta"]["selected_provider"]["id"] == "open-next"
+    assert elapsed_ms < 1_000
+    assert calls("open-hangs") == 1
+    assert calls("open-circuit") == 0
+    assert calls("open-next") == 1
+  end
+
   test "a hedge's error waits while the first attempt can still answer", %{chain: chain} do
     setup_providers([
       %{id: "answers-late", priority: 10, behavior: answers_after("answers-late", 400)},
