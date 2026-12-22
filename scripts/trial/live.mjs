@@ -199,6 +199,11 @@ const VERSION_BEFORE = /(?:\b(?:erts|otp|elixir|erlang|version|vsn|node)[\s:=-]*
 const sanitize = (text) => redactions.reduce((s, [p, label]) => s.split(p).join(label), String(text))
   .replace(/\b(?!127\.0\.0\.1\b)(?:\d{1,3}\.){3}\d{1,3}\b(?!\.\d)/g, (ip, at, all) => (VERSION_BEFORE.test(all.slice(Math.max(0, at - 12), at)) ? ip : "<ip>"))
   .replace(/\b([0-9a-f]{1,4}:){4,7}[0-9a-f]{1,4}\b/gi, "<ip>");
+// An existing directory inside the repository, relative to its root; null for any other.
+const repoRelative = (dir) => {
+  const rel = path.relative(fs.realpathSync(REPO), fs.realpathSync(dir));
+  return rel && rel.split(path.sep)[0] !== ".." && !path.isAbsolute(rel) ? rel : null;
+};
 
 function freePort() {
   return new Promise((resolve, reject) => {
@@ -485,7 +490,7 @@ async function main() {
   for (const d of ["frozen", "logs"]) fs.mkdirSync(path.join(runDir, d), { recursive: true });
   redact(runDir, "<run>");
   const command = sanitize(["scripts/trial/live.sh", ...process.argv.slice(2)].join(" "));
-  say(`run directory ${sanitize(runDir)}`);
+  say(`run directory ${repoRelative(runDir) ?? sanitize(runDir)}`);
 
   // Upstreams: real endpoints, or local mocks. The second mock is slower and answers every 7th
   // read wrongly; a mock slug starting with "dead" points at a closed port, and one starting with

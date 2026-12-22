@@ -425,7 +425,19 @@ The URLs are written into the configuration files under `results/<run>/`. If the
 scripts/trial/live.sh --out scripts/trial/results/live-<name>
 ```
 
-`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
+`live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. A default run takes about 6 minutes: 30 s of settling, then a warm-up round and 8 scored rounds of about 35 s each. `--help` lists every option and environment variable.
+
+It needs:
+
+- Node.js 22 or later, the version CI uses.
+- macOS on Apple silicon or Linux on x86_64 or aarch64, the platforms with a pinned Lasso archive.
+- npm. The first run that includes the pinned client installs it from `live/viem/package-lock.json` with `npm ci --ignore-scripts`.
+- Network access to GitHub releases for the pinned Lasso archive and router binary, to the npm registry, and to the upstreams. Downloads are kept in `LIVE_CACHE` and checked against `live/pins.json` on every run.
+- `tar`, and against real upstreams `lsof`, which the runner uses to check that nothing listens beyond loopback.
+
+A default `--mock` run starts only the direct candidates, so it needs no downloads, npm or network.
+
+Bear in mind:
 
 - `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
 - `ROUTING_PROOF_DIR` overrides `--out`.
@@ -438,6 +450,10 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
+A healthy `--mock` run takes about 15 seconds and exits 0. It prints the run directory, both mocks as `eligible`, the warm-up round, 8 round lines with every action sent (`24/24 actions sent` for the two default candidates), one verdict line per workload and the summary path. Every verdict is `inconclusive`, and that is expected. Lasso runs only when `--candidates` names it, and the second mock answers every 7th state read wrongly, so the reference reads often disagree and more than 10% of each candidate's actions are unverifiable. A run with fewer `--rounds` can also fall below the verdict floor.
+
+`<candidate> call counts disagree (counter N, log N, categorized N)` means the run counted that candidate's upstream dispatches three ways and got different numbers: the proxy's counter, the forwarded lines in `calls.ndjson`, and the lines scoring sorted into setup, teardown, requests, retries, hedges and probes. The proxy logs every dispatch it counts, including those still in flight when it closes, so the three should match. When they do not, the call evidence is incomplete and every workload in the run is inconclusive. Check that `calls.ndjson` is complete and is the file the run wrote; a rescore takes the counter from `provenance.json` and the log from `calls.ndjson`. If `log` and `categorized` differ, the scoring code dropped or double-counted a dispatch, and rescoring the run directory reproduces it.
 
 ### Daily run on GitHub Actions
 
