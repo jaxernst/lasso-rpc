@@ -109,7 +109,9 @@ defmodule Lasso.Observations.HeadComparison do
   def derive(chain_id, observations, %Policy{} = policy, now_ms, revision \\ 0, scope_id \\ nil)
       when is_integer(chain_id) and chain_id > 0 and is_list(observations) and
              is_integer(now_ms) and is_integer(revision) and revision >= 0 do
-    observations = Enum.filter(observations, &match?(%HeadObservation{chain_id: ^chain_id}, &1))
+    observations =
+      for %HeadObservation{chain_id: ^chain_id} = observation <- observations,
+          do: HeadObservation.current_header(observation, now_ms, policy.reference_freshness_ms)
 
     selected_observations =
       observations
@@ -169,11 +171,14 @@ defmodule Lasso.Observations.HeadComparison do
       spread: spread(votes),
       computed_at_ms: now_ms,
       valid_through_ms:
-        valid_through_ms(
-          if(qualified?, do: support, else: votes),
-          now_ms,
-          policy.reference_freshness_ms
-        ),
+        Enum.min([
+          valid_through_ms(
+            if(qualified?, do: support, else: votes),
+            now_ms,
+            policy.reference_freshness_ms
+          )
+          | carried_headers_through_ms(selected_observations, policy)
+        ]),
       revision: revision,
       route_heads:
         for observation <- observations,
@@ -206,7 +211,8 @@ defmodule Lasso.Observations.HeadComparison do
       )
       when is_integer(now_ms) do
     age_ms = age_ms(observation, now_ms)
-    observation_hash = normalize_hash(observation.block_hash)
+    header = HeadObservation.current_header(observation, now_ms, assessment_policy.freshness_ms)
+    observation_hash = normalize_hash(header.block_hash)
     reference_hash = normalize_hash(Map.get(snapshot, :reference_block_hash))
 
     cond do
@@ -387,6 +393,16 @@ defmodule Lasso.Observations.HeadComparison do
     do: votes |> Enum.map(& &1.valid_through_ms) |> Enum.min()
 
   defp age_ms(observation, now_ms), do: max(0, now_ms - observation.observed_at_ms)
+
+  # Every vote's hash shaped the clusters and the reference, so the snapshot expires when a
+  # hash carried from a header older than its height report does.
+  defp carried_headers_through_ms(observations, policy) do
+    for %HeadObservation{block_hash: hash} = observation <- observations,
+        is_binary(normalize_hash(hash)),
+        header_at_ms = HeadObservation.header_observed_at_ms(observation),
+        header_at_ms < observation.observed_at_ms,
+        do: header_at_ms + policy.reference_freshness_ms
+  end
 
   defp select_reference_vote([]), do: nil
 

@@ -4,6 +4,9 @@ defmodule Lasso.Observations.HeadObservation do
 
   The observation records what an upstream instance reported and when Lasso
   received it. Fresh/stale, agreement, and lag verdicts are applied at read time.
+  The block header (`block_hash`, `parent_hash`, `block_timestamp`) keeps its own
+  clock, `header_observed_at_ms`, because a height-only report at the same height
+  renews the height and says nothing about which block sits there.
   Collection metadata may retain a conservative lifetime cap on evidence reuse;
   it does not declare the observation fresh or the provider healthy.
   """
@@ -20,6 +23,7 @@ defmodule Lasso.Observations.HeadObservation do
                 :latency_ms,
                 :sample_interval_ms,
                 :origin_member_id,
+                :header_observed_at_ms,
                 poll_references: [],
                 attributes: %{}
               ]
@@ -39,6 +43,7 @@ defmodule Lasso.Observations.HeadObservation do
           sample_interval_ms: pos_integer() | nil,
           poll_references: [HeadReference.t()],
           origin_member_id: String.t() | nil,
+          header_observed_at_ms: integer() | nil,
           attributes: map()
         }
 
@@ -117,6 +122,24 @@ defmodule Lasso.Observations.HeadObservation do
   @spec with_attributes(t(), map()) :: t()
   def with_attributes(%__MODULE__{} = observation, attributes) when is_map(attributes) do
     %{observation | attributes: Map.merge(observation.attributes, attributes)}
+  end
+
+  @doc "When the block header was observed; `nil` means with the height, at `observed_at_ms`."
+  @spec header_observed_at_ms(t()) :: integer()
+  def header_observed_at_ms(%__MODULE__{header_observed_at_ms: at_ms}) when is_integer(at_ms),
+    do: at_ms
+
+  def header_observed_at_ms(%__MODULE__{observed_at_ms: at_ms}), do: at_ms
+
+  @doc """
+  The observation as a reader with a `window_ms` freshness window sees it at `now_ms`:
+  without its block header once the header is older than the window. Height is untouched.
+  """
+  @spec current_header(t(), integer(), non_neg_integer()) :: t()
+  def current_header(%__MODULE__{} = observation, now_ms, window_ms) do
+    if now_ms - header_observed_at_ms(observation) <= window_ms,
+      do: observation,
+      else: %{observation | block_hash: nil, parent_hash: nil, block_timestamp: nil}
   end
 
   @doc "Returns the request-start reference captured for one exact comparison scope."

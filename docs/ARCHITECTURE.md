@@ -750,7 +750,9 @@ the block even after crediting the blocks the chain could have produced since;
 a route whose round lag exceeds the band and whose observation stays more than
 the band below the height that round said it should have reached gets no credit.
 A route fresh at the qualified reference height on a different hash is
-deferred too. Deferral stays within the route's health tier and never excludes
+deferred too. A height-only report at the stored height renews the height
+and keeps the stored block hash, which still expires on the clock of the
+header that brought it. Deferral stays within the route's health tier and never excludes
 it; see [Head freshness](ROUTING.md#head-freshness). Operator
 assessment is separate: the dashboard compares HTTP observations with the
 reference captured before their poll and WebSocket observations with the
