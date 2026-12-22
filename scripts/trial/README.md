@@ -484,7 +484,7 @@ scripts/trial/live.sh --mode injected --faults <spec.json> --faulted <upstream>
 `--mode injected` puts a fault injector in the recording proxy. A run plays one spec with one upstream in the faulted position. The spec (fields in `live/faults.mjs`) lists phases, typically a healthy control, the fault and a recovery, each with its rounds and the faults it schedules:
 
 - `stall`: hold a read, then forward it after `answerAfterMs`, or drop it at `stallCapMs` when `answerAfterMs` is not set.
-- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`.
+- `delay`: hold a read for `ms` plus a seeded jitter up to `jitterMs`. The schedule fixes which reads are delayed; each hold's length is drawn when the read arrives, per candidate, read and upstream, so hold lengths are not in the frozen schedule.
 - `429`: answer locally with 429 and `Retry-After: retryAfterS`.
 - `lag`: answer a head read with a real earlier reply from the same upstream at least `blocks` behind. It needs `headPoll: true`, which adds a head-polling workload judged by a staleness rule (`headStaleBlocks`, default 2).
 
