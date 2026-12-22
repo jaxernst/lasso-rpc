@@ -95,10 +95,11 @@ until a later round measures it within the band. Client head reads and
 Head comparison takes the chain's block time from the profile's
 `block_time_ms` when it sets one, even when that value is wrong for the chain.
 Otherwise it uses the value Lasso ships for that chain ID in
-`config/profiles/public.yml`, and otherwise 12 s. Each time Lasso loads or
-reloads profiles, it logs a warning naming `block_time_ms` for every chain with
-neither and at least two upstreams, since on a faster chain 12 s blocks make an
-upstream polled a moment ago look behind for blocks it has. The shipped value
+`config/profiles/public.yml`, and otherwise 12 s. For a chain with neither and
+at least two upstreams, Lasso logs a warning naming `block_time_ms` when it
+first publishes that profile's chain and again whenever the chain's
+configuration changes, since on a faster chain 12 s blocks make an upstream
+polled a moment ago look behind for blocks it has. The shipped value
 applies to head comparison: the round credit, the band, the credit for a fixed
 block, the reference window and, under `head_policy`, the floor lifetime (the
 agreement window plus one block time, so 2.25 s rather than 14 s on Arbitrum

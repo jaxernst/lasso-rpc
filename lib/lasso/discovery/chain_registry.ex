@@ -2,14 +2,17 @@ defmodule Lasso.Discovery.ChainRegistry do
   @moduledoc """
   Static registry of known EVM chain metadata.
 
-  Pure data module — no process, no state. Maps chain IDs to human-readable names and block
+  Pure data module with no process or state. Maps chain IDs to human-readable names and block
   times. Block times of shipped chains come from the shipped profile.
   """
 
   @default_block_time_ms 12_000
 
   # The block time of each chain Lasso ships, read from the shipped profile when Lasso is built,
-  # so that profile stays the one place those values are kept.
+  # so that profile stays the one place those values are kept. Operators may edit that file, so
+  # the build does not check it against the host-only list below: a lookup takes the shipped
+  # value, else the host-only value, else 12 s. A test holds the committed file to exactly one
+  # block time per registry chain.
   @shipped_profile Path.expand("../../../config/profiles/public.yml", __DIR__)
   @external_resource @shipped_profile
 
@@ -20,17 +23,6 @@ defmodule Lasso.Discovery.ChainRegistry do
     |> List.last()
     |> YamlElixir.read_from_string!()
     |> Map.fetch!("chains")
-
-  shipped_ids = for {_name, %{"chain_id" => id}} <- shipped_chains, do: id
-
-  case Enum.uniq(shipped_ids -- Enum.uniq(shipped_ids)) do
-    [] ->
-      :ok
-
-    duplicates ->
-      raise ArgumentError,
-            "config/profiles/public.yml lists chain_id #{Enum.join(duplicates, ", ")} more than once"
-  end
 
   shipped_block_times =
     for {_name, %{"chain_id" => id, "block_time_ms" => ms}} <- shipped_chains,
@@ -54,12 +46,6 @@ defmodule Lasso.Discovery.ChainRegistry do
     10_143 => 400,
     42_431 => 1_000
   }
-
-  for id <- shipped_ids, Map.has_key?(@host_block_times, id) do
-    raise ArgumentError,
-          "chain_id #{id} is in config/profiles/public.yml, so remove it from the " <>
-            "registry's host-only block times"
-  end
 
   @type chain_info :: %{
           name: String.t(),
@@ -181,20 +167,6 @@ defmodule Lasso.Discovery.ChainRegistry do
     }
   }
 
-  # Every chain the registry names has a block time on exactly one list: shipped in
-  # `public.yml`, or host-only above.
-  for id <- Map.keys(@chains),
-      Map.has_key?(@shipped_block_times, id) == Map.has_key?(@host_block_times, id) do
-    raise ArgumentError,
-          "registry chain_id #{id} needs a block time in config/profiles/public.yml or in the " <>
-            "registry's host-only block times, not both or neither"
-  end
-
-  for id <- Map.keys(@host_block_times), not Map.has_key?(@chains, id) do
-    raise ArgumentError,
-          "host-only block time for chain_id #{id}, which the registry does not name"
-  end
-
   @spec known_ids() :: [pos_integer()]
   def known_ids, do: Map.keys(@chains)
 
@@ -205,6 +177,10 @@ defmodule Lasso.Discovery.ChainRegistry do
       info -> {:ok, Map.put(info, :block_time_ms, block_time_ms_for(chain_id))}
     end
   end
+
+  @doc false
+  @spec host_block_times() :: %{pos_integer() => pos_integer()}
+  def host_block_times, do: @host_block_times
 
   @doc "The block time Lasso ships for a chain, or `nil` when it ships none."
   @spec shipped_block_time_ms(integer()) :: pos_integer() | nil

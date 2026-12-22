@@ -801,6 +801,13 @@ polling and observation freshness read only the profile's own value. The
 agreement window is 2 seconds. These are local observations, not fork finality or
 fleet-wide consensus.
 
+Head comparison falls back to the shipped block time because a profile that
+leaves `block_time_ms` out on a fast chain otherwise compares heads at 12 s
+blocks. That makes an upstream polled a moment ago look behind for blocks it
+already has, so an upstream that is never observed wins reads of new blocks.
+Head polling stays on the profile's own value so that the fallback never
+changes how often Lasso calls an upstream.
+
 When recent WebSocket facts report different concrete hashes at the same
 height, height alignment cannot qualify them. A strict physical majority must
 report the same hash at that height; unknown hashes cannot break the tie. This

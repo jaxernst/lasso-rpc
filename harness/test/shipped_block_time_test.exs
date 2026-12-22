@@ -87,20 +87,31 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
     assert credited(@unknown, nil) == {12_000, true}
   end
 
-  # With one upstream there are no heads to compare, so the warning would only be noise.
+  # The warning is logged when a profile's chain is first published. Publishing another profile
+  # does not repeat it, and a chain with one upstream has no heads to compare, so it gets none.
   @tag timeout: 60_000
-  test "an unknown chain with one upstream logs no warning" do
-    fleet = Fleet.start!(self(), "block-time-single")
+  test "the unset-chain warning is logged once per profile and never for one upstream" do
+    fleets = Enum.map(~w(first second single), &Fleet.start!(self(), "block-time-#{&1}"))
+    [first, second, single] = fleets
 
     try do
-      {tenant, log} =
-        ExUnit.CaptureLog.with_log([level: :warning], fn -> Tenant.open!([fleet]) end)
+      {pair, pair_log} =
+        ExUnit.CaptureLog.with_log([level: :warning], fn -> Tenant.open!([first, second]) end)
 
-      Tenant.close!(tenant)
-      assert tenant.chain_id == @unknown
-      refute log =~ "Chain #{@unknown} in profile #{tenant.profile} sets no block_time_ms"
+      try do
+        {lone, lone_log} =
+          ExUnit.CaptureLog.with_log([level: :warning], fn -> Tenant.open!([single]) end)
+
+        Tenant.close!(lone)
+        assert pair.chain_id == @unknown and lone.chain_id == @unknown
+        assert pair_log =~ warning(pair)
+        refute lone_log =~ warning(pair)
+        refute lone_log =~ warning(lone)
+      after
+        Tenant.close!(pair)
+      end
     after
-      Fleet.stop(fleet)
+      Enum.each(fleets, &Fleet.stop/1)
     end
   end
 
@@ -124,8 +135,7 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
         end)
 
       try do
-        warning = "Chain #{chain_id} in profile #{tenant.profile} sets no block_time_ms"
-        {Chain.credited_block_time!(tenant, started), log =~ warning}
+        {Chain.credited_block_time!(tenant, started), log =~ warning(tenant)}
       after
         Tenant.close!(tenant)
       end
@@ -133,6 +143,9 @@ defmodule Lasso.Harness.ShippedBlockTimeTest do
       Enum.each(fleets, &Fleet.stop/1)
     end
   end
+
+  defp warning(tenant),
+    do: "Chain #{tenant.chain_id} in profile #{tenant.profile} sets no block_time_ms"
 
   defp polled(times, count) when length(times) >= count, do: {:ok, times}
   defp polled(times, _count), do: length(times)
