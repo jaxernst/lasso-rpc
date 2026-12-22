@@ -66,10 +66,12 @@ defmodule LassoCore.Engine do
   pending and answers at the deadline if that attempt never ends. If that attempt
   fails too, the walk goes on past the held error, where the serial walk might
   have returned it, because the Engine cannot see whether a steer would have
-  skipped that candidate. That can cost one more send and return the error as
-  late as the deadline; it never loses an answer. The held error remains the
-  request's error, and a later definitive error other than a revert does not
-  replace it.
+  skipped that candidate. That can spend sends the serial walk would not, within
+  the cap, and return the error as late as the deadline; it never loses an
+  answer. The request's error is the definitive error the serial walk reaches
+  first: the earliest sent until a missing block steers the walk, and after a
+  steer, the held error unless a lead sent before it errs. A revert still
+  settles at once.
 
   `hedge_send: :spare` lets the first hedge dispatched add one send to
   `max_sends`, whether or not that hedge is sent. A hedge spends a send the
@@ -127,7 +129,8 @@ defmodule LassoCore.Engine do
       budget_retry_at_us: :none,
       stop_dispatch: :none,
       lead: :none,
-      held: :none
+      held: :none,
+      steered: false
     }
   end
 
@@ -229,8 +232,9 @@ defmodule LassoCore.Engine do
   # the other one could still answer, since the serial walk might reach that answer first or
   # steer past the erroring candidate. It is the answer at the deadline. If the other attempt
   # fails too, the walk goes on past it: the Engine cannot see whether a steer would have
-  # skipped the held candidate, and walking on never loses an answer. The first held error
-  # stays the request's error.
+  # skipped the held candidate, and walking on never loses an answer. The held error is the
+  # one the serial walk reaches first: attempts follow its order until a missing block steers
+  # the walk, and after that only a lead is surely reached before the attempts sent after it.
   defp record(
          %{pending: [_other], lead: lead, held: held} = state,
          id,
@@ -238,25 +242,29 @@ defmodule LassoCore.Engine do
          _now_us
        )
        when id != lead and category != :execution_revert do
-    held = if held == :none, do: id, else: held
+    held = if serial_first?(state, id), do: id, else: held
     {%{hold_error(state, id, category) | stop_dispatch: {:terminal, id}, held: held}, []}
   end
 
   defp record(%{held: held} = state, id, {:failure, _, category, :terminal, _}, _now_us)
-       when held != :none and category != :execution_revert,
-       do: finish(hold_error(state, id, category), {:held, held, :as_is}, :winner)
+       when held != :none and category != :execution_revert do
+    if serial_first?(state, id),
+      do: finish(state, terminal_error(hold_error(state, id, category)), :winner),
+      else: finish(hold_error(state, id, category), {:held, held, :as_is}, :winner)
+  end
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
   defp record(
-         state,
+         %{steered: steered} = state,
          id,
          {:failure, _, category, :fallback, %{head_window: {method, heads}}},
          now_us
        ) do
     {order, decision} = Recovery.steer(method, heads)
+    state = %{state | steered: steered or order != []}
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
@@ -520,6 +528,11 @@ defmodule LassoCore.Engine do
   defp error_priority(_category), do: 0
 
   defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
+
+  defp serial_first?(%{held: :none}, _id), do: true
+
+  defp serial_first?(%{held: held, lead: lead, steered: steered}, id),
+    do: id < held and (id == lead or not steered)
 
   defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
 

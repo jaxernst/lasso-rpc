@@ -568,7 +568,9 @@ walk would, so it may reach the other transport of an instance an attempt is sti
 `/priority` ranks an upstream's HTTP and WebSocket routes next to each other, and the default
 `balanced_fast` order can, since only `load_balanced` puts distinct instances first; when the
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
-ends. A dispatch refused at a gate walks on to the next candidate in its own role; a fallback
+ends. A hedge that the candidate's breaker or upstream request budget refuses also waits and
+leaves the candidate next, since the refusal may clear before the serial walk's send reaches it.
+Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
 hedge's revert settles the request even while the first attempt could still answer. Any other
@@ -582,8 +584,10 @@ Engine cannot see whether a steer would have skipped that candidate. Walking on 
 answer, but it can spend sends the serial walk would not, within the cap, and return the error
 as late as the deadline: in `[fail_slow, terminal_fast, hang]` the serial walk returns the
 hedge's error at 420 ms and the hedged walk at the 1000 ms deadline, the 580 ms maximum the
-enumeration below pins. The held error stays the request's error; a later definitive error other
-than a revert finishes with it (step 2 below). When a request
+enumeration below pins. The request's error is the definitive error the serial walk reaches
+first: until a missing block steers the walk, sends follow the serial order, so the earliest sent
+wins; after a steer, the held error stays unless a lead sent before it errs (step 2 below). A
+revert still settles at once. When a request
 finishes, the other attempt is stopped: an attempt sent after the winner is cancelled
 as `:superseded` and leaves no routing evidence, and an attempt sent before it was overtaken
 and closes as a deadline at that moment, the same evidence a cut-off attempt records. Cut
@@ -1519,15 +1523,18 @@ refuses it.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
   for a read at a block number, each answering, reporting the block missing, failing or
   returning a definitive error before or after the hedge point, hanging, or returning a revert or
-  a missing method before it, with its head known as reached, below the block or unknown, and every such fleet again with
-  each pair as the two transports of one instance. It runs each fleet serially and hedged with
+  a missing method before it, with its head known as reached, below the block or unknown, and
+  every such fleet again with each pair as the two transports of one instance. Fleets of up to
+  three candidates add a first attempt cut off at 600 ms, a slow revert, a breaker refusal, a
+  request budget refusal, a refusal that clears at 300 ms and a refusal that raises the cap. It runs each fleet serially and hedged with
   the spare send, and the fleets that never steer serially and hedged within the cap, and fails
   on any answer the hedged walk loses or serves later than the serial walk (a revert counts as
   an answer), an error returned more than 580 ms after the serial walk's (the model's maximum,
   from walking past a held error, pinned against regression rather than promised), an error
   returned with nothing in flight or past the deadline, a local error after an attempt returned
-  a definitive one, a send past the cap, and a hedge sent to an instance already in flight
-  beside it.
+  a definitive one, a definitive error from another candidate than the serial walk's when no
+  missing block steered, a send past the cap and the raises refusals earned, and a hedge sent to
+  an instance already in flight beside it.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The

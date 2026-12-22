@@ -298,6 +298,12 @@ defmodule Lasso.RPC.RequestRunner do
       {:rejected, :declared} ->
         refuse(skipped(state), id, binding, {:route, :declared})
 
+      # A breaker or quota that refuses a hedge may admit the serial walk's later send, so the
+      # hedge leaves the candidate next and waits for the attempt in flight.
+      {:error, _reason} when role == :hedge ->
+        walk = Shell.effect({:restore, walk.channel}, walk)
+        refuse(%{state | walk: walk}, id, binding, {:route, :hedge_refused})
+
       {:error, reason} ->
         refuse(skipped(state, breaker_reason(reason)), id, binding, {:route, :walk_on})
     end
@@ -589,7 +595,14 @@ defmodule Lasso.RPC.RequestRunner do
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
 
+        hedge? = report.role == :hedge
+
         case report.refusal do
+          {:refused, delay, elapsed} when hedge? ->
+            ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
+            restored = Shell.effect({:restore, walk.channel}, %{state.walk | ctx: ctx})
+            refuse(%{state | walk: restored}, id, binding, {:route, :hedge_refused})
+
           {:refused, delay, elapsed} ->
             ctx = RequestContext.runner_refusal(state.walk.ctx, walk.channel, delay, elapsed)
 
