@@ -25,9 +25,7 @@ defmodule Lasso.Test.EngineSimulation do
       first_share: Keyword.get(options, :first_share),
       in_flight: [],
       instances: %{},
-      roles: %{},
-      set_aside: [],
-      returned: [],
+      hedge: nil,
       return: nil,
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
@@ -82,14 +80,17 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a lone attempt in flight hedges once at its own hedge point.
-  defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
+  # A hedge point that passed while another attempt was in flight never fires.
+  defp hedge_point(%{in_flight: [{_id, at}], now: now}) when is_integer(at) and at >= now,
+    do: at
+
   defp hedge_point(_sim), do: nil
 
   # Like the runner, a missing block's head window is read from the cursor as the report lands.
   defp deliver(sim, {:report, id, upstream}) do
     sim = %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
     result = evidence(upstream.result, upstream, sim)
-    deliver(set_aside(sim, id, upstream, result), {:result, id, result})
+    deliver(hedge_ended(sim, id, result), {:result, id, result})
   end
 
   defp deliver(sim, {:result, id, _} = event),
@@ -110,10 +111,8 @@ defmodule Lasso.Test.EngineSimulation do
   defp apply_command({:cancel, id, _}, sim),
     do: %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
 
-  defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim) do
-    sim = %{sim | roles: Map.put(sim.roles, id, role)}
-    dispatch(move(sim, binding), id, role, binding, deadline)
-  end
+  defp apply_command({:dispatch, id, role, binding, :request, deadline}, sim),
+    do: dispatch(move(sim, binding), id, role, binding, deadline)
 
   defp move(sim, {:next, :demote}), do: %{sim | cursor: sim.cursor ++ [sim.current]}
   defp move(sim, {:next, :pass_over}), do: %{sim | passed_over: sim.passed_over ++ [sim.current]}
@@ -146,69 +145,55 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp move(sim, _binding), do: sim
 
-  defp dispatch(%{cursor: []} = sim, id, role, binding, deadline) do
-    case returning(sim) do
-      {:ready, upstream, set_aside} ->
-        sim = %{sim | cursor: [upstream], set_aside: set_aside, return: upstream.route}
-        dispatch(sim, id, role, binding, deadline)
+  # Like the runner, the hedge goes to the walk's next candidate and leaves it next, unless an
+  # attempt is in flight on its instance.
+  defp dispatch(%{cursor: [upstream | _]} = sim, id, :hedge, binding, deadline) do
+    if racing?(sim, upstream) do
+      refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
+      enqueue(sim, sim.now, {:result, id, refusal})
+    else
+      sim = take(sim, id, binding, deadline)
+      sim = %{sim | cursor: [upstream | sim.cursor]}
 
-      :waiting ->
-        refusal = {:predispatch, binding, {:route, :hedge_returning}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
-
-      :none ->
-        passed_over = if sim.passed_over == [], do: nil, else: :passed_over
-        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
-    end
-  end
-
-  # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, and any send beside an attempt in flight waits on a candidate its breaker or
-  # quota refuses and leaves it next. A set-aside hedge ready to go back is sent first, and a
-  # returned hedge refused this way goes back among the set-aside candidates.
-  defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
-    beside? = role == :hedge or sim.in_flight != []
-
-    cond do
-      role == :hedge and racing?(sim, upstream) ->
-        refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
-
-      beside? and sim.now < deadline and refused?(sim, upstream) ->
-        wait(sim, id, binding, upstream, rest)
-
-      true ->
-        take(sim, id, binding, deadline)
-    end
-  end
-
-  defp wait(sim, id, binding, upstream, rest) do
-    sim = refused(sim, upstream)
-
-    sim =
-      if sim.return == upstream.route,
-        do: %{sim | cursor: rest, set_aside: sim.set_aside ++ [{upstream, flying(sim)}]},
+      if List.keymember?(sim.sends, id, 0),
+        do: %{sim | hedge: %{id: id, route: upstream.route, state: :running}},
         else: sim
-
-    case returning(sim) do
-      {:ready, ready, set_aside} ->
-        sim = %{sim | cursor: [ready | sim.cursor], set_aside: set_aside, return: ready.route}
-        enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}})
-
-      _not_ready ->
-        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
-        enqueue(sim, sim.now, {:result, id, refusal})
     end
   end
 
-  defp flying(sim), do: Enum.map(sim.in_flight, &elem(&1, 0))
-
-  defp refused?(sim, upstream) do
-    case gate(sim, upstream) do
-      {:blocked, {:route, :walk_on}} -> true
-      _gate -> match?({:budget, _}, Map.get(upstream, :refusal))
-    end
+  # Like the runner, the walk takes the hedge as its attempt, before any other event, when it
+  # reaches the hedge's candidate, and sends there again after the hedge found the block missing.
+  defp dispatch(
+         %{cursor: [%{route: route} | rest], hedge: %{route: route, state: state} = hedge} = sim,
+         id,
+         _role,
+         binding,
+         _deadline
+       )
+       when state in [:running, :ended] do
+    sim = %{sim | cursor: rest, hedge: %{hedge | state: :taken}}
+    adopted = {sim.now, {:result, id, {:predispatch, binding, {:route, :hedge}, nil}}}
+    %{sim | events: [adopted | sim.events]}
   end
+
+  defp dispatch(
+         %{cursor: [%{route: route} | _], hedge: %{route: route, state: :ask_again} = hedge} =
+           sim,
+         id,
+         _role,
+         binding,
+         deadline
+       ) do
+    sim = %{sim | hedge: %{hedge | state: :taken}, return: route}
+    take(sim, id, binding, deadline)
+  end
+
+  defp dispatch(%{cursor: []} = sim, id, _role, binding, _deadline) do
+    passed_over = if sim.passed_over == [], do: nil, else: :passed_over
+    enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
+  end
+
+  defp dispatch(sim, id, _role, binding, deadline), do: take(sim, id, binding, deadline)
 
   # A gate blocked until a time opens then.
   defp gate(%{now: now}, %{gate: {:blocked_until, at, reason}}) when now < at,
@@ -217,38 +202,16 @@ defmodule Lasso.Test.EngineSimulation do
   defp gate(_sim, %{gate: {:blocked_until, _, _}}), do: :open
   defp gate(_sim, upstream), do: upstream.gate
 
-  # Like the runner, a hedge that finds the block missing goes back once, after the rest of the
-  # walk, when every attempt it raced has ended and none is in flight on its instance.
-  defp set_aside(sim, id, upstream, {:failure, _, :block_not_available, _, %{head_window: _}}) do
-    if sim.roles[id] == :hedge and upstream.route not in sim.returned do
-      raced = Enum.map(sim.in_flight, &elem(&1, 0))
-      set_aside = sim.set_aside ++ [{upstream, raced}]
-      %{sim | returned: [upstream.route | sim.returned], set_aside: set_aside}
-    else
-      sim
-    end
+  defp hedge_ended(%{hedge: %{id: id, state: :running} = hedge} = sim, id, result) do
+    state =
+      if match?({:failure, _, _, :fallback, %{head_window: _}}, result),
+        do: :ask_again,
+        else: :ended
+
+    %{sim | hedge: %{hedge | state: state}}
   end
 
-  defp set_aside(sim, _id, _upstream, _result), do: sim
-
-  defp returning(%{set_aside: set_aside, in_flight: in_flight} = sim) do
-    flying = Enum.map(in_flight, &elem(&1, 0))
-
-    raced? = fn {upstream, raced} ->
-      Enum.any?(raced, &(&1 in flying)) or racing?(sim, upstream)
-    end
-
-    case Enum.split_while(set_aside, raced?) do
-      {waiting, [{upstream, _raced} | rest]} -> {:ready, upstream, waiting ++ rest}
-      {[_ | _], []} -> :waiting
-      {[], []} -> if Enum.any?(flying, &returnable?(sim, &1)), do: :waiting, else: :none
-    end
-  end
-
-  defp returnable?(sim, id) do
-    {^id, route} = List.keyfind(sim.sends, id, 0)
-    sim.roles[id] == :hedge and route not in sim.returned
-  end
+  defp hedge_ended(sim, _id, _result), do: sim
 
   defp racing?(sim, upstream),
     do: Enum.any?(sim.in_flight, fn {id, _} -> sim.instances[id] == instance(upstream) end)
@@ -365,7 +328,7 @@ defmodule Lasso.Test.EngineSimulation do
        }),
        do: enqueue(sim, sim.deadline, {:result, id, evidence(result, sim.current, sim)})
 
-  # Like the budget, a channel takes one send, and a returned hedge's channel one more.
+  # Like the budget, a channel takes one send, and a hedge that found the block missing one more.
   defp check_gate(sim, id, binding, %{gate: :open, route: route} = upstream) do
     if duplicate?(sim, route),
       do: enqueue(sim, sim.now, {:result, id, {:predispatch, binding, {:route, :walk_on}, nil}}),

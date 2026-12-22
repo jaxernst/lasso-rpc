@@ -58,8 +58,8 @@ defmodule Lasso.RPC.RequestRunner do
       recovery: nil,
       bypass?: false,
       runs: %{},
-      set_aside: [],
-      returned: [],
+      hedge: nil,
+      peek: nil,
       return: nil,
       last_completed: nil,
       trap: nil
@@ -92,12 +92,11 @@ defmodule Lasso.RPC.RequestRunner do
     Process.flag(:trap_exit, trap)
   end
 
-  # Only client reads race, and only while no head policy holds their answer. Log and trace
+  # Only client reads hedge, and only while no head policy holds their answer. Log and trace
   # reads stay serial at any block selector, as do reads whose missing block the runner recovers
   # by holding the answer. A state read at a block number reports a missing block as an error,
-  # which steers the next send instead of holding an answer, so it can race. Its first hedge
-  # adds one send, so a hedge never takes the turn a missing block steers to a provider that has
-  # the block.
+  # which steers the next send instead of holding an answer, so it can hedge. Its hedge adds one
+  # send, so the serial walk keeps every send when the hedge is not taken.
   @pinned_state_reads ~w(eth_call eth_getBalance eth_getTransactionCount eth_getCode
                          eth_getStorageAt)
 
@@ -125,6 +124,11 @@ defmodule Lasso.RPC.RequestRunner do
       true -> is_nil(MissingBlock.height(ctx))
     end
   end
+
+  # A hedge refused before it sends leaves the walk as it found it.
+  defp step(%{peek: {id, source, passed_over}, walk: walk} = state, {:result, id, _} = event),
+    do:
+      step(%{state | peek: nil, walk: %{walk | source: source, passed_over: passed_over}}, event)
 
   defp step(state, event) do
     now = System.monotonic_time(:microsecond)
@@ -217,39 +221,50 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp action(state, _binding), do: state
 
-  defp candidate(state, id, role, binding) do
-    beside? = beside?(state, role)
-    %{walk: walk} = state
-    source = Shell.beside(walk.source, beside?)
+  defp candidate(%{walk: walk} = state, id, :hedge, binding) do
+    state = %{state | peek: {id, walk.source, walk.passed_over}}
+    take(state, id, :hedge, binding)
+  end
 
-    case Shell.take_candidate(source, walk.ctx, walk.guard, walk.passed_over) do
+  defp candidate(state, id, role, binding), do: take(state, id, role, binding)
+
+  # The hedge pops what the serial walk would pop now, and the walk is restored after it.
+  defp take(%{walk: walk} = state, id, role, binding) do
+    case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
-        if role == :hedge and racing?(state, channel) do
-          walk = %{walk | ctx: ctx, source: rest, passed_over: held}
-          walk = Shell.effect({:restore, channel}, walk)
-          refuse(%{state | walk: walk}, id, binding, {:route, :instance_racing})
-        else
-          ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
+        cond do
+          role == :hedge and racing?(state, channel) ->
+            walk = %{walk | ctx: ctx, source: rest, passed_over: held}
+            refuse(%{state | walk: walk}, id, binding, {:route, :instance_racing})
 
-          state = %{
-            state
-            | walk: %{
-                walk
-                | ctx: ctx,
-                  channel: channel,
-                  source: rest,
-                  passed_over: held
-              },
-              fallback: nil
-          }
+          role != :hedge and held_hedge?(state, channel) ->
+            walk = %{walk | ctx: ctx, source: rest, passed_over: held}
+            take_hedge(%{state | walk: walk}, id, binding)
 
-          case Shell.caller_and_deadline(ctx, walk.guard) do
-            :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
-            :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
-            :ok -> gate(state, id, role, binding)
-          end
+          true ->
+            state = ask_again(state, channel)
+            sent_candidate(state, id, role, binding, {channel, rest, ctx, held})
         end
 
+      other ->
+        no_channel(state, id, binding, other)
+    end
+  end
+
+  defp sent_candidate(%{walk: walk} = state, id, role, binding, {channel, rest, ctx, held}) do
+    ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
+    walk = %{walk | ctx: ctx, channel: channel, source: rest, passed_over: held}
+    state = %{state | walk: walk, fallback: nil}
+
+    case Shell.caller_and_deadline(ctx, walk.guard) do
+      :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
+      :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
+      :ok -> gate(state, id, role, binding)
+    end
+  end
+
+  defp no_channel(%{walk: walk} = state, id, binding, result) do
+    case result do
       {nil, {:capture_refused, refusal}, ctx, _held} ->
         case Shell.caller_and_deadline(ctx, walk.guard) do
           :ok ->
@@ -264,107 +279,69 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, {:capture_closed, reason}, ctx, _held} ->
         refuse(%{state | walk: %{walk | ctx: ctx}}, id, binding, {:request, reason})
 
-      # Beside an attempt in flight the walk keeps its candidates, so the next pop after that
-      # attempt starts where the serial walk would.
       {nil, rest, ctx, held} ->
-        source = if beside?, do: walk.source, else: rest
-        state = %{state | walk: %{walk | ctx: ctx, source: source, passed_over: held}}
-        no_candidate(state, id, role, binding, beside? and Shell.held_at_skip?(rest))
-    end
-  end
-
-  # A walk that stopped at a candidate the cursor skipped waits for the attempt in flight, unless
-  # a set-aside hedge is ready to go back.
-  defp no_candidate(%{walk: walk} = state, id, role, binding, held?) do
-    case returning(state) do
-      {:ready, channel, set_aside} ->
-        walk = %{walk | source: {channel, walk.source}}
-        return = {channel.instance_id, channel.transport}
-        state = %{state | walk: walk, set_aside: set_aside, return: return}
-        candidate(state, id, role, binding)
-
-      _not_ready when held? ->
-        refuse(state, id, binding, {:route, :refused_beside})
-
-      :waiting ->
-        refuse(state, id, binding, {:route, :hedge_returning})
-
-      :none ->
-        retry = if walk.passed_over == [], do: nil, else: :passed_over
+        state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
+        retry = if held == [], do: nil, else: :passed_over
         refuse(state, id, binding, :no_candidate, retry)
     end
   end
 
-  # A hedge that finds the block missing may have raced a block still reaching its upstream, so
-  # its candidate goes back once, after the rest of the walk, when every attempt it raced has
-  # ended and none is in flight on its instance. Until then a walk with nothing else to send
-  # waits rather than end. The budget admits that one repeat send to the candidate's channel.
-  defp set_aside(%{returned: returned} = state, :hedge, channel, %{head_window: _}) do
-    route = {channel.instance_id, channel.transport}
+  # The serial walk reaches the hedge's candidate while the hedge is in flight or holds a result
+  # other than a missing block, and takes the hedge as its attempt there.
+  defp held_hedge?(%{hedge: %{route: route, state: state}}, channel)
+       when state in [:running, :ended],
+       do: route(channel) == route
 
-    if route in returned do
+  defp held_hedge?(_state, _channel), do: false
+
+  defp take_hedge(%{hedge: hedge, walk: %{ctx: ctx} = walk} = state, id, binding) do
+    ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
+    ctx = attempted(ctx, hedge.route)
+    fallback = if fallback_result?(state, hedge), do: hedge.id
+
+    state = %{
       state
-    else
-      set_aside = state.set_aside ++ [{channel, Map.keys(state.runs)}]
-      %{state | returned: [route | returned], set_aside: set_aside}
-    end
+      | walk: %{walk | ctx: ctx},
+        hedge: %{hedge | state: :taken},
+        fallback: fallback
+    }
+
+    step(state, {:result, id, {:predispatch, binding, {:route, :hedge}, nil}})
   end
 
-  defp set_aside(state, _role, _channel, _steer), do: state
+  defp fallback_result?(%{attempts: attempts}, %{id: id, state: :ended}),
+    do: match?(%{kind: :fallback}, Map.get(attempts, id))
 
-  defp beside?(state, role), do: role == :hedge or map_size(state.runs) > 0
+  defp fallback_result?(_state, _hedge), do: false
 
-  # While another attempt is in flight, a send its provider refuses waits for that attempt and
-  # leaves the provider where it was in the walk, where the serial walk reaches it after the
-  # attempts in flight. A set-aside hedge ready to go back is sent first, and a returned hedge
-  # refused this way goes back among the set-aside candidates. Each refusal waits for the next
-  # attempt to end, so a provider is refused at most once per attempt and the walk ends within
-  # the send cap.
-  defp wait(%{walk: walk, runs: runs} = state, channel, id, binding) do
-    state =
-      if state.return == {channel.instance_id, channel.transport},
-        do: %{state | set_aside: state.set_aside ++ [{channel, Map.keys(runs)}]},
-        else: %{state | walk: Shell.effect({:restore, channel}, walk)}
-
-    case returning(state) do
-      {:ready, ready, set_aside} ->
-        walk = %{state.walk | source: {ready, state.walk.source}}
-        return = {ready.instance_id, ready.transport}
-        state = %{state | walk: walk, set_aside: set_aside, return: return}
-        refuse(state, id, binding, {:route, :walk_on})
-
-      _not_ready ->
-        refuse(state, id, binding, {:route, :refused_beside})
-    end
+  # After a hedge found the block missing, the serial walk sends to its candidate again, and the
+  # budget admits that one repeat send.
+  defp ask_again(%{hedge: %{route: route, state: :ask_again} = hedge} = state, channel) do
+    if route(channel) == route,
+      do: %{state | hedge: %{hedge | state: :taken}, return: route},
+      else: state
   end
 
-  defp returning(%{set_aside: set_aside, runs: runs, returned: returned} = state) do
-    ready =
-      Enum.find_index(set_aside, fn {channel, raced} ->
-        not Enum.any?(raced, &is_map_key(runs, &1)) and not racing?(state, channel)
-      end)
+  defp ask_again(state, _channel), do: state
 
-    cond do
-      ready != nil ->
-        {{channel, _raced}, set_aside} = List.pop_at(set_aside, ready)
-        {:ready, channel, set_aside}
+  defp route(%Channel{instance_id: instance, transport: transport}), do: {instance, transport}
 
-      set_aside != [] or Enum.any?(runs, &returnable?(&1, returned)) ->
-        :waiting
-
-      true ->
-        :none
-    end
+  # A route the hedge tried stays in the walk until the serial walk reaches it.
+  defp unattempted(%{request: request} = ctx, route) do
+    routes = Map.delete(request.attempted_instance_transports, route)
+    %{ctx | request: %{request | attempted_instance_transports: routes}}
   end
 
-  defp returnable?({_id, %{role: :hedge, fields: %{channel: channel}}}, returned),
-    do: {channel.instance_id, channel.transport} not in returned
+  defp attempted(%{request: request} = ctx, route) do
+    routes = Map.put(request.attempted_instance_transports, route, true)
+    %{ctx | request: %{request | attempted_instance_transports: routes}}
+  end
 
-  defp returnable?(_run, _returned), do: false
+  # A send the hedge cannot make is dropped; the walk keeps the candidate for the serial walk.
+  defp wait(state, _channel, id, binding),
+    do: refuse(state, id, binding, {:route, :refused_beside})
 
-  # A hedge goes to another upstream instance, whatever its transport. When the next candidate
-  # shares the instance in flight, the hedge waits and leaves it next in the walk, so every send
-  # follows the serial walk's order.
+  # A hedge goes to another upstream instance, whatever its transport.
   defp racing?(%{runs: runs}, %Channel{instance_id: instance}),
     do: Enum.any?(runs, fn {_id, run} -> run.fields.channel.instance_id == instance end)
 
@@ -385,7 +362,7 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp validate(%{walk: walk} = state, id, role, binding) do
-    beside? = beside?(state, role)
+    beside? = role == :hedge
 
     case Shell.admit(walk, state.bypass?) do
       {:ok, walk} ->
@@ -412,7 +389,7 @@ defmodule Lasso.RPC.RequestRunner do
   defp breaker_reason(reason), do: reason
 
   defp reserve(%{walk: %{ctx: ctx} = walk, return: return} = state, id, role, binding) do
-    beside? = beside?(state, role)
+    beside? = role == :hedge
 
     with {:ok, route, now, fallback} <- Shell.reservation(walk),
          {:ok, budget, timeout} <- reserve_send(ctx.request.budget, route, now, fallback, return),
@@ -469,7 +446,7 @@ defmodule Lasso.RPC.RequestRunner do
       {:error, walk} ->
         refused = release(%{state | walk: Shell.effect(:abandon_receipt, walk)})
 
-        if beside?(state, role),
+        if role == :hedge,
           do: wait(refused, walk.channel, id, binding),
           else: refuse(skipped(refused, :breaker_receipt_stale), id, binding, {:route, :walk_on})
     end
@@ -506,7 +483,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp send_attempt(%{walk: walk} = state, id, role, binding, lease, hedge_at) do
     state = trap(state)
-    state = runs(state, state.runs)
+    state = runs(hedge_sent(state, id, role), state.runs)
 
     run = %{
       lease: lease,
@@ -526,6 +503,14 @@ defmodule Lasso.RPC.RequestRunner do
         completed(state, id, run, outcome)
     end
   end
+
+  # The hedge leaves its candidate next in the walk, where the serial walk reaches it.
+  defp hedge_sent(%{peek: {id, source, passed_over}, walk: walk} = state, id, :hedge) do
+    hedge = %{id: id, route: route(walk.channel), state: :running}
+    %{state | peek: nil, hedge: hedge, walk: %{walk | source: source, passed_over: passed_over}}
+  end
+
+  defp hedge_sent(state, _id, _role), do: state
 
   defp start_candidate(walk, lease) do
     Shell.start_candidate(walk)
@@ -703,7 +688,8 @@ defmodule Lasso.RPC.RequestRunner do
         state = recovered(release(state), :alternate_failed)
         ctx = note_failure(walk.ctx, walk.attempt)
         state = %{state | walk: %{state.walk | ctx: %{ctx | request: state.walk.ctx.request}}}
-        beside? = map_size(state.runs) > 0
+        beside? = running_hedge?(state, id)
+        state = if beside?, do: %{state | hedge: %{state.hedge | state: :dropped}}, else: state
 
         case report.refusal do
           {:refused, delay, elapsed} when beside? ->
@@ -750,6 +736,9 @@ defmodule Lasso.RPC.RequestRunner do
           step(alternate_null(state, report.answer), {:result, id, result})
         end
 
+      running_hedge?(state, id) ->
+        hedge_failed(state, id, observed, report)
+
       true ->
         {attempt, translation} = failure(walk, observed, report.details)
         refused? = history_refusal?(walk.ctx, observed, report.details)
@@ -773,10 +762,44 @@ defmodule Lasso.RPC.RequestRunner do
             walk: %{walk | source: fallback_source(ordered, refused?), passed_over: []}
         }
 
-        state = set_aside(alternate_failed(state, attempt), report.role, walk.channel, steer)
+        state = alternate_failed(state, attempt)
         evidence = evidence |> Map.merge(translation) |> Map.merge(steer)
         report_failure(state, id, route, attempt, evidence)
     end
+  end
+
+  defp running_hedge?(%{hedge: %{id: id, state: :running}}, id), do: true
+  defp running_hedge?(_state, _id), do: false
+
+  # A failed hedge leaves the walk as the serial walk has it. One that found the block missing
+  # leaves its candidate to be asked again; any other failure waits for the serial walk to reach
+  # its candidate.
+  defp hedge_failed(%{walk: walk, hedge: hedge} = state, id, observed, report) do
+    {attempt, translation} = failure(walk, observed, report.details)
+
+    {state, evidence, next} =
+      if match?(Ending.deadline(dispatch_certainty: :not_dispatched), observed.ending) do
+        {release(state), %{budget_effect: :release}, :dropped}
+      else
+        state = record_failure(state, :hedge, observed, attempt, translation)
+        {state, evidence} = failure_evidence(state, observed, false)
+        ordered = Shell.effect(:order_source, %{walk | ctx: state.walk.ctx})
+        {steer, _ordered} = Shell.missing_steer(ordered, attempt.kind, report.recovery, observed)
+        {state, Map.merge(evidence, steer), if(steer == %{}, do: :ended, else: :ask_again)}
+      end
+
+    ctx = unattempted(state.walk.ctx, hedge.route)
+    kind = if attempt.kind == :guarded, do: :terminal, else: attempt.kind
+    evidence = Map.merge(evidence, translation)
+
+    state = %{
+      state
+      | walk: %{state.walk | ctx: ctx},
+        attempts: Map.put(state.attempts, id, attempt),
+        hedge: %{hedge | state: next}
+    }
+
+    step(state, {:result, id, {:failure, observed.route, attempt.error.category, kind, evidence}})
   end
 
   # A stale head retries with its typed error held for exhaustion; a publication refusal stops.

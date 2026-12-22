@@ -53,32 +53,21 @@ defmodule LassoCore.Engine do
   policy or start fails its clause. The `:timer` command stays in the
   vocabulary; the runner delivers its own deadline as `:timeout`.
 
-  A `:budgeted` policy lets two attempts race. The runner arms each sent
-  attempt's hedge point and delivers `:timeout` there; with one attempt pending,
-  no stop, a send left and time left, that dispatches a `:hedge`. A fallback
-  failure while another attempt is pending dispatches its `:retry` beside it,
-  and any other failure waits for the pending attempt. A dispatch refused beside
-  a pending attempt with a cursor action (`:demote`, `:pass_over` or `:walk_on`)
-  applies it and dispatches again in its own role; one refused for any other
-  reason, such as `{:route, :instance_racing}`, `{:route, :refused_beside}` or a
-  declared params refusal (`{:route, :declared}`), waits for the pending attempt.
-  The first accepted result or definitive error finishes and
-  cancels the other attempt as `:winner`, except a non-revert terminal error from
-  an attempt dispatched beside another: it waits while the other attempt is
-  pending and answers at the deadline if that attempt never ends. If that attempt
-  fails too, the walk goes on past the held error, where the serial walk might
-  have returned it, because the Engine cannot see whether a steer would have
-  skipped that candidate. That can spend sends the serial walk would not, within
-  the cap, and return the error as late as the deadline; it never loses an
-  answer. The request's error is the definitive error the serial walk reaches
-  first: the earliest sent until a missing block steers the walk, and after a
-  steer, the held error unless a lead sent before it errs. A revert still
-  settles at once.
+  A `:budgeted` policy sends at most one hedge, while the first attempt is the
+  only one pending: the runner delivers `:timeout` at that attempt's hedge point,
+  and with no stop, a send left and time left the Engine dispatches a `:hedge`.
+  The hedge goes to the candidate the serial walk would send to next and leaves
+  it there, so the walk stays the serial walk's. An accepted result from the
+  hedge finishes the request whenever it lands. Any other result waits: when the
+  serial walk reaches the hedge's candidate, the runner reports that dispatch as
+  `{:predispatch, binding, {:route, :hedge}, nil}`, and the Engine takes the
+  hedge as the walk's attempt there, still in flight or with its waiting result.
+  A hedge that found the block missing leaves nothing to take, so the walk sends
+  to its candidate again. Every other decision is the serial walk's. A hedge
+  refused before it sends returns its send and is not tried again.
 
-  `hedge_send: :spare` lets the first hedge dispatched add one send to
-  `max_sends`, whether or not that hedge is sent. A hedge spends a send the
-  serial walk would have kept for the candidate a missing block steers it to;
-  the spare send gives that candidate its turn.
+  `hedge_send: :spare` lets the hedge add one send to `max_sends`, whether or not
+  it is sent, so the serial walk keeps every send when the hedge is not taken.
   """
 
   alias LassoCore.Budget
@@ -114,25 +103,24 @@ defmodule LassoCore.Engine do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
+      hedge: hedge,
       hedge_send: hedge_send(Map.get(policy, :hedge_send, :within_cap)),
+      hedged: false,
+      hedge_id: :none,
+      hedge_result: :none,
       deadline_us: deadline_us,
       max_sends: max_sends,
-      hedge: hedge,
       pending: [],
       next_id: 1,
       sends: 0,
       binding: :next,
-      role: :none,
       original: :none,
       last_failure: :none,
       preferred_error: :none,
       head_policy_error: :none,
       method_rejected: :none,
       budget_retry_at_us: :none,
-      stop_dispatch: :none,
-      lead: :none,
-      held: :none,
-      steered: false
+      stop_dispatch: :none
     }
   end
 
@@ -146,24 +134,16 @@ defmodule LassoCore.Engine do
       when request == %{},
       do: advance(%{state | phase: :running}, now_us)
 
+  def step(%{hedge_id: id} = state, {:result, id, result}, now_us, _now_ms),
+    do: hedged(state, id, result, now_us)
+
   def step(%{pending: [id]} = state, {:result, id, result}, now_us, _now_ms),
     do: record(%{state | pending: []}, id, result, now_us)
 
-  def step(%{pending: [id, other]} = state, {:result, id, result}, now_us, _now_ms),
-    do: record(%{state | pending: [other]}, id, result, now_us)
-
-  def step(%{pending: [other, id]} = state, {:result, id, result}, now_us, _now_ms),
-    do: record(%{state | pending: [other]}, id, result, now_us)
-
-  # Under a budgeted policy a timeout before the deadline is the pending attempt's hedge point.
-  def step(
-        %{phase: :running, hedge: :budgeted, deadline_us: deadline} = state,
-        :timeout,
-        now_us,
-        _
-      )
+  # A timeout before the deadline is the first attempt's hedge point.
+  def step(%{phase: :running, deadline_us: deadline} = state, :timeout, now_us, _now_ms)
       when now_us < deadline do
-    if second_send?(state, now_us), do: dispatch(state, :hedge), else: {state, []}
+    if hedge?(state), do: hedge(state), else: {state, []}
   end
 
   def step(%{phase: :running} = state, :timeout, now_us, _now_ms),
@@ -229,44 +209,17 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
-  # Only an attempt dispatched with nothing else pending is surely one the serial walk reaches
-  # before the attempt racing it. A non-revert terminal error from any other attempt waits while
-  # the other one could still answer, since the serial walk might reach that answer first or
-  # steer past the erroring candidate. It is the answer at the deadline. If the other attempt
-  # fails too, the walk goes on past it: the Engine cannot see whether a steer would have
-  # skipped the held candidate, and walking on never loses an answer. The held error is the
-  # one the serial walk reaches first: attempts follow its order until a missing block steers
-  # the walk, and after that only a lead is surely reached before the attempts sent after it.
-  defp record(
-         %{pending: [_other], lead: lead, held: held} = state,
-         id,
-         {:failure, _, category, :terminal, _},
-         _now_us
-       )
-       when id != lead and category != :execution_revert do
-    held = if serial_first?(state, id), do: id, else: held
-    {%{hold_error(state, id, category) | stop_dispatch: {:terminal, id}, held: held}, []}
-  end
-
-  defp record(%{held: held} = state, id, {:failure, _, category, :terminal, _}, _now_us)
-       when held != :none and category != :execution_revert do
-    if serial_first?(state, id),
-      do: finish(state, terminal_error(hold_error(state, id, category)), :winner),
-      else: finish(hold_error(state, id, category), {:held, held, :as_is}, :winner)
-  end
-
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
     do: finish(state, terminal_error(hold_error(state, id, category)), :winner)
 
   defp record(
-         %{steered: steered} = state,
+         state,
          id,
          {:failure, _, category, :fallback, %{head_window: {method, heads}}},
          now_us
        ) do
     {order, decision} = Recovery.steer(method, heads)
-    state = %{state | steered: steered or order != []}
     fallback(hold_error(state, id, category), {:steered, order, decision}, now_us)
   end
 
@@ -298,6 +251,20 @@ defmodule LassoCore.Engine do
        ) do
     state = blocked(%{state | sends: sends - 1}, :fallback_exhausted, nil, now_us)
     advance(state, now_us)
+  end
+
+  defp record(
+         %{hedge_id: hedge, hedge_result: waiting, sends: sends} = state,
+         _id,
+         {:predispatch, _, {:route, :hedge}, nil},
+         now_us
+       ) do
+    state = %{state | sends: sends - 1, hedge_id: :none, hedge_result: :none}
+
+    case waiting do
+      :running -> {%{state | pending: [hedge]}, []}
+      {:waiting, result} -> record(state, hedge, result, now_us)
+    end
   end
 
   defp record(%{sends: sends} = state, _id, {:predispatch, _, reason, retry_ms}, now_us) do
@@ -371,9 +338,6 @@ defmodule LassoCore.Engine do
     end
   end
 
-  defp advance(%{pending: [], stop_dispatch: {:terminal, _}} = state, now_us),
-    do: advance(%{state | stop_dispatch: :none}, now_us)
-
   defp advance(%{original: original, pending: [], stop_dispatch: {:local, _}} = state, _now_us)
        when original != :none,
        do: finish(state, original, :winner)
@@ -443,46 +407,68 @@ defmodule LassoCore.Engine do
 
   defp advance(%{pending: []} = state, _now_us), do: dispatch(state, :retry)
 
-  # Beside a pending attempt, a fallback failure retries, a refused dispatch walks on in its
-  # own role and any other failure waits.
-  defp advance(%{hedge: :budgeted, binding: {:next, action}, role: role} = state, now_us) do
-    cond do
-      not second_send?(state, now_us) -> {state, []}
-      match?({:fallback, _}, action) -> dispatch(state, :retry)
-      true -> dispatch(state, role)
+  defp dispatch(
+         %{next_id: id, sends: sends, binding: binding, deadline_us: deadline} = state,
+         role
+       ) do
+    state = %{state | next_id: id + 1, pending: [id], sends: sends + 1, binding: :next}
+    {state, [{:dispatch, id, role, binding, :request, deadline}]}
+  end
+
+  # Only the request's first sent attempt hedges, once.
+  defp hedge?(%{hedge: :budgeted, hedged: false, pending: [_], sends: 1} = state) do
+    %{original: original, stop_dispatch: stop, max_sends: cap} = state
+    original == :none and stop == :none and cap > 1
+  end
+
+  defp hedge?(_state), do: false
+
+  defp hedge(%{next_id: id, sends: sends, deadline_us: deadline} = state) do
+    %{hedge_send: send, max_sends: max} = state
+    cap = if send == :spare, do: spare(max), else: max
+    state = %{state | next_id: id + 1, sends: sends + 1, max_sends: cap, hedged: true}
+    state = %{state | hedge_id: id, hedge_result: :running}
+    {state, [{:dispatch, id, :hedge, :next, :request, deadline}]}
+  end
+
+  defp spare(cap) do
+    %{dispatch_limit: limit} = Budget.spare_hedge_send(%{dispatch_limit: cap})
+    limit
+  end
+
+  # An accepted answer from the hedge settles the request, and an answer checked against the
+  # block settles it as the walk's would, unless it asks for a recovery, which waits for the
+  # first attempt to end. A hedge that never sent returns its send, and one that found the block
+  # missing leaves the walk to ask its candidate again; any other result waits for the walk to
+  # reach the hedge's candidate.
+  defp hedged(state, id, {:ok, _route}, _now_us), do: finish(state, {:attempt, id}, :winner)
+
+  defp hedged(state, id, {:missing_block, _route, answer, evidence} = result, now_us) do
+    case Recovery.assess_answer(answer, evidence) do
+      {:recover, _height, _routes} -> {%{state | hedge_result: {:waiting, result}}, []}
+      _settles -> record(%{state | hedge_id: :none, hedge_result: :none}, id, result, now_us)
     end
   end
 
-  defp advance(%{hedge: :budgeted, pending: [_]} = state, _now_us), do: {state, []}
+  defp hedged(%{sends: sends} = state, _id, {:predispatch, _, _, _}, _now_us),
+    do: {%{state | sends: sends - 1, hedge_id: :none, hedge_result: :none}, []}
 
-  defp second_send?(
-         %{
-           hedge: :budgeted,
-           pending: [_],
-           original: :none,
-           stop_dispatch: :none,
-           sends: sends,
-           max_sends: cap,
-           deadline_us: deadline
-         },
-         now_us
+  defp hedged(
+         %{sends: sends} = state,
+         _id,
+         {:failure, _, _, _, %{budget_effect: :release}},
+         _now_us
        ),
-       do: sends < cap and now_us < deadline
+       do: {%{state | sends: sends - 1, hedge_id: :none, hedge_result: :none}, []}
 
-  defp second_send?(_state, _now_us), do: false
+  defp hedged(state, _id, {:failure, _, _, :fallback, %{head_window: _}}, _now_us),
+    do: {%{state | hedge_id: :none, hedge_result: :none}, []}
 
-  defp dispatch(%{hedge_send: :spare, max_sends: cap} = state, :hedge) do
-    %{dispatch_limit: limit} = Budget.spare_hedge_send(%{dispatch_limit: cap})
-    dispatch(%{state | hedge_send: :within_cap, max_sends: limit}, :hedge)
-  end
+  defp hedged(state, _id, :cancelled, _now_us),
+    do: {%{state | hedge_id: :none, hedge_result: :none}, []}
 
-  defp dispatch(%{next_id: id, pending: pending, lead: lead} = state, role) do
-    %{sends: sends, binding: binding, deadline_us: deadline} = state
-    lead = if pending == [], do: id, else: lead
-    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1, lead: lead}
-    state = %{state | binding: :next, role: role}
-    {state, [{:dispatch, id, role, binding, :request, deadline}]}
-  end
+  defp hedged(state, _id, result, _now_us),
+    do: {%{state | hedge_result: {:waiting, result}}, []}
 
   defp settle(state, {:local, reason}),
     do: finish(state, choose_error(state, reason), {:settled, reason})
@@ -531,17 +517,10 @@ defmodule LassoCore.Engine do
 
   defp terminal_error(%{last_failure: {id, _}}), do: {:held, id, :as_is}
 
-  defp serial_first?(%{held: :none}, _id), do: true
-
-  defp serial_first?(%{held: held, lead: lead, steered: steered}, id),
-    do: id < held and (id == lead or not steered)
-
   defp choose_error(_state, {:request, :caller_abandoned} = reason), do: {:local, reason}
 
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
-
-  defp choose_error(%{held: id}, _reason) when id != :none, do: {:held, id, :as_is}
 
   defp choose_error(%{dispatched_error: :captured_broadcast} = state, reason)
        when reason in [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted] do
@@ -620,7 +599,10 @@ defmodule LassoCore.Engine do
           {other, other}
       end
 
-    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, pending)
+    %{hedge_id: hedge_id, hedge_result: hedge_result} = state
+    hedge = if hedge_result == :running, do: [hedge_id], else: []
+    ids = :lists.sort(fn left, right -> left <= right end, pending ++ hedge)
+    cancels = :lists.map(fn id -> {:cancel, id, cancel} end, ids)
 
     {%{state | phase: :done, pending: []},
      cancels ++ [{:finish, %{v: 1, reply: reply, sends: sends, ending: ending}}]}
