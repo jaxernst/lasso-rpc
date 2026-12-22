@@ -17,7 +17,7 @@ defmodule LassoCore.LogEvidence do
   a second source can decide it. Logs missing from a numbered block the answer returned no
   rows for are unverified until that block sits `settle_depth/0` blocks below the known head,
   since nearer the head the answering upstream may hold another block at that height; below it,
-  `vacant/4` names the blocks whose hash a second source must confirm before they convict.
+  `vacant/4` names the blocks whose hash a header read now must confirm before they convict.
   Only a contradiction rejects the answer.
   """
 
@@ -110,7 +110,7 @@ defmodule LassoCore.LogEvidence do
   @doc """
   The numbered blocks, with their evidence's hash, that hold a log the filter selects while the
   answer has no row at their height. The answer names no block there, so its missing logs
-  convict only once a source other than the evidence's reports the same hash.
+  convict only once a header read now reports the evidence's hash.
   """
   @spec vacant([selector()], %{optional(selector()) => evidence()}, map(), term()) ::
           [{selector(), <<_::256>>}]

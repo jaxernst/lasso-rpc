@@ -733,16 +733,20 @@ request can join a fetch, or use a hint, that another of its profile's routes su
 
 An accepted answer waits for missing evidence at most 500 ms per request, and never closer
 than 50 ms to the request deadline. A bloom that rules the filter out proves an empty answer
-for its block without receipts, but never judges rows: rows naming a block whose only evidence
-is its bloom leave the answer unverified (`bloom_only`). Rows naming a verified block at a
+for its block without receipts, but never judges rows: when rows name a block whose only
+evidence is its bloom, the block is fetched again within the same wait with a filter that admits
+every log, so its receipts judge the rows, and without them in time the answer is unverified
+(`bloom_only`). Rows naming a verified block at a
 transaction index past its last receipt are not committed by its receipts root, as with logs
 some chains add outside their receipts, and leave the answer unverified (`beyond_receipts`)
 unless the rest of the answer contradicts the evidence. Otherwise `LogProof.compare` judges the
-whole answer against every requested block. One source alone never convicts an answer that
-names no row in a block or names another block there. Missing logs in a numbered block the
-answer left empty convict only 64 or more blocks below the chain's consensus height, and only
-when one header read during the request, from a route other than the evidence's source (the
-answering upstream allowed), reports the evidence's hash. Rows naming another hash at a
+whole answer against every requested block. Evidence a route supplied never convicts another
+upstream's answer that names no row in a block, or names another block there, on that route's
+word alone. Missing logs in a numbered block the answer left empty convict only 64 or more
+blocks below the chain's consensus height, and only when one header read during the request
+reports the evidence's hash: from a route other than the evidence's source (the answering
+upstream allowed), or from the source itself when it is the answering upstream, whose own block
+then shows its empty answer wrong. Rows naming another hash at a
 requested height are a possible fork and leave the answer unverified, unless the height is
 settled and a header read from a route that is neither the answering upstream nor the source
 reports the evidence's hash. Either confirming header reads within the same wait; one naming
