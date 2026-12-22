@@ -1,0 +1,140 @@
+name: Daily comparison
+
+# Runs the live mainnet comparison (scripts/trial/live.sh) once a day and stores each attempt on the
+# public daily-comparison-data branch through scripts/trial/daily/store.sh.
+#
+# Setting the repository variable DAILY_COMPARISON_ENABLED to "true" is the decision to publish
+# results. Each accepted day's summary carries per-workload verdicts, and it lands with its evidence
+# on a public branch. Without the variable nothing runs, and a manual dispatch fails. Only the
+# default branch runs it. Before setting it, apply the repository ruleset in scripts/trial/README.md
+# that blocks force pushes and deletion of the data branch; this workflow only adds commits, but
+# GitHub enforces that only through the ruleset.
+#
+# The runner code comes from RUNNER_SHA, not from this ref, so changes on main cannot change what is
+# measured or how it is scored. This workflow and scripts/trial/daily come from main. Actions logs
+# and artifacts are public: the runner's output never reaches the log, and the one-day artifact
+# between the jobs holds only the files store.sh would store, already redacted, with evidence only
+# for an attempt that would be accepted.
+
+on:
+  schedule:
+    - cron: "37 5 * * *"
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: daily-comparison
+  cancel-in-progress: false
+
+env:
+  RUNNER_SHA: 612adc34abcf87dfef2230163491169eb6a728c3
+  DATA_BRANCH: daily-comparison-data
+
+jobs:
+  refuse:
+    if: github.event_name == 'workflow_dispatch' && (vars.DAILY_COMPARISON_ENABLED != 'true' || github.ref != 'refs/heads/main')
+    runs-on: ubuntu-24.04
+    timeout-minutes: 1
+    steps:
+      - run: |
+          echo "::error::runs only from main while DAILY_COMPARISON_ENABLED is 'true'; nothing ran"
+          exit 1
+
+  compare:
+    if: github.ref == 'refs/heads/main' && vars.DAILY_COMPARISON_ENABLED == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 40
+    permissions: {}
+    outputs:
+      free: ${{ steps.day.outputs.free }}
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: ci
+          sparse-checkout: scripts/trial/daily
+          persist-credentials: false
+
+      - name: Skip a day that is already stored
+        id: day
+        run: |
+          day=$(date -u +%F)
+          code=0
+          ci/scripts/trial/daily/store.sh taken "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$DATA_BRANCH" "$day" || code=$?
+          case $code in
+            0) echo "::notice::days/$day.json is already stored on $DATA_BRANCH; nothing ran"
+               echo "free=false" >> "$GITHUB_OUTPUT" ;;
+            1) echo "free=true" >> "$GITHUB_OUTPUT" ;;
+            *) echo "::error::could not read $DATA_BRANCH; nothing ran"
+               exit 1 ;;
+          esac
+
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        if: steps.day.outputs.free == 'true'
+        with:
+          ref: ${{ env.RUNNER_SHA }}
+          path: runner
+          persist-credentials: false
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        if: steps.day.outputs.free == 'true'
+        with:
+          node-version: "22"
+
+      - name: Run the comparison
+        if: steps.day.outputs.free == 'true'
+        timeout-minutes: 25
+        # exec, so the signals Actions sends this step's shell on a timeout reach run.sh and the runner.
+        run: exec ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --chain ethereum
+
+      - name: Keep only the allow-listed files, redacted
+        if: ${{ !cancelled() && steps.day.outputs.free == 'true' }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/attempt"
+          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/staged" "$RUNNER_SHA"
+
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        if: ${{ !cancelled() && steps.day.outputs.free == 'true' }}
+        with:
+          name: daily-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staged
+          retention-days: 1
+          if-no-files-found: error
+
+  store:
+    needs: compare
+    if: ${{ !cancelled() && github.ref == 'refs/heads/main' && needs.compare.outputs.free == 'true' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          path: ci
+          sparse-checkout: scripts/trial/daily
+          persist-credentials: false
+
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        continue-on-error: true
+        with:
+          name: daily-attempt-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/staged
+
+      # The token reaches git as an http.extraheader in the environment, never on a command line.
+      - name: Store the attempt
+        env:
+          GH_TOKEN: ${{ github.token }}
+          COMPARE_RESULT: ${{ needs.compare.result }}
+        run: |
+          staged=$RUNNER_TEMP/staged
+          if [ ! -f "$staged/staged.json" ]; then
+            rm -rf "$staged"
+            mkdir -p "$staged"
+            echo "$COMPARE_RESULT" > "$staged/compare-result"
+            echo '{"clean": false, "readable": true}' > "$staged/staged.json"
+          fi
+          auth=$(printf 'x-access-token:%s' "$GH_TOKEN" | base64 -w0)
+          echo "::add-mask::$auth"
+          export GIT_CONFIG_COUNT=1 GIT_CONFIG_KEY_0="http.$GITHUB_SERVER_URL/.extraheader" GIT_CONFIG_VALUE_0="AUTHORIZATION: basic $auth"
+          ci/scripts/trial/daily/store.sh record "$staged" "$GITHUB_SERVER_URL/$GITHUB_REPOSITORY.git" "$DATA_BRANCH" "$RUNNER_SHA"

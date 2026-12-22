@@ -427,7 +427,7 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 
 `live.sh` runs Lasso, the pinned baseline router and client in `live/pins.json`, and each upstream alone against Ethereum mainnet through a recording proxy, on three read-only app workloads defined in `live/apps.mjs`. Upstreams are the keyless public endpoints from `config/profiles/public.yml`. `--help` lists every option and environment variable. Bear in mind:
 
-- `--mock` runs everything against local mock upstreams, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`.
+- `--mock` runs against two local mock upstreams instead of mainnet, and `--pilot` marks a small exploratory run. Neither writes `ROUTING_PROOF_OUTPUT`. A mock run starts only the direct candidates (`direct-mock1`, `direct-mock2`) unless `--candidates` names the others, as listed in `--help`; naming them downloads and starts Lasso and the pinned router and client against the mocks too.
 - `ROUTING_PROOF_DIR` overrides `--out`.
 - `--region` or `LIVE_REGION` sets the recorded region; without either it is `unspecified`.
 - Against real upstreams, the gap, dispatch and rate-limit caps have fixed bounds. The proxy forwards read-only methods only and holds every sender to an upstream that answers 429 for its `Retry-After` time.
@@ -438,6 +438,40 @@ scripts/trial/live.sh --out scripts/trial/results/live-<name>
 Each run directory keeps `summary.json`, `provenance.json`, `frozen/` (configs and scoring, hashed before the first request), `calls.ndjson` (every proxy dispatch), `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson` and `logs/`, with absolute paths and non-loopback addresses stripped. `node scripts/trial/live/rescore.mjs <run directory>` scores a finished run again with the current scoring code and writes `summary.rescored-v<version>.json` beside the original. Results from different scoring versions are never pooled.
 
 `node --test scripts/trial/live/live.test.mjs` runs the scoring and mock tests. `LIVE_FULL_MOCK=1 LASSO_ARCHIVE=<archive>` adds one that starts every router against the mocks.
+
+### Daily run on GitHub Actions
+
+`.github/workflows/daily-comparison.yml` runs `live.sh --chain ethereum` once a day on a GitHub-hosted `ubuntu-24.04` runner, from `main` only. Setting the repository variable `DAILY_COMPARISON_ENABLED` to `true` is the decision to publish results: each accepted day's summary carries per-workload verdicts and lands, with its evidence, on the public `daily-comparison-data` branch. Without the variable nothing runs, and a manual dispatch fails. The runner code comes from the commit pinned in the workflow's `RUNNER_SHA`, not from the workflow's own ref, so changes on `main` cannot change what is measured or how it is scored; the workflow and `scripts/trial/daily/` themselves come from `main`. Runs never overlap and are never retried.
+
+The workflow only adds commits and never force-pushes, but GitHub does not stop anyone else from rewriting the branch. So the first step, before setting the variable, is a repository ruleset that blocks force pushes and deletion of the data branch for everyone, with no bypass:
+
+```json
+{"name":"daily-comparison-data is append-only","target":"branch","enforcement":"active","conditions":{"ref_name":{"include":["refs/heads/daily-comparison-data"],"exclude":[]}},"rules":[{"type":"non_fast_forward"},{"type":"deletion"}],"bypass_actors":[]}
+```
+
+```sh
+gh api -X POST repos/<owner>/<repo>/rulesets --input ruleset.json
+```
+
+`scripts/trial/daily/run.sh` sends everything the runner prints to a file that is never stored, since Actions logs are public. It refuses the attempt if `ss` takes no sample or sees a new listener beyond loopback. The workflow step `exec`s it, so when a step timeout or cancellation makes Actions signal the step (SIGINT, then SIGTERM, then a kill of whatever is left), `run.sh` gets the signals, passes the first on to the runner as SIGTERM, and waits for the runner's cleanup. If the cleanup outlasts Actions' grace period, what remains is killed and the attempt is refused as stopped before `run.sh` recorded the runner's exit.
+
+`store.sh stage` judges the attempt on the runner and keeps its evidence only when it would be accepted. The comparison job has no token; it uploads what `stage` kept, as a one-day artifact, to a separate job that alone can write to the repository. That job refuses an artifact holding any file outside the fixed list.
+
+`scripts/trial/daily/store.sh` stores only files on a fixed list. The first accepted live summary for a UTC day becomes `days/<YYYY-MM-DD>.json` (at most 512 KiB), and its evidence goes to `days/evidence/<run>/`, where `<run>` is the summary's `startedAt` without separators or milliseconds plus `-daily`: `provenance.json`, `frozen/` (the files its `SHA256SUMS` names), `calls.ndjson`, `requests.ndjson`, `references.ndjson`, `outcomes.ndjson`, `throttles.ndjson`, and the store's own `run.json` and `checks.json`. Runner and router logs, data directories, crash dumps and the unpacked release are never stored. Error text from upstreams, routers and transports is replaced by its JSON-RPC code and a category from `scripts/trial/daily/redact.jq`, in the summary and the evidence alike; scoring needs only whether a request failed, so a rescore reproduces every result. What stays is not private:
+
+- the header values of rate-limit replies in `throttles.ndjson`, 429s and JSON-RPC rate-limit errors alike;
+- the public upstream and release URLs;
+- loopback listener addresses;
+- the frozen configurations;
+- the workflow run's URL.
+
+Every other attempt, failed or refused, stores only `run.json`, with a one-line `reason`, and `checks.json` under `attempts/<id>/`. A run that is cancelled stores nothing. The store only adds files and never force-pushes; if the branch moved, it retries once from a fresh clone. The recorded region says what the job is told about its runner: its image and, when Azure's instance metadata answers, the datacenter region. The workflow does not choose the region.
+
+`.github/workflows/daily-comparison-check.yml` checks all of this in mock mode on pull requests that touch it:
+
+- `scripts/trial/daily/store.test.sh` runs against a local repository.
+- `run.test.sh` signals the daily workflow's own run step, started the way Actions starts it, with a stand-in runner.
+- `rescore.test.sh` rescores exactly the allow-listed files of a mock run, including a run with a rate-limiting and a dead upstream.
 
 ## Output
 
