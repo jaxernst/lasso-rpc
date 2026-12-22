@@ -143,17 +143,20 @@ defmodule Lasso.Test.EngineSimulation do
   end
 
   # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
-  # racing on, and any send beside an attempt in flight waits rather than take one its breaker
-  # or quota refuses, leaving it next in the cursor.
+  # racing on. A send beside an attempt in flight passes candidates whose breaker refuses it,
+  # which keep their turn, and waits rather than take one its quota refuses.
   defp dispatch(%{cursor: [upstream | _]} = sim, id, role, binding, deadline) do
-    beside? = role == :hedge or sim.in_flight != []
+    beside? = (role == :hedge or sim.in_flight != []) and sim.now < deadline
 
     cond do
       role == :hedge and racing?(sim, upstream) ->
         refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
-      beside? and sim.now < deadline and refused?(sim, upstream) ->
+      beside? and breaker_refused?(sim, upstream) ->
+        pass_refused(sim, id, role, binding, deadline)
+
+      beside? and match?({:budget, _}, Map.get(upstream, :refusal)) ->
         refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
         enqueue(sim, sim.now, {:result, id, refusal})
 
@@ -162,12 +165,23 @@ defmodule Lasso.Test.EngineSimulation do
     end
   end
 
-  defp refused?(sim, upstream) do
-    case gate(sim, upstream) do
-      {:blocked, {:route, :walk_on}} -> true
-      _gate -> match?({:budget, _}, Map.get(upstream, :refusal))
+  defp pass_refused(sim, id, role, binding, deadline) do
+    case Enum.split_while(sim.cursor, &breaker_refused?(sim, &1)) do
+      {refused, [next | rest]} ->
+        if role == :hedge and racing?(sim, next) do
+          refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
+          enqueue(sim, sim.now, {:result, id, refusal})
+        else
+          dispatch(%{sim | cursor: [next | refused ++ rest]}, id, role, binding, deadline)
+        end
+
+      {_refused, []} ->
+        refusal = {:predispatch, binding, {:route, :refused_beside}, nil}
+        enqueue(sim, sim.now, {:result, id, refusal})
     end
   end
+
+  defp breaker_refused?(sim, upstream), do: gate(sim, upstream) == {:blocked, {:route, :walk_on}}
 
   # A gate blocked until a time opens then.
   defp gate(%{now: now}, %{gate: {:blocked_until, at, reason}}) when now < at,

@@ -562,17 +562,18 @@ delivers `:timeout` there and the Engine dispatches a `:hedge` to the next candi
 two attempts race. A hedge goes to another upstream instance than the attempt in flight,
 whatever the transport: when the next candidate is on that instance, the hedge is refused as
 `{:route, :instance_racing}`, the candidate stays next in the walk, and the request waits for
-the attempt in flight. A hedge therefore never passes over a candidate, so it never spends a
-send the serial walk would give a candidate it skipped. A retry walks the candidates the serial
+the attempt in flight. A hedge therefore never takes a candidate's turn away, so it never spends
+a send the serial walk would give a candidate it skipped. A retry walks the candidates the serial
 walk would, so it may reach the other transport of an instance an attempt is still racing on.
 `/priority` ranks an upstream's HTTP and WebSocket routes next to each other, and the default
 `balanced_fast` order can, since only `load_balanced` puts distinct instances first; when the
 upstream in flight has both transports and hangs, its read gets no hedge until that attempt
-ends. A hedge, or any send beside an attempt in flight, that the candidate's breaker or upstream
-request budget refuses also waits and leaves the candidate next, since the refusal may clear
-before the serial walk's send reaches it; a send with nothing else in flight walks past the
-refusal as the serial walk does. So no hedge goes past a refused candidate: with the first
-provider hanging and the second's circuit open, the read waits for the first attempt.
+ends. A hedge, or any send beside an attempt in flight, that a candidate's breaker refuses goes
+to the next candidate instead, and the refused one keeps its turn ahead of the rest, since the
+breaker may admit the serial walk's later send; one the upstream request budget refuses waits
+and leaves the candidate next. So with the first provider hanging and the second's circuit
+open, the hedge goes to the third. A send with nothing else in flight walks past a refusal as
+the serial walk does.
 Any other dispatch refused at a gate walks on to the next candidate in its own role; a fallback
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
