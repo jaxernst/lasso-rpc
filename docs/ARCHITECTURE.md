@@ -547,10 +547,11 @@ runner sets the request's dispatch limit to the Engine's cap after every step. W
 provider lacks the block such a read makes four upstream calls where a serial read makes three.
 Every other request keeps its own cap. With the spare, a race loses no answer the serial walk
 would serve and serves none later, across the fleets the enumeration below covers. It can
-return an error later, because it waits for an attempt still in flight that could answer; with
-nothing in flight the error returns at once, and never past the request deadline. Block and
-receipt reads at a block number stay serial. `eth_getLogs` and trace reads, whose cost follows
-their params, never hedge at any block selector, a tag or block hash included.
+return a definitive error later than the serial walk, up to the request deadline and never past
+it: it waits for an attempt still in flight that could answer, and it walks past a definitive
+error the serial walk would return. An error never waits with nothing in flight. Block and
+receipt reads at a block number stay serial. `eth_getLogs` and trace and debug reads, whose
+cost follows their params, never hedge at any block selector, a tag or block hash included.
 
 When a sent attempt has a fallback candidate and a send left,
 `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four times the route's recent
@@ -571,10 +572,18 @@ ends. A dispatch refused at a gate walks on to the next candidate in its own rol
 failure while the other attempt is pending sends the next candidate beside it; any other
 failure waits for the pending attempt. The first accepted answer or revert finishes, so a
 hedge's revert settles the request even while the first attempt could still answer. Any other
-definitive error from the later of two racing attempts waits while the earlier one is in
-flight, since the serial walk would take the earlier attempt's answer first. It answers at the
-deadline if that attempt never ends, and if that attempt fails too, the walk goes on as the
-serial walk would, with the held error ranked as definitive (step 3 below). When a request
+definitive error finishes at once only from an attempt sent with nothing else in flight, the one
+attempt the serial walk surely reaches before the other. From a hedge, or a retry sent beside
+one, it waits while the other attempt is in flight, since the serial walk might take that
+attempt's answer first or a missing block might have steered it past the erroring candidate. The
+held error answers at the deadline if the other attempt never ends. If that attempt fails too,
+the walk goes on past the held error, where the serial walk might have returned it, because the
+Engine cannot see whether a steer would have skipped that candidate. Walking on never loses an
+answer, but it can spend sends the serial walk would not, within the cap, and return the error
+as late as the deadline: in `[fail_slow, terminal_fast, hang]` the serial walk returns the
+hedge's error at 420 ms and the hedged walk at the 1000 ms deadline, the 580 ms maximum the
+enumeration below pins. The held error stays the request's error; a later definitive error other
+than a revert finishes with it (step 2 below). When a request
 finishes, the other attempt is stopped: an attempt sent after the winner is cancelled
 as `:superseded` and leaves no routing evidence, and an attempt sent before it was overtaken
 and closes as a deadline at that moment, the same evidence a cut-off attempt records. Cut
@@ -642,25 +651,27 @@ state read at a block number also raises it by one at its first hedge (see Hedge
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
 evidence}`. A failure that is not eligible for fallback, such as a non-retriable
-application or revert error, finishes the request at once with its own error, except beside an
-earlier hedged attempt still in flight (see Hedged reads). A
+application or revert error, finishes the request at once with its own error, except an
+application error from a hedge, or a retry sent beside one, while the other attempt is in
+flight (see Hedged reads). A
 fallback-eligible failure is held and the next candidate is tried. When the request runs out
 of candidates, sends or time, `choose_error` in the Engine picks, in order:
 
 1. a held `eth_getLogs` range-limit error, keeping the one with the tightest range cap;
-2. for candidate or send exhaustion, a held typed head-policy rejection;
-3. the latest held error in a definitive client or revert category (`:execution_revert`,
+2. the definitive error a hedged read held (see Hedged reads);
+3. for candidate or send exhaustion, a held typed head-policy rejection;
+4. the latest held error in a definitive client or revert category (`:execution_revert`,
    `:invalid_params`, `:invalid_request`, `:parse_error`, `:client_error` or `:user_error`);
-4. at the send cap, when a fallback finds no candidate, or when every sent attempt answered
+5. at the send cap, when a fallback finds no candidate, or when every sent attempt answered
    method-not-found, the last dispatched upstream error; at the send cap a replay-safe request
    clears its retry flag;
-5. otherwise a typed local error: `:admission_unavailable` when nothing was sent,
+6. otherwise a typed local error: `:admission_unavailable` when nothing was sent,
    `:upstream_attempts_exhausted` when candidates ran out after a send, the deadline, or an
    upstream request budget exhaustion with the earliest retry time.
 
 The `dispatched_error` policy changes this for transaction sends: `:broadcast` keeps the
 upstream's retry flag at the send cap, and `:captured_broadcast` answers with the last
-dispatched error whenever candidates or sends run out, ahead of steps 2 to 4, unless a mix of
+dispatched error whenever candidates or sends run out, ahead of steps 3 to 5, unless a mix of
 method-not-found and other answers decides. A held error keeps its attempt ID, and the runner
 renders it from that attempt's original code and data, so upstream error codes and revert data
 reach the caller unchanged. `LassoCore.Request.ErrorChoice` names the rendered choice: a held
@@ -1495,15 +1506,16 @@ refuses it.
   first accepted result is the answer. Hedged walks also check that at most two attempts are
   pending and a hedge starts only beside one.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
-  for a read at a block number, each answering, reporting the block missing, failing or hanging
-  before or after the hedge point, or returning a revert or another definitive error before it,
-  with its head known as reached, below the block or unknown, and every such fleet again with
+  for a read at a block number, each answering, reporting the block missing, failing or
+  returning a definitive error before or after the hedge point, hanging, or returning a revert or
+  a missing method before it, with its head known as reached, below the block or unknown, and every such fleet again with
   each pair as the two transports of one instance. It runs each fleet serially and hedged with
   the spare send, and the fleets that never steer serially and hedged within the cap, and fails
   on any answer the hedged walk loses or serves later than the serial walk (a revert counts as
   an answer), an error returned more than 580 ms after the serial walk's (the model's maximum,
-  pinned against regression rather than promised), an error returned with nothing in flight or
-  past the deadline, a send past the cap, and a hedge sent to an instance already in flight
+  from walking past a held error, pinned against regression rather than promised), an error
+  returned with nothing in flight or past the deadline, a local error after an attempt returned
+  a definitive one, a send past the cap, and a hedge sent to an instance already in flight
   beside it.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
