@@ -3,16 +3,22 @@ import assert from "node:assert/strict";
 import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
-import { spawnSync } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { actionOutcome, apportion, callBreakdown, holm, requestOutcome, signTest, tally, validateSummary, verdict } from "./score.mjs";
-import { scoreRun } from "./evidence.mjs";
-import { isRateLimited, retryAfterSeconds } from "./proxy.mjs";
+import { actionOutcome, apportion, callBreakdown, directionalPossible, holm, requestOutcome, signTest, tally, validateSummary, verdict } from "./score.mjs";
+import { runGaps, scoreRun } from "./evidence.mjs";
+import { Recorder, forwarded, isRateLimited, peakPerSecond, retryAfterSeconds } from "./proxy.mjs";
+import { startMockUpstream } from "./mock-upstream.mjs";
 import { aggregate3, encode, requestKey } from "./apps.mjs";
 
-const LIVE = path.join(path.dirname(fileURLToPath(import.meta.url)), "../live.mjs");
-const scratch = () => fs.mkdtempSync(path.join(os.tmpdir(), "live-trial-"));
-const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_PAUSE_FILES: "", ...env }, timeout: 120_000 });
+const HERE = path.dirname(fileURLToPath(import.meta.url));
+const LIVE = path.join(HERE, "../live.mjs");
+const RESCORE = path.join(HERE, "rescore.mjs");
+const scratchDirs = [];
+const scratch = () => { const d = fs.mkdtempSync(path.join(os.tmpdir(), "live-trial-")); scratchDirs.push(d); return d; };
+test.after(() => { for (const d of scratchDirs) fs.rmSync(d, { recursive: true, force: true }); });
+const missingArchive = () => path.join(scratch(), "missing.tar.gz");
+const run = (args, env = {}) => spawnSync(process.execPath, [LIVE, ...args], { encoding: "utf8", env: { ...process.env, LIVE_HOLD_FILE: "", ...env }, timeout: 120_000 });
 
 test("encodes calldata the way the ABI does", () => {
   assert.equal(encode("balanceOf(address)", "0".repeat(64)), "0x70a08231" + "0".repeat(64));
@@ -61,25 +67,93 @@ const judge = (byCandidate, gaps = []) => {
   return verdict(rows, byCandidate, gaps);
 };
 
-test("verdicts come from paired rounds, Holm-corrected, from Lasso's side", () => {
-  const all = [4, 4, 4, 4, 4, 4, 4, 4];
-  const less = [3, 3, 3, 3, 3, 3, 3, 3];
-  const win = judge({ lasso: actions("lasso", all), erpc: actions("erpc", less), viem: actions("viem", less) });
+const all8 = [4, 4, 4, 4, 4, 4, 4, 4];
+const less8 = [3, 3, 3, 3, 3, 3, 3, 3];
+
+test("verdicts come from paired rounds, Holm step-down, from Lasso's side", () => {
+  const win = judge({ lasso: actions("lasso", all8), erpc: actions("erpc", less8), viem: actions("viem", less8) });
   assert.equal(win.verdict, "win");
   assert.deepEqual(win.winners, ["lasso"]);
-  const loss = judge({ lasso: actions("lasso", less), erpc: actions("erpc", all), viem: actions("viem", less) });
+  const loss = judge({ lasso: actions("lasso", less8), erpc: actions("erpc", all8), viem: actions("viem", less8) });
   assert.equal(loss.verdict, "loss");
   assert.deepEqual(loss.winners, ["erpc"]);
-  assert.equal(judge({ lasso: actions("lasso", all), erpc: actions("erpc", all) }).verdict, "tie");
-  // Behind in only some rounds: not distinguishable from noise.
-  const noisy = judge({ lasso: actions("lasso", all), erpc: actions("erpc", [3, 4, 3, 4, 4, 4, 4, 4]) });
-  assert.equal(noisy.verdict, "inconclusive");
-  assert.deepEqual(noisy.winners, []);
-  // Five rounds ahead is p = 0.0625 even before correction.
-  assert.equal(judge({ lasso: actions("lasso", all.slice(0, 5)), erpc: actions("erpc", less.slice(0, 5)) }).verdict, "inconclusive");
-  assert.equal(judge({ lasso: actions("lasso", all), erpc: actions("erpc", less) }, ["pilot run"]).verdict, "inconclusive");
-  assert.equal(judge({ lasso: actions("lasso", all) }).verdict, "inconclusive", "Lasso alone is inconclusive");
-  assert.equal(judge({ erpc: actions("erpc", all), viem: actions("viem", all) }).verdict, "inconclusive");
+  assert.equal(judge({ lasso: actions("lasso", all8), erpc: actions("erpc", all8) }).verdict, "tie");
+  assert.equal(judge({ lasso: actions("lasso", all8), erpc: actions("erpc", less8) }, ["pilot run"]).verdict, "inconclusive");
+  assert.equal(judge({ lasso: actions("lasso", all8) }).verdict, "inconclusive", "Lasso alone is inconclusive");
+  assert.equal(judge({ erpc: actions("erpc", all8), viem: actions("viem", all8) }).verdict, "inconclusive");
+});
+
+test("the run floor follows rivals x 2^(1 - rounds) < alpha", () => {
+  assert.equal(directionalPossible(8, 4), true);
+  assert.equal(directionalPossible(7, 4), false);
+  assert.equal(directionalPossible(6, 1), true);
+  assert.equal(directionalPossible(5, 1), false);
+  const facts = { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }] };
+  assert.deepEqual(runGaps({ ...facts, completedRounds: 8, rivals: 4 }), []);
+  assert.match(runGaps({ ...facts, completedRounds: 7, rivals: 4 })[0], /no directional verdict was possible/);
+  // Below the floor the verdict is inconclusive, and the paired counts are still reported.
+  const rounds7 = all8.slice(0, 7), less7 = less8.slice(0, 7);
+  const v = judge({ lasso: actions("lasso", rounds7), erpc: actions("erpc", less7) }, runGaps({ ...facts, completedRounds: 7, rivals: 4 }));
+  assert.equal(v.verdict, "inconclusive");
+  assert.deepEqual(v.winners, []);
+  assert.equal(v.comparisons.erpc.discordantActions, 7);
+  assert.equal(v.comparisons.erpc.informativeRounds, 7);
+  assert.deepEqual(v.comparisons.erpc.netByRound, { 1: 1, 2: 1, 3: 1, 4: 1, 5: 1, 6: 1, 7: 1 });
+});
+
+test("Holm step-down: 7-1 is inconclusive, 7-0 with one tied round passes a later step", () => {
+  // Seven rounds where Lasso is ahead and one where it is behind: p = 18/256, about 0.07.
+  const v71 = judge({ lasso: actions("lasso", less8), erpc: actions("erpc", [2, 2, 2, 2, 2, 2, 2, 4]) });
+  assert.equal(v71.comparisons.erpc.roundsAhead, 7);
+  assert.equal(v71.comparisons.erpc.roundsBehind, 1);
+  assert.equal(v71.verdict, "inconclusive");
+  // Four rivals: A is behind in all eight rounds (p = 2/256), B in seven with one tied round
+  // (p = 2/128), C and D identical. Holm: 4 x 2/256 = 0.03125, then 3 x 2/128 = 0.046875 < 0.05.
+  const sweep = judge({
+    lasso: actions("lasso", all8), a: actions("a", less8), b: actions("b", [3, 3, 3, 3, 3, 3, 3, 4]),
+    c: actions("c", all8), d: actions("d", all8),
+  });
+  assert.equal(sweep.comparisons.a.significant, true);
+  assert.equal(sweep.comparisons.b.significant, true);
+  assert.equal(sweep.comparisons.b.pHolm, 0.047);
+  assert.equal(sweep.verdict, "tie");
+  assert.deepEqual(sweep.winners, ["lasso", "c", "d"]);
+  // Without the sweeping pair, B alone at the first step: 4 x 2/128 = 0.0625 is not below 0.05.
+  const alone = judge({ lasso: actions("lasso", all8), a: actions("a", all8), b: actions("b", [3, 3, 3, 3, 3, 3, 3, 4]), c: actions("c", all8), d: actions("d", all8) });
+  assert.equal(alone.comparisons.b.significant, false);
+  assert.equal(alone.verdict, "inconclusive");
+});
+
+test("a tie needs identical outcomes; discordant actions that cancel out are inconclusive", () => {
+  const lasso = actions("lasso", [3, 3, 3, 3, 3, 3, 3, 3]);
+  // Same useful count every round, on different actions.
+  const shifted = lasso.map((a) => ({ ...a, candidate: "erpc", outcome: a.action === 0 ? "error" : "useful" }));
+  const v = judge({ lasso, erpc: shifted });
+  assert.equal(v.comparisons.erpc.informativeRounds, 0);
+  assert.ok(v.comparisons.erpc.discordantActions > 0);
+  assert.equal(v.verdict, "inconclusive");
+  assert.equal(judge({ lasso, erpc: lasso.map((a) => ({ ...a, candidate: "erpc" })) }).verdict, "tie");
+});
+
+test("no useful action from any candidate is inconclusive, not a tie", () => {
+  const none = [0, 0, 0, 0, 0, 0, 0, 0];
+  const v = judge({ lasso: actions("lasso", none), erpc: actions("erpc", none) });
+  assert.equal(v.verdict, "inconclusive");
+  assert.match(v.reason, /no candidate had a useful action/);
+});
+
+test("deadlines are judged on raw times, with no tolerance", () => {
+  const workloads = [{ id: "w", label: "w", source: "s", deadlineMs: 1500, actions: [[[{ method: "eth_getBalance", params: ["0x" + "11".repeat(20), "{block}"] }]]] }];
+  const key = requestKey("eth_getBalance", ["0x" + "11".repeat(20), "0x10"]);
+  const record = (candidate, doneAt) => ({ round: 1, block: "0x10", workload: "w", action: 0, candidate, sent: true, schedAt: 100, doneAt, latencyMs: Math.round(doneAt - 100), requests: [{ key, sha: "a", error: null, sentAt: 100.2, doneAt }] });
+  const scored = scoreRun({
+    workloads, candidates: ["lasso", "erpc"], records: [record("lasso", 1600), record("erpc", 1600.3)], references: { [key]: { agreed: true, sha: "a" } },
+    dispatches: [{ t: 101, tag: "lasso", items: [{ key }] }, { t: 101, tag: "erpc", items: [{ key }] }], measureStartMs: 0, measureEndMs: 5000, plannedRounds: 1, counters: null,
+    facts: { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }] },
+  });
+  const outcome = (c) => scored.actions.find((a) => a.candidate === c).outcome;
+  assert.equal(outcome("lasso"), "useful", "exactly at the deadline is useful");
+  assert.equal(outcome("erpc"), "late", "0.3 ms past the deadline is late even though it rounds to 1500");
 });
 
 test("excluded actions are relative to what was scheduled", () => {
@@ -111,7 +185,8 @@ test("an unverifiable action drops out for every candidate, and a proxy bypass f
       if (candidate === "lasso") dispatches.push({ t: round * 10, tag: candidate, items: [{ method: "eth_call", key }] });
     }
   }
-  const score = () => scoreRun({ workloads, candidates: ["lasso", "erpc"], records, references, dispatches, measureStartMs: 0, measureEndMs: 1000, plannedRounds: 5, counters: null, gaps: [] });
+  const facts = { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }] };
+  const score = () => scoreRun({ workloads, candidates: ["lasso", "erpc"], records, references, dispatches, measureStartMs: 0, measureEndMs: 1000, plannedRounds: 5, counters: null, facts });
   const scored = score();
   const rows = Object.fromEntries(scored.workloads[0].results.map((r) => [r.candidate, r]));
   assert.deepEqual([rows.lasso.unverifiable, rows.erpc.unverifiable], [1, 1]);
@@ -146,6 +221,40 @@ test("rate limits are recognized and Retry-After is read in both forms", () => {
   assert.equal(retryAfterSeconds(null), null);
 });
 
+test("the proxy paces every kind of call to an upstream under its ceiling and drops none", async () => {
+  const dir = scratch();
+  const t0 = performance.now();
+  const clock = () => performance.now() - t0;
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 1000, clock, ceilings: { up: { rps: 20, burst: 4 } } });
+  const urls = {};
+  for (const tag of ["eligibility", "reference", "lasso", "viem"]) urls[tag] = await recorder.listen(tag, "up", mock.url);
+  const post = (tag, body) => fetch(urls[tag], { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
+  const one = (method, params = []) => ({ jsonrpc: "2.0", id: 1, method, params });
+  const read = one("eth_getBalance", ["0x" + "11".repeat(20), "0x10"]);
+  const sends = [
+    ...Array.from({ length: 4 }, () => post("eligibility", one("eth_chainId"))),
+    ...Array.from({ length: 8 }, () => post("reference", read)),
+    ...Array.from({ length: 8 }, () => post("lasso", read)),
+    ...Array.from({ length: 6 }, () => post("viem", one("net_listening"))),
+    post("lasso", Array.from({ length: 6 }, (_, i) => ({ ...read, id: i }))),
+  ];
+  const answers = await Promise.all(sends);
+  await recorder.close();
+  await mock.close();
+  assert.ok(answers.every((a) => (Array.isArray(a) ? a.every((x) => "result" in x) : "result" in a)), "every call was answered");
+  const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.equal(calls.filter(forwarded).length, sends.length);
+  const elements = calls.reduce((n, c) => n + c.items.length, 0);
+  assert.equal(elements, 32);
+  assert.ok(peakPerSecond(calls.map((c) => ({ at: c.sentAt, n: c.items.length }))) <= 24);
+  assert.ok(calls.some((c) => c.paced && c.queuedMs > 0), "waits are recorded");
+  const report = recorder.rateReport().up;
+  assert.ok(report.maxObservedPerSecond <= 24 && report.pacedRequests > 0, JSON.stringify(report));
+  // 32 elements at 20 per second after a burst of 4 take at least 1.4 s.
+  assert.ok(Math.max(...calls.map((c) => c.sentAt)) >= 1300);
+});
+
 test("schema validation rejects outcomes that do not add up", () => {
   const ok = {
     schema: 1, kind: "live", startedAt: "2026-12-21T00:00:00.000Z", finishedAt: "2026-12-21T00:10:00.000Z", chain: "ethereum", region: "r", command: "c", methodology: "m",
@@ -174,7 +283,11 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   assert.deepEqual(validateSummary(summary), []);
   assert.equal(summary.kind, "mock");
   assert.equal(summary.region, "unspecified");
-  assert.equal(summary.scoringVersion, 2);
+  assert.equal(summary.scoringVersion, 3);
+  assert.ok(summary.host.cpus > 0 && summary.host.loadAverage.start.length === 3);
+  const rec = JSON.parse(fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").split("\n")[0]);
+  // A timer can wake up to 1 ms early, so a read may start just before its scheduled time; latency still counts from schedAt.
+  assert.ok(rec.schedAt > 0 && rec.doneAt > rec.schedAt && rec.requests.every((q) => q.sentAt > rec.schedAt - 2 && q.doneAt >= q.sentAt), JSON.stringify(rec));
   assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.winners.length === 0));
   for (const f of ["calls.ndjson", "requests.ndjson", "references.ndjson", "outcomes.ndjson", "warmup.ndjson", "provenance.json", "frozen/SHA256SUMS"]) assert.ok(fs.existsSync(path.join(out, f)), f);
   const provenanceText = fs.readFileSync(path.join(out, "provenance.json"), "utf8");
@@ -182,6 +295,10 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   assert.ok(Object.values(provenance.crossCheck).every((c) => c.ok));
   assert.ok(provenance.measureStartMs < provenance.measureEndMs);
   assert.ok(!provenanceText.includes(out), "absolute run paths are stripped");
+  for (const u of ["mock1", "mock2"]) {
+    const c = summary.rateCeilings[u];
+    assert.ok(c.maxObservedPerSecond > 0 && c.maxObservedPerSecond <= c.rps + c.burst, JSON.stringify(c));
+  }
   const blocks = fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l).block);
   const warm = JSON.parse(fs.readFileSync(path.join(out, "warmup.ndjson"), "utf8").split("\n")[0]).block;
   assert.equal(new Set([warm, ...blocks]).size, 3, "the warm-up and each round use their own block");
@@ -206,18 +323,80 @@ test("an unreachable upstream completes the run as inconclusive", () => {
   assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.reason.includes("dead1 was not eligible")));
 });
 
-test("real-upstream runs refuse to start while a pause file exists", () => {
+test("a hold file at start exits 3 without sending", () => {
   const dir = scratch();
-  const pause = path.join(dir, "STAGE_RUNNING");
-  fs.writeFileSync(pause, "");
-  const r = run(["--out", path.join(dir, "run")], { LIVE_PAUSE_FILES: pause });
-  assert.equal(r.status, 1);
-  assert.match(r.stderr, /refusing to send traffic to real upstreams/);
-  assert.equal(fs.existsSync(path.join(dir, "run")), false);
+  const hold = path.join(dir, "hold");
+  fs.writeFileSync(hold, "");
+  // Each case also names a missing Lasso archive, so a regression fails before any upstream call.
+  for (const mode of [["--mock"], []]) {
+    const r = run([...mode, "--rounds", "2", "--out", path.join(dir, "run")], { LIVE_HOLD_FILE: `${path.join(dir, "absent")}:${hold}`, LASSO_ARCHIVE: missingArchive() });
+    assert.equal(r.status, 3, r.stderr);
+    assert.match(r.stderr, /hold file .* exists, so nothing was sent/);
+    assert.equal(fs.existsSync(path.join(dir, "run")), false);
+  }
+});
+
+test("a hold file that appears mid-run stops sending and exits 3 with an early-stop summary", async () => {
+  const dir = scratch();
+  const hold = path.join(dir, "hold");
+  const out = path.join(dir, "run");
+  const child = spawn(process.execPath, [LIVE, "--mock", "--rounds", "8", "--gap-ms", "20", "--out", out], { env: { ...process.env, LIVE_HOLD_FILE: hold } });
+  let stdout = "";
+  child.stdout.on("data", (b) => {
+    stdout += b;
+    if (stdout.includes("round 1/8") && !fs.existsSync(hold)) fs.writeFileSync(hold, "");
+  });
+  const status = await new Promise((resolve) => child.on("exit", resolve));
+  assert.equal(status, 3, stdout);
+  const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
+  assert.deepEqual(validateSummary(summary), []);
+  assert.equal(summary.earlyStop, true);
+  assert.match(summary.stopReason, /hold file .* appeared/);
+  assert.ok(summary.rounds.completed < 8);
+  assert.ok(summary.workloads.every((w) => w.verdict === "inconclusive" && w.winners.length === 0));
+  const { holdSeenMs } = JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8"));
+  assert.ok(Number.isFinite(holdSeenMs));
+  const calls = fs.readFileSync(path.join(out, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
+  assert.ok(calls.filter(forwarded).every((c) => c.sentAt <= holdSeenMs), "nothing was forwarded after the hold file was seen");
+});
+
+test("held requests and blocked methods make the same gaps live and on rescore", () => {
+  const out = path.join(scratch(), "run");
+  const r = run(["--mock", "--upstreams", "mock1,limited2", "--rounds", "2", "--gap-ms", "5", "--out", out]);
+  assert.equal(r.status, 0, r.stderr);
+  const live = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
+  assert.ok(Object.values(live.heldRequests).some((n) => n > 0), JSON.stringify(live.heldRequests));
+  assert.ok(live.workloads.every((w) => /were held after it asked to slow down/.test(w.reason)));
+  const provenanceFile = path.join(out, "provenance.json");
+  const provenance = JSON.parse(fs.readFileSync(provenanceFile, "utf8"));
+  provenance.blockedMethods = { eth_sendRawTransaction: 1 };
+  fs.writeFileSync(provenanceFile, JSON.stringify(provenance));
+  const re = spawnSync(process.execPath, [RESCORE, out], { encoding: "utf8" });
+  assert.equal(re.status, 0, re.stderr);
+  const rescored = JSON.parse(fs.readFileSync(path.join(out, "summary.rescored-v3.json"), "utf8"));
+  for (const w of rescored.workloads) {
+    assert.equal(w.verdict, "inconclusive");
+    assert.match(w.reason, /were held after it asked to slow down/);
+    assert.match(w.reason, /methods outside the read-only list: eth_sendRawTransaction/);
+  }
+});
+
+test("the proxy blocks methods outside the read-only list and counts them", async () => {
+  const dir = scratch();
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 10, clock: () => performance.now(), ceilings: { up: { rps: 100, burst: 10 } } });
+  const url = await recorder.listen("lasso", "up", mock.url);
+  const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: ["0x00"] }) });
+  assert.equal(res.status, 403);
+  assert.equal(recorder.total, 0);
+  await recorder.close();
+  await mock.close();
+  assert.deepEqual(recorder.blocked, { eth_sendRawTransaction: 1 });
+  assert.match(runGaps({ upstreams: [], blockedMethods: recorder.blocked }).join("; "), /eth_sendRawTransaction/);
 });
 
 test("execution failures exit nonzero and bad arguments exit 2", () => {
-  const failed = run(["--mock", "--candidates", "lasso", "--rounds", "1", "--out", path.join(scratch(), "run")], { LASSO_ARCHIVE: path.join(scratch(), "missing.tar.gz") });
+  const failed = run(["--mock", "--candidates", "lasso", "--rounds", "1", "--out", path.join(scratch(), "run")], { LASSO_ARCHIVE: missingArchive() });
   assert.equal(failed.status, 1);
   assert.match(failed.stderr, /Lasso archive not found/);
   assert.equal(run(["--rounds", "0", "--out", scratch()]).status, 2);

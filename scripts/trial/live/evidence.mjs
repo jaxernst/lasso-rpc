@@ -3,7 +3,8 @@
 import fs from "node:fs";
 import path from "node:path";
 import { requestKey } from "./apps.mjs";
-import { SCORING, slotId, slotVerifiable, requestOutcome, actionOutcome, tally, verdict, callBreakdown } from "./score.mjs";
+import { forwarded } from "./proxy.mjs";
+import { SCORING, directionalPossible, slotId, slotVerifiable, requestOutcome, actionOutcome, tally, verdict, callBreakdown } from "./score.mjs";
 
 // Candidates whose answers must all come through their own proxy port. A cache may answer an
 // eRPC request without a dispatch, so eRPC's count is reported, not enforced.
@@ -16,10 +17,26 @@ export function actionKeys(workload, action, block) {
   return workload.actions[action].flat().map((r) => requestKey(r.method, JSON.parse(JSON.stringify(r.params).replaceAll('"{block}"', JSON.stringify(block)))));
 }
 
+// Run-level reasons every verdict is inconclusive, from the facts a run records in provenance, so
+// a live run and a rescore of it name the same gaps.
+export function runGaps({ stopReason, upstreams = [], heldRequests = {}, blockedMethods = {}, pilot, completedRounds, rivals, alpha = SCORING.alpha }) {
+  const gaps = [];
+  if (stopReason) gaps.push(`run stopped early: ${stopReason}`);
+  for (const u of upstreams) if (!u.eligible) gaps.push(`upstream ${u.slug} was not eligible: ${u.reason}`);
+  if (upstreams.filter((u) => u.eligible).length < 2) gaps.push("fewer than two eligible upstreams, so no comparison ran");
+  for (const [u, n] of Object.entries(heldRequests)) gaps.push(`${n} requests to ${u} were held after it asked to slow down`);
+  if (Object.keys(blockedMethods).length) gaps.push(`a candidate sent methods outside the read-only list: ${Object.keys(blockedMethods).join(", ")}`);
+  if (pilot) gaps.push("pilot run");
+  if (rivals >= 1 && !directionalPossible(completedRounds, rivals, alpha)) {
+    gaps.push(`${completedRounds} completed rounds with ${rivals} rivals: ${rivals} x 2^(1 - ${completedRounds}) is not below ${alpha}, so no directional verdict was possible`);
+  }
+  return gaps;
+}
+
 // Scores every scheduled action. `records` has one entry per round, workload, action and
 // candidate; a record with `sent: false` was never sent. `references` maps request keys to
-// { agreed, sha }.
-export function scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs, measureEndMs, plannedRounds, counters, gaps }) {
+// { agreed, sha }. `facts` are the run-level facts runGaps reads, plus the host load.
+export function scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs, measureEndMs, plannedRounds, counters, facts }) {
   const verifiable = new Map();
   for (const r of records.filter((x) => x.sent !== false)) {
     const id = slotId(r);
@@ -31,7 +48,9 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
     if (r.sent === false) return { ...r, outcome: "neverSent", attempts };
     if (!verifiable.get(slotId(r))) return { ...r, outcome: "unverifiable", attempts };
     const outcomes = r.requests.map((a) => requestOutcome(a, references[a.key]));
-    return { ...r, outcome: actionOutcome(outcomes, r.latencyMs, w.deadlineMs), attempts };
+    // Runs that recorded raw times are judged on them; older runs kept whole milliseconds only.
+    const latencyExactMs = r.doneAt !== undefined ? r.doneAt - r.schedAt : r.latencyMs;
+    return { ...r, outcome: actionOutcome(outcomes, latencyExactMs, w.deadlineMs), attempts, latencyExactMs };
   });
   // Planned rounds that never started still count as scheduled, never-sent actions.
   const roundsRun = new Set(records.map((r) => r.round));
@@ -54,13 +73,14 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
     const missing = [...answered].filter((k) => !dispatched.has(k)).length;
     bypass[c] = { answeredKeys: answered.size, answeredWithoutDispatch: missing, enforced: MUST_DISPATCH(c), ok: !MUST_DISPATCH(c) || missing === 0 };
   }
-  const runGaps = [...gaps];
+  const completedRounds = new Set(records.filter((r) => r.sent !== false && r.round >= 1).map((r) => r.round)).size;
+  const gaps = runGaps({ ...facts, completedRounds, rivals: candidates.filter((c) => c !== "lasso").length });
   for (const c of candidates) {
-    if (!crossCheck[c].ok) runGaps.push(`${c} call counts disagree (counter ${crossCheck[c].proxyCounter}, log ${crossCheck[c].logLines}, categorized ${crossCheck[c].categorized})`);
-    if (!bypass[c].ok) runGaps.push(`${c} answered ${bypass[c].answeredWithoutDispatch} requests its proxy never forwarded`);
+    if (!crossCheck[c].ok) gaps.push(`${c} call counts disagree (counter ${crossCheck[c].proxyCounter}, log ${crossCheck[c].logLines}, categorized ${crossCheck[c].categorized})`);
+    if (!bypass[c].ok) gaps.push(`${c} answered ${bypass[c].answeredWithoutDispatch} requests its proxy never forwarded`);
   }
-  const completedRounds = [...roundsRun].filter((r) => r >= 1).length;
-  if (completedRounds < SCORING.minRounds) runGaps.push(`${completedRounds} scored rounds, under ${SCORING.minRounds}`);
+  const load = facts.host?.loadAverage;
+  const hostNote = load ? `host load average (1, 5, 15 min) ${load.start.join(", ")} at start and ${load.end.join(", ")} at end on ${facts.host.cpus} cores` : "";
 
   const results = workloads.map((w) => {
     const actionsByCandidate = Object.fromEntries(candidates.map((c) => [c, scored.filter((a) => a.workload === w.id && a.candidate === c)]));
@@ -74,13 +94,13 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
         usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, callsBreakdown: b,
       };
     });
-    const v = verdict(rows, actionsByCandidate, runGaps);
+    const v = verdict(rows, actionsByCandidate, gaps, SCORING, hostNote);
     return { id: w.id, label: w.label, source: w.source, deadlineMs: w.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, comparisons: v.comparisons, results: rows };
   });
 
   const tagged = (tag) => dispatches.filter((d) => d.tag === tag).length;
   const methodsObserved = [...new Set(dispatches.flatMap((d) => d.items.map((i) => i.method)))].sort();
-  return { workloads: results, actions: scored, breakdown, crossCheck, bypass, referenceCalls: tagged("reference"), eligibilityCalls: tagged("eligibility"), methodsObserved, completedRounds, gaps: runGaps };
+  return { workloads: results, actions: scored, breakdown, crossCheck, bypass, referenceCalls: tagged("reference"), eligibilityCalls: tagged("eligibility"), methodsObserved, completedRounds, gaps };
 }
 
 // Loads a run directory for scoring. Runs recorded before measureStartMs and measureEndMs were kept
@@ -90,7 +110,7 @@ export function loadRun(runDir) {
   const provenance = JSON.parse(fs.readFileSync(path.join(runDir, "provenance.json"), "utf8"));
   const summary = JSON.parse(fs.readFileSync(path.join(runDir, "summary.json"), "utf8"));
   const workloads = JSON.parse(fs.readFileSync(path.join(runDir, "frozen/workloads.json"), "utf8"));
-  const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter((d) => !d.refused && !d.held && !d.blocked);
+  const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter(forwarded);
   const references = Object.fromEntries(readLines(path.join(runDir, "references.ndjson")).map((r) => [r.key, r]));
   const records = readLines(path.join(runDir, "requests.ndjson")).filter((r) => r.round >= 1);
   let { measureStartMs, measureEndMs } = provenance;
@@ -105,5 +125,9 @@ export function loadRun(runDir) {
   }
   const candidates = summary.candidates.map((c) => c.id);
   const counters = Object.fromEntries(Object.entries(provenance.crossCheck ?? {}).map(([c, x]) => [c, x.proxyCounter]));
-  return { provenance, summary, workloads, dispatches, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, plannedRounds: summary.rounds?.planned ?? 0 };
+  const facts = {
+    stopReason: provenance.stopReason, upstreams: provenance.upstreams, heldRequests: provenance.heldRequests, blockedMethods: provenance.blockedMethods,
+    pilot: summary.pilot, host: { loadAverage: provenance.loadAverage, cpus: provenance.cpus },
+  };
+  return { provenance, summary, workloads, dispatches, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, facts, plannedRounds: summary.rounds?.planned ?? 0 };
 }
