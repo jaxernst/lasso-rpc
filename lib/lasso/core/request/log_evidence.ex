@@ -54,6 +54,7 @@ defmodule Lasso.RPC.LogEvidence do
   @delivery_reserve_us 50_000
   @max_fetches 32
   @lookahead 3
+  @receipts_heap_words 262_144
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
 
@@ -495,12 +496,20 @@ defmodule Lasso.RPC.LogEvidence do
     %{fetch | reads: Map.put(fetch.reads, ref, {kind, pid})}
   end
 
-  # Receipts are proven in the process that read them, so only the proven block leaves it.
+  # Receipts are proven in the process that read them, so only the proven block leaves it. That
+  # process starts with a heap that holds a large block's decoded receipts without growing step
+  # by step through repeated collections.
   defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
-    spawn_monitor(fn ->
-      exit({:evidence, prove(read(route, chain_id, kind, selector, timeout_ms), kind, header)})
-    end)
+    :erlang.spawn_opt(
+      fn ->
+        exit({:evidence, prove(read(route, chain_id, kind, selector, timeout_ms), kind, header)})
+      end,
+      [:monitor | heap(kind)]
+    )
   end
+
+  defp heap(:receipts), do: [min_heap_size: @receipts_heap_words]
+  defp heap(:header), do: []
 
   defp prove({:ok, receipts}, :receipts, {_header, json}),
     do: LogProof.verify_block(json, receipts)
