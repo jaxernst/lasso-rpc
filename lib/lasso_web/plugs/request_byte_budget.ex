@@ -64,13 +64,16 @@ defmodule LassoWeb.Plugs.RequestByteBudget do
           {parser, [length: max_body_bytes]}
 
         parser when parser in [:multipart, Plug.Parsers.MULTIPART] ->
-          {parser, [length: max_body_bytes]}
+          {parser, [length: max_body_bytes, file_length: max_body_bytes]}
 
         {parser, parser_opts} when parser in [:json, Plug.Parsers.JSON] ->
           {parser, Keyword.put(parser_opts, :length, max_body_bytes)}
 
         {parser, parser_opts} when parser in [:multipart, Plug.Parsers.MULTIPART] ->
-          {parser, Keyword.put(parser_opts, :length, max_body_bytes)}
+          {parser,
+           parser_opts
+           |> Keyword.put(:length, max_body_bytes)
+           |> Keyword.put(:file_length, max_body_bytes)}
 
         parser ->
           parser
