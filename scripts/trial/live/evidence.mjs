@@ -34,7 +34,8 @@ export function runGaps({ stopReason, upstreams = [], heldRequests = {}, blocked
 }
 
 // The longest rate-limiter wait on each action's own requests in milliseconds, or null when the
-// limiter held none of them. A dispatch
+// limiter held none of them. `dispatches` are every proxy line, forwarded or not, so a request a
+// router gave up on while it waited in the limiter still counts. A dispatch
 // belongs to an action when the same candidate sent it, it carries one of the action's request keys
 // and it reached the proxy while the action ran (from 2 ms before its scheduled time, since a timer
 // can fire that early, to its completion). Hedges and retries of those requests count; an action
@@ -52,20 +53,21 @@ export function limiterWaits(actions, dispatches) {
   });
 }
 
-// Per candidate in one workload: actions the limiter delayed, those of them that were not useful,
-// and the longest wait.
+// Per candidate in one workload: actions the limiter delayed, those of them that were late, wrong
+// or an error, and the longest wait. An unverifiable action is dropped for every candidate, so a
+// delay on one cannot change a verdict.
 export function limiterDelayCounts(actions) {
   const delayed = actions.filter((a) => a.limiterWaitMs !== null && a.limiterWaitMs !== undefined);
   return {
     limiterDelayed: delayed.length,
-    limiterDelayedNotUseful: delayed.filter((a) => a.outcome !== "useful").length,
+    limiterDelayedNotUseful: delayed.filter((a) => ["late", "wrong", "error"].includes(a.outcome)).length,
     limiterMaxWaitMs: delayed.reduce((max, a) => Math.max(max, a.limiterWaitMs), 0),
   };
 }
 
-// A workload is inconclusive when the limiter delayed any action that was not useful, for any
-// candidate: the wait, not the candidate, may have cost it the deadline. Delays on useful actions
-// are reported and void nothing.
+// A workload is inconclusive when the limiter delayed any late, wrong or error action, for any
+// candidate: the wait, not the candidate, may have cost it the deadline. Delays on useful or
+// unverifiable actions are reported and void nothing.
 export function limiterGaps(countsByCandidate) {
   const hit = Object.entries(countsByCandidate).filter(([, n]) => n.limiterDelayedNotUseful > 0);
   return hit.length ? [`the rate limiter delayed actions that were not useful (${hit.map(([c, n]) => `${c} ${n.limiterDelayedNotUseful}, longest wait ${n.limiterMaxWaitMs} ms`).join("; ")})`] : [];
@@ -73,8 +75,11 @@ export function limiterGaps(countsByCandidate) {
 
 // Scores every scheduled action. `records` has one entry per round, workload, action and
 // candidate; a record with `sent: false` was never sent. `references` maps request keys to
-// { agreed, sha }. `facts` are the run-level facts runGaps reads, plus the host load.
-export function scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs, measureEndMs, plannedRounds, counters, facts }) {
+// { agreed, sha }. `lines` are every calls.ndjson line: call counts and the bypass check use the
+// forwarded ones, limiter waits use all of them. `facts` are the run-level facts runGaps reads,
+// plus the host load.
+export function scoreRun({ workloads, candidates, records, references, lines, measureStartMs, measureEndMs, plannedRounds, counters, facts }) {
+  const dispatches = lines.filter(forwarded);
   const verifiable = new Map();
   for (const r of records.filter((x) => x.sent !== false)) {
     const id = slotId(r);
@@ -96,7 +101,7 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
     if (roundsRun.has(round)) continue;
     for (const w of workloads) for (let action = 0; action < w.actions.length; action++) for (const c of candidates) scored.push({ round, workload: w.id, action, candidate: c, outcome: "neverSent", attempts: 0 });
   }
-  const waits = limiterWaits(scored, dispatches);
+  const waits = limiterWaits(scored, lines);
   scored.forEach((a, i) => { a.limiterWaitMs = waits[i]; });
 
   const breakdown = {}, crossCheck = {}, bypass = {};
@@ -151,7 +156,8 @@ export function loadRun(runDir) {
   const provenance = JSON.parse(fs.readFileSync(path.join(runDir, "provenance.json"), "utf8"));
   const summary = JSON.parse(fs.readFileSync(path.join(runDir, "summary.json"), "utf8"));
   const workloads = JSON.parse(fs.readFileSync(path.join(runDir, "frozen/workloads.json"), "utf8"));
-  const dispatches = readLines(path.join(runDir, "calls.ndjson")).filter(forwarded);
+  const lines = readLines(path.join(runDir, "calls.ndjson"));
+  const dispatches = lines.filter(forwarded);
   const references = Object.fromEntries(readLines(path.join(runDir, "references.ndjson")).map((r) => [r.key, r]));
   const records = readLines(path.join(runDir, "requests.ndjson")).filter((r) => r.round >= 1);
   let { measureStartMs, measureEndMs } = provenance;
@@ -170,5 +176,5 @@ export function loadRun(runDir) {
     stopReason: provenance.stopReason, upstreams: provenance.upstreams, heldRequests: provenance.heldRequests, blockedMethods: provenance.blockedMethods,
     pilot: summary.pilot, host: { loadAverage: provenance.loadAverage, cpus: provenance.cpus },
   };
-  return { provenance, summary, workloads, dispatches, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, facts, plannedRounds: summary.rounds?.planned ?? 0 };
+  return { provenance, summary, workloads, lines, references, records, measureStartMs, measureEndMs, boundary, candidates, counters, facts, plannedRounds: summary.rounds?.planned ?? 0 };
 }

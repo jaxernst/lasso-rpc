@@ -148,7 +148,7 @@ test("deadlines are judged on raw times, with no tolerance", () => {
   const record = (candidate, doneAt) => ({ round: 1, block: "0x10", workload: "w", action: 0, candidate, sent: true, schedAt: 100, doneAt, latencyMs: Math.round(doneAt - 100), requests: [{ key, sha: "a", error: null, sentAt: 100.2, doneAt }] });
   const scored = scoreRun({
     workloads, candidates: ["lasso", "erpc"], records: [record("lasso", 1600), record("erpc", 1600.3)], references: { [key]: { agreed: true, sha: "a" } },
-    dispatches: [{ t: 101, tag: "lasso", items: [{ key }] }, { t: 101, tag: "erpc", items: [{ key }] }], measureStartMs: 0, measureEndMs: 5000, plannedRounds: 1, counters: null,
+    lines: [{ t: 101, tag: "lasso", items: [{ key }] }, { t: 101, tag: "erpc", items: [{ key }] }], measureStartMs: 0, measureEndMs: 5000, plannedRounds: 1, counters: null,
     facts: { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }] },
   });
   const outcome = (c) => scored.actions.find((a) => a.candidate === c).outcome;
@@ -186,7 +186,7 @@ test("an unverifiable action drops out for every candidate, and a proxy bypass f
     }
   }
   const facts = { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }] };
-  const score = () => scoreRun({ workloads, candidates: ["lasso", "erpc"], records, references, dispatches, measureStartMs: 0, measureEndMs: 1000, plannedRounds: 5, counters: null, facts });
+  const score = () => scoreRun({ workloads, candidates: ["lasso", "erpc"], records, references, lines: dispatches, measureStartMs: 0, measureEndMs: 1000, plannedRounds: 5, counters: null, facts });
   const scored = score();
   const rows = Object.fromEntries(scored.workloads[0].results.map((r) => [r.candidate, r]));
   assert.deepEqual([rows.lasso.unverifiable, rows.erpc.unverifiable], [1, 1]);
@@ -287,58 +287,76 @@ test("the proxy limits every kind of call to an upstream under its ceiling and d
   assert.ok(Math.max(...calls.map((c) => c.sentAt)) >= 2900);
 });
 
-test("a limiter delay on an action that was not useful voids its workload, live and on rescore", () => {
+test("a limiter delay on an action that was late, wrong or an error voids its workload, live and on rescore", () => {
   const holder = "0x" + "11".repeat(20);
   const workloads = [{ id: "w", label: "w", source: "s", deadlineMs: 1000, actions: [[[{ method: "eth_getBalance", params: [holder, "{block}"] }]]] }];
   const candidates = ["lasso", "erpc"];
-  const build = (pacedCandidate) => {
-    const records = [], references = {}, dispatches = [];
+  // late: erpc is late in round 8 after a limiter wait. useful: Lasso waits in round 8 and is still
+  // useful. abandoned: erpc gives up on every request while it waits in the limiter, so its actions
+  // error and the proxy forwards none of them. unverifiable: erpc waits in round 8, whose upstreams disagree.
+  const pacedIn = { late: "erpc", useful: "lasso", unverifiable: "erpc" };
+  const build = (scenario) => {
+    const records = [], references = {}, lines = [];
     for (let round = 1; round <= 8; round++) {
       const block = "0x" + (100 + round).toString(16);
       const key = requestKey("eth_getBalance", [holder, block]);
-      references[key] = { key, agreed: true, sha: "a" };
+      references[key] = scenario === "unverifiable" && round === 8 ? { key, agreed: false } : { key, agreed: true, sha: "a" };
       for (const candidate of candidates) {
         const schedAt = round * 10_000;
-        // erpc is late in round 8; everything else is useful.
-        const doneAt = schedAt + (candidate === "erpc" && round === 8 ? 1500 : 100);
-        records.push({ round, block, workload: "w", action: 0, candidate, sent: true, scheduledMs: schedAt, schedAt, doneAt, latencyMs: Math.round(doneAt - schedAt), requests: [{ method: "eth_getBalance", key, sha: "a", error: null, sentAt: schedAt, doneAt }] });
-        const paced = round === 8 && candidate === pacedCandidate ? { paced: true, queuedMs: 640.5 } : {};
-        dispatches.push({ t: schedAt, sentAt: schedAt + (paced.queuedMs ?? 0), ...paced, tag: candidate, up: "a", items: [{ method: "eth_getBalance", key }], batch: false, status: 200 });
+        const abandoned = scenario === "abandoned" && candidate === "erpc";
+        const late = scenario === "late" && candidate === "erpc" && round === 8;
+        const doneAt = schedAt + (abandoned ? 2000 : late ? 1500 : 100);
+        const answer = abandoned ? { sha: null, error: "router timed out" } : { sha: "a", error: null };
+        records.push({ round, block, workload: "w", action: 0, candidate, sent: true, scheduledMs: schedAt, schedAt, doneAt, latencyMs: Math.round(doneAt - schedAt), requests: [{ method: "eth_getBalance", key, ...answer, sentAt: schedAt, doneAt }] });
+        const paced = abandoned ? { paced: true, queuedMs: 1900 } : round === 8 && pacedIn[scenario] === candidate ? { paced: true, queuedMs: 640.5 } : {};
+        const fate = abandoned ? { abandoned: true } : { batch: false, status: 200 };
+        lines.push({ t: schedAt, sentAt: schedAt + (paced.queuedMs ?? 0), ...paced, tag: candidate, up: "a", items: [{ method: "eth_getBalance", key }], ...fate });
       }
     }
-    return { records, references, dispatches };
+    return { records, references, lines };
   };
   const facts = { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }], heldRequests: {}, blockedMethods: {} };
-  const live = (pacedCandidate) => {
-    const { records, references, dispatches } = build(pacedCandidate);
-    return scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs: 0, measureEndMs: 100_000, plannedRounds: 8, counters: null, facts });
-  };
-  const rescore = (pacedCandidate) => {
-    const { records, references, dispatches } = build(pacedCandidate);
+  const live = (scenario) => scoreRun({ workloads, candidates, ...build(scenario), measureStartMs: 0, measureEndMs: 100_000, plannedRounds: 8, counters: null, facts });
+  const rescore = (scenario) => {
+    const { records, references, lines } = build(scenario);
     const dir = scratch();
     fs.mkdirSync(path.join(dir, "frozen"));
-    const lines = (rows) => rows.map((r) => JSON.stringify(r) + "\n").join("");
+    const ndjson = (rows) => rows.map((r) => JSON.stringify(r) + "\n").join("");
     fs.writeFileSync(path.join(dir, "provenance.json"), JSON.stringify({ measureStartMs: 0, measureEndMs: 100_000, upstreams: facts.upstreams, heldRequests: {}, blockedMethods: {} }));
     fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ candidates: candidates.map((id) => ({ id })), rounds: { planned: 8 } }));
     fs.writeFileSync(path.join(dir, "frozen/workloads.json"), JSON.stringify(workloads));
-    fs.writeFileSync(path.join(dir, "calls.ndjson"), lines(dispatches));
-    fs.writeFileSync(path.join(dir, "references.ndjson"), lines(Object.values(references)));
-    fs.writeFileSync(path.join(dir, "requests.ndjson"), lines(records));
+    fs.writeFileSync(path.join(dir, "calls.ndjson"), ndjson(lines));
+    fs.writeFileSync(path.join(dir, "references.ndjson"), ndjson(Object.values(references)));
+    fs.writeFileSync(path.join(dir, "requests.ndjson"), ndjson(records));
     return scoreRun(loadRun(dir));
   };
   const row = (scored, c) => scored.workloads[0].results.find((r) => r.candidate === c);
+  const counts = (scored, c) => [row(scored, c).limiterDelayed, row(scored, c).limiterDelayedNotUseful, row(scored, c).limiterMaxWaitMs];
   for (const score of [live, rescore]) {
-    const notUseful = score("erpc");
-    assert.equal(notUseful.workloads[0].verdict, "inconclusive");
-    assert.match(notUseful.workloads[0].reason, /rate limiter delayed actions that were not useful \(erpc 1, longest wait 640.5 ms\)/);
-    assert.deepEqual([row(notUseful, "erpc").limiterDelayed, row(notUseful, "erpc").limiterDelayedNotUseful, row(notUseful, "erpc").limiterMaxWaitMs], [1, 1, 640.5]);
-    assert.deepEqual([row(notUseful, "lasso").limiterDelayed, row(notUseful, "lasso").limiterDelayedNotUseful], [0, 0]);
-    const usefulOnly = score("lasso");
-    assert.doesNotMatch(usefulOnly.workloads[0].reason, /rate limiter/);
-    assert.deepEqual([row(usefulOnly, "lasso").limiterDelayed, row(usefulOnly, "lasso").limiterDelayedNotUseful, row(usefulOnly, "lasso").limiterMaxWaitMs], [1, 0, 640.5]);
+    const late = score("late");
+    assert.equal(late.workloads[0].verdict, "inconclusive");
+    assert.match(late.workloads[0].reason, /rate limiter delayed actions that were not useful \(erpc 1, longest wait 640.5 ms\)/);
+    assert.deepEqual(counts(late, "erpc"), [1, 1, 640.5]);
+    assert.deepEqual(counts(late, "lasso"), [0, 0, 0]);
+
+    const useful = score("useful");
+    assert.doesNotMatch(useful.workloads[0].reason, /rate limiter/);
+    assert.deepEqual(counts(useful, "lasso"), [1, 0, 640.5]);
+
+    const abandoned = score("abandoned");
+    assert.equal(abandoned.workloads[0].comparisons.erpc.significant, true, "without the limiter gap this would be a win");
+    assert.equal(abandoned.workloads[0].verdict, "inconclusive");
+    assert.match(abandoned.workloads[0].reason, /rate limiter delayed actions that were not useful \(erpc 8, longest wait 1900 ms\)/);
+    assert.deepEqual(counts(abandoned, "erpc"), [8, 8, 1900]);
+    assert.equal(row(abandoned, "erpc").errors, 8);
+    assert.equal(row(abandoned, "erpc").calls, 0, "abandoned requests are not counted as calls");
+    assert.ok(abandoned.crossCheck.erpc.ok);
+
+    const unverifiable = score("unverifiable");
+    assert.doesNotMatch(unverifiable.workloads[0].reason, /rate limiter/);
+    assert.deepEqual(counts(unverifiable, "erpc"), [1, 0, 640.5]);
   }
-  assert.deepEqual(rescore("erpc").workloads, live("erpc").workloads);
-  assert.deepEqual(rescore("lasso").workloads, live("lasso").workloads);
+  for (const scenario of ["late", "useful", "abandoned", "unverifiable"]) assert.deepEqual(rescore(scenario).workloads, live(scenario).workloads, scenario);
 });
 
 test("schema validation rejects outcomes that do not add up", () => {
