@@ -806,7 +806,16 @@ its answer wrong, or, when its route cannot be used, from a route that is neithe
 upstream nor the evidence's source. The read gets the rest of the answer's wait. A header naming
 another hash leaves the answer unverified (`sources_disagree`), never becomes the profile's
 hint, and drops the hint at its height; no header in time leaves it `unconfirmed`, as with a
-provider that has not reached the block yet. A contradiction (an omitted, altered, extra or
+provider that has not reached the block yet. When that block's evidence came from the cache
+through the profile's hint, as after a reorg or a block most providers invented, the hint
+outlived what it named: the block is fetched again once per request, within the rest of the
+same wait, as any fetch the request starts (one header read by number, then its receipts by
+hash when the filter's bloom admits the block and the node does not already hold it, and the
+same from one spare route if that one fails), and the answer is judged again against it with
+its bloom-only rows and header confirmation as before, but never a second fetch. The new
+evidence names its source and stays for the request's alternates. Without proven evidence in
+time the old evidence and verdict stay, so the answer is still held. Evidence the request
+fetched itself is never read again. A contradiction (an omitted, altered, extra or
 reordered row) releases the answer and fails over like a typed head-policy rejection, within the
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a

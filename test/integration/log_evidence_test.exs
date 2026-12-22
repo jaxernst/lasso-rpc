@@ -52,6 +52,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
       logs_for(logs, params)
     end
 
+    defp logs_for({:switch, key, before, later}, params),
+      do: logs_for(switched(key, before, later), params)
+
     defp logs_for({:by_address, logs}, [filter]), do: Map.fetch!(logs, filter["address"])
     defp logs_for({:by_block, logs}, [filter]), do: Map.fetch!(logs, filter["fromBlock"])
     defp logs_for(logs, _params), do: logs
@@ -79,6 +82,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
       evidence(conn, request, block, part)
     end
 
+    defp evidence(conn, request, {:switch, key, before, later}, part),
+      do: evidence(conn, request, switched(key, before, later), part)
+
     # The upstream moves to another block at the height once it has served the header.
     defp evidence(conn, request, {:moved, block, _other}, :header),
       do: evidence(conn, request, block, :header)
@@ -105,6 +111,10 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
     defp evidence(conn, request, %{"receipts" => receipts}, :receipts),
       do: reply(conn, request, receipts)
+
+    # What an upstream serves before and after the test moves `key` to the chain's next state.
+    defp switched(key, before, later),
+      do: if(:persistent_term.get(key, false), do: later, else: before)
 
     defp hash({:no_receipts, block}), do: hash(block)
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
@@ -241,13 +251,97 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"x", "eth_getBlockReceipts"} => 1
            }
 
+    # a's header names another block than the hint x left, so the block is read again, from a
+    # alone as the pin allows, and its bloom proves the empty answer.
     assert %{"result" => []} = read.("a")
-    assert_verdict({:unverified, :sources_disagree}, :independent)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
+    assert_verdict(:matched, :same_source)
+    assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 2}
 
     assert %{"result" => []} = read.("a")
     assert_verdict(:matched, :same_source)
-    assert calls() == %{{"a", "eth_getLogs"} => 1, {"a", "eth_getBlockByNumber"} => 1}
+    assert calls() == %{{"a", "eth_getLogs"} => 1}
+  end
+
+  test "a hint left before a reorg is read again and the answer verified", %{chain: chain} do
+    key = moved_key(chain)
+    old = {:switch, key, invented(:absent_log), block()}
+    rows = {:switch, key, forged_rows(), []}
+    add_upstreams(chain, [{"a", rows, old}, {"b", rows, old}, {"c", rows, old}])
+
+    assert %{"result" => forged} = get_logs(chain, %{"address" => @absent})
+    assert forged == forged_rows()
+    assert_verdict(:matched, :independent)
+    calls()
+
+    :persistent_term.put(key, true)
+    assert %{"result" => []} = get_logs(chain, %{"address" => @absent})
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1
+           }
+  end
+
+  test "a hint to an invented block never lets one liar's answer through", %{chain: chain} do
+    key = moved_key(chain)
+    invented = invented(:empty_bloom)
+
+    add_upstreams(chain, [
+      {"a", {:switch, key, [], bad(:altered)}, {:switch, key, invented, block()}},
+      {"b", {:switch, key, [], expected()}, {:switch, key, invented, block()}},
+      {"c", {:switch, key, [], expected()}, {:switch, key, invented, block()}}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict(:matched, :independent)
+    calls()
+
+    :persistent_term.put(key, true)
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :altered}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a hinted block that cannot be read again keeps the answer held", %{chain: chain} do
+    key = moved_key(chain)
+    invented = invented(:empty_bloom)
+
+    add_upstreams(chain, [
+      {"a", {:switch, key, [], bad(:altered)}, {:switch, key, invented, block()}},
+      {"b", {:switch, key, [], expected()}, {:switch, key, invented, :error}},
+      {"c", {:switch, key, [], expected()}, {:switch, key, invented, :error}}
+    ])
+
+    assert %{"result" => []} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict(:matched, :independent)
+    calls()
+
+    :persistent_term.put(key, true)
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == bad(:altered)
+    assert_verdict({:unverified, :sources_disagree}, :independent)
+    assert_verdict({:unverified, :unconfirmed}, :same_source)
+    assert_verdict({:unverified, :unconfirmed}, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 2,
+             {"c", "eth_getLogs"} => 1,
+             {"c", "eth_getBlockByNumber"} => 2
+           }
   end
 
   test "a row invented in a block whose bloom excludes the filter is refused", %{chain: chain} do
@@ -1525,6 +1619,12 @@ defmodule Lasso.Integration.LogEvidenceTest do
   end
 
   defp hash_hex(bytes), do: "0x" <> Base.encode16(bytes, case: :lower)
+
+  defp moved_key(chain) do
+    key = {__MODULE__, :moved, chain}
+    on_exit(fn -> :persistent_term.erase(key) end)
+    key
+  end
 
   defp pair, do: fixture(@pair_path)["blocks"]
   defp pair_blocks, do: Map.new(pair(), &{&1["header"]["number"], &1})

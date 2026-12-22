@@ -29,8 +29,10 @@ defmodule Lasso.RPC.LogEvidence do
   header read now, at any height: from the answering route, or, when that route cannot be used,
   from one that is neither the source nor the answering one. The same hash convicts; another
   hash, or none in time, leaves the answer unverified, and another hash also drops the
-  profile's hint at that height. Only a contradiction rejects the answer, which then fails over
-  like a typed head-policy rejection.
+  profile's hint at that height. When the evidence there came from the cache through that hint,
+  the block is fetched again once, within the same wait, and the answer judged again against
+  what verifies; evidence this request fetched is never read again. Only a contradiction rejects
+  the answer, which then fails over like a typed head-policy rejection.
   """
 
   require Logger
@@ -164,7 +166,7 @@ defmodule Lasso.RPC.LogEvidence do
           plan = await(plan, until_us)
           verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
           {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
-          {confirm(verdict, plan, rows, walk.channel, until_us), plan}
+          confirm(verdict, plan, rows, walk.channel, until_us)
 
         _unreadable ->
           {{:unverified, :unreadable_answer}, plan}
@@ -218,6 +220,7 @@ defmodule Lasso.RPC.LogEvidence do
       alias: :erlang.alias(),
       sources: %{},
       proving: %{},
+      hinted: [],
       waited_us: 0
     }
 
@@ -225,11 +228,15 @@ defmodule Lasso.RPC.LogEvidence do
 
     Enum.reduce(selectors, plan, fn selector, plan ->
       case cached(scope, selector, filter) do
-        {:settled, evidence, source} -> settle(plan, selector, evidence, source)
+        {:settled, evidence, source} -> settle(hint(plan, selector), selector, evidence, source)
         :missing -> fetch(plan, selector, filter, head)
       end
     end)
   end
+
+  # A numbered block the cache answered was reached through the profile's hint at its height.
+  defp hint(plan, {:number, _number} = selector), do: %{plan | hinted: [selector | plan.hinted]}
+  defp hint(plan, _selector), do: plan
 
   defp cached(scope, selector, filter) do
     case Cache.get(scope, selector) do
@@ -659,11 +666,70 @@ defmodule Lasso.RPC.LogEvidence do
   defp confirm(verdict, plan, rows, channel, until_us) do
     case LogEvidence.to_confirm(verdict, plan.selectors, plan.results, plan.filter, rows) do
       [] ->
-        verdict
+        {verdict, plan}
 
       blocks ->
-        LogEvidence.confirmed(verdict, Enum.map(blocks, &recheck(plan, &1, channel, until_us)))
+        outcomes =
+          Enum.map(blocks, fn {selector, _hash} = block ->
+            {selector, recheck(plan, block, channel, until_us)}
+          end)
+
+        verdict = LogEvidence.confirmed(verdict, Enum.map(outcomes, &elem(&1, 1)))
+        stale = for {selector, :other} <- outcomes, selector in plan.hinted, do: selector
+        reread(verdict, plan, stale, rows, channel, until_us)
     end
+  end
+
+  # Evidence the profile's hint led to, at a height where a header read now names another hash,
+  # is read again once per request and block within the same wait, and the answer judged again
+  # against it, through `prove_rows/4` and `confirm/5`. Without proven evidence in time the old
+  # evidence and verdict stay.
+  defp reread(verdict, plan, [], _rows, _channel, _until_us), do: {verdict, plan}
+
+  defp reread(verdict, plan, stale, rows, channel, until_us) do
+    plan = %{plan | hinted: plan.hinted -- stale}
+
+    if until_us > now_us() do
+      kept = {Map.take(plan.results, stale), Map.take(plan.sources, stale)}
+      head = head(elem(plan.scope, 0))
+
+      plan =
+        stale
+        |> Enum.reduce(
+          %{
+            plan
+            | results: Map.drop(plan.results, stale),
+              sources: Map.drop(plan.sources, stale)
+          },
+          &fetch(&2, &1, plan.filter, head)
+        )
+        |> await(until_us)
+
+      fresh = Enum.filter(stale, &proven?(Map.get(plan.results, &1)))
+      plan = restore(plan, stale -- fresh, kept)
+
+      if fresh == [] do
+        {verdict, plan}
+      else
+        verdict = LogEvidence.judge(plan.selectors, plan.results, plan.filter, rows)
+        {verdict, plan} = prove_rows(verdict, plan, rows, until_us)
+        confirm(verdict, plan, rows, channel, until_us)
+      end
+    else
+      {verdict, plan}
+    end
+  end
+
+  defp proven?({:verified, _block}), do: true
+  defp proven?({:ruled_out, _header}), do: true
+  defp proven?(_evidence), do: false
+
+  defp restore(plan, selectors, {results, sources}) do
+    %{
+      plan
+      | results: Map.merge(plan.results, Map.take(results, selectors)),
+        sources: Map.merge(Map.drop(plan.sources, selectors), Map.take(sources, selectors))
+    }
   end
 
   # Rows in a block proven only by its bloom need its receipts, which an empty bloom excludes even
