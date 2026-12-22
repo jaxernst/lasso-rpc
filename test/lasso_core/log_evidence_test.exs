@@ -79,58 +79,17 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
-  describe "judge/5" do
+  describe "judge/4" do
     test "matches an honest answer and contradicts an omitted log", ctx do
       selector = {:number, ctx.number}
       evidence = %{selector => {:verified, ctx.block}}
-      head = {:some, ctx.number}
 
-      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs, head)
-
-      assert {:contradicted, :missing} =
-               LogEvidence.judge([selector], evidence, ctx.filter, Enum.drop(ctx.logs, 1), head)
-    end
-
-    test "an empty answer convicts only once its block is settled", ctx do
-      selector = {:number, ctx.number}
-      evidence = %{selector => {:verified, ctx.block}}
-      depth = LogEvidence.settle_depth()
-      settled = {:some, ctx.number + depth}
+      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs)
 
       assert {:contradicted, :missing} =
-               LogEvidence.judge([selector], evidence, ctx.filter, [], settled)
+               LogEvidence.judge([selector], evidence, ctx.filter, Enum.drop(ctx.logs, 1))
 
-      for head <- [{:some, ctx.number + depth - 1}, :none] do
-        assert {:unverified, :unsettled_block} =
-                 LogEvidence.judge([selector], evidence, ctx.filter, [], head)
-      end
-    end
-
-    test "a range clamped below its newest block convicts only once that block settles", ctx do
-      older = {:number, ctx.number}
-      newer = {:number, ctx.number + 1}
-      next = %{ctx.block | number: ctx.number + 1, hash: :binary.copy(<<4>>, 32)}
-      evidence = %{older => {:verified, ctx.block}, newer => {:verified, next}}
-      filter = %{ctx.filter | "toBlock" => hex(ctx.number + 1)}
-      depth = LogEvidence.settle_depth()
-
-      assert {:unverified, :unsettled_block} =
-               LogEvidence.judge(
-                 [older, newer],
-                 evidence,
-                 filter,
-                 ctx.logs,
-                 {:some, ctx.number + 1}
-               )
-
-      assert {:contradicted, :missing} =
-               LogEvidence.judge(
-                 [older, newer],
-                 evidence,
-                 filter,
-                 ctx.logs,
-                 {:some, ctx.number + 1 + depth}
-               )
+      assert {:contradicted, :missing} = LogEvidence.judge([selector], evidence, ctx.filter, [])
     end
 
     test "a requested block hash binds an empty answer at any height", ctx do
@@ -139,13 +98,12 @@ defmodule LassoCore.LogEvidenceTest do
       evidence = %{selector => {:verified, ctx.block}}
 
       assert {:contradicted, :missing} =
-               LogEvidence.judge([selector], evidence, filter, [], :none)
+               LogEvidence.judge([selector], evidence, filter, [])
     end
 
     test "evidence for another block is never used", ctx do
       number = {:number, ctx.number}
       hash = {:hash, ctx.block.hash}
-      head = {:some, ctx.number + 1_000}
 
       for {selector, evidence} <- [
             {number, {:verified, ctx.other_block}},
@@ -153,7 +111,7 @@ defmodule LassoCore.LogEvidenceTest do
             {hash, {:verified, ctx.other_block}}
           ] do
         assert {:unverified, :evidence_mismatch} =
-                 LogEvidence.judge([selector], %{selector => evidence}, ctx.filter, [], head)
+                 LogEvidence.judge([selector], %{selector => evidence}, ctx.filter, [])
       end
     end
 
@@ -161,10 +119,9 @@ defmodule LassoCore.LogEvidenceTest do
       selector = {:number, ctx.number}
       forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
       evidence = %{selector => {:verified, ctx.block}}
-      head = {:some, ctx.number + 1_000}
 
       assert {:unverified, :different_block} =
-               LogEvidence.judge([selector], evidence, ctx.filter, forked, head)
+               LogEvidence.judge([selector], evidence, ctx.filter, forked)
     end
 
     test "a row outside the requested blocks contradicts", ctx do
@@ -173,17 +130,17 @@ defmodule LassoCore.LogEvidenceTest do
       evidence = %{selector => {:verified, ctx.block}}
 
       assert {:contradicted, :extra} =
-               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs ++ [stray], :none)
+               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs ++ [stray])
     end
 
     test "a header whose bloom rules the filter out settles only an empty answer", ctx do
       selector = {:number, ctx.number}
       evidence = %{selector => {:ruled_out, ctx.header}}
 
-      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, [], :none)
+      assert :matched = LogEvidence.judge([selector], evidence, ctx.filter, [])
 
       assert {:unverified, :bloom_only} =
-               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs, :none)
+               LogEvidence.judge([selector], evidence, ctx.filter, ctx.logs)
     end
 
     test "rows past the block's receipts are unverified, an extra row within them convicts",
@@ -195,7 +152,7 @@ defmodule LassoCore.LogEvidenceTest do
       past = Map.put(within, "transactionIndex", hex(ctx.block.receipts))
       data = "0x" <> String.duplicate("ff", 32)
       altered = List.update_at(ctx.logs, 0, &Map.put(&1, "data", data))
-      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1, :none)
+      judge = &LogEvidence.judge([selector], evidence, ctx.filter, &1)
 
       assert {:unverified, :beyond_receipts} = judge.(ctx.logs ++ [past])
       assert {:contradicted, :extra} = judge.(ctx.logs ++ [within])
@@ -209,42 +166,33 @@ defmodule LassoCore.LogEvidenceTest do
       verified = {:verified, ctx.block}
 
       assert {:unverified, :evidence_late} =
-               LogEvidence.judge([first, second], %{first => verified}, filter, ctx.logs, :none)
+               LogEvidence.judge([first, second], %{first => verified}, filter, ctx.logs)
 
       failed = %{first => verified, second => {:unverified, :evidence_error}}
 
       assert {:unverified, :evidence_error} =
-               LogEvidence.judge([first, second], failed, filter, ctx.logs, :none)
+               LogEvidence.judge([first, second], failed, filter, ctx.logs)
     end
   end
 
-  describe "to_confirm/6" do
-    test "names a settled block whose evidence rows naming another block dispute", ctx do
+  describe "to_confirm/5" do
+    test "names a block whose evidence rows naming another block dispute", ctx do
       selector = {:number, ctx.number}
       forked = Enum.map(ctx.logs, &Map.put(&1, "blockHash", @fork))
       evidence = %{selector => {:verified, ctx.block}}
       hash = ctx.block.hash
-      settled = {:some, ctx.number + LogEvidence.settle_depth()}
       verdict = {:unverified, :different_block}
-      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, ctx.filter, &2, &3)
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, ctx.filter, &2)
 
-      assert [{^selector, ^hash}] = confirm.(evidence, forked, settled)
-      assert [] = confirm.(evidence, forked, {:some, ctx.number + 1})
-      assert [] = confirm.(evidence, forked, :none)
-      assert [] = confirm.(evidence, ctx.logs, settled)
-      assert [] = confirm.(%{}, forked, settled)
+      assert [{^selector, ^hash}] = confirm.(evidence, forked)
+      assert [] = confirm.(evidence, ctx.logs)
+      assert [] = confirm.(%{}, forked)
 
       by_hash = {:hash, hash}
+      by_hash_evidence = %{by_hash => {:verified, ctx.block}}
 
       assert [] =
-               LogEvidence.to_confirm(
-                 verdict,
-                 [by_hash],
-                 %{by_hash => {:verified, ctx.block}},
-                 ctx.filter,
-                 forked,
-                 settled
-               )
+               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, forked)
     end
 
     test "names a numbered block the answer left empty where the evidence selects a log", ctx do
@@ -253,7 +201,7 @@ defmodule LassoCore.LogEvidenceTest do
       hash = ctx.block.hash
       absent = %{ctx.filter | "address" => "0x" <> String.duplicate("cc", 20)}
       verdict = {:contradicted, :missing}
-      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, &2, &3, :none)
+      confirm = &LogEvidence.to_confirm(verdict, [selector], &1, &2, &3)
 
       assert [{^selector, ^hash}] = confirm.(evidence, ctx.filter, [])
       assert [] = confirm.(evidence, ctx.filter, Enum.drop(ctx.logs, 1))
@@ -261,14 +209,14 @@ defmodule LassoCore.LogEvidenceTest do
       assert [] = confirm.(%{selector => {:ruled_out, ctx.header}}, ctx.filter, [])
 
       for other <- [:matched, {:contradicted, :altered}, {:unverified, :evidence_late}] do
-        assert [] = LogEvidence.to_confirm(other, [selector], evidence, ctx.filter, [], :none)
+        assert [] = LogEvidence.to_confirm(other, [selector], evidence, ctx.filter, [])
       end
 
       by_hash = {:hash, hash}
       by_hash_evidence = %{by_hash => {:verified, ctx.block}}
 
       assert [] =
-               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, [], :none)
+               LogEvidence.to_confirm(verdict, [by_hash], by_hash_evidence, ctx.filter, [])
     end
   end
 

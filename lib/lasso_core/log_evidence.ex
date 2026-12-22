@@ -14,16 +14,14 @@ defmodule LassoCore.LogEvidence do
   unverified, as do rows past the block's last receipt, which its receipts root does not
   commit. Rows naming another hash at a requested height are a possible honest fork, and logs
   missing from a numbered block the answer returned no rows for may come from another block at
-  that height: both leave the answer unverified until the block sits `settle_depth/0` blocks
-  below the known head. Below it, `to_confirm/6` names the blocks whose hash a header read now
-  must report before the answer is refused, and `confirmed/2` gives the verdict once it has.
-  Only a contradiction rejects the answer.
+  that height, so neither refuses the answer on the evidence alone: `to_confirm/5` names the
+  blocks whose hash a header read now must report first, and `confirmed/2` gives the verdict
+  once it has. Only a contradiction rejects the answer.
   """
 
   alias LassoCore.LogProof
 
   @max_span 2
-  @settle_depth 64
 
   @type selector :: {:hash, <<_::256>>} | {:number, non_neg_integer()}
   @type evidence ::
@@ -43,10 +41,6 @@ defmodule LassoCore.LogEvidence do
   @doc "The most blocks a numeric range may span and still be checked."
   @spec max_span() :: pos_integer()
   def max_span, do: @max_span
-
-  @doc "How far below the head a numbered block must be before its missing logs convict."
-  @spec settle_depth() :: pos_integer()
-  def settle_depth, do: @settle_depth
 
   @doc """
   The blocks a logs request's params name, or why it is not checked. `LogProof.span/1` reads
@@ -85,18 +79,14 @@ defmodule LassoCore.LogEvidence do
   def settled?(selectors, evidence),
     do: :lists.all(fn selector -> Map.has_key?(evidence, selector) end, selectors)
 
-  @doc """
-  The verdict on decoded `rows` for the covered `selectors`, given the evidence that arrived for
-  each and the known head height, `{:some, height}` or `:none`.
-  """
-  @spec judge([selector()], %{optional(selector()) => evidence()}, map(), term(), term()) ::
-          verdict()
-  def judge(selectors, evidence, filter, rows, head) do
+  @doc "The verdict on decoded `rows` for the covered `selectors`, given the evidence for each."
+  @spec judge([selector()], %{optional(selector()) => evidence()}, map(), term()) :: verdict()
+  def judge(selectors, evidence, filter, rows) do
     case blocks(selectors, evidence, []) do
       {:ok, blocks} ->
         {committed, reason} = committed(rows, evidence)
 
-        case verdict(LogProof.compare(blocks, filter, committed), selectors, rows, head) do
+        case verdict(LogProof.compare(blocks, filter, committed)) do
           :matched when reason != nil -> {:unverified, reason}
           verdict -> verdict
         end
@@ -110,22 +100,21 @@ defmodule LassoCore.LogEvidence do
   The numbered blocks, with their evidence's hash, whose hash a header read now must report
   before the verdict refuses the answer. For missing logs they are the blocks the answer has no
   row in while their evidence holds a log the filter selects, since such an answer names no
-  block there. For rows naming another block they are the settled blocks where rows do. Any
-  other verdict, and a block the answer's own rows tie to the evidence's hash, needs none.
+  block there. For rows naming another block they are the blocks where rows do. Any other
+  verdict, and a block the answer's own rows tie to the evidence's hash, needs none.
   """
   @spec to_confirm(
           verdict(),
           [selector()],
           %{optional(selector()) => evidence()},
           map(),
-          term(),
           term()
         ) :: [{selector(), <<_::256>>}]
-  def to_confirm(verdict, selectors, evidence, filter, rows, head) when is_list(rows) do
+  def to_confirm(verdict, selectors, evidence, filter, rows) when is_list(rows) do
     :lists.flatmap(
       fn
         {:number, number} = selector ->
-          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows, head}) do
+          case dispute(verdict, Map.get(evidence, selector), number, {filter, rows}) do
             nil -> []
             hash -> [{selector, hash}]
           end
@@ -137,18 +126,16 @@ defmodule LassoCore.LogEvidence do
     )
   end
 
-  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows, _head), do: []
+  def to_confirm(_verdict, _selectors, _evidence, _filter, _rows), do: []
 
   defp dispute({:contradicted, :missing}, {:verified, %{hash: hash} = block}, number, answer) do
-    {filter, rows, _head} = answer
+    {filter, rows} = answer
     if LogProof.selects?(block, filter) and not row_at?(rows, number), do: hash
   end
 
-  defp dispute({:unverified, :different_block}, evidence, number, {_filter, rows, head}) do
+  defp dispute({:unverified, :different_block}, evidence, number, {_filter, rows}) do
     hash = evidence_hash(evidence)
-
-    if hash != nil and settled_height?(number, head) and names_other?(rows, number, hash),
-      do: hash
+    if hash != nil and names_other?(rows, number, hash), do: hash
   end
 
   defp dispute(_verdict, _evidence, _number, _answer), do: nil
@@ -161,7 +148,7 @@ defmodule LassoCore.LogEvidence do
   end
 
   @doc """
-  The verdict once each block `to_confirm/6` named was read again: `:same` when the header names
+  The verdict once each block `to_confirm/5` named was read again: `:same` when the header names
   the evidence's hash, `:other` when it names another and `:none` without a header in time. Only
   every block agreeing refuses the answer; otherwise it is unverified and held while other
   upstreams are tried.
@@ -294,29 +281,10 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  defp verdict({:matched, _info}, _selectors, _rows, _head), do: :matched
-
-  defp verdict({:different_block, _info}, _selectors, _rows, _head),
-    do: {:unverified, :different_block}
-
-  defp verdict({:unverified, reason}, _selectors, _rows, _head), do: {:unverified, reason}
-
-  defp verdict({:contradicted, :missing, _counts}, selectors, rows, head) do
-    if :lists.any(&unsettled_empty?(&1, rows, head), selectors),
-      do: {:unverified, :unsettled_block},
-      else: {:contradicted, :missing}
-  end
-
-  defp verdict({:contradicted, reason, _counts}, _selectors, _rows, _head),
-    do: {:contradicted, reason}
-
-  defp unsettled_empty?({:number, number}, rows, head),
-    do: not settled_height?(number, head) and not row_at?(rows, number)
-
-  defp unsettled_empty?({:hash, _hash}, _rows, _head), do: false
-
-  defp settled_height?(number, {:some, height}), do: number + @settle_depth <= height
-  defp settled_height?(_number, _head), do: false
+  defp verdict({:matched, _info}), do: :matched
+  defp verdict({:different_block, _info}), do: {:unverified, :different_block}
+  defp verdict({:unverified, reason}), do: {:unverified, reason}
+  defp verdict({:contradicted, reason, _counts}), do: {:contradicted, reason}
 
   defp row_at?(rows, number), do: :lists.any(fn row -> row_number(row) == {:ok, number} end, rows)
 
