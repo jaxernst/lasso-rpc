@@ -37,6 +37,9 @@ defmodule Lasso.Integration.LogEvidenceTest do
       if method in ~w(eth_getLogs eth_getBlockByNumber eth_getBlockByHash eth_getBlockReceipts),
         do: send(opts[:observer], {:upstream, opts[:name], method})
 
+      if method in ~w(eth_getBlockByNumber eth_getBlockByHash eth_getBlockReceipts),
+        do: send(opts[:observer], {:evidence_ref, opts[:name], method, hd(request["params"])})
+
       case method do
         "eth_chainId" -> reply(conn, request, "0x" <> Integer.to_string(opts[:chain], 16))
         "eth_getLogs" -> reply(conn, request, logs_for(opts[:logs], request["params"]))
@@ -85,6 +88,33 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp evidence(conn, request, {:switch, key, before, later}, part),
       do: evidence(conn, request, switched(key, before, later), part)
 
+    # Receipts padded past the size at which Lasso reads them beside the header.
+    defp evidence(conn, request, {:padded, {:blocks, blocks}}, part) do
+      ref = hd(request["params"])
+      {_number, block} = Enum.find(blocks, fn {n, block} -> ref in [n, hash(block)] end)
+      evidence(conn, request, {:padded, block}, part)
+    end
+
+    defp evidence(conn, request, {:padded, {:moved, block, other}}, :receipts) do
+      block = if hd(request["params"]) == hash(block), do: block, else: other
+      evidence(conn, request, {:padded, block}, :receipts)
+    end
+
+    defp evidence(conn, request, {:padded, %{"receipts" => receipts}}, :receipts),
+      do: reply(conn, request, {:raw, Jason.encode!(receipts) <> String.duplicate(" ", 300_000)})
+
+    defp evidence(conn, request, {:padded, block}, :header),
+      do: evidence(conn, request, block, :header)
+
+    # Receipts asked for by number come `ms` late; by hash, at once.
+    defp evidence(conn, request, {:slow_by_number, ms, block}, :receipts) do
+      if byte_size(hd(request["params"])) < 66, do: Process.sleep(ms)
+      evidence(conn, request, block, :receipts)
+    end
+
+    defp evidence(conn, request, {:slow_by_number, _ms, block}, :header),
+      do: evidence(conn, request, block, :header)
+
     # The first `n` evidence reads get `first`, every later one `later`.
     defp evidence(conn, request, {:counted, key, n, first, later}, part) do
       seen = :persistent_term.get(key, 0)
@@ -124,6 +154,7 @@ defmodule Lasso.Integration.LogEvidenceTest do
       do: if(:persistent_term.get(key, false), do: later, else: before)
 
     defp hash({:no_receipts, block}), do: hash(block)
+    defp hash({:moved, block, _other}), do: hash(block)
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
 
     defp reply(conn, _request, :server_error), do: send_resp(conn, 500, "unavailable")
@@ -1392,6 +1423,95 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"a", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getLogs"} => 1,
              {"b", "eth_getBlockByNumber"} => 2,
+             {"b", "eth_getBlockReceipts"} => 2
+           }
+  end
+
+  test "receipts are read by number beside the header once a chain's receipts are large", %{
+    chain: chain
+  } do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:padded, {:blocks, pair_blocks()}}
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}], pair_head())
+    await_head(chain, pair_number(second))
+
+    reads = %{
+      {"a", "eth_getLogs"} => 1,
+      {"b", "eth_getBlockByNumber"} => 1,
+      {"b", "eth_getBlockReceipts"} => 1
+    }
+
+    assert get_block_logs(chain, first)["result"] == first["logs"]
+    assert_verdict(:matched, :independent)
+    assert calls() == reads
+    assert_receive {:evidence_ref, "b", "eth_getBlockReceipts", ref}
+    assert String.downcase(ref) == String.downcase(first["header"]["hash"])
+
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+    assert calls() == reads
+    assert_receive {:evidence_ref, "b", "eth_getBlockReceipts", ref}
+    assert String.to_integer(String.trim_leading(ref, "0x"), 16) == pair_number(second)
+  end
+
+  test "a bloom that rules the filter out answers without the receipts read beside it", %{
+    chain: chain
+  } do
+    blocks = [
+      {block()["header"]["number"], block()},
+      {other_block()["header"]["number"], other_block()}
+    ]
+
+    logs = {:by_address, %{@wanted => expected(), @absent => []}}
+    evidence = {:slow_by_number, 1_500, {:padded, {:blocks, blocks}}}
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}])
+    await_head(chain, number())
+
+    reads = %{
+      {"a", "eth_getLogs"} => 1,
+      {"b", "eth_getBlockByNumber"} => 1,
+      {"b", "eth_getBlockReceipts"} => 1
+    }
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict(:matched, :independent)
+    assert calls() == reads
+
+    number = other_block()["header"]["number"]
+    filter = %{"address" => @absent, "fromBlock" => number, "toBlock" => number}
+    {elapsed_us, response} = :timer.tc(fn -> get_logs(chain, filter, nil, false) end)
+    assert response["result"] == []
+    assert_verdict(:matched, :independent)
+    assert elapsed_us < 1_000_000
+
+    # The receipts read beside the header was sent, then stopped once the bloom ruled it out.
+    assert calls() == reads
+  end
+
+  test "receipts by number for another block are read again by hash", %{chain: chain} do
+    other = other_block()
+    number = other["header"]["number"]
+    logs = {:by_block, %{block()["header"]["number"] => all_logs(), number => other["logs"]}}
+    blocks = [{block()["header"]["number"], block()}, {number, {:moved, other, block()}}]
+
+    add_upstreams(chain, [
+      {"a", logs, {:padded, {:blocks, blocks}}},
+      {"b", logs, {:padded, {:blocks, blocks}}}
+    ])
+
+    await_head(chain, number())
+    assert get_block_logs(chain, block())["result"] == all_logs()
+    assert_verdict(:matched, :independent)
+    calls()
+
+    assert get_block_logs(chain, other)["result"] == other["logs"]
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 2
            }
   end

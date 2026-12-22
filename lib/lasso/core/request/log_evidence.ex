@@ -5,22 +5,23 @@ defmodule Lasso.RPC.LogEvidence do
   `Lasso.RPC.LogProof` verifies the evidence.
 
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
-  joined by other requests while younger than `wait_ms/0`. It reads the header, then the
-  receipts when a waiting filter's bloom admits the block, unless the node holds the block under
-  that hash. Reads are system reads outside the send budget, on routes a system selection
-  returns from the profile's routes for all three evidence methods, in the request's admitted
-  scope and under its exclusions, over HTTP unless the request pins a transport, or, for a
-  request pinned to a provider, its own next candidates; never on a route with a declared
-  request budget or a refusal of an evidence method. Other upstream instances
-  that were recently quick go first, then those not yet timed, then the rest by their last time,
-  and last a route whose upstream failed the read, as `LassoCore.LogEvidence.source_order/3`
-  decides; when every route's last read failed, no second route is read. One
-  route's reads get at most 2 s in total, and the time they took is kept per profile and
-  instance. When they fail or their evidence does not verify, the fetch reads one more route,
-  except for a numbered block above the known head, so a poll for a block that does not exist
-  yet costs one header read. `Lasso.RPC.LogEvidence.Cache` keeps what verifies. A fetch belongs
-  to the request's profile; the request that starts it chooses its routes, and others in the
-  profile may join it.
+  joined by other requests while younger than `wait_ms/0`. It reads the header, then the receipts
+  when a waiting filter's bloom admits the block, unless the node holds the block under that hash.
+  On a chain whose last receipts read was at least 256 KB, the receipts of a block at or below the
+  known head whose header the node does not hold are read beside the header, and stopped when no
+  filter's bloom admits the block. Reads are system reads outside the send budget, on routes a
+  system selection returns from the profile's routes for all three evidence methods, in the
+  request's admitted scope and under its exclusions, over HTTP unless the request pins a
+  transport, or, for a request pinned to a provider, its own next candidates; never on a route
+  with a declared request budget or a refusal of an evidence method. Other upstream instances that
+  were recently quick go first, then those not yet timed, then the rest by their last time, and
+  last a route whose upstream failed the read, as `LassoCore.LogEvidence.source_order/3` decides;
+  when every route's last read failed, no second route is read. One route's reads get at most 2 s
+  in total, and the time they took is kept per profile and instance. When they fail or their
+  evidence does not verify, the fetch reads one more route, except for a numbered block above the
+  known head, so a poll for a block that does not exist yet costs one header read.
+  `Lasso.RPC.LogEvidence.Cache` keeps what verifies. A fetch belongs to the request's profile; the
+  request that starts it chooses its routes, and others in the profile may join it.
 
   An answer waits for evidence at most `wait_ms/0` per request, and never past the deadline less
   `delivery_reserve_us/0`. Missing or unreadable evidence leaves it unchanged and unverified.
@@ -57,6 +58,7 @@ defmodule Lasso.RPC.LogEvidence do
   @max_fetches 32
   @lookahead 3
   @receipts_heap_words 262_144
+  @early_bytes 262_144
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
   # Verdicts on which the answer and the evidence disagree without either being shown wrong.
@@ -286,8 +288,8 @@ defmodule Lasso.RPC.LogEvidence do
       nil ->
         if claim_fetch() do
           %{scope: scope, candidates: candidates} = plan
-          spares = spares(selector, head)
-          pid = spawn(fn -> own(scope, selector, subscriber, candidates, spares) end)
+          reads = {spares(selector, head), early?(scope, selector, head)}
+          pid = spawn(fn -> own(scope, selector, subscriber, candidates, reads) end)
           watch(plan, pid, selector)
         else
           put_result(plan, selector, {:unverified, :evidence_busy})
@@ -303,6 +305,27 @@ defmodule Lasso.RPC.LogEvidence do
   # A block numbered above the known head may not exist yet, so its fetch reads one route only.
   defp spares({:number, number}, {:some, height}) when number > height, do: 0
   defp spares(_selector, _head), do: 1
+
+  # Receipts are read beside the header, by the same selector, on a chain whose last receipts
+  # read was large, where reading them only after the header costs most: never for a block that
+  # may not exist yet, or for one whose header the node already holds.
+  defp early?({chain_id, _profile} = scope, selector, head) do
+    known?(selector, head) and Cache.get(scope, selector) == nil and
+      receipts_bytes(chain_id) >= @early_bytes
+  end
+
+  defp known?({:hash, _hash}, _head), do: true
+  defp known?({:number, number}, {:some, height}), do: number <= height
+  defp known?(_selector, _head), do: false
+
+  defp receipts_bytes(chain_id) do
+    case :ets.lookup(@table, {chain_id, :receipts_bytes}) do
+      [{_key, bytes}] -> bytes
+      [] -> 0
+    end
+  rescue
+    ArgumentError -> 0
+  end
 
   defp owner(scope, selector) do
     key = {scope, :claim, selector}
@@ -327,12 +350,12 @@ defmodule Lasso.RPC.LogEvidence do
   # block still reaches the cache, and it releases its claim and the node's fetch slot exactly
   # once. A claim whose owner died is taken over by the next request that finds it. A process
   # that loses the claim to another hands that one its subscriber and ends with it.
-  defp own(scope, selector, subscriber, candidates, spares) do
+  defp own(scope, selector, subscriber, candidates, reads) do
     claim = {{scope, :claim, selector}, self(), now_us()}
 
     if :ets.insert_new(@table, claim) do
       try do
-        run(claim, subscriber, candidates, spares)
+        run(claim, subscriber, candidates, reads)
       after
         :ets.delete_object(@table, claim)
       end
@@ -350,7 +373,8 @@ defmodule Lasso.RPC.LogEvidence do
     release_fetch()
   end
 
-  defp run({{scope, :claim, selector}, _pid, _started_us} = claim, subscriber, candidates, spares) do
+  defp run({{scope, :claim, selector}, _pid, _started_us} = claim, subscriber, candidates, reads) do
+    {spares, early} = reads
     {channel, rest} = candidates
 
     fetch = %{
@@ -363,6 +387,7 @@ defmodule Lasso.RPC.LogEvidence do
       spare: [],
       until_us: 0,
       header: nil,
+      early: early,
       receipts: false,
       reads: %{}
     }
@@ -381,7 +406,11 @@ defmodule Lasso.RPC.LogEvidence do
     stop_reads(fetch)
     until_us = now_us() + @route_ms * 1_000
     fetch = %{fetch | route: route, until_us: until_us, header: nil, receipts: false, reads: %{}}
-    start_read(fetch, :header, fetch.selector)
+    fetch = start_read(fetch, :header, fetch.selector)
+
+    if fetch.early,
+      do: start_read(%{fetch | receipts: :early}, :receipts, fetch.selector),
+      else: fetch
   end
 
   defp collect(fetch) do
@@ -427,7 +456,7 @@ defmodule Lasso.RPC.LogEvidence do
   # `LassoCore.LogEvidence.speed/3` decides.
   defp time_route(%{receipts: receipts} = fetch, evidence) do
     ms = div(now_us() - fetch.until_us, 1_000) + @route_ms
-    speed = LogEvidence.speed(evidence, receipts, ms)
+    speed = LogEvidence.speed(evidence, receipts in [:side, true], ms)
     key = {fetch.scope, :speed, fetch.route.instance_id}
     if speed, do: :ets.insert(@table, {key, speed, now_us()})
   rescue
@@ -471,7 +500,7 @@ defmodule Lasso.RPC.LogEvidence do
         _header ->
           fetch = maybe_receipts(fetch, fetch.subscribers, header)
 
-          if fetch.receipts do
+          if fetch.receipts in [:side, true] do
             deliver(fetch.subscribers, fetch.selector, {:header, header}, fetch.route.instance_id)
             {:continue, fetch}
           else
@@ -486,17 +515,39 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp read_done(fetch, _kind, {:error, reason}), do: {:done, fetch, {:unverified, reason}}
 
+  # Receipts read by number may belong to another block at that height than the header named, so
+  # they are read once more by the header's hash before the route counts as failed.
+  defp read_done(
+         %{receipts: :side, selector: {:number, _}, header: {header, _json}} = fetch,
+         :receipts,
+         {:unverified, :receipts_root_mismatch}
+       ),
+       do: {:continue, start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})}
+
   defp read_done(fetch, :receipts, evidence) do
     Cache.put_block(fetch.chain_id, evidence, fetch.route.instance_id)
     {:done, fetch, evidence}
   end
 
   # Receipts are read by the verified header's hash, so an upstream that has moved to another
-  # block at that height lacks them instead of answering with the other block's.
+  # block at that height lacks them instead of answering with the other block's. Receipts
+  # already read beside the header get the header to prove against; when no filter admits the
+  # block, the fetch ends with the header and stops that read.
   defp maybe_receipts(fetch, subscribers, header) do
-    if not fetch.receipts and Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end),
-      do: start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash}),
-      else: fetch
+    cond do
+      not Enum.any?(subscribers, fn {_alias, f} -> admits?(header, f) end) ->
+        fetch
+
+      fetch.receipts == :early ->
+        for {_ref, {:receipts, pid}} <- fetch.reads, do: send(pid, {:header, fetch.header})
+        %{fetch | receipts: :side}
+
+      fetch.receipts ->
+        fetch
+
+      true ->
+        start_read(%{fetch | receipts: true}, :receipts, {:hash, header.hash})
+    end
   end
 
   # A read outlasts its route, whose bound stops it, so a route out of time is told apart from
@@ -507,16 +558,26 @@ defmodule Lasso.RPC.LogEvidence do
     %{fetch | reads: Map.put(fetch.reads, ref, {kind, pid})}
   end
 
-  # Receipts are proven in the process that read them, so only the proven block leaves it. That
-  # process starts with a heap that holds a large block's decoded receipts without growing step
-  # by step through repeated collections.
+  # Receipts are proven in the process that read them, so only the proven block leaves it. Read
+  # beside the header, they wait there for it. That process starts with a heap that holds a large
+  # block's decoded receipts without growing step by step through repeated collections.
   defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
     :erlang.spawn_opt(
       fn ->
-        exit({:evidence, prove(read(route, chain_id, kind, selector, timeout_ms), kind, header)})
+        result = read(route, chain_id, kind, selector, timeout_ms)
+        header = if kind == :receipts and is_nil(header), do: header(timeout_ms), else: header
+        exit({:evidence, prove(result, kind, header)})
       end,
       [:monitor | heap(kind)]
     )
+  end
+
+  defp header(timeout_ms) do
+    receive do
+      {:header, header} -> header
+    after
+      timeout_ms -> nil
+    end
   end
 
   defp heap(:receipts), do: [min_heap_size: @receipts_heap_words]
@@ -524,6 +585,8 @@ defmodule Lasso.RPC.LogEvidence do
 
   defp prove({:ok, receipts}, :receipts, {_header, json}),
     do: LogProof.verify_block(json, receipts)
+
+  defp prove({:ok, _receipts}, :receipts, nil), do: {:error, :evidence_late}
 
   defp prove(result, _kind, _header), do: result
 
@@ -581,6 +644,7 @@ defmodule Lasso.RPC.LogEvidence do
 
     case RequestPipeline.execute_owned(scope, chain_id, method, params, opts) do
       {:ok, %Success{} = response, _ctx} ->
+        if kind == :receipts, do: note_receipts(chain_id, response)
         decoded = Success.decode_result(response)
         Success.release_capacity(response, :log_evidence)
 
@@ -597,6 +661,12 @@ defmodule Lasso.RPC.LogEvidence do
       _other ->
         {:error, :evidence_error}
     end
+  end
+
+  defp note_receipts(chain_id, %Success{raw_bytes: bytes}) do
+    :ets.insert(@table, {{chain_id, :receipts_bytes}, IO.iodata_length(bytes)})
+  rescue
+    ArgumentError -> false
   end
 
   # Only a read the upstream received and answered or failed counts against it: Lasso's own

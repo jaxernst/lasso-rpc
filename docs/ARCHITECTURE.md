@@ -778,6 +778,15 @@ by hash or number, and only then is its bloom read. Receipts are read, by the he
 that they are that block's even if the upstream moves to another at its height, once the header
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
+On a chain whose last receipts read returned at least 256 KB, a fetch for a block at or below
+the consensus height whose header the node does not hold reads the receipts beside the header,
+by the same number or hash, and the read's process waits for the header to prove them. Receipts
+read by number that do not rebuild the header's root may be another block's at that height, so
+they are read once more by the header's hash on the same route, and only that second mismatch
+counts against it. When no waiting filter's bloom admits the block, the fetch ends with the
+header and stops the receipts read. Large receipts are where reading them after the header
+costs the most time, and where they are small the extra read for a block its bloom rules out
+would cost more calls than the time it saves.
 Evidence is credited to the route that supplied it when it arrives. A node runs at most 32
 fetches. Verified headers and blocks are cached by hash, shared by the chain's profiles, and
 evicted oldest first past 64 MB for the node. A header proves only its own hash, so the hint
