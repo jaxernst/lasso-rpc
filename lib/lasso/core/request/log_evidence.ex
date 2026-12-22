@@ -458,28 +458,23 @@ defmodule Lasso.RPC.LogEvidence do
   end
 
   # How the route's reads ended orders later fetches in the scope, as
-  # `LassoCore.LogEvidence.speed/3` decides.
+  # `LassoCore.LogEvidence.speed/3` and `kept_time/3` decide.
   defp time_route(%{receipts: receipts} = fetch, evidence) do
     ms = div(now_us() - fetch.until_us, 1_000) + @route_ms
     speed = LogEvidence.speed(evidence, receipts in [:side, true], ms)
     key = {fetch.scope, :speed, fetch.route.instance_id}
-    if speed, do: :ets.insert(@table, {key, speed, now_us()})
+    now_us = now_us()
+
+    if speed,
+      do: :ets.insert(@table, {key, LogEvidence.kept_time(last(key), speed, now_us), now_us})
   rescue
     ArgumentError -> false
   end
 
   # Independent routes recently quick or not yet timed come first, as `LogEvidence.source_order/3`
-  # decides from each route's last time in the scope, with whether a spare is worth reading.
+  # decides from each route's kept time in the scope, with whether a spare is worth reading.
   defp by_speed(scope, routes, answering) do
-    timed =
-      for route <- routes do
-        key = {scope, :speed, route.instance_id}
-
-        case :ets.lookup(@table, key) do
-          [{^key, ms, at_us}] -> {route.instance_id, {ms, at_us}}
-          [] -> {route.instance_id, nil}
-        end
-      end
+    timed = for route <- routes, do: {route.instance_id, last({scope, :speed, route.instance_id})}
 
     now_us = now_us()
     order = LogEvidence.source_order(timed, answering.instance_id, now_us)
@@ -488,6 +483,13 @@ defmodule Lasso.RPC.LogEvidence do
      LogEvidence.spare?(timed, now_us)}
   rescue
     ArgumentError -> {routes, true}
+  end
+
+  defp last(key) do
+    case :ets.lookup(@table, key) do
+      [{^key, ms, at_us}] -> {ms, at_us}
+      [] -> nil
+    end
   end
 
   # A block the node already holds under the verified header's hash needs no receipts read; it

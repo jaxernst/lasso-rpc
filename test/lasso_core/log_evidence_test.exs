@@ -347,6 +347,34 @@ defmodule LassoCore.LogEvidenceTest do
     end
   end
 
+  describe "kept_time/3" do
+    @now 1_000_000_000
+    @old @now - 3_600_000_001
+
+    for {label, reads, expected} <- [
+          {"a first slow time as it is", [700], 700},
+          {"a quick route quick after one slow read", [20, 847], 40},
+          {"a slow route slow after one lucky read", [300, 19], 159},
+          {"a really slow route slow after a few reads", [20, 900, 900, 900, 900], 320},
+          {"a route quicker after a run of quick reads", [700, 20, 20, 20], 105},
+          {"a failure as it is", [20, :failed], :failed},
+          {"a time after a failure as it is", [:failed, 700], 700}
+        ] do
+      test "keeps #{label}" do
+        kept =
+          Enum.reduce(unquote(reads), nil, fn ms, last ->
+            {LogEvidence.kept_time(last, ms, @now), @now}
+          end)
+
+        assert elem(kept, 0) == unquote(expected)
+      end
+    end
+
+    test "keeps a read as it is once the kept time no longer counts" do
+      assert LogEvidence.kept_time({20, @old}, 847, @now) == 847
+    end
+  end
+
   test "spare?/2 reads a second route unless every route's last read failed" do
     now = 1_000_000_000
     stale = now - 300_000_001

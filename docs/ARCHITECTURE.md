@@ -737,7 +737,7 @@ provider for all three methods gets no evidence. A request pinned to a provider
 takes its next three candidates instead, so a strict pin reads only its provider. The attempt's
 own route is added when the narrowed capture still holds its instance, one route per upstream
 instance, opening a channel no request has used yet for at most 500 ms, and the fetch orders
-them by how long each instance's last evidence took in the profile
+them by each instance's kept evidence time in the profile
 (`LassoCore.LogEvidence.source_order/3`). Other instances that took at most 200 ms come first:
 those within twice the quickest one's time, or 50 ms, in the selection's order, so instances
 about as quick share the reads, then the others, fastest first. Those with no time younger than an
@@ -746,7 +746,10 @@ instance is tried only while no quick one is known; then the rest, fastest first
 untimed answering route before any route known to be slow. A completed header and receipts read
 records its time; a header alone, a block the node already held, evidence that does not verify,
 or a route out of time records its time only when it is over 200 ms, since receipts are the slow
-part. A read the upstream answers with an error (an HTTP error, a 429 or a method refusal among
+part. No single read decides an instance's kept time: a slower read at most doubles it and a
+quicker one moves it halfway, so one slow read does not shelve a quick source for the hour and one
+lucky read does not promote a slow one; a first time, or one after a failure or once the kept time
+has expired, is kept as read (`LassoCore.LogEvidence.kept_time/3`). A read the upstream answers with an error (an HTTP error, a 429 or a method refusal among
 them), with something unreadable, with a header for another block, or with evidence that does
 not hash to what it claims records a failure, which puts the instance after every other until it
 is five minutes old (`LassoCore.LogEvidence.speed/3`). A method refusal learned from client

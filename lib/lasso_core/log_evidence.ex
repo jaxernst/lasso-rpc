@@ -95,15 +95,15 @@ defmodule LassoCore.LogEvidence do
   def names?(_selector, _header), do: false
 
   @doc """
-  The order a fetch reads evidence routes in. Each route comes as its instance with its last
-  evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`. A time counts for
-  an hour, so no request waits to test a slow route again more than hourly; a failure counts for
-  five minutes, since a rate limit clears; older entries count as unknown. Routes other than the
-  answering one that took at most 200 ms come first: those within twice the quickest one's time,
-  or 50 ms, in the given order, so routes about as quick share the reads, then the others,
-  fastest first. The unknown ones follow in the given order, so an unknown route is tried only
-  while no quick one is known; then the rest, fastest first, an unknown answering route before
-  any known slow one, and a route whose last read failed after all.
+  The order a fetch reads evidence routes in. Each route comes as its instance with its kept
+  evidence time, as `kept_time/3` gives it, or `:failed`, and when it was taken, `{ms, at_us}`, or
+  `nil`. A time counts for an hour, so no request waits to test a slow route again more than
+  hourly; a failure counts for five minutes, since a rate limit clears; older entries count as
+  unknown. Routes other than the answering one that took at most 200 ms come first: those within
+  twice the quickest one's time, or 50 ms, in the given order, so routes about as quick share the
+  reads, then the others, fastest first. The unknown ones follow in the given order, so an unknown
+  route is tried only while no quick one is known; then the rest, fastest first, an unknown
+  answering route before any known slow one, and a route whose last read failed after all.
   """
   @spec source_order(
           [{term(), {non_neg_integer() | :failed, integer()} | nil}],
@@ -164,6 +164,27 @@ defmodule LassoCore.LogEvidence do
   def speed({:unverified, reason}, _receipts, _ms) when reason in @local, do: nil
   def speed(_partial, _receipts, ms) when ms > @quick_ms, do: ms
   def speed(_partial, _receipts, _ms), do: nil
+
+  @doc """
+  The time a route keeps after a read left `speed/3`'s time on record, given its entry before,
+  as `source_order/3` takes it, so that no single read decides its place: a slower read at most
+  doubles the kept time and a quicker one moves it halfway. A first time, one after a failure or
+  once the kept time no longer counts, is kept as it is, as is a failure.
+  """
+  @spec kept_time(
+          {non_neg_integer() | :failed, integer()} | nil,
+          non_neg_integer() | :failed,
+          integer()
+        ) :: non_neg_integer() | :failed
+  def kept_time(last, ms, now_us) when is_integer(ms) do
+    case recent(last, now_us) do
+      kept when is_integer(kept) and ms > kept -> min(ms, 2 * kept)
+      kept when is_integer(kept) -> div(kept + ms, 2)
+      _first -> ms
+    end
+  end
+
+  def kept_time(_last, :failed, _now_us), do: :failed
 
   @doc "Whether every requested block has evidence or a reason it has none."
   @spec settled?([selector()], %{optional(selector()) => evidence()}) :: boolean()
