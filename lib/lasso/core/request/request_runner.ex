@@ -59,7 +59,6 @@ defmodule Lasso.RPC.RequestRunner do
       bypass?: false,
       runs: %{},
       last_completed: nil,
-      deferred: [],
       trap: nil
     }
 
@@ -218,24 +217,26 @@ defmodule Lasso.RPC.RequestRunner do
   defp candidate(%{walk: walk} = state, id, role, binding) do
     case Shell.take_candidate(walk.source, walk.ctx, walk.guard, walk.passed_over) do
       {%Channel{} = channel, rest, ctx, held} ->
-        ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
-
-        state = %{
-          state
-          | walk: %{
-              walk
-              | ctx: ctx,
-                channel: channel,
-                source: rest,
-                rest: rest,
-                passed_over: held
-            },
-            fallback: nil
-        }
-
         if role == :hedge and racing?(state, channel) do
-          candidate(%{state | deferred: state.deferred ++ [channel]}, id, role, binding)
+          walk = %{walk | ctx: ctx, source: rest, rest: rest, passed_over: held}
+          walk = Shell.effect({:restore, channel}, walk)
+          refuse(%{state | walk: walk}, id, binding, {:route, :instance_racing})
         else
+          ctx = if is_nil(state.fallback), do: ctx, else: moved_on(ctx, state)
+
+          state = %{
+            state
+            | walk: %{
+                walk
+                | ctx: ctx,
+                  channel: channel,
+                  source: rest,
+                  rest: rest,
+                  passed_over: held
+              },
+              fallback: nil
+          }
+
           case Shell.caller_and_deadline(ctx, walk.guard) do
             :caller_abandoned -> refuse(state, id, binding, {:request, :caller_abandoned})
             :deadline_exhausted -> refuse(state, id, binding, {:request, :deadline_exhausted})
@@ -260,16 +261,13 @@ defmodule Lasso.RPC.RequestRunner do
       {nil, rest, ctx, held} ->
         state = %{state | walk: %{walk | ctx: ctx, source: rest, passed_over: held}}
         retry = if held == [], do: nil, else: :passed_over
-
-        if state.deferred == [],
-          do: refuse(state, id, binding, :no_candidate, retry),
-          else: refuse(state, id, binding, {:route, :instance_racing})
+        refuse(state, id, binding, :no_candidate, retry)
     end
   end
 
-  # A hedge goes to another upstream instance, whatever its transport. A candidate it passes
-  # for that reason returns to the walk when an attempt ends, so a retry walks the candidates
-  # the serial walk would; a hedge left with only such candidates waits for the racing attempt.
+  # A hedge goes to another upstream instance, whatever its transport. When the next candidate
+  # shares the instance in flight, the hedge waits and leaves it next in the walk, so every send
+  # follows the serial walk's order.
   defp racing?(%{runs: runs}, %Channel{instance_id: instance}),
     do: Enum.any?(runs, fn {_id, run} -> run.fields.channel.instance_id == instance end)
 
@@ -452,7 +450,6 @@ defmodule Lasso.RPC.RequestRunner do
 
   defp completed(state, id, run, outcome) do
     ProviderCapacity.release(run.lease)
-    state = %{state | walk: Shell.effect({:restore, state.deferred}, state.walk), deferred: []}
     {observed, report, walk} = Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
     state = untrap(%{state | walk: walk, last_completed: id})
     sent(state, id, run.binding, observed, Map.put(report, :role, run.role))

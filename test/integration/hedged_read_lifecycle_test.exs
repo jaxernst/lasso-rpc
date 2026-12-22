@@ -22,8 +22,9 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     import Plug.Conn
     def init(opts), do: opts
 
-    # The first provider holds every balance read for 3 s; the second answers at once unless its
-    # chain is marked to hang on both. A chain with an observer reports every call to it.
+    # The first provider holds every balance read for 3 s and fails every code read; the second
+    # answers at once unless its chain is marked to hang on both. A chain with an observer
+    # reports every call to it.
     def call(conn, _opts) do
       {:ok, bytes, conn} = read_body(conn)
       request = Jason.decode!(bytes)
@@ -34,6 +35,12 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
         observer -> send(observer, {:upstream_call, provider, request["method"]})
       end
 
+      if {request["method"], provider} == {"eth_getCode", "first"},
+        do: send_resp(conn, 503, ""),
+        else: answer(conn, request, chain, provider)
+    end
+
+    defp answer(conn, request, chain, provider) do
       result =
         case {request["method"], provider} do
           {"eth_chainId", _} ->
@@ -119,7 +126,12 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     for _ <- 1..5, do: overtaken_read(chain, first)
 
     refute_received {:upstream_call, "second", "eth_chainId"}
-    refute_receive {@breaker_failure, %{instance_id: ^first}}, 500
+
+    # A failure the breaker counts reaches this handler in the same window, so the overtaken
+    # reads before it would have shown theirs.
+    assert %{"result" => "0x1"} = rpc(chain, "eth_getCode", @balance)
+    assert_receive {@breaker_failure, %{instance_id: ^first}}, 500
+    refute_received {@breaker_failure, %{instance_id: ^first}}
   end
 
   test "a monitored caller that exits while a read races its hedge stops both attempts", c do

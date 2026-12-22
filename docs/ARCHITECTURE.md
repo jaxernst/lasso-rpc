@@ -559,12 +559,12 @@ latency over its successful answers (`AttemptProjection.success_latency/5`), no 
 own timeout. If the attempt is still the only one in flight at its hedge point, the runner
 delivers `:timeout` there and the Engine dispatches a `:hedge` to the next candidate, so at most
 two attempts race. A hedge goes to another upstream instance than the attempt in flight,
-whatever the transport: the runner sets aside a candidate on that instance and returns it to
-the front of the walk when an attempt ends, and a hedge left with only such candidates is
-refused as `{:route, :instance_racing}` and waits for the attempt in flight. A retry walks the
-candidates the serial walk would, so it may reach the other transport of an instance a hedge
-is still racing on. A dispatch refused at a gate walks on to the next candidate in its own
-role; a fallback failure while the other attempt is pending sends the next candidate beside
+whatever the transport: when the next candidate is on that instance, the hedge is refused as
+`{:route, :instance_racing}`, the candidate stays next in the walk, and the request waits for
+the attempt in flight. Every send therefore follows the serial walk's order, so a hedge never
+spends a send the serial walk would give a candidate it skipped. A retry walks the candidates
+the serial walk would, so it may reach the other transport of an instance an attempt is still
+racing on. A dispatch refused at a gate walks on to the next candidate in its own role; a fallback failure while the other attempt is pending sends the next candidate beside
 it; any other failure waits for the pending attempt. The first accepted answer or definitive
 error finishes, so a hedge's revert settles the request even while the first attempt could
 still answer, and the other attempt is stopped: an attempt sent after the winner is cancelled
@@ -1499,12 +1499,12 @@ refuses it.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
   for a read at a block number, each answering, reporting the block missing, failing or hanging
   before or after the hedge point, with its head known as reached, below the block or unknown,
-  and every fleet of two or three again with each pair as the two transports of one instance. It
-  runs each fleet serially and hedged with the spare send and fails on any answer the hedged walk
-  loses or serves later than the serial walk, an error returned more than 560 ms after the
-  serial walk's (the largest delay the enumeration shows today, pinned against regression rather
-  than promised), an error returned with nothing in flight or past the deadline, and a fourth
-  send without a hedge.
+  and every such fleet again with each pair as the two transports of one instance. It runs each
+  fleet serially and hedged with the spare send, and the fleets that never steer serially and
+  hedged within the cap, and fails on any answer the hedged walk loses or serves later than the
+  serial walk, an error returned more than 560 ms after the serial walk's (the largest delay the
+  enumeration shows today, pinned against regression rather than promised), an error returned
+  with nothing in flight or past the deadline, and a send past the cap.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The

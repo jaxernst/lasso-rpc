@@ -24,7 +24,6 @@ defmodule Lasso.Test.EngineSimulation do
       hedge_after: Keyword.get(options, :hedge_after),
       in_flight: [],
       instances: %{},
-      deferred: [],
       events:
         if(abort_at && not initially_gone, do: [{abort_at, {:abort, :caller_gone}}], else: []),
       sends: [],
@@ -64,11 +63,9 @@ defmodule Lasso.Test.EngineSimulation do
   defp hedge_point(%{in_flight: [{_id, at}]}) when is_integer(at), do: at
   defp hedge_point(_sim), do: nil
 
-  # Like the runner, candidates a hedge passed over return to the cursor as an attempt ends, and
-  # a missing block's head window is read from the cursor as the report lands.
+  # Like the runner, a missing block's head window is read from the cursor as the report lands.
   defp deliver(sim, {:report, id, upstream}) do
-    in_flight = List.keydelete(sim.in_flight, id, 0)
-    sim = %{sim | in_flight: in_flight, cursor: sim.deferred ++ sim.cursor, deferred: []}
+    sim = %{sim | in_flight: List.keydelete(sim.in_flight, id, 0)}
     deliver(sim, {:result, id, evidence(upstream.result, upstream, sim)})
   end
 
@@ -125,21 +122,17 @@ defmodule Lasso.Test.EngineSimulation do
 
   defp move(sim, _binding), do: sim
 
-  defp dispatch(%{cursor: [], deferred: [_ | _]} = sim, id, _role, binding, _deadline) do
-    refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
-    enqueue(sim, sim.now, {:result, id, refusal})
-  end
-
   defp dispatch(%{cursor: []} = sim, id, _role, binding, _deadline) do
     passed_over = if sim.passed_over == [], do: nil, else: :passed_over
     enqueue(sim, sim.now, {:result, id, {:predispatch, binding, :no_candidate, passed_over}})
   end
 
-  # Like the runner, a hedge passes over a candidate on an instance an attempt is racing on.
-  defp dispatch(%{cursor: [upstream | rest]} = sim, id, role, binding, deadline) do
+  # Like the runner, a hedge waits rather than take a candidate on an instance an attempt is
+  # racing on, and leaves it next in the cursor.
+  defp dispatch(%{cursor: [upstream | _]} = sim, id, role, binding, deadline) do
     if role == :hedge and racing?(sim, upstream) do
-      sim = %{sim | cursor: rest, deferred: sim.deferred ++ [upstream]}
-      dispatch(sim, id, role, binding, deadline)
+      refusal = {:predispatch, binding, {:route, :instance_racing}, nil}
+      enqueue(sim, sim.now, {:result, id, refusal})
     else
       take(sim, id, binding, deadline)
     end
