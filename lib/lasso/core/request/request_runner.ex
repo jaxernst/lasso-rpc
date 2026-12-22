@@ -42,6 +42,7 @@ defmodule Lasso.RPC.RequestRunner do
     policy = %{
       max_sends: ctx.request.budget.dispatch_limit,
       hedge: hedge_policy(ctx),
+      hedge_send: hedge_send(ctx),
       settle: :first_accepted,
       dispatched_error: SignedSend.dispatched_error(ctx)
     }
@@ -59,6 +60,7 @@ defmodule Lasso.RPC.RequestRunner do
       runs: %{},
       last_completed: nil,
       hedges: [],
+      hedge_send: policy.hedge_send,
       trap: nil
     }
 
@@ -92,7 +94,9 @@ defmodule Lasso.RPC.RequestRunner do
   # Only client reads race, and only while no head policy holds their answer. Log and trace
   # reads stay serial at any block selector, as do reads whose missing block the runner recovers
   # by holding the answer. A state read at a block number reports a missing block as an error,
-  # which steers the next send instead of holding an answer, so it can race.
+  # which steers the next send instead of holding an answer, so it can race. Its first hedge
+  # adds one send, so a hedge never takes the turn a missing block steers to a provider that has
+  # the block.
   @pinned_state_reads ~w(eth_call eth_getBalance eth_getTransactionCount eth_getCode
                          eth_getStorageAt)
 
@@ -106,6 +110,12 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   defp hedge_policy(_ctx), do: :none
+
+  defp hedge_send(ctx) do
+    if ctx.method in @pinned_state_reads and MissingBlock.height(ctx) != nil,
+      do: :spare,
+      else: :within_cap
+  end
 
   defp races?(ctx) do
     cond do
@@ -128,9 +138,17 @@ defmodule Lasso.RPC.RequestRunner do
     do: execute_commands(commands, cancel_run(state, id, reason))
 
   defp execute_commands([{:dispatch, id, :hedge, _, _, _} = command], state),
-    do: execute(command, %{state | hedges: [id | state.hedges]})
+    do: execute(command, spare_hedge_send(%{state | hedges: [id | state.hedges]}))
 
   defp execute_commands([command], state), do: execute(command, state)
+
+  # The dispatch limit takes the spare send when the Engine's cap does, at the first hedge.
+  defp spare_hedge_send(%{hedge_send: :spare, walk: %{ctx: %{request: request}}} = state) do
+    state = request(state, %{request | budget: Budget.spare_hedge_send(request.budget)})
+    %{state | hedge_send: :within_cap}
+  end
+
+  defp spare_hedge_send(state), do: state
 
   defp execute({:dispatch, id, _, {:next, {:recover, routes}} = binding, :request, cap}, state) do
     %{walk: %{ctx: %{request: request} = ctx}} = state

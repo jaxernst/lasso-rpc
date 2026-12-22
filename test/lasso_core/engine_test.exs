@@ -58,7 +58,13 @@ defmodule LassoCore.EngineTest do
   test "execution laws hold for hedged walks" do
     for seed <- 1..@law_seeds do
       :rand.seed(:exsss, {seed, seed * 7, seed * 11})
-      policy = %{settle: :first_accepted, max_sends: pick([1, 2, 3]), hedge: :budgeted}
+      policy = %{
+        settle: :first_accepted,
+        max_sends: pick([1, 2, 3]),
+        hedge: :budgeted,
+        hedge_send: pick([:within_cap, :spare])
+      }
+
       count = pick([0, 1, 2, 3, 4, 5])
       fleet = for route <- 0..(count - 1)//1, do: upstream(route)
 
@@ -78,7 +84,9 @@ defmodule LassoCore.EngineTest do
     policy = %{settle: :first_accepted, max_sends: 3, hedge: :none}
     deadline = %{deadline_us: 100}
 
-    for outside <- [%{policy | max_sends: 0}, %{policy | hedge: 10}] do
+    unbounded = Map.put(policy, :hedge_send, :unbounded)
+
+    for outside <- [%{policy | max_sends: 0}, %{policy | hedge: 10}, unbounded] do
       assert_raise FunctionClauseError, fn -> Engine.new(outside, deadline) end
     end
 
@@ -149,7 +157,7 @@ defmodule LassoCore.EngineTest do
            context
 
     assert outcome.sends == length(run.sends), context
-    assert outcome.sends <= policy.max_sends, context
+    assert outcome.sends <= send_cap(policy, launches), context
     refute Enum.any?(before, &match?({_, {:timer, _}}, &1)), context
 
     accepted = for {id, {:ok, _}} <- reports, do: id
@@ -179,6 +187,13 @@ defmodule LassoCore.EngineTest do
 
     assert Enum.all?(launches, fn {_, _, role, _, _} -> role in roles end), context
   end
+
+  # A spare hedge send raises the cap by one once a hedge is dispatched.
+  defp send_cap(%{hedge_send: :spare, max_sends: cap}, launches) do
+    if Enum.any?(launches, &match?({_, _, :hedge, _, _}, &1)), do: cap + 1, else: cap
+  end
+
+  defp send_cap(%{max_sends: cap}, _launches), do: cap
 
   # At most two attempts race, and a hedge starts only at a hedge point beside one pending attempt.
   defp check_race(log, context) do

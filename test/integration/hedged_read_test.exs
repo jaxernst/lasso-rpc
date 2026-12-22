@@ -90,6 +90,28 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("pinned-next") == 1
   end
 
+  # Serially a read stops after three providers. A hedge takes one of those turns, so a state
+  # read at a block number gets one more send and still reaches the fourth provider; at a tag it
+  # keeps the cap.
+  for {selector, sends} <- [{"0x1", [1, 1, 1, 1]}, {"latest", [1, 1, 1, 0]}] do
+    @tag selector: selector, sends: sends
+    test "a state read at #{selector} that every provider lacks sends #{Enum.sum(sends)} times",
+         %{chain: chain, selector: selector, sends: sends} do
+      setup_providers([
+        %{id: "lacks-slow", priority: 10, behavior: lacks_block_after("lacks-slow", 400)},
+        %{id: "lacks-b", priority: 20, behavior: lacks_block_after("lacks-b", 0)},
+        %{id: "lacks-c", priority: 30, behavior: lacks_block_after("lacks-c", 0)},
+        %{id: "lacks-d", priority: 40, behavior: lacks_block_after("lacks-d", 0)}
+      ])
+
+      response =
+        rpc(chain, "eth_getBalance", ["0x0000000000000000000000000000000000000001", selector])
+
+      assert %{"error" => _} = response
+      assert Enum.map(~w(lacks-slow lacks-b lacks-c lacks-d), &calls/1) == sends
+    end
+  end
+
   test "a block read at a block number waits on its provider without a hedge", %{chain: chain} do
     setup_providers([
       %{id: "block-slow", priority: 10, behavior: answers_after("block-slow", 400)},
@@ -182,6 +204,21 @@ defmodule Lasso.Integration.HedgedReadTest do
          send(observer, {:upstream_call, provider_id})
          Process.sleep(delay_ms)
          {:ok, result}
+     end}
+  end
+
+  defp lacks_block_after(provider_id, delay_ms) do
+    observer = self()
+
+    {:conditional,
+     fn
+       method, params, state when method in ["eth_chainId", "eth_blockNumber"] ->
+         MockProviderBehavior.execute_behavior(:healthy, method, params, state)
+
+       _method, _params, _state ->
+         send(observer, {:upstream_call, provider_id})
+         Process.sleep(delay_ms)
+         {:error, %{code: -32_000, message: "header not found"}}
      end}
   end
 

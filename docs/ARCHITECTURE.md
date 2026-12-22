@@ -528,9 +528,9 @@ dispatch, cancel, timer and finish, and its events are start, result, timeout an
   `{:abort, :caller_gone | {:revoked, binding}}`.
 
 `start` accepts only the policy the runner sends: `settle: :first_accepted`, a positive
-`max_sends` (the request's dispatch limit), `hedge: :none | :budgeted` and an optional
-`dispatched_error` (`:replay_safe`, `:broadcast` or `:captured_broadcast`), with an empty
-request map in the start event. Every dispatch is a plain request, and the runner delivers the
+`max_sends` (the request's dispatch limit), `hedge: :none | :budgeted`, an optional
+`hedge_send` (`:within_cap` or `:spare`) and an optional `dispatched_error` (`:replay_safe`,
+`:broadcast` or `:captured_broadcast`), with an empty request map in the start event. Every dispatch is a plain request, and the runner delivers the
 deadline as `:timeout`; the Engine emits no timer. Any other policy or start fails its function
 clause.
 
@@ -540,8 +540,15 @@ a client's request, never races; every other request, including transaction send
 methods and subscriptions, runs one attempt at a time. A read at a block number hedges only
 for `eth_call`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and
 `eth_getStorageAt`: these report a missing block as a `block_not_available` error, which steers
-the next send past candidates known to lag rather than holding an answer, so a race loses
-nothing the serial walk would serve. Block and receipt reads at a block number stay serial.
+the next send past candidates known to lag rather than holding an answer. The runner grants
+these five `hedge_send: :spare`: the first hedge raises the Engine's `max_sends` and the
+request's dispatch limit (`LassoCore.Budget.spare_hedge_send/1`) by one, so when every provider
+lacks the block such a read makes four upstream calls where a serial read makes three. Every
+other read, hedged or not, keeps its cap of three. With the spare, a race loses no answer the
+serial walk would serve and serves none later. It can return an error later, because it waits
+for an attempt still in flight that could answer; with nothing in flight the error returns at
+once, and never past the request deadline. Block and receipt reads at a block number stay
+serial.
 `eth_getLogs` and trace reads, whose cost follows their params, never hedge at any block
 selector, a tag or block hash included. When a sent attempt has a fallback candidate and a send
 left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
@@ -572,6 +579,14 @@ runner unless a monitored caller took them over, and the runner releases a loser
 `:hedge_lost`. From the first race until the last raced attempt ends the runner traps exits, so
 a handler shut down mid-race stops both attempts and records caller abandonment, as
 `RequestOwner` does for a single attempt.
+
+The spare send exists because a hedge spends a send the serial walk would keep. When the first
+providers report the block missing, the serial walk's third send goes to the provider their
+head window steers it to. The hedged walk has already spent that send on the hedge, so without
+a spare it would end at the cap with an error the serial walk answers; the enumeration below
+finds such fleets only among those of four or more candidates. Steering the hedge by the head
+window loses more answers once slow failures are enumerated, and not hedging these reads would
+give up the hedge for every pinned read a hanging provider holds.
 
 Hedging exists because a read whose fast route stops answering otherwise waits out its attempt
 timeout (60% of the method deadline when a fallback exists) before trying the next route, so
@@ -606,7 +621,8 @@ attempt or recording an upstream failure; a request refusal (caller gone, deadli
 ends the request. An empty cursor reports `:no_candidate`. A sent
 attempt whose refusal should not use up a send carries `budget_effect: :exclude` and raises
 the send cap by one, up to 16: an upstream history refusal on a historical state read, a quota answer
-to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`.
+to a registered transaction send, or a `-32601` answer to `eth_sendRawTransaction`. A hedged
+state read at a block number also raises it by one at its first hedge (see Hedged reads).
 
 **Error choice and settlement.** Settlement is first-accepted: the first success finishes
 the request. The runner reports an upstream error as `{:failure, route, category, kind,
@@ -1470,13 +1486,17 @@ refuses it.
 - The same test runs 4,000 seeded serial walks and 4,000 seeded hedged walks through
   `Lasso.Test.EngineSimulation` and checks, on every seed, that the request finishes once by its
   deadline, every dispatch is reported or cancelled, the send count matches and stays within
-  `max_sends`, no timer is emitted, and the first accepted result is the answer. Hedged walks
-  also check that at most two attempts are pending and a hedge starts only beside one.
+  `max_sends`, or one more after a hedge under `hedge_send: :spare`, no timer is emitted, and the
+  first accepted result is the answer. Hedged walks also check that at most two attempts are
+  pending and a hedge starts only beside one.
 - `test/lasso_core/engine_pinned_read_test.exs` enumerates every fleet of one to four candidates
   for a read at a block number, each answering, reporting the block missing, failing or hanging
   before or after the hedge point, with its head known as reached, below the block or unknown. It
-  runs each fleet serially and hedged and fails on any answer the hedged walk loses or serves
-  later than the serial walk.
+  runs each fleet serially and hedged with the spare send and fails on any answer the hedged walk
+  loses or serves later than the serial walk, an error returned more than 560 ms after the
+  serial walk's (the largest delay the enumeration shows today, pinned against regression rather
+  than promised), an error returned with nothing in flight or past the deadline, and a fourth
+  send without a hedge.
 - `scripts/mutation/mutate.exs` mutates one core module at a time and, with `--expect`, fails
   when a mutant survives that the module's list in `scripts/mutation/` does not name. `engine.tsv` and
   `request_error_choice.tsv` list the Engine's and the error choice's surviving mutants. The
