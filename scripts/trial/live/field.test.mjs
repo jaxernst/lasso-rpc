@@ -202,7 +202,8 @@ test("a default ceiling is the lower of pins.json and the public profile, else 1
 
 test("a plan mock run with --plan-ceilings holds each upstream to the plan's window limit and reports its source", () => {
   const out = path.join(scratch(), "run");
-  const r = run(["--mock", "--plan-ceilings", "--plan", testPlan(), "--chain", "base", "--workloads", "recent-logs", "--rounds", "1", "--gap-ms", "5", "--out", out]);
+  // A historical-item workload makes the runner prepare each round, so all three runner tags appear.
+  const r = run(["--mock", "--plan-ceilings", "--plan", testPlan(), "--chain", "base", "--workloads", "recent-logs,historical-item-recent", "--rounds", "1", "--gap-ms", "5", "--out", out]);
   assert.equal(r.status, 0, r.stderr);
   const summary = JSON.parse(fs.readFileSync(path.join(out, "summary.json"), "utf8"));
   const planned = PLAN.chains.base.rateCeilings;
@@ -214,7 +215,7 @@ test("a plan mock run with --plan-ceilings holds each upstream to the plan's win
   }
   assert.deepEqual(summary.scenario.conditions.rateCeilings.publicnode, { perSecond: planned.publicnode.perSecond, source: planned.publicnode.source });
   const calls = fs.readFileSync(path.join(out, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
-  assert.ok(calls.some((c) => c.tag === "prepare") && calls.some((c) => c.tag === "reference"), "the runner's own reads pass the same proxy");
+  for (const tag of ["eligibility", "prepare", "reference"]) assert.ok(calls.some((c) => c.tag === tag), `the runner's ${tag} reads pass the same proxy`);
 });
 
 test("historical reads: receipts and headers verify, a lone answer is unverifiable, refusals are recorded", async () => {
