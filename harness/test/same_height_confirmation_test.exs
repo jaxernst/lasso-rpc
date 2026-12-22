@@ -13,6 +13,7 @@ defmodule Lasso.Harness.SameHeightConfirmationTest do
   @short_window [chain: %{"monitoring" => %{"probe_interval_ms" => 1_000}}]
   @route_window_ms 3_000
 
+  @tag feature: ["core-routing-17"]
   test "a height-only answer above a minority block carries no hash to the new height" do
     world(fn tenant, [minority, a, b] = fleets ->
       branches(tenant, fleets)
@@ -27,6 +28,7 @@ defmodule Lasso.Harness.SameHeightConfirmationTest do
   # The majority's headers are refreshed halfway through the window, so they are still fresh
   # when the minority header expires; the minority itself gets no write after its
   # height-only answer.
+  @tag feature: ["core-routing-17"]
   test "a height-only answer renews the height but not the minority block's hash" do
     world(@short_window, fn tenant, [minority, a, b] = fleets ->
       branches(tenant, fleets)
