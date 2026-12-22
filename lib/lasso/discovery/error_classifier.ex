@@ -51,7 +51,10 @@ defmodule Lasso.Discovery.ErrorClassifier do
       ] ->
         map_core_category(core_category, code)
 
-      core_category == :method_not_found and code == -32_601 ->
+      LassoCore.Classify.history_refusal?(code, message, Map.get(error, "data")) ->
+        {:state_unavailable, %{code: code}}
+
+      code == -32_601 ->
         {:method_not_found, %{code: code}}
 
       core_category == :invalid_params and
@@ -73,10 +76,7 @@ defmodule Lasso.Discovery.ErrorClassifier do
       log_volume_error?(msg) ->
         {:log_volume, %{code: code}}
 
-      # Only a history window in data turns a message's category into a capability violation.
-      state_unavailable?(message) or
-          (core_category == :capability_violation and
-             ErrorClassification.categorize(code, message) != core_category) ->
+      state_unavailable?(message) ->
         {:state_unavailable, %{code: code}}
 
       true ->

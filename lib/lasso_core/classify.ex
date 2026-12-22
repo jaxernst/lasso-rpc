@@ -8,8 +8,7 @@ defmodule LassoCore.Classify do
 
   ## Classification Strategy
 
-  1. Structural revert data and definitive codes (recognized plan restrictions may override -32600,
-     and a recent-blocks window may override -32601)
+  1. Structural revert data and definitive codes (recognized plan restrictions may override -32600)
   2. Explicit execution/application message evidence
   3. Provider condition patterns such as rate limits, auth, and capabilities
   4. Code-based fallback for JSON-RPC, HTTP, and EIP-1193 codes
@@ -76,8 +75,7 @@ defmodule LassoCore.Classify do
 
   # Standard JSON-RPC codes with unambiguous meaning per spec.
   # These bypass general message classification. Recognized plan restrictions may
-  # override -32600 and a recent-blocks window may override -32601; all other messages
-  # retain the code's meaning.
+  # override -32600; all other messages retain its invalid-request meaning.
   # Excludes -32603 (providers reuse it for capability violations)
   # and -32602 (providers like OnFinality use it for block-not-found).
   @definitive_error_codes [
@@ -135,8 +133,20 @@ defmodule LassoCore.Classify do
 
   @provider_billing_pattern ~r/\b(?:credits|quota|billing|plan)\b/i
 
-  @method_named ~r/\bmethod\b|\b[a-z]+_[a-z]\w*
-                  |disabled|not\ enabled|not\ allowed|not\ whitelisted|namespace/x
+  # Exact old-block refusals from upstreams that serve only recent blocks. Other block-age
+  # wording is deliberately not matched: a false match would hide a bad key or a rate limit.
+  @keyless_window Regex.compile!(
+                    "^\\s*keyless requests are served for the most recent [0-9,]+ blocks only; " <>
+                      "block [0-9,]+ is older than that; use an api key for older blocks\\.?\\s*$",
+                    ""
+                  )
+  @recent_only Regex.compile!(
+                 "^\\s*public endpoint only serves recent blocks \\(last [0-9,]+\\)\\. " <>
+                   "register at \\S+ for historical / archive access\\.?\\s*$",
+                 ""
+               )
+  @state_window ~r/^\s*request declined: this endpoint will not serve this request\.?\s*$/
+  @state_window_data ~r/^\s*historical state read beyond the state window is not served by this endpoint\.?\s*$/
 
   @definitive_rate_limit_patterns [
     "chain is not available on free plan"
@@ -161,17 +171,11 @@ defmodule LassoCore.Classify do
     "authentication",
     "authenticate",
     "api key",
-    "invalid api key",
-    "missing api key",
-    "key disabled",
     "key is deactivated",
     "forbidden",
     "access denied",
     "permission denied"
   ]
-
-  # Bare "api key" is advice a history window may carry; every other auth phrase is a fault.
-  @credential_fault_patterns @auth_patterns -- ["api key"]
 
   @result_size_violation_patterns [
     # Provider-specific result size limits (retriable on premium providers)
@@ -364,19 +368,22 @@ defmodule LassoCore.Classify do
       :rate_limit
   """
   @spec categorize(integer() | nil, String.t() | nil) :: atom()
-  def categorize(code, message)
+  def categorize(code, message) do
+    if history_refusal?(code, message, nil),
+      do: :capability_violation,
+      else: categorize_evidence(code, message)
+  end
 
-  def categorize(code, message)
-      when code in [@invalid_request, @method_not_found] and is_binary(message) do
-    {category, _path, _claim} = do_categorize(code, message)
+  defp categorize_evidence(@invalid_request, message) when is_binary(message) do
+    {category, _path, _claim} = do_categorize(@invalid_request, message)
     category
   end
 
-  def categorize(code, _message) when code in @definitive_error_codes do
+  defp categorize_evidence(code, _message) when code in @definitive_error_codes do
     classify_by_code(code)
   end
 
-  def categorize(code, message) when is_binary(message) do
+  defp categorize_evidence(code, message) when is_binary(message) do
     message
     |> bounded_message()
     |> String.downcase()
@@ -387,12 +394,15 @@ defmodule LassoCore.Classify do
     end
   end
 
-  def categorize(code, _message), do: classify_by_code(code)
+  defp categorize_evidence(code, _message), do: classify_by_code(code)
 
   @spec categorize(integer() | nil, String.t() | nil, binary() | map() | nil) :: atom()
   def categorize(code, message, data) when is_binary(data) do
-    {category, _path, _claim} = categorize_with_claim(code, message, data)
-    category
+    cond do
+      revert_data?(data) -> :execution_revert
+      history_refusal?(code, message, data) -> :capability_violation
+      true -> categorize(code, message)
+    end
   end
 
   def categorize(code, message, %{"data" => inner}) when is_binary(inner) do
@@ -416,37 +426,25 @@ defmodule LassoCore.Classify do
   # claim.
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
-  defp categorize_with_claim(code, message, data) when is_binary(data) do
-    if revert_data?(data),
-      do: {:execution_revert, :data_selector, :unknown},
-      else: code |> do_categorize(message) |> data_history_window(message, data)
+  defp categorize_with_claim(code, message, data) do
+    if history_refusal?(code, message, data),
+      do: {:capability_violation, :message_pattern, :unknown},
+      else: evidence_claim(code, message, data)
   end
 
-  defp categorize_with_claim(code, message, %{"data" => inner}) when is_binary(inner) do
+  defp evidence_claim(code, message, data) when is_binary(data) do
+    if revert_data?(data),
+      do: {:execution_revert, :data_selector, :unknown},
+      else: do_categorize(code, message)
+  end
+
+  defp evidence_claim(code, message, %{"data" => inner}) when is_binary(inner) do
     if revert_data?(inner),
       do: {:execution_revert, :data_selector, :unknown},
       else: do_categorize(code, message)
   end
 
-  defp categorize_with_claim(code, message, _data), do: do_categorize(code, message)
-
-  # Data names a history window only beside a bare refusal with no evidence of its own.
-  defp data_history_window({_category, :code_based, _claim} = classified, message, data) do
-    if data_window?(message, data),
-      do: {:capability_violation, :message_pattern, :unknown},
-      else: classified
-  end
-
-  defp data_history_window(classified, _message, _data), do: classified
-
-  defp data_window?(message, data) do
-    message =
-      if is_binary(message), do: message |> bounded_message() |> String.downcase(), else: ""
-
-    contains_any?(message, ["declined", "will not serve", "not served"]) and
-      not contains_any?(message, ["param", "argument", "hex", "malformed", "missing", "invalid"]) and
-      history_window?(data)
-  end
+  defp evidence_claim(code, message, _data), do: do_categorize(code, message)
 
   defp do_categorize(@invalid_request, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
@@ -464,16 +462,6 @@ defmodule LassoCore.Classify do
     else
       {:invalid_request, :definitive_code, :unknown}
     end
-  end
-
-  # A -32601 that names a recent-blocks window refuses old blocks, unless it names a
-  # method or a disabled namespace.
-  defp do_categorize(@method_not_found, message) when is_binary(message) do
-    {message, _complete?} = claim_message(message)
-
-    if history_window?(message) and not Regex.match?(@method_named, message),
-      do: {:capability_violation, :message_pattern, :unknown},
-      else: {:method_not_found, :definitive_code, :unknown}
   end
 
   defp do_categorize(code, _message)
@@ -851,10 +839,6 @@ defmodule LassoCore.Classify do
       contains_any?(message_lower, @invalid_params_patterns) ->
         {:invalid_params, :unknown}
 
-      # A served-history window outranks credential or plan advice, never a recognised fault.
-      history_window?(message_lower) and not recognised_fault?(message_lower) ->
-        {:capability_violation, :unknown}
-
       # Provider capacity signals
       contains_any?(message_lower, @rate_limit_patterns) ->
         {:rate_limit, :unknown}
@@ -925,13 +909,6 @@ defmodule LassoCore.Classify do
 
   defp contains_any?(message, patterns) do
     :lists.any(&pattern_matches?(message, &1), patterns)
-  end
-
-  defp recognised_fault?(message) do
-    block_not_available_match?(message) or
-      contains_any?(message, @rate_limit_patterns) or
-      contains_any?(message, @transient_error_patterns) or
-      contains_any?(message, @credential_fault_patterns)
   end
 
   defp definitive_rate_limit_message?(message) do
@@ -1049,7 +1026,7 @@ defmodule LassoCore.Classify do
     msg = message |> String.slice(0, 4_096) |> String.downcase()
 
     if (not String.contains?(msg, "header not found") and state_unavailable?(msg)) or
-         (classify_message(msg) == {nil, :unknown} and data_window?(msg, Map.get(error, :data))),
+         history_refusal?(Map.get(error, :code), message, Map.get(error, :data)),
        do: :archival
   end
 
@@ -1065,8 +1042,7 @@ defmodule LassoCore.Classify do
 
     # Plan-gated archive access: the data exists but this endpoint won't serve
     # it, which is the same outcome for routing.
-    history_window?(msg) or
-      String.contains?(msg, "missing trie node") or
+    String.contains?(msg, "missing trie node") or
       String.contains?(msg, "header not found") or
       String.contains?(msg, "state is not available") or
       String.contains?(msg, "state not available") or
@@ -1083,21 +1059,20 @@ defmodule LassoCore.Classify do
   def state_unavailable?(_), do: false
 
   @doc """
-  Whether wording says an upstream serves only a recent window of blocks or state, so an
-  older block is refused. It needs both a recent-blocks window and older, historical or
-  archive access, or historical state that is not served. Callers decide which recognised
-  faults outrank it: a false match hides a real refusal, while a miss only leaves depth
-  unlearned.
+  Whether an error is exactly one of the known refusals of blocks older than an upstream's
+  served window. Code and whole message (and `data` where the refusal carries it) must match.
   """
-  @spec history_window?(term()) :: boolean()
-  def history_window?(text) when is_binary(text) do
-    text = text |> bounded_message() |> String.downcase()
+  @spec history_refusal?(term(), term(), term()) :: boolean()
+  def history_refusal?(-32_002, message, _data), do: exact?(@keyless_window, message)
+  def history_refusal?(@method_not_found, message, _data), do: exact?(@recent_only, message)
 
-    (Regex.match?(~r/\brecent (?:[0-9,_]+ )?blocks\b/, text) and
-       Regex.match?(~r/\b(?:older|historical|archive|archival)\b/, text)) or
-      (String.contains?(text, "historical state") and
-         contains_any?(text, ["not served", "not available", "unavailable"]))
-  end
+  def history_refusal?(-32_602, message, data),
+    do: exact?(@state_window, message) and exact?(@state_window_data, data)
 
-  def history_window?(_text), do: false
+  def history_refusal?(_code, _message, _data), do: false
+
+  defp exact?(pattern, text) when is_binary(text) and byte_size(text) <= 512,
+    do: Regex.match?(pattern, String.downcase(text))
+
+  defp exact?(_pattern, _text), do: false
 end

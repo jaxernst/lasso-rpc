@@ -25,7 +25,7 @@ defmodule Lasso.OldBlockRefusalTest do
          code: -32_601,
          message:
            "public endpoint only serves recent blocks (last 1024). " <>
-             "Register at https://example.com for historical / archive access."
+             "Register at example.com for historical / archive access."
        }},
     state_window:
       {400,
