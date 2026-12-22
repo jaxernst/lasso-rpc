@@ -798,12 +798,14 @@ defmodule LassoCore.LogProof do
         answer
       )
 
-    missed = fn {key, _content, _label, need} ->
-      need == :required and not Map.has_key?(seen, key)
-    end
+    missed =
+      :lists.filter(
+        fn {key, _, _, need} -> need == :required and not Map.has_key?(seen, key) end,
+        expected
+      )
 
     returned = :lists.filter(fn {key, _, _, _} -> Map.has_key?(seen, key) end, expected)
-    counts = Map.put(counts, :missing, length(:lists.filter(missed, expected)))
+    counts = Map.put(counts, :missing, length(missed))
 
     cond do
       Map.fetch!(counts, :missing) > 0 -> {:contradicted, :missing, counts}
