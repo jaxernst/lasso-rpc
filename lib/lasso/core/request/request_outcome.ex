@@ -31,8 +31,45 @@ defmodule Lasso.RPC.RequestOutcome do
       {ending(:local_error, code, category), outcome.upstream_kind, outcome.served_provider, code,
        category, outcome.capability_exhaustion}
 
-    Map.merge(outcome, Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
+    outcome
+    |> Map.delete(:log_address_check)
+    |> Map.merge(Outcome.request(terminal, outcome, outcome.scope, outcome.http_status))
   end
+
+  @doc """
+  Records the address check on a served `eth_getLogs` answer: the verdict its transport
+  stamped on that upstream reply, or `:unverified` for an answer no check reached.
+  """
+  @spec put_log_address_check(Outcome.t(), :ok | :error, term()) :: Outcome.t()
+  def put_log_address_check(%{method: "eth_getLogs"} = outcome, :ok, value),
+    do: Map.put(outcome, :log_address_check, log_address_check(value))
+
+  def put_log_address_check(outcome, _status, _value), do: outcome
+
+  defp log_address_check(%{log_address_check: verdict}) when verdict != nil, do: verdict
+  defp log_address_check(_value), do: :unverified
+
+  @doc """
+  The Outcome client metadata describes once the reply callback has run. A rewritten
+  `eth_getLogs` result is one no check reached, and a rewritten error is no answer at all.
+  """
+  @spec projected(Outcome.t(), term(), term()) :: Outcome.t()
+  def projected(outcome, reply, reply), do: outcome
+
+  def projected(%{method: "eth_getLogs"} = outcome, _reply, %JError{}),
+    do: Map.delete(outcome, :log_address_check)
+
+  def projected(%{method: "eth_getLogs"} = outcome, _reply, _projected),
+    do: Map.put(outcome, :log_address_check, :unverified)
+
+  def projected(outcome, _reply, _projected), do: outcome
+
+  @doc "Applies `projected/3` to the Outcome a request context carries."
+  @spec projected_context(RequestContext.t() | nil, term(), term()) :: RequestContext.t() | nil
+  def projected_context(%RequestContext{outcome: %{} = outcome} = ctx, reply, projected),
+    do: %{ctx | outcome: projected(outcome, reply, projected)}
+
+  def projected_context(ctx, _reply, _projected), do: ctx
 
   @doc false
   @spec put_admitted_profile(map(), String.t() | nil) :: map()

@@ -614,6 +614,18 @@ Hosts can attach a telemetry handler to `[:lasso, :upstream, :log_address_check]
 to observe these outcomes and `:foreign` rejections. This check covers addresses in
 `eth_getLogs` replies only. It does not check subscription notifications.
 
+Each kept reply carries its own verdict, so a refused attempt cannot lend its result to
+the reply that is served. A successful `eth_getLogs` Outcome records that verdict as
+`log_address_check`: `:matched`, `:unrestricted` or `:unverified`, the last also for an
+answer no check reached. Other methods, errors and answers replaced by a delivered error
+carry no such fact. Client metadata projects it as `log_check`, with `address_membership`
+set to the verdict and `completeness`, `log_contents` and `canonicality` always
+`unverified`. A matched empty result shows only that no returned log came from another
+contract, not that the range has none. The projection names no address, log or rejected
+attempt. When the [reply callback](#reply-projection) replaces the answer, client metadata
+describes what the client received: a replaced result is `unverified` and a replaced
+error has no `log_check`, while the Outcome keeps the served reply's verdict.
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)
@@ -980,8 +992,9 @@ never billable. Version 1 carries the operation ID, batch position, method,
 chain, request origin and ingress transport,
 ending, selected upstream result kind and provider, error code and category,
 capability exhaustion, billable status, attempts, retries, an optional host-supplied
-compute-unit estimate, and normalized routing and timing facts. Execution returns
-the versioned plain map in the response context. Built-in HTTP and WebSocket
+compute-unit estimate, normalized routing and timing facts, and for a successful
+`eth_getLogs` answer the [address check](#log-address-check) on the served reply.
+Execution returns the versioned plain map in the response context. Built-in HTTP and WebSocket
 adapters call the configured `:lasso, :outcome_callback` synchronously before
 replying. The hook may only do local, non-blocking work (an ETS or atomics write,
 a cast, or a telemetry event), never I/O or a call. It must not link, trap exits,
@@ -1021,7 +1034,8 @@ value or error data is encoded once, inside the callback's protection, and
 those bytes are delivered. Values must be plain JSON terms: a nested
 `Jason.Fragment` or custom encoder is emitted as it encodes. It runs after the
 terminal answer and its Outcome are fixed, so it cannot change routing,
-attempts, billing facts or the Outcome. It runs inline under the same limits as
+attempts, billing facts or the Outcome; only client metadata's `log_check` follows a
+replaced answer. It runs inline under the same limits as
 the Outcome hook. A projected reply keeps the original reply's response-byte
 lease until it is handed off, so a batch of projected replies is charged and
 refused like one without projection. A refused WebSocket batch answers each
@@ -1179,6 +1193,12 @@ X-Lasso-Meta: eyJ2ZXJzaW9u... (base64url JSON)
   }
 }
 ```
+
+A successful `eth_getLogs` answer also carries `log_check` (see
+[Log address check](#log-address-check)) in headers, body, each batch item and the
+WebSocket `lasso_meta` notification. Metadata whose encoding exceeds
+`max_meta_header_bytes` (4,096 by default) drops the `X-Lasso-Meta` header, so a batch of
+more than two or three items usually needs body mode.
 
 ---
 

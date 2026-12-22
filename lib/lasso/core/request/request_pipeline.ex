@@ -2257,7 +2257,10 @@ defmodule Lasso.RPC.RequestPipeline do
     account_id = ctx.account_id
     ctx = release_execution_payloads(ctx)
 
-    outcome = RequestOutcome.finish(ctx, terminal, request_terminal.elapsed_us)
+    outcome =
+      ctx
+      |> RequestOutcome.finish(terminal, request_terminal.elapsed_us)
+      |> RequestOutcome.put_log_address_check(status, value)
 
     RequestProjection.record_and_enqueue(
       request_terminal,

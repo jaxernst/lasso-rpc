@@ -8,8 +8,8 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
   @filter LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => @wanted}])
 
   for {label, result, verdict} <- [
-        {"an empty array", "[]", :clean},
-        {"logs inside the filter", ~s([{"address":"#{@wanted}","topics":["0x01"]}]), :clean},
+        {"an empty array", "[]", :matched},
+        {"logs inside the filter", ~s([{"address":"#{@wanted}","topics":["0x01"]}]), :matched},
         {"a foreign log behind a valid one",
          ~s([{"address":"#{@wanted}","logIndex":"0x0"},{"address":"#{@foreign}","logIndex":"0x0"}]),
          :foreign},
@@ -22,11 +22,11 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
         {"an empty log object", ~s([{}]), :unverified},
         {"an escaped address key", ~s([{"addr\\u0065ss":"#{@foreign}"}]), :foreign},
         {"spaced members", ~s([ { "address" : "#{@wanted}" } , { "address":"#{@wanted}"} ]),
-         :clean},
+         :matched},
         {"a null result", "null", :unverified},
         {"an object result", ~s({"address":"#{@foreign}"}), :unverified},
         {"a nested foreign address", ~s([{"address":"#{@wanted}","x":{"address":"#{@foreign}"}}]),
-         :clean},
+         :matched},
         {"a duplicate foreign address key",
          ~s([{"address":"#{@wanted}","address":"#{@foreign}"}]), :foreign},
         {"a case-insensitive reader's foreign address",
@@ -36,9 +36,9 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
         {"a matching alias without the standard key", ~s([{"ADDRESS":"#{@wanted}"}]),
          :unverified},
         {"an unrelated key with a common prefix",
-         ~s([{"address":"#{@wanted}","address2":"#{@foreign}"}]), :clean},
+         ~s([{"address":"#{@wanted}","address2":"#{@foreign}"}]), :matched},
         {"a case variant past the filter's size",
-         ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"}]), :clean},
+         ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"}]), :matched},
         {"a foreign log two past the filter's size",
          ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"},{"address":"#{@foreign}"}]),
          :foreign},
@@ -84,8 +84,14 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
     {foreign, foreign_logs} =
       validate(~s({"jsonrpc":"2.0","id":1,"result":[{"address":"#{@foreign}"}]}))
 
+    {matching, matching_logs} =
+      validate(~s({"jsonrpc":"2.0","id":1,"result":[{"address":"#{@wanted}"}]}))
+
+    {:ok, unreadable_success} = unreadable
+    {:ok, foreign_success} = foreign
+
     assert LogAddressCheck.check(unreadable, unreadable_logs, @filter, %{provider_id: "p"}) ==
-             unreadable
+             {:ok, %{unreadable_success | log_address_check: :unverified}}
 
     assert_receive {:checked, %{count: 1}, %{outcome: :unverified, provider_id: "p"}}
 
@@ -94,9 +100,18 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
 
     assert_receive {:checked, %{count: 1}, %{outcome: :foreign}}
 
+    assert {:ok, %{log_address_check: :matched}} =
+             LogAddressCheck.check(matching, matching_logs, @filter, %{})
+
     assert LogAddressCheck.check({:error, :x}, foreign_logs, @filter, %{}) == {:error, :x}
-    assert LogAddressCheck.check(foreign, foreign_logs, :any, %{}) == foreign
-    assert LogAddressCheck.check(foreign, foreign_logs, :unchecked, %{}) == foreign
+    assert LogAddressCheck.check(foreign, foreign_logs, :none, %{}) == foreign
+
+    assert LogAddressCheck.check(foreign, foreign_logs, :any, %{}) ==
+             {:ok, %{foreign_success | log_address_check: :unrestricted}}
+
+    assert LogAddressCheck.check(foreign, foreign_logs, :unchecked, %{}) ==
+             {:ok, %{foreign_success | log_address_check: :unverified}}
+
     assert_receive {:checked, _, %{outcome: :unverified}}
     refute_received {:checked, _, _}
   end
@@ -108,7 +123,7 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
     {:ok, validated} = UpstreamResponse.parse_unary(body, LogAddressCheck.limit(many))
 
     assert map_size(elem(validated.log_addresses, 0)) == 1
-    assert LassoCore.LogAddress.verdict(many, validated.log_addresses) == :clean
+    assert LassoCore.LogAddress.verdict(many, validated.log_addresses) == :matched
   end
 
   test "a reply with more distinct addresses than the filter admits shows a foreign one" do
@@ -127,7 +142,7 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
     larger = LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => [address(0) | wanted]}])
 
     for {addresses, filter, verdict} <- [
-          {wanted, filter, :clean},
+          {wanted, filter, :matched},
           {wanted ++ [address(1_025)], filter, :foreign},
           {[address(0) | wanted], larger, :unverified},
           {[address(0) | wanted] ++ [address(1_025)], larger, :unverified},

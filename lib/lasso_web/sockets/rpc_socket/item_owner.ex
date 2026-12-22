@@ -164,7 +164,8 @@ defmodule LassoWeb.RPCSocket.ItemOwner do
         bytes
       end
 
-    settled = Enum.map(items, &Map.take(&1, [:outcome, :respond?, :request_id, :meta]))
+    settled =
+      Enum.map(items, &Map.take(&1, [:outcome, :meta_outcome, :respond?, :request_id, :meta]))
 
     lease =
       Enum.find_value(items, fn item -> if item.respond?, do: Capacity.lease(item.response) end)
