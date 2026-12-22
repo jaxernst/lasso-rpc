@@ -23,6 +23,7 @@ defmodule LassoCore.LogEvidence do
 
   @max_span 2
   @quick_ms 300
+  @alike_ms 50
   @speed_ttl_us 300_000_000
 
   # The upstream's own doing: an error answer, an unreadable one, a header for another block,
@@ -96,9 +97,11 @@ defmodule LassoCore.LogEvidence do
   The order a fetch reads evidence routes in. Each route comes as its instance with its last
   evidence time or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`; an entry older
   than five minutes counts as unknown. Routes other than the answering one that took at most
-  300 ms come first, then those unknown, each in the given order, so an unknown route is tried
-  only while no quick one is known; then the rest, fastest first, an unknown answering route
-  before any known slow one, and a route whose last read failed after all.
+  300 ms come first: those within twice the quickest one's time, or 50 ms, in the given order,
+  so routes about as quick share the reads, then the others, fastest first. The unknown ones
+  follow in the given order, so an unknown route is tried only while no quick one is known; then
+  the rest, fastest first, an unknown answering route before any known slow one, and a route
+  whose last read failed after all.
   """
   @spec source_order(
           [{term(), {non_neg_integer() | :failed, integer()} | nil}],
@@ -108,9 +111,14 @@ defmodule LassoCore.LogEvidence do
   def source_order(routes, answering, now_us) do
     timed = :lists.map(fn {id, last} -> {id, recent(last, now_us)} end, routes)
     quick = in_tier(timed, answering, :quick)
+    quickest = :lists.foldl(fn {_id, ms}, least -> min(ms, least) end, @quick_ms, quick)
+    alike_ms = max(2 * quickest, @alike_ms)
+    alike = :lists.filter(fn {_id, ms} -> ms <= alike_ms end, quick)
+    slower = :lists.filter(fn {_id, ms} -> ms > alike_ms end, quick)
     unknown = in_tier(timed, answering, :unknown)
     rest = :lists.sort(&faster?/2, in_tier(timed, answering, :rest))
-    :lists.map(fn {id, _ms} -> id end, quick ++ unknown ++ rest)
+    order = alike ++ :lists.sort(&faster?/2, slower) ++ unknown ++ rest
+    :lists.map(fn {id, _ms} -> id end, order)
   end
 
   @doc """

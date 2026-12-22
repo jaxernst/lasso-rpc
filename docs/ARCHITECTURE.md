@@ -732,8 +732,10 @@ takes its next three candidates instead, so a strict pin reads only its provider
 own route is added when the narrowed capture still holds its instance, one route per upstream
 instance, opening a channel no request has used yet for at most 500 ms, and the fetch orders
 them by how long each instance's last evidence took in the profile
-(`LassoCore.LogEvidence.source_order/3`). Other instances that took at most 300 ms come first,
-then those with no time younger than five minutes, each in the selection's order, so an untimed
+(`LassoCore.LogEvidence.source_order/3`). Other instances that took at most 300 ms come first:
+those within twice the quickest one's time, or 50 ms, in the selection's order, so instances
+about as quick share the reads, then the others, fastest first. Those with no time younger than
+five minutes follow in the selection's order, so an untimed
 instance is tried only while no quick one is known; then the rest, fastest first, with an
 untimed answering route before any route known to be slow. A completed header and receipts read
 records its time; a header alone, a block the node already held, evidence that does not verify,
