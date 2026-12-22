@@ -257,7 +257,7 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       cleanup_connection(endpoint)
     end
 
-    test "adds random jitter (0-1000ms)", %{chain: chain} do
+    test "the first reconnect draws no jitter", %{chain: chain} do
       endpoint = build_endpoint(chain, "jitter", reconnect_interval: 100)
 
       {:ok, sched_collector} =
@@ -289,12 +289,11 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       cleanup_connection(endpoint)
     end
 
-    test "caps delay at 30 seconds", %{chain: chain} do
-      # Start FailureInjector for this test
+    test "caps delay at 10 seconds and waits half to all of it", %{chain: chain} do
       {:ok, _} = start_supervised(TestSupport.FailureInjector)
 
-      # Use 15s interval. Delay formula: min(interval * reconnect_attempts, 30_000)
-      # At attempt 3, reconnect_attempts = 2, so delay = min(15_000 * 2, 30_000) = 30_000
+      # A 15 s interval puts the second reconnect past the 10 s cap. The LassoCore.Reconnect
+      # vectors pin both ends of the draw; here the scheduled wait must land between them.
       endpoint =
         build_endpoint(chain, "cap", reconnect_interval: 15_000, max_reconnect_attempts: 5)
 
@@ -307,34 +306,26 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       {:ok, failed_collector} =
         TelemetrySync.attach_collector(
           [:lasso, :websocket, :connection_failed],
-          match: [provider_id: endpoint.id],
-          # Need 3 failures to get to attempt 3
-          count: 3
+          match: [provider_id: endpoint.id]
         )
 
       {:ok, sched_collector} =
         TelemetrySync.attach_collector(
           [:lasso, :websocket, :reconnect_scheduled],
           match: [provider_id: endpoint.id],
-          # Need 3 schedules for attempts 1, 2, 3
-          count: 3
+          count: 2
         )
 
       {pid, endpoint} = start_connection_with_cb(endpoint)
       {:ok, _, _} = TelemetrySync.await_event(conn_collector, timeout: 2_000)
 
-      # Configure mock to fail all reconnection attempts
-      # Note: FailureInjector attempt counter starts at 0 when configured,
-      # so we want to fail all attempts (>= 0) after configuration
       TestSupport.FailureInjector.configure(endpoint.id, fn _attempt ->
         {:error, :connection_refused}
       end)
 
-      # Trigger disconnect - this will cause failed reconnection attempts
       ws_state = :sys.get_state(pid)
       TestSupport.MockWSClient.disconnect(ws_state.connection, :connection_lost)
 
-      # Attempt 1: immediate (0ms delay, reconnect_attempts = 0)
       {:ok, measurements1, metadata1} =
         TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
@@ -342,26 +333,12 @@ defmodule Lasso.Integration.WebSocketReconnectionTest do
       assert measurements1.delay_ms == 0
       {:ok, _, _} = TelemetrySync.await_event(failed_collector, timeout: 2_000)
 
-      # Attempt 2: 15s delay (reconnect_attempts = 1, so 15_000 * 1 = 15_000)
       {:ok, measurements2, metadata2} =
         TelemetrySync.await_event(sched_collector, timeout: 2_000)
 
       assert metadata2.attempt == 2
-      assert measurements2.delay_ms >= 15_000
-      # 15s + max 1s jitter
-      assert measurements2.delay_ms <= 16_000
-      # Wait for 15s delay + buffer
-      {:ok, _, _} = TelemetrySync.await_event(failed_collector, timeout: 18_000)
-
-      # Attempt 3: 30s delay (reconnect_attempts = 2, so min(15_000 * 2, 30_000) = 30_000) - TESTS THE CAP
-      {:ok, measurements3, metadata3} =
-        TelemetrySync.await_event(sched_collector, timeout: 2_000)
-
-      assert metadata3.attempt == 3
-      # At the cap
-      assert measurements3.delay_ms >= 30_000
-      # 30s cap + max 1s jitter
-      assert measurements3.delay_ms <= 31_000
+      assert measurements2.delay_ms in 5_000..10_000
+      assert measurements2.jitter_ms == 10_000 - measurements2.delay_ms
 
       cleanup_connection(endpoint)
     end
