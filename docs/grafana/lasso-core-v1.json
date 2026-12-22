@@ -836,7 +836,7 @@
     {
       "id": 13,
       "title": "Fresh evidence and eligible alternatives",
-      "description": "1 means fresh lag evidence is available; 0 means absent/expired observation. This is evidence availability, not full routing eligibility. Missing series means route/node unavailable.",
+      "description": "1 means the provider has a fresh head observation; 0 means absent/expired observation. This is evidence availability, not full routing eligibility. Missing series means route/node unavailable.",
       "type": "timeseries",
       "datasource": {
         "type": "prometheus",
