@@ -160,7 +160,9 @@ defmodule Lasso.LogsPrunedRefusalTest do
     assert length(response["lasso_meta"]["attempted_channels"]) == 3, inspect(response)
   end
 
-  test "a repeated old logs read walks the pruned upstreams again", %{chain: chain} do
+  test "repeated old logs reads learn the full nodes' cutoff and try the archive first", %{
+    chain: chain
+  } do
     refusers =
       for priority <- 1..3 do
         add_upstream(chain, "full-#{priority}", priority, @pruned)
@@ -169,12 +171,20 @@ defmodule Lasso.LogsPrunedRefusalTest do
     archive = add_upstream(chain, "archive", 4, :serve)
     await_reference_head(chain)
 
-    for _round <- 1..2 do
-      response = rpc(chain, "eth_getLogs", @old_logs)
-      assert %{"result" => []} = response, inspect(response)
-      assert drain_calls() == refusers ++ [archive]
-      assert length(response["lasso_meta"]["attempted_channels"]) == 4, inspect(response)
-    end
+    assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
+    assert drain_calls() == refusers ++ [archive]
+
+    walks =
+      Enum.reduce_while(1..8, [], fn _read, walks ->
+        assert %{"result" => []} = rpc(chain, "eth_getLogs", @old_logs)
+
+        case drain_calls() do
+          [^archive] -> {:halt, :archive_first}
+          called -> {:cont, [called | walks]}
+        end
+      end)
+
+    assert walks == :archive_first, inspect(Enum.reverse(walks))
   end
 
   defp drain_calls do
