@@ -17,6 +17,30 @@ case "${RELEASE_COOKIE:-}" in
 esac
 
 case "${1:-}" in
+  -h | --help | help)
+    # Without arguments the release script prints its usage and succeeds. Any other
+    # outcome is reported as the release script gave it, with its status.
+    status=0
+    release_usage=$("$bin_dir/lasso-runtime" 2>&1) || status=$?
+    if [ "$status" -ne 0 ]; then
+      printf '%s\n' "$release_usage" >&2
+      exit "$status"
+    fi
+
+    cat <<'EOF'
+Usage: lasso COMMAND
+
+  start          run Lasso in the foreground
+  check-config   validate the configuration without starting
+  reload         apply edited profiles to the running node (same RELEASE_COOKIE)
+  version        print the release version
+
+Docs: https://github.com/jaxernst/lasso-rpc/tree/main/docs
+
+Release commands:
+EOF
+    printf '%s\n' "$release_usage" | sed 's/lasso-runtime/lasso/g'
+    ;;
   check-config)
     shift
     if [ "$#" -ne 0 ]; then
