@@ -3,8 +3,9 @@
 # workflow and its mock check. Everything the runner prints goes to ATTEMPT_DIR/runner.log and never
 # to this script's output: Actions logs are public and the runner prints per-workload verdicts.
 # While the runner works, TCP listeners are sampled with ss; any new one beyond loopback fails the
-# attempt. SIGTERM or SIGINT is passed on to the runner, which then cleans up, and this script waits
-# for it. ATTEMPT_DIR/checks.json records what happened for store.sh; it is written before the runner
+# attempt. SIGTERM or SIGINT is passed on to the runner as SIGTERM, which makes it clean up, and this
+# script waits for it; the first signal is the one recorded. The workflow step execs this script so
+# that the signals Actions sends the step's shell on a timeout or cancellation reach it. ATTEMPT_DIR/checks.json records what happened for store.sh; it is written before the runner
 # starts and again when it ends, so an attempt killed in between still says so.
 #
 # Usage: run.sh RUNNER_DIR RUNNER_SHA ATTEMPT_DIR [live.sh arguments...]
@@ -71,7 +72,7 @@ pid=$!
 
 stopped_by=""
 stop() {
-  stopped_by=$1
+  stopped_by=${stopped_by:-$1}
   kill -TERM "$pid" 2> /dev/null || true
 }
 trap 'stop TERM' TERM

@@ -12,12 +12,17 @@
 # Usage:
 #   store.sh taken REMOTE BRANCH DAY
 #     Exits 0 when DAY is already stored, 1 when it is free, 4 when the branch cannot be read.
-#   store.sh stage ATTEMPT_DIR STAGED_DIR
-#     Copies the allow-listed files of a run.sh attempt to STAGED_DIR, redacted. Evidence is copied
-#     only after a clean runner exit: run.sh finished, the runner exited 0, no release/ was left.
+#   store.sh stage ATTEMPT_DIR STAGED_DIR RUNNER_SHA
+#     Judges a run.sh attempt and copies what would be stored to STAGED_DIR: its checks and times,
+#     and its allow-listed evidence, redacted, only when it would be accepted. A refused attempt's
+#     one-line reason goes to STAGED_DIR/staged.json.
+#   store.sh redact ATTEMPT_DIR OUT_DIR
+#     Copies the allow-listed evidence of a clean run, redacted, whatever its verdict. The mock check
+#     uses it to rescore exactly what an accepted day would store.
 #   store.sh record ATTEMPT_DIR REMOTE BRANCH RUNNER_SHA
-#     Stores an attempt, staging it first unless it is already staged. Exits 0 when it became its
-#     day, 3 when it was stored as a refused attempt, 1 when nothing could be stored.
+#     Stores an attempt, staging it first unless it is already staged. A staged directory holding
+#     any file outside the allow-list is refused. Exits 0 when it became its day, 3 when it was
+#     stored as a refused attempt, 1 when nothing could be stored.
 set -euo pipefail
 shopt -s nullglob
 
@@ -118,7 +123,9 @@ stage_run() {
   done
 }
 
-stage() {
+# The allow-listed files of an attempt, redacted, and OUT/staged.json saying whether the runner exited
+# cleanly and its evidence could be read. Evidence is copied only after a clean exit.
+redact() {
   (($# == 2)) || usage
   local attempt=$1 out=$2 is_clean=false readable=true dir f
   mkdir -p "$out"
@@ -136,6 +143,40 @@ stage() {
     done
   fi
   jq -n --argjson clean "$is_clean" --argjson readable "$readable" '{clean: $clean, readable: $readable}' > "$out/staged.json"
+}
+
+# The time in FILE, or now when it is missing.
+stamp() { cat "$1" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%SZ; }
+
+stage() {
+  (($# == 3)) || usage
+  local attempt=$1 out=$2 sha=$3 full=$work/full verdict f
+  redact "$attempt" "$full"
+  verdict=$(judge "$full" "$sha" "$(stamp "$full/started-at")" "$(stamp "$full/finished-at")" | jq -c .)
+  mkdir -p "$out"
+  for f in started-at finished-at checks.json compare-result; do
+    if [[ -f "$full/$f" ]]; then cp "$full/$f" "$out/$f"; fi
+  done
+  if jq -e '.reason == null' <<< "$verdict" > /dev/null; then cp -R "$full/evidence" "$out/evidence"; fi
+  jq --argjson v "$verdict" '. + {refused: $v.reason}' "$full/staged.json" > "$out/staged.json"
+}
+
+# Paths in a staged attempt that are not on the allow-list, one per line. Links count as outside.
+outside() {
+  local staged=$1 path files
+  files=$(IFS='|'; echo "${RUN_FILES[*]}")
+  (cd "$staged" && find . ! -type d) | sed 's#^\./##' | while IFS= read -r path; do
+    if [[ -L "$staged/$path" || ! -f "$staged/$path" ]]; then echo "$path"; continue; fi
+    case $path in
+      started-at | finished-at | checks.json | compare-result | staged.json) continue ;;
+    esac
+    if [[ $path =~ ^evidence/[A-Za-z0-9._-]+/(summary\.json|provenance\.json|($files)\.ndjson|frozen/SHA256SUMS)$ ]]; then continue; fi
+    if [[ $path =~ ^evidence/([A-Za-z0-9._-]+)/frozen/([A-Za-z0-9._-]+)$ ]] &&
+      awk -v n="${BASH_REMATCH[2]}" '$2 == n { found = 1 } END { exit !found }' "$staged/evidence/${BASH_REMATCH[1]}/frozen/SHA256SUMS" 2> /dev/null; then
+      continue
+    fi
+    echo "$path"
+  done
 }
 
 # The one-line reason an attempt is refused (null when it is accepted), the day it claims and its run.
@@ -258,14 +299,20 @@ record() {
     staged=$input
   else
     staged=$work/staged
-    stage "$input" "$staged"
+    stage "$input" "$staged" "$sha"
   fi
 
   local started finished id verdict
-  started=$(cat "$staged/started-at" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
-  finished=$(cat "$staged/finished-at" 2> /dev/null || date -u +%Y-%m-%dT%H:%M:%SZ)
+  started=$(stamp "$staged/started-at")
+  finished=$(stamp "$staged/finished-at")
   id="$(tr -d ':-' <<< "$started")-run${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-0}"
-  verdict=$(judge "$staged" "$sha" "$started" "$finished" | jq -c .)
+  if [[ -n "$(outside "$staged")" ]]; then
+    verdict='{"reason": "the staged attempt holds files outside the allow-list", "day": null, "run": ""}'
+  elif jq -e '.refused | type == "string"' "$staged/staged.json" > /dev/null 2>&1; then
+    verdict=$(jq -c '{reason: (.refused | gsub("[^ -~]"; "") | .[0:300]), day: null, run: ""}' "$staged/staged.json")
+  else
+    verdict=$(judge "$staged" "$sha" "$started" "$finished" | jq -c .)
+  fi
 
   local code=0
   store_once "$staged" "$remote" "$branch" "$sha" "$id" "$started" "$finished" "$verdict" || code=$?
@@ -284,6 +331,7 @@ record() {
 case "${1:-}" in
   taken) shift; taken "$@" ;;
   stage) shift; stage "$@" ;;
+  redact) shift; redact "$@" ;;
   record) shift; record "$@" ;;
   *) usage ;;
 esac

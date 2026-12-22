@@ -57,7 +57,7 @@ jobs:
 
       - name: Run every candidate against local mocks
         timeout-minutes: 10
-        run: ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --mock --candidates "$CANDIDATES"
+        run: exec ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --mock --candidates "$CANDIDATES"
 
       - name: Check the run without printing its results
         run: |
@@ -77,11 +77,15 @@ jobs:
 
       - name: Rescore from the allow-listed files
         run: |
-          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/staged"
-          ci/scripts/trial/daily/rescore.test.sh runner "$RUNNER_TEMP/staged" "$RUNNER_TEMP/attempt"
+          ci/scripts/trial/daily/store.sh redact "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/redacted"
+          ci/scripts/trial/daily/rescore.test.sh runner "$RUNNER_TEMP/redacted" "$RUNNER_TEMP/attempt"
 
       - name: Store the mock attempt in a local repository
         run: |
+          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/staged" "$RUNNER_SHA"
+          test ! -e "$RUNNER_TEMP/staged/evidence"
+          jq -e '.refused | startswith("summary kind is \"mock\"")' "$RUNNER_TEMP/staged/staged.json" > /dev/null
+          echo "ok: the refused mock attempt was staged without its evidence"
           git init -q --bare "$RUNNER_TEMP/data.git"
           code=0
           ci/scripts/trial/daily/store.sh record "$RUNNER_TEMP/staged" "file://$RUNNER_TEMP/data.git" data "$RUNNER_SHA" || code=$?
@@ -101,8 +105,8 @@ jobs:
       - name: Error text is replaced, and rescoring still reproduces the results
         run: |
           raw=$(echo "$RUNNER_TEMP"/faults/evidence/*/)
-          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/faults" "$RUNNER_TEMP/faults-staged"
-          staged=$(echo "$RUNNER_TEMP"/faults-staged/evidence/*/)
+          ci/scripts/trial/daily/store.sh redact "$RUNNER_TEMP/faults" "$RUNNER_TEMP/faults-redacted"
+          staged=$(echo "$RUNNER_TEMP"/faults-redacted/evidence/*/)
           jq -e -s 'any(.[]; .rpcError.message)' "$raw/calls.ndjson" > /dev/null
           jq -e '.upstreams | any(.slug == "dead4" and (.eligible | not) and (.reason | length > 0))' "$raw/provenance.json" > /dev/null
           echo "ok: the raw evidence quotes upstream error text"
@@ -110,7 +114,7 @@ jobs:
           jq -e -n --slurpfile r "$raw/provenance.json" --slurpfile s "$staged/provenance.json" \
             '($r[0].upstreams[] | select(.slug == "dead4") | .reason) != ($s[0].upstreams[] | select(.slug == "dead4") | .reason)' > /dev/null
           echo "ok: the staged evidence keeps only codes and categories"
-          ci/scripts/trial/daily/rescore.test.sh runner "$RUNNER_TEMP/faults-staged" "$RUNNER_TEMP/faults"
+          ci/scripts/trial/daily/rescore.test.sh runner "$RUNNER_TEMP/faults-redacted" "$RUNNER_TEMP/faults"
 
   readme-mock:
     name: README command from a fresh clone

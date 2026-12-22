@@ -5,13 +5,16 @@ name: Daily comparison
 #
 # Setting the repository variable DAILY_COMPARISON_ENABLED to "true" is the decision to publish
 # results. Each accepted day's summary carries per-workload verdicts, and it lands with its evidence
-# on a public branch that is never rewritten. Without the variable nothing runs, and a manual
-# dispatch fails. Only the default branch runs it.
+# on a public branch. Without the variable nothing runs, and a manual dispatch fails. Only the
+# default branch runs it. Before setting it, apply the repository ruleset in scripts/trial/README.md
+# that blocks force pushes and deletion of the data branch; this workflow only adds commits, but
+# GitHub enforces that only through the ruleset.
 #
 # The runner code comes from RUNNER_SHA, not from this ref, so changes on main cannot change what is
 # measured or how it is scored. This workflow and scripts/trial/daily come from main. Actions logs
 # and artifacts are public: the runner's output never reaches the log, and the one-day artifact
-# between the jobs holds only the files store.sh would store, already redacted.
+# between the jobs holds only the files store.sh would store, already redacted, with evidence only
+# for an attempt that would be accepted.
 
 on:
   schedule:
@@ -81,13 +84,14 @@ jobs:
       - name: Run the comparison
         if: steps.day.outputs.free == 'true'
         timeout-minutes: 25
-        run: ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --chain ethereum
+        # exec, so the signals Actions sends this step's shell on a timeout reach run.sh and the runner.
+        run: exec ci/scripts/trial/daily/run.sh runner "$RUNNER_SHA" "$RUNNER_TEMP/attempt" --chain ethereum
 
       - name: Keep only the allow-listed files, redacted
         if: ${{ !cancelled() && steps.day.outputs.free == 'true' }}
         run: |
           mkdir -p "$RUNNER_TEMP/attempt"
-          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/staged"
+          ci/scripts/trial/daily/store.sh stage "$RUNNER_TEMP/attempt" "$RUNNER_TEMP/staged" "$RUNNER_SHA"
 
       - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
         if: ${{ !cancelled() && steps.day.outputs.free == 'true' }}

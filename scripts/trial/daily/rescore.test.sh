@@ -1,14 +1,14 @@
 #!/usr/bin/env bash
-# Shows a stranger can rescore a stored day from the allow-listed files alone. Checks that a staged
-# run holds exactly those files, copies them into an empty directory, runs the pinned runner's
-# rescore.mjs there, and checks it reproduces every workload result of the stored summary, and the
-# same verdicts and counts as the runner's own unredacted summary. Prints no results.
-# Usage: rescore.test.sh RUNNER_DIR STAGED_DIR RAW_ATTEMPT_DIR
+# Shows a stranger can rescore a stored day from the allow-listed files alone. Checks that the run
+# store.sh redact copied holds exactly those files, copies them into an empty directory, runs the
+# pinned runner's rescore.mjs there, and checks it reproduces every workload result of the redacted
+# summary, and the same verdicts and counts as the runner's own unredacted summary. Prints no results.
+# Usage: rescore.test.sh RUNNER_DIR REDACTED_DIR RAW_ATTEMPT_DIR
 set -euo pipefail
 shopt -s nullglob
 
 fail() { echo "not ok: $1" >&2; exit 1; }
-(($# == 3)) || fail "usage: rescore.test.sh RUNNER_DIR STAGED_DIR RAW_ATTEMPT_DIR"
+(($# == 3)) || fail "usage: rescore.test.sh RUNNER_DIR REDACTED_DIR RAW_ATTEMPT_DIR"
 runner=$(cd "$1" && pwd)
 runs=("$2"/evidence/*/)
 ((${#runs[@]} == 1)) || fail "expected one staged run directory, found ${#runs[@]}"

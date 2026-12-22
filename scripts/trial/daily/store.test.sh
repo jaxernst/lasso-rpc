@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Checks store.sh against a local bare repository: only allow-listed files are stored, provider error
 # text never is, each acceptance rule refuses on its own, the first accepted attempt for a day wins,
-# a refused attempt keeps only run.json and checks.json, history only gains files, and a push over a
-# moved branch is retried once and never forced.
+# a refused attempt is staged and stored with only run.json and checks.json, a staged attempt holding
+# any other file is refused, history only gains files, and a push over a moved branch is retried
+# once and never forced.
 # Usage: store.test.sh
 set -euo pipefail
 here=$(cd "$(dirname "$0")" && pwd)
@@ -149,6 +150,19 @@ ok "provider error text is replaced by code and category everywhere, consistentl
 before=$(git --git-dir="$bare" rev-parse "$branch:days")
 refused 21 "$(attempt 21)" "days/$day.json was already stored" "a later attempt for a stored day is refused"
 [[ $(git --git-dir="$bare" rev-parse "$branch:days") == "$before" ]] || fail "the stored day changed"
+
+a=$(attempt 40); jq '.loopbackOnly = false | .listeners += [{class: "non-loopback", process: "node"}]' "$a/checks.json" > "$work/c" && mv "$work/c" "$a/checks.json"
+"$store" stage "$a" "$work/staged-40" "$sha"
+[[ $(cd "$work/staged-40" && find . ! -type d | sort | tr '\n' ' ') == "./checks.json ./finished-at ./staged.json ./started-at " ]] ||
+  fail "a refused attempt staged more than its checks and times: $(cd "$work/staged-40" && find . ! -type d)"
+jq -e '.refused == "a listener was not on loopback"' "$work/staged-40/staged.json" > /dev/null || fail "staged.json does not carry the refusal: $(cat "$work/staged-40/staged.json")"
+"$store" stage "$(attempt 41)" "$work/staged-41" "$sha"
+[[ -f $(rundir "$work/staged-41")summary.json ]] || fail "an attempt that would be accepted was staged without its evidence"
+ok "stage keeps evidence only for an attempt that would be accepted"
+
+echo "$secret" > "$(rundir "$work/staged-41")extra.txt"
+refused 41 "$work/staged-41" "files outside the allow-list" "a staged attempt with a file outside the allow-list is refused"
+[[ -z $(git --git-dir="$bare" grep -l "$secret" "$branch" || true) ]] || fail "the planted file reached the branch"
 
 [[ -z $(git --git-dir="$bare" log --format= --name-status --no-renames "$branch" | grep -v '^A') ]] || fail "a commit changed or removed a file"
 ok "every commit only adds files"
