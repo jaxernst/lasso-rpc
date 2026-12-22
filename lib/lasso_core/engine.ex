@@ -47,11 +47,11 @@ defmodule LassoCore.Engine do
   eligibility. The finish's send count includes a reservation if cancellation wins the race with its report.
 
   The start policy is what the request runner sends: `settle: :first_accepted`,
-  a positive `max_sends`, `hedge: :none | :budgeted` and an optional
-  `dispatched_error`. The start event is `{:start, %{}, scope, beliefs}` and every
-  dispatch is a `:request`. Any other policy or start fails its clause. The
-  `:timer` command stays in the vocabulary; the runner delivers its own deadline
-  as `:timeout`.
+  a positive `max_sends`, `hedge: :none | :budgeted` and optional
+  `dispatched_error` and `hedge_send` keys. The start event is
+  `{:start, %{}, scope, beliefs}` and every dispatch is a `:request`. Any other
+  policy or start fails its clause. The `:timer` command stays in the
+  vocabulary; the runner delivers its own deadline as `:timeout`.
 
   A `:budgeted` policy lets two attempts race. The runner arms each sent
   attempt's hedge point and delivers `:timeout` there; with one attempt pending,
@@ -60,6 +60,10 @@ defmodule LassoCore.Engine do
   another attempt is pending dispatches its `:retry` beside it, and any other
   failure waits for the pending attempt. The first accepted result or
   definitive error finishes and cancels the other attempt as `:winner`.
+
+  `hedge_send: :spare` lets the first hedge add one send to `max_sends`. A hedge
+  spends a send the serial walk would have kept for the candidate a missing
+  block steers it to; the spare send gives that candidate its turn.
   """
 
   alias LassoCore.Budget
@@ -80,6 +84,7 @@ defmodule LassoCore.Engine do
 
   @type policy :: %{
           optional(:dispatched_error) => :replay_safe | :broadcast | :captured_broadcast,
+          optional(:hedge_send) => :within_cap | :spare,
           max_sends: pos_integer(),
           hedge: :none | :budgeted,
           settle: :first_accepted
@@ -94,6 +99,7 @@ defmodule LassoCore.Engine do
     %{
       phase: :new,
       dispatched_error: Map.get(policy, :dispatched_error, :replay_safe),
+      hedge_send: hedge_send(policy),
       deadline_us: deadline_us,
       max_sends: max_sends,
       hedge: hedge,
@@ -110,6 +116,9 @@ defmodule LassoCore.Engine do
       stop_dispatch: :none
     }
   end
+
+  defp hedge_send(%{hedge_send: send}) when send in [:within_cap, :spare], do: send
+  defp hedge_send(policy) when not is_map_key(policy, :hedge_send), do: :within_cap
 
   @doc "Processes one event using the runner's clocks and returns commands in execution order."
   @spec step(map(), term(), integer(), integer()) :: {map(), list()}
@@ -413,6 +422,11 @@ defmodule LassoCore.Engine do
        do: sends < cap and now_us < deadline
 
   defp second_send?(_state, _now_us), do: false
+
+  defp dispatch(%{hedge_send: :spare, max_sends: cap} = state, :hedge) do
+    %{dispatch_limit: limit} = Budget.spare_hedge_send(%{dispatch_limit: cap})
+    dispatch(%{state | hedge_send: :within_cap, max_sends: limit}, :hedge)
+  end
 
   defp dispatch(
          %{next_id: id, pending: pending, sends: sends, binding: binding, deadline_us: deadline} =

@@ -7,8 +7,8 @@ defmodule LassoCore.Budget do
   since the request started, read by the caller; callers keep times within 2^53 of zero, a
   range every target represents exactly.
 
-  `new/4` builds the full budget. `exclude_refused_dispatch/1` also accepts a map
-  containing only the dispatch limit.
+  `new/4` builds the full budget. `exclude_refused_dispatch/1` and `spare_hedge_send/1` also
+  accept a map containing only the dispatch limit.
   """
 
   @minimum_attempt_ms 25
@@ -204,6 +204,12 @@ defmodule LassoCore.Budget do
       budget
     end
   end
+
+  @doc "Add the one send a hedged read granted a spare may spend once its first hedge is sent."
+  @spec spare_hedge_send(budget) :: budget
+        when budget: %{required(:dispatch_limit) => pos_integer(), optional(atom()) => term()}
+  def spare_hedge_send(%{dispatch_limit: limit} = budget),
+    do: %{budget | dispatch_limit: limit + 1}
 
   @doc "Exclude a definitive refusal from the send budget, retaining dispatch evidence."
   @spec exclude_refused_dispatch(budget) :: budget

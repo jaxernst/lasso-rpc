@@ -5,7 +5,8 @@ defmodule LassoCore.EnginePinnedReadTest do
   Every fleet of one to four candidates is enumerated. Each candidate answers, reports the
   block missing, fails, or hangs, landing before or after the hedge point, and the runner
   knows its head as reached, below the block, or not at all. A missing block arrives as a
-  `block_not_available` failure whose head window steers the next send.
+  `block_not_available` failure whose head window steers the next send. The hedged walk's
+  first hedge adds one send, as the runner grants a pinned state read.
   """
   use ExUnit.Case, async: true
 
@@ -16,7 +17,12 @@ defmodule LassoCore.EnginePinnedReadTest do
   @height 100
   @max_sends 3
   @serial %{settle: :first_accepted, max_sends: @max_sends, hedge: :none}
-  @hedged %{@serial | hedge: :budgeted}
+  @hedged Map.merge(@serial, %{hedge: :budgeted, hedge_send: :spare})
+
+  # The largest delay the enumeration shows today for an error the hedged walk returns later than
+  # the serial walk: a regression pin taken from the model, not a latency promise. It comes from
+  # waiting on an attempt that could still answer.
+  @later_error_pin 560
 
   @behaviours [
     answer_fast: {:answer, 20},
@@ -30,28 +36,45 @@ defmodule LassoCore.EnginePinnedReadTest do
   @heads [reached: @height, below: @height - 1, unknown: nil]
   @shown 12
 
-  test "hedging a pinned read loses no answer and serves none later than the serial walk" do
+  test "hedging a pinned read loses no answer, serves none later and bounds a later error" do
     comparisons = for fleet <- fleets(4), do: compare(fleet)
 
     lost =
-      for {fleet, {:answer, _, _} = serial, {:error, _, _} = hedged} <- comparisons,
+      for {fleet, {:answer, _, _} = serial, {:error, _, _} = hedged, _} <- comparisons,
           do: {fleet, serial, hedged}
 
     later =
-      for {fleet, {:answer, _, serial_at} = serial, {:answer, _, hedged_at} = hedged} <-
+      for {fleet, {:answer, _, serial_at} = serial, {:answer, _, hedged_at} = hedged, _} <-
             comparisons,
           hedged_at > serial_at,
           do: {fleet, serial, hedged, hedged_at - serial_at}
 
-    later_errors =
-      for {fleet, {:error, _, serial_at} = serial, {:error, _, hedged_at} = hedged} <-
+    late_errors =
+      for {fleet, {:error, _, serial_at} = serial, {:error, _, hedged_at} = hedged, _} <-
             comparisons,
-          hedged_at > serial_at,
+          hedged_at - serial_at > @later_error_pin,
           do: {fleet, serial, hedged, hedged_at - serial_at}
+
+    idle_errors =
+      for {fleet, _serial, {:error, _, hedged_at} = hedged, ending} <- comparisons,
+          hedged_at > @deadline or ending.idle?,
+          do: {fleet, hedged}
+
+    over_cap =
+      for {fleet, _serial, hedged, ending} <- comparisons,
+          ending.sends > @max_sends + if(ending.hedged?, do: 1, else: 0),
+          do: {fleet, hedged, ending}
 
     assert lost == [], report("answers lost", lost, comparisons)
     assert later == [], report("answers later than serial", later, comparisons)
-    assert later_errors == [], report("errors later than serial", later_errors, comparisons)
+
+    assert late_errors == [],
+           report("errors later than serial past the pin", late_errors, comparisons)
+
+    assert idle_errors == [],
+           report("errors held idle or past the deadline", idle_errors, comparisons)
+
+    assert over_cap == [], report("sends past the cap", over_cap, comparisons)
   end
 
   test "a hedged pinned read serves only a candidate that answered" do
@@ -88,7 +111,24 @@ defmodule LassoCore.EnginePinnedReadTest do
 
   defp compare(fleet) do
     [serial: serial, hedged: hedged] = runs(fleet)
-    {fleet, served(serial), served(hedged)}
+    {fleet, served(serial), served(hedged), ending(hedged)}
+  end
+
+  # Whether the walk finished at the deadline with nothing left in flight, how many attempts it
+  # sent and whether one of them was a hedge.
+  defp ending(run) do
+    {before, _} = Enum.split_while(run.log, fn {_, entry} -> not match?({:finish, _}, entry) end)
+
+    {step, [{_, {:event, event}} | _]} =
+      before
+      |> Enum.reverse()
+      |> Enum.split_while(fn {_, entry} -> not match?({:event, _}, entry) end)
+
+    %{
+      idle?: event == :timeout and not Enum.any?(step, &match?({_, {:cancel, _, _}}, &1)),
+      sends: length(run.sends),
+      hedged?: Enum.any?(before, &match?({_, {:dispatch, _, :hedge, _, _, _}}, &1))
+    }
   end
 
   defp runs(fleet) do

@@ -7,7 +7,7 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
   alias Lasso.Core.Request.ExecutionScope
   alias Lasso.Core.Support.CircuitBreaker
   alias Lasso.Core.Support.CircuitBreaker.ControlRing
-  alias Lasso.Providers.{Catalog, InstanceState, ProbeCoordinator}
+  alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{RequestOptions, RequestPipeline}
   alias Lasso.Test.Eventually
   alias Lasso.Testing.ChainHelper
@@ -19,11 +19,16 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     def init(opts), do: opts
 
     # The first provider holds every balance read for 3 s; the second answers at once unless its
-    # chain is marked to hang on both.
+    # chain is marked to hang on both. A chain with an observer reports every call to it.
     def call(conn, _opts) do
       {:ok, bytes, conn} = read_body(conn)
       request = Jason.decode!(bytes)
       [chain, provider] = conn.path_info
+
+      case :persistent_term.get({__MODULE__, :observer, chain}, nil) do
+        nil -> :ok
+        observer -> send(observer, {:upstream_call, provider, request["method"]})
+      end
 
       result =
         case {request["method"], provider} do
@@ -99,35 +104,21 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     refute_receive _late_completion_or_exit, 3_500
   end
 
-  test "an overtaken first attempt records a timeout that its breaker does not count", c do
-    chain = chain(c.port, "public")
+  # Background observations are off, so the provider sees an `eth_chainId` call only when a
+  # request asks for its probe.
+  test "an overtaken first attempt asks for one probe of its provider and no breaker count", c do
+    chain = chain(c.port, "public", %{monitoring: %{background_observations: false}})
     [first | _] = Enum.map(Catalog.get_profile_providers("public", chain), & &1.instance_id)
-    :ok = :meck.new(ProbeCoordinator, [:passthrough, :no_link])
-    on_exit(fn -> :meck.unload(ProbeCoordinator) end)
+    observe_upstream(chain)
     attach_attempt_terminals()
 
-    for _ <- 1..6 do
-      assert {:ok, _response, ctx} =
-               RequestPipeline.execute_via_channels(
-                 chain,
-                 "eth_getBalance",
-                 @balance,
-                 opts("public")
-               )
+    overtaken_read(chain)
+    assert_receive {:upstream_call, "first", "eth_chainId"}, 2_000
+    refute_receive {:upstream_call, _, "eth_chainId"}, 1_500
 
-      assert [
-               %{channel: %{provider_id: "first"}, outcome: :overtaken},
-               %{channel: %{provider_id: "second"}, outcome: :success, role: :hedge}
-             ] = ctx.request.attempted_channels
+    for _ <- 1..5, do: overtaken_read(chain)
 
-      request_id = ctx.request_id
-
-      assert_receive {:attempt_terminal,
-                      %{request_id: ^request_id, provider_id: "first", outcome: :timeout}},
-                     1_000
-    end
-
-    refute :meck.called(ProbeCoordinator, :probe_soon, [chain, first])
+    refute_received {:upstream_call, "second", "eth_chainId"}
     assert %{state: :closed, failure_count: 0} = applied_breaker({first, :http})
   end
 
@@ -165,6 +156,33 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     refute_receive _late_completion_or_exit, 500
   end
 
+  defp overtaken_read(chain) do
+    assert {:ok, _response, ctx} =
+             RequestPipeline.execute_via_channels(
+               chain,
+               "eth_getBalance",
+               @balance,
+               opts("public")
+             )
+
+    assert [
+             %{channel: %{provider_id: "first"}, outcome: :overtaken},
+             %{channel: %{provider_id: "second"}, outcome: :success, role: :hedge}
+           ] = ctx.request.attempted_channels
+
+    request_id = ctx.request_id
+
+    assert_receive {:attempt_terminal,
+                    %{request_id: ^request_id, provider_id: "first", outcome: :timeout}},
+                   1_000
+  end
+
+  defp observe_upstream(chain) do
+    key = {Upstream, :observer, Integer.to_string(chain)}
+    :persistent_term.put(key, self())
+    on_exit(fn -> :persistent_term.erase(key) end)
+  end
+
   defp attach_attempt_terminals do
     handler = {__MODULE__, make_ref()}
     test = self()
@@ -188,19 +206,26 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
     CircuitBreaker.get_state(id)
   end
 
-  defp chain(port, profile) do
+  defp chain(port, profile, attrs \\ %{}) do
     chain = 8_300_000 + System.unique_integer([:positive])
     url = &"http://127.0.0.1:#{port}/#{chain}/#{&1}"
 
     :ok =
-      ChainHelper.put_chain(profile, chain, %{
-        chain_id: chain,
-        name: "Hedged read lifecycle",
-        providers: [
-          %{id: "first", name: "First", priority: 1, url: url.("first")},
-          %{id: "second", name: "Second", priority: 2, url: url.("second")}
-        ]
-      })
+      ChainHelper.put_chain(
+        profile,
+        chain,
+        Map.merge(
+          %{
+            chain_id: chain,
+            name: "Hedged read lifecycle",
+            providers: [
+              %{id: "first", name: "First", priority: 1, url: url.("first")},
+              %{id: "second", name: "Second", priority: 2, url: url.("second")}
+            ]
+          },
+          attrs
+        )
+      )
 
     instances = Enum.map(Catalog.get_profile_providers(profile, chain), & &1.instance_id)
     Enum.each(instances, &CircuitBreaker.close({&1, :http}))
