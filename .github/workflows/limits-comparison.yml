@@ -1,0 +1,48 @@
+name: Limits comparison
+
+on:
+  push:
+    branches: [t3/limits-comparison]
+
+concurrency:
+  group: limits-comparison
+  cancel-in-progress: false
+
+jobs:
+  compare:
+    name: Old-block handling comparison
+    runs-on: ubuntu-26.04
+    timeout-minutes: 300
+    env:
+      LIMITS_MODE: practice
+      LIMITS_OUT: ${{ github.workspace }}/limits_out
+    steps:
+      - uses: actions/checkout@v4
+      - uses: ./.github/actions/setup
+        with:
+          cache: test
+      - name: Scorer self-test
+        run: python3 test/limits_comparison/score.py --self-test
+      - name: Formatting of the harness (report only)
+        continue-on-error: true
+        run: |
+          mix format --check-formatted test/limits_comparison/*.exs || {
+            mix format test/limits_comparison/*.exs
+            git diff
+            exit 1
+          }
+      - name: Run the arms
+        run: MIX_ENV=test mix test --only limits_comparison test/limits_comparison
+      - name: Score
+        if: always()
+        run: |
+          mkdir -p "$LIMITS_OUT"
+          python3 test/limits_comparison/score.py "$LIMITS_OUT" | tee "$LIMITS_OUT/score.txt"
+          { echo '```'; cat "$LIMITS_OUT/score.txt"; echo '```'; } >> "$GITHUB_STEP_SUMMARY"
+      - name: Upload raw results
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: limits-comparison-${{ env.LIMITS_MODE }}-${{ github.run_attempt }}
+          path: limits_out/
+          if-no-files-found: warn
