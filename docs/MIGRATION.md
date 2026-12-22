@@ -102,7 +102,10 @@ deadline, or four for `eth_call`, `eth_getBalance`, `eth_getTransactionCount`,
 `eth_getCode` and `eth_getStorageAt` at a block number once they hedge; the first attempt receives at most 60% of the original budget so that
 fallback retains time. A read still unanswered at its hedge point (four times its
 provider's recent latency over successful answers, and at least 200 ms) also starts the
-next provider beside it, and the first answer wins; `eth_getLogs` and trace reads never hedge.
+next provider beside it, and the first answer wins. `eth_getLogs`, trace and debug reads, block
+and receipt reads at a block number, reads under a head policy and system reads never hedge. A
+definitive error such as invalid params can now arrive later than before, up to the deadline,
+while a hedged read waits on the attempt it races or moves on past that error.
 Filter creation and consumption,
 subscriptions, and unknown methods receive one dispatch. A registered
 transaction send may send the same signed bytes up to three times, one provider

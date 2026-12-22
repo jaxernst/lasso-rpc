@@ -62,9 +62,14 @@ defmodule LassoCore.Engine do
   names no cursor action, such as `{:route, :instance_racing}`, waits for the
   pending attempt. The first accepted result or definitive error finishes and
   cancels the other attempt as `:winner`, except a non-revert terminal error from
-  the later of two pending attempts: it waits for the earlier one, answers at the
-  deadline if that attempt never ends, and ranks as a definitive error while the
-  walk goes on if that attempt fails.
+  an attempt dispatched beside another: it waits while the other attempt is
+  pending and answers at the deadline if that attempt never ends. If that attempt
+  fails too, the walk goes on past the held error, where the serial walk might
+  have returned it, because the Engine cannot see whether a steer would have
+  skipped that candidate. That can cost one more send and return the error as
+  late as the deadline; it never loses an answer. The held error remains the
+  request's error, and a later definitive error other than a revert does not
+  replace it.
 
   `hedge_send: :spare` lets the first hedge dispatched add one send to
   `max_sends`, whether or not that hedge is sent. A hedge spends a send the
@@ -120,7 +125,9 @@ defmodule LassoCore.Engine do
       head_policy_error: :none,
       method_rejected: :none,
       budget_retry_at_us: :none,
-      stop_dispatch: :none
+      stop_dispatch: :none,
+      lead: :none,
+      held: :none
     }
   end
 
@@ -217,15 +224,27 @@ defmodule LassoCore.Engine do
        when original != :none,
        do: finish(state, original, :winner)
 
-  # A non-revert terminal error from the later of two racing attempts waits while the earlier
-  # one could still answer, since the serial walk would reach that answer first. It is the
-  # answer at the deadline. If the earlier attempt fails too, the walk goes on as the serial
-  # walk would, with the held error ranked as definitive.
-  defp record(%{pending: [earlier]} = state, id, {:failure, _, category, :terminal, _}, _now_us)
-       when earlier < id and category != :execution_revert do
-    %{preferred_error: preferred} = state = hold_error(state, id, category)
-    {%{state | stop_dispatch: {:terminal, id}, preferred_error: held(preferred, id)}, []}
+  # Only an attempt dispatched with nothing else pending is surely one the serial walk reaches
+  # before the attempt racing it. A non-revert terminal error from any other attempt waits while
+  # the other one could still answer, since the serial walk might reach that answer first or
+  # steer past the erroring candidate. It is the answer at the deadline. If the other attempt
+  # fails too, the walk goes on past it: the Engine cannot see whether a steer would have
+  # skipped the held candidate, and walking on never loses an answer. The first held error
+  # stays the request's error.
+  defp record(
+         %{pending: [_other], lead: lead, held: held} = state,
+         id,
+         {:failure, _, category, :terminal, _},
+         _now_us
+       )
+       when id != lead and category != :execution_revert do
+    held = if held == :none, do: id, else: held
+    {%{hold_error(state, id, category) | stop_dispatch: {:terminal, id}, held: held}, []}
   end
+
+  defp record(%{held: held} = state, id, {:failure, _, category, :terminal, _}, _now_us)
+       when held != :none and category != :execution_revert,
+       do: finish(hold_error(state, id, category), {:held, held, :as_is}, :winner)
 
   # A terminal failure answers with its own error. Range advice replaces it only at the deadline.
   defp record(state, id, {:failure, _, category, :terminal, _}, _now_us),
@@ -447,12 +466,10 @@ defmodule LassoCore.Engine do
     dispatch(%{state | hedge_send: :within_cap, max_sends: limit}, :hedge)
   end
 
-  defp dispatch(
-         %{next_id: id, pending: pending, sends: sends, binding: binding, deadline_us: deadline} =
-           state,
-         role
-       ) do
-    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1}
+  defp dispatch(%{next_id: id, pending: pending, lead: lead} = state, role) do
+    %{sends: sends, binding: binding, deadline_us: deadline} = state
+    lead = if pending == [], do: id, else: lead
+    state = %{state | next_id: id + 1, pending: pending ++ [id], sends: sends + 1, lead: lead}
     state = %{state | binding: :next, role: role}
     {state, [{:dispatch, id, role, binding, :request, deadline}]}
   end
@@ -485,9 +502,6 @@ defmodule LassoCore.Engine do
     %{state | last_failure: {id, category}, preferred_error: preferred, method_rejected: rejected}
   end
 
-  defp held({rank, _, _} = preferred, _id) when rank >= 2, do: preferred
-  defp held(_preferred, id), do: {2, id, nil}
-
   # A profile rule can make a shared instance's error definitive for that profile
   # while the shared classification still allows fallback.
   defp error_priority(category)
@@ -511,6 +525,8 @@ defmodule LassoCore.Engine do
 
   defp choose_error(%{preferred_error: {@range_priority, id, _}}, _reason),
     do: {:held, id, :as_is}
+
+  defp choose_error(%{held: id}, _reason) when id != :none, do: {:held, id, :as_is}
 
   defp choose_error(%{dispatched_error: :captured_broadcast} = state, reason)
        when reason in [:no_candidate, :fallback_exhausted, :dispatch_budget_exhausted] do
