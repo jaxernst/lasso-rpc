@@ -173,6 +173,15 @@ defmodule LassoCore.LogEvidenceTest do
       assert {:unverified, :evidence_error} =
                LogEvidence.judge([first, second], failed, filter, ctx.logs)
     end
+
+    test "rows naming another transaction are neither proven nor convicted", ctx do
+      %{block: block, logs: logs, number: number, filter: filter} = ctx
+      evidence = %{{:number, number} => {:verified, block}}
+      renamed = List.update_at(logs, -1, &Map.put(&1, "transactionHash", @some_hash))
+
+      assert {:unverified, :transaction_hash_mismatch} =
+               LogEvidence.judge([{:number, number}], evidence, filter, renamed)
+    end
   end
 
   describe "to_confirm/5" do

@@ -23,7 +23,11 @@ defmodule Lasso.RPC.RequestRunner do
 
   # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
   # malformed answer has a row the proof cannot read in blocks it has already proven.
-  @held [:unconfirmed, :sources_disagree, :malformed_answer]
+  @held [:unconfirmed, :sources_disagree, :transaction_hash_mismatch, :malformed_answer]
+
+  # The held verdicts on which two upstreams disagree, so that only evidence the alternate did
+  # not supply itself can show it complete.
+  @disputed [:sources_disagree, :transaction_hash_mismatch]
 
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
@@ -406,12 +410,12 @@ defmodule Lasso.RPC.RequestRunner do
   # A logs answer is judged against its block evidence before the request accepts it. A matched
   # answer needs no missing-block recovery; a contradicted one fails over. When the request has no
   # head policy and no null recovery, an answer whose own header did not confirm the evidence's
-  # block, or with a row the proof cannot read, is held while the request's other candidates are
-  # tried. It gives way to an alternate that matches the evidence or holds every log it has, or
-  # that was not checked. When the held answer's header named another block, only evidence the
-  # alternate did not supply itself can show it complete. During a missing-block recovery, an
-  # alternate that contradicts the evidence, or is missing the same logs, gives way to the held
-  # original.
+  # block, that names other transaction hashes, or with a row the proof cannot read, is held while
+  # the request's other candidates are tried. It gives way to an alternate that matches the
+  # evidence or holds every log it has, or that was not checked. When two upstreams disagree, only
+  # evidence the alternate did not supply itself can show it complete. During a missing-block
+  # recovery, an alternate that contradicts the evidence, or is missing the same logs, gives way
+  # to the held original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report
@@ -420,7 +424,12 @@ defmodule Lasso.RPC.RequestRunner do
     {finding, plan} = LogEvidence.check(plan, walk)
     state = %{state | evidence: plan, walk: %{walk | ctx: %{walk.ctx | log_evidence: finding}}}
 
-    disputed? = match?(%{finding: %{verdict: {:unverified, :sources_disagree}}}, state.held_logs)
+    disputed? =
+      match?(
+        %{finding: %{verdict: {:unverified, reason}}} when reason in @disputed,
+        state.held_logs
+      )
+
     trusted? = finding.basis == :independent or not disputed?
 
     case {state.held_logs, state.recovery, finding.verdict} do

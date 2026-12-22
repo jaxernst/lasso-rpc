@@ -361,7 +361,10 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  defp verdict({:matched, _info}), do: :matched
+  # The receipts root does not commit to transaction hashes, so rows that name another one than
+  # the receipts are neither proven nor convicted.
+  defp verdict({:matched, %{label_mismatches: 0}}), do: :matched
+  defp verdict({:matched, _info}), do: {:unverified, :transaction_hash_mismatch}
   defp verdict({:different_block, _info}), do: {:unverified, :different_block}
   defp verdict({:unverified, reason}), do: {:unverified, reason}
   defp verdict({:contradicted, reason, _counts}), do: {:contradicted, reason}

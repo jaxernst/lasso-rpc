@@ -686,7 +686,7 @@ never contradicted. It returns `:matched`, `:contradicted` with `:missing`, `:al
 covered height (possibly an honest fork), or `:unverified` with a reason. Moving bounds, a null or
 empty list of topic alternatives and missing proofs are unverified. Transaction hashes
 are not committed by the receipts root, so a disagreeing `transactionHash` is counted and
-never convicts. A bound header is not shown to be canonical. A header's bloom can rule a
+never convicts; the answer is unverified as `transaction_hash_mismatch`. A bound header is not shown to be canonical. A header's bloom can rule a
 filter out for its block without receipts; a positive bloom proves nothing.
 `selects?/2` says whether a bound block holds a log the filter selects.
 
@@ -807,14 +807,14 @@ reordered row) releases the answer and fails over like a typed head-policy rejec
 request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
 block whose logs each one left out. When the request has no head policy and no null recovery, an
-`unconfirmed` or `sources_disagree` answer is held, unreleased, and the request's other
+`unconfirmed`, `sources_disagree` or `transaction_hash_mismatch` answer is held, unreleased, and the request's other
 candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
 blocks are proven, but a row the proof cannot read cannot be shown to match them. An answer with
 rows past the last receipt (`beyond_receipts`) is not held, since on chains whose nodes return
 logs the receipts do not commit to, an alternate without them would replace a complete answer. The first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
-and the walk goes on. A checked alternate replaces a `sources_disagree` hold only when another
+and the walk goes on. A checked alternate replaces a `sources_disagree` or `transaction_hash_mismatch` hold only when another
 upstream instance supplied its evidence, so a provider whose answer matches a block it invented
 itself never does. When the walk ends any other way, the held answer is served
 unverified, never an error, so a provider that is behind and answers `[]` is replaced when an

@@ -423,6 +423,45 @@ defmodule Lasso.Integration.LogEvidenceTest do
     end
   end
 
+  test "an answer naming another transaction gives way to one others vouch for", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", renamed(expected()), block()},
+      {"b", expected(), block()},
+      {"c", expected(), block()}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict(:matched, :same_source)
+    assert_verdict(:matched, :independent)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1,
+             {"c", "eth_getLogs"} => 1
+           }
+  end
+
+  test "receipts naming another transaction never replace an honest answer", %{chain: chain} do
+    liar = Map.update!(block(), "receipts", &renamed/1)
+    add_upstreams(chain, [{"a", expected(), block()}, {"x", renamed(expected()), liar}])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:unverified, :transaction_hash_mismatch}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"x", "eth_getLogs"} => 1,
+             {"x", "eth_getBlockByNumber"} => 1,
+             {"x", "eth_getBlockReceipts"} => 1
+           }
+  end
+
   test "a malformed row with no honest alternate is served unverified", %{chain: chain} do
     odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
     add_upstreams(chain, [{"a", odd, block()}, {"b", odd, block()}])
@@ -1515,13 +1554,6 @@ defmodule Lasso.Integration.LogEvidenceTest do
 
   defp bad(:omitted), do: Enum.drop(expected(), -1)
 
-  # The rows as JSON with `member` written once more into the last row.
-  defp with_member(rows, member) do
-    [last | rest] = rows |> Enum.map(&Jason.encode!/1) |> Enum.reverse()
-    encoded = Enum.reverse([String.trim_trailing(last, "}") <> "," <> member <> "}" | rest])
-    {:raw, "[" <> Enum.join(encoded, ",") <> "]"}
-  end
-
   defp bad(:altered),
     do: List.update_at(expected(), -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
 
@@ -1529,6 +1561,17 @@ defmodule Lasso.Integration.LogEvidenceTest do
     last = List.last(expected())
     expected() ++ [Map.put(last, "logIndex", hex(length(all_logs()) + 5))]
   end
+
+  # The rows as JSON with `member` written once more into the last row.
+  defp with_member(rows, member) do
+    [last | rest] = rows |> Enum.map(&Jason.encode!/1) |> Enum.reverse()
+    encoded = Enum.reverse([String.trim_trailing(last, "}") <> "," <> member <> "}" | rest])
+    {:raw, "[" <> Enum.join(encoded, ",") <> "]"}
+  end
+
+  # Rows or receipts under another transaction's hash, which the receipts root does not cover.
+  defp renamed(entries),
+    do: Enum.map(entries, &Map.put(&1, "transactionHash", "0x" <> String.duplicate("ab", 32)))
 
   defp add_upstreams(chain, upstreams, head \\ nil, profile \\ "public") do
     head = hex(head || number() + 0x100)
