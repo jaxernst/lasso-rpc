@@ -82,7 +82,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - A WebSocket batch whose owner exits after the batch settles but before the socket adopts its reply bytes still answers each item with the bounded `-32000` owner error, but each item's Outcome now keeps `served_provider`, `attempts` and `upstream_kind`, and the reply callback is no longer called a second time for each item.
 - `GET /api/metrics/:chain` lists every configured provider in `providers`, including one with no retained call, with its current circuit states, `head_lag` and `blocks_behind`. A removed provider is no longer listed there, though the chain totals still count its retained calls.
 - The trial kit's workload scorer treats a log line cut mid-write as incomplete evidence and marks the run inconclusive, where it used to stop with an error.
-- Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream.
+- Upstream TLS connections trust only the operating system roots that decode, so a root Mint cannot decode, such as some device-management roots, no longer fails every HTTPS and WSS upstream. Lasso decodes the store once per node and gives Mint a chain check over those roots, so a connect no longer decodes every root and HTTP pool options no longer carry the root list. A node logs a warning naming how many roots it ignored.
 
 ## [0.14.0] - 2026-12-11
 
