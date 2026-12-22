@@ -2,7 +2,6 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
   use ExUnit.Case, async: true
 
   alias Lasso.Core.Transport.{LogAddressCheck, UpstreamResponse}
-  alias Lasso.RPC.Response
 
   @wanted "0x" <> String.duplicate("aa", 20)
   @foreign "0x" <> String.duplicate("bb", 20)
@@ -29,7 +28,14 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
         {"a nested foreign address", ~s([{"address":"#{@wanted}","x":{"address":"#{@foreign}"}}]),
          :clean},
         {"a duplicate foreign address key",
-         ~s([{"address":"#{@wanted}","address":"#{@foreign}"}]), :foreign}
+         ~s([{"address":"#{@wanted}","address":"#{@foreign}"}]), :foreign},
+        {"a case variant past the filter's size",
+         ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"}]), :clean},
+        {"a foreign log two past the filter's size",
+         ~s([{"address":"#{@wanted}"},{"address":"#{String.upcase(@wanted)}"},{"address":"#{@foreign}"}]),
+         :foreign},
+        {"a foreign log after malformed addresses",
+         ~s([{"address":"0x01"},{"address":"0x02"},{"address":"#{@foreign}"}]), :foreign}
       ] do
     test "#{label} is #{verdict}" do
       for padding <- [0, 600] do
@@ -38,9 +44,12 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
             ~s("pad":"#{String.duplicate("0", padding)}", "result" : ) <>
             unquote(result) <> " }"
 
-        assert {:ok, success} = UpstreamResponse.validate_unary(body, "lasso-1", 1)
+        assert {:ok, validated} =
+                 UpstreamResponse.parse_unary(body, LogAddressCheck.limit(@filter))
+
+        assert {:ok, success} = UpstreamResponse.finalize_unary(validated, body, "lasso-1", 1)
         assert is_integer(success.result_offset) == (padding == 0)
-        assert LogAddressCheck.verdict(success, @filter) == unquote(verdict)
+        assert LassoCore.LogAddress.verdict(@filter, validated.log_addresses) == unquote(verdict)
       end
     end
   end
@@ -60,23 +69,77 @@ defmodule Lasso.Core.Transport.LogAddressCheckTest do
       )
 
     on_exit(fn -> :telemetry.detach(handler) end)
-    unreadable = success(~s({"jsonrpc":"2.0","id":1,"result":[{"data":"0x"}]}))
-    foreign = success(~s({"jsonrpc":"2.0","id":1,"result":[{"address":"#{@foreign}"}]}))
 
-    assert LogAddressCheck.check(unreadable, @filter, %{provider_id: "p"}) == unreadable
+    {unreadable, unreadable_logs} =
+      validate(~s({"jsonrpc":"2.0","id":1,"result":[{"data":"0x"}]}))
+
+    {foreign, foreign_logs} =
+      validate(~s({"jsonrpc":"2.0","id":1,"result":[{"address":"#{@foreign}"}]}))
+
+    assert LogAddressCheck.check(unreadable, unreadable_logs, @filter, %{provider_id: "p"}) ==
+             unreadable
+
     assert_receive {:checked, %{count: 1}, %{outcome: :unverified, provider_id: "p"}}
 
-    assert LogAddressCheck.check(foreign, @filter, %{provider_id: "p"}) ==
+    assert LogAddressCheck.check(foreign, foreign_logs, @filter, %{provider_id: "p"}) ==
              {:invalid, :log_address_mismatch}
 
     assert_receive {:checked, %{count: 1}, %{outcome: :foreign}}
 
-    assert LogAddressCheck.check({:error, :x}, @filter, %{}) == {:error, :x}
-    assert LogAddressCheck.check(foreign, :any, %{}) == foreign
-    assert LogAddressCheck.check(foreign, :unchecked, %{}) == foreign
+    assert LogAddressCheck.check({:error, :x}, foreign_logs, @filter, %{}) == {:error, :x}
+    assert LogAddressCheck.check(foreign, foreign_logs, :any, %{}) == foreign
+    assert LogAddressCheck.check(foreign, foreign_logs, :unchecked, %{}) == foreign
     assert_receive {:checked, _, %{outcome: :unverified}}
     refute_received {:checked, _, _}
   end
 
-  defp success(body), do: {:ok, %Response.Success{id: 1, jsonrpc: "2.0", raw_bytes: body}}
+  test "a reply keeps one reading per distinct address, checked against a large filter" do
+    wanted = for i <- 1..4_096, do: address(i)
+    many = LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => wanted}])
+    body = logs_body(List.duplicate(List.last(wanted), 2_000))
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogAddressCheck.limit(many))
+
+    assert map_size(elem(validated.log_addresses, 0)) == 1
+    assert LassoCore.LogAddress.verdict(many, validated.log_addresses) == :clean
+  end
+
+  test "a reply with more distinct addresses than the filter admits shows a foreign one" do
+    wanted = for i <- 1..3, do: address(i)
+    filter = LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => wanted}])
+    body = logs_body(wanted ++ [address(4), address(5)] ++ wanted)
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogAddressCheck.limit(filter))
+
+    assert map_size(elem(validated.log_addresses, 0)) == 4
+    assert LassoCore.LogAddress.verdict(filter, validated.log_addresses) == :foreign
+  end
+
+  test "a frame keeps enough addresses for a filter of 1,024 and no more" do
+    wanted = for i <- 1..1_024, do: address(i)
+    filter = LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => wanted}])
+    larger = LassoCore.LogAddress.filter("eth_getLogs", [%{"address" => [address(0) | wanted]}])
+
+    for {addresses, filter, verdict} <- [
+          {wanted, filter, :clean},
+          {wanted ++ [address(1_025)], filter, :foreign},
+          {[address(0) | wanted], larger, :unverified},
+          {[address(0) | wanted] ++ [address(1_025)], larger, :unverified},
+          {[address(1_025), address(0) | wanted], larger, :foreign}
+        ] do
+      body = logs_body(addresses, "lasso-1")
+      assert {:transport, validated} = UpstreamResponse.parse_ws_frame(body)
+      assert LassoCore.LogAddress.verdict(filter, validated.log_addresses) == verdict
+    end
+  end
+
+  defp address(i), do: "0x" <> String.pad_leading(Integer.to_string(i, 16), 40, "0")
+
+  defp logs_body(addresses, id \\ 1) do
+    logs = Enum.map_join(addresses, ",", &~s({"address":"#{&1}","data":"0x","topics":[]}))
+    ~s({"jsonrpc":"2.0","id":#{Jason.encode!(id)},"result":[#{logs}]})
+  end
+
+  defp validate(body) do
+    {:ok, validated} = UpstreamResponse.parse_unary(body, LogAddressCheck.limit(@filter))
+    {UpstreamResponse.finalize_unary(validated, body, 1, 1), validated}
+  end
 end

@@ -58,8 +58,7 @@ defmodule Lasso.RPC.PreparedRequest do
   # A provider following a different spelling cannot be blamed for a mismatch.
   @doc false
   def log_filter("eth_getLogs" = method, [criteria | _] = params) when is_map(criteria) do
-    if Enum.any?(Map.keys(criteria), &address_alias?/1) or
-         (Map.has_key?(criteria, :address) and Map.has_key?(criteria, "address")) do
+    if Enum.any?(Map.keys(criteria), &address_alias?/1) do
       :unchecked
     else
       LassoCore.LogAddress.filter(method, params)

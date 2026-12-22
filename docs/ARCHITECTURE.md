@@ -591,17 +591,19 @@ stands.
 
 ### Log address check
 
-An `eth_getLogs` request whose filter names one or more addresses carries that filter, as its
-params were encoded for the upstream, on every attempt. Before an HTTP or WebSocket attempt
-accepts a successful reply, `Lasso.Core.Transport.LogAddressCheck` reads the `address` of each
-log in the reply's `result` array in one streaming decode that keeps no copy of the logs, and
-the pure `LassoCore.LogAddress` compares each one with the filter as 20 bytes, so hex case
-never matters. One log from another contract makes the whole reply an invalid response with
-reason `log_address_mismatch`: its capacity lease is released, its attempt counts as a
-reliability failure, and the request fails over through its ordinary candidates and send
-budget. A request pinned without failover stays on its provider. If all replies contradict
-the filter, the client receives `-32000 Invalid upstream response`. Lasso never trims a
-foreign reply or substitutes an empty result.
+For an `eth_getLogs` request with an address filter, each attempt compares the logs
+against the addresses it sent. The envelope decoder collects distinct addresses as 20
+bytes, so different hex spellings count once. HTTP keeps at most the number of addresses
+in the filter plus one. Any additional distinct address already proves a mismatch.
+An upstream WebSocket decodes a frame before identifying the request, so it keeps at
+most 1,025 distinct addresses. Beyond that limit it reports an unfinished check unless
+a retained address already proves a mismatch.
+
+One foreign address disqualifies the whole reply. The attempt releases its capacity,
+reports `log_address_mismatch` as an invalid upstream response and counts as a reliability
+failure. Failover stays within the request's existing candidates, pins and send budget.
+If every attempt returns foreign logs, the client receives an error. Lasso never trims
+the result or substitutes an empty array.
 
 A missing, null or empty address filter is unrestricted. Clients can interpret different
 spellings of the `address` key differently. When the key is ambiguous, the address is

@@ -206,16 +206,26 @@ defmodule Lasso.RPC.Transports.HTTP do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
 
-    validation =
-      raw_bytes
-      |> UpstreamResponse.validate_unary(upstream_id, client_id)
-      |> LogAddressCheck.check(Map.get(channel, :log_filter, :any), %{
-        provider_id: channel.provider_id,
-        chain_id: Map.get(channel, :chain_id),
-        transport: :http
-      })
+    log_filter = Map.get(channel, :log_filter, :any)
 
-    validated_at_us = System.monotonic_time(:microsecond)
+    {validation, validated_at_us} =
+      case UpstreamResponse.parse_unary(raw_bytes, LogAddressCheck.limit(log_filter)) do
+        {:ok, validated} ->
+          reply = UpstreamResponse.finalize_unary(validated, raw_bytes, upstream_id, client_id)
+          validated_at_us = System.monotonic_time(:microsecond)
+
+          checked =
+            LogAddressCheck.check(reply, validated, log_filter, %{
+              provider_id: channel.provider_id,
+              chain_id: Map.get(channel, :chain_id),
+              transport: :http
+            })
+
+          {checked, validated_at_us}
+
+        rejected ->
+          {UpstreamResponse.rejection(rejected), System.monotonic_time(:microsecond)}
+      end
 
     settle_raw_response(%{
       validation: validation,

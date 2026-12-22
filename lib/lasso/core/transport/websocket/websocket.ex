@@ -476,7 +476,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
         {:ok, validated} ->
           validated
           |> UpstreamResponse.finalize_unary(raw_bytes, transport_id, client_id)
-          |> LogAddressCheck.check(log_filter, %{
+          |> LogAddressCheck.check(validated, log_filter, %{
             provider_id: provider_id,
             chain_id: Map.get(classification_context, :chain_id),
             transport: :ws

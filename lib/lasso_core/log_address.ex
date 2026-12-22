@@ -2,19 +2,23 @@ defmodule LassoCore.LogAddress do
   @moduledoc """
   Whether an `eth_getLogs` answer contradicts the address filter its request sent.
 
-  The filter comes from the params the attempt sent. Addresses compare as their 20 bytes, so
-  hex case never matters. A filter with no address, a null address or an empty list admits
-  every contract, and an address the request itself spelled unreadably leaves the answer
-  unchecked. One log outside the filter makes the whole answer foreign; a log whose address
-  cannot be read leaves an otherwise clean answer unverified.
+  The filter comes from the sent params under an `"address"` or `:address` key, which encode
+  alike. Addresses compare as 20 bytes, so hex case never matters. No address, a null address
+  or an empty list admits every contract; an unreadable address, or both keys with different
+  values, leaves the answer unchecked. The answer arrives as its logs' distinct `address`
+  readings and whether every log was readable, or `:unreadable` when the result is no array.
+  One address outside the filter makes it foreign; anything unreadable leaves an otherwise
+  clean answer unverified.
   """
 
-  @type filter :: :any | :unchecked | {:only, [<<_::160>>]}
-  @type log :: :inside | :foreign | :unreadable
+  @type filter :: :any | :unchecked | {:only, %{optional(<<_::160>>) => true}}
+  @type logs :: {%{optional(<<_::160>>) => <<_::160>>}, boolean()} | :unreadable
   @type verdict :: :clean | :foreign | :unverified
 
   @doc "The address filter that `params` send for `method`: `:any` for every other method."
   @spec filter(term(), term()) :: filter()
+  def filter("eth_getLogs", [%{"address" => a, address: b} | _]) when a != b, do: :unchecked
+
   def filter("eth_getLogs", [criteria | _rest]) when is_map(criteria),
     do: addresses(Map.get(criteria, "address", Map.get(criteria, :address)))
 
@@ -25,43 +29,34 @@ defmodule LassoCore.LogAddress do
   defp addresses(address) when is_binary(address), do: addresses([address])
 
   defp addresses(list) when is_list(list) do
-    decoded = :lists.map(&bytes/1, list)
-
-    case :lists.member(:error, decoded) do
-      true -> :unchecked
-      false -> {:only, decoded}
-    end
+    allowed = :lists.foldl(fn address, acc -> Map.put(acc, bytes(address), true) end, %{}, list)
+    if Map.has_key?(allowed, :error), do: :unchecked, else: {:only, allowed}
   end
 
   defp addresses(_other), do: :unchecked
 
-  @doc "Where one log's `address` value stands against the filter."
-  @spec log(filter(), term()) :: log()
-  def log({:only, allowed}, address) do
-    case bytes(address) do
-      :error -> :unreadable
-      decoded -> if(:lists.member(decoded, allowed), do: :inside, else: :foreign)
+  @doc "The verdict on an answer's logs under the filter its request sent."
+  @spec verdict(filter(), logs()) :: verdict()
+  def verdict(:any, _logs), do: :clean
+  def verdict(:unchecked, _logs), do: :unverified
+  def verdict({:only, _allowed}, :unreadable), do: :unverified
+
+  def verdict({:only, allowed}, {addresses, readable}) do
+    cond do
+      :lists.any(&(not Map.has_key?(allowed, &1)), Map.values(addresses)) -> :foreign
+      readable -> :clean
+      true -> :unverified
     end
   end
 
-  def log(_filter, _address), do: :inside
-
-  @doc """
-  Folds one log into the answer's verdict so far. A foreign log decides the answer; an
-  unreadable one leaves it unverified unless a foreign log appears.
-  """
-  @spec fold(verdict(), log()) :: verdict()
-  def fold(:foreign, _log), do: :foreign
-  def fold(_verdict, :foreign), do: :foreign
-  def fold(_verdict, :unreadable), do: :unverified
-  def fold(verdict, :inside), do: verdict
-
-  defp bytes(<<prefix::binary-size(2), hex::binary-size(40)>>) when prefix in ["0x", "0X"] do
+  @doc false
+  @spec bytes(term()) :: <<_::160>> | :error
+  def bytes(<<prefix::binary-size(2), hex::binary-size(40)>>) when prefix in ["0x", "0X"] do
     case Base.decode16(hex, case: :mixed) do
       {:ok, decoded} -> decoded
       :error -> :error
     end
   end
 
-  defp bytes(_address), do: :error
+  def bytes(_address), do: :error
 end

@@ -12,6 +12,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   @mode_scan_bytes 512
   @discarded_error_data :lasso_discarded_error_data
 
+  # A frame's parse cannot know which request it answers, so it keeps a fixed number of
+  # distinct log addresses: enough for any honest answer to a filter of that many.
+  @ws_log_limit 1_024
+
   defmodule Validated do
     @moduledoc false
 
@@ -24,7 +28,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
       :error_data,
       :id_span,
       :result_offset,
-      result_shape: :other
+      result_shape: :other,
+      log_addresses: :unreadable
     ]
 
     @type t :: %__MODULE__{
@@ -35,7 +40,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
             error_data: term(),
             id_span: {non_neg_integer(), non_neg_integer()} | nil,
             result_shape: :null | :empty_array | :other,
-            result_offset: non_neg_integer() | nil
+            result_offset: non_neg_integer() | nil,
+            log_addresses: LassoCore.LogAddress.logs()
           }
   end
 
@@ -52,26 +58,39 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
           | {:invalid, invalid_reason(), integer() | binary() | nil}
           | {:legacy, :notification | :connection_error}
 
-  @spec parse_unary(binary()) :: parsed()
-  def parse_unary(raw_bytes) when is_binary(raw_bytes) do
+  @doc """
+  Validates the envelope of one response in a single streaming decode.
+
+  The same pass keeps the distinct `address` readings of the objects in a top-level `result`
+  array as `log_addresses`, the input of `LassoCore.LogAddress.verdict/2`. It keeps
+  `log_limit` of them and one more, which marks the logs unreadable: an answer with more
+  distinct addresses than a filter of `log_limit` admits must show a foreign one among them.
+  Case variants count once. A log without readable
+  addresses, or an element that is not an object, also marks the logs unreadable. The default
+  limit of 0 leaves the logs unread.
+  """
+  @spec parse_unary(binary(), non_neg_integer()) :: parsed()
+  def parse_unary(raw_bytes, log_limit \\ 0)
+
+  def parse_unary(raw_bytes, log_limit) when is_binary(raw_bytes) do
     case response_mode(raw_bytes) do
       {:found, mode, id_span, result_offset} ->
         raw_bytes
-        |> decode_response(mode)
+        |> decode_response(mode, log_limit)
         |> attach_known_id_span(id_span, result_offset)
 
       :unknown ->
         raw_bytes
-        |> decode_response(:discard)
+        |> decode_response(:discard, log_limit)
         |> retain_error_data(raw_bytes)
         |> attach_id_span(raw_bytes)
     end
   end
 
-  def parse_unary(_raw_bytes), do: {:invalid, :invalid_json, nil}
+  def parse_unary(_raw_bytes, _log_limit), do: {:invalid, :invalid_json, nil}
 
-  defp decode_response(raw_bytes, mode) do
-    case decode(raw_bytes, mode) do
+  defp decode_response(raw_bytes, mode, log_limit) do
+    case decode(raw_bytes, mode, log_limit) do
       {{:container, :object}, {:root, fields}, rest} ->
         if only_json_whitespace?(rest) do
           classify_fields(fields)
@@ -96,7 +115,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
          {:ok, %Validated{kind: :error, error_data: @discarded_error_data}},
          raw_bytes
        ),
-       do: decode_response(raw_bytes, :retain_error)
+       do: decode_response(raw_bytes, :retain_error, 0)
 
   defp retain_error_data(parsed, _raw_bytes), do: parsed
 
@@ -120,7 +139,7 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
           | :legacy
           | {:unattributable, invalid_reason() | :ambiguous_id_location}
   def parse_ws_frame(raw_bytes) when is_binary(raw_bytes) do
-    case parse_unary(raw_bytes) do
+    case parse_unary(raw_bytes, @ws_log_limit) do
       {:ok, %Validated{id: transport_id} = validated} ->
         if transport_id?(transport_id) do
           case locate_id(validated, raw_bytes) do
@@ -186,10 +205,14 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   def validate_unary(raw_bytes, upstream_id, client_id) when is_binary(raw_bytes) do
     case parse_unary(raw_bytes) do
       {:ok, validated} -> finalize_unary(validated, raw_bytes, upstream_id, client_id)
-      {:invalid, reason, _candidate_id} -> {:invalid, reason}
-      {:legacy, _kind} -> {:invalid, :unexpected_notification}
+      rejected -> rejection(rejected)
     end
   end
+
+  @doc "The invalid validation for a parse that yielded no response."
+  @spec rejection(parsed()) :: {:invalid, invalid_reason()}
+  def rejection({:invalid, reason, _candidate_id}), do: {:invalid, reason}
+  def rejection({:legacy, _kind}), do: {:invalid, :unexpected_notification}
 
   @doc "Extracts a bare gateway error, excluding JSON-RPC envelopes and contradictory results."
   @spec gateway_error(binary() | nil) :: {:ok, integer(), binary(), term()} | :error
@@ -264,22 +287,24 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   defp float_decoder(:discard), do: fn _token -> :float end
   defp float_decoder(:retain_error), do: &:erlang.binary_to_float/1
 
-  defp decode(raw_bytes, mode) do
-    :json.decode(raw_bytes, {:root, nil}, decoders(mode))
+  defp decode(raw_bytes, mode, log_limit) do
+    :json.decode(raw_bytes, {:root, log_limit}, decoders(mode))
   rescue
     _error -> :invalid_json
   catch
     _kind, _reason -> :invalid_json
   end
 
-  defp initial_fields do
+  defp initial_fields(log_limit) do
     %{
+      log_limit: log_limit,
       jsonrpc: :missing,
       jsonrpc_count: 0,
       id: :missing,
       id_count: 0,
       result_count: 0,
       result_shape: :other,
+      log_addresses: :unreadable,
       error: :missing,
       error_count: 0,
       method_count: 0
@@ -290,7 +315,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     %{code: :missing, code_count: 0, message: :missing, message_count: 0, data_seen?: false}
   end
 
-  defp object_start({:root, _fields}, _mode), do: {:object, 0, initial_fields()}
+  defp object_start({:root, log_limit}, _mode), do: {:object, 0, initial_fields(log_limit)}
+
+  defp object_start({:results, _shape, addresses, readable, room}, :discard),
+    do: {:log, addresses, readable, room, false}
 
   defp object_start(old_accumulator, :discard) do
     depth = accumulator_depth(old_accumulator) + 1
@@ -320,6 +348,19 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {:retained_object, depth, [{key, value} | pairs], fields}
   end
 
+  defp object_push("address", value, {:log, addresses, readable, room, _seen}) when room >= 0 do
+    case LassoCore.LogAddress.bytes(value) do
+      :error ->
+        {:log, addresses, false, room, true}
+
+      address when is_map_key(addresses, address) ->
+        {:log, addresses, readable, room, true}
+
+      address ->
+        {:log, Map.put(addresses, address, address), readable and room > 0, room - 1, true}
+    end
+  end
+
   defp object_push(_key, _value, accumulator), do: accumulator
 
   defp object_finish({:object, 0, fields}, {:root, _old_fields}) do
@@ -334,6 +375,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {{:container, :object}, old_accumulator}
   end
 
+  defp object_finish({:log, addresses, readable, room, seen}, old_accumulator) do
+    {{:log, addresses, readable and seen, room}, old_accumulator}
+  end
+
   defp object_finish({:retained_object, 1, pairs, fields}, old_accumulator) do
     value = pairs |> Enum.reverse() |> Map.new()
     {{:container, :object, %{fields: fields, value: value}}, old_accumulator}
@@ -344,6 +389,9 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   end
 
   defp array_start({:root, _fields}, _mode), do: {:array, 0, nil}
+
+  defp array_start({:object, 0, %{log_limit: limit}}, :discard) when limit > 0,
+    do: {:results, :empty, %{}, true, limit}
 
   defp array_start(old_accumulator, :discard),
     do: {:array, accumulator_depth(old_accumulator) + 1, :empty}
@@ -356,6 +404,12 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
 
   defp array_push(_value, {:array, depth, :empty}), do: {:array, depth, :nonempty}
 
+  defp array_push({:log, addresses, readable, room}, {:results, _shape, _, _, _room}),
+    do: {:results, :nonempty, addresses, readable, room}
+
+  defp array_push(_value, {:results, _shape, addresses, _readable, room}),
+    do: {:results, :nonempty, addresses, false, room}
+
   defp array_push(_value, accumulator), do: accumulator
 
   defp array_finish({:array, 0, _fields}, {:root, _old_fields}) do
@@ -366,6 +420,10 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
     {{:container, :array, shape}, old_accumulator}
   end
 
+  defp array_finish({:results, shape, addresses, readable, _room}, old_accumulator) do
+    {{:container, :array, shape, {addresses, readable}}, old_accumulator}
+  end
+
   defp array_finish({:retained_array, _depth, values}, old_accumulator) do
     {Enum.reverse(values), old_accumulator}
   end
@@ -374,6 +432,8 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   defp accumulator_depth({:array, depth, _fields}), do: depth
   defp accumulator_depth({:retained_object, depth, _pairs, _fields}), do: depth
   defp accumulator_depth({:retained_array, depth, _values}), do: depth
+  defp accumulator_depth({:results, _shape, _addresses, _readable, _room}), do: 1
+  defp accumulator_depth({:log, _addresses, _readable, _room, _seen}), do: 2
 
   defp capture_response_field(fields, "jsonrpc", value) do
     %{fields | jsonrpc: value, jsonrpc_count: fields.jsonrpc_count + 1}
@@ -384,7 +444,12 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
   end
 
   defp capture_response_field(fields, "result", value) do
-    %{fields | result_count: fields.result_count + 1, result_shape: result_shape(value)}
+    %{
+      fields
+      | result_count: fields.result_count + 1,
+        result_shape: result_shape(value),
+        log_addresses: log_addresses(value)
+    }
   end
 
   defp capture_response_field(fields, "error", value) do
@@ -399,7 +464,11 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
 
   defp result_shape(nil), do: :null
   defp result_shape({:container, :array, :empty}), do: :empty_array
+  defp result_shape({:container, :array, :empty, _logs}), do: :empty_array
   defp result_shape(_value), do: :other
+
+  defp log_addresses({:container, :array, _shape, logs}), do: logs
+  defp log_addresses(_value), do: :unreadable
 
   defp capture_error_field(fields, "code", value) do
     %{fields | code: normalize_error_code(value), code_count: fields.code_count + 1}
@@ -447,7 +516,13 @@ defmodule Lasso.Core.Transport.UpstreamResponse do
         {:invalid, :unexpected_notification, candidate_id}
 
       fields.result_count == 1 and fields.error_count == 0 ->
-        {:ok, %Validated{kind: :result, id: fields.id, result_shape: fields.result_shape}}
+        {:ok,
+         %Validated{
+           kind: :result,
+           id: fields.id,
+           result_shape: fields.result_shape,
+           log_addresses: fields.log_addresses
+         }}
 
       fields.result_count == 0 and fields.error_count == 1 ->
         validate_error(fields.error, fields.id)
