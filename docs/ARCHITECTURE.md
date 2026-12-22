@@ -690,6 +690,18 @@ never convicts. A bound header is not shown to be canonical. A header's bloom ca
 filter out for its block without receipts; a positive bloom proves nothing.
 `selects?/2` says whether a bound block holds a log the filter selects.
 
+The proof judges the answer as clients read it. The decoded answer keeps the last value of a
+repeated key, as JavaScript, Go and Python decoders do. A reply whose envelope has another
+spelling of `jsonrpc`, `id`, `result`, `error` or `method`, which Go's case-insensitive decoder
+would read as that member, is an invalid upstream response, like a repeated member. A row with
+a key that a case-insensitive reader could take for a field the proof reads (`address`,
+`topics`, `data`, `blockNumber`, `blockHash`, `transactionIndex`, `logIndex`, `removed`,
+`transactionHash`), or with such a field it cannot read, such as bad hex, a null `blockHash`,
+a JSON number or a nested topic, leaves the answer unverified as `malformed_answer`. Extra
+keys, upper-case hex digits and leading zeros in quantities read alike everywhere and are
+judged as written. A row marked `removed: true` is altered, since an `eth_getLogs` answer never
+holds a log reorganized away.
+
 ### Log evidence check
 
 `Lasso.RPC.LogEvidence` checks a client's `eth_getLogs` answer against block evidence before
@@ -796,7 +808,10 @@ request's pins, deadline and send budget, and exhaustion answers
 `-32000 Upstream logs contradict block evidence`, also when every upstream's own header names a
 block whose logs each one left out. When the request has no head policy and no null recovery, an
 `unconfirmed` or `sources_disagree` answer is held, unreleased, and the request's other
-candidates are tried within its pins, deadline and send budget. The first alternate that
+candidates are tried within its pins, deadline and send budget. So is a `malformed_answer`: its
+blocks are proven, but a row the proof cannot read cannot be shown to match them. An answer with
+rows past the last receipt (`beyond_receipts`) is not held, since on chains whose nodes return
+logs the receipts do not commit to, an alternate without them would replace a complete answer. The first alternate that
 matches the evidence is served, as is one that holds every log the evidence has
 (`beyond_receipts`, `bloom_only`) or that no check judged (`disabled`); any other is released
 and the walk goes on. A checked alternate replaces a `sources_disagree` hold only when another

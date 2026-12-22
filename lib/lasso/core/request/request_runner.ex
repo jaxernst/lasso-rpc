@@ -21,8 +21,9 @@ defmodule Lasso.RPC.RequestRunner do
   alias Lasso.RPC.Response.Capacity
   alias LassoCore.{Budget, Classify, Ending, Engine, Request}
 
-  # Log evidence verdicts that hold an answer while the request's other candidates are tried.
-  @held [:unconfirmed, :sources_disagree]
+  # Log evidence verdicts that hold an answer while the request's other candidates are tried. A
+  # malformed answer has a row the proof cannot read in blocks it has already proven.
+  @held [:unconfirmed, :sources_disagree, :malformed_answer]
 
   # Verdicts on an answer that holds every log the evidence has, so a held answer gives way to it.
   @complete [:matched, {:unverified, :beyond_receipts}, {:unverified, :bloom_only}]
@@ -403,13 +404,14 @@ defmodule Lasso.RPC.RequestRunner do
   end
 
   # A logs answer is judged against its block evidence before the request accepts it. A matched
-  # answer needs no missing-block recovery; a contradicted one fails over. When the request has
-  # no head policy and no null recovery, an answer whose own header did not confirm the
-  # evidence's block is held while the request's other candidates are tried. It gives way to an
-  # alternate that matches the evidence or holds every log it has, or that was not checked. When
-  # the held answer's header named another block, only evidence the alternate did not supply
-  # itself can show it complete. During a missing-block recovery, an alternate that contradicts
-  # the evidence, or is missing the same logs, gives way to the held original.
+  # answer needs no missing-block recovery; a contradicted one fails over. When the request has no
+  # head policy and no null recovery, an answer whose own header did not confirm the evidence's
+  # block, or with a row the proof cannot read, is held while the request's other candidates are
+  # tried. It gives way to an alternate that matches the evidence or holds every log it has, or
+  # that was not checked. When the held answer's header named another block, only evidence the
+  # alternate did not supply itself can show it complete. During a missing-block recovery, an
+  # alternate that contradicts the evidence, or is missing the same logs, gives way to the held
+  # original.
   defp verify_logs(
          %{evidence: plan, walk: %{ctx: %{method: "eth_getLogs"}} = walk} = state,
          report

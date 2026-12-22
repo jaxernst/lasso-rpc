@@ -109,6 +109,11 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp hash({:no_receipts, block}), do: hash(block)
     defp hash(%{"header" => %{"hash" => hash}}), do: hash
 
+    defp reply(conn, request, {:raw, result}) do
+      id = Jason.encode!(request["id"])
+      send_resp(conn, 200, ~s({"jsonrpc":"2.0","id":#{id},"result":#{result}}))
+    end
+
     defp reply(conn, request, result),
       do:
         send_resp(conn, 200, Jason.encode!(%{jsonrpc: "2.0", id: request["id"], result: result}))
@@ -374,6 +379,77 @@ defmodule Lasso.Integration.LogEvidenceTest do
              {"b", "eth_getBlockByNumber"} => 1,
              {"b", "eth_getBlockReceipts"} => 1,
              {"a", "eth_getBlockByNumber"} => 1
+           }
+  end
+
+  test "a repeated key is judged on the value clients read", %{chain: chain} do
+    add_upstreams(chain, [
+      {"a", with_member(expected(), ~s("data":"0x#{String.duplicate("ff", 32)}")), block()},
+      {"b", expected(), block()}
+    ])
+
+    assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+    assert result == expected()
+    assert_verdict({:contradicted, :altered}, :independent)
+    assert_verdict(:matched, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  for {label, logs} <- [
+        {"a re-cased key", quote(do: with_member(expected(), ~s("Data":"0x")))},
+        {"a malformed row",
+         quote(do: List.update_at(expected(), -1, &Map.put(&1, "data", "0xz")))}
+      ] do
+    test "#{label} is held and an honest answer is served verified", %{chain: chain} do
+      add_upstreams(chain, [{"a", unquote(logs), block()}, {"b", expected(), block()}])
+
+      assert %{"result" => result} = get_logs(chain, %{"address" => @wanted})
+      assert result == expected()
+      assert_verdict({:unverified, :malformed_answer}, :independent)
+      assert_verdict(:matched, :same_source)
+
+      assert calls() == %{
+               {"a", "eth_getLogs"} => 1,
+               {"b", "eth_getLogs"} => 1,
+               {"b", "eth_getBlockByNumber"} => 1,
+               {"b", "eth_getBlockReceipts"} => 1
+             }
+    end
+  end
+
+  test "a malformed row with no honest alternate is served unverified", %{chain: chain} do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
+    add_upstreams(chain, [{"a", odd, block()}, {"b", odd, block()}])
+
+    assert %{"result" => ^odd} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict({:unverified, :malformed_answer}, :independent)
+    assert_verdict({:unverified, :malformed_answer}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a lone provider's malformed row is served unverified", %{chain: chain} do
+    odd = List.update_at(expected(), -1, &Map.put(&1, "data", "0xz"))
+    add_upstreams(chain, [{"a", odd, block()}])
+
+    assert %{"result" => ^odd} = get_logs(chain, %{"address" => @wanted})
+    assert_verdict({:unverified, :malformed_answer}, :same_source)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"a", "eth_getBlockByNumber"} => 1,
+             {"a", "eth_getBlockReceipts"} => 1
            }
   end
 
@@ -1438,6 +1514,13 @@ defmodule Lasso.Integration.LogEvidenceTest do
   defp expected, do: Enum.filter(all_logs(), &(String.downcase(&1["address"]) == @wanted))
 
   defp bad(:omitted), do: Enum.drop(expected(), -1)
+
+  # The rows as JSON with `member` written once more into the last row.
+  defp with_member(rows, member) do
+    [last | rest] = rows |> Enum.map(&Jason.encode!/1) |> Enum.reverse()
+    encoded = Enum.reverse([String.trim_trailing(last, "}") <> "," <> member <> "}" | rest])
+    {:raw, "[" <> Enum.join(encoded, ",") <> "]"}
+  end
 
   defp bad(:altered),
     do: List.update_at(expected(), -1, &Map.put(&1, "data", "0x" <> String.duplicate("ff", 32)))
