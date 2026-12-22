@@ -103,13 +103,13 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
     end
   end
 
-  test "an HTTP upstream silent through its attempt's window ends at the cutoff on a spare route and a lone one" do
+  test "an HTTP upstream silent through its attempt's window is overtaken by a spare route's hedge and ends at the cutoff alone" do
     for adapter <- [HttpClient.Finch, PlainClient], routes <- [:spare, :lone] do
       journey({:http, adapter}, routes)
     end
   end
 
-  test "a WebSocket upstream silent through its attempt's window ends at the cutoff on a spare route and a lone one" do
+  test "a WebSocket upstream silent through its attempt's window is overtaken by a spare route's hedge and ends at the cutoff alone" do
     for write <- [:acknowledged, :unacknowledged], routes <- [:spare, :lone] do
       journey({:ws, write}, routes)
     end
@@ -360,9 +360,11 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
     assert_sends(path, routes, fleets, cursors, label)
   end
 
+  # The spare answers the hedge sent at the silent attempt's hedge point, so the request records
+  # two sends and no failover.
   defp assert_answer(:spare, body, request, label) do
     assert body["result"] == "0x1", inspect({label, body})
-    assert {request.failovers, request.dispatch_count} == {1, 2}, inspect(label)
+    assert {request.failovers, request.dispatch_count} == {0, 2}, inspect(label)
   end
 
   defp assert_answer(:lone, body, request, label) do
@@ -419,9 +421,9 @@ defmodule Lasso.Test.Harness.SilentUpstreamTest do
     ws_call(tenant)
   end
 
-  # The silent upstream's connection is held from before the send until its attempt has ended
-  # at the cutoff, so the send is never acknowledged within the window and the owner has
-  # stopped the attempt's worker before the connection answers it.
+  # The silent upstream's connection is held from before the send until its attempt has ended,
+  # at the cutoff or when a hedge overtakes it, so the send is never acknowledged within the
+  # window and the owner has stopped the attempt's worker before the connection answers it.
   defp call({:ws, :unacknowledged}, tenant, [silent | _] = fleets) do
     [connection | _] = Enum.map(fleets, &connected!(tenant, &1))
     silent_instance = instance(tenant, silent)

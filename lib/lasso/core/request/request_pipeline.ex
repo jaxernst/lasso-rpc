@@ -619,6 +619,11 @@ defmodule Lasso.RPC.RequestPipeline do
 
   def effect(:release_receipt, walk), do: walk
 
+  def effect(:request_probe, %{channel: channel} = walk) do
+    :ok = request_probe(:probe, channel)
+    walk
+  end
+
   def effect(:log_identity_rejection, %{channel: channel, ctx: ctx} = walk) do
     Logger.warning("HTTP provider chain identity rejected, skipping",
       instance_id: channel.instance_id,

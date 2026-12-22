@@ -24,6 +24,7 @@ defmodule LassoCore.EnginePinnedReadTest do
     missing_fast: {:missing, 20},
     missing_slow: {:missing, 400},
     fail_fast: {:fail, 20},
+    fail_slow: {:fail, 400},
     hang: :hang
   ]
   @heads [reached: @height, below: @height - 1, unknown: nil]
