@@ -407,7 +407,7 @@ async function main() {
   const loadAtStart = os.loadavg().map((x) => Math.round(x * 10) / 10);
   const runnerFiles = ["live.mjs", "live/apps.mjs", "live/proxy.mjs", "live/score.mjs", "live/pins.json", "live/chains.mjs", "live/eligibility.mjs", "live/field.mjs", "live/reference.mjs", "live/verify.mjs", "live/keccak.mjs", "live/guard.mjs"];
   const runnerShas = Object.fromEntries(runnerFiles.map((f) => [f, fileSha(path.join(KIT, f))]));
-  const git = (...args) => { try { return execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8" }).trim(); } catch { return null; } };
+  const git = (...args) => { try { return execFileSync("git", ["-C", REPO, ...args], { encoding: "utf8", stdio: ["ignore", "pipe", "ignore"] }).trim(); } catch { return null; } };
   const gitSha = git("rev-parse", "HEAD");
   const trialStatus = git("status", "--porcelain", "--", "scripts/trial");
   const gitDirty = trialStatus === null ? null : trialStatus !== "";
@@ -658,7 +658,9 @@ async function main() {
       if (plan) {
         const pause = () => sleep(caps.referenceGapMs);
         const reference = referenceBuilder({ rpc: (u, m, p) => rpc(proxied.reference[u], m, p, 15_000), upstreams: referenceUpstreams, seed: round, pause });
-        for (const [key, r] of unique) out[key] = await reference(r.method, r.params);
+        for (const [key, r] of unique) {
+          try { out[key] = await reference(r.method, r.params); } catch (e) { out[key] = { agreed: false, reason: `no reference: ${sanitize(e.message).slice(0, 160)}` }; }
+        }
         return out;
       }
       for (const [key, r] of unique) {
