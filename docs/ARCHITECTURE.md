@@ -820,12 +820,12 @@ the block even after crediting the blocks the chain could have produced since,
 at twice the rate of the snapshot's measured cadence, or at twice the
 configured rate until it has measured one. The measured rate keeps a chain
 faster than its `block_time_ms` from deferring fresh routes behind unobserved
-ones, and its medians keep one upstream's burst from raising it. The response
-bound for answers above the reference still credits at the configured rate; it
-follows a measured cadence only through a response band that independent
-upstreams agree on. A route whose round lag exceeds the band and whose observation stays
-more than the band below the height that round said it should have reached gets
-no credit.
+ones, its medians keep one upstream's burst from raising it, and a configured
+rate bounds it from below. The response bound for answers above the reference
+still credits at the configured rate; it follows a measured cadence only
+through a response band that independent upstreams agree on. A route whose round lag exceeds the band and whose
+observation stays more than the band below the height that round said it should
+have reached gets no credit.
 A route fresh at the qualified reference height on a different hash is
 deferred too. A height-only report at the stored height renews the height
 and keeps the stored block hash, which still expires on the clock of the

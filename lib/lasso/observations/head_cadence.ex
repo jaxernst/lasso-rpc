@@ -4,16 +4,16 @@ defmodule Lasso.Observations.HeadCadence do
 
   A sample is one route's head advancing across a window: the elapsed time
   between two observations of the same upstream transport and the blocks it
-  gained. Elapsed time over blocks gained across the retained samples is the
-  measured block time. The per-sample rates, weighted by blocks, give its
-  descriptive percentile spread.
+  gained.
 
   Credit runs at twice the chain's rate, as it does for the seed. That rate is
   the upper median, across upstreams, of each upstream's upper-median window,
   so no single upstream can make it faster: a catch-up burst, a load-balanced
   backend that reports a lower head and then a higher one, or a bogus jump
   moves only its own upstream's value. With two upstreams the slower one sets
-  the rate.
+  the rate, and a seed bounds it, so the credit is never slower than the
+  seed's. Upstreams are told apart by instance; two instances that share a
+  backend count as two.
 
   The measurement qualifies only with enough samples over enough time from at
   least two upstreams. Until then the configured seed applies, and without a
@@ -26,8 +26,6 @@ defmodule Lasso.Observations.HeadCadence do
   @min_samples 8
   @min_upstreams 2
   @min_elapsed_ms 30_000
-  @stall_intervals 4
-  @stall_floor_ms 2_000
 
   @type route :: LassoCore.Budget.endpoint_key()
   @type sample :: %{
@@ -42,10 +40,7 @@ defmodule Lasso.Observations.HeadCadence do
 
   @type t :: %__MODULE__{
           source: source(),
-          block_time_ms: pos_integer() | nil,
           credit_block_time_ms: pos_integer() | nil,
-          low_ms: pos_integer() | nil,
-          high_ms: pos_integer() | nil,
           samples: non_neg_integer(),
           elapsed_ms: non_neg_integer(),
           routes: non_neg_integer(),
@@ -55,10 +50,7 @@ defmodule Lasso.Observations.HeadCadence do
         }
 
   defstruct source: :unknown,
-            block_time_ms: nil,
             credit_block_time_ms: nil,
-            low_ms: nil,
-            high_ms: nil,
             samples: 0,
             elapsed_ms: 0,
             routes: 0,
@@ -157,16 +149,10 @@ defmodule Lasso.Observations.HeadCadence do
     cond do
       length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 and
           length(upstream_rates) >= @min_upstreams ->
-        rates = samples |> Enum.map(&{&1.elapsed_ms / &1.blocks, &1.blocks}) |> Enum.sort()
-        low_ms = rates |> weighted_percentile(blocks, 0.1) |> ceil_ms()
-
         %__MODULE__{
           source: :measured,
           expires_at_ms: expires_at_ms,
-          block_time_ms: max(div(elapsed_ms + blocks - 1, blocks), 1),
           credit_block_time_ms: max(div(ceil_ms(upper_median(upstream_rates)), 2), 1),
-          low_ms: low_ms,
-          high_ms: rates |> weighted_percentile(blocks, 0.9) |> ceil_ms(),
           samples: length(samples),
           elapsed_ms: elapsed_ms,
           routes: samples |> Enum.map(& &1.route) |> Enum.uniq() |> length(),
@@ -178,8 +164,7 @@ defmodule Lasso.Observations.HeadCadence do
         %__MODULE__{
           source: :seed,
           expires_at_ms: expires_at_ms,
-          block_time_ms: seed_ms,
-          credit_block_time_ms: max(div(seed_ms, 2), 1),
+          credit_block_time_ms: seed_credit_ms(seed_ms),
           samples: length(samples),
           elapsed_ms: elapsed_ms,
           seed_ms: seed_ms
@@ -194,13 +179,22 @@ defmodule Lasso.Observations.HeadCadence do
     end
   end
 
-  @doc "Applies scalar expiry and the plan's seed without reading cadence samples."
+  @doc """
+  Applies scalar expiry and the plan's seed without reading cadence samples. A
+  measured credit slower than the seed's takes the seed's.
+  """
   @spec with_seed(t() | nil, pos_integer() | nil, integer()) :: t()
   def with_seed(cadence, seed_ms, now_ms \\ System.system_time(:millisecond))
 
   def with_seed(%__MODULE__{source: :measured, expires_at_ms: expiry} = cadence, seed_ms, now_ms)
-      when is_integer(expiry) and now_ms < expiry,
-      do: %{cadence | seed_ms: seed_ms}
+      when is_integer(expiry) and now_ms < expiry do
+    credit_ms =
+      if is_integer(seed_ms) and seed_ms > 0,
+        do: min(cadence.credit_block_time_ms, seed_credit_ms(seed_ms)),
+        else: cadence.credit_block_time_ms
+
+    %{cadence | seed_ms: seed_ms, credit_block_time_ms: credit_ms}
+  end
 
   def with_seed(%__MODULE__{expires_at_ms: expiry}, seed_ms, now_ms)
       when is_integer(expiry) and now_ms >= expiry,
@@ -227,41 +221,17 @@ defmodule Lasso.Observations.HeadCadence do
       when is_integer(age_ms) and age_ms >= 0,
       do: div(age_ms + block_time_ms - 1, block_time_ms)
 
-  @doc "How long without an observed advance before fresh observations describe a stall."
-  @spec stall_after_ms(t(), pos_integer()) :: pos_integer()
-  def stall_after_ms(%__MODULE__{block_time_ms: nil}, fallback_ms), do: fallback_ms
-
-  def stall_after_ms(%__MODULE__{block_time_ms: block_time_ms}, _fallback_ms),
-    do: max(block_time_ms * @stall_intervals, @stall_floor_ms)
-
   defp fallback(seed_ms) when is_integer(seed_ms) and seed_ms > 0 do
-    %__MODULE__{
-      source: :seed,
-      block_time_ms: seed_ms,
-      credit_block_time_ms: max(div(seed_ms, 2), 1),
-      seed_ms: seed_ms
-    }
+    %__MODULE__{source: :seed, credit_block_time_ms: seed_credit_ms(seed_ms), seed_ms: seed_ms}
   end
 
   defp fallback(_seed_ms), do: %__MODULE__{}
 
+  defp seed_credit_ms(seed_ms), do: max(div(seed_ms, 2), 1)
+
   defp upstream({instance, _transport}), do: instance
-  defp upstream(route), do: route
 
   defp upper_median(values), do: values |> Enum.sort() |> Enum.at(div(length(values), 2))
-
-  defp weighted_percentile(rates, total, quantile) do
-    target = total * quantile
-
-    rates
-    |> Enum.reduce_while(0, fn {rate, weight}, seen ->
-      if seen + weight >= target, do: {:halt, rate}, else: {:cont, seen + weight}
-    end)
-    |> case do
-      rate when is_number(rate) -> rate
-      _exhausted -> rates |> Enum.map(&elem(&1, 0)) |> Enum.max()
-    end
-  end
 
   defp ceil_ms(rate), do: max(trunc(Float.ceil(rate * 1.0)), 1)
 end

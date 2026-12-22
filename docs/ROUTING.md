@@ -130,13 +130,20 @@ single upstream can make the credit larger: a node catching up after an outage,
 a load-balanced endpoint that reports a lower backend's head and then a higher
 one, or a bogus height jump moves only its own value. The cost is that one
 upstream advancing slower than the chain, such as a node falling behind, makes
-the credit smaller when only two upstreams are measured, and a profile that
-observes only one upstream keeps the configured rate. Measuring keeps a chain
-that runs faster than its configured or default `block_time_ms` from deferring
-fresh routes behind an unobserved one for blocks they already have. In the
-first half minute or so after a start, before the measurement, a fresh route on
-such a chain can still be deferred that way; setting `block_time_ms` to the
-chain's real block time avoids it. A
+the credit smaller when only two upstreams are measured. The configured or
+default `block_time_ms` bounds that: the measured credit is never smaller than
+the configured one. A profile that observes only one upstream keeps the
+configured rate.
+Upstreams are counted by instance, so two instances behind one backend or one
+shared WebSocket count as two and can make up a measurement between them, the
+same limit as two endpoints on one vendor cluster in [block regression
+protection](BLOCK_CONTINUITY.md). Measuring keeps a chain that runs faster than
+its configured or default `block_time_ms` from deferring fresh routes behind an
+unobserved one for blocks they already have. Until the measurement qualifies,
+about 36 to 48 s after a start with three observed upstreams and 48 to 60 s
+with two at the default 12 s polls, a fresh route on such a chain can still be
+deferred that way; setting `block_time_ms` to the chain's real block time
+avoids it. A
 route whose round lag exceeds the band, and whose fresh observation stays more
 than the band below the height that round said it should have reached (its
 answer plus its lag), gets no such credit, so a measured laggard is deferred for

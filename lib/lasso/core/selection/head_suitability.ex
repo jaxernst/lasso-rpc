@@ -23,13 +23,13 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     `:against` needs fresh evidence that stays short of it even when credited
     with the blocks the chain could have produced since it was observed, at
     twice the rate measured across the scope's upstreams (`HeadCadence`), or at
-    twice the configured rate until cadence is measured; without either, an
-    exact request height uses the observed height while a recovery height
-    remains unknown. A request height
-    above a route's observation gets no credit while its upstream's round lag,
-    as above, exceeds the band and the observation stays more than the band
-    below the height that round says it should have reached: such a route is
-    `:against`;
+    twice the configured rate until cadence is measured, and never slower
+    than the configured rate; without either, an exact request height uses
+    the observed height while a recovery height remains unknown. A request
+    height above a route's observation gets no credit while its upstream's
+    round lag, as above, exceeds the band and the observation stays more than
+    the band below the height that round says it should have reached: such a
+    route is `:against`;
   - everything else is `:unknown`.
 
   Initial selection orders by verdict inside each availability tier. Missing-block failover
