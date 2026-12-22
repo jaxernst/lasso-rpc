@@ -7,8 +7,9 @@ defmodule LassoCore.EngineHedgeSearchTest do
   A case fails when the serial walk answers and the hedged walk does not. The one excuse needs
   three or more candidates and a change during the read on the serial walk's path: a refusal
   that clears or a block that arrives at a candidate the serial walk reached. Each such change
-  is replayed removed both ways, and the loss is excused, and printed with the replay, when one
-  replay makes the serial walk lose its answer or gives the hedged walk one.
+  is replayed removed, one at a time, both ways: the change never happening, or the candidate
+  fine from the start. The loss is excused, and printed with the replay, only when one replay
+  leaves the serial walk without an answer.
   `HEDGE_SEARCH_CASES` and `HEDGE_SEARCH_SEED` set the cases per cooldown and the first seed.
   """
   use ExUnit.Case, async: true
@@ -116,7 +117,7 @@ defmodule LassoCore.EngineHedgeSearchTest do
   end
 
   # The first replay, as the candidate and the replay's name, of a change on the serial walk's
-  # path that leaves the serial walk without an answer or gives the hedged walk one.
+  # path that leaves the serial walk without an answer.
   defp excuse(fleet, serial, replay) when length(fleet) >= 3 do
     refused = for {_at, {:refused, route}} <- serial.log, do: route
     path = Enum.map(serial.sends, &elem(&1, 1)) ++ refused
@@ -125,16 +126,14 @@ defmodule LassoCore.EngineHedgeSearchTest do
       if upstream.route in path do
         Enum.find_value(HedgeFleet.replays(upstream, @deadline), fn {name, unchanged} ->
           fleet = List.replace_at(fleet, upstream.route, unchanged)
-          if excuses?(fleet, replay.(fleet)), do: {upstream.route, name}
+          {serial, _hedged} = replay.(fleet)
+          if HedgeFleet.served(fleet, serial) == :error, do: {upstream.route, name}
         end)
       end
     end)
   end
 
   defp excuse(_fleet, _serial, _replay), do: nil
-
-  defp excuses?(fleet, {serial, hedged}),
-    do: HedgeFleet.served(fleet, serial) == :error or HedgeFleet.served(fleet, hedged) != :error
 
   defp env_integer(name, default) do
     case System.get_env(name) do
