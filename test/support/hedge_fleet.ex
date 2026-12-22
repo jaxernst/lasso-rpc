@@ -49,23 +49,23 @@ defmodule Lasso.Test.HedgeFleet do
   end
 
   @doc """
-  A steer that reaches a refusal beside a hung hedge. The first and second candidates have no
-  known head: the first finds the block missing at 769 ms and the second hangs. The third has
-  the block but is refused until 938 ms and reverts 750 ms after it is sent, and the fourth is
-  below the block until it arrives at 102 ms. The serial walk sends to the first, drops the
-  refused third when the missing block steers it there, and the fourth answers at 984 ms.
+  A steer that reaches a refusal beside a hung hedge. The first candidate has no known head and
+  finds the block missing at 769 ms; the others start below the block, so the hedge goes to the
+  second, which hangs. The block reaches the third and fourth at 102 ms. The third is refused
+  until 938 ms and reverts 750 ms after it is sent. The missing block steers the serial walk past
+  the second to the third, which it drops as refused, and the fourth answers at 984 ms.
   """
   def steer_to_refusal do
     blocked = {:blocked_until, 938, {:route, :walk_on}}
-    catchup = {102, @height, {:ok, 3}}
     revert = {:failure, 2, :execution_revert, :terminal, %{}}
 
     [
       turn(0, missing(0), 769, :open),
-      %{turn(1, {:ok, 1}, 0, :open) | kind: :hang, result: :hang},
-      %{turn(2, revert, 750, blocked) | kind: :revert, head: @height},
+      %{turn(1, {:ok, 1}, 0, :open) | kind: :hang, result: :hang, head: @height - 1},
+      %{turn(2, revert, 750, blocked) | kind: :revert, head: @height - 1}
+      |> Map.put(:catchup, {102, @height, revert}),
       %{turn(3, missing(3), 215, :open) | kind: :catchup, head: @height - 1}
-      |> Map.put(:catchup, catchup)
+      |> Map.put(:catchup, {102, @height, {:ok, 3}})
     ]
   end
 
