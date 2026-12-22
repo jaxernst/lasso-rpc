@@ -305,7 +305,11 @@ defmodule LassoCore.LogEvidenceTest do
           {"a failed answering route last", [{"b", {700, @now}}, {"a", {:failed, @now}}],
            ~w(b a)},
           {"a failure older than five minutes as unknown", [{"b", {:failed, @stale}}, {"a", nil}],
-           ~w(b a)}
+           ~w(b a)},
+          {"a lapsed route after a slow one",
+           [{"b", {:lapsed, @now}}, {"c", {1_900, @now}}, {"a", nil}], ~w(a c b)},
+          {"a lapse older than 30 s as unknown",
+           [{"b", {:lapsed, @now - 30_000_001}}, {"c", {700, @now}}, {"a", nil}], ~w(b a c)}
         ] do
       test "puts #{label}" do
         assert LogEvidence.source_order(unquote(Macro.escape(routes)), "a", @now) ==
@@ -361,8 +365,12 @@ defmodule LassoCore.LogEvidenceTest do
           {"a really slow route slow after a few reads", [20, 900, 900, 900, 900], 400},
           {"a route kept at 0 ms slow after a few slow reads", [0, 900, 900, 900, 900], 400},
           {"a route quicker after a run of quick reads", [700, 20, 20, 20], 105},
-          {"a failure as it is", [20, :failed], :failed},
-          {"a time after a failure as it is", [:failed, 700], 700}
+          {"a first failure as failed", [:failed], :failed},
+          {"a timed route's failure as a lapse", [20, :failed], :lapsed},
+          {"a slow route's failure as a lapse", [700, :failed], :lapsed},
+          {"a second failure in a row as failed", [20, :failed, :failed], :failed},
+          {"a time after a failure as it is", [:failed, 700], 700},
+          {"a time after a lapse as it is", [20, :failed, 700], 700}
         ] do
       test "keeps #{label}" do
         kept =
@@ -398,6 +406,8 @@ defmodule LassoCore.LogEvidenceTest do
     assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, stale}}], now)
     assert LogEvidence.spare?([{"b", {:failed, now}}, {"a", {700, now}}], now)
     refute LogEvidence.spare?([{"b", {:failed, now}}, {"a", {:failed, now}}], now)
+    refute LogEvidence.spare?([{"b", {:lapsed, now}}, {"a", {:failed, now}}], now)
+    assert LogEvidence.spare?([{"b", {:lapsed, now - 30_000_001}}, {"a", {:failed, now}}], now)
   end
 
   test "settled?/2 waits for every requested block", ctx do

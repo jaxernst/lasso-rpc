@@ -26,6 +26,7 @@ defmodule LassoCore.LogEvidence do
   @alike_ms 50
   @quick_ttl_us 3_600_000_000
   @retry_ttl_us 300_000_000
+  @lapse_ttl_us 30_000_000
   # What another route's header said of a block stands this long, so a block costs about one
   # header per interval and a reorg leaves a match on the replaced block standing no longer.
   @vouch_ttl_us 5_000_000
@@ -100,16 +101,18 @@ defmodule LassoCore.LogEvidence do
 
   @doc """
   The order a fetch reads evidence routes in. Each route comes as its instance with its kept time
-  from `kept_time/3`, or `:failed`, and when it was taken, `{ms, at_us}`, or `nil`. A time of at
-  most 200 ms counts for an hour; a slower one or a failure counts for five minutes, since a cold
-  connection or a rate limit passes; older entries count as unknown. Quick routes other than the
-  answering one come first: those within twice the quickest one's time, or 50 ms, in the given
-  order, so routes about as quick share the reads, then the others, fastest first. Unknown routes
-  follow in the given order, so one is tried only while no quick one is known; then the rest,
-  fastest first, an unknown answering route before any known slow one, and failed routes last.
+  from `kept_time/3`, `:failed` or `:lapsed`, and when it was taken, `{ms, at_us}`, or `nil`. A
+  time of at most 200 ms counts for an hour; a slower one or a failure counts for five minutes,
+  since a cold connection or a rate limit passes, and a lapse, a timed route's first failure, for
+  30 s, since a good source's rate limit is brief; older entries count as unknown. Quick routes
+  other than the answering one come first: those within twice the quickest one's time, or 50 ms,
+  in the given order, so routes about as quick share the reads, then the others, fastest first.
+  Unknown routes follow in the given order, so one is tried only while no quick one is known; then
+  the rest, fastest first, an unknown answering route before any known slow one, and failed routes
+  last.
   """
   @spec source_order(
-          [{term(), {non_neg_integer() | :failed, integer()} | nil}],
+          [{term(), {non_neg_integer() | :failed | :lapsed, integer()} | nil}],
           term(),
           integer()
         ) :: [term()]
@@ -131,13 +134,16 @@ defmodule LassoCore.LogEvidence do
   when every route's last read failed recently, as on a chain whose evidence no
   source can prove, where a second route would cost two more reads for the same failure.
   """
-  @spec spare?([{term(), {non_neg_integer() | :failed, integer()} | nil}], integer()) ::
+  @spec spare?([{term(), {non_neg_integer() | :failed | :lapsed, integer()} | nil}], integer()) ::
           boolean()
   def spare?(routes, now_us),
     do: :lists.any(fn {_id, last} -> recent(last, now_us) != :failed end, routes)
 
   defp in_tier(routes, answering, tier),
     do: :lists.filter(fn route -> tier(route, answering) == tier end, routes)
+
+  defp recent({:lapsed, at_us}, now_us) when now_us - at_us <= @lapse_ttl_us, do: :failed
+  defp recent({:lapsed, _at_us}, _now_us), do: nil
 
   defp recent({ms, at_us}, now_us)
        when is_integer(ms) and ms <= @quick_ms and now_us - at_us <= @quick_ttl_us,
@@ -175,13 +181,15 @@ defmodule LassoCore.LogEvidence do
   The time a route keeps after a read `speed/3` timed, given its entry as `source_order/3` takes
   it, so that no single read decides its place: a slower read at most doubles the kept time, or
   raises it to 50 ms, and a quicker one moves it halfway. A first read, or one after a failure or
-  once the kept time has expired, is kept as read, as is a failure.
+  once the kept time has expired, is kept as read. A failure is kept as `:lapsed` when the route
+  had a time and as `:failed` otherwise, so a timed route is put last for five minutes only by
+  a second failure in a row.
   """
   @spec kept_time(
-          {non_neg_integer() | :failed, integer()} | nil,
+          {non_neg_integer() | :failed | :lapsed, integer()} | nil,
           non_neg_integer() | :failed,
           integer()
-        ) :: non_neg_integer() | :failed
+        ) :: non_neg_integer() | :failed | :lapsed
   def kept_time(last, ms, now_us) when is_integer(ms) do
     case recent(last, now_us) do
       kept when is_integer(kept) and ms > kept -> min(ms, max(2 * kept, @alike_ms))
@@ -190,7 +198,8 @@ defmodule LassoCore.LogEvidence do
     end
   end
 
-  def kept_time(_last, :failed, _now_us), do: :failed
+  def kept_time(last, :failed, now_us),
+    do: if(is_integer(recent(last, now_us)), do: :lapsed, else: :failed)
 
   @doc """
   What another route's header said of the block with this hash, `:same`, `:other` or `:none`, as

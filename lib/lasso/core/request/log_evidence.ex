@@ -7,7 +7,7 @@ defmodule Lasso.RPC.LogEvidence do
   When the request sends its first logs attempt, each covered block not cached gets one fetch,
   joined by other requests while younger than `wait_ms/0`. It reads the header, then the receipts
   when a waiting filter's bloom admits the block, unless the node holds the block under that hash.
-  On a chain whose last receipts read was at least 256 KB, the receipts of a block at or below the
+  On a chain whose last receipts read was at least 128 KB, the receipts of a block at or below the
   known head whose header the node does not hold are read beside the header, and stopped when no
   filter's bloom admits the block. Reads are system reads outside the send budget, on routes a
   system selection returns from the profile's routes for all three evidence methods, in the
@@ -58,7 +58,7 @@ defmodule Lasso.RPC.LogEvidence do
   @max_fetches 32
   @lookahead 3
   @receipts_heap_words 262_144
-  @early_bytes 262_144
+  @early_bytes 131_072
   @event [:lasso, :rpc, :log_evidence]
   @methods ["eth_getBlockByNumber", "eth_getBlockByHash", "eth_getBlockReceipts"]
   # Verdicts on which the answer and the evidence disagree without either being shown wrong.
