@@ -779,10 +779,11 @@ The HTTP fact carries any qualified profile references captured before that
 poll began. Each fact also keeps up to eight of its route's latest
 head-advance windows, each at least 10 s long, and a profile's snapshot
 resolves the chain's cadence from its upstreams' windows of the last five
-minutes: the median across the upstreams with windows of each upstream's
-median window, so a lone observer measures it alone and an upstream joining or
-leaving moves it without a return to the seed. A head read copies only the
-fact, not its windows. Removing the final profile reference to an upstream
+minutes: the upper median across the upstreams with windows of each
+upstream's upper-median window, so a lone observer measures it alone and an
+upstream joining or leaving moves it without a return to the seed. The
+measurement lasts until its windows, aging out oldest first, would no longer
+qualify. A head read copies only the fact, not its windows. Removing the final profile reference to an upstream
 clears its retained facts; a profile reload does not leave a removed upstream
 voting.
 

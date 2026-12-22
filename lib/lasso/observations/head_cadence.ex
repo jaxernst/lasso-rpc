@@ -45,22 +45,10 @@ defmodule Lasso.Observations.HeadCadence do
   @type t :: %__MODULE__{
           source: source(),
           credit_block_time_ms: pos_integer() | nil,
-          samples: non_neg_integer(),
-          elapsed_ms: non_neg_integer(),
-          routes: non_neg_integer(),
-          seed_ms: pos_integer() | nil,
-          measured_at_ms: integer() | nil,
           expires_at_ms: integer() | nil
         }
 
-  defstruct source: :unknown,
-            credit_block_time_ms: nil,
-            samples: 0,
-            elapsed_ms: 0,
-            routes: 0,
-            seed_ms: nil,
-            measured_at_ms: nil,
-            expires_at_ms: nil
+  defstruct source: :unknown, credit_block_time_ms: nil, expires_at_ms: nil
 
   @spec empty() :: samples()
   def empty, do: %{anchors: %{}, samples: []}
@@ -124,61 +112,25 @@ defmodule Lasso.Observations.HeadCadence do
     }
   end
 
-  @doc "The cadence the retained samples establish, falling back to the seed."
-  @spec resolve(samples() | nil, pos_integer() | nil) :: t()
-  def resolve(state, seed_ms) do
-    samples = if is_map(state), do: state.samples, else: []
-    elapsed_ms = samples |> Enum.map(& &1.elapsed_ms) |> Enum.sum()
+  @doc """
+  The cadence the retained samples measure, or an unknown cadence. A measurement expires when
+  its windows, aging out oldest first, would no longer qualify.
+  """
+  @spec resolve(samples()) :: t()
+  def resolve(%{samples: samples}) do
+    if qualifies?(samples) do
+      upstream_rates =
+        samples
+        |> Enum.group_by(&upstream(&1.route), &(&1.elapsed_ms / &1.blocks))
+        |> Enum.map(fn {_upstream, rates} -> upper_median(rates) end)
 
-    span_ms =
-      case samples do
-        [] ->
-          0
-
-        samples ->
-          Enum.max(Enum.map(samples, & &1.at_ms)) -
-            Enum.min(Enum.map(samples, &(&1.at_ms - &1.elapsed_ms)))
-      end
-
-    blocks = samples |> Enum.map(& &1.blocks) |> Enum.sum()
-
-    upstream_rates =
-      samples
-      |> Enum.group_by(&upstream(&1.route), &(&1.elapsed_ms / &1.blocks))
-      |> Enum.map(fn {_upstream, rates} -> upper_median(rates) end)
-
-    expires_at_ms =
-      samples |> Enum.map(&(&1.at_ms + @max_sample_ms + 1)) |> Enum.min(fn -> nil end)
-
-    cond do
-      length(samples) >= @min_samples and span_ms >= @min_elapsed_ms and blocks > 0 ->
-        %__MODULE__{
-          source: :measured,
-          expires_at_ms: expires_at_ms,
-          credit_block_time_ms: max(div(ceil_ms(upper_median(upstream_rates)), 2), 1),
-          samples: length(samples),
-          elapsed_ms: elapsed_ms,
-          routes: samples |> Enum.map(& &1.route) |> Enum.uniq() |> length(),
-          seed_ms: seed_ms,
-          measured_at_ms: samples |> Enum.map(& &1.at_ms) |> Enum.max(fn -> nil end)
-        }
-
-      is_integer(seed_ms) and seed_ms > 0 ->
-        %__MODULE__{
-          source: :seed,
-          expires_at_ms: expires_at_ms,
-          credit_block_time_ms: seed_credit_ms(seed_ms),
-          samples: length(samples),
-          elapsed_ms: elapsed_ms,
-          seed_ms: seed_ms
-        }
-
-      true ->
-        %__MODULE__{
-          samples: length(samples),
-          elapsed_ms: elapsed_ms,
-          expires_at_ms: expires_at_ms
-        }
+      %__MODULE__{
+        source: :measured,
+        credit_block_time_ms: max(div(ceil_ms(upper_median(upstream_rates)), 2), 1),
+        expires_at_ms: expiry(Enum.sort_by(samples, & &1.at_ms))
+      }
+    else
+      %__MODULE__{}
     end
   end
 
@@ -190,31 +142,16 @@ defmodule Lasso.Observations.HeadCadence do
   def with_seed(cadence, seed_ms, now_ms \\ System.system_time(:millisecond))
 
   def with_seed(%__MODULE__{source: :measured, expires_at_ms: expiry} = cadence, seed_ms, now_ms)
-      when is_integer(expiry) and now_ms < expiry do
+      when now_ms < expiry do
     credit_ms =
       if is_integer(seed_ms) and seed_ms > 0,
         do: min(cadence.credit_block_time_ms, seed_credit_ms(seed_ms)),
         else: cadence.credit_block_time_ms
 
-    %{cadence | seed_ms: seed_ms, credit_block_time_ms: credit_ms}
+    %{cadence | credit_block_time_ms: credit_ms}
   end
 
-  def with_seed(%__MODULE__{expires_at_ms: expiry}, seed_ms, now_ms)
-      when is_integer(expiry) and now_ms >= expiry,
-      do: fallback(seed_ms)
-
-  def with_seed(cadence, seed_ms, _now_ms) do
-    resolved = fallback(seed_ms)
-
-    if is_struct(cadence, __MODULE__),
-      do: %{
-        resolved
-        | samples: cadence.samples,
-          elapsed_ms: cadence.elapsed_ms,
-          expires_at_ms: cadence.expires_at_ms
-      },
-      else: resolved
-  end
+  def with_seed(_cadence, seed_ms, _now_ms), do: fallback(seed_ms)
 
   @doc "Blocks a route could have produced since an observation of the given age."
   @spec credit_blocks(t(), non_neg_integer()) :: non_neg_integer() | nil
@@ -224,13 +161,28 @@ defmodule Lasso.Observations.HeadCadence do
       when is_integer(age_ms) and age_ms >= 0,
       do: div(age_ms + block_time_ms - 1, block_time_ms)
 
-  defp fallback(seed_ms) when is_integer(seed_ms) and seed_ms > 0 do
-    %__MODULE__{source: :seed, credit_block_time_ms: seed_credit_ms(seed_ms), seed_ms: seed_ms}
-  end
+  defp fallback(seed_ms) when is_integer(seed_ms) and seed_ms > 0,
+    do: %__MODULE__{source: :seed, credit_block_time_ms: seed_credit_ms(seed_ms)}
 
   defp fallback(_seed_ms), do: %__MODULE__{}
 
   defp seed_credit_ms(seed_ms), do: max(div(seed_ms, 2), 1)
+
+  defp qualifies?(samples),
+    do: length(samples) >= @min_samples and span_ms(samples) >= @min_elapsed_ms
+
+  defp span_ms([]), do: 0
+
+  defp span_ms(samples) do
+    Enum.max(Enum.map(samples, & &1.at_ms)) -
+      Enum.min(Enum.map(samples, &(&1.at_ms - &1.elapsed_ms)))
+  end
+
+  # Samples oldest first: the measurement lasts until the oldest window whose loss would leave
+  # the rest short of qualifying ages out.
+  defp expiry([oldest | rest]) do
+    if qualifies?(rest), do: expiry(rest), else: oldest.at_ms + @max_sample_ms + 1
+  end
 
   defp upstream({instance, _transport}), do: instance
 

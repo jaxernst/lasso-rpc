@@ -234,10 +234,7 @@ defmodule Lasso.BlockSync.Registry do
     key = {:head_observation, chain_id, provider_id, transport}
 
     # Copies only the observation, not the cadence windows stored beside it.
-    case :ets.select(@table, [
-           {{key, {:"$1", :_}}, [], [:"$1"]},
-           {{key, :"$1"}, [{:is_map, :"$1"}], [:"$1"]}
-         ]) do
+    case :ets.select(@table, [{{key, {:"$1", :_}}, [], [:"$1"]}]) do
       [%HeadObservation{} = observation] -> {:ok, observation}
       _missing -> {:error, :not_found}
     end
@@ -584,9 +581,7 @@ defmodule Lasso.BlockSync.Registry do
   defp store_newer_observation(key, %HeadObservation{} = observation, publication, retries)
        when retries > 0 do
     case :ets.lookup(@table, key) do
-      [{^key, value} = current] ->
-        {previous, cadence} = observation_and_cadence(value)
-
+      [{^key, {previous, cadence}} = current] ->
         if current_observation?(
              observation.observed_at_ms,
              observation.height,
@@ -667,11 +662,6 @@ defmodule Lasso.BlockSync.Registry do
 
   defp keep_header(observation, _previous), do: observation
 
-  defp observation_and_cadence(%HeadObservation{} = observation),
-    do: {observation, HeadCadence.empty()}
-
-  defp observation_and_cadence({observation, cadence}), do: {observation, cadence}
-
   defp sample_cadence(cadence, observation) do
     route = {observation.instance_id, observation.transport}
     HeadCadence.observe(cadence, route, observation.height, observation.observed_at_ms)
@@ -688,9 +678,9 @@ defmodule Lasso.BlockSync.Registry do
     rows =
       for instance <- scope.instance_ids,
           transport <- [:http, :ws],
-          {_key, value} <-
+          {_key, row} <-
             :ets.lookup(@table, {:head_observation, scope.chain_id, instance, transport}),
-          do: observation_and_cadence(value)
+          do: row
 
     snapshot = HeadComparison.derive(scope, Enum.map(rows, &elem(&1, 0)), now_ms, generation)
     windows = for {_observation, %{samples: samples}} <- rows, do: samples
@@ -698,7 +688,7 @@ defmodule Lasso.BlockSync.Registry do
     cadence =
       %{anchors: %{}, samples: Enum.concat(windows)}
       |> HeadCadence.prune(now_ms)
-      |> HeadCadence.resolve(nil)
+      |> HeadCadence.resolve()
 
     snapshot = %{
       snapshot

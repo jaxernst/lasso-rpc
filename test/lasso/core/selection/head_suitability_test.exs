@@ -87,6 +87,23 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
           )
   @gone for {ago, height} <- @lagging, do: {ago + 300_000, height}
 
+  # An upstream ten times faster than a, a lone observer whose windows split between 50 and 40
+  # blocks, one that gains nine blocks a window, and two windows over twenty seconds.
+  @racing for window <- 3..0//-1, do: {1_000 + 10_000 * window, 20_000 - 500 * window}
+  @split [
+    {81_000, 9_840},
+    {71_000, 9_880},
+    {61_000, 9_920},
+    {51_000, 9_960},
+    {41_000, 10_000},
+    {31_000, 10_050},
+    {21_000, 10_100},
+    {11_000, 10_150},
+    {1_000, 10_200}
+  ]
+  @nines for window <- 8..0//-1, do: {1_000 + 10_000 * window, 10_200 - 9 * window}
+  @brief Enum.take(@fast, -3)
+
   # Each vector is the profile's `block_time_ms`, a history per upstream, the cadence source
   # and credited block time the capture holds, and verdicts for upstream a at requested
   # heights. Credit runs at twice the rate measured across upstreams, so a 200 ms chain credits
@@ -103,6 +120,11 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   # observer's first poll leaves the lone rate in place and its first window brings in the
   # slower of the two; once it has been down for five minutes the lone rate returns.
   # Neither step falls back to the seed.
+  #
+  # Upstream c, fast on both of its transports, is still one upstream: its windows give one
+  # rate, and the upper median of a's and c's keeps a's. A lone observer whose windows take
+  # 200 ms and 250 ms a block in equal number sets the slower, and one taking 1111.1 ms a block
+  # rounds up to 1112. Twelve windows over twenty seconds do not qualify.
   for {name, block_time_ms, histories, source, credit_ms, verdicts} <- [
         {"a measured 200 ms chain", nil, %{"a" => @fast, "b" => @fast, "c" => @fast}, :measured,
          100,
@@ -157,6 +179,35 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
            {10_210, {0, :unknown, :within_credit}},
            {10_211, {2, :against, :below_height}}
          ]},
+        {"an upstream fast on both of its transports", nil,
+         %{"a" => @fast_alone, "c" => @racing, {"c", :ws} => @racing}, :measured, 100,
+         [
+           {10_210, {0, :unknown, :within_credit}},
+           {10_211, {2, :against, :below_height}}
+         ]},
+        {"a lone observer with windows split between two rates", nil, %{"a" => @split}, :measured,
+         125,
+         [
+           {10_208, {0, :unknown, :within_credit}},
+           {10_209, {2, :against, :below_height}}
+         ]},
+        {"a lone observer gaining nine blocks a window", nil, %{"a" => @nines}, :measured, 556,
+         [
+           {10_202, {0, :unknown, :within_credit}},
+           {10_203, {2, :against, :below_height}}
+         ]},
+        {"twelve windows over twenty seconds", nil,
+         Map.new(
+           for(
+             instance <- ~w(a b c),
+             transport <- [:http, :ws],
+             do: {{instance, transport}, @brief}
+           )
+         ), :seed, 6_000,
+         [
+           {10_201, {0, :unknown, :within_credit}},
+           {10_202, {2, :against, :below_height}}
+         ]},
         {"a lagging upstream on a configured 200 ms chain", 200, %{"a" => @fast, "b" => @lagging},
          :measured, 100,
          [
@@ -189,8 +240,9 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
       plan = head_plan(chain, unquote(block_time_ms))
       on_exit(fn -> Registry.clear_chain(chain) end)
 
-      for {instance, history} <- unquote(Macro.escape(histories)), {ago, height} <- history do
-        Registry.put_observation(observation(chain, instance, height, now - ago))
+      for {route, history} <- unquote(Macro.escape(histories)), {ago, height} <- history do
+        {instance, transport} = if is_tuple(route), do: route, else: {route, :http}
+        Registry.put_observation(observation(chain, instance, height, now - ago, transport))
       end
 
       {:ok, snapshot} = Registry.get_head_snapshot(plan.head_scope, plan.generation, now)
@@ -213,6 +265,40 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
         assert HeadSuitability.classify(head, {"d", :http}) == {0, :unknown, :no_observation}
       end
     end
+  end
+
+  # Upstream b's windows, four to five minutes old, age out first. Upstream a's alone still
+  # qualify, so the measurement outlasts b's windows and ends when a's oldest window would
+  # leave too few.
+  @aging for window <- 8..0//-1, do: {219_000 + 10_000 * window, 10_200 - 50 * window}
+
+  test "a measurement lasts while the windows that remain qualify", %{chain: chain} do
+    now = System.system_time(:millisecond)
+    plan = head_plan(chain, nil)
+    on_exit(fn -> Registry.clear_chain(chain) end)
+
+    for {instance, history} <- [{"a", @fast_alone}, {"b", @aging}], {ago, height} <- history do
+      Registry.put_observation(observation(chain, instance, height, now - ago))
+    end
+
+    {:ok, snapshot} = Registry.get_head_snapshot(plan.head_scope, plan.generation, now)
+
+    capture = fn height, later_ms ->
+      facts = %{block: {:number, height}}
+      HeadSuitability.capture(plan, "eth_getBlockByNumber", facts, nil, snapshot, now + later_ms)
+    end
+
+    for {height, verdict} <- [
+          {10_330, {0, :unknown, :within_credit}},
+          {10_331, {2, :against, :below_height}}
+        ] do
+      head = capture.(height, 12_000)
+      assert {head.cadence.source, head.cadence.credit_block_time_ms} == {:measured, 100}
+      assert HeadSuitability.classify(head, {"a", :http}) == verdict
+    end
+
+    head = capture.(10_200, 230_000)
+    assert {head.cadence.source, head.cadence.credit_block_time_ms} == {:seed, 6_000}
   end
 
   defp head_plan(chain, block_time_ms) do
@@ -242,11 +328,12 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
     }
   end
 
-  defp observation(chain, instance, height, observed_at_ms) do
+  defp observation(chain, instance, height, observed_at_ms, transport \\ :http) do
     {:ok, observation} =
-      HeadObservation.http(
+      HeadObservation.new(
         chain_id: chain,
         instance_id: instance,
+        transport: transport,
         height: height,
         observed_at_ms: observed_at_ms
       )
