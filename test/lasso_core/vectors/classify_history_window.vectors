@@ -118,3 +118,12 @@
 {categorize,[-32000,<<"Unknown state. First available state is 100">>,nil],{ok,unclassified_server_error}}.
 {'history_refusal?',[-32600,<<"invalid request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,false}}.
 {categorize,[-32600,<<"invalid request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_request}}.
+{categorize,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,<<"0x08c379a0">>],{ok,execution_revert}}.
+{baseline,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,<<"0x08c379a0">>,nil],{ok,{execution_revert,data_selector,unknown}}}.
+{baseline,[-32002,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,<<"keyless requests are served for the most recent 10000 blocks only; block 99473700 is older than that; use an API key for older blocks">>,#{<<"data">> => <<"0x08c379a0">>},nil],{ok,{execution_revert,data_selector,unknown}}}.
+{'history_refusal?',[-32601,<<"invalid api key. public endpoint only serves recent blocks (last 1024). Register at example.com for historical / archive access.">>,nil],{ok,false}}.
+{categorize,[-32601,<<"invalid api key. public endpoint only serves recent blocks (last 1024). Register at example.com for historical / archive access.">>,nil],{ok,method_not_found}}.
+{'history_refusal?',[-32602,<<"rate limit exceeded; request declined: this endpoint will not serve this request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,false}}.
+{categorize,[-32602,<<"rate limit exceeded; request declined: this endpoint will not serve this request">>,<<"historical state read beyond the state window is not served by this endpoint">>],{ok,rate_limit}}.
+{'history_refusal?',[-32602,<<"request declined: this endpoint will not serve this request">>,<<"invalid api key: historical state read beyond the state window is not served by this endpoint">>],{ok,false}}.
+{categorize,[-32602,<<"request declined: this endpoint will not serve this request">>,<<"invalid api key: historical state read beyond the state window is not served by this endpoint">>],{ok,invalid_params}}.

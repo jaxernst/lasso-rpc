@@ -426,25 +426,25 @@ defmodule LassoCore.Classify do
   # claim.
   @spec categorize_with_claim(integer(), String.t() | nil, term()) ::
           {atom(), atom(), constraint_claim()}
-  defp categorize_with_claim(code, message, data) do
-    if history_refusal?(code, message, data),
-      do: {:capability_violation, :message_pattern, :unknown},
-      else: evidence_claim(code, message, data)
-  end
-
-  defp evidence_claim(code, message, data) when is_binary(data) do
+  defp categorize_with_claim(code, message, data) when is_binary(data) do
     if revert_data?(data),
       do: {:execution_revert, :data_selector, :unknown},
-      else: do_categorize(code, message)
+      else: refusal_claim(code, message, data)
   end
 
-  defp evidence_claim(code, message, %{"data" => inner}) when is_binary(inner) do
+  defp categorize_with_claim(code, message, %{"data" => inner} = data) when is_binary(inner) do
     if revert_data?(inner),
       do: {:execution_revert, :data_selector, :unknown},
-      else: do_categorize(code, message)
+      else: refusal_claim(code, message, data)
   end
 
-  defp evidence_claim(code, message, _data), do: do_categorize(code, message)
+  defp categorize_with_claim(code, message, data), do: refusal_claim(code, message, data)
+
+  defp refusal_claim(code, message, data) do
+    if history_refusal?(code, message, data),
+      do: {:capability_violation, :message_pattern, :unknown},
+      else: do_categorize(code, message)
+  end
 
   defp do_categorize(@invalid_request, message) when is_binary(message) do
     {message, complete?} = claim_message(message)
