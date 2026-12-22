@@ -2137,7 +2137,7 @@ defmodule Lasso.RPC.Transport.WebSocket.Connection do
 
     if max_attempts == :infinity or state.reconnect_attempts < max_attempts do
       delay = Reconnect.delay(state.endpoint.reconnect_interval, state.reconnect_attempts)
-      total_delay = Reconnect.wait(delay, :rand.uniform(delay + 1) - 1)
+      total_delay = Reconnect.wait(delay, delay)
       jitter = delay - total_delay
       max_label = if max_attempts == :infinity, do: "", else: "/#{max_attempts}"
 
