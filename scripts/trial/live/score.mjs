@@ -126,7 +126,7 @@ function secondary(lasso, results, hostNote) {
 }
 
 // Lasso's verdict on one workload. `actionsByCandidate` holds each candidate's scored actions;
-// `gaps` are run-level reasons the evidence is too weak to judge. Comparisons are computed and
+// `gaps` are reasons the evidence is too weak to judge, for the run or this workload. Comparisons are computed and
 // returned even when the verdict is inconclusive, so their counts are never lost.
 export function verdict(results, actionsByCandidate, gaps, scoring = SCORING, hostNote = "") {
   const lasso = results.find((r) => r.candidate === "lasso");

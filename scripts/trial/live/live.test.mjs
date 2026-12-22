@@ -6,8 +6,8 @@ import path from "node:path";
 import { spawn, spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
 import { actionOutcome, apportion, callBreakdown, directionalPossible, holm, requestOutcome, signTest, tally, validateSummary, verdict } from "./score.mjs";
-import { runGaps, scoreRun } from "./evidence.mjs";
-import { Recorder, forwarded, isRateLimited, peakPerSecond, retryAfterSeconds } from "./proxy.mjs";
+import { loadRun, runGaps, scoreRun } from "./evidence.mjs";
+import { Recorder, WindowLimiter, forwarded, isRateLimited, peakPerSecond, replayWindow, retryAfterSeconds } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { aggregate3, encode, requestKey } from "./apps.mjs";
 
@@ -221,12 +221,42 @@ test("rate limits are recognized and Retry-After is read in both forms", () => {
   assert.equal(retryAfterSeconds(null), null);
 });
 
-test("the proxy paces every kind of call to an upstream under its ceiling and drops none", async () => {
+test("the window limiter lets a run-3-like series through untouched and delays only past the cap", () => {
+  // Two requests per action every 400 ms, a third every 1.2 s, then one busy second of nine.
+  const series = [];
+  for (let k = 0; k < 60; k++) {
+    series.push({ at: k * 400, n: 1 }, { at: k * 400 + 3, n: 1 });
+    if (k % 3 === 0) series.push({ at: k * 400 + 120, n: 1 });
+  }
+  for (let i = 0; i < 9; i++) series.push({ at: 30_000 + i * 10, n: 1 });
+  assert.equal(peakPerSecond(series), 9);
+  assert.ok(replayWindow(series, 10).every((w) => w === 0), "nothing waits under a cap of 10");
+  const over = [...series, { at: 30_090, n: 1 }, { at: 30_100, n: 1 }, { at: 30_110, n: 1 }];
+  const waits = replayWindow(over, 10);
+  assert.deepEqual(waits.slice(-3), [0, 900, 900], "the 11th and 12th in one second wait for the window to slide");
+  assert.ok(waits.slice(0, -2).every((w) => w === 0));
+  assert.equal(peakPerSecond(over.map((e, i) => ({ at: e.at + waits[i], n: e.n }))), 10);
+  // A batch counts per element.
+  assert.deepEqual(replayWindow([{ at: 0, n: 6 }, { at: 1, n: 5 }, { at: 2, n: 4 }], 10), [0, 999, 998]);
+});
+
+test("paced comes from the limiter's decision, never from elapsed time", async () => {
+  // A busy host: every clock read is 5 ms after the last.
+  let now = 0;
+  const limiter = new WindowLimiter(1000, () => (now += 5));
+  for (let i = 0; i < 50; i++) assert.equal((await limiter.take(1)).waited, false);
+  const tight = new WindowLimiter(2, () => performance.now());
+  const takes = await Promise.all([tight.take(1), tight.take(1), tight.take(1)]);
+  assert.deepEqual(takes.map((t) => t.waited), [false, false, true]);
+  assert.ok(takes[2].at - takes[0].at >= 999);
+});
+
+test("the proxy limits every kind of call to an upstream under its ceiling and drops none", async () => {
   const dir = scratch();
   const t0 = performance.now();
   const clock = () => performance.now() - t0;
   const mock = await startMockUpstream({ latencyMs: 1 });
-  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 1000, clock, ceilings: { up: { rps: 20, burst: 4 } } });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 1000, clock, ceilings: { up: { perSecond: 10 } } });
   const urls = {};
   for (const tag of ["eligibility", "reference", "lasso", "viem"]) urls[tag] = await recorder.listen(tag, "up", mock.url);
   const post = (tag, body) => fetch(urls[tag], { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body) }).then((r) => r.json());
@@ -245,14 +275,70 @@ test("the proxy paces every kind of call to an upstream under its ceiling and dr
   assert.ok(answers.every((a) => (Array.isArray(a) ? a.every((x) => "result" in x) : "result" in a)), "every call was answered");
   const calls = fs.readFileSync(path.join(dir, "calls.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l));
   assert.equal(calls.filter(forwarded).length, sends.length);
-  const elements = calls.reduce((n, c) => n + c.items.length, 0);
-  assert.equal(elements, 32);
-  assert.ok(peakPerSecond(calls.map((c) => ({ at: c.sentAt, n: c.items.length }))) <= 24);
+  const elements = (cs) => cs.reduce((n, c) => n + c.items.length, 0);
+  assert.equal(elements(calls), 32);
+  assert.ok(peakPerSecond(calls.map((c) => ({ at: c.sentAt, n: c.items.length }))) <= 10);
   assert.ok(calls.some((c) => c.paced && c.queuedMs > 0), "waits are recorded");
+  assert.ok(elements(calls.filter((c) => !c.paced)) <= 10, "only requests the limiter held are marked paced");
+  assert.ok(calls.filter((c) => !c.paced).every((c) => c.queuedMs === undefined));
   const report = recorder.rateReport().up;
-  assert.ok(report.maxObservedPerSecond <= 24 && report.pacedRequests > 0, JSON.stringify(report));
-  // 32 elements at 20 per second after a burst of 4 take at least 1.4 s.
-  assert.ok(Math.max(...calls.map((c) => c.sentAt)) >= 1300);
+  assert.ok(report.maxObservedPerSecond <= 10 && report.pacedRequests > 0, JSON.stringify(report));
+  // 32 elements at 10 per window need four windows.
+  assert.ok(Math.max(...calls.map((c) => c.sentAt)) >= 2900);
+});
+
+test("a limiter delay on an action that was not useful voids its workload, live and on rescore", () => {
+  const holder = "0x" + "11".repeat(20);
+  const workloads = [{ id: "w", label: "w", source: "s", deadlineMs: 1000, actions: [[[{ method: "eth_getBalance", params: [holder, "{block}"] }]]] }];
+  const candidates = ["lasso", "erpc"];
+  const build = (pacedCandidate) => {
+    const records = [], references = {}, dispatches = [];
+    for (let round = 1; round <= 8; round++) {
+      const block = "0x" + (100 + round).toString(16);
+      const key = requestKey("eth_getBalance", [holder, block]);
+      references[key] = { key, agreed: true, sha: "a" };
+      for (const candidate of candidates) {
+        const schedAt = round * 10_000;
+        // erpc is late in round 8; everything else is useful.
+        const doneAt = schedAt + (candidate === "erpc" && round === 8 ? 1500 : 100);
+        records.push({ round, block, workload: "w", action: 0, candidate, sent: true, scheduledMs: schedAt, schedAt, doneAt, latencyMs: Math.round(doneAt - schedAt), requests: [{ method: "eth_getBalance", key, sha: "a", error: null, sentAt: schedAt, doneAt }] });
+        const paced = round === 8 && candidate === pacedCandidate ? { paced: true, queuedMs: 640.5 } : {};
+        dispatches.push({ t: schedAt, sentAt: schedAt + (paced.queuedMs ?? 0), ...paced, tag: candidate, up: "a", items: [{ method: "eth_getBalance", key }], batch: false, status: 200 });
+      }
+    }
+    return { records, references, dispatches };
+  };
+  const facts = { upstreams: [{ slug: "a", eligible: true }, { slug: "b", eligible: true }], heldRequests: {}, blockedMethods: {} };
+  const live = (pacedCandidate) => {
+    const { records, references, dispatches } = build(pacedCandidate);
+    return scoreRun({ workloads, candidates, records, references, dispatches, measureStartMs: 0, measureEndMs: 100_000, plannedRounds: 8, counters: null, facts });
+  };
+  const rescore = (pacedCandidate) => {
+    const { records, references, dispatches } = build(pacedCandidate);
+    const dir = scratch();
+    fs.mkdirSync(path.join(dir, "frozen"));
+    const lines = (rows) => rows.map((r) => JSON.stringify(r) + "\n").join("");
+    fs.writeFileSync(path.join(dir, "provenance.json"), JSON.stringify({ measureStartMs: 0, measureEndMs: 100_000, upstreams: facts.upstreams, heldRequests: {}, blockedMethods: {} }));
+    fs.writeFileSync(path.join(dir, "summary.json"), JSON.stringify({ candidates: candidates.map((id) => ({ id })), rounds: { planned: 8 } }));
+    fs.writeFileSync(path.join(dir, "frozen/workloads.json"), JSON.stringify(workloads));
+    fs.writeFileSync(path.join(dir, "calls.ndjson"), lines(dispatches));
+    fs.writeFileSync(path.join(dir, "references.ndjson"), lines(Object.values(references)));
+    fs.writeFileSync(path.join(dir, "requests.ndjson"), lines(records));
+    return scoreRun(loadRun(dir));
+  };
+  const row = (scored, c) => scored.workloads[0].results.find((r) => r.candidate === c);
+  for (const score of [live, rescore]) {
+    const notUseful = score("erpc");
+    assert.equal(notUseful.workloads[0].verdict, "inconclusive");
+    assert.match(notUseful.workloads[0].reason, /rate limiter delayed actions that were not useful \(erpc 1, longest wait 640.5 ms\)/);
+    assert.deepEqual([row(notUseful, "erpc").limiterDelayed, row(notUseful, "erpc").limiterDelayedNotUseful, row(notUseful, "erpc").limiterMaxWaitMs], [1, 1, 640.5]);
+    assert.deepEqual([row(notUseful, "lasso").limiterDelayed, row(notUseful, "lasso").limiterDelayedNotUseful], [0, 0]);
+    const usefulOnly = score("lasso");
+    assert.doesNotMatch(usefulOnly.workloads[0].reason, /rate limiter/);
+    assert.deepEqual([row(usefulOnly, "lasso").limiterDelayed, row(usefulOnly, "lasso").limiterDelayedNotUseful, row(usefulOnly, "lasso").limiterMaxWaitMs], [1, 0, 640.5]);
+  }
+  assert.deepEqual(rescore("erpc").workloads, live("erpc").workloads);
+  assert.deepEqual(rescore("lasso").workloads, live("lasso").workloads);
 });
 
 test("schema validation rejects outcomes that do not add up", () => {
@@ -297,7 +383,7 @@ test("a completed mock run exits 0 with a valid summary and never writes ROUTING
   assert.ok(!provenanceText.includes(out), "absolute run paths are stripped");
   for (const u of ["mock1", "mock2"]) {
     const c = summary.rateCeilings[u];
-    assert.ok(c.maxObservedPerSecond > 0 && c.maxObservedPerSecond <= c.rps + c.burst, JSON.stringify(c));
+    assert.ok(c.maxObservedPerSecond > 0 && c.maxObservedPerSecond <= c.perSecond, JSON.stringify(c));
   }
   const blocks = fs.readFileSync(path.join(out, "requests.ndjson"), "utf8").trim().split("\n").map((l) => JSON.parse(l).block);
   const warm = JSON.parse(fs.readFileSync(path.join(out, "warmup.ndjson"), "utf8").split("\n")[0]).block;
@@ -384,7 +470,7 @@ test("held requests and blocked methods make the same gaps live and on rescore",
 test("the proxy blocks methods outside the read-only list and counts them", async () => {
   const dir = scratch();
   const mock = await startMockUpstream({ latencyMs: 1 });
-  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 10, clock: () => performance.now(), ceilings: { up: { rps: 100, burst: 10 } } });
+  const recorder = new Recorder({ logFile: path.join(dir, "calls.ndjson"), throttleFile: path.join(dir, "throttles.ndjson"), maxDispatches: 10, clock: () => performance.now(), ceilings: { up: { perSecond: 100 } } });
   const url = await recorder.listen("lasso", "up", mock.url);
   const res = await fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify({ jsonrpc: "2.0", id: 1, method: "eth_sendRawTransaction", params: ["0x00"] }) });
   assert.equal(res.status, 403);

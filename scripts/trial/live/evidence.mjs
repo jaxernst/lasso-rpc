@@ -33,6 +33,44 @@ export function runGaps({ stopReason, upstreams = [], heldRequests = {}, blocked
   return gaps;
 }
 
+// The longest rate-limiter wait on each action's own requests in milliseconds, or null when the
+// limiter held none of them. A dispatch
+// belongs to an action when the same candidate sent it, it carries one of the action's request keys
+// and it reached the proxy while the action ran (from 2 ms before its scheduled time, since a timer
+// can fire that early, to its completion). Hedges and retries of those requests count; an action
+// with no recorded times matches on keys alone.
+export function limiterWaits(actions, dispatches) {
+  const paced = dispatches.filter((d) => d.paced);
+  return actions.map((a) => {
+    if (!a.requests?.length) return null;
+    const keys = new Set(a.requests.map((q) => q.key));
+    const start = a.schedAt ?? a.scheduledMs;
+    const end = a.doneAt ?? (start === undefined ? undefined : start + a.latencyMs);
+    const during = (t) => start === undefined || (t >= start - 2 && t <= end);
+    const mine = paced.filter((d) => d.tag === a.candidate && during(d.t) && d.items.some((i) => keys.has(i.key)));
+    return mine.length ? Math.max(...mine.map((d) => d.queuedMs ?? 0)) : null;
+  });
+}
+
+// Per candidate in one workload: actions the limiter delayed, those of them that were not useful,
+// and the longest wait.
+export function limiterDelayCounts(actions) {
+  const delayed = actions.filter((a) => a.limiterWaitMs !== null && a.limiterWaitMs !== undefined);
+  return {
+    limiterDelayed: delayed.length,
+    limiterDelayedNotUseful: delayed.filter((a) => a.outcome !== "useful").length,
+    limiterMaxWaitMs: delayed.reduce((max, a) => Math.max(max, a.limiterWaitMs), 0),
+  };
+}
+
+// A workload is inconclusive when the limiter delayed any action that was not useful, for any
+// candidate: the wait, not the candidate, may have cost it the deadline. Delays on useful actions
+// are reported and void nothing.
+export function limiterGaps(countsByCandidate) {
+  const hit = Object.entries(countsByCandidate).filter(([, n]) => n.limiterDelayedNotUseful > 0);
+  return hit.length ? [`the rate limiter delayed actions that were not useful (${hit.map(([c, n]) => `${c} ${n.limiterDelayedNotUseful}, longest wait ${n.limiterMaxWaitMs} ms`).join("; ")})`] : [];
+}
+
 // Scores every scheduled action. `records` has one entry per round, workload, action and
 // candidate; a record with `sent: false` was never sent. `references` maps request keys to
 // { agreed, sha }. `facts` are the run-level facts runGaps reads, plus the host load.
@@ -58,6 +96,8 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
     if (roundsRun.has(round)) continue;
     for (const w of workloads) for (let action = 0; action < w.actions.length; action++) for (const c of candidates) scored.push({ round, workload: w.id, action, candidate: c, outcome: "neverSent", attempts: 0 });
   }
+  const waits = limiterWaits(scored, dispatches);
+  scored.forEach((a, i) => { a.limiterWaitMs = waits[i]; });
 
   const breakdown = {}, crossCheck = {}, bypass = {};
   for (const c of candidates) {
@@ -84,6 +124,7 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
 
   const results = workloads.map((w) => {
     const actionsByCandidate = Object.fromEntries(candidates.map((c) => [c, scored.filter((a) => a.workload === w.id && a.candidate === c)]));
+    const limiter = Object.fromEntries(candidates.map((c) => [c, limiterDelayCounts(actionsByCandidate[c])]));
     const rows = candidates.map((c) => {
       const t = tally(actionsByCandidate[c]);
       const b = breakdown[c].perWorkload[w.id];
@@ -91,10 +132,10 @@ export function scoreRun({ workloads, candidates, records, references, dispatche
         candidate: c, total: t.total, useful: t.useful, late: t.late, wrong: t.wrong, errors: t.errors, p50Ms: t.p50Ms, p95Ms: t.p95Ms,
         calls: b.request + b.retry + b.hedge + b.probe,
         scheduled: t.scheduled, verified: t.total, neverSent: t.neverSent, unverifiable: t.unverifiable, attempts: t.attempts,
-        usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, callsBreakdown: b,
+        usefulByRound: t.usefulByRound, usefulRoundSd: t.usefulRoundSd, ...limiter[c], callsBreakdown: b,
       };
     });
-    const v = verdict(rows, actionsByCandidate, gaps, SCORING, hostNote);
+    const v = verdict(rows, actionsByCandidate, [...gaps, ...limiterGaps(limiter)], SCORING, hostNote);
     return { id: w.id, label: w.label, source: w.source, deadlineMs: w.deadlineMs, verdict: v.verdict, reason: v.reason, winners: v.winners, fixUrl: null, comparisons: v.comparisons, results: rows };
   });
 

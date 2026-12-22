@@ -24,30 +24,26 @@
   },
   "rateCeilings": {
     "batchCounting": "Every element of a JSON-RPC batch counts as one request, for every provider. No provider here documents batch accounting the runner can rely on, and per element is the conservative reading.",
-    "window": "The proxy paces each upstream with a token bucket: at most burst requests at once, refilled at rps per second, so no one-second window carries more than rps + burst requests.",
+    "window": "The proxy caps each upstream at perSecond requests in any sliding one-second window, first in, first out. A batch larger than the cap goes out alone into an empty window.",
     "publicnode": {
-      "rps": 10,
-      "burst": 10,
+      "perSecond": 20,
       "source": null,
-      "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 10 per second is a conservative default matching the BlockPI public-tier figure; earlier runs peaked at 16 requests in one second with no 429."
+      "reason": "PublicNode publishes no per-client limit for its keyless endpoints. 20 per second is a conservative default above the busiest second recorded in earlier runs, 16 requests with no 429."
     },
     "blockpi": {
-      "rps": 8,
-      "burst": 2,
+      "perSecond": 10,
       "source": "https://blockpi.io/blog/important-update-request-rate-changes-for-blockpi-services-dc0bc993c73e",
-      "reason": "BlockPI lists 10 requests per second for its public tier; rate 8 with burst 2 keeps every one-second window at or under 10."
+      "reason": "BlockPI's published public-tier limit is 10 requests per second."
     },
     "drpc": {
-      "rps": 10,
-      "burst": 5,
+      "perSecond": 10,
       "source": "https://docs.drpc.org/howitworks/ratelimiting",
       "reason": "dRPC publishes its free-tier limit in compute units per minute per IP, not requests; 10 per second is a conservative default that is not converted from those units."
     },
     "mock": {
-      "rps": 50,
-      "burst": 10,
+      "perSecond": 60,
       "source": null,
-      "reason": "Local mock upstreams. A low ceiling makes the tests exercise pacing."
+      "reason": "Local mock upstreams. A low ceiling makes the tests exercise the limiter."
     }
   }
 }

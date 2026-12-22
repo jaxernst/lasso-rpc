@@ -1,7 +1,7 @@
 // A recording proxy in front of each upstream. Every candidate gets its own port per upstream, so
 // each dispatch is tagged with the candidate that sent it. The proxy logs one line per dispatch
 // (no addresses, no headers), keeps its own counters as a cross-check on that log, forwards only
-// read-only methods, paces every upstream under its rate ceiling, forwards nothing while a hold file
+// read-only methods, keeps every upstream under its requests-per-second ceiling, forwards nothing while a hold file
 // exists, refuses to forward once the run's dispatch budget is spent, and pauses every sender to an
 // upstream that asks it to slow down.
 import http from "node:http";
@@ -49,29 +49,65 @@ export function peakPerSecond(events) {
   return peak;
 }
 
-// A first-in, first-out token bucket: `take(n)` resolves once n requests may go out, so at most
-// `burst` go at once and the bucket refills at `rps` per second. A batch larger than the burst
-// waits for a full bucket and then runs it into debt, which later requests wait out.
-class Pacer {
-  constructor({ rps, burst }, clock) {
-    this.rate = rps / 1000;
-    this.burst = burst;
-    this.tokens = burst;
-    this.last = null;
+// A first-in, first-out cap on requests per sliding one-second window: a send at time t counts
+// against every window that holds t, so no window of 1000 ms carries more than `perSecond`. A batch
+// counts once per element; one larger than the cap goes out alone into an empty window.
+// Milliseconds from `now` until n more requests fit a window of at most `cap`, given earlier sends
+// of { at, n }; 0 when they fit already.
+export function windowWaitMs(sent, n, now, cap) {
+  const live = sent.filter((e) => now - e.at < 1000);
+  let inWindow = live.reduce((sum, e) => sum + e.n, 0);
+  if (inWindow === 0 || inWindow + n <= cap) return 0;
+  for (const e of live) {
+    inWindow -= e.n;
+    if (inWindow === 0 || inWindow + n <= cap) return e.at + 1000 - now;
+  }
+  return 0;
+}
+
+// Replays arrivals of { at, n }, in order, through a first-in, first-out window of `cap` and
+// returns each one's wait in milliseconds, so recorded send times can be checked offline.
+export function replayWindow(arrivals, cap) {
+  const sent = [];
+  let last = -Infinity;
+  return arrivals.map(({ at, n }) => {
+    let t = Math.max(at, last);
+    for (let ms = windowWaitMs(sent, n, t, cap); ms > 0; ms = windowWaitMs(sent, n, t, cap)) t += ms;
+    sent.push({ at: t, n });
+    last = t;
+    return t - at;
+  });
+}
+
+export class WindowLimiter {
+  constructor(perSecond, clock) {
+    this.cap = perSecond;
     this.clock = clock;
+    this.sent = [];
+    this.waiting = 0;
     this.tail = Promise.resolve();
   }
 
+  // Resolves to { at, waited } once n requests may go out at `at`. `waited` is true only when the
+  // limiter held this request: the window was full, or earlier requests were already waiting.
+  waitMs(n, now) {
+    while (this.sent.length && now - this.sent[0].at >= 1000) this.sent.shift();
+    return windowWaitMs(this.sent, n, now, this.cap);
+  }
+
   take(n) {
+    const now = this.clock();
+    if (this.waiting === 0 && this.waitMs(n, now) === 0) {
+      this.sent.push({ at: now, n });
+      return Promise.resolve({ at: now, waited: false });
+    }
+    this.waiting++;
     const turn = this.tail.then(async () => {
-      for (;;) {
-        const now = this.clock();
-        if (this.last !== null) this.tokens = Math.min(this.burst, this.tokens + (now - this.last) * this.rate);
-        this.last = now;
-        const need = Math.min(n, this.burst);
-        if (this.tokens >= need) { this.tokens -= n; return; }
-        await sleep((need - this.tokens) / this.rate);
-      }
+      for (let ms = this.waitMs(n, this.clock()); ms > 0; ms = this.waitMs(n, this.clock())) await sleep(ms);
+      const at = this.clock();
+      this.sent.push({ at, n });
+      this.waiting--;
+      return { at, waited: true };
     });
     this.tail = turn;
     return turn;
@@ -91,7 +127,7 @@ export class Recorder {
     this.holdFile = null;
     this.holdSeenMs = null;
     this.ceilings = ceilings;
-    this.pacers = {};
+    this.limiters = {};
     this.sent = {};
     this.paced = {};
     this.maxQueuedMs = {};
@@ -111,18 +147,18 @@ export class Recorder {
   pauseLeftMs(slug) { return Math.max(0, (this.pausedUntil[slug] ?? 0) - this.clock()); }
 
   // Requests forwarded to each upstream against its ceiling: the busiest one-second window, how
-  // many waited for the pacer and the longest wait.
+  // many the limiter held and the longest wait.
   rateReport() {
-    return Object.fromEntries(Object.keys(this.pacers).map((slug) => [slug, {
-      ...this.ceilings[slug], maxObservedPerSecond: peakPerSecond(this.sent[slug]), pacedRequests: this.paced[slug] ?? 0, maxQueuedMs: this.maxQueuedMs[slug] ?? 0,
+    return Object.fromEntries(Object.keys(this.limiters).map((slug) => [slug, {
+      perSecond: this.ceilings[slug].perSecond, maxObservedPerSecond: peakPerSecond(this.sent[slug]), pacedRequests: this.paced[slug] ?? 0, maxQueuedMs: this.maxQueuedMs[slug] ?? 0,
     }]));
   }
 
   // Starts a listener that forwards to `url` and tags dispatches with `tag`.
   async listen(tag, slug, url) {
     const ceiling = this.ceilings[slug];
-    if (!(ceiling?.rps > 0 && ceiling?.burst >= 1)) throw new Error(`upstream ${slug} has no rate ceiling`);
-    this.pacers[slug] ??= new Pacer(ceiling, this.clock);
+    if (!(ceiling?.perSecond >= 1)) throw new Error(`upstream ${slug} has no rate ceiling`);
+    this.limiters[slug] ??= new WindowLimiter(ceiling.perSecond, this.clock);
     this.sent[slug] ??= [];
     const server = http.createServer((req, res) => this.#handle(tag, slug, url, req, res));
     server.keepAliveTimeout = 30_000;
@@ -148,11 +184,10 @@ export class Recorder {
     }
     let gone = false;
     res.on("close", () => { if (!res.writableFinished) gone = true; });
-    await this.pacers[slug].take(items.length);
-    const sentAt = this.clock();
+    const { at: sentAt, waited } = await this.limiters[slug].take(items.length);
     const queuedMs = Math.round((sentAt - startMs) * 10) / 10;
-    const pacing = queuedMs >= 1 ? { queuedMs, paced: true } : {};
-    if (pacing.paced) {
+    const pacing = waited ? { queuedMs, paced: true } : {};
+    if (waited) {
       this.paced[slug] = (this.paced[slug] ?? 0) + 1;
       this.maxQueuedMs[slug] = Math.max(this.maxQueuedMs[slug] ?? 0, queuedMs);
     }
