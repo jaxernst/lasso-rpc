@@ -115,6 +115,15 @@ defmodule Lasso.Integration.LogEvidenceTest do
     defp evidence(conn, request, {:slow_by_number, _ms, block}, :header),
       do: evidence(conn, request, block, :header)
 
+    # The header comes `ms` late; receipts at once.
+    defp evidence(conn, request, {:slow_header, ms, block}, :header) do
+      Process.sleep(ms)
+      evidence(conn, request, block, :header)
+    end
+
+    defp evidence(conn, request, {:slow_header, _ms, block}, :receipts),
+      do: evidence(conn, request, block, :receipts)
+
     # The first `n` evidence reads get `first`, every later one `later`.
     defp evidence(conn, request, {:counted, key, n, first, later}, part) do
       seen = :persistent_term.get(key, 0)
@@ -1532,6 +1541,49 @@ defmodule Lasso.Integration.LogEvidenceTest do
     assert calls() == reads
     assert_receive {:evidence_ref, "b", "eth_getBlockReceipts", ref}
     assert String.to_integer(String.trim_leading(ref, "0x"), 16) == pair_number(second)
+  end
+
+  test "receipts read beside a slower header wait for it and prove the block", %{chain: chain} do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:slow_header, 100, {:padded, {:blocks, pair_blocks()}}}
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}], pair_head())
+    await_head(chain, pair_number(second))
+
+    assert get_block_logs(chain, first)["result"] == first["logs"]
+    assert_verdict(:matched, :independent)
+    assert_receive {:evidence_ref, "b", "eth_getBlockReceipts", _hash}
+    calls()
+
+    assert get_block_logs(chain, second)["result"] == second["logs"]
+    assert_verdict(:matched, :independent)
+    assert_receive {:evidence_ref, "b", "eth_getBlockReceipts", ref}
+    assert String.to_integer(String.trim_leading(ref, "0x"), 16) == pair_number(second)
+
+    assert calls() == %{
+             {"a", "eth_getLogs"} => 1,
+             {"b", "eth_getBlockByNumber"} => 1,
+             {"b", "eth_getBlockReceipts"} => 1
+           }
+  end
+
+  test "a block another profile verified is not read beside its header again", %{chain: chain} do
+    [first, second] = pair()
+    logs = pair_logs()
+    evidence = {:padded, {:blocks, pair_blocks()}}
+    other = other_profile(chain)
+    add_upstreams(chain, [{"a", logs, evidence}, {"b", logs, evidence}], pair_head())
+    add_upstreams(chain, [{"x", logs, evidence}, {"y", logs, evidence}], pair_head(), other)
+    await_head(chain, pair_number(second))
+
+    assert get_block_logs(chain, first)["result"] == first["logs"]
+    assert_verdict(:matched, :independent)
+    calls()
+
+    path = "/rpc/profile/#{other}/priority/#{chain}"
+    assert get_block_logs(chain, first, path)["result"] == first["logs"]
+    assert_verdict(:matched, :independent)
+    assert calls() == %{{"x", "eth_getLogs"} => 1, {"y", "eth_getBlockByNumber"} => 1}
   end
 
   test "a bloom that rules the filter out answers without the receipts read beside it", %{

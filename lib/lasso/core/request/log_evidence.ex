@@ -308,10 +308,11 @@ defmodule Lasso.RPC.LogEvidence do
 
   # Receipts are read beside the header, by the same selector, on a chain whose last receipts
   # read was large, where reading them only after the header costs most: never for a block that
-  # may not exist yet, or for one whose header the node already holds.
+  # may not exist yet, for one whose header the node already holds, or at a height where the
+  # node holds a verified block, which the header read most likely names.
   defp early?({chain_id, _profile} = scope, selector, head) do
     known?(selector, head) and Cache.get(scope, selector) == nil and
-      receipts_bytes(chain_id) >= @early_bytes
+      not Cache.verified_at?(chain_id, selector) and receipts_bytes(chain_id) >= @early_bytes
   end
 
   defp known?({:hash, _hash}, _head), do: true
@@ -571,9 +572,11 @@ defmodule Lasso.RPC.LogEvidence do
   defp spawn_read(route, chain_id, kind, selector, timeout_ms, header \\ nil) do
     :erlang.spawn_opt(
       fn ->
-        result = read(route, chain_id, kind, selector, timeout_ms)
+        {result, response} = read(route, chain_id, kind, selector, timeout_ms)
         header = if kind == :receipts and is_nil(header), do: header(timeout_ms), else: header
-        exit({:evidence, prove(result, kind, header)})
+        proof = prove(result, kind, header)
+        if response, do: Success.release_capacity(response, :log_evidence)
+        exit({:evidence, proof})
       end,
       [:monitor | heap(kind)]
     )
@@ -652,23 +655,20 @@ defmodule Lasso.RPC.LogEvidence do
     case RequestPipeline.execute_owned(scope, chain_id, method, params, opts) do
       {:ok, %Success{} = response, _ctx} ->
         if kind == :receipts, do: note_receipts(chain_id, response)
-        decoded = Success.decode_result(response)
-        Success.release_capacity(response, :log_evidence)
-
-        case decoded do
-          {:ok, nil} -> {:error, :evidence_unavailable}
-          {:ok, value} -> {:ok, value}
-          _unreadable -> {:error, :unreadable_evidence}
-        end
+        {decoded(Success.decode_result(response)), response}
 
       {:error, error, ctx} ->
         Capacity.release(error, :log_evidence)
-        {:error, error_reason(error, ctx)}
+        {{:error, error_reason(error, ctx)}, nil}
 
       _other ->
-        {:error, :evidence_error}
+        {{:error, :evidence_error}, nil}
     end
   end
+
+  defp decoded({:ok, nil}), do: {:error, :evidence_unavailable}
+  defp decoded({:ok, value}), do: {:ok, value}
+  defp decoded(_unreadable), do: {:error, :unreadable_evidence}
 
   defp note_receipts(chain_id, %Success{raw_bytes: bytes}) do
     :ets.insert(@table, {{chain_id, :receipts_bytes}, IO.iodata_length(bytes)})

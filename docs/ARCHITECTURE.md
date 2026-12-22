@@ -786,8 +786,10 @@ that they are that block's even if the upstream moves to another at its height, 
 shows that any waiting filter's bloom admits the block, unless the node already holds a verified block
 under the header's hash, which is then used and credited to the route that named the hash.
 On a chain whose last receipts read returned at least 256 KB, a fetch for a block at or below
-the consensus height whose header the node does not hold reads the receipts beside the header,
-by the same number or hash, and the read's process waits for the header to prove them. Receipts
+the consensus height whose header the node does not hold, at a height where the node holds no
+block verified for any profile, reads the receipts beside the header, by the same number or
+hash, and the read's process waits for the header to prove them, holding their bytes within the
+response byte budget until then. Receipts
 read by number that do not rebuild the header's root may be another block's at that height, so
 they are read once more by the header's hash on the same route, and only that second mismatch
 counts against it. When no waiting filter's bloom admits the block, the fetch ends with the
