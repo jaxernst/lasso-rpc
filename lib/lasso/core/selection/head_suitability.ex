@@ -171,11 +171,19 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
     %__MODULE__{
       requirement: requirement,
       band: band,
-      cadence: HeadCadence.with_seed(nil, plan.head_scope.policy.block_time_ms, now_ms),
+      cadence:
+        HeadCadence.with_seed(
+          measured_cadence(head_snapshot),
+          plan.head_scope.policy.block_time_ms,
+          now_ms
+        ),
       captured_at_ms: now_ms,
       evidence: evidence
     }
   end
+
+  defp measured_cadence(%HeadSnapshot{cadence: cadence}), do: cadence
+  defp measured_cadence(_unavailable), do: nil
 
   # Freshness is the observation layer's verdict, which honours an
   # observation's own longer window such as a slow HTTP poll interval. A
@@ -239,6 +247,8 @@ defmodule Lasso.RPC.Selection.HeadSuitability do
 
   def reference_refusal(snapshot, policy, height, observed_at_ms, instance) do
     band = HeadComparison.agreement_blocks(policy)
+    # The configured rate, never the measured one: the fastest measured window may be the
+    # answering upstream's own burst, which only independent agreement may widen the band for.
     cadence = HeadCadence.with_seed(nil, policy.block_time_ms, observed_at_ms)
 
     credit = fn reported_at_ms ->

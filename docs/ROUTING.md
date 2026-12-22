@@ -119,7 +119,16 @@ A profile with background observations off gets no round lag, so its
 moving-head reads keep strategy order even when another profile observes the
 same upstreams, and so do unobserved and stale routes. A read at a fixed block,
 in any profile, defers a route whose fresh observation stays short of that
-block even after crediting the blocks the chain could have produced since. A
+block even after crediting the blocks the chain could have produced since.
+The credit runs at the fastest block time the profile's upstreams have shown
+over the last five minutes, measured from windows of at least 10 s in which a
+route's head advanced, once eight such windows span 30 s. Until then it runs at
+twice the rate `block_time_ms` gives, 12 s when unset. Measuring keeps a chain
+that runs faster than its configured or default `block_time_ms` from deferring
+fresh routes behind an unobserved one for blocks they already have. In the
+first half minute or so after a start, before the measurement, a fresh route on
+such a chain can still be deferred that way; setting `block_time_ms` to the
+chain's real block time avoids it. A
 route whose round lag exceeds the band, and whose fresh observation stays more
 than the band below the height that round said it should have reached (its
 answer plus its lag), gets no such credit, so a measured laggard is deferred for

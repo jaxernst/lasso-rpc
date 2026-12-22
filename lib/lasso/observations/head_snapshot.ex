@@ -6,7 +6,9 @@ defmodule Lasso.Observations.HeadSnapshot do
   may estimate block age from one fresh observation without qualifying it as a
   corroborated reference. `latest_observed_height` is diagnostic and
   never qualifies another observation. Reference provenance identifies the
-  concrete fact selected from the supporting observations.
+  concrete fact selected from the supporting observations. `cadence` is the
+  chain's block cadence resolved from the scope's recent head-advance windows;
+  it is unmeasured until those windows qualify.
   """
 
   alias Lasso.Observations.{HeadCadence, HeadObservation, HeadReference}
@@ -35,6 +37,7 @@ defmodule Lasso.Observations.HeadSnapshot do
                 :latest_observed_at_ms,
                 :latest_observed_instance_id,
                 :latest_observed_transport,
+                :cadence,
                 route_heads: %{},
                 cadence_samples: %{}
               ]
@@ -59,6 +62,7 @@ defmodule Lasso.Observations.HeadSnapshot do
           computed_at_ms: integer(),
           valid_through_ms: integer(),
           revision: non_neg_integer(),
+          cadence: HeadCadence.t() | nil,
           cadence_samples: %{optional(tuple()) => HeadCadence.sample()},
           route_heads: %{{String.t(), HeadObservation.transport()} => route_head()},
           supporting_instances: [String.t()],

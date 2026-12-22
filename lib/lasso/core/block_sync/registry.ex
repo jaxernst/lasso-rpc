@@ -37,6 +37,9 @@ defmodule Lasso.BlockSync.Registry do
   @cache_retries 4
   @observation_retries 4
 
+  # Enough head-advance windows for one route to measure the chain's cadence by itself.
+  @route_cadence_windows 8
+
   @typedoc """
   An upstream's lag in blocks behind its scope's mark in a head round, the
   height it would have had to answer with to trail that mark by nothing (its
@@ -670,7 +673,7 @@ defmodule Lasso.BlockSync.Registry do
   defp sample_cadence(cadence, observation) do
     route = {observation.instance_id, observation.transport}
     cadence = HeadCadence.observe(cadence, route, observation.height, observation.observed_at_ms)
-    %{cadence | samples: Enum.take(cadence.samples, 1)}
+    %{cadence | samples: Enum.take(cadence.samples, @route_cadence_windows)}
   end
 
   defp refresh_scope_cache(chain_id, instance_id) do
@@ -689,11 +692,18 @@ defmodule Lasso.BlockSync.Registry do
           do: observation_and_cadence(value)
 
     snapshot = HeadComparison.derive(scope, Enum.map(rows, &elem(&1, 0)), now_ms, generation)
+    windows = for {_observation, %{samples: samples}} <- rows, do: samples
 
-    cadence_samples =
-      for {_observation, %{samples: [latest | _]}} <- rows, into: %{}, do: {latest.route, latest}
+    cadence =
+      %{anchors: %{}, samples: Enum.concat(windows)}
+      |> HeadCadence.prune(now_ms)
+      |> HeadCadence.resolve(nil)
 
-    snapshot = Map.put(snapshot, :cadence_samples, cadence_samples)
+    snapshot = %{
+      snapshot
+      | cadence: cadence,
+        cadence_samples: for([latest | _] <- windows, into: %{}, do: {latest.route, latest})
+    }
 
     if current_head_revision(scope.chain_id) == revision do
       :ets.insert(@table, {scope.cache_key, revision, generation, snapshot})

@@ -1,8 +1,10 @@
 defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
   use Lasso.Test.LassoIntegrationCase
 
-  alias Lasso.Observations.{HeadComparison, HeadObservation}
+  alias Lasso.BlockSync.Registry
+  alias Lasso.Observations.{HeadComparison, HeadObservation, HeadScope}
   alias Lasso.Providers.{Catalog, HeadEvidence}
+  alias Lasso.RPC.RoutingPlan
   alias Lasso.RPC.Selection.HeadSuitability
 
   test "a corroborator must have reported by the answer time", %{chain: chain} do
@@ -59,6 +61,84 @@ defmodule Lasso.RPC.Selection.HeadSuitabilityTest do
                "answerer"
              )
            )
+  end
+
+  # A 200 ms chain whose profile leaves `block_time_ms` unset, so the seed credits a block per
+  # 6 s. Upstreams a, b and c each advanced 50 blocks in every 10 s window and were last
+  # observed at 10,200 a second ago; the reserve was never observed. Each vector is the windows
+  # observed per upstream, then the cadence source, then a requested height and the verdict for
+  # upstream a. Four windows each measure a 200 ms cadence, which credits five blocks to a
+  # second-old observation; one window each measures nothing, and the seed credits one.
+  for {windows, source, vectors} <- [
+        {4, :measured,
+         [
+           {10_205, {0, :unknown, :within_credit}},
+           {10_206, {2, :against, :below_height}}
+         ]},
+        {1, :seed,
+         [
+           {10_201, {0, :unknown, :within_credit}},
+           {10_202, {2, :against, :below_height}}
+         ]}
+      ] do
+    test "#{windows} windows per upstream credit observations at the #{source} cadence", %{
+      chain: chain
+    } do
+      now = System.system_time(:millisecond)
+      plan = head_plan(chain)
+      on_exit(fn -> Registry.clear_chain(chain) end)
+
+      for instance <- ~w(a b c), window <- unquote(windows)..0//-1 do
+        report = observation(chain, instance, 10_200 - 50 * window, now - 1_000 - 10_000 * window)
+        assert :ok = Registry.put_observation(report)
+      end
+
+      {:ok, snapshot} = Registry.get_head_snapshot(plan.head_scope, plan.generation, now)
+
+      for {height, verdict} <- unquote(Macro.escape(vectors)) do
+        head =
+          HeadSuitability.capture(
+            plan,
+            "eth_getBlockByNumber",
+            %{block: {:number, height}},
+            nil,
+            snapshot,
+            now
+          )
+
+        assert head.cadence.source == unquote(source)
+        assert HeadSuitability.classify(head, {"a", :http}) == verdict
+        unobserved = HeadSuitability.classify(head, {"reserve", :http})
+        assert unobserved == {0, :unknown, :no_observation}
+      end
+    end
+  end
+
+  defp head_plan(chain) do
+    instances = ~w(a b c reserve)
+
+    %RoutingPlan{
+      profile: "head-suitability",
+      chain_id: chain,
+      generation: 0,
+      providers:
+        for instance <- instances do
+          %{
+            instance_id: instance,
+            transports: [:http],
+            head_freshness_ms: %{http: 30_000, ws: 30_000}
+          }
+        end,
+      provider_priorities: Map.new(Enum.with_index(instances)),
+      head_scope:
+        HeadScope.new(
+          "head-suitability",
+          chain,
+          instances,
+          ~w(a b c),
+          HeadEvidence.policy(nil)
+        )
+    }
   end
 
   defp observation(chain, instance, height, observed_at_ms) do

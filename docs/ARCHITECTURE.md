@@ -776,7 +776,10 @@ Per-provider GenServer managing block height tracking:
 The local ETS registry keeps the compatibility latest-height row and at most one
 validated HTTP fact and one validated WebSocket fact per physical upstream.
 The HTTP fact carries any qualified profile references captured before that
-poll began. Removing the final profile reference to an upstream clears its
+poll began. Each fact also keeps up to eight of its route's latest
+head-advance windows, each at least 10 s long, and a profile's snapshot
+resolves the chain's cadence from its upstreams' windows of the last five
+minutes. Removing the final profile reference to an upstream clears its
 retained facts; a profile reload does not leave a removed upstream voting.
 
 **Profile-scoped reference** (`Lasso.Providers.HeadEvidence` and
@@ -811,9 +814,15 @@ nothing. For the moving head, a route is deferred when the latest head round
 that judged its profile found its upstream more than the agreement band behind
 that round's mark; passive observations never change that verdict. For a
 numeric block, a route is deferred when its fresh observation stays short of
-the block even after crediting the blocks the chain could have produced since;
-a route whose round lag exceeds the band and whose observation stays more than
-the band below the height that round said it should have reached gets no credit.
+the block even after crediting the blocks the chain could have produced since,
+at the fastest block time the snapshot's cadence measured, or at twice the
+configured rate until it has measured one. The measured rate keeps a chain
+faster than its `block_time_ms` from deferring fresh routes behind unobserved
+ones; the response bound for answers above the reference still credits at the
+configured rate, since the fastest window may be the answering upstream's own
+burst. A route whose round lag exceeds the band and whose observation stays
+more than the band below the height that round said it should have reached gets
+no credit.
 A route fresh at the qualified reference height on a different hash is
 deferred too. A height-only report at the stored height renews the height
 and keeps the stored block hash, which still expires on the clock of the
