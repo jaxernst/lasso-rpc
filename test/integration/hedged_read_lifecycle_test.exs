@@ -173,7 +173,9 @@ defmodule Lasso.Integration.HedgedReadLifecycleTest do
       :telemetry.attach(
         handler,
         [:lasso, :rpc, :attempt, :terminal],
-        fn _event, _measurements, metadata, _config -> send(test, {:attempt_terminal, metadata}) end,
+        fn _event, _measurements, metadata, _config ->
+          send(test, {:attempt_terminal, metadata})
+        end,
         nil
       )
 

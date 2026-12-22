@@ -19,7 +19,7 @@ defmodule Lasso.RPC.RequestRunner do
 
   alias Lasso.RPC.RequestPipeline, as: Shell
   alias Lasso.RPC.Response.Capacity
-  alias LassoCore.{Budget, Classify, Ending, Engine, Request}
+  alias LassoCore.{Analysis, Budget, Classify, Ending, Engine, Request}
 
   @attempt_fields [:channel, :receipt, :identity, :attempt_deadline_us, :attempt]
   @attempt_context [:selected_provider, :circuit_breaker_state]
@@ -89,9 +89,10 @@ defmodule Lasso.RPC.RequestRunner do
     Process.flag(:trap_exit, trap)
   end
 
-  # Only client reads race. Reads whose answer the runner holds or rewrites (head policy,
-  # missing-block recovery) stay serial. A state read at a block number reports a missing block
-  # as an error, which steers the next send instead of holding an answer, so it can race.
+  # Only client reads race, and only while no head policy holds their answer. Log and trace
+  # reads stay serial at any block selector, as do reads whose missing block the runner recovers
+  # by holding the answer. A state read at a block number reports a missing block as an error,
+  # which steers the next send instead of holding an answer, so it can race.
   @pinned_state_reads ~w(eth_call eth_getBalance eth_getTransactionCount eth_getCode
                          eth_getStorageAt)
 
@@ -101,13 +102,18 @@ defmodule Lasso.RPC.RequestRunner do
            request: %{budget: %{execution_safety: :replay_safe}}
          } = ctx
        ) do
-    if is_nil(ctx.head_policy) and
-         (is_nil(MissingBlock.height(ctx)) or ctx.method in @pinned_state_reads),
-       do: :budgeted,
-       else: :none
+    if is_nil(ctx.head_policy) and races?(ctx), do: :budgeted, else: :none
   end
 
   defp hedge_policy(_ctx), do: :none
+
+  defp races?(ctx) do
+    cond do
+      Analysis.resource(ctx.method) in [:logs, :traces] -> false
+      ctx.method in @pinned_state_reads -> true
+      true -> is_nil(MissingBlock.height(ctx))
+    end
+  end
 
   defp step(state, event) do
     now = System.monotonic_time(:microsecond)
@@ -444,9 +450,10 @@ defmodule Lasso.RPC.RequestRunner do
         outcome = stop_run(run, stop)
         Capacity.release(outcome.result, :hedge_lost)
 
-        {observed, _report, _walk} =
+        {observed, _report, walk} =
           Shell.complete_candidate(attempt_walk(state.walk, run), outcome)
 
+        :ok = probe_overtaken(stop, observed, walk)
         entry = Map.merge(raced_entry(observed, stop), role(state, id))
         position = if reason == :winner, do: :before_last, else: :last
         ctx = RequestContext.runner_raced(state.walk.ctx, observed, entry, position)
@@ -459,6 +466,20 @@ defmodule Lasso.RPC.RequestRunner do
   after
     ProviderCapacity.release(run.lease)
   end
+
+  # An attempt cut short by a faster one gives its breaker nothing but asks for the probe its
+  # timeout would have, so a provider that stopped answering still leaves the rotation once its
+  # probes time out, while a slow one that answers them stays.
+  defp probe_overtaken(
+         :overtaken,
+         %{breaker_effect: :none, ending: Ending.deadline(dispatch_certainty: :dispatched)},
+         walk
+       ) do
+    _walk = Shell.effect(:request_probe, walk)
+    :ok
+  end
+
+  defp probe_overtaken(_stop, _observed, _walk), do: :ok
 
   defp raced_entry(%{ending: Ending.response(kind: :success)}, _stop),
     do: %{outcome: :success, category: nil, code: nil}

@@ -128,18 +128,30 @@ defmodule Lasso.Integration.HedgedReadTest do
     assert calls("system-next") == 0
   end
 
-  test "a log read waits on its provider without a hedge", %{chain: chain} do
-    setup_providers([
-      %{id: "logs-slow", priority: 10, behavior: answers_after("logs-slow", 400, [])},
-      %{id: "logs-next", priority: 20, behavior: answers_after("logs-next", 0, [])}
-    ])
+  @log_filters [
+    {"a block range", %{"fromBlock" => "0x1", "toBlock" => "0x1"}},
+    {"a tag range", %{"fromBlock" => "latest", "toBlock" => "latest"}},
+    {"a block hash", %{"blockHash" => "0x" <> String.duplicate("ab", 32)}}
+  ]
 
-    response = rpc(chain, "eth_getLogs", [%{"fromBlock" => "0x1", "toBlock" => "0x1"}])
+  for {shape, filter} <- @log_filters do
+    @tag filter: filter
+    test "a log read over #{shape} waits on its provider without a hedge", %{
+      chain: chain,
+      filter: filter
+    } do
+      setup_providers([
+        %{id: "logs-slow", priority: 10, behavior: answers_after("logs-slow", 400, [])},
+        %{id: "logs-next", priority: 20, behavior: answers_after("logs-next", 0, [])}
+      ])
 
-    assert %{"result" => []} = response
-    assert response["lasso_meta"]["selected_provider"]["id"] == "logs-slow"
-    assert calls("logs-slow") == 1
-    assert calls("logs-next") == 0
+      response = rpc(chain, "eth_getLogs", [filter])
+
+      assert %{"result" => []} = response
+      assert response["lasso_meta"]["selected_provider"]["id"] == "logs-slow"
+      assert calls("logs-slow") == 1
+      assert calls("logs-next") == 0
+    end
   end
 
   test "a raw transaction is sent once without a hedge", %{chain: chain} do

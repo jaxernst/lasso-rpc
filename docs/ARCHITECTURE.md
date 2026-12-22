@@ -541,13 +541,13 @@ methods and subscriptions, runs one attempt at a time. A read at a block number 
 for `eth_call`, `eth_getBalance`, `eth_getTransactionCount`, `eth_getCode` and
 `eth_getStorageAt`: these report a missing block as a `block_not_available` error, which steers
 the next send past candidates known to lag rather than holding an answer, so a race loses
-nothing the serial walk would serve. Block, receipt, log and trace reads at a block number stay
-serial. When a sent attempt has a fallback
-candidate and a send left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
+nothing the serial walk would serve. Block and receipt reads at a block number stay serial.
+`eth_getLogs` and trace reads, whose cost follows their params, never hedge at any block
+selector, a tag or block hash included. When a sent attempt has a fallback candidate and a send
+left, `LassoCore.Budget.hedge_after_ms/4` gives its hedge point: four
 times the route's recent latency over its successful answers
 (`AttemptProjection.success_latency/5`), no sooner than 200 ms, or 200 ms for an unmeasured
-route, and none when it would not come before the attempt's own timeout. `eth_getLogs` and trace reads, whose cost follows their params, never
-hedge. If the attempt is still the only one in flight at its hedge point, the runner delivers
+route, and none when it would not come before the attempt's own timeout. If the attempt is still the only one in flight at its hedge point, the runner delivers
 `:timeout` there and the Engine dispatches a `:hedge` to the next candidate, so at most two
 attempts race. A candidate on the upstream instance already in flight, over either transport,
 is skipped. A refused hedge walks on to the next candidate; a fallback failure while the
@@ -556,8 +556,10 @@ pending attempt. The first accepted answer or definitive error finishes, and the
 is stopped: an attempt sent after the winner is cancelled as `:superseded` and leaves no
 routing evidence, and an attempt sent before it was overtaken and closes as a deadline at that
 moment, the same evidence a cut-off attempt records. Cut before its own deadline, it gives the
-breaker nothing, since another route answered first; past that deadline it counts as the timeout
-it was. An attempt whose completion was already queued when it was stopped keeps that
+breaker nothing, since another route answered first, but asks `ProbeCoordinator` for the probe
+its timeout would have: a route that stopped answering still opens its circuit when two probes
+time out, and a slow route that answers its probes stays. Past its own deadline it counts as the
+timeout it was. An attempt whose completion was already queued when it was stopped keeps that
 completion. The request's attempt ledger marks a hedge with `role: :hedge`, records a kept
 completion as its success or error, and otherwise records the loser's outcome as `:overtaken`,
 `:superseded` or the caller's exit.
