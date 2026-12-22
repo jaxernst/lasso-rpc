@@ -589,6 +589,24 @@ submitted hash turns the send into a success with that hash. When no lookup find
 that could not answer leaves a send that may have broadcast indeterminate; otherwise the error
 stands.
 
+### Log address check
+
+An `eth_getLogs` request whose filter names one or more addresses carries that filter, as its
+params were encoded for the upstream, on every attempt. Before an HTTP or WebSocket attempt
+accepts a successful reply, `Lasso.Core.Transport.LogAddressCheck` reads the `address` of each
+log in the reply's `result` array in one streaming decode that keeps no copy of the logs, and
+the pure `LassoCore.LogAddress` compares each one with the filter as 20 bytes, so hex case
+never matters. One log from another contract makes the whole reply an invalid response with
+reason `log_address_mismatch`: its capacity lease is released, its attempt counts as a
+reliability failure, and the request fails over through its ordinary candidates and send
+budget. A request pinned without failover stays on its provider. When no candidate answers
+inside the filter, the client receives `-32000 Invalid upstream response`, never a trimmed or empty result. A filter
+with no address, a null address or an empty list is not checked. A reply the check cannot read
+(a log with no readable address, a result that is not an array, or a request whose own
+address is unreadable) is kept and emits `[:lasso, :upstream, :log_address_check]` with
+`outcome: :unverified`; a rejected reply emits the same event with `outcome: :foreign`. Block
+ranges and topics are not checked.
+
 ### Transport Implementations
 
 **HTTP Transport** (`Lasso.RPC.Transports.HTTP`)

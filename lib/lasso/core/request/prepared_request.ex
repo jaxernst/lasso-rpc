@@ -10,13 +10,14 @@ defmodule Lasso.RPC.PreparedRequest do
   alias Lasso.Core.Transport.UpstreamResponse
 
   @enforce_keys [:transport_id, :client_id, :method, :encoded]
-  defstruct @enforce_keys
+  defstruct @enforce_keys ++ [log_filter: :any]
 
   @type t :: %__MODULE__{
           transport_id: String.t(),
           client_id: term(),
           method: String.t(),
-          encoded: binary()
+          encoded: binary(),
+          log_filter: LassoCore.LogAddress.filter()
         }
 
   @spec new(map(), String.t()) :: {:ok, t()} | {:error, term()}
@@ -43,7 +44,8 @@ defmodule Lasso.RPC.PreparedRequest do
                transport_id: transport_id,
                client_id: client_id,
                method: method,
-               encoded: encoded
+               encoded: encoded,
+               log_filter: LassoCore.LogAddress.filter(method, Map.get(rpc_request, "params"))
              }}
 
           {:error, reason} ->

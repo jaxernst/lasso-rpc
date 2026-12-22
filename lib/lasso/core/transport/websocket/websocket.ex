@@ -17,7 +17,14 @@ defmodule Lasso.RPC.Transports.WebSocket do
 
   require Logger
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer}
-  alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
+
+  alias Lasso.Core.Transport.{
+    AttemptProtocol,
+    LogAddressCheck,
+    UpstreamAdmission,
+    UpstreamResponse
+  }
+
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.Providers.{Catalog, InstanceState}
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest, Response}
@@ -184,7 +191,9 @@ defmodule Lasso.RPC.Transports.WebSocket do
         client_id: prepared.client_id,
         context: context,
         deadline_us: deadline_us,
-        classification_context: Map.put(classification_context(channel), :method, prepared.method)
+        classification_context:
+          Map.put(classification_context(channel), :method, prepared.method),
+        log_filter: prepared.log_filter
       })
 
     io_ms = div(System.monotonic_time(:microsecond) - io_start_us, 1000)
@@ -223,7 +232,8 @@ defmodule Lasso.RPC.Transports.WebSocket do
           client_id: client_id,
           context: context,
           deadline_us: deadline_us,
-          classification_context: classification_context
+          classification_context: classification_context,
+          log_filter: LassoCore.LogAddress.filter(method, params)
         })
 
       {:error, reason} ->
@@ -288,6 +298,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
          context: context,
          deadline_us: deadline_us,
          classification_context: classification_context,
+         log_filter: log_filter,
          response_lease: response_lease
        }) do
     with :ok <- AttemptProtocol.send_started(context),
@@ -312,6 +323,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
         context: context,
         deadline_us: deadline_us,
         classification_context: classification_context,
+        log_filter: log_filter,
         response_lease: response_lease,
         started_us: send_started_us,
         connection: connection,
@@ -357,6 +369,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
          context: context,
          deadline_us: deadline_us,
          classification_context: classification_context,
+         log_filter: log_filter,
          response_lease: response_lease,
          started_us: started_us,
          connection: connection,
@@ -373,6 +386,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
           context: context,
           deadline_us: deadline_us,
           classification_context: classification_context,
+          log_filter: log_filter,
           response_lease: response_lease,
           started_us: accepted_at_us,
           connection: connection,
@@ -391,6 +405,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
           context: context,
           deadline_us: deadline_us,
           classification_context: classification_context,
+          log_filter: log_filter,
           response_lease: response_lease,
           started_us: started_us,
           connection: connection,
@@ -417,6 +432,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
                   context: context,
                   provider_id: provider_id,
                   classification_context: classification_context,
+                  log_filter: log_filter,
                   response_lease: response_lease,
                   io_duration_us: io_duration_us,
                   validated_at_us: validated_at_us
@@ -450,6 +466,7 @@ defmodule Lasso.RPC.Transports.WebSocket do
          context: context,
          provider_id: provider_id,
          classification_context: classification_context,
+         log_filter: log_filter,
          response_lease: response_lease,
          io_duration_us: io_duration_us,
          validated_at_us: validated_at_us
@@ -457,7 +474,13 @@ defmodule Lasso.RPC.Transports.WebSocket do
     finalized =
       case validation do
         {:ok, validated} ->
-          UpstreamResponse.finalize_unary(validated, raw_bytes, transport_id, client_id)
+          validated
+          |> UpstreamResponse.finalize_unary(raw_bytes, transport_id, client_id)
+          |> LogAddressCheck.check(log_filter, %{
+            provider_id: provider_id,
+            chain_id: Map.get(classification_context, :chain_id),
+            transport: :ws
+          })
 
         {:invalid, reason} ->
           {:invalid, reason}

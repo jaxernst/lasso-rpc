@@ -1,0 +1,39 @@
+%% LassoCore.LogAddress: each term after the first is {Function, Args, Result}, where Result is
+%% {ok, Value} or {raise, Class, Reason}. Filters read from sent params, one log's address
+%% against a filter, and the fold of logs into an answer's verdict.
+{module,'Elixir.LassoCore.LogAddress'}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>}]],
+        {ok,{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>]}}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => [<<"0xAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA">>,
+                                                  <<"0X00000000000000000000000000000000000000cc">>]}]],
+        {ok,{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>,
+                   <<0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0,204>>]}}}.
+{filter,[<<"eth_getLogs">>,[#{}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => nil}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => []}]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[]],{ok,any}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => <<"0xaaaa">>}]],{ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => [<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,
+                                                  <<"0xzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzzz">>]}]],
+        {ok,unchecked}}.
+{filter,[<<"eth_getLogs">>,[#{<<"address">> => 7}]],{ok,unchecked}}.
+{filter,[<<"eth_getBalance">>,[<<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>,<<"latest">>]],{ok,any}}.
+{log,[{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>]},
+      <<"0xAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAaAa">>],
+     {ok,inside}}.
+{log,[{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>]},
+      <<"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">>],
+     {ok,foreign}}.
+{log,[{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>]},
+      <<"0xaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa">>],
+     {ok,unreadable}}.
+{log,[{only,[<<170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170,170>>]},nil],
+     {ok,unreadable}}.
+{log,[any,<<"0xbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb">>],{ok,inside}}.
+{fold,[clean,inside],{ok,clean}}.
+{fold,[clean,unreadable],{ok,unverified}}.
+{fold,[unverified,inside],{ok,unverified}}.
+{fold,[unverified,foreign],{ok,foreign}}.
+{fold,[clean,foreign],{ok,foreign}}.
+{fold,[foreign,inside],{ok,foreign}}.
+{fold,[foreign,unreadable],{ok,foreign}}.

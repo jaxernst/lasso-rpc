@@ -116,6 +116,44 @@ defmodule Lasso.RPC.Transport.WebSocket.TransportProtocolTest do
     assert {:ok, %Response.Success{id: nil}, _io_ms} = Task.await(task)
   end
 
+  test "a log outside the sent address filter is an invalid response; one inside passes",
+       context do
+    wanted = "0x" <> String.duplicate("aa", 20)
+
+    for {address, expected} <- [
+          {"0x" <> String.duplicate("bb", 20), :invalid},
+          {"0x" <> String.duplicate("AA", 20), :ok}
+        ] do
+      request = %{
+        "jsonrpc" => "2.0",
+        "id" => 7,
+        "method" => "eth_getLogs",
+        "params" => [%{"address" => wanted}]
+      }
+
+      transport_id = "lasso-ws-logs-#{System.unique_integer([:positive])}"
+      assert {:ok, prepared} = PreparedRequest.new(request, transport_id)
+      task = Task.async(fn -> WebSocket.request_prepared(context.channel, prepared, 1_000) end)
+      assert_receive {:protocol_ws_send, ws_pid, ^transport_id, _payload}
+
+      :ok =
+        TestSupport.ProtocolWSClient.acknowledge(
+          ws_pid,
+          transport_id,
+          success_response(transport_id, [%{"address" => address, "logIndex" => "0x0"}])
+        )
+
+      case expected do
+        :invalid ->
+          assert {:error, %JError{data: %{reason: :log_address_mismatch}}, _io_ms} =
+                   Task.await(task)
+
+        :ok ->
+          assert {:ok, %Response.Success{id: 7}, _io_ms} = Task.await(task)
+      end
+    end
+  end
+
   @tag send_mode: :auto_success
   test "WebSocket unary requests pass through upstream admission", context do
     accepted_before = UpstreamAdmission.stats().accepted

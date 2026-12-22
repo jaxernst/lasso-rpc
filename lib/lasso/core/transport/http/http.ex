@@ -10,7 +10,14 @@ defmodule Lasso.RPC.Transports.HTTP do
   @behaviour Lasso.RPC.Transport
 
   alias Lasso.Core.Support.{ErrorClassifier, ErrorNormalizer, TransactionOutcome}
-  alias Lasso.Core.Transport.{AttemptProtocol, UpstreamAdmission, UpstreamResponse}
+
+  alias Lasso.Core.Transport.{
+    AttemptProtocol,
+    LogAddressCheck,
+    UpstreamAdmission,
+    UpstreamResponse
+  }
+
   alias Lasso.JSONRPC.Error, as: JError
   alias Lasso.RPC.{ExecutionEnvelope, PreparedRequest}
   alias Lasso.RPC.Response.Capacity
@@ -77,7 +84,10 @@ defmodule Lasso.RPC.Transports.HTTP do
     request_id = Map.get(rpc_request, "id")
 
     perform_request(
-      Map.put(channel, :method, method),
+      Map.merge(channel, %{
+        method: method,
+        log_filter: LassoCore.LogAddress.filter(method, params)
+      }),
       request_id,
       request_id,
       timeout,
@@ -90,7 +100,7 @@ defmodule Lasso.RPC.Transports.HTTP do
   @impl true
   def request_prepared(channel, %PreparedRequest{} = prepared, timeout) do
     perform_request(
-      Map.put(channel, :method, prepared.method),
+      Map.merge(channel, %{method: prepared.method, log_filter: prepared.log_filter}),
       prepared.transport_id,
       prepared.client_id,
       timeout,
@@ -195,7 +205,16 @@ defmodule Lasso.RPC.Transports.HTTP do
        ) do
     received_at_us = System.monotonic_time(:microsecond)
     tune_response_heap()
-    validation = UpstreamResponse.validate_unary(raw_bytes, upstream_id, client_id)
+
+    validation =
+      raw_bytes
+      |> UpstreamResponse.validate_unary(upstream_id, client_id)
+      |> LogAddressCheck.check(Map.get(channel, :log_filter, :any), %{
+        provider_id: channel.provider_id,
+        chain_id: Map.get(channel, :chain_id),
+        transport: :http
+      })
+
     validated_at_us = System.monotonic_time(:microsecond)
 
     settle_raw_response(%{
