@@ -6,9 +6,15 @@
 // action's place in the round (`seq`, identical for every candidate) and upstream, never by
 // candidate or by observed performance, and is frozen with sha256 before the first request.
 //
+// A dispatch meets a scheduled fault only when its request key belongs to exactly one action, so
+// every candidate's dispatches for an action, retries and hedges included, meet the same fault
+// whenever they arrive. Anything else (probes and background polls, a key several actions or
+// rounds share, a batch spanning actions) is unattributed: forwarded untouched and counted apart.
+//
 // Faults only hold, delay or refuse locally. A held dispatch is forwarded once on release, or never
 // if the candidate gave up or the stall has no answer. A lagged head read is answered with a real
-// earlier reply from the same upstream to the same request; block-pinned reads are never lagged.
+// earlier reply from the same upstream to the same read; with none to replay the fault goes
+// unexercised and the dispatch is forwarded. Block-pinned reads are never lagged.
 import crypto from "node:crypto";
 
 export const FAULT_KINDS = Object.freeze({
@@ -22,15 +28,31 @@ const SPEC_FIELDS = ["schema", "id", "label", "description", "seed", "headPoll",
 const PHASE_FIELDS = ["name", "rounds", "firstBurstActions", "faults"];
 const HISTORY_PER_KEY = 256;
 
-// A wallet or indexer polling the chain head, as viem's watchBlockNumber does. Only runs whose spec
-// sets `headPoll` include it; its answers are judged by the head staleness rule, not by agreement.
+// Multicall3.getBlockNumber() at latest: the head as the contract sees it. Each head-poll action
+// appends its index and the round's pinned block to the calldata, which the contract ignores, so
+// the read is a head read with a request key no other action shares.
+const MULTICALL3 = "0xca11bde05977b3631167028862be2a173976ca11";
+const GET_BLOCK_NUMBER = "0x42cbb15c";
+const pad = (hex) => String(hex).replace(/^0x/, "").toLowerCase().padStart(64, "0");
+const isBlockNumberCall = (method, params) => method === "eth_call" && String(params?.[0]?.to).toLowerCase() === MULTICALL3 && String(params?.[0]?.data ?? params?.[0]?.input).toLowerCase().startsWith(GET_BLOCK_NUMBER);
+
+// A dashboard polling the head: Multicall3.getBlockNumber() at latest. Only runs whose spec sets
+// `headPoll` include it; its answers are judged by the head staleness rule, not by agreement.
 export const HEAD_POLL = Object.freeze({
   id: "head-poll",
-  label: "Head poll: eth_blockNumber, as a wallet or indexer polls the chain head",
-  source: "https://github.com/wevm/viem/blob/main/src/actions/public/watchBlockNumber.ts",
+  label: "Head poll: Multicall3.getBlockNumber() at latest, as a dashboard polls the chain head",
+  source: "https://github.com/mds1/multicall/blob/main/src/Multicall3.sol",
   deadlineMs: 1000,
-  actions: Array.from({ length: 4 }, () => [[{ method: "eth_blockNumber", params: () => [] }]]),
+  actions: Array.from({ length: 4 }, (_, a) => [[{ method: "eth_call", params: (block) => [{ to: MULTICALL3, data: GET_BLOCK_NUMBER + pad(a.toString(16)) + pad(block) }, "latest"] }]]),
 });
+
+// The head a client-visible answer reports, for head reads; undefined otherwise.
+export function answerHead(method, params, result) {
+  if (method === "eth_blockNumber" && typeof result === "string") return Number(result);
+  if (method === "eth_getBlockByNumber" && typeof result?.number === "string") return Number(result.number);
+  if (isBlockNumberCall(method, params) && typeof result === "string" && /^0x[0-9a-f]+$/i.test(result)) return Number(BigInt(result));
+  return undefined;
+}
 
 export const sha256 = (data) => crypto.createHash("sha256").update(data).digest("hex");
 const unit = (...parts) => parseInt(sha256(parts.join("|")).slice(0, 8), 16) / 2 ** 32;
@@ -140,12 +162,9 @@ export function isHeadRead(method, params) {
   const at = BLOCK_ARG[method];
   return at !== undefined && (params?.[at] === undefined || HEAD_TAGS.has(params[at]));
 }
-const headKey = (method, params) => `${method}|${JSON.stringify(params ?? [])}`;
-const headOf = (method, result) => {
-  if (method === "eth_blockNumber" && typeof result === "string") return Number(result);
-  if (method === "eth_getBlockByNumber" && typeof result?.number === "string") return Number(result.number);
-  return undefined;
-};
+// The read a replay must match: the same request, except that every head-poll action is the same
+// getBlockNumber() read whatever its appended index.
+const headKey = (method, params) => (isBlockNumberCall(method, params) ? `eth_call|${MULTICALL3}|${GET_BLOCK_NUMBER}|${params?.[1] ?? "latest"}` : `${method}|${JSON.stringify(params ?? [])}`);
 
 // Is the candidate's head answer stale? Judged against the highest head any upstream really
 // returned through the proxy by the time the answer came back.
@@ -164,42 +183,36 @@ export class FaultInjector {
     this.exempt = new Set(exempt);
     this.cells = new Map(schedule.cells.map((c) => [`${c.round}|${c.seq}|${c.upstream}`, c.faults]));
     this.keys = new Map();
-    this.position = new Map();
-    this.started = new Map();
+    this.roundAt = [];
     this.ordinals = new Map();
     this.heads = {};
     this.realHeads = [];
     this.history = new Map();
   }
 
-  // Request keys of the round's actions, so a dispatch maps to its action whatever its timing. A
-  // key several actions send (the same reserves read for every lending user) maps to the latest of
-  // them the candidate has started.
-  beginRound(round, actions) {
+  // Request keys of the round's actions. A key that several actions send (the same reserves read
+  // for every lending user), or that an earlier round already sent, belongs to no action.
+  beginRound(round, actions, t) {
+    this.roundAt.push({ round, t });
     const owners = new Map();
     for (const { seq, keys } of actions) for (const k of new Set(keys)) if (k) owners.set(k, [...(owners.get(k) ?? []), seq]);
-    for (const [k, seqs] of owners) this.keys.set(k, { round, seqs });
+    for (const [k, seqs] of owners) this.keys.set(k, seqs.length === 1 && !this.keys.has(k) ? { round, seq: seqs[0] } : { shared: true });
   }
 
-  // The candidate started an action. Dispatches it sends without a workload key (probes, head
-  // reads) are placed at its latest started action.
-  enter(tag, round, seq) {
-    this.position.set(tag, { round, seq });
-    if (!this.started.has(tag)) this.started.set(tag, new Set());
-    this.started.get(tag).add(`${round}|${seq}`);
-  }
-
+  // The one action a dispatch serves, or why there is none.
   locate(tag, items) {
     if (this.exempt.has(tag)) return null;
-    const started = this.started.get(tag) ?? new Set();
-    for (const i of items) {
-      const owned = this.keys.get(i.key);
-      if (!owned) continue;
-      const seq = owned.seqs.length === 1 ? owned.seqs[0] : owned.seqs.filter((s) => started.has(`${owned.round}|${s}`)).at(-1);
-      if (seq !== undefined) return { round: owned.round, seq, via: "key" };
+    const found = new Map();
+    let reason = "no-workload-key";
+    for (const { key } of items) {
+      if (!key) continue;
+      const owned = this.keys.get(key);
+      if (!owned) reason = "unknown-key";
+      else if (owned.shared) reason = "shared-key";
+      else found.set(`${owned.round}|${owned.seq}`, owned);
     }
-    const at = this.position.get(tag);
-    return at ? { ...at, via: "position" } : null;
+    if (found.size === 1) return { ...found.values().next().value, via: "key" };
+    return { unattributed: found.size > 1 ? "several-actions" : reason };
   }
 
   // What to do with one candidate dispatch. Returns null (forward untouched) or a decision with
@@ -207,6 +220,7 @@ export class FaultInjector {
   decide({ tag, slug, parsed, items, t }) {
     const at = this.locate(tag, items);
     if (!at) return null;
+    if (at.unattributed) return { unattributed: at.unattributed };
     const faults = this.cells.get(`${at.round}|${at.seq}|${slug}`);
     if (!faults) return { at };
     const okey = `${tag}|${at.round}|${at.seq}|${slug}`;
@@ -218,7 +232,7 @@ export class FaultInjector {
       if (f.kind === "lag") {
         const single = parsed && !Array.isArray(parsed) && isHeadRead(parsed.method, parsed.params);
         const replay = single ? this.replay(slug, parsed, f.blocks, t) : null;
-        if (!replay) { skipped ??= { ...log, applied: false, skip: single ? "no-history" : "pinned" }; continue; }
+        if (!replay) { skipped ??= { ...log, applied: false, skip: single ? "unexercised-no-history" : "pinned" }; continue; }
         const body = JSON.stringify({ ...replay.json, id: parsed.id ?? null });
         return { at, log: { ...log, applied: true, replayHead: replay.head, currentHead: this.heads[slug], replayAgeMs: replay.ageMs }, holdMs: 0, respond: { status: 200, headers: {}, body } };
       }
@@ -239,7 +253,7 @@ export class FaultInjector {
   // Records a real reply from an upstream: its head, and head-read answers for later replay.
   observe({ slug, parsed, json, t }) {
     if (!parsed || Array.isArray(parsed) || !json || Array.isArray(json) || !("result" in json) || !isHeadRead(parsed.method, parsed.params)) return undefined;
-    const head = headOf(parsed.method, json.result);
+    const head = answerHead(parsed.method, parsed.params, json.result);
     if (head !== undefined) {
       this.heads[slug] = Math.max(this.heads[slug] ?? -Infinity, head);
       this.realHeads.push({ t, head, up: slug });

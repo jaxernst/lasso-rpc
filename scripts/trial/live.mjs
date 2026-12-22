@@ -12,7 +12,7 @@ import { APPS as BASE_APPS, materialize, requestKey } from "./live/apps.mjs";
 import { Recorder } from "./live/proxy.mjs";
 import { SCORING, requestOutcome, actionOutcome, tally, verdict, callBreakdown, validateSummary } from "./live/score.mjs";
 import { startMockUpstream } from "./live/mock-upstream.mjs";
-import { HEAD_POLL, FaultInjector, expandSchedule, headOutcome, parseSpec, roundPlan } from "./live/faults.mjs";
+import { HEAD_POLL, FaultInjector, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan } from "./live/faults.mjs";
 import { exposureReport, outcomeRow, phaseReport } from "./live/injected-report.mjs";
 
 const KIT = path.dirname(fileURLToPath(import.meta.url));
@@ -438,7 +438,7 @@ async function main() {
   if (o.mock) {
     for (const [i, u] of o.upstreams.entries()) {
       if (u.startsWith("dead")) { upstreamUrl[u] = `http://127.0.0.1:${await freePort()}`; continue; }
-      const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0 });
+      const m = await startMockUpstream({ latencyMs: 5 + 15 * i, wrongEvery: i === 1 ? 7 : 0, ...(injected ? { blockMs: 250 } : {}) });
       mocks.push(m);
       upstreamUrl[u] = m.url;
     }
@@ -583,7 +583,8 @@ async function main() {
       try {
         const result = await Promise.race([clients[cand](req.method, req.params, abort.signal), giveUp]);
         const text = JSON.stringify(result);
-        return { method: req.method, key: requestKey(req.method, req.params), sentMs, ms: clock() - sentMs, sha: sha256(text), bytes: text.length, error: null, ...(req.method === "eth_blockNumber" ? { head: Number(result) } : {}) };
+        const head = answerHead(req.method, req.params, result);
+        return { method: req.method, key: requestKey(req.method, req.params), sentMs, ms: clock() - sentMs, sha: sha256(text), bytes: text.length, error: null, ...(head !== undefined ? { head } : {}) };
       } catch (e) {
         return { method: req.method, key: requestKey(req.method, req.params), sentMs, ms: clock() - sentMs, sha: null, bytes: 0, error: sanitize(e.shortMessage ?? e.message).slice(0, 200) };
       } finally { clearTimeout(timer); }
@@ -599,10 +600,18 @@ async function main() {
     };
 
     // Picks the round's block: a few behind the lowest head the upstreams report.
+    // In an injected run every round gets a block no earlier round used, so each request key
+    // belongs to one round and late retries keep their round's faults.
+    const usedBlocks = new Set();
     const pickBlock = async () => {
-      await sleep(recorder.pauseLeftMs());
-      const heads = await Promise.all(eligible.map((u) => rpc(proxied.reference[u], "eth_blockNumber").then(Number)));
-      return "0x" + (Math.min(...heads) - 3).toString(16);
+      for (let tries = 0; ; tries++) {
+        await sleep(recorder.pauseLeftMs());
+        const heads = await Promise.all(eligible.map((u) => rpc(proxied.reference[u], "eth_blockNumber").then(Number)));
+        const block = Math.min(...heads) - 3;
+        if (!injector || !usedBlocks.has(block)) { usedBlocks.add(block); return "0x" + block.toString(16); }
+        if (tries >= 10) throw new Error(`the upstream heads did not pass block ${block}`);
+        await sleep(o.mock ? 100 : 3000);
+      }
     };
     let stopReason = null;
     const checkStop = () => {
@@ -618,7 +627,7 @@ async function main() {
     const runRound = async (round, workloadActions) => {
       const block = await pickBlock();
       const plan = roundPlan(APPS, round, workloadActions);
-      injector?.beginRound(round, plan.map((p) => ({ seq: p.seq, keys: materialize(p.app.actions[p.a], block).flat().map((r) => requestKey(r.method, r.params)) })));
+      injector?.beginRound(round, plan.map((p) => ({ seq: p.seq, keys: materialize(p.app.actions[p.a], block).flat().map((r) => requestKey(r.method, r.params)) })), clock());
       const slots = [];
       for (const { app, a, seq } of plan) {
         const rot = (round + a) % candidates.length;
@@ -631,7 +640,6 @@ async function main() {
         await sleep(scheduledMs - clock());
         if (checkStop()) break;
         const stages = materialize(s.app.actions[s.a], block);
-        injector?.enter(s.cand, round, s.seq);
         pending.push(runAction(s.cand, stages).then((r) => ({ round, block, workload: s.app.id, action: s.a, seq: s.seq, candidate: s.cand, scheduledMs, stages, ...r })));
       }
       const done = await Promise.all(pending);
@@ -641,7 +649,7 @@ async function main() {
     // Reference answers: every eligible upstream, through the reference tag, must return the same bytes.
     const references = async (done) => {
       const unique = new Map();
-      for (const d of done) for (const r of d.stages.flat()) { const k = requestKey(r.method, r.params); if (k) unique.set(k, r); }
+      for (const d of done) for (const r of d.stages.flat()) { const k = requestKey(r.method, r.params); if (k && !isHeadRead(r.method, r.params)) unique.set(k, r); }
       const out = {};
       for (const [key, r] of unique) {
         await sleep(recorder.pauseLeftMs());
@@ -808,7 +816,7 @@ async function main() {
           controls,
         },
         faults: { spec: o.spec.id, faulted: o.faulted, seed: o.spec.seed, scheduleSha256: frozen["schedule.json"], scheduledCells: schedule.cells.length, appliedDispatches: kinds, skippedDispatches: skips, realThrottles: recorder.realThrottles },
-        phases: phaseReport({ schedule, candidates, workloads: workloadIds, actions, dispatches }),
+        phases: phaseReport({ schedule, candidates, workloads: workloadIds, actions, dispatches, roundAt: injector.roundAt }),
         exposure: exposureReport({ schedule, candidates, actions, dispatches }),
       };
     })() : {};

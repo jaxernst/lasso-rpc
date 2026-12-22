@@ -5,8 +5,8 @@ import os from "node:os";
 import path from "node:path";
 import { spawnSync } from "node:child_process";
 import { fileURLToPath } from "node:url";
-import { APPS } from "./apps.mjs";
-import { FaultInjector, HEAD_POLL, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256 } from "./faults.mjs";
+import { APPS, materialize, requestKey } from "./apps.mjs";
+import { FaultInjector, HEAD_POLL, answerHead, expandSchedule, headOutcome, isHeadRead, parseSpec, roundPlan, sha256 } from "./faults.mjs";
 import { Recorder } from "./proxy.mjs";
 import { startMockUpstream } from "./mock-upstream.mjs";
 import { validateSummary } from "./score.mjs";
@@ -71,61 +71,98 @@ const injectorFor = (raw, faulted = "publicnode", apps = APPS) => {
   return { spec, schedule, injector: new FaultInjector({ spec, schedule }) };
 };
 
-test("faults apply to the scheduled action whatever the candidate, and never to reference reads", () => {
+test("a dispatch meets a fault only through a request key one action owns", () => {
   const { injector } = injectorFor(SPEC);
-  injector.beginRound(2, [{ seq: 0, keys: ["k0"] }, { seq: 5, keys: ["k5"] }]);
-  const ask = (tag, key, slug = "publicnode") => injector.decide({ tag, slug, parsed: { id: 1, method: "eth_call" }, items: [{ key }], t: 0 });
+  injector.beginRound(2, [{ seq: 0, keys: ["k0", "shared"] }, { seq: 5, keys: ["k5", "shared"] }], 0);
+  const ask = (tag, keys, slug = "publicnode") => injector.decide({ tag, slug, parsed: { id: 1, method: "eth_call" }, items: keys.map((key) => ({ key })), t: 0 });
   for (const tag of ["lasso", "erpc", "viem", "direct-publicnode"]) {
-    const d = ask(tag, "k0");
+    const d = ask(tag, ["k0"]);
     assert.equal(d.log.kind, "stall");
     assert.equal(d.then, "drop");
     assert.deepEqual(d.at, { round: 2, seq: 0, via: "key" });
   }
-  assert.equal(ask("lasso", "k5").log, undefined);
-  assert.equal(ask("lasso", "k0", "blockpi").log, undefined);
-  assert.equal(ask("reference", "k0"), null);
-  // A probe takes the candidate's latest started action.
-  injector.enter("lasso", 2, 1);
-  assert.deepEqual(injector.decide({ tag: "lasso", slug: "publicnode", parsed: { id: 1, method: "eth_blockNumber" }, items: [{ key: null }], t: 0 }).at, { round: 2, seq: 1, via: "position" });
+  assert.equal(ask("lasso", ["k5"]).log, undefined);
+  assert.equal(ask("lasso", ["k0"], "blockpi").log, undefined);
+  assert.equal(ask("reference", ["k0"]), null);
+  assert.deepEqual(ask("lasso", ["shared"]), { unattributed: "shared-key" });
+  assert.deepEqual(ask("lasso", [null]), { unattributed: "no-workload-key" });
+  assert.deepEqual(ask("lasso", ["k0", "k5"]), { unattributed: "several-actions" });
+  assert.equal(ask("lasso", ["k0", null]).log.kind, "stall");
+  // A key an earlier round already owned belongs to neither round.
+  injector.beginRound(3, [{ seq: 0, keys: ["k0"] }], 1);
+  assert.deepEqual(ask("lasso", ["k0"]), { unattributed: "shared-key" });
+});
+
+test("the lending workload's shared reserves read is unattributed, every other workload request is keyed to one action", () => {
+  const { injector } = injectorFor(SPEC);
+  const block = "0x10";
+  const plan = roundPlan(APPS, 2);
+  injector.beginRound(2, plan.map((p) => ({ seq: p.seq, keys: materialize(p.app.actions[p.a], block).flat().map((r) => requestKey(r.method, r.params)) })), 0);
+  const unattributed = new Set();
+  for (const p of plan) for (const r of materialize(p.app.actions[p.a], block).flat()) {
+    const at = injector.locate("lasso", [{ key: requestKey(r.method, r.params) }]);
+    if (at.unattributed) unattributed.add(`${p.app.id}:${r.params[0].data.slice(0, 10)}`);
+    else assert.equal(at.seq, p.seq);
+  }
+  assert.equal(unattributed.size, 1);
+  assert.match([...unattributed][0], /^lending-market:/);
 });
 
 test("delay jitter is seeded by action and dispatch order, and 429 answers carry Retry-After", () => {
   const raw = { ...SPEC, phases: [{ name: "fault", rounds: 1, faults: [{ kind: "delay", ms: 100, jitterMs: 50, actions: [0, 1] }, { kind: "429", retryAfterS: 3, actions: [1, 2] }] }] };
   const holds = () => {
     const { injector } = injectorFor(raw);
-    injector.beginRound(1, [{ seq: 0, keys: ["a"] }, { seq: 1, keys: ["b"] }]);
+    injector.beginRound(1, [{ seq: 0, keys: ["a"] }, { seq: 1, keys: ["b"] }], 0);
     return [1, 2, 3].map(() => injector.decide({ tag: "erpc", slug: "publicnode", parsed: { id: 1 }, items: [{ key: "a" }], t: 0 }).holdMs);
   };
   assert.deepEqual(holds(), holds());
   assert.ok(holds().every((ms) => ms >= 100 && ms <= 150));
   const { injector } = injectorFor(raw);
-  injector.beginRound(1, [{ seq: 1, keys: ["b"] }]);
+  injector.beginRound(1, [{ seq: 1, keys: ["b"] }], 0);
   const d = injector.decide({ tag: "viem", slug: "publicnode", parsed: { id: 7 }, items: [{ key: "b" }], t: 0 });
   assert.equal(d.respond.status, 429);
   assert.equal(d.respond.headers["retry-after"], "3");
   assert.equal(JSON.parse(d.respond.body).id, 7);
 });
 
-test("a lagged head read replays a real earlier reply from the same upstream and leaves pinned reads alone", () => {
+test("a lagged head read replays a real earlier reply from the same upstream, and goes unexercised without one", () => {
   const raw = { ...SPEC, headPoll: true, phases: [{ name: "fault", rounds: 1, faults: [{ kind: "lag", blocks: 3 }] }] };
-  const { injector } = injectorFor(raw, "publicnode", [...APPS, HEAD_POLL]);
-  injector.enter("lasso", 1, 0);
-  const ask = (parsed) => injector.decide({ tag: "lasso", slug: "publicnode", parsed, items: [{ key: null }], t: 100 });
-  assert.equal(ask({ id: 1, method: "eth_blockNumber", params: [] }).log.skip, "no-history");
+  const apps = [...APPS, HEAD_POLL];
+  const { injector, schedule } = injectorFor(raw, "publicnode", apps);
+  const poll = (a, block) => materialize(HEAD_POLL.actions[a], block)[0][0];
+  const seq = roundPlan(apps, 1).find((p) => p.app.id === "head-poll" && p.a === 0).seq;
+  assert.ok(schedule.cells.some((c) => c.seq === seq && c.faults[0].kind === "lag"));
+  const req = poll(0, "0x20");
+  injector.beginRound(1, [{ seq, keys: [requestKey(req.method, req.params)] }], 0);
+  const ask = (parsed, slug = "publicnode") => injector.decide({ tag: "lasso", slug, parsed, items: [{ key: requestKey(parsed.method, parsed.params) }], t: 100 });
+  assert.equal(ask({ id: 1, ...req }).log.skip, "unexercised-no-history");
+  // Earlier real replies to head-poll reads from other actions and rounds, and to eth_blockNumber.
   for (const [t, n] of [[10, 100], [20, 101], [30, 102], [40, 103], [50, 104]]) {
-    injector.observe({ slug: "publicnode", parsed: { method: "eth_blockNumber", params: [] }, json: { jsonrpc: "2.0", id: 9, result: "0x" + n.toString(16) }, t });
+    const earlier = poll(n % 4, "0x" + (n - 10).toString(16));
+    injector.observe({ slug: "publicnode", parsed: earlier, json: { jsonrpc: "2.0", id: 9, result: "0x" + n.toString(16).padStart(64, "0") }, t });
   }
   injector.observe({ slug: "blockpi", parsed: { method: "eth_blockNumber", params: [] }, json: { jsonrpc: "2.0", id: 9, result: "0x" + (200).toString(16) }, t: 60 });
-  const d = ask({ id: 42, method: "eth_blockNumber", params: [] });
+  const d = ask({ id: 42, ...req });
   assert.equal(d.log.applied, true);
   assert.equal(d.log.replayHead, 101);
-  assert.deepEqual(JSON.parse(d.respond.body), { jsonrpc: "2.0", id: 42, result: "0x65" });
-  assert.equal(ask({ id: 2, method: "eth_getBalance", params: ["0x1", "0x10"] }).log.skip, "pinned");
+  assert.deepEqual(JSON.parse(d.respond.body), { jsonrpc: "2.0", id: 42, result: "0x" + (101).toString(16).padStart(64, "0") });
+  assert.equal(answerHead(req.method, req.params, JSON.parse(d.respond.body).result), 101);
+  // The other upstream's history is never used for this one.
+  assert.equal(ask({ id: 2, ...req }, "blockpi").log, undefined);
   // The stale answer is judged against the highest real head seen by the time it came back.
   assert.equal(headOutcome({ head: 101, sentMs: 90, ms: 5 }, injector.realHeads, 2), "wrong");
   assert.equal(headOutcome({ head: 198, sentMs: 90, ms: 5 }, injector.realHeads, 2), "correct");
   assert.equal(headOutcome({ head: 1, sentMs: 0, ms: 5 }, injector.realHeads, 2), "unverifiable");
   assert.equal(headOutcome({ error: "x", sentMs: 0, ms: 5 }, injector.realHeads, 2), null);
+});
+
+test("pinned reads are never lagged", () => {
+  const raw = { ...SPEC, headPoll: true, phases: [{ name: "fault", rounds: 1, faults: [{ kind: "lag", blocks: 1 }] }] };
+  const { injector } = injectorFor(raw, "publicnode", [...APPS, HEAD_POLL]);
+  const pinned = { method: "eth_getBalance", params: ["0x1", "0x10"] };
+  injector.beginRound(1, [{ seq: 0, keys: [requestKey(pinned.method, pinned.params)] }], 0);
+  injector.observe({ slug: "publicnode", parsed: { method: "eth_blockNumber", params: [] }, json: { result: "0x20" }, t: 0 });
+  assert.equal(injector.decide({ tag: "erpc", slug: "publicnode", parsed: { id: 1, ...pinned }, items: [{ key: requestKey(pinned.method, pinned.params) }], t: 1 }).log.skip, "pinned");
 });
 
 const post = (url, body, signal) => fetch(url, { method: "POST", headers: { "content-type": "application/json" }, body: JSON.stringify(body), signal });
@@ -141,7 +178,7 @@ test("a stalled dispatch never reaches the upstream, a delayed one reaches it on
   const url = await rec.listen("erpc", "publicnode", mock.url);
   const call = (n) => ({ jsonrpc: "2.0", id: 1, method: "eth_getBalance", params: ["0x" + String(n).repeat(40), "0x10"] });
   const key = (n) => `eth_getBalance|0x${String(n).repeat(40)}|0x10`;
-  injector.beginRound(1, [{ seq: 0, keys: [key(1)] }, { seq: 1, keys: [key(2)] }]);
+  injector.beginRound(1, [{ seq: 0, keys: [key(1)] }, { seq: 1, keys: [key(2)] }], 0);
   await assert.rejects(post(url, call(1)));
   const abort = new AbortController();
   setTimeout(() => abort.abort(), 20);
@@ -158,6 +195,53 @@ test("a stalled dispatch never reaches the upstream, a delayed one reaches it on
   assert.equal(log.filter((d) => d.fault.kind === "stall" && d.error === "stalled, connection dropped").length, 1);
   assert.equal(log.filter((d) => d.fault.kind === "stall" && d.cancelled).length, 1);
   assert.ok(log.find((d) => d.fault.kind === "delay").ms >= 50);
+});
+
+test("every candidate meets identical faults for overlapping actions and late retries, and probes meet none", async () => {
+  const dir = scratch();
+  const mock = await startMockUpstream({ latencyMs: 1 });
+  const raw = { ...SPEC, phases: [{ name: "fault", rounds: 2, faults: [{ kind: "429", retryAfterS: 1, actions: [0, 1] }, { kind: "delay", ms: 30, actions: [1, 2] }] }] };
+  const { injector } = injectorFor(raw);
+  const rec = new Recorder({ logFile: path.join(dir, "calls.ndjson"), maxDispatches: 1000, clock: () => performance.now(), faults: injector });
+  const tags = ["lasso", "erpc", "viem"];
+  const urls = Object.fromEntries(await Promise.all(tags.map(async (t) => [t, await rec.listen(t, "publicnode", mock.url)])));
+  const req = (round, seq) => ({ method: "eth_getBalance", params: ["0x" + String(seq + 1).repeat(40), "0x" + (100 + round).toString(16)] });
+  const register = (round) => injector.beginRound(round, [0, 1, 2].map((seq) => ({ seq, keys: [requestKey(req(round, seq).method, req(round, seq).params)] })), performance.now());
+  const send = (tag, r) => post(urls[tag], { jsonrpc: "2.0", id: Math.floor(Math.random() * 1e6), ...r }).then((x) => x.text());
+  const probe = (tag) => post(urls[tag], { jsonrpc: "2.0", id: 1, method: "eth_blockNumber", params: [] }).then((x) => x.text());
+  register(1);
+  // lasso plays actions in order; erpc overlaps them in reverse; viem sends seq 0, then seq 2, and
+  // retries seq 0 only after round 2 has begun.
+  await Promise.all([send("lasso", req(1, 0)), send("lasso", req(1, 1)), send("lasso", req(1, 2)), probe("lasso")]);
+  await Promise.all([send("erpc", req(1, 2)), send("erpc", req(1, 1)), send("erpc", req(1, 0)), probe("erpc")]);
+  await send("viem", req(1, 0));
+  await send("viem", req(1, 2));
+  await send("viem", req(1, 1));
+  register(2);
+  await Promise.all([send("viem", req(1, 0)), send("viem", req(2, 1)), probe("viem")]);
+  await Promise.all(tags.map((t) => send(t, req(1, 0))));
+  await rec.close();
+  await mock.close();
+  const log = lines(path.join(dir, "calls.ndjson"));
+  const assigned = (tag) => {
+    const byKey = {};
+    for (const d of log.filter((x) => x.tag === tag && x.items[0].key)) {
+      const k = d.items[0].key;
+      byKey[k] = [...(byKey[k] ?? []), `${d.at.round}.${d.at.seq}:${d.fault?.kind ?? "none"}`];
+    }
+    return Object.fromEntries(Object.entries(byKey).map(([k, v]) => [k, [...new Set(v)]]));
+  };
+  const lasso = assigned("lasso");
+  assert.deepEqual(Object.values(lasso).flat().sort(), ["1.0:429", "1.1:delay", "1.2:none"]);
+  assert.deepEqual(assigned("erpc"), lasso);
+  const viem = assigned("viem");
+  for (const k of Object.keys(lasso)) assert.deepEqual(viem[k], lasso[k]);
+  assert.deepEqual(viem[requestKey(req(2, 1).method, req(2, 1).params)], ["2.1:delay"]);
+  const late = log.filter((d) => d.items[0].key === requestKey(req(1, 0).method, req(1, 0).params));
+  assert.ok(late.length >= 7 && late.every((d) => d.fault?.kind === "429" && d.at.round === 1 && d.at.seq === 0));
+  const probes = log.filter((d) => !d.items[0].key);
+  assert.equal(probes.length, 3);
+  assert.ok(probes.every((d) => d.unattributed === "no-workload-key" && !d.fault && !d.at && d.fwd));
 });
 
 test("a real 429 with Retry-After pauses every tag's sends to that upstream, reaches the candidate, and is kept as evidence", async () => {
@@ -218,22 +302,28 @@ test("the guard refuses every forward while it holds", async () => {
   await mock.close();
 });
 
-test("exposure separates avoided, exposed and failed cells, and claims no recovery without exposure", () => {
-  const schedule = { cells: [{ round: 1, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] }, { round: 2, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] }] };
-  const actions = [
-    { candidate: "a", round: 1, seq: 0, outcome: "useful" }, { candidate: "a", round: 2, seq: 0, outcome: "late" },
-    { candidate: "b", round: 1, seq: 0, outcome: "useful" }, { candidate: "b", round: 2, seq: 0, outcome: "error" },
-  ];
+test("only observed exposure supports recovery, avoidance or a silent error", () => {
+  const schedule = {
+    phases: [{ name: "fault", rounds: [1, 2, 3] }],
+    cells: [1, 2, 3].map((round) => ({ round, seq: 0, workload: "w", action: 0, upstream: "u1", faults: [{ id: "fault.0", kind: "stall" }] })),
+  };
+  const act = (candidate, round, outcome) => ({ candidate, round, seq: 0, outcome, scheduledMs: round * 100 });
   const at = (round) => ({ round, seq: 0, via: "key" });
+  const hit = (tag, round) => ({ tag, up: "u1", t: round * 100 + 5, at: at(round), fault: { id: "fault.0", kind: "stall", applied: true } });
+  const actions = [act("a", 1, "error"), act("a", 2, "useful"), act("a", 3, "late"), act("b", 1, "useful"), act("b", 2, "useful"), act("b", 3, "wrong")];
   const dispatches = [
-    { tag: "a", up: "u1", at: at(1), fault: { id: "fault.0", kind: "stall", applied: true } }, { tag: "a", up: "u2", at: at(1) },
-    { tag: "b", up: "u2", at: at(1) }, { tag: "b", up: "u1", at: at(2), fault: { id: "fault.0", kind: "stall", applied: true } },
+    hit("a", 1), { tag: "a", up: "u2", t: 205, at: at(2) }, hit("a", 3), { tag: "a", up: "u2", t: 305, at: at(3) },
+    { tag: "b", up: "u2", t: 105, at: at(1) }, { tag: "b", up: "u2", t: 205, at: at(2) }, { tag: "b", up: "u1", t: 305, at: at(3), fault: { id: "fault.0", kind: "stall", applied: false } },
   ];
   const [r] = exposureReport({ schedule, candidates: ["a", "b"], actions, dispatches });
   const [a, b] = r.results;
-  assert.deepEqual([a.avoided, a.recovered, a.recoveredOnTime, a.failed, a.exposedCells], [1, 1, 1, 0, 1]);
-  assert.deepEqual([b.avoided, b.recovered, b.failed, b.exposedCells], [1, 0, 1, 1]);
-  assert.equal(r.windows, 2);
+  assert.deepEqual([a.status, a.exposedCells, a.avoidedCells, a.unexercisedCells], ["exercised", 2, 1, 0]);
+  assert.deepEqual([a.failed, a.recovered, a.recoveredOnTime, a.avoided], [1, 1, 0, 1]);
+  // b never met the fault: not contacting the faulted upstream is no avoidance, and its wrong
+  // answer is no silent error.
+  assert.deepEqual([b.status, b.exposedCells, b.avoidedCells, b.unexercisedCells, b.avoided, b.silentError], ["unexercised", 0, 0, 3, 0, 0]);
+  assert.equal(b.buckets.unexercised.wrong, 1);
+  assert.equal(r.windows, 3);
 });
 
 const SUMMARY = () => ({
@@ -335,16 +425,27 @@ test("an injected mock run completes with a valid scenario summary, fault eviden
   const direct2 = stall.results.find((x) => x.candidate === "direct-mock2");
   assert.equal(direct1.exposedCells, stall.scheduledCells);
   assert.equal(direct1.recovered, 0);
-  // The second mock answers some reads wrongly, so its cells are avoided but not all correct.
-  assert.equal(direct2.exposedCells, 0);
-  assert.equal(Object.values(direct2.buckets.avoided).reduce((a, b) => a + b, 0), stall.scheduledCells);
+  assert.equal(direct1.failed, stall.scheduledCells);
+  // The other direct client never meets the fault, so it neither avoids nor recovers from it.
+  assert.deepEqual([direct2.status, direct2.unexercisedCells, direct2.avoided], ["unexercised", stall.scheduledCells, 0]);
+  // A lagged head-poll is a genuine earlier head, so every exposure is a stale answer; a cell with
+  // no earlier head to replay stays unexercised.
+  const lag = summary.exposure.find((e) => e.kind === "lag");
+  const lag1 = lag.results.find((x) => x.candidate === "direct-mock1");
+  assert.equal(lag1.exposedCells + lag1.unexercisedCells, lag.scheduledCells);
+  assert.deepEqual([lag1.silentError, lag1.recovered], [lag1.exposedCells, 0]);
+  assert.equal(lag.results.find((x) => x.candidate === "direct-mock2").status, "unexercised");
   const provenance = JSON.parse(fs.readFileSync(path.join(out, "provenance.json"), "utf8"));
   assert.ok(Object.values(provenance.crossCheck).every((c) => c.ok), JSON.stringify(provenance.crossCheck));
   assert.equal(provenance.forwarded.total, provenance.forwarded.logged);
   const calls = lines(path.join(out, "calls.ndjson"));
   assert.ok(calls.filter((d) => d.fault?.kind === "stall" && d.fault.applied).every((d) => !d.fwd));
   assert.ok(calls.filter((d) => d.tag === "reference" || d.tag === "eligibility").every((d) => !d.fault));
-  assert.ok(calls.filter((d) => d.fault?.kind === "lag" && d.items.some((i) => i.key)).every((d) => !d.fault.applied));
+  const lags = calls.filter((d) => d.fault?.kind === "lag");
+  assert.ok(lags.every((d) => (d.fault.applied && !d.fwd && d.fault.replayHead < d.fault.currentHead) || ["pinned", "unexercised-no-history"].includes(d.fault.skip)));
+  assert.ok(lags.filter((d) => d.fault.skip === "pinned").every((d) => d.items.every((i) => !/\|latest$/.test(i.key ?? ""))));
+  assert.ok(calls.filter((d) => d.unattributed).every((d) => !d.fault && !d.at));
+  assert.ok(calls.filter((d) => d.tag.startsWith("direct-")).some((d) => d.unattributed === "shared-key"));
   assert.equal(fs.existsSync(path.join(out, "frozen/schedule.json")), true);
   assert.equal(JSON.parse(fs.readFileSync(path.join(out, "frozen/schedule.json"), "utf8")).cells.length, summary.faults.scheduledCells);
 });

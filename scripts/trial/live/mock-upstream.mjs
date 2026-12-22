@@ -1,5 +1,6 @@
 // A local stand-in for a public Ethereum endpoint, for `--mock` runs and tests. Answers are a
-// deterministic function of the request, so every honest mock agrees; `wrongEvery` makes one
+// deterministic function of the request, so every honest mock agrees, and heads advance every
+// `blockMs` (eth_blockNumber and Multicall3.getBlockNumber() report them); `wrongEvery` makes one
 // return a different answer on every nth state read, and `throttleEvery` answers every nth request
 // with HTTP 429 and `retryAfter` (omitted when null).
 import http from "node:http";
@@ -11,7 +12,9 @@ export async function startMockUpstream({ latencyMs = 10, wrongEvery = 0, headSt
   const answer = (p) => {
     if (p.method === "eth_chainId") return "0x1";
     if (p.method === "net_listening") return true;
-    if (p.method === "eth_blockNumber") return "0x" + (headStart + Math.floor((Date.now() - started) / blockMs)).toString(16);
+    const head = headStart + Math.floor((Date.now() - started) / blockMs);
+    if (p.method === "eth_blockNumber") return "0x" + head.toString(16);
+    if (p.method === "eth_call" && String(p.params?.[0]?.data).startsWith("0x42cbb15c")) return "0x" + head.toString(16).padStart(64, "0");
     const digest = crypto.createHash("sha256").update(JSON.stringify([p.method, p.params])).digest("hex");
     reads++;
     return "0x" + (wrongEvery && reads % wrongEvery === 0 ? "ff" : "00") + digest;

@@ -89,6 +89,7 @@ export class Recorder {
     const entry = { t: startMs, tag, up: slug, items, batch: Array.isArray(parsed), fwd: false };
     const decision = this.faults?.decide({ tag, slug, parsed, items, t: startMs }) ?? null;
     if (decision?.at) entry.at = decision.at;
+    if (decision?.unattributed) entry.unattributed = decision.unattributed;
     if (decision?.log) entry.fault = decision.log;
     if (decision?.holdMs > 0 && !(await hold(decision.holdMs, res))) {
       Object.assign(entry, { ms: this.clock() - startMs, cancelled: true, error: "client cancelled" });

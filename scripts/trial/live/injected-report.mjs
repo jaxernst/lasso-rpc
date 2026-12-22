@@ -29,23 +29,33 @@ const splitsOf = (phase, actionsPerRound) => {
 };
 
 // Two-layer call cost for one candidate's dispatches: what it sent to the proxy, what reached the
-// real upstreams, and why the rest did not.
+// real upstreams, why the rest did not, and how many no scheduled fault could be tied to.
 export function callCost(lines) {
-  const local = {};
+  const local = {}, unattributed = {};
   const byUpstream = {};
   for (const d of lines) {
     const u = (byUpstream[d.up] ??= { attempts: 0, forwarded: 0 });
     u.attempts++;
+    if (d.unattributed) unattributed[d.unattributed] = (unattributed[d.unattributed] ?? 0) + 1;
     if (d.fwd) { u.forwarded++; continue; }
     const why = d.fault?.applied ? `fault-${d.fault.kind}` : d.local ?? (d.cancelled ? "cancelled-in-hold" : "other");
     local[why] = (local[why] ?? 0) + 1;
   }
-  return { attempts: lines.length, forwarded: lines.filter((d) => d.fwd).length, local, byUpstream };
+  return { attempts: lines.length, forwarded: lines.filter((d) => d.fwd).length, local, unattributed, byUpstream };
 }
 
 const sendsOf = (actions) => actions.flatMap((a) => a.requests.map((r) => ({ key: r.key, workload: a.workload })));
 
-export function phaseReport({ schedule, candidates, workloads, actions, dispatches }) {
+// The scored round a dispatch belongs to: its action's round, or for an unattributed dispatch the
+// round running when it arrived.
+const roundOf = (d, roundAt) => {
+  if (d.at) return d.at.round;
+  let round = null;
+  for (const r of roundAt) if (r.t <= d.t) round = r.round;
+  return round;
+};
+
+export function phaseReport({ schedule, candidates, workloads, actions, dispatches, roundAt }) {
   return schedule.phases.map((phase) => {
     const rounds = new Set(phase.rounds);
     const inPhase = actions.filter((a) => rounds.has(a.round));
@@ -54,7 +64,7 @@ export function phaseReport({ schedule, candidates, workloads, actions, dispatch
       results: candidates.map((c) => outcomeRow(c, inPhase.filter((a) => a.candidate === c && split.has(a.seq)), phase.rounds.length * split.seqs)),
     }));
     const calls = Object.fromEntries(candidates.map((c) => {
-      const lines = dispatches.filter((d) => d.tag === c && d.at && rounds.has(d.at.round));
+      const lines = dispatches.filter((d) => d.tag === c && rounds.has(roundOf(d, roundAt)));
       const mine = inPhase.filter((a) => a.candidate === c);
       const b = callBreakdown(lines, { sends: sendsOf(mine), measureStartMs: -Infinity, workloads });
       const kinds = { request: 0, retry: 0, hedge: 0 };
@@ -65,11 +75,14 @@ export function phaseReport({ schedule, candidates, workloads, actions, dispatch
   });
 }
 
-// For each scheduled fault and candidate, each scheduled cell lands in exactly one bucket:
-// avoided (the candidate never sent that action to the faulted upstream), exposed (a dispatch
-// for it met the fault), or contacted but not exposed (the fault did not apply, as when a lag
-// had no earlier head to replay). Within a bucket, cells are split by the action's outcome.
-// `recovered` needs observed exposure.
+// For each scheduled fault and candidate, every scheduled cell lands in exactly one bucket, and
+// only observed exposure supports a claim:
+//   exposed: the proxy saw a dispatch for that action meet the fault on the faulted upstream;
+//     a correct answer is a recovery, an error a failure, a wrong answer a silent error.
+//   avoided: no dispatch for that action reached the faulted upstream, after this candidate had
+//     already met this fault earlier in the phase; scored the same way.
+//   unexercised: neither, including a dispatch the fault could not apply to (a lag with no earlier
+//     head to replay). Its outcomes are listed but support no claim.
 export function exposureReport({ schedule, candidates, actions, dispatches }) {
   const actionAt = new Map(actions.map((a) => [`${a.candidate}|${a.round}|${a.seq}`, a]));
   const linesAt = new Map();
@@ -87,29 +100,33 @@ export function exposureReport({ schedule, candidates, actions, dispatches }) {
       byFault.get(f.id).cells.push(cell);
     }
   }
+  const phaseOf = new Map(schedule.phases.flatMap((p) => p.rounds.map((r) => [r, p.name])));
   return [...byFault.values()].map(({ id, kind, params, cells }) => ({
     id, kind, params, scheduledCells: cells.length, windows: new Set(cells.map((c) => c.round)).size,
     upstreams: [...new Set(cells.map((c) => c.upstream))],
     results: candidates.map((c) => {
-      const buckets = { avoided: zero(), exposed: zero(), contactedUnexposed: zero() };
+      const hits = dispatches.filter((d) => d.tag === c && d.fault?.id === id && d.fault.applied);
+      const firstHit = new Map();
+      for (const d of hits) { const p = phaseOf.get(d.at.round); if (!firstHit.has(p) || d.t < firstHit.get(p)) firstHit.set(p, d.t); }
+      const buckets = { exposed: zero(), avoided: zero(), unexercised: zero() };
       for (const cell of cells) {
         const lines = (linesAt.get(`${c}|${cell.round}|${cell.seq}`) ?? []).filter((d) => d.up === cell.upstream);
-        const exposed = lines.some((d) => d.fault?.id === id && d.fault.applied);
-        const bucket = exposed ? "exposed" : lines.length ? "contactedUnexposed" : "avoided";
-        buckets[bucket][actionAt.get(`${c}|${cell.round}|${cell.seq}`)?.outcome ?? "neverSent"]++;
+        const action = actionAt.get(`${c}|${cell.round}|${cell.seq}`);
+        const met = firstHit.get(phaseOf.get(cell.round));
+        const bucket = lines.some((d) => d.fault?.id === id && d.fault.applied) ? "exposed"
+          : !lines.length && action && met !== undefined && met < action.scheduledMs ? "avoided" : "unexercised";
+        buckets[bucket][action?.outcome ?? "neverSent"]++;
       }
-      const hits = dispatches.filter((d) => d.tag === c && d.fault?.id === id && d.fault.applied);
-      const ok = (b) => b.useful + b.late;
+      const cellsIn = (b) => Object.values(b).reduce((x, y) => x + y, 0);
+      const exposedCells = cellsIn(buckets.exposed);
       return {
-        candidate: c,
-        avoided: ok(buckets.avoided),
-        recovered: ok(buckets.exposed),
-        recoveredOnTime: buckets.exposed.useful,
-        failed: buckets.avoided.error + buckets.exposed.error + buckets.contactedUnexposed.error,
-        silentError: buckets.avoided.wrong + buckets.exposed.wrong + buckets.contactedUnexposed.wrong,
-        exposedCells: Object.values(buckets.exposed).reduce((a, b) => a + b, 0),
+        candidate: c, status: exposedCells ? "exercised" : "unexercised",
+        exposedCells, avoidedCells: cellsIn(buckets.avoided), unexercisedCells: cellsIn(buckets.unexercised),
+        recovered: buckets.exposed.useful + buckets.exposed.late, recoveredOnTime: buckets.exposed.useful,
+        avoided: buckets.avoided.useful + buckets.avoided.late,
+        failed: buckets.exposed.error + buckets.avoided.error,
+        silentError: buckets.exposed.wrong + buckets.avoided.wrong,
         dispatchesIntoFault: hits.length,
-        dispatchesIntoFaultByAttribution: { key: hits.filter((d) => d.at?.via === "key").length, position: hits.filter((d) => d.at?.via === "position").length },
         buckets,
       };
     }),
