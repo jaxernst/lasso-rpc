@@ -372,7 +372,8 @@ defmodule Lasso.Observability.Prometheus do
 
     lag =
       for transport <- [:http, :ws],
-          {:ok, blocks} <- [Map.fetch(head_lags, {instance_id, transport})] do
+          blocks = head_lags[{instance_id, transport}],
+          is_integer(blocks) do
         sample("lasso_provider_head_lag_blocks", blocks,
           profile: profile,
           chain: chain,
@@ -381,18 +382,19 @@ defmodule Lasso.Observability.Prometheus do
         )
       end
 
-    evidence = PrometheusRuntime.route_samples(profile, chain, provider, instance_id, lag != [])
+    observed? = Enum.any?([:http, :ws], &Map.has_key?(head_lags, {instance_id, &1}))
+    evidence = PrometheusRuntime.route_samples(profile, chain, provider, instance_id, observed?)
     {circuits ++ evidence, lag}
   end
 
-  # The round lag routing judges each route's moving-head reads by, per profile and chain.
+  # Each route with a fresh head observation and its round lag, per profile and chain.
   defp head_lags(routes) do
     catalog = Catalog.snapshot()
     now_ms = System.system_time(:millisecond)
 
     for {profile, chain, _provider} <- Enum.uniq_by(routes, &Tuple.delete_at(&1, 2)), into: %{} do
       case catalog && Catalog.get_routing_plan(catalog, profile, chain) do
-        {:ok, plan} -> {{profile, chain}, HeadSuitability.round_lags(plan, now_ms)}
+        {:ok, plan} -> {{profile, chain}, HeadSuitability.fresh_lags(plan, now_ms)}
         _unrouted -> {{profile, chain}, %{}}
       end
     end

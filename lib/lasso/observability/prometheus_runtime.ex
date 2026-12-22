@@ -98,7 +98,7 @@ defmodule Lasso.Observability.PrometheusRuntime do
       family(
         "lasso_provider_head_observed",
         :gauge,
-        "Fresh local head lag observation is available",
+        "Fresh local head observation is available",
         [{if(head_observed?, do: 1, else: 0), labels}]
       )
 
